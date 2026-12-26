@@ -1242,6 +1242,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "policy",
         "run_object",
         "lineage",
+        "driver",
         "auth",
         "auth_fault",
         "home",
@@ -1251,6 +1252,14 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
     want.sort_unstable();
     assert_eq!(keys, want);
     assert_eq!(rec["state"], "ok");
+    for k in ["boot_id", "machine_id", "pid_ns"] {
+        assert!(
+            rec["driver"][k].as_str().is_some_and(|v| !v.is_empty()),
+            "{k}"
+        );
+    }
+    assert_eq!(rec["driver"]["pid"], std::process::id());
+    assert!(rec["driver"]["start_ticks"].is_u64());
     assert_eq!(rec["role"], "reviewer");
     assert_eq!(rec["runtime"], "claude");
     assert_eq!(rec["model"], "sonnet");
@@ -4738,6 +4747,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "policy",
         "run_object",
         "lineage",
+        "driver",
         "limits",
         "cause",
     ];

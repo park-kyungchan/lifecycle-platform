@@ -2921,6 +2921,131 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
     }
 }
 
+const MAX_OBJECT_CLOSES: usize = 50;
+const SETTLED_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+const OLD_AGE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// Close dead `"running"` stage records (`specs/ap/run.md` R25): one 10 s pause for all candidates.
+fn close_dead_records(
+    s: &mut impl System,
+    stages: &mut [Stage],
+    failed: &mut BTreeMap<String, u64>,
+) -> (u64, u64, BTreeSet<String>) {
+    let mut running_total = 0u64;
+    let mut candidates = Vec::new();
+    for (i, st) in stages.iter().enumerate() {
+        if st.state == "running" {
+            running_total += 1;
+            if let Some((stamp, _)) = crate::run::dead(s, &st.path) {
+                candidates.push((i, stamp));
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        s.pause(std::time::Duration::from_secs(10));
+    }
+    let mut closed = 0u64;
+    let mut closed_paths = BTreeSet::new();
+    for (i, first_stamp) in candidates {
+        let Some((second_stamp, rec2)) = crate::run::dead(s, &stages[i].path) else {
+            continue;
+        };
+        if second_stamp != first_stamp {
+            continue;
+        }
+        match crate::run::close_dead_record(&stages[i].path, second_stamp, rec2) {
+            Ok(updated) => {
+                stages[i].state = "killed".to_owned();
+                stages[i].end = updated["end"].as_str().unwrap_or_default().to_owned();
+                closed_paths.insert(stages[i].path.clone());
+                closed += 1;
+            }
+            Err(crate::run::CloseErr::Skipped) => {}
+            Err(crate::run::CloseErr::Io) => {
+                *failed.entry("close_record".into()).or_default() += 1;
+            }
+        }
+    }
+    (closed, running_total - closed, closed_paths)
+}
+
+/// Close orphan `running` run objects from their record files (`specs/ap/run.md` R25).
+fn close_dead_objects(
+    s: &mut impl System,
+    store: Option<&str>,
+    found: &mut [(String, Value)],
+    closed_records: &BTreeSet<String>,
+    changed: &mut BTreeSet<String>,
+    failed: &mut BTreeMap<String, u64>,
+) {
+    let mut closes = 0usize;
+    for (key, obj) in found.iter_mut() {
+        if closes >= MAX_OBJECT_CLOSES {
+            break;
+        }
+        if obj["status"].as_str() != Some("running") {
+            continue;
+        }
+        let Some(rec_path) = obj["record"].as_str().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(rec_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let (Ok(mtime), Ok(bytes)) = (meta.modified(), std::fs::read(rec_path)) else {
+            continue;
+        };
+        let Ok(age) = s.wall().duration_since(mtime) else {
+            continue;
+        };
+        let parsed = (!bytes.is_empty())
+            .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+            .flatten()
+            .filter(Value::is_object);
+        let rec = match parsed {
+            None => {
+                if age < OLD_AGE {
+                    continue;
+                }
+                json!({"state": "failed"})
+            }
+            Some(rec) => {
+                if rec["state"].as_str() == Some("running") {
+                    continue;
+                }
+                let key_ok = rec["run_object"]["key"].is_null()
+                    || rec["run_object"]["key"].as_str() == Some(key.as_str());
+                let close_ok = !matches!(
+                    rec["run_object"]["close"].as_str(),
+                    Some("applied" | "already_applied")
+                );
+                let settled = closed_records.contains(rec_path)
+                    || (age >= SETTLED_AGE
+                        && crate::run::gone(s, &rec, age) == crate::run::Gone::Yes);
+                if !(key_ok && close_ok && settled) {
+                    continue;
+                }
+                rec
+            }
+        };
+        closes += 1;
+        let role = obj["role"].as_str().unwrap_or_default().to_owned();
+        match crate::run::close_run_object(s, store, key, &role, rec_path, &rec) {
+            Ok(_) => {
+                obj["status"] = json!("closed");
+                obj["state"] = json!(rec["state"].as_str().unwrap_or("failed"));
+                changed.insert(key.clone());
+            }
+            Err(_) => {
+                *failed.entry("close_run".into()).or_default() += 1;
+            }
+        }
+    }
+}
+
 /// The pass (R2 to R8): the answer line and its exit status.
 pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failure> {
     let o = options(s, argv)?;
@@ -2976,7 +3101,19 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped + adhoc_skipped;
-    let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
+    let mut stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
+    let mut early_failed: BTreeMap<String, u64> = BTreeMap::new();
+    let mut early_changed: BTreeSet<String> = BTreeSet::new();
+    let (records_closed, records_left, closed_records) =
+        close_dead_records(s, &mut stages, &mut early_failed);
+    close_dead_objects(
+        s,
+        st,
+        &mut found,
+        &closed_records,
+        &mut early_changed,
+        &mut early_failed,
+    );
     // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
     let mut leads: BTreeMap<String, String> = BTreeMap::new();
     for (k, f) in &intents {
@@ -3107,9 +3244,12 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         session: &actor_session,
         role: "measure",
     };
-    let mut t = Tally::default();
+    let mut t = Tally {
+        failed: early_failed,
+        ..Tally::default()
+    };
     // The runs found that an action changed; every other one is `unchanged`.
-    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let mut changed: BTreeSet<String> = early_changed;
     let mut keys: BTreeSet<Key> = p.runs.keys().cloned().collect();
     keys.extend(doors.keys().map(|r| Key::Record(r.clone())));
     keys.extend(by_key.keys().cloned());
@@ -3537,6 +3677,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             "agy_read": agy_read, "agy_missing": agy_missing, "agy_unreadable": agy_unreadable},
         "skipped_route": p.skipped_route.len(),
         "unpriced_models": p.unpriced_models,
+        "records": {"closed": records_closed, "left": records_left},
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
