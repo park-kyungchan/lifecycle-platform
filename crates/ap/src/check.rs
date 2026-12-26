@@ -1093,6 +1093,59 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
+/// Kills `root`'s process group and any further group led by a living descendant found through
+/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
+/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+fn kill_tree(ctx: &Ctx, root: u32) {
+    let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+    if root == 0 || root == own {
+        return;
+    }
+    let (mut tree, mut killed_root) = (BTreeSet::from([root]), false);
+    for _ in 0..8 {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            if !killed_root {
+                ctx.kill_group(root);
+            }
+            break;
+        };
+        let procs: Vec<(u32, u32, u32)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let s = e.file_name().into_string().ok()?;
+                let pid = s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse().ok())??;
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
+            })
+            .collect();
+        let mut found_new = false;
+        while procs.iter().fold(false, |a, &(p, pp, _)| {
+            a | (tree.contains(&pp) && tree.insert(p))
+        }) {
+            found_new = true;
+        }
+        if killed_root && !found_new {
+            break;
+        }
+        let groups: BTreeSet<u32> = procs
+            .iter()
+            .filter(|&&(pid, _, g)| {
+                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
+            })
+            .map(|&(_, _, g)| g)
+            .collect();
+        ctx.kill_group(root);
+        killed_root = true;
+        for pgid in groups {
+            ctx.kill_group(pgid);
+        }
+    }
+}
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
 fn wait_until(ctx: &Ctx, child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     wait_unless(ctx, child, deadline, &|| false)
@@ -1118,7 +1171,7 @@ fn wait_unless(
             Ok(Some(status)) => break Some(status),
             Ok(None) if goes_on() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                ctx.kill_group(child.id());
+                kill_tree(ctx, child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

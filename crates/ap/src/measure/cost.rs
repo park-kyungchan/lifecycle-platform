@@ -360,7 +360,8 @@ fn execute_cost_reads(
                 return Err(error("store_answer_unreadable", job.field()));
             }
             match job {
-                ReadJob::IntentGet { .. } => {
+                ReadJob::IntentGet { key } => {
+                    let object = id("intent", &key);
                     let objs = answer["result"]["objects"]
                         .as_array()
                         .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
@@ -369,6 +370,7 @@ fn execute_cost_reads(
                     };
                     let head = o["head"]
                         .as_str()
+                        .filter(|_| o["id"] == object)
                         .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
                     let obs = o["observations"]
                         .as_array()

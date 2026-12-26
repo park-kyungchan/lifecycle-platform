@@ -761,21 +761,42 @@ fn reserve_place(s: &impl System, role: &str) -> Option<PlaceHold> {
 }
 /// Counts live pending places held under `pc-places` as `(total, light)`, removing any orphaned
 /// file whose holder exited or was killed. Unknown or unreadable entries count as heavy.
-fn pending_places(s: &impl System) -> (u64, u64) {
+/// Only an absent directory counts as `(0, 0)`; any other read error returns `None` so no stage
+/// is admitted past a place that may be given.
+fn pending_places(s: &impl System) -> Option<(u64, u64)> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
     use std::io::Read;
-    let Ok(entries) = fs::read_dir(places_dir(s)) else {
-        return (0, 0);
+    let dir = places_dir(s);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((0, 0)),
+        Err(e) => {
+            eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+            return None;
+        }
     };
     let (mut total, mut light) = (0u64, 0u64);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+                return None;
+            }
+        };
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
         let path = entry.path();
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                total = total.saturating_add(1);
+                continue;
+            }
         }
         let fd = match open(
             &path,
@@ -811,7 +832,7 @@ fn pending_places(s: &impl System) -> (u64, u64) {
             }
         }
     }
-    (total, light)
+    Some((total, light))
 }
 /// Takes the exclusive FIFO queue lock `path` within `limit`. Returns `Ok(Some((file, queued)))`
 /// where `queued` is true when this call waited behind another holder, or `Ok(None)` on timeout.
@@ -1044,7 +1065,9 @@ fn decide(
     );
     // Count unshown local places before sending the probe so a stage that takes its lock and
     // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
-    let (pending_total, pending_review) = pending_places(s);
+    let Some((pending_total, pending_review)) = pending_places(s) else {
+        return Place::Here("pc_unreachable");
+    };
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
@@ -1693,11 +1716,24 @@ pub(super) fn empty_files(bytes: &[u8]) -> (usize, Vec<String>) {
 }
 /// The file that says that an author's launch on the PC may still owe its patch (R88 (d)), locked
 /// while the `ap run` that made the launch lives.
-pub(super) struct Owed(PathBuf, #[allow(dead_code, reason = "holds the lock")] File);
+pub(super) struct Owed(PathBuf, File);
 impl Owed {
-    /// The PC answered, or nothing was launched: nothing is owed.
+    /// The PC answered, or nothing was launched: nothing is owed. Remove the file before
+    /// unlocking so another caller cannot acquire the lock on a settled debt file; unlock
+    /// explicitly so a child forked by another thread cannot keep the flock alive.
     pub(super) fn settle(self) {
-        let _ = fs::remove_file(&self.0);
+        self.settle_with(
+            |p| {
+                let _ = fs::remove_file(p);
+            },
+            |f| {
+                let _ = f.unlock();
+            },
+        );
+    }
+    fn settle_with(self, remove: impl FnOnce(&Path), unlock: impl FnOnce(&File)) {
+        remove(&self.0);
+        unlock(&self.1);
     }
 }
 /// Where a patch of the launch `nonce` goes when the directory of its `out` cannot take it (R88 (g)):
@@ -1858,6 +1894,15 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
     collect_for(s, &stages, &target_key)
 }
 pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str) -> Collected {
+    collect_for_with(s, stages, target_key, Owed::settle)
+}
+fn collect_for_with(
+    s: &mut impl System,
+    stages: &Stages,
+    target_key: &str,
+    settle: impl FnOnce(Owed),
+) -> Collected {
+    let mut settle = Some(settle);
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -1956,8 +2001,10 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 if disp.settle {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
-                        let _ = f.unlock();
-                        Owed(path, f).settle();
+                        match settle.take() {
+                            Some(settle) => settle(Owed(path, f)),
+                            None => Owed(path, f).settle(),
+                        }
                     }
                 } else {
                     owed_for_key |= key == target_key;
@@ -2825,5 +2872,118 @@ mod tests {
         assert!(!d_long.chars().any(char::is_control));
         assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
         assert!(d_long.starts_with("patch held at ..."));
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_collect_settles_file_before_unlock() {
+        struct GoneStub(String);
+        impl System for GoneStub {
+            fn call(
+                &mut self,
+                program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "systemctl");
+                assert_eq!(args.first().map(String::as_str), Some("is-active"));
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"inactive\n".to_vec(),
+                    stdout: b"inactive\n".to_vec(),
+                })
+            }
+            fn call_limit(
+                &mut self,
+                _program: &str,
+                _args: &[String],
+                _input: &Value,
+                _ms: u64,
+                _out_limit: u64,
+            ) -> crate::host::Answer {
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"none\n".to_vec(),
+                    stdout: b"none\n".to_vec(),
+                })
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                _cwd: &str,
+                _files: [File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                unreachable!()
+            }
+            fn units(&self) -> bool {
+                true
+            }
+            fn policy_file(&self) -> Option<PathBuf> {
+                None
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                vec![("AP_EGRESS_LOG".into(), self.0.clone())]
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ap-owed-order-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        let patches = dir.join("pc-patches");
+        fs::create_dir_all(&patches).unwrap();
+        let debt = patches.join("n1.json");
+        let stages = Stages {
+            ssh: "u@h".into(),
+            work: "/w".into(),
+        };
+        let key = "0123456789abcdef";
+        let out = dir.join("out.md");
+        let text = json!({
+            "out": out,
+            "unit": "u1.scope",
+            "nonce": "n1",
+            "key": key,
+            "ssh": stages.ssh,
+            "work": stages.work,
+        });
+        fs::write(&debt, text.to_string()).unwrap();
+        let probe = File::open(&debt).unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut stub = GoneStub(dir.join("egress.jsonl").display().to_string());
+        let collected = collect_for_with(&mut stub, &stages, key, |owed| {
+            let err = probe
+                .try_lock()
+                .expect_err("collect_for must still hold lock when calling Owed::settle");
+            assert!(matches!(err, std::fs::TryLockError::WouldBlock), "{err:?}");
+            owed.settle_with(
+                |p| {
+                    let err = probe
+                        .try_lock()
+                        .expect_err("lock must stay held until debt file is removed");
+                    assert!(matches!(err, std::fs::TryLockError::WouldBlock), "{err:?}");
+                    order.borrow_mut().push("remove");
+                    fs::remove_file(p).unwrap();
+                },
+                |f| {
+                    assert!(
+                        !debt.exists(),
+                        "debt file must be removed before lock is released"
+                    );
+                    order.borrow_mut().push("unlock");
+                    f.unlock().unwrap();
+                },
+            );
+        });
+        assert!(!collected.owed);
+        assert_eq!(*order.borrow(), vec!["remove", "unlock"]);
+        assert!(!debt.exists());
+        probe
+            .try_lock()
+            .expect("lock must be released after settle");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
