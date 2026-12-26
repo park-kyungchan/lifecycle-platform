@@ -6755,6 +6755,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     h.finish();
 }
 
+// spec: specs/ap/review.md#R20
 #[test]
 fn author_run_join_selection_and_retries() {
     fn search_units(units: Vec<Value>) -> Step {
@@ -7034,7 +7035,7 @@ fn author_run_join_selection_and_retries() {
     assert_eq!(v["author_run_search"]["found"], "r-impl-1");
     s.finish();
 
-    // 9. More than one page starts without author_run.
+    // 9. More than one page starts without author_run, why too_many.
     let mut multi = search_author_runs(trace, vec![r_impl.clone()]);
     multi.bytes = serde_json::to_vec(&json!({
         "status": "ok",
@@ -7053,7 +7054,7 @@ fn author_run_join_selection_and_retries() {
     assert_eq!(code, 0);
     assert_eq!(
         v["author_run_search"],
-        json!({"found": null, "matched": 0, "why": "none"})
+        json!({"found": null, "matched": 0, "why": "too_many"})
     );
     s.finish();
 
@@ -7078,7 +7079,8 @@ fn author_run_join_selection_and_retries() {
     );
     s.finish();
 
-    // 11. request_id_reused on apply after lookup: retries once without author_run, why reused.
+    // 11. request_id_reused on apply after lookup: reads derived review once more within apply
+    //     bound (30 s) and retries once with the author_run it holds (none), why reused.
     let mut reused = start_apply_with(json!({"author_run": id_of("run", "r-impl-1")}));
     reused.success = false;
     reused.bytes =
@@ -7090,6 +7092,7 @@ fn author_run_join_selection_and_retries() {
         missing_derived_review(),
         search_author_runs(trace, vec![r_impl]),
         reused,
+        get_of("review", &dkey, json!({"status": "running"})),
         start_apply(),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -7099,8 +7102,196 @@ fn author_run_join_selection_and_retries() {
         json!({"found": null, "matched": 1, "why": "reused"})
     );
     s.finish();
+
+    // 12. Unknown fork state (isCrossRepository absent or null): skips run search, why none.
+    for cross in [None, Some(Value::Null)] {
+        let mut pr_body = json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":"feat/join"});
+        if let Some(c) = cross {
+            pr_body["isCrossRepository"] = c;
+        }
+        let pr_unknown = step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            pr_body,
+        );
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_unknown,
+            missing_derived_review(),
+            start_apply(),
+        ]);
+        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            v["author_run_search"],
+            json!({"found": null, "matched": 0, "why": "none"})
+        );
+        s.finish();
+    }
+
+    // 13. A run that started 15 days before wall clock (2026-11-14T09:30:00Z) is ignored.
+    let r_old = run_obj(
+        "r-old-15d",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-10-30T09:30:00Z",
+        Some("2026-10-30T09:40:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_old]),
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 14. Recovery on request_id_reused when first get timed out and first call recorded a run.
+    struct TimeoutFirstGet {
+        inner: Script,
+        timed_out: bool,
+    }
+    impl System for TimeoutFirstGet {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if !self.timed_out && program == "ont" && argv == ["get"] {
+                self.timed_out = true;
+                assert!(ms > 0 && ms <= 5_000, "expected <= 5000ms bound, got {ms}");
+                return Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let reused_plain = || {
+        let mut st = start_apply();
+        st.success = false;
+        st.bytes =
+            serde_json::to_vec(&json!({"status": "refused", "code": "request_id_reused"})).unwrap();
+        st
+    };
+    let mut s = TimeoutFirstGet {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, "feat/join"),
+            search_units(vec![]),
+            reused_plain(),
+            get_of(
+                "review",
+                &dkey,
+                json!({"status": "running", "author_run": id_of("run", "r-impl-1")}),
+            ),
+            replay_of(start_apply_with(
+                json!({"author_run": id_of("run", "r-impl-1")}),
+            )),
+            get("review", json!({"status": "running"})),
+        ]),
+        timed_out: false,
+    };
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 0, "why": "reused"})
+    );
+    s.inner.finish();
+
+    // 15. Same recovery when first get is refused and first call recorded a run.
+    let refused_get = || {
+        let mut st = get_of("review", &dkey, json!({"status": "running"}));
+        st.ms = Some(5_000);
+        st.success = false;
+        st.bytes = serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+        st
+    };
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        refused_get(),
+        reused_plain(),
+        get_of(
+            "review",
+            &dkey,
+            json!({"status": "running", "author_run": id_of("run", "r-impl-1")}),
+        ),
+        replay_of(start_apply_with(
+            json!({"author_run": id_of("run", "r-impl-1")}),
+        )),
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 0, "why": "reused"})
+    );
+    s.finish();
+
+    // 16. Same recovery when first get timed out and first call recorded no author_run.
+    let mut s = TimeoutFirstGet {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, "feat/join"),
+            search_units(vec![]),
+            reused_plain(),
+            get_of("review", &dkey, json!({"status": "running"})),
+            replay_of(start_apply()),
+            get("review", json!({"status": "running"})),
+        ]),
+        timed_out: false,
+    };
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "reused"})
+    );
+    s.inner.finish();
+
+    // 17. If the second get on request_id_reused also fails, the refusal stands.
+    let mut refused_retry_get = get_of("review", &dkey, json!({"status": "running"}));
+    refused_retry_get.success = false;
+    refused_retry_get.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        refused_get(),
+        reused_plain(),
+        refused_retry_get,
+    ]);
+    let e = execute(&mut s, "start", &start_request()).unwrap_err();
+    assert_eq!(e.code, "store_refused");
+    s.finish();
 }
 
+// spec: specs/ap/review.md#R20
 #[test]
 fn author_run_join_timeout_on_silent_store() {
     use std::time::{Duration, Instant};

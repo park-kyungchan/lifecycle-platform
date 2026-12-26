@@ -351,6 +351,9 @@ impl FakeOnt {
             }
             let kind = input["object_type"].as_str().unwrap_or_default();
             if kind == "intent" {
+                assert_eq!(input["select"], json!(["directory"]), "{input}");
+                assert!(input.get("where").is_none(), "{input}");
+                assert_eq!(input["limit"], json!(ap::store::BULK_PAGE), "{input}");
                 let objects: Vec<Value> = self
                     .objects
                     .iter()

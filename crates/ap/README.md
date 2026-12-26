@@ -88,7 +88,8 @@ With a pull request, it checks that the request is open at exactly `head`.
 Each optional run must exist, belong to the task and occur once. It applies
 `start_review` with a stable request id based on task key, kind, head and prompt
 hash, returning `status: started`, `outcome: applied`, the complete `review` id
-and `prompt_sha256`. Optional integer `attempt` (2 to 99) appends a newline and
+and `prompt_sha256` (plus `author_run_search` `{"found","matched","why"}` on a
+pull-request start, `specs/ap/review.md` R20). Optional integer `attempt` (2 to 99) appends a newline and
 that number to the digest input; omit it for the first attempt. A repeated request
 reads the review and returns `outcome: already_applied` only while it is running.
 A closed review is refused with `review_already_closed`; retry with a new `attempt`.
