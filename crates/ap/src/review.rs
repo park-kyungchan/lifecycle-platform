@@ -1462,7 +1462,12 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         request.clone(),
         parameters.clone(),
     ) {
-        Err(f) if author_run_search.is_some() && refused_only(&f, "request_id_reused") => {
+        Err(f)
+            if author_run_search
+                .as_ref()
+                .is_some_and(|search| search.why != Some("caller"))
+                && refused_only(&f, "request_id_reused") =>
+        {
             let Ok(Some(existing)) = read_derived_review(s, r, &request, APPLY_ONT_MS) else {
                 return Err(f);
             };

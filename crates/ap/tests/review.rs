@@ -7289,6 +7289,82 @@ fn author_run_join_selection_and_retries() {
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(e.code, "store_refused");
     s.finish();
+
+    // 18. Caller-supplied author_run on request_id_reused skips recovery and returns the refusal,
+    //     both when the first call recorded another run and when it recorded none.
+    struct CallerReusedStore {
+        inner: Script,
+        dkey: String,
+        recorded: Option<Value>,
+        gets: usize,
+        applies: usize,
+    }
+    impl System for CallerReusedStore {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "ont" && argv == ["get"] {
+                self.gets += 1;
+                let mut fields = json!({"status": "running"});
+                if let Some(ar) = &self.recorded {
+                    fields["author_run"] = ar.clone();
+                }
+                let st = get_of("review", &self.dkey, fields);
+                return Ok(Reply {
+                    success: st.success,
+                    exit: Some(0),
+                    stdout: st.bytes.clone(),
+                    bytes: st.bytes,
+                });
+            }
+            if program == "ont" && argv == ["action", "apply", "--client", "lead"] {
+                self.applies += 1;
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    for recorded in [Some(id_of("run", "r-impl-1")), None] {
+        let mut req_caller = start_request();
+        req_caller["author_run"] = id_of("run", "r-caller");
+        let mut reused_caller = start_apply_with(json!({"author_run": id_of("run", "r-caller")}));
+        reused_caller.success = false;
+        reused_caller.bytes =
+            serde_json::to_vec(&json!({"status": "refused", "code": "request_id_reused"})).unwrap();
+        let mut s = CallerReusedStore {
+            inner: Script::new(vec![
+                search_reviews(vec![]),
+                pr_branch(HEAD, "feat/join"),
+                search_units(vec![]),
+                reused_caller,
+            ]),
+            dkey: dkey.clone(),
+            recorded,
+            gets: 0,
+            applies: 0,
+        };
+        let e = execute(&mut s, "start", &req_caller).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            (
+                "store_refused",
+                "apply",
+                json!({"codes": ["request_id_reused"]})
+            )
+        );
+        assert_eq!(s.applies, 1, "caller value must apply exactly once");
+        assert_eq!(s.gets, 0, "caller value must not trigger recovery get");
+        s.inner.finish();
+    }
 }
 
 // spec: specs/ap/review.md#R20
