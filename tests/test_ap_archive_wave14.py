@@ -69,6 +69,7 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "record_not_uploaded",
     "record_not_verified",
     "restore_mismatch",
+    "state_write_failed",
     "unknown_record",
     "upload_only_class",
     "usage",
