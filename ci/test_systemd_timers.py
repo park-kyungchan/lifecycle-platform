@@ -270,16 +270,21 @@ def validate_systemd_timers(
         )
 
 
-# Services allowed to run in night.slice outside the [15:00Z, 21:00Z] nightly window:
+# Services allowed to run in night.slice outside the [15:00Z, 21:00Z] nightly window,
+# mapped to the exact OnCalendar= tuple each must declare and nothing else:
 # ap-measure-sessions runs every four hours, day and night, under night.slice's idle weight and 50 % cap.
-NIGHT_SLICE_ALL_DAY = frozenset(("ap-measure-sessions",))
+NIGHT_SLICE_EXACT_CALENDARS: dict[str, tuple[str, ...]] = {
+    "ap-measure-sessions": ("*-*-* 02/4:52:10 UTC",),
+}
 
 
 def validate_night_slice_units(
     deploy_dir: Path,
-    all_day: frozenset[str] = NIGHT_SLICE_ALL_DAY,
+    exact_calendars: dict[str, tuple[str, ...]] | None = None,
 ) -> list[str]:
-    """Every service in night.slice carries no CPUQuota= of its own and (unless in all_day) starts in [15:00Z, 21:00Z]."""
+    """Every service in night.slice carries no CPUQuota= of its own and starts in [15:00Z, 21:00Z] (or matches its exact exception)."""
+    if exact_calendars is None:
+        exact_calendars = NIGHT_SLICE_EXACT_CALENDARS
     night_services: list[str] = []
     window_start = 15 * 3600
     window_end = 21 * 3600
@@ -302,7 +307,12 @@ def validate_night_slice_units(
         cals = [v for k, v in t_sections.get("Timer", []) if k == "OnCalendar"]
         if not cals:
             raise AssertionError(f"{tf.name}: service in night.slice requires an OnCalendar= trigger")
-        if sf.stem in all_day:
+        if sf.stem in exact_calendars:
+            expected = list(exact_calendars[sf.stem])
+            if cals != expected:
+                raise AssertionError(
+                    f"{tf.name}: night.slice exception requires exact OnCalendar= {expected!r}, got {cals!r}"
+                )
             continue
         for cal in cals:
             m = re.fullmatch(r"\*-\*-\*\s+(\d{2}):(\d{2}):(\d{2})\s+UTC", cal)
@@ -433,6 +443,51 @@ class SystemdTimersInvariantTest(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(AssertionError, "between 15:00Z and 21:00Z"):
+                validate_night_slice_units(d)
+
+    def test_night_slice_exception_is_exact_and_single_unit(self) -> None:
+        for cal_block in (
+            "OnCalendar=*-*-* 03/4:52:10 UTC\n",
+            "OnCalendar=*-*-* 16:00:00 UTC\n",
+            "OnCalendar=*-*-* 02/4:52:10 UTC\nOnCalendar=*-*-* 16:00:00 UTC\n",
+        ):
+            with self.subTest(cal_block=cal_block), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "ap-measure-sessions.service").write_text(
+                    "[Unit]\nDescription=measure\n[Service]\nSlice=night.slice\n",
+                    encoding="utf-8",
+                )
+                (d / "ap-measure-sessions.timer").write_text(
+                    f"[Unit]\nDescription=measure\n[Timer]\n{cal_block}",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(AssertionError, "requires exact OnCalendar="):
+                    validate_night_slice_units(d)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "ap-measure-sessions.service").write_text(
+                "[Unit]\nDescription=measure\n[Service]\nSlice=night.slice\nCPUQuota=50%\n",
+                encoding="utf-8",
+            )
+            (d / "ap-measure-sessions.timer").write_text(
+                "[Unit]\nDescription=measure\n[Timer]\nOnCalendar=*-*-* 02/4:52:10 UTC\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "must not carry CPUQuota="):
+                validate_night_slice_units(d)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "ap-second-job.service").write_text(
+                "[Unit]\nDescription=second\n[Service]\nSlice=night.slice\n",
+                encoding="utf-8",
+            )
+            (d / "ap-second-job.timer").write_text(
+                "[Unit]\nDescription=second\n[Timer]\nOnCalendar=*-*-* 02/4:52:10 UTC\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "unexpected OnCalendar= format"):
                 validate_night_slice_units(d)
 
     def test_retired_api_batch_units_absent_from_deploy(self) -> None:

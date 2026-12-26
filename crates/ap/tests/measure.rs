@@ -4635,7 +4635,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     assert_eq!(steps, ["ExecStart=/usr/local/bin/ap measure sessions"]);
     for l in [
         "Type=oneshot",
-        "TimeoutStartSec=5400",
+        "TimeoutStartSec=1800",
         "Slice=night.slice",
         "Nice=10",
         "MemoryMax=2600M",

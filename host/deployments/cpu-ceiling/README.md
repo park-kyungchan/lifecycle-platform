@@ -38,7 +38,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 - `night.slice` keeps `CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G`: it holds the four nightly
   heavy jobs (`ap-disk-series.service`, `ap-pg-dump.service`, `ap-storage-check.service`, `ap-live-copy.service`), which
   run from 15Z to 21Z (midnight to six in Korea), and `ap-measure-sessions.service`, the one job that runs every four
-  hours, day and night (`MemoryMax=2600M` so it alone cannot fill the slice's 3G, `TimeoutStartSec=5400`, no
+  hours, day and night (`MemoryMax=2600M` so it alone cannot fill the slice's 3G, `TimeoutStartSec=1800`, no
   `CPUQuota=` of its own). Its weight gives way to every other slice. `user-0.slice`, `lanes.slice`, `agents.slice`
   and the usual use of `system.slice` stay at 180 per cent; the sum with `night.slice` (310 % with `system.slice` at
   100 %) is over that, kept down by the hour for the four nightly jobs and by `CPUWeight=idle` for the sessions pass.
