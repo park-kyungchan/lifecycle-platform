@@ -6,8 +6,10 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -116,6 +118,138 @@ def roster_terms(path: Path) -> set[str]:
             if isinstance(v, str) and len(v) >= 2:
                 out.add(v)
     return out
+
+
+def _pg_msg(tag: bytes, body: bytes) -> bytes:
+    return tag + struct.pack("!i", len(body) + 4) + body
+
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class FakePgUnixServer:
+    """Minimal PostgreSQL v3 Unix-socket server for peer-auth tests."""
+
+    def __init__(
+        self,
+        sock_dir: Path,
+        port: int,
+        *,
+        rows: list[tuple[str, str]] = (),
+        error_code: str | None = None,
+        cut_after_rows: int | None = None,
+        on_query=None,
+    ) -> None:
+        self.sock_dir = sock_dir
+        self.port = port
+        self.sock_path = sock_dir / f".s.PGSQL.{port}"
+        self.rows = list(rows)
+        self.error_code = error_code
+        self.cut_after_rows = cut_after_rows
+        self.on_query = on_query
+        self.queries: list[str] = []
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(self.sock_path))
+        self._srv.listen(4)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> FakePgUnixServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._srv.close()
+        self.sock_path.unlink(missing_ok=True)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    self._handle(conn)
+                except (OSError, EOFError, struct.error):
+                    pass
+
+    def _handle(self, conn: socket.socket) -> None:
+        (length,) = struct.unpack("!i", _recv_exact(conn, 4))
+        _recv_exact(conn, length - 4)
+        conn.sendall(_pg_msg(b"R", struct.pack("!i", 0)))
+        conn.sendall(_pg_msg(b"Z", b"I"))
+        while True:
+            tag = _recv_exact(conn, 1)
+            (qlen,) = struct.unpack("!i", _recv_exact(conn, 4))
+            body = _recv_exact(conn, qlen - 4)
+            if tag == b"X":
+                return
+            if tag == b"Q":
+                sql = body.rstrip(b"\0").decode("utf-8", "replace")
+                self.queries.append(sql)
+                if self.on_query is not None:
+                    self.on_query(sql)
+                if self.error_code is not None:
+                    err = (
+                        b"SERROR\0C"
+                        + self.error_code.encode("ascii")
+                        + b"\0Msecret-row-must-not-leak\0\0"
+                    )
+                    conn.sendall(_pg_msg(b"E", err))
+                    conn.sendall(_pg_msg(b"Z", b"I"))
+                    continue
+                for idx, row in enumerate(self.rows):
+                    if self.cut_after_rows is not None and idx >= self.cut_after_rows:
+                        return
+                    payload = bytearray(struct.pack("!h", len(row)))
+                    for val in row:
+                        if val is None:
+                            payload.extend(struct.pack("!i", -1))
+                        else:
+                            enc = val.encode("utf-8")
+                            payload.extend(struct.pack("!i", len(enc)))
+                            payload.extend(enc)
+                    conn.sendall(_pg_msg(b"D", bytes(payload)))
+                if self.cut_after_rows is not None and len(self.rows) >= self.cut_after_rows:
+                    return
+                conn.sendall(_pg_msg(b"C", b"SELECT 1\0"))
+                conn.sendall(_pg_msg(b"Z", b"I"))
+
+
+def make_pg_marker(
+    sock_dir: Path,
+    port: int = 5432,
+    *,
+    domains: list[dict[str, str]] | None = None,
+) -> bytes:
+    return json.dumps(
+        {
+            "backend": "postgresql",
+            "socket_dir": str(sock_dir),
+            "port": port,
+            "database": "academy",
+            "user": "academy_engine",
+            "domains": (
+                [{"name": "academy_memory", "pg_schema": "academy_memory"}]
+                if domains is None
+                else domains
+            ),
+        }
+    ).encode("utf-8")
 
 
 class PupilTermsTest(unittest.TestCase):
@@ -606,22 +740,28 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         self.assertEqual(r.returncode, 0, r.stderr)
         marker.unlink()
 
+        # Valid postgresql marker whose socket does not exist reports store_unreadable.
+        marker.write_bytes(
+            json.dumps(
+                {
+                    "backend": "postgresql",
+                    "socket_dir": "/run/ap-pg/socket",
+                    "port": 5432,
+                    "database": "academy",
+                    "user": "academy_engine",
+                    "domains": [
+                        {"name": "academy_memory", "pg_schema": "academy_memory"}
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1, "postgresql")
+        self.assertIn("store_unreadable", r.stderr, "postgresql")
+        self.assertEqual(self.target.read_bytes(), original, "postgresql")
+        marker.unlink()
+
         bad_markers: list[tuple[str, bytes]] = [
-            (
-                "postgresql",
-                json.dumps(
-                    {
-                        "backend": "postgresql",
-                        "socket_dir": "/run/ap-pg/socket",
-                        "port": 5432,
-                        "database": "academy",
-                        "user": "academy_engine",
-                        "domains": [
-                            {"name": "academy_memory", "pg_schema": "academy_memory"}
-                        ],
-                    }
-                ).encode("utf-8"),
-            ),
             ("other_backend", b'{"backend":"mysql"}'),
             ("broken_json", b"{not json"),
             ("empty_file", b""),
@@ -752,7 +892,7 @@ class ConnProxy:
         self._conn.close()
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write('{{"backend":"postgresql"}}')
-mod.sqlite3.connect = lambda *a, **kw: ConnProxy(real_connect(*a, **kw))
+sqlite3.connect = lambda *a, **kw: ConnProxy(real_connect(*a, **kw))
 sys.argv = [
     {str(SCRIPT)!r},
     "--academy-db", {str(new_student_db)!r},
@@ -1148,6 +1288,260 @@ mod.main()
             shutil.rmtree(self.platforms / name)
         res_ok = self.run_script(second_names=second_src)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+    def test_pg_reads_only_pg_ignores_stale_sqlite_and_handles_faults(self) -> None:
+        # Stale SQLite file holds a different pupil than PostgreSQL.
+        make_store(
+            self.db,
+            heads=[
+                (
+                    "student",
+                    "stale-sqlite-01",
+                    {
+                        "name": "Stale Sqlite Pupil",
+                        "slug": "stale-sqlite-01",
+                        "student_id": "SQ1111",
+                    },
+                )
+            ],
+        )
+        pg_rows = [
+            (
+                "pg-only-01",
+                json.dumps(
+                    {
+                        "name": {"kind": "text", "value": "Postgres Only Pupil"},
+                        "slug": {"kind": "text", "value": "pg-only-01"},
+                        "student_id": {"kind": "text", "value": "PG9901"},
+                    }
+                ),
+            ),
+            (
+                "pg-only-01",
+                json.dumps(
+                    {
+                        "name": "Postgres Only Pupil",
+                        "slug": "pg-only-01",
+                        "student_id": "PG9901",
+                    }
+                ),
+            ),
+            (
+                "pg-retracted-02",
+                json.dumps(
+                    {
+                        "name": "Retracted Pg Pupil",
+                        "slug": "pg-retracted-02",
+                        "student_id": "PG9902",
+                    }
+                ),
+            ),
+        ]
+        sock_dir = Path(tempfile.mkdtemp(prefix="pgs."))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        marker = self.db.parent / "backend.json"
+        marker.write_bytes(make_pg_marker(sock_dir, 5432))
+
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows) as srv:
+            res = self.run_script()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(srv.queries), 1)
+            self.assertIn('"academy_memory"."history"', srv.queries[0])
+            self.assertIn('"academy_memory"."heads"', srv.queries[0])
+            self.assertNotIn("retracted", srv.queries[0].lower())
+
+        summary = json.loads(res.stdout)
+        self.assertEqual(summary["pupils"], 2)
+        terms = roster_terms(self.target)
+        self.assertIn("Postgres Only Pupil", terms)
+        self.assertIn("Retracted Pg Pupil", terms)
+        self.assertIn("PG9901", terms)
+        self.assertNotIn("Stale Sqlite Pupil", terms)
+        self.assertNotIn("stale-sqlite-01", terms)
+        self.assertNotIn("SQ1111", terms)
+        for leak in ("Postgres Only Pupil", "Retracted Pg Pupil", "PG9901", "PG9902"):
+            self.assertNotIn(leak, res.stdout + res.stderr)
+
+        # Also works when the stale SQLite file is absent.
+        self.db.unlink()
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows):
+            res_no_sqlite = self.run_script()
+            self.assertEqual(res_no_sqlite.returncode, 0, res_no_sqlite.stderr)
+            self.assertFalse(json.loads(res_no_sqlite.stdout)["written"])
+
+        original = self.target.read_bytes()
+
+        # No server listening.
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_unreadable", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+
+        # Server returns ErrorResponse.
+        with FakePgUnixServer(sock_dir, 5432, error_code="42P01"):
+            r = self.run_script()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("store_unreadable", r.stderr)
+            self.assertNotIn("secret-row-must-not-leak", r.stdout + r.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+
+        # Connection cut in the middle of rows.
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows, cut_after_rows=1):
+            r = self.run_script()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("store_unreadable", r.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+
+        # Marker without the domain.
+        marker.write_bytes(
+            make_pg_marker(
+                sock_dir, 5432, domains=[{"name": "other_domain", "pg_schema": "other_domain"}]
+            )
+        )
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows):
+            r = self.run_script()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("store_unreadable", r.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+
+        # Invalid row form (non-JSON fields).
+        marker.write_bytes(make_pg_marker(sock_dir, 5432))
+        with FakePgUnixServer(sock_dir, 5432, rows=[("bad-key", "{not-json")]):
+            r = self.run_script()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("store_unreadable", r.stderr)
+            self.assertNotIn("bad-key", r.stdout + r.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+
+        # Marker changes while PG rows are read -> store_moved.
+        def flip_marker(_sql: str) -> None:
+            marker.write_text('{"backend":"sqlite"}', encoding="utf-8")
+
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows, on_query=flip_marker):
+            r = self.run_script()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("store_moved", r.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+
+    def test_check_store_flag_modes_and_help(self) -> None:
+        help_res = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("--check-store", help_res.stdout)
+
+        # SQLite with duplicate key across heads and history -> counts distinct keys.
+        make_store(
+            self.db,
+            heads=[
+                ("student", "alpha-01", {"name": "Alpha Secret", "student_id": "AL1001"}),
+                ("student", "beta-02", {"name": "Beta Secret", "student_id": "BE1002"}),
+            ],
+            history=[
+                ("student", "alpha-01", {"name": "Alpha Old", "student_id": "AL1001"}),
+            ],
+        )
+        absent_target = self.tmp / "no-write-dir" / "roster.json"
+        r_lite = subprocess.run(
+            [
+                "python3",
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--check-store",
+                "--academy-db",
+                str(self.db),
+                "--target",
+                str(absent_target),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_lite.returncode, 0, r_lite.stderr)
+        self.assertEqual(len(r_lite.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(r_lite.stdout), {"ok": True, "store": "sqlite", "pupils": 2}
+        )
+        self.assertFalse(absent_target.parent.exists())
+        for leak in ("Alpha Secret", "Beta Secret", "alpha-01", "beta-02", "AL1001"):
+            self.assertNotIn(leak, r_lite.stdout + r_lite.stderr)
+
+        # PostgreSQL
+        sock_dir = Path(tempfile.mkdtemp(prefix="pgc."))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        marker = self.db.parent / "backend.json"
+        marker.write_bytes(make_pg_marker(sock_dir, 5432))
+        pg_rows = [
+            ("pg-1", json.dumps({"name": "Gamma Secret", "student_id": "GM1003"})),
+            ("pg-1", json.dumps({"name": "Gamma Old", "student_id": "GM1003"})),
+            ("pg-2", json.dumps({"name": "Delta Secret", "student_id": "DL1004"})),
+        ]
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows):
+            r_pg = subprocess.run(
+                [
+                    "python3",
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--check-store",
+                    "--academy-db",
+                    str(self.db),
+                    "--target",
+                    str(absent_target),
+                ],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(r_pg.returncode, 0, r_pg.stderr)
+        self.assertEqual(len(r_pg.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(r_pg.stdout), {"ok": True, "store": "postgresql", "pupils": 2}
+        )
+        self.assertFalse(absent_target.parent.exists())
+        for leak in ("Gamma Secret", "Delta Secret", "pg-1", "pg-2", "GM1003"):
+            self.assertNotIn(leak, r_pg.stdout + r_pg.stderr)
+
+        # Faults: store_unreadable, store_empty, store_moved.
+        r_unavail = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(self.db)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_unavail.returncode, 1)
+        self.assertEqual(len(r_unavail.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(r_unavail.stdout),
+            {"ok": False, "error": {"code": "store_unreadable"}},
+        )
+
+        with FakePgUnixServer(sock_dir, 5432, rows=[]):
+            r_empty = subprocess.run(
+                ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(self.db)],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(r_empty.returncode, 1)
+        self.assertEqual(len(r_empty.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(r_empty.stdout),
+            {"ok": False, "error": {"code": "store_empty"}},
+        )
+
+        marker.write_text("{invalid", encoding="utf-8")
+        r_moved = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(self.db)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_moved.returncode, 1)
+        self.assertEqual(len(r_moved.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(r_moved.stdout),
+            {"ok": False, "error": {"code": "store_moved"}},
+        )
+        self.assertFalse(absent_target.parent.exists())
 
 
 if __name__ == "__main__":
