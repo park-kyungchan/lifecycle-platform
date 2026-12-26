@@ -188,12 +188,6 @@ def norm_repository(v: object) -> str | None:
     parts = v.split("/")
     return v if len(parts) == 2 and valid_key(parts[0]) and valid_key(parts[1]) else None
 
-def norm_verdict(v: object) -> str | None:
-    return v if isinstance(v, str) and v in VALID_VERDICTS else None
-
-def norm_install_outcome(v: object) -> str | None:
-    return v if isinstance(v, str) and v in INSTALL_OUTCOMES else None
-
 def valid_unit(v: object) -> bool:
     return isinstance(v, str) and bool(UNIT_RE.fullmatch(v)) and not HEX40_ANY_RE.search(v)
 
@@ -218,8 +212,8 @@ def norm_param(scope: str, pn: str, val: object) -> object | None:
     if pn == "repository": return norm_repository(short)
     if pn == "class": return short if isinstance(short, str) and short in QUESTION_CLASSES else None
     if pn == "to": return short if isinstance(short, str) and short in QUESTION_TARGETS else None
-    if pn == "verdict": return norm_verdict(short)
-    if pn == "outcome": return norm_install_outcome(short) if scope == "close_install" else norm_outcome(short)
+    if pn == "verdict": return short if isinstance(short, str) and short in VALID_VERDICTS else None
+    if pn == "outcome": return (short if isinstance(short, str) and short in INSTALL_OUTCOMES else None) if scope == "close_install" else norm_outcome(short)
     return norm_key(short)
 
 def norm_kept_params(scope: str, raw_p: object, allowed: tuple[str, ...], *, check_subject_type: bool = False) -> dict[str, object]:
@@ -289,50 +283,46 @@ def name_refused(rows: list) -> list:
         out.append(r)
     return out
 
-def ont_call(subcmd: str, req: dict) -> dict | None:
+def ont_json(subcmd: str, req: dict) -> tuple[int | None, dict | None]:
     rc, out = run_cmd(["ont", subcmd], json.dumps(req, separators=(",", ":")).encode("utf-8"))
-    if rc != 0 or not out: return None
+    if not out: return rc, None
     try: data = json.loads(out.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError): return None
-    res = data.get("result") if isinstance(data, dict) else None
-    return res if isinstance(res, dict) else None
+    except (UnicodeDecodeError, ValueError): return rc, None
+    return rc, data if isinstance(data, dict) else None
+
+def ont_call(subcmd: str, req: dict) -> dict | None:
+    rc, data = ont_json(subcmd, req)
+    return res if rc == 0 and data and isinstance(res := data.get("result"), dict) else None
 
 def ont_get(req: dict) -> tuple[str, dict | None]:
     # R6: distinguish refusal "unavailable" (exit 2) from all other failures
-    rc, out = run_cmd(["ont", "get"], json.dumps(req, separators=(",", ":")).encode("utf-8"))
-    if not out: return "error", None
-    try: data = json.loads(out.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError): return "error", None
-    if not isinstance(data, dict): return "error", None
-    if rc == 2 and data.get("status") == "refused" and data.get("code") == "unavailable":
-        return "unavailable", None
-    if rc == 0 and data.get("status") in (None, "ok") and isinstance(res := data.get("result"), dict):
-        return "ok", res
-    return "error", None
+    rc, data = ont_json("get", req)
+    if not data: return "error", None
+    if rc == 2 and data.get("status") == "refused" and data.get("code") == "unavailable": return "unavailable", None
+    return ("ok", res) if rc == 0 and data.get("status") in (None, "ok") and isinstance(res := data.get("result"), dict) else ("error", None)
 
-def ont_paginate(subcmd: str, base_req: dict, list_key: str, stop_empty: int = 0) -> list[dict] | None:
+def ont_paginate(subcmd: str, base_req: dict, list_key: str, stop_empty: int = 0) -> tuple[list[dict] | None, bool]:
     # R6: stop log at 1st empty page (2nd in a row for refused); page limit with continuation left is unread
-    items: list[dict] = []
-    cont: str | None = None
-    seen: set[str] = set()
-    streak = 0
+    items, cont, seen, streak, clean = [], None, set(), 0, True
     for _ in range(MAX_PAGES):
         req = {**base_req, "limit": 1000}
         if cont is not None: req["continuation"] = cont
         res = ont_call(subcmd, req)
         page = res.get(list_key) if res is not None else None
-        if not isinstance(page, list): return None
+        if not isinstance(page, list): return None, False
+        if subcmd == "log" and any(not (is_int(v := res.get(k, 0)) and v == 0) for k in ("withheld", "skipped")):
+            clean = False
         if not page and stop_empty:
             streak += 1
-            if streak >= stop_empty: return items
+            if streak >= stop_empty: return items, clean
         else:
             streak = 0
             items.extend(page)
         nxt = ne_str(res.get("continuation"))
-        if not nxt: return items
-        if nxt in seen: return None
+        if not nxt: return items, clean
+        if nxt in seen: return None, False
         seen.add(nxt); cont = nxt
-    return None
+    return None, False
 
 def filter_get(ot: str, fields: dict[str, object]) -> dict[str, object]:
     return norm_kept_params(ot, fields, GET_FIELDS.get(ot, ()))
@@ -371,10 +361,10 @@ def head_fields(obj: dict) -> tuple[str | None, dict[str, object]]:
 
 def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[bool, bool, dict | None, list[dict] | None]:
     closed_floor = max(read_at_dt - dt.timedelta(seconds=CLOSED_KEEP), win_from)
-    raw_i = ont_paginate("search", {"object_type": "intent", "where": {"in": ["status", sorted(ALL_STATUSES)]}, "select": ["status", "lead_session", "directory", "closed_at"]}, "objects")
-    raw_q = ont_paginate("search", {"object_type": "question", "where": {"eq": ["state", "open"]}, "select": ["to", "class", "intent", "asked_at", "due_at", "default_answer", "from"]}, "objects")
-    raw_h = ont_paginate("search", {"object_type": "hold", "where": {"eq": ["status", "active"]}, "select": ["subject"]}, "objects")
-    raw_f = ont_paginate("search", {"object_type": "finding", "where": {"in": ["state", ["open", "planned"]]}, "select": ["detector", "severity", "first_seen_at", "summary"]}, "objects")
+    raw_i, _ = ont_paginate("search", {"object_type": "intent", "where": {"in": ["status", sorted(ALL_STATUSES)]}, "select": ["status", "lead_session", "directory", "closed_at"]}, "objects")
+    raw_q, _ = ont_paginate("search", {"object_type": "question", "where": {"eq": ["state", "open"]}, "select": ["to", "class", "intent", "asked_at", "due_at", "default_answer", "from"]}, "objects")
+    raw_h, _ = ont_paginate("search", {"object_type": "hold", "where": {"eq": ["status", "active"]}, "select": ["subject"]}, "objects")
+    raw_f, _ = ont_paginate("search", {"object_type": "finding", "where": {"in": ["state", ["open", "planned"]]}, "select": ["detector", "severity", "first_seen_at", "summary"]}, "objects")
 
     heads_ok = raw_i is not None and raw_q is not None and raw_h is not None
     heads_data = None
@@ -551,9 +541,9 @@ def resolve_specs(rows: list[dict], commits: dict[str, str], known: set[str], ca
             rp = norm_repo(f.get("repository")) if f else None
         co = root_path(f"{PLATFORMS_PREFIX}/{rp}") if rp and valid_key(rp) else ""
         if not co or not os.path.isdir(co): rem[mk] = c; continue
-        rc, out = run_cmd(["git", "-C", co, "diff", "--name-only", f"{c}^1", c])
+        rc, out = run_cmd(["git", "-C", co, "diff", "--name-only", "-z", f"{c}^1", c])
         if rc != 0: rem[mk] = c; continue
-        if any(ln.startswith("specs/") for ln in out.decode("utf-8", errors="replace").splitlines()): updated.add(mk)
+        if any(ln.startswith(b"specs/") for ln in out.split(b"\0") if ln): updated.add(mk)
     return sorted(updated), rem, updated, dirty, get_ok
 
 def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[str, bool], dict]:
@@ -700,9 +690,9 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     # R6: ask ont log since newest kept at - 300 s (or window start on first time)
     kept_dts = [d for r in kept if (d := parse_ts(r["at"])) is not None]
     since = fmt_ts(max(win_from, max(kept_dts) - dt.timedelta(seconds=LOG_OVERLAP)) if kept_dts else win_from)
-    raw_app = ont_paginate("log", {"since": since, "parameters": True}, "rows", stop_empty=1)
-    raw_ref = ont_paginate("log", {"since": since, "parameters": True, "outcome": "refused"}, "rows", stop_empty=2)
-    log_read_ok, log_rows_ok = raw_app is not None and raw_ref is not None, True
+    raw_app, app_clean = ont_paginate("log", {"since": since, "parameters": True}, "rows", stop_empty=1)
+    raw_ref, ref_clean = ont_paginate("log", {"since": since, "parameters": True, "outcome": "refused"}, "rows", stop_empty=2)
+    log_read_ok, log_rows_ok = raw_app is not None and raw_ref is not None, app_clean and ref_clean
     seen = {(r["id"], r["at"]) for r in kept}
     if log_read_ok:
         for rr in name_refused(raw_app) + name_refused(raw_ref):
@@ -757,8 +747,8 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     files_ok, files_list, rounds_list = collect_files_and_rounds(intents, win_from, read_at_dt)
     specs_list, rem_commits, upd_specs, spec_dirty, spec_get_ok = resolve_specs(kept, commits, known_specs, get_cache, keep_unseen=not log_read_ok)
     if cache_dirty or spec_dirty: save_state(state_dir, "get_cache.json", get_cache)
-    save_state(state_dir, "merged_commits.json", rem_commits)
     save_state(state_dir, "specs.json", sorted(upd_specs))
+    save_state(state_dir, "merged_commits.json", rem_commits)
 
     h_ok, host_data = collect_host(win_from, read_at_dt)
     store_log_ok = log_read_ok and log_rows_ok and get_ok and spec_get_ok
@@ -801,7 +791,8 @@ def project_inputs(inputs: dict) -> dict:
 
     # R9, R10, R13, R23: single pass collecting relationships + direct proofs/events
     req_said: dict[str, tuple[str, dt.datetime]] = {}
-    req_excl: set[str] = set()
+    req_sup: set[str] = set()
+    req_aside: set[str] = set()
     req_prev: dict[str, str] = {}
     req_route: dict[str, str | None] = {}
     req_orig: dict[str, str] = {}
@@ -840,20 +831,21 @@ def project_inputs(inputs: dict) -> dict:
         elif ty == "route_request":
             if (rk := ne_str(p.get("request"))):
                 if rk not in req_said and (sd := parse_ts(p.get("said_at"))): req_said[rk] = (fmt_ts(sd), sd)
-                req_route[rk] = ne_str(p.get("subject"))
+                req_aside.discard(rk); req_route[rk] = ne_str(p.get("subject"))
         elif ty == "supersede_request":
             if (rk := ne_str(p.get("request"))):
-                req_excl.add(rk)
+                req_sup.add(rk)
                 if (nrk := ne_str(ks.get("request"))) and nrk != rk: req_prev[nrk] = rk
         elif ty == "set_request_aside":
-            if (rk := ne_str(p.get("request"))): req_excl.add(rk)
+            if (rk := ne_str(p.get("request"))):
+                req_aside.add(rk); req_route.pop(rk, None); req_orig.pop(rk, None)
         elif ty in WRITE_ACTIONS:
             tik = ik or ne_str(ks.get("intent"))
             touch(tik); add_proof(tik, "intent", at, "intent_written"); push_ev(tik or rid, tik, "intent", "intent_written", at)
             if ty == "draft_intent" and tik:
                 opened.setdefault(tik, at)
                 if (og := ne_str(p.get("origin"))):
-                    req_orig[og] = tik
+                    req_aside.discard(og); req_orig[og] = tik
                     if og not in req_said and (sd := parse_ts(p.get("said_at"))): req_said[og] = (fmt_ts(sd), sd)
         elif ty in CLOSE_ACTIONS:
             t_cls += 1; tik = ik or ne_str(ks.get("intent"))
@@ -943,7 +935,7 @@ def project_inputs(inputs: dict) -> dict:
     # R9, R13: valid requests (supersede chain carries root said_at and falls back to replaced routing)
     valid_reqs = []
     for rk in sorted(set(req_said) | set(req_route) | set(req_orig) | set(req_prev)):
-        if rk in req_excl: continue
+        if rk in req_sup or rk in req_aside: continue
         cur, seen, ik, has_ik = rk, set(), None, False
         while cur not in seen:
             seen.add(cur)

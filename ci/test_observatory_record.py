@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -611,14 +612,15 @@ def _make_fake_git_script(state_dir: Path) -> str:
     return (
         "#!/bin/sh\n"
         f'printf \'{{"argv":[\' >> "{calls}"\n'
-        'sep=""; last=""\n'
+        'sep=""; last=""; has_z=0\n'
         'for a in "$@"; do\n'
         f'  printf \'%s"%s"\' "$sep" "$a" >> "{calls}"\n'
-        '  sep=","; last="$a"\n'
+        '  sep=","; last="$a"; [ "$a" = "-z" ] && has_z=1\n'
         'done\n'
         f'printf \']}}\\n\' >> "{calls}"\n'
         f'if [ -e "{fail}" ]; then echo "fake git failure" >&2; exit 128; fi\n'
         f'if [ -e "{cdir}/$last.fail" ]; then echo "missing commit" >&2; exit 128; fi\n'
+        f'if [ "$has_z" -eq 1 ] && [ -e "{cdir}/$last.z" ]; then cat "{cdir}/$last.z"; exit 0; fi\n'
         f'if [ -e "{cdir}/$last" ]; then cat "{cdir}/$last"; exit 0; fi\n'
         'exit 128\n'
     )
@@ -725,8 +727,8 @@ class ObservatoryTestBase(unittest.TestCase):
                     "result": {
                         "rows": page["rows"],
                         "continuation": page.get("continuation"),
-                        "withheld": 0,
-                        "skipped": 0,
+                        "withheld": page.get("withheld", 0),
+                        "skipped": page.get("skipped", 0),
                         "scan_limited": False,
                     },
                 }
@@ -792,7 +794,13 @@ class ObservatoryTestBase(unittest.TestCase):
                 (cdir / f"{commit}.fail").write_text("1", encoding="utf-8")
             else:
                 lines = entry.get("files", [])
-                (cdir / commit).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+                def _git_quote(s: str) -> str:
+                    raw = s.encode("utf-8")
+                    if all(32 <= b < 127 and b not in (34, 92) for b in raw):
+                        return s
+                    return '"' + "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\{b:03o}" for b in raw) + '"'
+                (cdir / commit).write_text("\n".join(_git_quote(ln) for ln in lines) + ("\n" if lines else ""), encoding="utf-8")
+                (cdir / f"{commit}.z").write_bytes(b"\0".join(ln.encode("utf-8") for ln in lines) + (b"\0" if lines else b""))
 
     def read_calls(self, tool: str) -> list[dict]:
         p = self.fixtures / f"{tool}-calls.jsonl"
@@ -3909,6 +3917,338 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         assert inp is not None
         self.assertFalse({s["id"]: s for s in inp["sources"]}["pc"]["ok"])
+
+    # spec: specs/ap/observatory.md#R9
+    # spec: specs/ap/observatory.md#R13
+    # spec: specs/ap/observatory.md#R23
+    def test_request_all_sequences_model_r9(self) -> None:
+        # Small model of ontology/work.schema.json for the five request actions:
+        # record_request, route_request, set_request_aside, supersede_request, draft_intent(origin).
+        mod = self._mod()
+        intents = ("w1", "w2")
+        base_intents = [make_intent(k) for k in intents]
+
+        def ts_of(step: int) -> str:
+            return at_offset("2026-12-25T05:00:00Z", minutes=step)
+
+        def step_model(state: tuple, act: tuple) -> tuple:
+            reqs, drafted, nr = state
+            op = act[0]
+            nreqs = dict(reqs)
+            if op == "record":
+                rk = f"r{nr}"
+                nreqs[rk] = {
+                    "status": "current",
+                    "route": "unrouted",
+                    "has_subject": False,
+                    "subject": None,
+                    "origin": None,
+                    "supersedes": None,
+                    "said_at": ts_of(nr),
+                }
+                return (nreqs, drafted, nr + 1)
+            if op == "route":
+                _, rk, subj = act
+                r = dict(reqs[rk])
+                assert r["status"] == "current"
+                r.update(route="subject", has_subject=True, subject=subj, origin=None)
+                nreqs[rk] = r
+                return (nreqs, drafted, nr)
+            if op == "aside":
+                _, rk = act
+                r = dict(reqs[rk])
+                assert r["status"] == "current"
+                r.update(route="aside", has_subject=False, subject=None, origin=None)
+                nreqs[rk] = r
+                return (nreqs, drafted, nr)
+            if op == "supersede":
+                _, rk = act
+                old = dict(reqs[rk])
+                assert old["status"] == "current"
+                old["status"] = "superseded"
+                nrk = f"r{nr}"
+                nreqs[rk] = old
+                nreqs[nrk] = {
+                    "status": "current",
+                    "route": "unrouted",
+                    "has_subject": False,
+                    "subject": None,
+                    "origin": None,
+                    "supersedes": rk,
+                    "said_at": ts_of(nr),
+                }
+                return (nreqs, drafted, nr + 1)
+            assert op == "draft"
+            _, ik, rk = act
+            r = dict(reqs[rk])
+            assert r["status"] == "current" and ik not in drafted
+            r.update(route="intent", origin=ik)
+            nreqs[rk] = r
+            return (nreqs, drafted | {ik}, nr)
+
+        def admitted(state: tuple) -> list[tuple]:
+            reqs, drafted, _ = state
+            acts: list[tuple] = [("record",)]
+            for rk in sorted(reqs):
+                if reqs[rk]["status"] != "current":
+                    continue
+                acts.extend([("route", rk, "w1"), ("route", rk, "w2"), ("route", rk, None), ("aside", rk), ("supersede", rk)])
+                for ik in intents:
+                    if ik not in drafted:
+                        acts.append(("draft", ik, rk))
+            return acts
+
+        seqs: list[tuple[tuple, tuple]] = []
+
+        def explore(state: tuple, seq: tuple) -> None:
+            if seq:
+                seqs.append((seq, state))
+            if len(seq) == 4:
+                return
+            for act in admitted(state):
+                explore(step_model(state, act), seq + (act,))
+
+        explore(({}, frozenset(), 0), ())
+
+        def seq_to_log(seq: tuple) -> list[dict]:
+            log: list[dict] = []
+            nr = 0
+            for idx, act in enumerate(seq):
+                at = ts_of(idx)
+                rid = f"a{idx}"
+                op = act[0]
+                if op == "record":
+                    rk = f"r{nr}"
+                    nr += 1
+                    log.append(make_log_row(rid, at, "record_request", keys={"request": rk}, p={"said_at": ts_of(nr - 1)}))
+                elif op == "route":
+                    _, rk, subj = act
+                    p: dict[str, object] = {"request": rk}
+                    if subj is not None:
+                        p["subject"] = subj
+                    log.append(make_log_row(rid, at, "route_request", keys={"request": rk}, p=p))
+                elif op == "aside":
+                    _, rk = act
+                    log.append(make_log_row(rid, at, "set_request_aside", keys={"request": rk}, p={"request": rk}))
+                elif op == "supersede":
+                    _, rk = act
+                    nrk = f"r{nr}"
+                    nr += 1
+                    log.append(make_log_row(rid, at, "supersede_request", keys={"request": nrk}, p={"request": rk}))
+                else:
+                    _, ik, rk = act
+                    log.append(make_log_row(rid, at, "draft_intent", keys={"intent": ik}, p={"intent": ik, "origin": rk}))
+            return log
+
+        def expected(state: tuple) -> tuple[list[tuple[str, str | None]], dict[str, dict], int, int]:
+            reqs, _, _ = state
+            words: list[tuple[str, str | None]] = []
+            for rk in sorted(reqs):
+                r = reqs[rk]
+                if r["status"] == "superseded" or r["route"] == "aside":
+                    continue
+                cur = rk
+                ik: str | None = None
+                has_ik = False
+                while True:
+                    cr = reqs[cur]
+                    if not has_ik:
+                        if cr["has_subject"]:
+                            ik, has_ik = cr["subject"], True
+                        elif cr["origin"] is not None:
+                            ik, has_ik = cr["origin"], True
+                    if cr["supersedes"] is None:
+                        break
+                    cur = cr["supersedes"]
+                words.append((reqs[cur]["said_at"], ik))
+            words.sort(key=lambda x: x[0])
+            req_st: dict[str, dict] = {}
+            for wk in intents:
+                ats = [at for at, ik in words if ik == wk]
+                req_st[wk] = (
+                    {"grade": "recorded", "n": len(ats), "last_at": max(ats), "running": 0}
+                    if ats
+                    else {"grade": "none", "n": 0, "last_at": None, "running": 0}
+                )
+            return words, req_st, len(words), sum(1 for _, ik in words if ik is None)
+
+        empty_st = {"grade": "none", "n": 0, "last_at": None, "running": 0}
+        mismatches: list[tuple] = []
+        for seq, st in seqs:
+            exp_words, exp_req_st, exp_tw, exp_tw0 = expected(st)
+            rec = mod.project_inputs(make_inputs(intents=base_intents, log=seq_to_log(seq)))
+            wkeys = [w["key"] for w in rec["works"]]
+            got_words = [(e["at"], wkeys[e["work"]] if e["work"] is not None else None) for e in rec["events"] if e["what"] == "words"]
+            works_by_key = {w["key"]: dict(zip(STATIONS, w["stations"]))["request"] for w in rec["works"]}
+            got_req_st = {wk: works_by_key.get(wk, empty_st) for wk in intents}
+            got_tw = rec["totals"]["words"]
+            got_tw0 = rec["totals"]["words_without_work"]
+            if (got_words, got_req_st, got_tw, got_tw0) != (exp_words, exp_req_st, exp_tw, exp_tw0):
+                mismatches.append((seq, (exp_words, exp_tw, exp_tw0), (got_words, got_tw, got_tw0)))
+        self.assertEqual(
+            len(mismatches),
+            0,
+            f"{len(mismatches)}/{len(seqs)} request sequences mismatched; first={mismatches[0] if mismatches else None}",
+        )
+
+    # spec: specs/ap/observatory.md#R6
+    def test_cut_at_every_save_first_and_second_run(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        t1 = "2026-12-26T03:00:00Z"
+        t2 = "2026-12-26T04:00:00Z"
+        c1 = "1111111111111111111111111111111111111111"
+        c2 = "2222222222222222222222222222222222222222"
+        rows1 = [
+            make_ont_log_row("rr-1", "2026-12-25T10:00:00Z", "record_request", edits=[{"change": "initial", "id": make_obj_ref("request", "req-1")}], parameters={"said_at": "2026-12-25T10:00:00Z"}),
+            make_ont_log_row("rt-1", "2026-12-25T10:01:00Z", "route_request", parameters={"request": make_obj_ref("request", "req-1"), "subject": make_obj_ref("intent", "w1")}),
+            make_ont_log_row("u-1", "2026-12-25T10:02:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u1")}),
+            make_ont_log_row("cm-1", "2026-12-25T10:03:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m1"), "outcome": "landed", "merged_commit": c1}),
+        ]
+        rows2 = rows1 + [
+            make_ont_log_row("rr-2", "2026-12-26T03:10:00Z", "record_request", edits=[{"change": "initial", "id": make_obj_ref("request", "req-2")}], parameters={"said_at": "2026-12-26T03:10:00Z"}),
+            make_ont_log_row("rt-2", "2026-12-26T03:11:00Z", "route_request", parameters={"request": make_obj_ref("request", "req-2"), "subject": make_obj_ref("intent", "w1")}),
+            make_ont_log_row("u-2", "2026-12-26T03:12:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u2")}),
+            make_ont_log_row("cm-2", "2026-12-26T03:13:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m2"), "outcome": "landed", "merged_commit": c2}),
+        ]
+        self.set_git_fixture(
+            {
+                "commits": {
+                    c1: {"files": ["specs/ap/first.md"]},
+                    c2: {"files": ["specs/ap/second.md"]},
+                }
+            }
+        )
+        self.set_herdr_fixture({"payload": {"result": {"agents": [make_herdr_agent("s1", "lead-alpha")]}}})
+
+        def configure(rows: list[dict], gets: dict[str, dict]) -> None:
+            self.set_ont_fixture(
+                {
+                    "log_applied_rows": rows,
+                    "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed", "lead_session": "s1"})]},
+                    "get": gets,
+                }
+            )
+
+        gets1 = {
+            "unit:u1": make_get_obj("unit", "u1", {"intent": make_obj_ref("intent", "w1")}),
+            "merge:m1": make_get_obj("merge", "m1", {"intent": make_obj_ref("intent", "w1"), "repository": "owner/lifecycle-platform"}),
+        }
+        gets2 = {
+            **gets1,
+            "unit:u2": make_get_obj("unit", "u2", {"intent": make_obj_ref("intent", "w1")}),
+            "merge:m2": make_get_obj("merge", "m2", {"intent": make_obj_ref("intent", "w1"), "repository": "owner/lifecycle-platform"}),
+        }
+
+        orig_save = mod.save_state
+
+        def run_collect(state_dir: Path, now_iso: str, fail_at: int | None = None) -> tuple[list[str], bytes]:
+            seen: list[str] = []
+
+            def wrapped_save(sd: str, name: str, data: object) -> None:
+                seen.append(name)
+                if fail_at is not None and len(seen) == fail_at:
+                    raise OSError(errno.EIO, f"simulated cut at save {fail_at} ({name})")
+                orig_save(sd, name, data)
+
+            old_env = dict(os.environ)
+            os.environ.update(self.env)
+            try:
+                with mock.patch.object(mod, "save_state", side_effect=wrapped_save):
+                    inp, fatal = mod.do_collect(str(state_dir), parse_iso(now_iso))
+                self.assertFalse(fatal)
+                return seen, mod.serialize_record(mod.project_inputs(inp))
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # First run: uncut reference and cut at every k in 1..N1.
+        configure(rows1, gets1)
+        base_state = self.root / "cut-base"
+        saves1, ref1 = run_collect(base_state, t1)
+        rec1 = json.loads(ref1.decode("utf-8"))
+        st1 = dict(zip(STATIONS, rec1["works"][0]["stations"]))
+        self.assertEqual((st1["spec"]["n"], st1["use"]["n"]), (1, 1))
+        fails1: list[tuple[int, str]] = []
+        for k in range(1, len(saves1) + 1):
+            sd = self.root / f"cut-r1-{k}"
+            with self.assertRaises(OSError):
+                run_collect(sd, t1, fail_at=k)
+            _, got = run_collect(sd, t1)
+            if got != ref1:
+                fails1.append((k, saves1[k - 1]))
+
+        # Second run: new rows, landed merge touching specs/, and object read by ont get.
+        configure(rows2, gets2)
+        ref2_state = self.root / "cut-ref2"
+        shutil.copytree(base_state, ref2_state)
+        saves2, ref2 = run_collect(ref2_state, t2)
+        rec2 = json.loads(ref2.decode("utf-8"))
+        st2 = dict(zip(STATIONS, rec2["works"][0]["stations"]))
+        self.assertEqual((st2["spec"]["n"], st2["use"]["n"], rec2["totals"]["words"]), (2, 2, 2))
+        fails2: list[tuple[int, str]] = []
+        for k in range(1, len(saves2) + 1):
+            sd = self.root / f"cut-r2-{k}"
+            shutil.copytree(base_state, sd)
+            with self.assertRaises(OSError):
+                run_collect(sd, t2, fail_at=k)
+            _, got = run_collect(sd, t2)
+            if got != ref2:
+                fails2.append((k, saves2[k - 1]))
+        self.assertEqual(
+            (fails1, fails2),
+            ([], []),
+            f"cuts lost data: run1 N={len(saves1)} saves={saves1} fails={fails1}; run2 N={len(saves2)} saves={saves2} fails={fails2}",
+        )
+
+    # spec: specs/ap/observatory.md#R9
+    def test_git_diff_uses_z_for_non_ascii_spec_path(self) -> None:
+        c_u = "3333333333333333333333333333333333333333"
+        self.set_git_fixture({"commits": {c_u: {"files": ["specs/caf\u00e9.md"]}}})
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    make_ont_log_row(
+                        "cm-u",
+                        "2026-12-25T10:00:00Z",
+                        "close_merge",
+                        parameters={"merge": make_obj_ref("merge", "m-u"), "outcome": "landed", "merged_commit": c_u},
+                    )
+                ],
+                "get": {"merge:m-u": make_get_obj("merge", "m-u", {"repository": "owner/lifecycle-platform"})},
+            }
+        )
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        git_calls = self.read_calls("git")
+        self.assertTrue(git_calls)
+        self.assertIn("-z", git_calls[0]["argv"])
+        self.assertEqual(inp["specs"], ["m-u"])
+
+    # spec: specs/ap/observatory.md#R6
+    def test_ont_log_withheld_or_skipped_sets_store_log_not_ok(self) -> None:
+        row_a = make_ont_log_row("am-1", "2026-12-25T10:00:00Z", "amend_intent", parameters={"intent": make_obj_ref("intent", "w1")})
+        row_r = make_ont_log_row("rf-1", "2026-12-25T10:01:00Z", "amend_intent", outcome="refused", request_id="rq-1")
+        cases = (
+            ("applied-withheld", [{"rows": [row_a], "continuation": None, "withheld": 1}], [{"rows": [row_r], "continuation": None}], False),
+            ("refused-skipped", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": None, "skipped": 2}], False),
+            ("applied-empty-withheld", [{"rows": [row_a], "continuation": "c:1"}, {"rows": [], "continuation": None, "withheld": 1}], [{"rows": [row_r], "continuation": None}], False),
+            ("refused-empty-skipped", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": "c:1"}, {"rows": [], "continuation": "c:2"}, {"rows": [], "continuation": None, "skipped": 1}], False),
+            ("clean", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": None}], True),
+        )
+        for label, app_pages, ref_pages, exp_ok in cases:
+            with self.subTest(label=label):
+                sd = self.root / f"log-ws-{label}"
+                self.set_ont_fixture({"log_applied_pages": app_pages, "log_refused_pages": ref_pages})
+                res = self.run_cli(["collect", "--state", str(sd), "--now", READ_AT])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                inp = json.loads(res.stdout)
+                sl = {s["id"]: s for s in inp["sources"]}["store_log"]
+                self.assertEqual(sl["ok"], exp_ok)
+                self.assertEqual(sl["read_at"], READ_AT if exp_ok else None)
+                self.assertEqual(sorted(r["id"] for r in inp["log"]), sorted(["am-1", hashlib.sha256(b"rq-1").hexdigest()[:32]]))
 
 
 if __name__ == "__main__":
