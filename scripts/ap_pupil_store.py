@@ -96,27 +96,67 @@ def _parse_rows(raw_rows: list[object]) -> list[tuple[str, dict[str, object]]]:
     return rows
 
 
-def _read_sqlite_rows(academy_db: Path) -> list[object]:
+def _wal_exists(wal_path: Path) -> bool:
+    try:
+        os.lstat(wal_path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise PupilStoreError("store_unreadable") from None
+
+
+def _stat_sqlite_file(academy_db: Path) -> tuple[int, int, int]:
     try:
         st = os.lstat(academy_db)
     except OSError:
         raise PupilStoreError("store_unreadable") from None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PupilStoreError("store_unreadable")
-    con = None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _sqlite_state_matches(
+    academy_db: Path, wal_path: Path, expected: tuple[int, int, int]
+) -> bool:
     try:
-        con = sqlite3.connect(
-            f"{academy_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0
+        return (
+            _stat_sqlite_file(academy_db) == expected
+            and not _wal_exists(wal_path)
         )
-        return con.execute(
-            "SELECT key, fields FROM history WHERE type='student' "
-            "UNION SELECT key, fields FROM heads WHERE type='student'"
-        ).fetchall()
-    except (sqlite3.Error, OSError, ValueError, TypeError):
-        raise PupilStoreError("store_unreadable") from None
-    finally:
-        if con is not None:
-            con.close()
+    except PupilStoreError:
+        return False
+
+
+def _read_sqlite_rows(academy_db: Path) -> list[object]:
+    wal_path = Path(f"{academy_db}-wal")
+    query = (
+        "SELECT key, fields FROM history WHERE type='student' "
+        "UNION SELECT key, fields FROM heads WHERE type='student'"
+    )
+    for _ in range(3):
+        before = _stat_sqlite_file(academy_db)
+        has_wal = _wal_exists(wal_path)
+        con = None
+        try:
+            uri = academy_db.resolve().as_uri()
+            if has_wal:
+                # When -shm is missing beside -wal, mode=ro may create -shm.
+                uri = f"{uri}?mode=ro"
+            else:
+                uri = f"{uri}?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=5.0)
+            rows = con.execute(query).fetchall()
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            if not has_wal and not _sqlite_state_matches(academy_db, wal_path, before):
+                continue
+            raise PupilStoreError("store_unreadable") from None
+        finally:
+            if con is not None:
+                con.close()
+        if has_wal or _sqlite_state_matches(academy_db, wal_path, before):
+            return rows
+    raise PupilStoreError("store_unreadable")
 
 
 def _read_pg_rows(marker: dict[str, object], domain: str) -> list[object]:

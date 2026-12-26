@@ -1543,6 +1543,163 @@ mod.main()
         )
         self.assertFalse(absent_target.parent.exists())
 
+    def test_wal_store_read_without_sidecars_and_with_uncheckpointed_wal(self) -> None:
+        wal_dir = self.tmp / "wal-store"
+        wal_dir.mkdir()
+        wal_db = wal_dir / "academy_memory.sqlite"
+        con = sqlite3.connect(wal_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+        con.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            (
+                "student",
+                "wal-alpha-01",
+                json.dumps({"name": "Wal Alpha", "student_id": "WA1001"}),
+            ),
+        )
+        con.commit()
+        con.close()
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        before_bytes = wal_db.read_bytes()
+
+        # (a) --check-store leaves directory entries and file bytes unchanged.
+        r_check = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(wal_db)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_check.returncode, 0, r_check.stderr)
+        self.assertEqual(json.loads(r_check.stdout), {"ok": True, "store": "sqlite", "pupils": 1})
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        self.assertEqual(wal_db.read_bytes(), before_bytes)
+
+        # (a) normal run also leaves directory entries and file bytes unchanged.
+        r_run = self.run_script(db=wal_db)
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertEqual(json.loads(r_run.stdout)["pupils"], 1)
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        self.assertEqual(wal_db.read_bytes(), before_bytes)
+
+        # (b) pupil only in -wal (held open, uncheckpointed) is read.
+        writer = sqlite3.connect(wal_db, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            (
+                "student",
+                "wal-beta-02",
+                json.dumps({"name": "Wal Beta", "student_id": "WB2002"}),
+            ),
+        )
+        writer.execute("COMMIT")
+        wal_sidecar = wal_dir / "academy_memory.sqlite-wal"
+        self.assertTrue(wal_sidecar.is_file() and wal_sidecar.stat().st_size > 0)
+        with sqlite3.connect(f"{wal_db.resolve().as_uri()}?mode=ro&immutable=1", uri=True) as imm:
+            self.assertEqual(imm.execute("SELECT count(*) FROM heads").fetchone()[0], 1)
+
+        r_wal_check = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(wal_db)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_wal_check.returncode, 0, r_wal_check.stderr)
+        self.assertEqual(json.loads(r_wal_check.stdout), {"ok": True, "store": "sqlite", "pupils": 2})
+
+        r_wal_run = self.run_script(db=wal_db)
+        self.assertEqual(r_wal_run.returncode, 0, r_wal_run.stderr)
+        self.assertEqual(json.loads(r_wal_run.stdout)["pupils"], 2)
+        self.assertIn("Wal Beta", roster_terms(self.target))
+
+    def test_wal_store_retries_on_concurrent_change_and_fails_after_three(self) -> None:
+        wal_dir = self.tmp / "wal-retry"
+        wal_dir.mkdir()
+        wal_db = wal_dir / "academy_memory.sqlite"
+        con = sqlite3.connect(wal_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+        con.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            ("student", "retry-one", json.dumps({"name": "Retry One", "student_id": "RO1001"})),
+        )
+        con.commit()
+        con.close()
+
+        driver = f"""
+import importlib.machinery, importlib.util, json, os, sqlite3, sys
+store_mod_path = {str(REPO / "scripts" / "ap_pupil_store.py")!r}
+loader = importlib.machinery.SourceFileLoader("ap_pupil_store", store_mod_path)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+db = {str(wal_db)!r}
+mode = sys.argv[1]
+real_connect = sqlite3.connect
+state = {{"calls": 0}}
+
+def mutate(seq):
+    c = real_connect(db)
+    c.execute(
+        "INSERT INTO heads VALUES (?, ?, ?)",
+        ("student", f"retry-new-{{seq}}", json.dumps({{"name": f"Retry New {{seq}}", "student_id": f"RN100{{seq}}"}})),
+    )
+    c.commit()
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.close()
+    st = os.lstat(db)
+    os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+class CursorProxy:
+    def __init__(self, cur):
+        self._cur = cur
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        state["calls"] += 1
+        if mode == "always" or state["calls"] == 1:
+            mutate(state["calls"])
+        return rows
+
+class ConnProxy:
+    def __init__(self, conn):
+        self._conn = conn
+    def execute(self, *a, **kw):
+        return CursorProxy(self._conn.execute(*a, **kw))
+    def close(self):
+        self._conn.close()
+
+sqlite3.connect = lambda *a, **kw: ConnProxy(real_connect(*a, **kw))
+try:
+    store, rows = mod.pupil_rows(db)
+    print(json.dumps({{"ok": True, "store": store, "calls": state["calls"], "keys": sorted({{k for k, _ in rows}})}}))
+except mod.PupilStoreError as exc:
+    print(json.dumps({{"ok": False, "code": exc.code, "calls": state["calls"]}}))
+"""
+        r_once = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver, "once"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_once.returncode, 0, r_once.stderr)
+        self.assertEqual(
+            json.loads(r_once.stdout),
+            {"ok": True, "store": "sqlite", "calls": 2, "keys": ["retry-new-1", "retry-one"]},
+        )
+
+        r_always = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver, "always"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_always.returncode, 0, r_always.stderr)
+        self.assertEqual(
+            json.loads(r_always.stdout),
+            {"ok": False, "code": "store_unreadable", "calls": 3},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

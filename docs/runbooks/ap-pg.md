@@ -160,8 +160,9 @@ What it proves, and why a pasted list of commands did not:
   `ap-live-copy` beside `AP_MOVE_TOOL` (`--check-store --academy-db <live>`), and both must answer the live store with
   the same count (else `names_unread`, naming only the program and its code or `no answer`). Inside step `marker`,
   after comparing the roster with the backup and while still frozen, it asks both again: both must answer `postgresql`
-  with the count from before (else `names_unread` or `names_differ`, and the move returns to SQLite; after a kill that
-  found the marker set, they must agree with each other). `back`, `lift` and `status` do not ask.
+  with at least the count from before and agree with each other (else `names_unread` or `names_differ`, and the move
+  returns to SQLite; after a kill that found the marker set, they must agree with each other). `back`, `lift` and
+  `status` do not ask.
 
 **When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
 freeze by itself unless it says `freeze_stays`; a kill or a power loss leaves it, and the terminal then reads but takes no

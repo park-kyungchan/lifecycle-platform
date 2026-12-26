@@ -274,6 +274,10 @@ db = bed / "database.sqlite" if (store == "postgresql" and (bed / "database.sqli
 c = sqlite3.connect(db)
 pupils = c.execute("SELECT count(DISTINCT action_id) FROM action_log").fetchone()[0]
 c.close()
+if marker and flag(f"{me}-after-plus"):
+    pupils += 1
+if marker and flag(f"{me}-after-fewer"):
+    pupils = max(0, pupils - 1)
 if flag(f"{me}-differ") or (marker and flag(f"{me}-after-differ")):
     pupils += 1
 if flag(f"{me}-extra"):
@@ -815,7 +819,7 @@ class Install(Bed):
         cases = (
             ("ap-pupil-terms-after-sqlite", "names_unread", "ap-pupil-terms: store is sqlite, expected postgresql"),
             ("ap-live-copy-after-fail", "names_unread", "ap-live-copy: store_unreadable"),
-            ("ap-pupil-terms-after-differ", "names_differ", "ap-pupil-terms: 2 != 1"),
+            ("ap-pupil-terms-after-differ", "names_differ", "ap-live-copy: 1 != 2"),
         )
         for flag_name, expected_code, expected_detail in cases:
             with self.subTest(flag_name):
@@ -827,6 +831,32 @@ class Install(Bed):
                 self.assertEqual(last["error"]["detail"], expected_detail)
                 self.assertNotIn("SECRET_", json.dumps(last))
                 self.assertEqual(self.held(), ["before", "after-the-stop"])
+
+    def test_names_after_marker_allows_more_pupils_and_rejects_fewer_or_mismatch(self):
+        # One more pupil in both readers passes.
+        self.flag("ap-pupil-terms-after-plus", "1")
+        self.flag("ap-live-copy-after-plus", "1")
+        steps = self.moved()
+        self.assertEqual((steps["names"]["pupils"], steps["marker"]["pupils"]), (1, 2))
+
+        # One fewer pupil in both readers stops and returns to SQLite.
+        self.setUp()
+        self.flag("ap-pupil-terms-after-fewer", "1")
+        self.flag("ap-live-copy-after-fewer", "1")
+        last, steps = self.stopped(["install"], "names_differ")
+        self.assertEqual((self.marked(), self.frozen(), steps["marker"]["ok"], steps["return"]["store"]),
+                         (False, False, False, "sqlite"))
+        self.assertEqual(last["error"]["detail"], "ap-pupil-terms: 0 < 1")
+        self.assertEqual(self.held(), ["before", "after-the-stop"])
+
+        # Two different numbers (both >= before) stop and return to SQLite.
+        self.setUp()
+        self.flag("ap-pupil-terms-after-plus", "1")
+        last, steps = self.stopped(["install"], "names_differ")
+        self.assertEqual((self.marked(), self.frozen(), steps["marker"]["ok"], steps["return"]["store"]),
+                         (False, False, False, "sqlite"))
+        self.assertEqual(last["error"]["detail"], "ap-live-copy: 1 != 2")
+        self.assertEqual(self.held(), ["before", "after-the-stop"])
 
     def test_killed_run_with_marker_requires_both_readers_to_agree(self):
         self.flag("kill-at-read", "1")

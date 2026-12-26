@@ -23,7 +23,8 @@ included: what is done is read from the host, never from a note of an earlier ru
             copy       ont-pg-corpus sync-and-bench of that backup into the database
             cache      academy_read, which holds no row, gets a directory without a marker
             marker     backend.json; a read through it answers as the backup does, and both readers answer postgresql
-                       with the count from before (else names_unread or names_differ; after a kill, they agree)
+                       with at least the count from before and agree (else names_unread or names_differ; after a kill,
+                       they agree)
             lift       nobody has kept the SQLite file; freeze.json goes: from here on the store writes to PostgreSQL
             indexes    ont pg reconcile-indexes
             dump       a backup run of the new kind, proven the same way, restored into a scratch database and dropped
@@ -555,14 +556,14 @@ class Move:
         raise Stop("names_unread", f"{name}: no answer")
 
     def check_names(self, expected_store, expected_pupils=None, differ_code="names_differ"):
-        """Ask both pupil-name readers; both must report expected_store and agree on the pupil count."""
+        """Ask both pupil-name readers; both must report expected_store, agree, and have at least expected_pupils."""
         found = None
         for name in PUPIL_READERS:
             store, pupils = self.check_reader(name)
             if store != expected_store:
                 raise Stop("names_unread", f"{name}: store is {store}, expected {expected_store}")
-            if expected_pupils is not None and pupils != expected_pupils:
-                raise Stop(differ_code, f"{name}: {pupils} != {expected_pupils}")
+            if expected_pupils is not None and pupils < expected_pupils:
+                raise Stop(differ_code, f"{name}: {pupils} < {expected_pupils}")
             if found is not None and pupils != found:
                 raise Stop(differ_code, f"{name}: {pupils} != {found}")
             found = pupils
