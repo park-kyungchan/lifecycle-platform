@@ -3994,7 +3994,12 @@ fn git_error_first_line(reply: &crate::host::Reply) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&reply.bytes);
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let line = std::iter::once(first)
+        .chain(lines)
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .unwrap_or(first);
     Some(line.chars().take(200).collect())
 }
 fn fe_unread_git(prefix: &str, reply: &crate::host::Reply) -> Failure {
@@ -6732,7 +6737,8 @@ mod tests {
     use super::{
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
         agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
-        duration_seconds, glob, limit_text, lossy, parse_rfc3339, stamp, usage_seconds,
+        duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
+        usage_seconds,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -7841,5 +7847,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_error_first_line_prefers_fatal_or_error() {
+        let reply = |bytes: &[u8]| crate::host::Reply {
+            success: false,
+            exit: Some(128),
+            bytes: bytes.to_vec(),
+            stdout: Vec::new(),
+        };
+        assert_eq!(
+            git_error_first_line(&reply(
+                b"warning: unable to access '/root/.config/git/attributes': Permission denied\n\
+                  fatal: bad object HEAD\n"
+            )),
+            Some("fatal: bad object HEAD".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: something\nerror: bad ref\n")),
+            Some("error: bad ref".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: only a warning\n")),
+            Some("warning: only a warning".to_owned())
+        );
+        assert_eq!(git_error_first_line(&reply(b"")), None);
+        assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
     }
 }
