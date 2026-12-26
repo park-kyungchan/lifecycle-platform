@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run one fresh Opus 5.6 review of a pull request head and record its verdict in the store."""
-import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures as cf, fnmatch, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
 for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
@@ -492,6 +492,28 @@ def ask_missing_gates(i, text, miss):
 def write_rep(v, body, weakened=()):
     findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
     Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+def show_after_repair(repository, pr_num, clone_dir):
+    script = Path(__file__).resolve().parent / "after-repair"
+    if not script.is_file(): return
+    proc = None
+    try:
+        proc = subprocess.Popen([str(script), repository, str(pr_num)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", env={**os.environ, "LEAD_CLONE": clone_dir}, start_new_session=True)
+        out, _ = proc.communicate(timeout=5)
+        if proc.returncode == 0 and out:
+            print(out, end="" if out.endswith("\n") else "\n")
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            for sig, wait_s in ((signal.SIGTERM, 0.1), (signal.SIGKILL, 1.0)):
+                try: os.killpg(proc.pid, sig)
+                except OSError: pass
+                try: proc.wait(timeout=wait_s); break
+                except subprocess.TimeoutExpired: pass
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except OSError: pass
+            try: proc.wait(timeout=1.0)
+            except Exception: pass
 def close_review(v, word=None, retry_unread=False, gate_notes=None):
     req = {**who, "report": rep, **({"owner_word": word} if word else {})}
     for attempt in range(2 if retry_unread else 1):
@@ -504,6 +526,7 @@ def close_review(v, word=None, retry_unread=False, gate_notes=None):
                 for kind in ("less", "new"):
                     for f in gate_notes.get(kind) or ():
                         print(f"gate {kind}: {f}")
+            if v == "repair": show_after_repair(repo, a.pr, a.clone)
             sys.exit(0 if v == "accept" else 1)
         ecode = (closed.get("error") or {}).get("code", "close_refused")
         if retry_unread and attempt == 0 and ecode == "gate_files_unread": time.sleep(gate_wait); continue
