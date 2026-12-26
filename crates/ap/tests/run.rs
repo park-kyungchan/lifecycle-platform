@@ -351,6 +351,9 @@ impl FakeOnt {
             }
             let kind = input["object_type"].as_str().unwrap_or_default();
             if kind == "intent" {
+                assert_eq!(input["select"], json!(["directory"]), "{input}");
+                assert!(input.get("where").is_none(), "{input}");
+                assert_eq!(input["limit"], json!(ap::store::BULK_PAGE), "{input}");
                 let objects: Vec<Value> = self
                     .objects
                     .iter()
@@ -1253,6 +1256,16 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
     assert!(rec["driver"]["start_ticks"].is_u64());
     assert!(
         rec["driver"]["boot_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert!(
+        rec["driver"]["machine_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert!(
+        rec["driver"]["pid_ns"]
             .as_str()
             .is_some_and(|b| !b.is_empty())
     );
@@ -2805,6 +2818,16 @@ fn same_instant_on_one_out_only_one_run_passes() {
     assert!(rec["driver"]["start_ticks"].is_u64());
     assert!(
         rec["driver"]["boot_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert!(
+        rec["driver"]["machine_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert!(
+        rec["driver"]["pid_ns"]
             .as_str()
             .is_some_and(|b| !b.is_empty())
     );

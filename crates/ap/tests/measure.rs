@@ -94,6 +94,10 @@ struct Fake {
     single_busy: Vec<(&'static str, Option<&'static str>, usize)>,
     /// Fake host boot id for dead-record checks.
     boot_id: Option<String>,
+    /// Fake host machine id (`/etc/machine-id`) for dead-record checks.
+    machine_id: Option<String>,
+    /// Fake process PID namespace (`/proc/self/ns/pid`) for dead-record checks.
+    pid_ns: Option<String>,
     /// Fake `/proc/<pid>/stat` field 22 readings (absent pids answer `NotFound`).
     proc_ticks: BTreeMap<u64, Result<Option<u64>, std::io::ErrorKind>>,
     /// Fake `systemctl is-active` answers per unit (`None` simulates a failed call).
@@ -102,6 +106,8 @@ struct Fake {
     systemctl_calls: Vec<Vec<String>>,
     /// Recorded `pause` durations.
     pauses: Vec<Duration>,
+    /// Optional one-shot callback invoked during `pause`.
+    on_pause: Option<Box<dyn FnMut()>>,
     /// When true, `close_run` is refused by the fake store.
     refuse_close_run: bool,
 }
@@ -133,10 +139,13 @@ impl Fake {
             item_refuse: vec![],
             single_busy: vec![],
             boot_id: Some("boot-test".into()),
+            machine_id: Some("machine-test".into()),
+            pid_ns: Some("pid:[4026531836]".into()),
             proc_ticks: BTreeMap::new(),
             units: BTreeMap::new(),
             systemctl_calls: vec![],
             pauses: vec![],
+            on_pause: None,
             refuse_close_run: false,
         }
     }
@@ -594,9 +603,18 @@ impl System for Fake {
     }
     fn pause(&mut self, d: Duration) {
         self.pauses.push(d);
+        if let Some(mut cb) = self.on_pause.take() {
+            cb();
+        }
     }
     fn boot_id(&self) -> Option<String> {
         self.boot_id.clone()
+    }
+    fn machine_id(&self) -> Option<String> {
+        self.machine_id.clone()
+    }
+    fn pid_ns(&self) -> Option<String> {
+        self.pid_ns.clone()
     }
     fn proc_start_ticks(&self, pid: u64) -> std::io::Result<Option<u64>> {
         match self.proc_ticks.get(&pid) {
@@ -6989,12 +7007,22 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
         v
     };
 
+    let drv = |pid: u64, ticks: u64, boot: &str| {
+        json!({
+            "pid": pid,
+            "start_ticks": ticks,
+            "boot_id": boot,
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        })
+    };
+
     // 1. Killed driver (pid missing) + stream newer than record + err older + open run object.
     let killed_path = write_rec(
         "units/u1/killed.md.run.json",
         &base_rec(
             unit(1),
-            Some(json!({"pid": 4001, "start_ticks": 100, "boot_id": "boot-test"})),
+            Some(drv(4001, 100, "boot-test")),
             Some("run-killed-1"),
         ),
         "2026-11-20T11:50:00Z",
@@ -7015,11 +7043,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     f.proc_ticks.insert(4002, Ok(Some(200)));
     let living_path = write_rec(
         "units/u2/living.md.run.json",
-        &base_rec(
-            unit(2),
-            Some(json!({"pid": 4002, "start_ticks": 200, "boot_id": "boot-test"})),
-            None,
-        ),
+        &base_rec(unit(2), Some(drv(4002, 200, "boot-test")), None),
         "2026-11-20T11:00:00Z",
     );
 
@@ -7027,11 +7051,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     f.proc_ticks.insert(4003, Ok(Some(999)));
     let reused_path = write_rec(
         "units/u3/reused.md.run.json",
-        &base_rec(
-            unit(3),
-            Some(json!({"pid": 4003, "start_ticks": 300, "boot_id": "boot-test"})),
-            None,
-        ),
+        &base_rec(unit(3), Some(drv(4003, 300, "boot-test")), None),
         "2026-11-20T11:00:00Z",
     );
 
@@ -7039,11 +7059,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     f.proc_ticks.insert(4004, Ok(Some(400)));
     let other_boot_path = write_rec(
         "units/u4/boot.md.run.json",
-        &base_rec(
-            unit(4),
-            Some(json!({"pid": 4004, "start_ticks": 400, "boot_id": "boot-old"})),
-            None,
-        ),
+        &base_rec(unit(4), Some(drv(4004, 400, "boot-old")), None),
         "2026-11-20T11:00:00Z",
     );
 
@@ -7066,11 +7082,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
         f.units.insert(u.clone(), st.map(str::to_owned));
         alive_paths.push(write_rec(
             &format!("units/u5/u-{n}.md.run.json"),
-            &base_rec(
-                u,
-                Some(json!({"pid": 5000 + n, "start_ticks": 1, "boot_id": "boot-test"})),
-                None,
-            ),
+            &base_rec(u, Some(drv(u64::from(5000 + n), 1, "boot-test")), None),
             "2026-11-20T11:00:00Z",
         ));
     }
@@ -7078,20 +7090,12 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     // 6. Young record (< 60 s old): left.
     let young_path = write_rec(
         "units/u6/young.md.run.json",
-        &base_rec(
-            unit(30),
-            Some(json!({"pid": 6001, "start_ticks": 1, "boot_id": "boot-test"})),
-            None,
-        ),
+        &base_rec(unit(30), Some(drv(6001, 1, "boot-test")), None),
         "2026-11-20T11:59:30Z",
     );
 
     // 7. PC patch unapplied: left at 2 h, closed at 25 h with patch file untouched.
-    let mut pc_young_rec = base_rec(
-        unit(40),
-        Some(json!({"pid": 7001, "start_ticks": 1, "boot_id": "boot-test"})),
-        None,
-    );
+    let mut pc_young_rec = base_rec(unit(40), Some(drv(7001, 1, "boot-test")), None);
     pc_young_rec["host"] = json!("pc");
     pc_young_rec["patch"] = Value::Null;
     let pc_young_path = write_rec(
@@ -7101,11 +7105,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     );
     let pc_young_patch = write_side("units/u7/pc-young.md.patch", "2026-11-20T10:00:00Z");
 
-    let mut pc_old_rec = base_rec(
-        unit(41),
-        Some(json!({"pid": 7002, "start_ticks": 1, "boot_id": "boot-test"})),
-        None,
-    );
+    let mut pc_old_rec = base_rec(unit(41), Some(drv(7002, 1, "boot-test")), None);
     pc_old_rec["host"] = json!("pc");
     pc_old_rec["patch"] = json!({"path": "x", "applied": false});
     let pc_old_path = write_rec(
@@ -7115,7 +7115,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     );
     let pc_old_patch = write_side("units/u7/pc-old.md.patch", "2026-11-19T11:00:00Z");
 
-    // 8. Old record without driver: left at 23 h, closed at 25 h.
+    // 8. Old record without driver: left at 23 h, closed at 25 h; non-scope unit left even at 25 h.
     let nodrv_23_path = write_rec(
         "units/u8/nodrv-23.md.run.json",
         &base_rec(unit(50), None, None),
@@ -7126,13 +7126,14 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
         &base_rec(unit(51), None, None),
         "2026-11-19T11:00:00Z",
     );
+    let nodrv_bad_unit_path = write_rec(
+        "units/u8/nodrv-bad-unit.md.run.json",
+        &base_rec("not-a-run-unit.scope".into(), None, None),
+        "2026-11-19T11:00:00Z",
+    );
 
     // 9. Non-running record: never touched.
-    let mut done_rec = base_rec(
-        unit(60),
-        Some(json!({"pid": 8001, "start_ticks": 1, "boot_id": "boot-old"})),
-        None,
-    );
+    let mut done_rec = base_rec(unit(60), Some(drv(8001, 1, "boot-old")), None);
     done_rec["state"] = json!("ok");
     let done_path = write_rec(
         "units/u9/done.md.run.json",
@@ -7143,7 +7144,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     // Pass 1.
     let p1 = bed.pass(&mut f, "2026-11-18");
     assert_eq!(p1["records"]["closed"], 5, "{p1}");
-    assert_eq!(p1["records"]["left"], 11, "{p1}");
+    assert_eq!(p1["records"]["left"], 12, "{p1}");
     assert!(p1["failed"].as_object().unwrap().is_empty(), "{p1}");
     assert!(
         f.systemctl_calls
@@ -7152,8 +7153,8 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
         "must never stop/start/signal: {:?}",
         f.systemctl_calls
     );
-    assert_eq!(f.pauses.len(), 5);
-    assert!(f.pauses.iter().all(|d| *d == Duration::from_secs(10)));
+    assert_eq!(f.pauses.len(), 1);
+    assert_eq!(f.pauses[0], Duration::from_secs(10));
 
     let read_json =
         |p: &str| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
@@ -7213,6 +7214,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
     assert_eq!(read_json(&pc_young_path)["state"], "running");
     assert!(pc_young_patch.exists());
     assert_eq!(read_json(&nodrv_23_path)["state"], "running");
+    assert_eq!(read_json(&nodrv_bad_unit_path)["state"], "running");
     assert_eq!(read_json(&done_path)["state"], "ok");
 
     // Pass 2 changes nothing.
@@ -7223,7 +7225,7 @@ fn dead_records_are_closed_and_living_or_waiting_ones_left() {
         .count();
     let p2 = bed.pass(&mut f, "2026-11-18");
     assert_eq!(p2["records"]["closed"], 0, "{p2}");
-    assert_eq!(p2["records"]["left"], 11, "{p2}");
+    assert_eq!(p2["records"]["left"], 12, "{p2}");
     let close_after = f
         .calls
         .iter()
@@ -7256,7 +7258,13 @@ fn dead_record_store_refusal_and_cap_of_fifty() {
             "end": null,
             "state": "running",
             "cause": null,
-            "driver": {"pid": 9000 + idx, "start_ticks": 1, "boot_id": "boot-test"},
+            "driver": {
+                "pid": 9000 + idx,
+                "start_ticks": 1,
+                "boot_id": "boot-test",
+                "machine_id": "machine-test",
+                "pid_ns": "pid:[4026531836]",
+            },
             "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
         });
         if let Some(k) = ro_key {
@@ -7305,4 +7313,511 @@ fn dead_record_store_refusal_and_cap_of_fifty() {
         mtime_before,
         "retry must not rewrite an already-closed record"
     );
+}
+
+fn dead_rec_fixture(bed: &Bed, unit: String, driver: Value) -> Value {
+    json!({
+        "role": "implementer",
+        "runtime": "claude",
+        "model": OPUS,
+        "session": "s-dead",
+        "cwd": bed.work("w"),
+        "unit": unit,
+        "start": "2026-11-20T10:00:00Z",
+        "end": null,
+        "state": "running",
+        "cause": null,
+        "driver": driver,
+        "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+        "attempts": [{"state": "running", "end": null, "cause": null}],
+    })
+}
+
+fn write_dead_fixture(bed: &Bed, rel: &str, body: &Value, mtime: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = bed.dir.at(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&p, bytes).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    touch(&p, mtime);
+    p
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_that_becomes_ok_during_pause_stays_byte_for_byte() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    let u = "ap-run-00000000-0000-0000-0000-000000000101.scope".to_owned();
+    let rec = dead_rec_fixture(
+        &bed,
+        u,
+        json!({
+            "pid": 4101,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    let p = write_dead_fixture(&bed, "units/r1/a.md.run.json", &rec, "2026-11-20T11:00:00Z");
+    let mut ok_rec = rec;
+    ok_rec["state"] = json!("ok");
+    ok_rec["end"] = json!("2026-11-20T11:59:00Z");
+    let ok_bytes = serde_json::to_vec_pretty(&ok_rec).unwrap();
+    let p_hook = p.clone();
+    let ok_bytes_hook = ok_bytes.clone();
+    f.on_pause = Some(Box::new(move || {
+        std::fs::write(&p_hook, &ok_bytes_hook).unwrap();
+        touch(&p_hook, "2026-11-20T11:59:00Z");
+    }));
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 0, "{ans}");
+    assert_eq!(ans["records"]["left"], 1, "{ans}");
+    assert_eq!(f.pauses.len(), 1);
+    assert_eq!(std::fs::read(&p).unwrap(), ok_bytes);
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_patch_member_written_during_pause_stays() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    let u = "ap-run-00000000-0000-0000-0000-000000000102.scope".to_owned();
+    let mut rec = dead_rec_fixture(
+        &bed,
+        u,
+        json!({
+            "pid": 4102,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec["host"] = json!("pc");
+    rec["patch"] = Value::Null;
+    let p = write_dead_fixture(&bed, "units/r2/a.md.run.json", &rec, "2026-11-20T10:00:00Z");
+    let mut patched = rec;
+    let patch_obj = json!({"path": bed.dir.path("units/r2/a.md.patch"), "applied": false});
+    patched["patch"] = patch_obj.clone();
+    let patched_bytes = serde_json::to_vec_pretty(&patched).unwrap();
+    let p_hook = p.clone();
+    let patched_bytes_hook = patched_bytes.clone();
+    f.on_pause = Some(Box::new(move || {
+        std::fs::write(&p_hook, &patched_bytes_hook).unwrap();
+        touch(&p_hook, "2026-11-20T11:59:00Z");
+    }));
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 0, "{ans}");
+    assert_eq!(ans["records"]["left"], 1, "{ans}");
+    let after: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(after["state"], "running");
+    assert_eq!(after["patch"], patch_obj);
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_debt_file_without_patch_waits_24h_and_unreadable_dir_is_owed() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    let egress_log = bed.dir.at("egress/egress.jsonl");
+    let debt_dir = bed.dir.at("egress/pc-patches");
+    std::fs::create_dir_all(&debt_dir).unwrap();
+    f.env.push((
+        "AP_EGRESS_LOG".into(),
+        egress_log.to_str().unwrap().to_owned(),
+    ));
+
+    let u1 = "ap-run-00000000-0000-0000-0000-000000000201.scope".to_owned();
+    let u2 = "ap-run-00000000-0000-0000-0000-000000000202.scope".to_owned();
+    std::fs::write(
+        debt_dir.join("nonce-1.json"),
+        serde_json::to_vec(&json!({"unit": u1, "nonce": "nonce-1", "key": "0123456789abcdef"}))
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        debt_dir.join("nonce-2.json"),
+        serde_json::to_vec(&json!({"unit": u2, "nonce": "nonce-2", "key": "0123456789abcdef"}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let mut rec_1h = dead_rec_fixture(
+        &bed,
+        u1,
+        json!({
+            "pid": 4201,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec_1h["host"] = json!("pc");
+    let p_1h = write_dead_fixture(
+        &bed,
+        "units/debt/r1h.md.run.json",
+        &rec_1h,
+        "2026-11-20T11:00:00Z",
+    );
+
+    let mut rec_25h = dead_rec_fixture(
+        &bed,
+        u2,
+        json!({
+            "pid": 4202,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec_25h["host"] = json!("pc");
+    let p_25h = write_dead_fixture(
+        &bed,
+        "units/debt/r25h.md.run.json",
+        &rec_25h,
+        "2026-11-19T11:00:00Z",
+    );
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 1, "{ans}");
+    assert_eq!(ans["records"]["left"], 1, "{ans}");
+    let after_1h: Value = serde_json::from_slice(&std::fs::read(&p_1h).unwrap()).unwrap();
+    let after_25h: Value = serde_json::from_slice(&std::fs::read(&p_25h).unwrap()).unwrap();
+    assert_eq!(after_1h["state"], "running");
+    assert_eq!(after_25h["state"], "killed");
+    assert_eq!(
+        after_25h["cause"],
+        json!({"code": "pc_patch_waiting", "at": "patch"})
+    );
+
+    // An unreadable pc-patches directory (a regular file instead of a dir) also means owed.
+    let bad_egress = bed.dir.at("bad-egress/egress.jsonl");
+    std::fs::create_dir_all(bad_egress.parent().unwrap()).unwrap();
+    std::fs::write(bed.dir.at("bad-egress/pc-patches"), b"not a dir").unwrap();
+    let mut f2 = Fake::new(&bed.dir);
+    f2.wall = epoch("2026-11-20T12:00:00Z");
+    f2.env.push((
+        "AP_EGRESS_LOG".into(),
+        bad_egress.to_str().unwrap().to_owned(),
+    ));
+    let ans2 = bed.pass(&mut f2, "2026-11-18");
+    assert_eq!(ans2["records"]["closed"], 0, "{ans2}");
+    assert_eq!(ans2["records"]["left"], 1, "{ans2}");
+    let after_1h_2: Value = serde_json::from_slice(&std::fs::read(&p_1h).unwrap()).unwrap();
+    assert_eq!(after_1h_2["state"], "running");
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_other_or_unreadable_machine_id_and_pid_ns_are_left_alone() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+
+    let p_machine = write_dead_fixture(
+        &bed,
+        "units/id/machine.md.run.json",
+        &dead_rec_fixture(
+            &bed,
+            "ap-run-00000000-0000-0000-0000-000000000301.scope".into(),
+            json!({
+                "pid": 4301,
+                "start_ticks": 1,
+                "boot_id": "boot-test",
+                "machine_id": "other-machine",
+                "pid_ns": "pid:[4026531836]",
+            }),
+        ),
+        "2026-11-18T10:00:00Z",
+    );
+    let p_pid_ns = write_dead_fixture(
+        &bed,
+        "units/id/pidns.md.run.json",
+        &dead_rec_fixture(
+            &bed,
+            "ap-run-00000000-0000-0000-0000-000000000302.scope".into(),
+            json!({
+                "pid": 4302,
+                "start_ticks": 1,
+                "boot_id": "boot-test",
+                "machine_id": "machine-test",
+                "pid_ns": "pid:[9999999999]",
+            }),
+        ),
+        "2026-11-18T10:00:00Z",
+    );
+    let p_missing_fields = write_dead_fixture(
+        &bed,
+        "units/id/legacy-drv.md.run.json",
+        &dead_rec_fixture(
+            &bed,
+            "ap-run-00000000-0000-0000-0000-000000000303.scope".into(),
+            json!({
+                "pid": 4303,
+                "start_ticks": 1,
+                "boot_id": "boot-test",
+            }),
+        ),
+        "2026-11-18T10:00:00Z",
+    );
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 0, "{ans}");
+    assert_eq!(ans["records"]["left"], 3, "{ans}");
+    for p in [&p_machine, &p_pid_ns, &p_missing_fields] {
+        let v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        assert_eq!(v["state"], "running", "{p:?}");
+    }
+
+    // Also when the host's own machine_id or pid_ns cannot be read.
+    let p_match = write_dead_fixture(
+        &bed,
+        "units/id/match.md.run.json",
+        &dead_rec_fixture(
+            &bed,
+            "ap-run-00000000-0000-0000-0000-000000000304.scope".into(),
+            json!({
+                "pid": 4304,
+                "start_ticks": 1,
+                "boot_id": "boot-test",
+                "machine_id": "machine-test",
+                "pid_ns": "pid:[4026531836]",
+            }),
+        ),
+        "2026-11-18T10:00:00Z",
+    );
+    f.machine_id = None;
+    let ans_m = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans_m["records"]["closed"], 0, "{ans_m}");
+    f.machine_id = Some("machine-test".into());
+    f.pid_ns = None;
+    let ans_p = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans_p["records"]["closed"], 0, "{ans_p}");
+    let v: Value = serde_json::from_slice(&std::fs::read(&p_match).unwrap()).unwrap();
+    assert_eq!(v["state"], "running");
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/run-object.md#R14
+#[test]
+fn dead_record_does_not_close_run_object_whose_record_is_another_file() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+
+    let mut rec = dead_rec_fixture(
+        &bed,
+        "ap-run-00000000-0000-0000-0000-000000000401.scope".into(),
+        json!({
+            "pid": 4401,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec["run_object"] = json!({"key": "run-other-rec", "start": "applied", "close": null});
+    let p = write_dead_fixture(&bed, "units/ro/a.md.run.json", &rec, "2026-11-20T11:00:00Z");
+    let other_path = bed.dir.path("units/ro/other.md.run.json");
+    f.put(
+        "run",
+        "run-other-rec",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-20T10:00:00Z",
+            "record": other_path, "session": "s-dead"
+        }),
+    );
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 1, "{ans}");
+    assert_eq!(
+        f.calls
+            .iter()
+            .filter(|(_, b)| b["action_type"] == "close_run")
+            .count(),
+        0
+    );
+    assert_eq!(f.run_of("record", &other_path)["status"], "running");
+    let after: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(after["state"], "killed");
+
+    // Pass 2 (retry path) must also leave the mismatched run object untouched.
+    let ans2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans2["records"]["closed"], 0, "{ans2}");
+    assert_eq!(f.run_of("record", &other_path)["status"], "running");
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_two_candidates_cost_one_pause() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    for (n, pid) in [(1u32, 4501u64), (2u32, 4502u64)] {
+        write_dead_fixture(
+            &bed,
+            &format!("units/two/r{n}.md.run.json"),
+            &dead_rec_fixture(
+                &bed,
+                format!("ap-run-00000000-0000-0000-0000-{n:012x}.scope"),
+                json!({
+                    "pid": pid,
+                    "start_ticks": 1,
+                    "boot_id": "boot-test",
+                    "machine_id": "machine-test",
+                    "pid_ns": "pid:[4026531836]",
+                }),
+            ),
+            "2026-11-20T11:00:00Z",
+        );
+    }
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 2, "{ans}");
+    assert_eq!(ans["records"]["left"], 0, "{ans}");
+    assert_eq!(f.pauses, vec![Duration::from_secs(10)]);
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_51_candidates_in_unwritable_dir_cap_and_single_failed_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    const NOBODY: u32 = 65534;
+    if std::env::var_os("AP_TEST_UNWRITABLE_CHILD").is_some() {
+        let root = PathBuf::from(std::env::var_os("AP_TEST_UNWRITABLE_DIR").unwrap());
+        let bed = std::mem::ManuallyDrop::new(Bed {
+            dir: Scratch(root.clone()),
+        });
+        let mut f = Fake::new(&bed.dir);
+        f.wall = epoch("2026-11-20T12:00:00Z");
+        let (ans, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+        assert_eq!(status, 0, "{ans}");
+        assert_eq!(ans["records"]["closed"], 0, "{ans}");
+        assert_eq!(ans["records"]["left"], 51, "{ans}");
+        assert_eq!(
+            ans["failed"],
+            json!({"close_record_unwritable": 1}),
+            "{ans}"
+        );
+        assert_eq!(f.pauses, vec![Duration::from_secs(10)]);
+        let unit_51 = "ap-run-00000000-0000-0000-0000-000000000050.scope";
+        assert!(
+            !f.systemctl_calls
+                .iter()
+                .any(|a| a.get(1).map(String::as_str) == Some(unit_51)),
+            "51st candidate must not be tried"
+        );
+        for i in 0..51u32 {
+            let p = root.join(format!("units/ro/r-{i:02}.md.run.json"));
+            let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            assert_eq!(v["state"], "running", "{p:?}");
+        }
+        return;
+    }
+
+    let bed = Bed::new();
+    let ro = bed.dir.at("units/ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    let mut paths = Vec::new();
+    for i in 0..51u32 {
+        let p = write_dead_fixture(
+            &bed,
+            &format!("units/ro/r-{i:02}.md.run.json"),
+            &dead_rec_fixture(
+                &bed,
+                format!("ap-run-00000000-0000-0000-0000-{i:012}.scope"),
+                json!({
+                    "pid": 9500 + i,
+                    "start_ticks": 1,
+                    "boot_id": "boot-test",
+                    "machine_id": "machine-test",
+                    "pid_ns": "pid:[4026531836]",
+                }),
+            ),
+            "2026-11-20T11:00:00Z",
+        );
+        paths.push(p);
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = ro.join("probe.tmp");
+    let root_bypass = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    };
+    if root_bypass {
+        let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        for p in &paths {
+            std::os::unix::fs::chown(p, Some(NOBODY), Some(NOBODY)).unwrap();
+        }
+        std::fs::set_permissions(&bed.dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(bed.dir.at("units"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dead_record_51_candidates_in_unwritable_dir_cap_and_single_failed_entry",
+                "--nocapture",
+            ])
+            .env("AP_TEST_UNWRITABLE_CHILD", "1")
+            .env("AP_TEST_UNWRITABLE_DIR", &bed.dir.0)
+            .uid(NOBODY)
+            .gid(NOBODY)
+            .status()
+            .unwrap();
+        let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        assert!(status.success(), "child test failed: {status}");
+    } else {
+        let mut f = Fake::new(&bed.dir);
+        f.wall = epoch("2026-11-20T12:00:00Z");
+        let (ans, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+        let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+        assert_eq!(status, 0, "{ans}");
+        assert_eq!(ans["records"]["closed"], 0, "{ans}");
+        assert_eq!(ans["records"]["left"], 51, "{ans}");
+        assert_eq!(
+            ans["failed"],
+            json!({"close_record_unwritable": 1}),
+            "{ans}"
+        );
+        assert_eq!(f.pauses, vec![Duration::from_secs(10)]);
+        let unit_51 = "ap-run-00000000-0000-0000-0000-000000000050.scope";
+        assert!(
+            !f.systemctl_calls
+                .iter()
+                .any(|a| a.get(1).map(String::as_str) == Some(unit_51)),
+            "51st candidate must not be tried"
+        );
+        for p in &paths {
+            let v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+            assert_eq!(v["state"], "running", "{p:?}");
+        }
+    }
 }

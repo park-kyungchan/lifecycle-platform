@@ -353,6 +353,7 @@ struct Stage {
     from_store: bool,
     run_object_key: Option<String>,
     raw: Option<Value>,
+    first_stamp: Option<crate::run::FileStamp>,
 }
 fn stage_walk(
     dir: &Path,
@@ -428,9 +429,27 @@ fn read_stages(
     records.sort();
     let mut stages = vec![];
     for (f, from_store) in records {
-        let Ok(bytes) = std::fs::read(&f) else {
+        let Ok(meta_l) = std::fs::symlink_metadata(&f) else {
             continue;
         };
+        if !meta_l.file_type().is_file() {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::open(&f) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file()
+            || crate::run::FileStamp::from_meta(&meta_l) != crate::run::FileStamp::from_meta(&meta)
+        {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+            continue;
+        }
         let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
         else {
             continue;
@@ -481,6 +500,7 @@ fn read_stages(
         } else {
             None
         };
+        let first_stamp = (state == "running").then(|| crate::run::FileStamp::from_meta(&meta));
         stages.push(Stage {
             path: f.to_string_lossy().into_owned(),
             runtime: text("runtime", RUNTIME),
@@ -499,6 +519,7 @@ fn read_stages(
             from_store,
             run_object_key,
             raw,
+            first_stamp,
         });
     }
     stages
@@ -2947,6 +2968,9 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
 
 /// Close dead `"running"` stage records and their open `run` objects (via R14's close code), and
 /// retry closing still-`running` run objects for records previously closed by this rule.
+/// Order (`specs/ap/run.md` R25): (a) take up to 50 dead candidates from the first reading;
+/// (b) one 10 s pause for all candidates together; (c)–(e) re-read each candidate, build the
+/// closed record from the second reading, and re-stat directly before the rename.
 /// Never touches a record whose state is not `"running"`; never stops the pass on one failure.
 fn close_dead_records(
     s: &mut impl System,
@@ -2962,62 +2986,89 @@ fn close_dead_records(
     }
     let mut closed: u64 = 0;
     let mut left: u64 = 0;
-    let mut retried: u64 = 0;
-    for stage in stages.iter_mut() {
+    let mut candidates: Vec<(usize, crate::run::DeadCandidate)> = Vec::new();
+    let mut retries: Vec<(usize, Value)> = Vec::new();
+
+    // (a) From the first reading, collect up to MAX_DEAD_CLOSES dead `"running"` candidates.
+    for (stage_idx, stage) in stages.iter_mut().enumerate() {
         if stage.state == "running" {
-            if (closed as usize) >= MAX_DEAD_CLOSES {
+            if candidates.len() >= MAX_DEAD_CLOSES {
                 left += 1;
                 stage.raw = None;
                 continue;
             }
-            let Some(rec) = stage.raw.take() else {
+            let (Some(rec), Some(first_stamp)) = (stage.raw.take(), stage.first_stamp) else {
                 left += 1;
                 continue;
             };
-            let Some(cause) = crate::run::dead_record(s, &stage.path, &rec) else {
-                left += 1;
-                continue;
-            };
-            let updated = match crate::run::close_dead_record_file(&stage.path, &rec, cause) {
-                Ok(u) => u,
-                Err(_) => {
-                    *failed.entry("close_record".into()).or_default() += 1;
-                    left += 1;
-                    continue;
-                }
-            };
-            closed += 1;
-            stage.state = "killed".to_owned();
-            if let Some(end) = updated["end"].as_str() {
-                stage.end = end.to_owned();
-            }
-            if let Some(key) = stage.run_object_key.as_deref()
-                && let Some(&idx) = found_idx.get(key)
-                && found[idx].1["status"] == "running"
-            {
-                let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-                match crate::run::close_run_object(s, store, key, &role, &stage.path, &updated) {
-                    Ok(_) => {
-                        found[idx].1["status"] = json!("closed");
-                        found[idx].1["state"] = json!("killed");
-                        changed.insert(found[idx].0.clone());
-                    }
-                    Err(_) => {
-                        *failed.entry("close_run".into()).or_default() += 1;
-                    }
-                }
+            match crate::run::dead_candidate(s, &stage.path, &rec, first_stamp) {
+                Some(cand) => candidates.push((stage_idx, cand)),
+                None => left += 1,
             }
         } else if let Some(rec) = stage.raw.take()
             && let Some(key) = stage.run_object_key.as_deref()
             && let Some(&idx) = found_idx.get(key)
             && found[idx].1["status"] == "running"
+            && found[idx].1["record"].as_str() == Some(stage.path.as_str())
         {
-            if (closed + retried) as usize >= MAX_DEAD_CLOSES {
+            retries.push((stage_idx, rec));
+        }
+    }
+
+    // (b) One pause of 10 s for all candidates together.
+    if !candidates.is_empty() {
+        s.pause(crate::run::SECOND_READING);
+    }
+
+    let tried = candidates.len();
+    let mut unwritable_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    // (c)–(e) Re-read, build from the second reading, re-stat before rename, and close run object.
+    for (stage_idx, cand) in candidates {
+        let parent = Path::new(&cand.path).parent().map(Path::to_path_buf);
+        if parent.as_ref().is_some_and(|p| unwritable_dirs.contains(p)) {
+            left += 1;
+            continue;
+        }
+        let updated = match crate::run::close_dead_candidate(s, &cand) {
+            Ok(u) => u,
+            Err(crate::run::CloseFileErr::Skipped) => {
+                left += 1;
                 continue;
             }
-            retried += 1;
+            Err(crate::run::CloseFileErr::DirUnwritable) => {
+                if parent.is_none_or(|p| unwritable_dirs.insert(p)) {
+                    *failed.entry("close_record_unwritable".into()).or_default() += 1;
+                }
+                left += 1;
+                continue;
+            }
+            Err(crate::run::CloseFileErr::Io) => {
+                *failed.entry("close_record".into()).or_default() += 1;
+                left += 1;
+                continue;
+            }
+        };
+        closed += 1;
+        let stage = &mut stages[stage_idx];
+        stage.state = "killed".to_owned();
+        if let Some(end) = updated["end"].as_str() {
+            stage.end = end.to_owned();
+        }
+        let ro_key = updated
+            .get("run_object")
+            .and_then(|ro| ro.get("key"))
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        stage.run_object_key = ro_key.clone();
+        if let Some(key) = ro_key.as_deref()
+            && let Some(&idx) = found_idx.get(key)
+            && found[idx].1["status"] == "running"
+            && found[idx].1["record"].as_str() == Some(stage.path.as_str())
+        {
             let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-            match crate::run::close_run_object(s, store, key, &role, &stage.path, &rec) {
+            match crate::run::close_run_object(s, store, key, &role, &stage.path, &updated) {
                 Ok(_) => {
                     found[idx].1["status"] = json!("closed");
                     found[idx].1["state"] = json!("killed");
@@ -3026,6 +3077,38 @@ fn close_dead_records(
                 Err(_) => {
                     *failed.entry("close_run".into()).or_default() += 1;
                 }
+            }
+        }
+    }
+
+    // Retry closing still-`running` run objects for records previously closed by this rule.
+    let mut retried: usize = 0;
+    for (stage_idx, rec) in retries {
+        if tried + retried >= MAX_DEAD_CLOSES {
+            break;
+        }
+        let stage = &stages[stage_idx];
+        let Some(key) = stage.run_object_key.as_deref() else {
+            continue;
+        };
+        let Some(&idx) = found_idx.get(key) else {
+            continue;
+        };
+        if found[idx].1["status"] != "running"
+            || found[idx].1["record"].as_str() != Some(stage.path.as_str())
+        {
+            continue;
+        }
+        retried += 1;
+        let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
+        match crate::run::close_run_object(s, store, key, &role, &stage.path, &rec) {
+            Ok(_) => {
+                found[idx].1["status"] = json!("closed");
+                found[idx].1["state"] = json!("killed");
+                changed.insert(found[idx].0.clone());
+            }
+            Err(_) => {
+                *failed.entry("close_run".into()).or_default() += 1;
             }
         }
     }
@@ -3664,7 +3747,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "records": {"closed": records_closed, "left": records_left},
         "failed": t.failed});
-    let status = if t.failed.is_empty() { 0 } else { 3 };
+    let status = if t.failed.keys().all(|k| k == "close_record_unwritable") {
+        0
+    } else {
+        3
+    };
     Ok((line, status))
 }
 
