@@ -390,6 +390,7 @@ class RoadTest(unittest.TestCase):
                 p, out = self._run()
                 self.assertEqual(p.returncode, 1, p.stdout)
                 self.assertEqual((out["end"], out["at_step"], out["code"]), ("stopped", "merge", outcome))
+                self.assertIn("--retry", out["next"])
                 self.assertEqual(len(self._calls("ap")), 0)
 
     # spec: specs/ap/road.md#R5
@@ -708,6 +709,7 @@ class RoadTest(unittest.TestCase):
             self.assertIn(f"{OWNER_REPO}#42@{HEAD}:weakened_gate", o["why"])
             self.assertIn("bypass_merge", o["why"])
             self.assertIn("other blocking findings, repair them and push instead", o["next"].lower())
+            self.assertIn("owner word", o["next"].lower())
             self.assertIn("--round 2", o["next"])
             self.assertIn("--gate-word <key>", o["next"])
             self.assertIn("rerun road", o["next"].lower())
@@ -937,6 +939,42 @@ class RoadTest(unittest.TestCase):
         reqs = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]
         self.assertEqual(len(reqs), 1)
         self.assertNotIn("intent", reqs[0])
+
+    # spec: specs/ap/road.md#R4
+    # spec: specs/ap/road.md#R8
+    def test_37_merge_open_reads_store_then_stops_without_refusal(self):
+        self.cfg["merge_req_refusal"] = {"code": "merge_open", "field": "pull_request", "detail": "merge open", "rc": 10}
+        m_q = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "queued", "outcome": "pending", "queued_at": "2026-12-26T16:02:00Z"}
+        m_l = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}
+        self.cfg["merge_seq"] = [[], [], [], [m_q], [m_l], [m_l]]
+        self._save()
+        p1, o1 = self._run()
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertEqual(o1["end"], "installed")
+        self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 1)
+        rec1 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec1.get("refusal"))
+
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = [[], [], [], [], []]
+        self._save()
+        p2, o2 = self._run()
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+        self.assertEqual((o2["end"], o2["at_step"], o2["code"]), ("stopped", "merge", "merge_open"))
+        self.assertEqual(o2["seconds"]["merge"], 120)
+        self.assertIn("ap merge status --text", o2["next"])
+        self.assertIn("rerun road", o2["next"].lower())
+        rec2 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec2.get("refusal"))
+        merge_reads = [c for c in self._calls("ont") if json.loads(c["extra"]).get("object_type") == "merge"]
+        self.assertEqual(len(merge_reads), 5)
+
+        p3, o3 = self._run()
+        self.assertEqual(p3.returncode, 1, p3.stdout + p3.stderr)
+        self.assertFalse(o3.get("again", False))
+        self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 2)
 
 
 if __name__ == "__main__":

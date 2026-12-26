@@ -218,7 +218,7 @@ def main():
             if rv.get("verdict") == "repair":
                 if has_weakened_gate(rv.get("report")):
                     target = f"{a.repo}#{a.pr}@{head}:weakened_gate"
-                    nxt = f"If {rv.get('report') or 'the report'} has other blocking findings, repair them and push instead; else run lead-review {a.pr} --repo {a.repo} ... --round {nr} --gate-word <key> by hand, then rerun road."
+                    nxt = f"If {rv.get('report') or 'the report'} has other blocking findings, repair them and push instead; else get the owner word for that target, then run lead-review {a.pr} --repo {a.repo} ... --round {nr} --gate-word <key> by hand, then rerun road."
                     finish(st, "stopped", "review", "gate_weakened", f"weakened gate on target {target} (class bypass_merge)", nxt, 3, refusal=False)
                 finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
         finish(st, "stopped", "review", "review_missing", f"no packet review for {head[:8]}", f"Run lead-review {a.pr} --repo {a.repo} ... --round {nr} by hand, then rerun road.", 1, refusal=False)
@@ -242,7 +242,7 @@ def main():
             else: m = ms[-1]
             if m is not None:
                 oc = m.get("outcome") or "failed"; st["merge"] = {"key": m.get("key"), "outcome": oc, "commit": m.get("merged_commit")}
-                finish(st, "stopped", "merge", oc, m.get("detail") or f"merge closed with {oc}", f"Handle merge outcome {oc} and push or approve before rerunning road.", 1)
+                finish(st, "stopped", "merge", oc, m.get("detail") or f"merge closed with {oc}", f"Mend the cause of {oc}; after a new commit rerun road; on the same head rerun it with --retry.", 1)
         if requested: wait_or_timeout(st, MERGE_WAIT, deadline); continue
         cur, err = gh_pr_head(a.repo, a.pr)
         if err: errs += 1; check_unread(st, errs, "gh pr view", err, deadline); continue
@@ -252,22 +252,26 @@ def main():
         try: mr, mr_timed_out = subprocess.run(["ap", "merge", "request"], input=json.dumps(req), text=True, errors="replace", capture_output=True, timeout=60), False
         except subprocess.TimeoutExpired as exc: mr, mr_timed_out = subprocess.CompletedProcess(["ap", "merge", "request"], 124, "", str(exc)), True
         except OSError as exc: mr, mr_timed_out = subprocess.CompletedProcess(["ap", "merge", "request"], 124, "", str(exc)), False
-        if mr_timed_out:
-            unanswered = 0
-            while True:
-                ms2, err2 = ont_merges(head, a.repo)
-                if err2: errs += 1; check_unread(st, errs, "ont search merge", err2, deadline); continue
-                errs = 0
-                if [r for r in ms2 if r.get("key") not in prior_keys] if prior_keys else ms2: break
-                unanswered += 1
-                if unanswered >= 3: finish(st, "stopped", "merge", "request_unanswered", "ap merge request timed out and no merge appeared after 3 reads", "Rerun road.", 1, refusal=False)
-                wait_or_timeout(st, READ_FAIL_WAIT, deadline)
-            continue
-        md = jdict(mr.stdout) or jdict(mr.stderr) or {}
-        if mr.returncode != 0 or "error" in md:
-            er = md.get("error") if isinstance(md.get("error"), dict) else {}; code = er.get("code") or "merge_request_failed"; detail = er.get("detail")
-            why = detail if isinstance(detail, str) else (json.dumps(detail) if detail is not None else (mr.stderr.strip() or f"exit {mr.returncode}"))
-            finish(st, "stopped", "merge", code, why, f"Resolve {code} and rerun road with --retry.", 3 if code in WORD_CODES else 1, refusal=True)
-        st["merge"] = {"key": md.get("merge"), "outcome": "pending", "commit": None}; wait_or_timeout(st, MERGE_WAIT, deadline)
+        if not mr_timed_out:
+            md = jdict(mr.stdout) or jdict(mr.stderr) or {}
+            if mr.returncode != 0 or "error" in md:
+                er = md.get("error") if isinstance(md.get("error"), dict) else {}; code = er.get("code") or "merge_request_failed"; detail = er.get("detail")
+                why = detail if isinstance(detail, str) else (json.dumps(detail) if detail is not None else (mr.stderr.strip() or f"exit {mr.returncode}"))
+                if code not in ("merge_open", "already_landed"):
+                    finish(st, "stopped", "merge", code, why, f"Resolve {code} and rerun road with --retry.", 3 if code in WORD_CODES else 1, refusal=True)
+                stop_why, stop_next = why, "Another merge of this pull request may be open, see ap merge status --text, then rerun road."
+            else:
+                st["merge"] = {"key": md.get("merge"), "outcome": "pending", "commit": None}; wait_or_timeout(st, MERGE_WAIT, deadline); continue
+        else:
+            code, stop_why, stop_next = "request_unanswered", "ap merge request timed out and no merge appeared after 3 reads", "Rerun road."
+        unanswered = 0
+        while True:
+            ms2, err2 = ont_merges(head, a.repo)
+            if err2: errs += 1; check_unread(st, errs, "ont search merge", err2, deadline); continue
+            errs = 0
+            if [r for r in ms2 if r.get("key") not in prior_keys] if prior_keys else ms2: break
+            unanswered += 1
+            if unanswered >= 3: finish(st, "stopped", "merge", code, stop_why, stop_next, 1, refusal=False)
+            wait_or_timeout(st, READ_FAIL_WAIT, deadline)
 
 if __name__ == "__main__": main()
