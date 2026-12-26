@@ -155,6 +155,13 @@ What it proves, and why a pasted list of commands did not:
   `install` or `back` ends with `freeze_stays` and `"frozen":true`: the detail says who it is, `"after"` what had stopped
   the verb. When that process has ended, `$M lift`, or the same verb again. When the backup timer does not start either,
   the code is `timer_stopped`, `"after":"freeze_stays"`, and who it is stands in `"after_detail"`.
+- **The pupil-name readers can read the store before and after.** Step `names` runs after `preflight` and before
+  anything of the store or the database is touched (also with `--until rehearsal`): it runs `ap-pupil-terms` and
+  `ap-live-copy` beside `AP_MOVE_TOOL` (`--check-store --academy-db <live>`), and both must answer the live store with
+  the same count (else `names_unread`, naming only the program and its code or `no answer`). Inside step `marker`,
+  after comparing the roster with the backup and while still frozen, it asks both again: both must answer `postgresql`
+  with the count from before (else `names_unread` or `names_differ`, and the move returns to SQLite; after a kill that
+  found the marker set, they must agree with each other). `back`, `lift` and `status` do not ask.
 
 **When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
 freeze by itself unless it says `freeze_stays`; a kill or a power loss leaves it, and the terminal then reads but takes no

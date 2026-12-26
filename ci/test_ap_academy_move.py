@@ -231,6 +231,58 @@ if __name__ == "__main__":
     sys.exit(0 if out["ok"] else 1)
 '''.replace("PYTHON", sys.executable, 1)
 
+# Fake ap-pupil-terms / ap-live-copy implementing --check-store with bed flags for failure modes.
+FAKE_READER = r'''#!PYTHON
+import json, os, sqlite3, sys
+from pathlib import Path
+me, argv = os.path.basename(sys.argv[0]), sys.argv[1:]
+bed = Path(os.environ["BED"])
+with open(bed / "log", "a") as fh:
+    fh.write(" ".join([me, *argv]) + "\n")
+
+def flag(name):
+    p = bed / name
+    if not p.exists():
+        return False
+    n = p.read_text().strip()
+    if n:
+        p.unlink() if n == "1" else p.write_text(str(int(n) - 1))
+    return True
+
+def say(value, code=0):
+    print(json.dumps(value, separators=(",", ":")))
+    sys.exit(code)
+
+if flag(f"{me}-old") or len(argv) != 3 or argv[0] != "--check-store" or argv[1] != "--academy-db":
+    print("usage: SECRET_USAGE_DETAIL", file=sys.stderr)
+    sys.exit(2)
+if flag(f"{me}-fail"):
+    print("SECRET_STDERR_DETAIL", file=sys.stderr)
+    say({"ok": False, "error": {"code": "store_unreadable"}}, 1)
+if flag(f"{me}-bad-json"):
+    print("SECRET_RAW_STDOUT")
+    sys.exit(0)
+store_path = Path(argv[2])
+marker = (store_path.parent / "backend.json").exists()
+if marker and flag(f"{me}-after-fail"):
+    print("SECRET_STDERR_DETAIL", file=sys.stderr)
+    say({"ok": False, "error": {"code": "store_unreadable"}}, 1)
+store = "sqlite" if marker and flag(f"{me}-after-sqlite") else ("postgresql" if marker else "sqlite")
+if flag(f"{me}-pg"):
+    store = "postgresql"
+db = bed / "database.sqlite" if (store == "postgresql" and (bed / "database.sqlite").exists()) else store_path
+c = sqlite3.connect(db)
+pupils = c.execute("SELECT count(DISTINCT action_id) FROM action_log").fetchone()[0]
+c.close()
+if flag(f"{me}-differ") or (marker and flag(f"{me}-after-differ")):
+    pupils += 1
+if flag(f"{me}-extra"):
+    print(json.dumps({"ok": True, "store": store, "pupils": pupils}, separators=(",", ":")))
+    print("SECRET_EXTRA_LINE")
+    sys.exit(0)
+say({"ok": True, "store": store, "pupils": pupils})
+'''.replace("PYTHON", sys.executable, 1)
+
 # The script, killed (SIGKILL: no way back runs) just before or after its `put` or `remove` of the file of a name.
 KILLED = r'''
 import importlib.machinery, importlib.util, os, signal, sys
@@ -291,6 +343,8 @@ class Bed(unittest.TestCase):
         for name in ("ap-academy-move", "backup-store.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         self.program(scripts / "ap-pg", FAKE_AP_PG)
+        for name in ("ap-pupil-terms", "ap-live-copy"):
+            self.program(scripts / name, FAKE_READER)
         self.program(scripts / "ap-academy-rehearse", "import json, os, sys\n"
                      "ok = not os.path.exists(os.environ['BED'] + '/rehearsal-fails')\n"
                      "assert os.environ['AP_REHEARSE_BACKUP_DIR'].endswith('/store/backup')\n"
@@ -420,8 +474,14 @@ class Bed(unittest.TestCase):
 class Install(Bed):
     def test_the_whole_way_there_moves_every_action_and_the_timer_runs_again(self):
         steps = self.moved()
-        self.assertEqual(list(steps), ["preflight", "script", "database", "rehearsal", "quiet", "freeze", "backup", "compare",
-                                       "copy", "cache", "marker", "lift", "indexes", "dump", "timer"])
+        self.assertEqual(list(steps), ["preflight", "names", "script", "database", "rehearsal", "quiet", "freeze", "backup",
+                                       "compare", "copy", "cache", "marker", "lift", "indexes", "dump", "timer"])
+        self.assertEqual(steps["names"]["store"], "sqlite")
+        self.assertEqual(steps["names"]["pupils"], 1)
+        self.assertEqual(steps["marker"]["pupils"], 1)
+        for name in ("ap-pupil-terms", "ap-live-copy"):
+            calls = [l for l in self.log() if l.startswith(f"{name} ")]
+            self.assertEqual(len(calls), 2, (name, calls))
         self.assertEqual(self.held(), ["before"])
         self.assertGreater(steps["backup"]["at"], steps["freeze"]["at"], "whole seconds: the same one proves nothing")
         self.assertGreater(steps["dump"]["at"], steps["backup"]["at"])
@@ -704,6 +764,94 @@ class Install(Bed):
         self.flag("copy-differs", "1")
         code, last, _ = self.move("install")
         self.assertEqual((code, last["error"]["code"], last["error"]["after"]), (1, "timer_stopped", "sync_failed"))
+
+    def test_names_refuses_before_the_freeze_and_uses_the_readers_beside_the_tool(self):
+        scripts = self.bed / "clone" / "scripts"
+        # Move the tool and working readers to a separate checkout dir while removing readers beside ap-academy-move.
+        other = self.bed / "host-checkout" / "scripts"
+        other.mkdir(parents=True)
+        shutil.copy2(scripts / "ap-pg", other / "ap-pg")
+        for name in ("ap-pupil-terms", "ap-live-copy"):
+            shutil.copy2(scripts / name, other / name)
+            (scripts / name).unlink()
+        code, last, steps = self.move("install", "--until", "rehearsal", AP_MOVE_TOOL=str(other / "ap-pg"))
+        self.assertEqual((code, last["store"], steps["names"]["ok"]), (0, "sqlite", True), (last, steps))
+        (self.bed / "database-made").unlink(missing_ok=True)
+        (self.bed / "role-made").unlink(missing_ok=True)
+        # Missing reader beside AP_MOVE_TOOL fails even if a reader exists beside ap-academy-move.
+        for name in ("ap-pupil-terms", "ap-live-copy"):
+            self.program(scripts / name, FAKE_READER)
+        (other / "ap-live-copy").unlink()
+        last, steps = self.stopped(["install"], "names_unread", AP_MOVE_TOOL=str(other / "ap-pg"))
+        self.assertEqual((list(steps), self.marked(), (self.bed / "database-made").exists()),
+                         (["preflight", "names"], False, False))
+        self.assertEqual(last["error"]["detail"], "ap-live-copy: no answer")
+        # ok:false, unknown option, bad JSON, extra line, wrong store, and mismatched counts before freeze.
+        cases = (
+            ("ap-pupil-terms-fail", "ap-pupil-terms: store_unreadable"),
+            ("ap-live-copy-old", "ap-live-copy: no answer"),
+            ("ap-pupil-terms-bad-json", "ap-pupil-terms: no answer"),
+            ("ap-live-copy-extra", "ap-live-copy: no answer"),
+            ("ap-pupil-terms-pg", "ap-pupil-terms: store is postgresql, expected sqlite"),
+            ("ap-live-copy-differ", "ap-live-copy: 2 != 1"),
+        )
+        for flag_name, expected_detail in cases:
+            with self.subTest(flag_name):
+                self.setUp()
+                self.flag(flag_name, "1")
+                last, steps = self.stopped(["install"], "names_unread")
+                self.assertEqual((list(steps), self.marked(), self.frozen(), (self.bed / "database-made").exists()),
+                                 (["preflight", "names"], False, False, False))
+                self.assertEqual(last["error"]["detail"], expected_detail)
+                self.assertNotIn("SECRET_", json.dumps(last))
+        # Also checked with --until rehearsal.
+        self.setUp()
+        self.flag("ap-live-copy-fail", "1")
+        last, steps = self.stopped(["install", "--until", "rehearsal"], "names_unread")
+        self.assertEqual((list(steps), last["error"]["detail"], (self.bed / "database-made").exists()),
+                         (["preflight", "names"], "ap-live-copy: store_unreadable", False))
+
+    def test_names_failure_after_the_marker_returns_the_store_to_sqlite(self):
+        cases = (
+            ("ap-pupil-terms-after-sqlite", "names_unread", "ap-pupil-terms: store is sqlite, expected postgresql"),
+            ("ap-live-copy-after-fail", "names_unread", "ap-live-copy: store_unreadable"),
+            ("ap-pupil-terms-after-differ", "names_differ", "ap-pupil-terms: 2 != 1"),
+        )
+        for flag_name, expected_code, expected_detail in cases:
+            with self.subTest(flag_name):
+                self.setUp()
+                self.flag(flag_name, "1")
+                last, steps = self.stopped(["install"], expected_code)
+                self.assertEqual((self.marked(), self.frozen(), steps["marker"]["ok"], steps["return"]["store"]),
+                                 (False, False, False, "sqlite"))
+                self.assertEqual(last["error"]["detail"], expected_detail)
+                self.assertNotIn("SECRET_", json.dumps(last))
+                self.assertEqual(self.held(), ["before", "after-the-stop"])
+
+    def test_killed_run_with_marker_requires_both_readers_to_agree(self):
+        self.flag("kill-at-read", "1")
+        self.assertEqual(self.move("install")[0], -signal.SIGKILL)
+        self.assertTrue(self.marked() and self.frozen())
+        self.flag("ap-live-copy-differ", "1")
+        last, steps = self.stopped(["install"], "names_differ")
+        self.assertEqual((self.marked(), self.frozen(), steps["marker"]["ok"], steps["return"]["store"]),
+                         (False, False, False, "sqlite"))
+        self.assertEqual(last["error"]["detail"], "ap-live-copy: 2 != 1")
+        self.assertEqual(self.held(), ["before", "after-the-stop"])
+
+    def test_back_and_lift_work_when_both_readers_refuse(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.flag("ap-pupil-terms-fail")
+        self.flag("ap-live-copy-fail")
+        (self.store / "freeze.json").write_text('{"reason":"ap-academy-move","for":"install"}')
+        code, last, steps = self.move("lift")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "lift", "store": "postgresql", "frozen": False}), steps)
+        code, last, steps = self.move("status")
+        self.assertEqual((code, last["store"]), (0, "postgresql"), steps)
+        code, last, steps = self.move("back")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}), steps)
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
 
 
 class Back(Bed):
