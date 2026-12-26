@@ -51,6 +51,7 @@ struct F {
     unqualified: Option<&'static str>,
     truncated: bool,
     refuse: Option<(&'static str, Value)>,
+    read_override: Option<(bool, Vec<u8>)>,
     /// A review the view lists and `get` does not know.
     ghost: Option<String>,
     /// The view states one row too many.
@@ -84,8 +85,6 @@ struct F {
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
     git_merged_prs: BTreeSet<(String, u64)>,
-    /// When set, items from this index onward in `ont read` return exit 2 `read_list_timeout`.
-    timeout_from: Option<usize>,
 }
 impl F {
     fn empty() -> Self {
@@ -99,6 +98,7 @@ impl F {
             unqualified: None,
             truncated: false,
             refuse: None,
+            read_override: None,
             ghost: None,
             skew: false,
             log: vec![],
@@ -115,7 +115,6 @@ impl F {
             installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
-            timeout_from: None,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -136,70 +135,87 @@ impl F {
     fn fields(o: &Value) -> Value {
         let mine = o.as_object().unwrap().iter();
         mine.map(|(k, v)| {
-            let fv = if *v == json!({"kind": "missing"}) {
+            let wrapped = if v.is_object() && v.get("kind").and_then(Value::as_str).is_some() {
                 v.clone()
             } else {
                 json!({"kind": "value", "value": v})
             };
-            (k.clone(), fv)
+            (k.clone(), wrapped)
         })
         .collect()
     }
     fn search(&self, b: &Value) -> Answer {
+        self.search_with(b, false)
+    }
+    fn search_with(&self, b: &Value, r11: bool) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().unwrap();
         let props = &self.schema["object_types"][kind]["properties"];
-        let owner_ontology = self.schema["object_types"][kind]["owner"] == "ontology";
         let mut qualified = self.unqualified != Some(kind);
-        // Under `engine/specs/ont/read-sql.md` R11: absent optional properties of an
-        // Ontology-owned type are null (not unknown) and stay qualified; an explicit
-        // `{"kind": "missing"}` or an absent required/source-owned property stays unknown and
-        // makes the answer unqualified only when the filter's three-valued verdict is not false.
-        let eval_clause = |o: &Value, c: &Value| -> (Option<bool>, bool) {
-            let (name, is_in, rhs) = match (c.get("eq"), c.get("in")) {
-                (Some(e), _) => (e[0].as_str().unwrap(), false, &e[1]),
-                (_, Some(i)) => (i[0].as_str().unwrap(), true, &i[1]),
+        let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
+        if !r11 {
+            for c in all {
+                // As on the engine: a filter on an optional property is not qualified.
+                qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+            }
+        }
+        // 0 = false, 1 = unknown, 2 = true (engine/specs/ont/read-sql.md R11).
+        let eval_cond = |o: &Value, c: &Value| -> u8 {
+            let name = prop(c);
+            let name = name.as_str().unwrap();
+            let raw = o.as_object().and_then(|m| m.get(name));
+            let explicit_non_val = raw.is_some_and(|v| {
+                v.is_object()
+                    && v.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k != "value")
+            });
+            if explicit_non_val {
+                return 1;
+            }
+            if raw.is_none() {
+                return if props[name]["required"] == true {
+                    1
+                } else {
+                    0
+                };
+            }
+            let val = raw.unwrap();
+            let ok = match (c.get("eq"), c.get("in")) {
+                (Some(e), _) => val == &e[1],
+                (_, Some(i)) => i[1].as_array().unwrap().contains(val),
                 _ => panic!("filter {c}"),
             };
-            let is_optional_ontology = props[name]["required"] != true && owner_ontology;
-            match o.get(name) {
-                Some(v) if *v == json!({"kind": "missing"}) => (None, true),
-                None if !is_optional_ontology => (None, true),
-                opt => {
-                    let val = opt.unwrap_or(&Value::Null);
-                    let matched = if is_in {
-                        rhs.as_array().unwrap().contains(val)
-                    } else {
-                        val == rhs
-                    };
-                    (Some(matched), false)
-                }
-            }
+            if ok { 2 } else { 0 }
         };
-        let mut found: Vec<Value> = Vec::new();
+        let mut found: Vec<Value> = vec![];
         for ((k, key), o) in &self.objects {
             if k != kind {
                 continue;
             }
-            let mut any_false = false;
-            let mut any_unknown = false;
-            let mut used_unresolved = false;
+            let mut verdict = 2u8;
             for c in all {
-                let (v, unres) = eval_clause(o, c);
-                if unres {
-                    used_unresolved = true;
+                let v = eval_cond(o, c);
+                if v == 0 {
+                    verdict = 0;
+                    break;
                 }
-                match v {
-                    Some(false) => any_false = true,
-                    None => any_unknown = true,
-                    Some(true) => {}
+                if v == 1 {
+                    verdict = 1;
                 }
             }
-            if !any_false && used_unresolved {
+            if r11 && verdict == 1 {
                 qualified = false;
             }
-            if !any_false && !any_unknown {
-                found.push(json!({"id": oid(k, key), "head": {"fields": Self::fields(o)}}));
+            if verdict == 2 {
+                let mut fields = Self::fields(o);
+                if let Some(sel) = b.get("select").and_then(Value::as_array)
+                    && let Some(map) = fields.as_object_mut()
+                {
+                    let keep: Vec<&str> = sel.iter().filter_map(Value::as_str).collect();
+                    map.retain(|k, _| keep.contains(&k.as_str()));
+                }
+                found.push(json!({"id": oid(k, key), "head": {"fields": fields}}));
             }
         }
         let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
@@ -210,6 +226,33 @@ impl F {
         self.ok(
             json!({"basis": {"qualified": qualified}, "objects": found[from..to], "continuation": next}),
         )
+    }
+    fn read_list(&self, b: &Value) -> Answer {
+        if let Some((success, bytes)) = &self.read_override {
+            return Ok(Reply {
+                success: *success,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        assert_eq!(b["domain"], "work");
+        let reads = b["reads"].as_array().unwrap();
+        let answers: Vec<Value> = reads
+            .iter()
+            .map(|item| {
+                let ans = match item["op"].as_str().unwrap() {
+                    "get" => self.get(&item["request"]),
+                    "search" => self.search_with(&item["request"], true),
+                    "log" => self.log(&item["request"]),
+                    other => panic!("ont read item {other}"),
+                }
+                .unwrap();
+                let body: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                json!({"exit": if ans.success { 0 } else { 2 }, "answer": body})
+            })
+            .collect();
+        reply(true, json!({"status": "ok", "answers": answers}))
     }
     fn get(&self, b: &Value) -> Answer {
         let (kind, key) = (
@@ -398,41 +441,9 @@ impl System for F {
         match args[0].as_str() {
             "get" => self.get(input),
             "search" => self.search(input),
+            "read" => self.read_list(input),
             "render" => self.render(input),
             "log" => self.log(input),
-            "read" => {
-                let reads = input["reads"].as_array().unwrap();
-                let timeout_from = self.timeout_from.take();
-                let mut answers = Vec::with_capacity(reads.len());
-                for (i, item) in reads.iter().enumerate() {
-                    if timeout_from.is_some_and(|from| i >= from) {
-                        answers.push(json!({
-                            "exit": 2,
-                            "answer": {"status": "refused", "code": "read_list_timeout"},
-                        }));
-                        continue;
-                    }
-                    let op = item["op"].as_str().unwrap();
-                    let req = &item["request"];
-                    let ans = if let Some((command, answer)) = &self.refuse
-                        && *command == op
-                    {
-                        refused(answer.clone())
-                    } else {
-                        match op {
-                            "get" => self.get(req),
-                            "search" => self.search(req),
-                            "log" => self.log(req),
-                            other => panic!("ont read op {other}"),
-                        }
-                    }
-                    .unwrap();
-                    let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
-                    answers
-                        .push(json!({"exit": if ans.success { 0 } else { 2 }, "answer": parsed}));
-                }
-                reply(true, json!({"status": "ok", "answers": answers}))
-            }
             "fn" => {
                 let name = args.get(1).map_or("", String::as_str);
                 if let Some(answer) = self.fn_refusals.get(name) {
@@ -862,18 +873,16 @@ fn r1_arguments_are_store_text_all_and_one_key_else_usage() {
 // spec: specs/ap/status.md#R2
 #[test]
 fn r2_the_verb_only_reads() {
-    for (call, allowed) in [
-        (Call::Overview, &["get", "search", "render"][..]),
-        (
-            key("alpha-report"),
-            &["get", "search", "render", "read"][..],
-        ),
-        (key("u-run"), &["get", "search", "render"][..]),
-    ] {
+    for call in [Call::Overview, key("alpha-report"), key("u-run")] {
         let mut f = fixture();
         run(&mut f, &call); // the fake panics on any command that is not a read
         let names = f.names();
-        assert!(names.iter().all(|n| allowed.contains(n)), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| ["get", "search", "read", "render"].contains(n)),
+            "{names:?}"
+        );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
         assert!(
             f.reads.borrow().iter().all(|p| p == CONFIG || p == LAST),
@@ -888,7 +897,7 @@ fn r2_the_verb_only_reads() {
 fn r2_the_log_is_read_by_the_indicators_only() {
     let mut f = indicator_store();
     indicators_of(&mut f, None);
-    let reads = ["get", "search", "render", "log"];
+    let reads = ["get", "search", "read", "render", "log"];
     assert!(
         f.names().iter().all(|n| reads.contains(n)),
         "{:?}",
@@ -948,40 +957,21 @@ fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
         .filter(|c| c.0[0] == "search" && c.1["object_type"] == "unit")
         .count();
     assert!(pages >= 3, "{pages} pages of units");
-    let check_searches = |f: &F, allow_optional: &[(&str, &str)]| {
-        let check = |body: &Value| {
-            let kind = body["object_type"].as_str().unwrap();
-            for c in body["where"]["all"].as_array().unwrap() {
-                let p = c.as_object().unwrap().values().next().unwrap()[0]
-                    .as_str()
-                    .unwrap();
-                if allow_optional.contains(&(kind, p)) {
-                    continue;
-                }
-                assert_eq!(
-                    f.schema["object_types"][kind]["properties"][p]["required"], true,
-                    "{kind}.{p}"
-                );
-            }
-        };
-        for (args, body) in &f.calls {
-            if args[0] == "search" {
-                check(body);
-            } else if args[0] == "read" {
-                for item in body["reads"].as_array().unwrap() {
-                    if item["op"] == "search" {
-                        check(&item["request"]);
-                    }
-                }
-            }
+    for (args, body) in &f.calls {
+        if args[0] != "search" {
+            continue;
         }
-    };
-    check_searches(&f, &[]);
-    // `ap status <intent>` may filter `request` by optional `intent` or `subject` inside `ont read`,
-    // and by no other non-required property.
-    let mut f_intent = fixture();
-    run(&mut f_intent, &key("alpha-report"));
-    check_searches(&f_intent, &[("request", "intent"), ("request", "subject")]);
+        let kind = body["object_type"].as_str().unwrap();
+        for c in body["where"]["all"].as_array().unwrap() {
+            let p = c.as_object().unwrap().values().next().unwrap()[0]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                f.schema["object_types"][kind]["properties"][p]["required"], true,
+                "{kind}.{p}"
+            );
+        }
+    }
     // A list that is not qualified is refused naming the list.
     for (kind, list) in [
         ("request", "requests"),
@@ -1957,15 +1947,6 @@ fn r22_a_refusal_of_the_store_keeps_its_code_and_names_the_step() {
         ("store_refused", "requests", json!("store_unavailable"))
     );
     assert_eq!(ap::store::code(&e), "store_unavailable");
-    // `F.refuse` for `search` also applies to search items inside `ont read`.
-    let mut f = fixture();
-    f.refuse = Some(("search", json!({"code": "store_unavailable"})));
-    let e = refusal(&mut f, &key("alpha-report"));
-    assert_eq!(
-        (e.code, e.field.as_str(), e.detail["code"].clone()),
-        ("store_refused", "criteria", json!("store_unavailable"))
-    );
-    assert!(f.names().contains(&"read"));
     // An answer that is not the engine's is unreadable, never printed.
     let mut f = fixture();
     f.refuse = None;
@@ -7149,298 +7130,63 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
     assert!(last.ends_with("more)"), "{last}");
 }
 
-// spec: specs/ap/intent.md#R18
+// spec: specs/ap/status.md#R3
 #[test]
-fn r18_intent_shown_read_list_timeout_reasks_timed_out_searches() {
-    let mut f = F::empty();
-    let fields = json!({"status": "draft", "outcome": "O", "first_user": "U"});
-    intent(
-        &mut f,
-        "widget-report",
-        "draft",
-        json!({"outcome": "O", "first_user": "U"}),
-    );
-    f.objects.insert(
-        ("criterion".into(), "cr-1".into()),
-        json!({"intent": oid("intent", "widget-report"), "statement": "S", "check": "C",
-            "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
-    );
-    f.objects.insert(
-        ("request".into(), "q-1".into()),
-        json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
-            "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
-    );
-
-    let full = ap::store::intent_shown(&mut f, None, "widget-report", fields.clone()).unwrap();
-    assert_eq!(
-        full["criteria"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["criterion"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["cr-1"]
-    );
-    assert_eq!(
-        full["requests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["request"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["q-1"]
-    );
-    f.timeout_from = Some(1);
-    f.calls.clear();
-    let retried = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap();
-    assert_eq!(
-        serde_json::to_vec(&retried).unwrap(),
-        serde_json::to_vec(&full).unwrap()
-    );
-    assert_eq!(
-        f.calls
-            .iter()
-            .map(|c| c.0[0].as_str())
-            .collect::<Vec<&str>>(),
-        ["read", "search", "search"]
-    );
-}
-
-// spec: specs/ap/intent.md#R18
-#[test]
-fn r18_intent_shown_explicit_missing_ref_qualified_when_filter_false() {
-    let mut f = F::empty();
-    let fields = json!({"status": "draft", "outcome": "O", "first_user": "U"});
-    intent(
-        &mut f,
-        "widget-report",
-        "draft",
-        json!({"outcome": "O", "first_user": "U"}),
-    );
-    f.objects.insert(
-        ("request".into(), "q-1".into()),
-        json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
-            "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
-    );
-    // Explicitly missing `intent` and `subject` on an aside request: filter verdict is false.
-    f.objects.insert(
-        ("request".into(), "q-aside".into()),
-        json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
-            "status": "current", "route": "aside",
-            "topic": "aside", "kind": "order", "said_at": "2026-11-17T12:01:00Z", "words_verified": true}),
-    );
-    let shown = ap::store::intent_shown(&mut f, None, "widget-report", fields.clone()).unwrap();
-    let reqs: Vec<&str> = shown["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["request"].as_str().unwrap())
-        .collect();
-    assert_eq!(reqs, ["q-1"]);
-
-    // Explicitly missing `subject` on a current `route: "subject"` request: `ont read`'s
-    // subject search is unqualified, so `intent_shown` falls back once to the filter-free
-    // single calls and keeps only `q-1`.
-    f.objects.insert(
-        ("request".into(), "q-subj-missing".into()),
-        json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
-            "status": "current", "route": "subject",
-            "topic": "missing", "kind": "order", "said_at": "2026-11-17T12:02:00Z", "words_verified": true}),
-    );
-    f.calls.clear();
-    let shown = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap();
-    let reqs: Vec<&str> = shown["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["request"].as_str().unwrap())
-        .collect();
-    assert_eq!(reqs, ["q-1"]);
-    assert_eq!(
-        f.calls.iter().map(|c| c.0[0].as_str()).collect::<Vec<_>>(),
-        ["read", "search", "search", "search"]
-    );
-}
-
-// spec: specs/ap/intent.md#R18
-#[test]
-fn r18_status_intent_falls_back_to_filter_free_searches_on_pre_1155_engine() {
-    struct Pre1155 {
-        inner: F,
-        knows_read: bool,
-        unqualified_criterion: bool,
-    }
-    impl Pre1155 {
-        fn has_missing_request_field(&self, field: &str) -> bool {
-            self.inner.objects.iter().any(|((k, _), o)| {
-                k == "request" && o.get(field) == Some(&json!({"kind": "missing"}))
-            })
-        }
-        fn apply_pre_1155(&self, req: &Value, mut parsed: Value) -> Value {
-            let kind = req["object_type"].as_str().unwrap_or_default();
-            if self.unqualified_criterion && kind == "criterion" {
-                parsed["result"]["basis"]["qualified"] = json!(false);
-                return parsed;
-            }
-            if kind == "request"
-                && let Some(all) = req["where"]["all"].as_array()
-            {
-                let filters_opt_ref = all.iter().any(|c| {
-                    let p = c["eq"][0].as_str().or(c["in"][0].as_str());
-                    matches!(p, Some(f @ ("intent" | "subject")) if self.has_missing_request_field(f))
-                });
-                if filters_opt_ref {
-                    parsed["result"]["basis"]["qualified"] = json!(false);
-                }
-            }
-            parsed
-        }
-    }
-    impl System for Pre1155 {
-        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("read") {
-                if !self.knows_read {
-                    self.inner.calls.push((a.to_vec(), i.clone()));
-                    return refused(json!({"code": "invalid_argument", "field": "command"}));
-                }
-                let ans = self.inner.call(p, a, i, ms).unwrap();
-                let mut v: Value = serde_json::from_slice(&ans.bytes).unwrap();
-                let reads = i["reads"].as_array().unwrap();
-                for (req, slot) in reads.iter().zip(v["answers"].as_array_mut().unwrap()) {
-                    if req["op"] == "search" && slot["exit"] == 0 {
-                        let patched = self.apply_pre_1155(&req["request"], slot["answer"].take());
-                        slot["answer"] = patched;
-                    }
-                }
-                return reply(ans.success, v);
-            }
-            let ans = self.inner.call(p, a, i, ms)?;
-            if a.first().map(String::as_str) == Some("search") && ans.success {
-                let v: Value = serde_json::from_slice(&ans.bytes).unwrap();
-                return reply(true, self.apply_pre_1155(i, v));
-            }
-            Ok(ans)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d);
-        }
-        fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-
-    let make = || {
-        let mut f = F::empty();
-        intent(
-            &mut f,
-            "widget-report",
-            "draft",
-            json!({"outcome": "O", "first_user": "U"}),
-        );
-        criterion(&mut f, "cr-1", "widget-report", "open");
+fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
+    let setup = || {
+        let mut f = fixture();
         f.put(
             "request",
-            "q-1",
-            json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
-                "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
+            "q-routed",
+            json!({"topic": "walk/one", "kind": "order", "said_at": "2026-11-17T08:30:00Z", "status": "current",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
         );
         f.put(
             "request",
-            "q-subj",
-            json!({"subject": oid("intent", "widget-report"), "status": "current", "route": "subject",
-                "topic": "S", "kind": "order", "said_at": "2026-11-17T12:00:01Z", "words_verified": true}),
+            "q-sub",
+            json!({"topic": "walk/two", "kind": "order", "said_at": "2026-11-17T08:31:00Z", "status": "current",
+                "route": "subject", "subject": oid("intent", "alpha-report"), "words_verified": true}),
         );
         f.put(
             "request",
             "q-aside",
-            json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
-                "status": "current", "route": "aside",
-                "topic": "aside", "kind": "order", "said_at": "2026-11-17T12:01:00Z", "words_verified": true}),
+            json!({"topic": "walk/three", "kind": "order", "said_at": "2026-11-17T08:32:00Z", "status": "set_aside",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
         );
-        f.calls.clear();
+        f.put(
+            "request",
+            "q-miss",
+            json!({"topic": "walk/four", "kind": "order", "said_at": "2026-11-17T08:33:00Z", "status": "set_aside",
+                "route": "intent", "intent": {"kind": "missing"}, "words_verified": true}),
+        );
         f
     };
-
-    let want_bytes = concat!(
-        r#"{"amended_at":"2026-11-17T09:00:00Z","confirmed":"no","criteria":["#,
-        r#"{"baseline":null,"check":"count","checked_at":null,"criterion":"cr-1","evidence":null,"state":"open","statement":"cr-1 holds."}"#,
-        r#"],"findings":[],"findings_elsewhere":0,"first_user":"U","holds":[],"intent":"widget-report","origin":{"namespace":{"account":"root","instance":"vps://palantirkc"},"native_key":"q-start","object_type":"request"},"outcome":"O","plan_reviews":[],"requests":["#,
-        r#"{"kind":"order","request":"q-1","said_at":"2026-11-17T12:00:00Z","topic":"T","words_verified":true},"#,
-        r#"{"kind":"order","request":"q-subj","said_at":"2026-11-17T12:00:01Z","topic":"S","words_verified":true}"#,
-        r#"],"requests_count":2,"status":"draft","units":[]}"#
-    )
-    .as_bytes();
-
-    // 1. Engine refuses `read` and lacks PR #1155: single calls use status/route only and match bytes.
-    let mut no_read = Pre1155 {
-        inner: make(),
-        knows_read: false,
-        unqualified_criterion: false,
-    };
-    let got_no_read = execute(&mut no_read, None, &key("widget-report")).unwrap();
-    assert_eq!(serde_json::to_vec(&got_no_read).unwrap(), want_bytes);
-    let single_req_searches: Vec<&Value> = no_read
-        .inner
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(single_req_searches.len(), 2);
+    let mut old_f = setup();
+    old_f.read_override = Some((
+        false,
+        serde_json::to_vec(&json!({"status": "refused", "code": "invalid_argument"})).unwrap(),
+    ));
+    let old_v = run(&mut old_f, &key("alpha-report"));
+    let mut new_f = setup();
+    let new_v = run(&mut new_f, &key("alpha-report"));
     assert_eq!(
-        single_req_searches[0]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
     );
+    assert_eq!(new_f.names().iter().filter(|n| **n == "read").count(), 1);
     assert_eq!(
-        single_req_searches[1]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
-    );
-
-    // 2. Engine knows `read` and lacks PR #1155: falls back once to single calls and matches bytes.
-    let mut with_read = Pre1155 {
-        inner: make(),
-        knows_read: true,
-        unqualified_criterion: false,
-    };
-    let got_with_read = execute(&mut with_read, None, &key("widget-report")).unwrap();
-    assert_eq!(serde_json::to_vec(&got_with_read).unwrap(), want_bytes);
-    assert_eq!(
-        with_read
-            .inner
+        new_f
             .calls
             .iter()
-            .filter(|c| c.0[0] == "read")
-            .count(),
-        1
-    );
-    assert_eq!(
-        with_read
-            .inner
-            .calls
-            .iter()
-            .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
-            .count(),
-        2
-    );
-
-    // 3. Unqualified `criterion` search inside `read` stays refused with no fallback.
-    let mut bad_crit = Pre1155 {
-        inner: make(),
-        knows_read: true,
-        unqualified_criterion: true,
-    };
-    let err = execute(&mut bad_crit, None, &key("widget-report")).unwrap_err();
-    assert_eq!(
-        (ap::store::code(&err).as_str(), err.field.as_str()),
-        ("store_answer_unqualified", "criteria")
-    );
-    assert_eq!(
-        bad_crit
-            .inner
-            .calls
-            .iter()
-            .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+            .filter(|c| c.0[0] == "search"
+                && matches!(c.1["object_type"].as_str(), Some("criterion" | "request")))
             .count(),
         0
+    );
+    let read_call = new_f.calls.iter().find(|c| c.0[0] == "read").unwrap();
+    assert_eq!(read_call.1["reads"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        strs(&column(&new_v["requests"], "request")),
+        ["q-routed", "q-sub"]
     );
 }

@@ -742,9 +742,7 @@ fn first_use(r: &Value, key: &str, given: &[Value]) -> Option<Value> {
 /// `findings_left` when a finding `open` or `planned` has the intent `key` as its `intent` (R31). An intent
 /// that has ended already is the store's to answer.
 fn findings_settled(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(), Failure> {
-    // `intent` is optional on `finding`: an absent `intent` is null under `read-sql.md` R11,
-    // while an explicit non-value `intent` (e.g. `missing`) leaves an `open`/`planned` finding
-    // unqualified. Filter only `state` here and check `intent` on the returned rows.
+    // `intent` is optional on a finding, so a filter on it is not qualified: the rows are kept here.
     let live = vec![json!({"in": ["state", ["open", "planned"]]})];
     let live = store::search_selected(s, store, "finding", live, &["intent"], store::BULK_PAGE);
     let mut left: Vec<String> = at(live, "findings")?
@@ -1591,10 +1589,47 @@ fn readiness<S: System>(
         "advisories": advisories,
     }))
 }
+fn order_criteria(v: &mut Value, logged: &[String]) {
+    let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
+    if let Some(list) = v["criteria"].as_array_mut() {
+        // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
+        list.sort_by_key(place);
+    }
+}
 /// `show`: the intent as the store holds it, with its criteria and the requests routed to it.
 fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Failure> {
     only(r, "op intent", "")?;
-    store::intent_show(s, store, key(r, "intent")?)
+    let key = key(r, "intent")?;
+    if let Some(parts) = store::read_intent_parts(s, store, key, true)
+        && let Some(intent) = parts.intent
+    {
+        let mut v =
+            store::assemble_intent_shown(key, intent, parts.criteria, parts.requests, parts.routed);
+        order_criteria(&mut v, &parts.logged);
+        return Ok(v);
+    }
+    let intent = at(store::get(s, store, "intent", key), "intent")?;
+    let v = intent.ok_or_else(|| error("unknown_intent", "intent"))?;
+    let mut v = store::intent_shown_single(s, store, key, v)?;
+    let needed: std::collections::HashSet<String> = v["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["criterion"].as_str().map(str::to_owned))
+        .collect();
+    // 0 or 1 criteria has only one order, so R18 needs no `ont log` scan.
+    if needed.len() <= 1 {
+        return Ok(v);
+    }
+    // `added_at` is equal to the second for the criteria of one `draft` and their keys are hashes,
+    // and R18 places any criterion absent from the log ahead of logged ones: read `ont log` with
+    // early exit as soon as every criterion key of this intent has been found.
+    let logged = at(
+        store::criteria_logged_subset(s, store, key, &needed),
+        "criteria",
+    )?;
+    order_criteria(&mut v, &logged);
+    Ok(v)
 }
 /// The lines of `show --text`.
 pub fn text_of(v: &Value) -> String {

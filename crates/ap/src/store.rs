@@ -138,7 +138,7 @@ fn call_store(
         };
     };
     let mut req = match command {
-        [op @ ("get" | "search" | "aggregate" | "log" | "describe" | "read")] => {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
             json!({ "door": 1, "verb": "read", "op": op, "input": body })
         }
         ["action", op @ ("validate" | "apply"), ..] => {
@@ -703,212 +703,18 @@ pub fn head(
 ) -> Result<Option<(String, Value)>, Failure> {
     Ok(head_now(s, store, kind, key)?.map(|(revision, fields, _)| (revision, fields)))
 }
-/// One item of an `ont read` list (`engine/specs/ont/read-sql.md` R48).
-#[derive(Clone, Debug)]
-pub enum ReadItem<'a> {
-    Get { kind: &'a str, key: &'a str },
-    Search { request: Value },
-    Log { request: Value },
-}
-
-impl ReadItem<'_> {
-    fn to_json(&self) -> Value {
-        match self {
-            ReadItem::Get { kind, key } => {
-                json!({"op": "get", "request": {"id": id(kind, key)}})
-            }
-            ReadItem::Search { request } => json!({"op": "search", "request": request}),
-            ReadItem::Log { request } => json!({"op": "log", "request": request}),
-        }
-    }
-}
-
-/// One answered item of an `ont read` list: its exit status and JSON body.
-#[derive(Clone, Debug)]
-pub struct ReadAnswer {
-    pub exit: u64,
-    pub answer: Value,
-}
-
-const READ_LIST_MAX: usize = 32;
-
-/// Sends 1 to 32 read items of `domain` in one `ont read` call (`engine/specs/ont/read-sql.md` R48)
-/// through [`answer_in`] with `within` (`(retries, ms)`), returning the parsed per-item answers.
-pub(crate) fn read_batch(
+/// The head as `head` reads it, with the `now` of the answer (seconds since the epoch) when it has one.
+pub fn head_now(
     s: &mut impl System,
     store: Option<&str>,
-    domain: &str,
-    items: &[ReadItem<'_>],
-    within: (usize, u64),
-) -> Result<Vec<ReadAnswer>, Failure> {
-    if items.is_empty() || items.len() > READ_LIST_MAX {
-        return Err(error("invalid_input", "reads"));
-    }
-    let reads: Vec<Value> = items.iter().map(ReadItem::to_json).collect();
-    let body = json!({"domain": domain, "reads": reads});
-    let v = answer_in(s, store, &["read"], &body, within)?;
-    let answers = v["answers"]
-        .as_array()
-        .filter(|a| a.len() == items.len())
-        .ok_or_else(|| error("store_answer_unreadable", "read"))?;
-    answers
-        .iter()
-        .map(|a| {
-            let exit = a["exit"]
-                .as_u64()
-                .ok_or_else(|| error("store_answer_unreadable", "read"))?;
-            let answer = a
-                .get("answer")
-                .filter(|v| v.is_object())
-                .cloned()
-                .ok_or_else(|| error("store_answer_unreadable", "read"))?;
-            Ok(ReadAnswer { exit, answer })
-        })
-        .collect()
-}
-
-/// Sends 1 to 32 read items of `domain` in one `ont read` call (`engine/specs/ont/read-sql.md` R48).
-/// Retries `store_busy` up to `RETRIES` times; returns `Ok(None)` when the installed `ont`
-/// refuses the command `read` (`invalid_argument` at `command`), the door service refuses
-/// `op: "read"` (`invalid_request` at `op`; today's door service does not take `read`), the combined
-/// answer exceeds `host::ANSWER_LIMIT` (`output_too_large`), or the door ends the list `bound`
-/// (e.g. `SERVICE_STREAM_MAX`), so the caller can fall back to single calls for that one call. Any
-/// item refused `read_list_timeout` (exit 2) is asked again once by its single call (with `output_too_large` page halving for
-/// searches; no loop and no other item refusal is retried). Any other failure or unreadable
-/// envelope is returned as `Err`.
-pub fn read_list(
-    s: &mut impl System,
-    store: Option<&str>,
-    domain: &str,
-    items: &[ReadItem<'_>],
-) -> Result<Option<Vec<ReadAnswer>>, Failure> {
-    Ok(read_list_with_limits(s, store, domain, items)?
-        .map(|v| v.into_iter().map(|(a, _)| a).collect()))
-}
-
-type ReadSlot = (ReadAnswer, Option<u64>);
-
-fn read_list_raw(
-    s: &mut impl System,
-    store: Option<&str>,
-    domain: &str,
-    items: &[ReadItem<'_>],
-) -> Result<Option<Vec<ReadAnswer>>, Failure> {
-    match read_batch(s, store, domain, items, (RETRIES, 30_000)) {
-        Ok(answers) => Ok(Some(answers)),
-        Err(f)
-            if (f.code == "invalid_request" && f.field == "op")
-                || (f.code == "process_failed" && f.detail["cause"] == "output_too_large")
-                || (f.code == "no_door" && f.field == "AP_DOOR_SERVICE" && f.detail == "bound")
-                || (f.code == REFUSED
-                    && f.detail["code"] == "invalid_argument"
-                    && f.detail["field"] == "command") =>
-        {
-            Ok(None)
-        }
-        Err(f) => Err(f),
-    }
-}
-
-fn resolve_read_slot(
-    s: &mut impl System,
-    store: Option<&str>,
-    item: &ReadItem<'_>,
-    slot: ReadAnswer,
-) -> Result<ReadSlot, Failure> {
-    if is_read_list_timeout(&slot) {
-        retry_single_read(s, store, item)
-    } else {
-        Ok((slot, None))
-    }
-}
-
-fn read_list_with_limits(
-    s: &mut impl System,
-    store: Option<&str>,
-    domain: &str,
-    items: &[ReadItem<'_>],
-) -> Result<Option<Vec<ReadSlot>>, Failure> {
-    let Some(raw) = read_list_raw(s, store, domain, items)? else {
-        return Ok(None);
-    };
-    let mut out = Vec::with_capacity(raw.len());
-    for (item, slot) in items.iter().zip(raw) {
-        out.push(resolve_read_slot(s, store, item, slot)?);
-    }
-    Ok(Some(out))
-}
-
-fn is_read_list_timeout(item: &ReadAnswer) -> bool {
-    item.exit == 2
-        && item.answer["status"] == "refused"
-        && item.answer["code"] == "read_list_timeout"
-}
-
-fn retry_single_read(
-    s: &mut impl System,
-    store: Option<&str>,
-    item: &ReadItem<'_>,
-) -> Result<ReadSlot, Failure> {
-    let single =
-        |s: &mut _, op: &str, req: &Value| match answer_in(s, store, &[op], req, (RETRIES, 30_000))
-        {
-            Ok(v) => Ok(ReadAnswer { exit: 0, answer: v }),
-            Err(f) if f.code == REFUSED && f.detail.is_object() => Ok(ReadAnswer {
-                exit: 2,
-                answer: f.detail,
-            }),
-            Err(f) => Err(f),
-        };
-    match item {
-        ReadItem::Get { kind, key } => {
-            single(s, "get", &json!({"id": id(kind, key)})).map(|a| (a, None))
-        }
-        ReadItem::Log { request } => single(s, "log", request).map(|a| (a, None)),
-        ReadItem::Search { request } => {
-            let mut req = request.clone();
-            let mut limit = req["limit"].as_u64().unwrap_or(PAGE).clamp(1, BULK_PAGE);
-            loop {
-                req["limit"] = json!(limit);
-                match answer_in(s, store, &["search"], &req, (RETRIES, 30_000)) {
-                    Err(f) if halves(&f, false) && limit > 1 => {
-                        limit = (limit / 2).max(1);
-                        continue;
-                    }
-                    Ok(v) => return Ok((ReadAnswer { exit: 0, answer: v }, Some(limit))),
-                    Err(f) if f.code == REFUSED && f.detail.is_object() => {
-                        return Ok((
-                            ReadAnswer {
-                                exit: 2,
-                                answer: f.detail,
-                            },
-                            Some(limit),
-                        ));
-                    }
-                    Err(f) => return Err(f),
-                }
-            }
-        }
-    }
-}
-
-fn unpack_read(op: &str, item: &ReadAnswer) -> Result<Value, Failure> {
-    let v = &item.answer;
-    if v["status"] == "refused" && v["code"].is_string() {
-        return Err(fail(REFUSED, op, v.clone()));
-    }
-    if item.exit != 0 || v["status"] != "ok" || !v["result"].is_object() {
-        return Err(error("store_answer_unreadable", op));
-    }
-    Ok(v.clone())
-}
-
-fn parse_head_now(
     kind: &str,
     key: &str,
-    v: &Value,
-) -> Result<(String, Value, Option<u64>), Failure> {
+) -> Result<Option<(String, Value, Option<u64>)>, Failure> {
     let object = id(kind, key);
+    let v = match call(s, store, &["get"], &json!({ "id": object })) {
+        Err(f) if f.code == REFUSED && f.detail["code"] == "unavailable" => return Ok(None),
+        other => other?,
+    };
     let unreadable = || error("store_answer_unreadable", kind);
     let objects = v["result"]["objects"].as_array().ok_or_else(unreadable)?;
     let [o] = objects.as_slice() else {
@@ -925,21 +731,7 @@ fn parse_head_now(
         .find(|ob| ob["revision"] == head)
         .ok_or_else(unreadable)?;
     let fields = observation["fields"].as_object().ok_or_else(unreadable)?;
-    Ok((head.to_owned(), values(fields), v["now"].as_u64()))
-}
-
-/// The head as `head` reads it, with the `now` of the answer (seconds since the epoch) when it has one.
-pub fn head_now(
-    s: &mut impl System,
-    store: Option<&str>,
-    kind: &str,
-    key: &str,
-) -> Result<Option<(String, Value, Option<u64>)>, Failure> {
-    let v = match call(s, store, &["get"], &json!({ "id": id(kind, key) })) {
-        Err(f) if f.code == REFUSED && f.detail["code"] == "unavailable" => return Ok(None),
-        other => other?,
-    };
-    parse_head_now(kind, key, &v).map(Some)
+    Ok(Some((head.to_owned(), values(fields), v["now"].as_u64())))
 }
 /// The fields as one object, each the value or null.
 pub(crate) fn values(fields: &Map<String, Value>) -> Value {
@@ -1056,67 +848,6 @@ pub(crate) fn halves(f: &Failure, late: bool) -> bool {
     f.code == "process_failed"
         && (f.detail["cause"] == "output_too_large" || (late && f.detail["cause"] == "timeout"))
 }
-fn take_search_page(
-    kind: &str,
-    v: &Value,
-    q: &mut Value,
-    found: &mut Vec<Found>,
-    seen: &mut Seen,
-) -> Result<bool, Failure> {
-    seen.note(v);
-    let r = &v["result"];
-    if r["basis"]["qualified"] != true {
-        return Err(fail("store_answer_unqualified", kind, r["basis"].clone()));
-    }
-    for o in r["objects"]
-        .as_array()
-        .ok_or_else(|| error("store_answer_unreadable", kind))?
-    {
-        let key = o["id"]["native_key"].as_str();
-        let fields = o["head"]["fields"].as_object();
-        let (Some(key), Some(fields)) = (key, fields) else {
-            return Err(error("store_answer_unreadable", kind));
-        };
-        found.push((key.to_owned(), values(fields)));
-    }
-    match &r["continuation"] {
-        Value::Null => Ok(true),
-        c if c == &q["continuation"] => Err(error("store_answer_unreadable", kind)),
-        c => {
-            q["continuation"] = c.clone();
-            Ok(false)
-        }
-    }
-}
-
-fn search_from_first(
-    s: &mut impl System,
-    store: Option<&str>,
-    kind: &str,
-    mut q: Value,
-    first: Value,
-    seen: &mut Seen,
-) -> Result<Vec<Found>, Failure> {
-    let mut limit = q["limit"].as_u64().unwrap_or(PAGE).clamp(1, BULK_PAGE);
-    let mut found = vec![];
-    if take_search_page(kind, &first, &mut q, &mut found, seen)? {
-        return Ok(found);
-    }
-    loop {
-        q["limit"] = json!(limit);
-        let v = match call(s, store, &["search"], &q) {
-            Err(f) if halves(&f, false) && limit > 1 => {
-                limit = (limit / 2).max(1);
-                continue;
-            }
-            other => other?,
-        };
-        if take_search_page(kind, &v, &mut q, &mut found, seen)? {
-            return Ok(found);
-        }
-    }
-}
-
 fn search_paged(
     s: &mut impl System,
     store: Option<&str>,
@@ -1141,8 +872,26 @@ fn search_paged(
             }
             other => other?,
         };
-        if take_search_page(kind, &v, &mut q, &mut found, seen)? {
-            return Ok(found);
+        seen.note(&v);
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            return Err(fail("store_answer_unqualified", kind, r["basis"].clone()));
+        }
+        for o in r["objects"]
+            .as_array()
+            .ok_or_else(|| error("store_answer_unreadable", kind))?
+        {
+            let key = o["id"]["native_key"].as_str();
+            let fields = o["head"]["fields"].as_object();
+            let (Some(key), Some(fields)) = (key, fields) else {
+                return Err(error("store_answer_unreadable", kind));
+            };
+            found.push((key.to_owned(), values(fields)));
+        }
+        match &r["continuation"] {
+            Value::Null => return Ok(found),
+            c if c == &q["continuation"] => return Err(error("store_answer_unreadable", kind)),
+            c => q["continuation"] = c.clone(),
         }
     }
 }
@@ -1346,75 +1095,6 @@ pub fn criteria_logged_subset(
     }
     criteria_logged_matching(s, store, key, Some(needed))
 }
-fn criteria_log_query(key: &str, limit: u64) -> Value {
-    json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
-        "param_intent_key": key, "limit": limit})
-}
-
-fn take_log_page(
-    key: &str,
-    needed: Option<&std::collections::HashSet<String>>,
-    v: &Value,
-    q: &mut Value,
-    seen: &mut Option<std::collections::HashSet<String>>,
-    newest_first: &mut Vec<String>,
-) -> Result<bool, Failure> {
-    let r = &v["result"];
-    let unreadable = || error("store_answer_unreadable", "log");
-    for row in r["rows"].as_array().ok_or_else(unreadable)? {
-        if row["parameters"]["intent"]["native_key"] != key {
-            continue;
-        }
-        for e in row["edits"].as_array().into_iter().flatten() {
-            let made = e["change"] == "initial" && e["id"]["object_type"] == "criterion";
-            if let Some(k) = e["id"]["native_key"].as_str().filter(|_| made) {
-                if let (Some(need), Some(found)) = (needed, seen.as_mut()) {
-                    if need.contains(k) && found.insert(k.to_owned()) {
-                        newest_first.push(k.to_owned());
-                        if found.len() == need.len() {
-                            return Ok(true);
-                        }
-                    }
-                } else {
-                    newest_first.push(k.to_owned());
-                }
-            }
-        }
-    }
-    match &r["continuation"] {
-        Value::Null => Ok(true),
-        c if c == &q["continuation"] => Err(unreadable()),
-        c => {
-            q["continuation"] = c.clone();
-            Ok(false)
-        }
-    }
-}
-
-fn criteria_logged_from_first(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    needed: Option<&std::collections::HashSet<String>>,
-    mut q: Value,
-    first: Value,
-) -> Result<Vec<String>, Failure> {
-    let mut newest_first = vec![];
-    let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
-    if take_log_page(key, needed, &first, &mut q, &mut seen, &mut newest_first)? {
-        newest_first.reverse();
-        return Ok(newest_first);
-    }
-    loop {
-        let v = call(s, store, &["log"], &q)?;
-        if take_log_page(key, needed, &v, &mut q, &mut seen, &mut newest_first)? {
-            break;
-        }
-    }
-    newest_first.reverse();
-    Ok(newest_first)
-}
-
 fn criteria_logged_matching(
     s: &mut impl System,
     store: Option<&str>,
@@ -1422,13 +1102,38 @@ fn criteria_logged_matching(
     needed: Option<&std::collections::HashSet<String>>,
 ) -> Result<Vec<String>, Failure> {
     let limit = if needed.is_some() { 1000 } else { 200 };
-    let mut q = criteria_log_query(key, limit);
+    let mut q = json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
+        "param_intent_key": key, "limit": limit});
     let mut newest_first = vec![];
     let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
-    loop {
+    'pages: loop {
         let v = call(s, store, &["log"], &q)?;
-        if take_log_page(key, needed, &v, &mut q, &mut seen, &mut newest_first)? {
-            break;
+        let r = &v["result"];
+        let unreadable = || error("store_answer_unreadable", "log");
+        for row in r["rows"].as_array().ok_or_else(unreadable)? {
+            if row["parameters"]["intent"]["native_key"] != key {
+                continue;
+            }
+            for e in row["edits"].as_array().into_iter().flatten() {
+                let made = e["change"] == "initial" && e["id"]["object_type"] == "criterion";
+                if let Some(k) = e["id"]["native_key"].as_str().filter(|_| made) {
+                    if let (Some(need), Some(found)) = (needed, seen.as_mut()) {
+                        if need.contains(k) && found.insert(k.to_owned()) {
+                            newest_first.push(k.to_owned());
+                            if found.len() == need.len() {
+                                break 'pages;
+                            }
+                        }
+                    } else {
+                        newest_first.push(k.to_owned());
+                    }
+                }
+            }
+        }
+        match &r["continuation"] {
+            Value::Null => break,
+            c if c == &q["continuation"] => return Err(unreadable()),
+            c => q["continuation"] = c.clone(),
         }
     }
     newest_first.reverse();
@@ -1652,41 +1357,140 @@ pub fn confirmed(v: &Value) -> &'static str {
         _ => "no",
     }
 }
-fn intent_shown_queries(key: &str) -> (Value, Value, Value) {
+/// Parts read in one `ont read` list (`engine/specs/ont/read-sql.md` R48).
+pub(crate) struct IntentParts {
+    pub intent: Option<Value>,
+    pub criteria: Vec<Found>,
+    pub requests: Vec<Found>,
+    pub routed: Vec<Found>,
+    pub logged: Vec<String>,
+}
+/// Try one `ont read` over domain `work` (0 retries, 10 s bound); `None` means ask as before.
+pub(crate) fn read_intent_parts(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    with_intent: bool,
+) -> Option<IntentParts> {
+    if service_socket(s).is_some() {
+        return None;
+    }
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let intent_id = id("intent", key);
-    let q_criteria = json!({
-        "object_type": "criterion",
-        "where": {"all": [eq("intent", intent_id.clone())]},
-        "limit": PAGE,
-    });
-    // Place the optional ref filter first so `candidate_condition` selects its index pushdown
-    // (`engine/specs/ont/read-sql.md` R46; absent optional refs are null under R11).
-    let q_intent_req = json!({
-        "object_type": "request",
-        "where": {"all": [
-            eq("intent", intent_id.clone()),
+    let req_search = |field: &str| {
+        let where_all = vec![
+            eq(field, intent_id.clone()),
             eq("status", json!("current")),
-            eq("route", json!("intent")),
-        ]},
-        "select": ["intent", "topic", "kind", "said_at", "words_verified"],
-        "limit": BULK_PAGE,
-    });
-    // Schema version 24 on: a request routed to the intent as its subject.
-    let q_subject_req = json!({
-        "object_type": "request",
-        "where": {"all": [
-            eq("subject", intent_id),
-            eq("status", json!("current")),
-            eq("route", json!("subject")),
-        ]},
-        "select": ["subject", "topic", "kind", "said_at", "words_verified"],
-        "limit": BULK_PAGE,
-    });
-    (q_criteria, q_intent_req, q_subject_req)
+            eq("route", json!(field)),
+        ];
+        let sel = [field, "topic", "kind", "said_at", "words_verified"];
+        json!({"op": "search", "request": {"object_type": "request", "where": {"all": where_all}, "select": sel, "limit": BULK_PAGE}})
+    };
+    let mut reads = vec![
+        json!({"op": "search", "request": {"object_type": "criterion", "where": {"all": [eq("intent", intent_id.clone())]}, "limit": STATUS_PAGE}}),
+        req_search("intent"),
+        req_search("subject"),
+    ];
+    if with_intent {
+        reads.insert(0, json!({"op": "get", "request": {"id": intent_id}}));
+        reads.push(json!({"op": "log", "request": {"action_type": "add_criterion", "outcome": "applied", "parameters": true, "param_intent_key": key, "limit": 1000}}));
+    }
+    let v = answer_in(
+        s,
+        store,
+        &["read"],
+        &json!({"domain": "work", "reads": reads}),
+        (0, 10_000),
+    )
+    .ok()?;
+    let answers = v["answers"].as_array().filter(|a| a.len() == reads.len())?;
+    fn ok_res(e: &Value) -> Option<&Value> {
+        (e["exit"].as_u64() == Some(0)
+            && e["answer"]["status"] == "ok"
+            && e["answer"]["result"].is_object())
+        .then_some(&e["answer"]["result"])
+    }
+    let read_search = |e: &Value, kind: &str| -> Option<Vec<Found>> {
+        let r = ok_res(e)?;
+        if r["basis"]["qualified"] != true || !r["continuation"].is_null() {
+            return None;
+        }
+        r["objects"]
+            .as_array()?
+            .iter()
+            .map(|o| {
+                let oid = o["id"].as_object()?;
+                let k = oid
+                    .get("native_key")
+                    .and_then(Value::as_str)
+                    .filter(|_| oid.get("object_type").and_then(Value::as_str) == Some(kind))?;
+                Some((k.to_owned(), values(o["head"]["fields"].as_object()?)))
+            })
+            .collect()
+    };
+    let off = usize::from(with_intent);
+    let intent = if with_intent {
+        let [o] = ok_res(&answers[0])?["objects"].as_array()?.as_slice() else {
+            return None;
+        };
+        let head = o["head"].as_str().filter(|_| o["id"] == intent_id)?;
+        let obs = o["observations"]
+            .as_array()?
+            .iter()
+            .find(|ob| ob["revision"] == head)?;
+        Some(values(obs["fields"].as_object()?))
+    } else {
+        None
+    };
+    let (criteria, requests, routed) = (
+        read_search(&answers[off], "criterion")?,
+        read_search(&answers[off + 1], "request")?,
+        read_search(&answers[off + 2], "request")?,
+    );
+    if criteria.iter().any(|(_, f)| f["intent"] != intent_id) {
+        return None;
+    }
+    let mut logged = vec![];
+    if with_intent && criteria.len() >= 2 {
+        let needed: std::collections::HashSet<&str> =
+            criteria.iter().map(|(k, _)| k.as_str()).collect();
+        let mut seen = std::collections::HashSet::with_capacity(needed.len());
+        for row in ok_res(&answers[4])?["rows"].as_array()? {
+            if row["parameters"]["intent"]["native_key"] != key {
+                continue;
+            }
+            for e in row["edits"].as_array().into_iter().flatten() {
+                if e["change"] == "initial"
+                    && e["id"]["object_type"] == "criterion"
+                    && let Some(k) = e["id"]["native_key"].as_str()
+                    && needed.contains(k)
+                    && seen.insert(k.to_owned())
+                {
+                    logged.push(k.to_owned());
+                    if seen.len() == needed.len() {
+                        break;
+                    }
+                }
+            }
+            if seen.len() == needed.len() {
+                break;
+            }
+        }
+        if seen.len() != needed.len() {
+            return None;
+        }
+        logged.reverse();
+    }
+    Some(IntentParts {
+        intent,
+        criteria,
+        requests,
+        routed,
+        logged,
+    })
 }
-
-fn finish_intent_shown(
+/// Assemble the `ap intent show` object from already-read intent fields, criteria and requests.
+pub(crate) fn assemble_intent_shown(
     key: &str,
     mut v: Value,
     mut criteria: Vec<Found>,
@@ -1717,133 +1521,27 @@ fn finish_intent_shown(
     v["confirmed"] = json!(confirmed(&v));
     v
 }
-
-fn assemble_intent_shown(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    v: Value,
-    (mut q_criteria, mut q_intent_req, mut q_subject_req): (Value, Value, Value),
-    answers: &[ReadSlot],
-) -> Result<Option<Value>, Failure> {
-    if let Some(lim) = answers[0].1 {
-        q_criteria["limit"] = json!(lim);
-    }
-    if let Some(lim) = answers[1].1 {
-        q_intent_req["limit"] = json!(lim);
-    }
-    if let Some(lim) = answers[2].1 {
-        q_subject_req["limit"] = json!(lim);
-    }
-    let criteria_first = at(unpack_read("search", &answers[0].0), "criteria")?;
-    let criteria = at(
-        search_from_first(
-            s,
-            store,
-            "criterion",
-            q_criteria,
-            criteria_first,
-            &mut Seen::default(),
-        ),
-        "criteria",
-    )?;
-    let intent_req_first = at(unpack_read("search", &answers[1].0), "requests")?;
-    if intent_req_first["result"]["basis"]["qualified"] != true {
-        return Ok(None);
-    }
-    let requests = at(
-        search_from_first(
-            s,
-            store,
-            "request",
-            q_intent_req,
-            intent_req_first,
-            &mut Seen::default(),
-        ),
-        "requests",
-    )?;
-    let subject_req_first = at(unpack_read("search", &answers[2].0), "requests")?;
-    if subject_req_first["result"]["basis"]["qualified"] != true {
-        return Ok(None);
-    }
-    let routed = at(
-        search_from_first(
-            s,
-            store,
-            "request",
-            q_subject_req,
-            subject_req_first,
-            &mut Seen::default(),
-        ),
-        "requests",
-    )?;
-    Ok(Some(finish_intent_shown(
-        key, v, criteria, requests, routed,
-    )))
-}
-
-fn order_criteria(v: &mut Value, logged: &[String]) {
-    let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
-    if let Some(list) = v["criteria"].as_array_mut() {
-        // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
-        list.sort_by_key(place);
-    }
-}
-
-fn criteria_needed(v: &Value) -> std::collections::HashSet<String> {
-    v["criteria"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["criterion"].as_str().map(str::to_owned))
-        .collect()
-}
-
 /// The intent `key`, whose fields `v` were read, as `ap intent show` prints it: with `intent`, its
 /// `criteria` (by `added_at`), the `requests` routed to it (by `said_at`) and `confirmed`.
-/// Sends its three searches in one `ont read` call, falling back once to single calls when the
-/// installed `ont` or door service does not accept `read`, or when either `request` search item is
-/// answered `ok` but unqualified.
 pub fn intent_shown(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
     v: Value,
 ) -> Result<Value, Failure> {
-    let (q_criteria, q_intent_req, q_subject_req) = intent_shown_queries(key);
-    let items = [
-        ReadItem::Search {
-            request: q_criteria.clone(),
-        },
-        ReadItem::Search {
-            request: q_intent_req.clone(),
-        },
-        ReadItem::Search {
-            request: q_subject_req.clone(),
-        },
-    ];
-    match at(
-        read_list_with_limits(s, store, work::DOMAIN, &items),
-        "criteria",
-    )? {
-        Some(answers) => match assemble_intent_shown(
-            s,
-            store,
+    if let Some(parts) = read_intent_parts(s, store, key, false) {
+        return Ok(assemble_intent_shown(
             key,
-            v.clone(),
-            (q_criteria, q_intent_req, q_subject_req),
-            &answers,
-        )? {
-            Some(shown) => Ok(shown),
-            None => intent_shown_single(s, store, key, v),
-        },
-        None => intent_shown_single(s, store, key, v),
+            v,
+            parts.criteria,
+            parts.requests,
+            parts.routed,
+        ));
     }
+    intent_shown_single(s, store, key, v)
 }
-
-/// Single-call fallback for [`intent_shown`], using the `status`/`route`-only `request` searches
-/// from before `ont read` and engine PR #1155 and keeping the intent's rows in [`finish_intent_shown`].
-pub fn intent_shown_single(
+/// Single-command path for `intent_shown` (used directly as fallback so no second `ont read` runs).
+pub(crate) fn intent_shown_single(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
@@ -1883,111 +1581,7 @@ pub fn intent_shown_single(
         ),
         "requests",
     )?;
-    Ok(finish_intent_shown(key, v, criteria, requests, routed))
-}
-
-/// Reads everything `ap intent show` needs for `key` in one `ont read` call (`get intent`,
-/// `search criterion`, both `search request`, and `log add_criterion`), falling back once to
-/// single calls when the installed `ont` or door service does not accept `read`, or when either
-/// `request` search item is answered `ok` but unqualified.
-pub fn intent_show(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, Failure> {
-    let (q_criteria, q_intent_req, q_subject_req) = intent_shown_queries(key);
-    let q_log = criteria_log_query(key, BULK_PAGE);
-    let items = [
-        ReadItem::Get {
-            kind: "intent",
-            key,
-        },
-        ReadItem::Search {
-            request: q_criteria.clone(),
-        },
-        ReadItem::Search {
-            request: q_intent_req.clone(),
-        },
-        ReadItem::Search {
-            request: q_subject_req.clone(),
-        },
-        ReadItem::Log {
-            request: q_log.clone(),
-        },
-    ];
-    let Some(raw) = at(read_list_raw(s, store, work::DOMAIN, &items), "intent")? else {
-        return intent_show_single(s, store, key);
-    };
-    let [
-        raw_intent,
-        raw_criteria,
-        raw_intent_req,
-        raw_subject_req,
-        raw_log,
-    ]: [ReadAnswer; 5] = raw
-        .try_into()
-        .map_err(|_| error("store_answer_unreadable", "intent"))?;
-    let intent_slot = at(resolve_read_slot(s, store, &items[0], raw_intent), "intent")?;
-    let intent_val = match unpack_read("get", &intent_slot.0) {
-        Err(f) if f.code == REFUSED && f.detail["code"] == "unavailable" => {
-            return Err(error("unknown_intent", "intent"));
-        }
-        other => at(other, "intent")?,
-    };
-    let (_, fields, _) = at(parse_head_now("intent", key, &intent_val), "intent")?;
-    let search_slots = [
-        at(
-            resolve_read_slot(s, store, &items[1], raw_criteria),
-            "intent",
-        )?,
-        at(
-            resolve_read_slot(s, store, &items[2], raw_intent_req),
-            "intent",
-        )?,
-        at(
-            resolve_read_slot(s, store, &items[3], raw_subject_req),
-            "intent",
-        )?,
-    ];
-    let Some(mut v) = assemble_intent_shown(
-        s,
-        store,
-        key,
-        fields,
-        (q_criteria, q_intent_req, q_subject_req),
-        &search_slots,
-    )?
-    else {
-        return intent_show_single(s, store, key);
-    };
-    let needed = criteria_needed(&v);
-    // 0 or 1 criteria has only one order, so R18 ignores the log answer and does not retry it.
-    if needed.len() <= 1 {
-        return Ok(v);
-    }
-    let log_slot = at(resolve_read_slot(s, store, &items[4], raw_log), "intent")?;
-    let log_first = at(unpack_read("log", &log_slot.0), "criteria")?;
-    let logged = at(
-        criteria_logged_from_first(s, store, key, Some(&needed), q_log, log_first),
-        "criteria",
-    )?;
-    order_criteria(&mut v, &logged);
-    Ok(v)
-}
-
-/// Single-call fallback for [`intent_show`], delegating to [`intent_shown_single`] for the
-/// `status`/`route`-only `request` searches from before `ont read` and engine PR #1155.
-pub fn intent_show_single(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-) -> Result<Value, Failure> {
-    let intent = at(get(s, store, "intent", key), "intent")?;
-    let v = intent.ok_or_else(|| error("unknown_intent", "intent"))?;
-    let mut v = intent_shown_single(s, store, key, v)?;
-    let needed = criteria_needed(&v);
-    if needed.len() <= 1 {
-        return Ok(v);
-    }
-    let logged = at(criteria_logged_subset(s, store, key, &needed), "criteria")?;
-    order_criteria(&mut v, &logged);
-    Ok(v)
+    Ok(assemble_intent_shown(key, v, criteria, requests, routed))
 }
 pub fn bad(f: &str) -> Failure {
     error("invalid_input", f)
