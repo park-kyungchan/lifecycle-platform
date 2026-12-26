@@ -1670,6 +1670,59 @@ fn write_debt(
     }
     Ok(f)
 }
+/// Creates `dir` (and any missing ancestors) with mode `0o700`, syncing each created directory's
+/// parent entry so every directory entry that was created is durable (`specs/ap/run.md` R88 (d)).
+fn create_dir_synced_with(
+    dir: &Path,
+    mut mkdir: impl FnMut(&Path) -> std::io::Result<()>,
+    mut sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.reverse();
+    for path in &missing {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        match mkdir(path) {
+            Ok(()) => {
+                if let Err(e) = sync_dir(parent) {
+                    let _ = fs::remove_dir(path);
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+                sync_dir(parent)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
+    create_dir_synced_with(
+        dir,
+        |p| fs::DirBuilder::new().mode(0o700).create(p),
+        |p| File::open(p).and_then(|d| d.sync_all()),
+    )
+}
 /// Writes the debt file for an author's launch about to start (R88 (d)). On failure, returns a
 /// sanitized detail naming the file and error so the caller refuses the launch as `pc_patch_owed`
 /// without starting it.
@@ -1684,17 +1737,13 @@ pub(super) fn owe(
     let path = dir.join(format!("{nonce}.json"));
     let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
         "ssh": p.stages.ssh, "work": p.stages.work});
-    let made = fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .and_then(|()| {
-            write_debt(
-                &path,
-                text.to_string().as_bytes(),
-                <File as Write>::write_all,
-            )
-        });
+    let made = create_dir_synced(&dir).and_then(|()| {
+        write_debt(
+            &path,
+            text.to_string().as_bytes(),
+            <File as Write>::write_all,
+        )
+    });
     match made {
         Ok(f) => Ok(Owed(path, f)),
         Err(e) => {
@@ -1767,7 +1816,20 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 continue;
             }
         };
+        struct HeldLock(Option<File>, bool);
+        impl Drop for HeldLock {
+            fn drop(&mut self) {
+                if self.1
+                    && let Some(f) = &self.0
+                {
+                    let _ = f.unlock();
+                }
+            }
+        }
         let locked = file.try_lock().is_err();
+        // Unlock explicitly on drop so a child forked by another thread during this call cannot
+        // keep the flock alive after `file` closes.
+        let mut held_lock = HeldLock(Some(file), !locked);
         if !path.exists() {
             continue;
         }
@@ -1829,7 +1891,11 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                     drop_patch(s, stages, key, nonce);
                 }
                 if disp.settle {
-                    Owed(path, file).settle();
+                    held_lock.1 = false;
+                    if let Some(f) = held_lock.0.take() {
+                        let _ = f.unlock();
+                        Owed(path, f).settle();
+                    }
                 } else {
                     owed_for_key |= key == target_key;
                 }
@@ -1933,6 +1999,32 @@ impl PatchErr {
     }
 }
 const PATCH_DETAIL_MAX: usize = 300;
+fn mask_control(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+fn prefix_within(text: &str, max: usize) -> &str {
+    let mut end = 0;
+    for (i, ch) in text.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > max {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+fn tail_within(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let start = text
+        .char_indices()
+        .find(|(i, _)| text.len() - *i <= max)
+        .map_or(text.len(), |(i, _)| i);
+    &text[start..]
+}
 /// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
 pub(super) fn sanitize_detail(path: &str) -> String {
     let mut out = String::new();
@@ -1944,6 +2036,34 @@ pub(super) fn sanitize_detail(path: &str) -> String {
         out.push(c);
     }
     out
+}
+/// Formats `patch_detail` for a held copy of an applied patch whose sync failed (R63, R88 (g)):
+/// masks control characters with `?`, keeps the bound of `PATCH_DETAIL_MAX` bytes, and preserves
+/// the end of `held` so the held file name stays whole.
+pub(super) fn sanitize_held_detail(err: &str, held: &str) -> String {
+    const HEAD: &str = "applied patch could not be synced: ";
+    const SEP: &str = "; patch held at ";
+    const SHORT_HEAD: &str = "patch held at ";
+    const SHORT_HEAD_ELLIPSIS: &str = "patch held at ...";
+    let err_clean = mask_control(err);
+    let held_clean = mask_control(held);
+    let full = format!("{HEAD}{err_clean}{SEP}{held_clean}");
+    if full.len() <= PATCH_DETAIL_MAX {
+        return full;
+    }
+    let fixed = HEAD.len() + 3 + SEP.len() + held_clean.len();
+    if fixed <= PATCH_DETAIL_MAX {
+        let err_room = PATCH_DETAIL_MAX - fixed;
+        return format!(
+            "{HEAD}{}...{SEP}{held_clean}",
+            prefix_within(&err_clean, err_room)
+        );
+    }
+    if SHORT_HEAD.len() + held_clean.len() <= PATCH_DETAIL_MAX {
+        return format!("{SHORT_HEAD}{held_clean}");
+    }
+    let room = PATCH_DETAIL_MAX - SHORT_HEAD_ELLIPSIS.len();
+    format!("{SHORT_HEAD_ELLIPSIS}{}", tail_within(&held_clean, room))
 }
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84). Returns `None` when
@@ -2476,5 +2596,165 @@ mod tests {
             key_from_debt(Some(b"{\"key\":\"0123456789abcdef\",\"out\":"), None),
             Some("0123456789abcdef".to_owned())
         );
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_create_dir_synced_syncs_every_created_dir_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-mkdir-sync-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let sub = root.join("sub");
+        let target = sub.join("pc-patches");
+        let calls = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &target,
+            |p| {
+                calls.borrow_mut().push(format!("mkdir:{}", p.display()));
+                fs::DirBuilder::new().mode(0o700).create(p)
+            },
+            |p| {
+                calls.borrow_mut().push(format!("sync_dir:{}", p.display()));
+                File::open(p).and_then(|d| d.sync_all())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                format!("mkdir:{}", sub.display()),
+                format!("sync_dir:{}", root.display()),
+                format!("mkdir:{}", target.display()),
+                format!("sync_dir:{}", sub.display()),
+            ]
+        );
+
+        // Existing directory: no mkdir or sync.
+        calls.borrow_mut().clear();
+        create_dir_synced_with(
+            &target,
+            |p| {
+                calls.borrow_mut().push(format!("mkdir:{}", p.display()));
+                Ok(())
+            },
+            |p| {
+                calls.borrow_mut().push(format!("sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            calls.borrow().is_empty(),
+            "unexpected calls: {:?}",
+            calls.borrow()
+        );
+
+        // Parent sync failure is propagated.
+        let fail_target = root.join("fail-dir");
+        let err = create_dir_synced_with(
+            &fail_target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |_| Err(std::io::Error::other("injected sync failure")),
+        );
+        assert!(err.is_err());
+
+        // Race (AlreadyExists with existing dir) still syncs its parent entry.
+        let race_new = root.join("race-new");
+        let race_calls = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &race_new,
+            |p| {
+                race_calls
+                    .borrow_mut()
+                    .push(format!("mkdir:{}", p.display()));
+                fs::create_dir(p)?;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            },
+            |p| {
+                race_calls
+                    .borrow_mut()
+                    .push(format!("sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *race_calls.borrow(),
+            vec![
+                format!("mkdir:{}", race_new.display()),
+                format!("sync_dir:{}", root.display()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_create_dir_synced_retry_syncs_parent_after_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-mkdir-retry-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("pc-patches");
+        let err = create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |_| Err(std::io::Error::other("injected parent sync failure")),
+        );
+        assert!(err.is_err());
+        assert!(
+            !target.exists(),
+            "empty directory created before parent sync failure must be removed"
+        );
+
+        let synced = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |p| {
+                synced.borrow_mut().push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![root.clone()],
+            "retry must sync the parent entry"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/run.md#R63
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r63_sanitize_held_detail_keeps_name_masked_and_bounded() {
+        let short = sanitize_held_detail("EIO", "/tmp/x.patch");
+        assert_eq!(
+            short,
+            "applied patch could not be synced: EIO; patch held at /tmp/x.patch"
+        );
+        let long_err = "e".repeat(200);
+        let mid_held = format!("/{}/x.md.nonce.patch", "d".repeat(120));
+        let d_err = sanitize_held_detail(&long_err, &mid_held);
+        assert!(d_err.len() <= PATCH_DETAIL_MAX);
+        assert!(d_err.ends_with(&mid_held));
+        assert!(d_err.contains("...; patch held at "));
+
+        let long_260 = format!("/{}/x.md.nonce.patch", "d".repeat(242));
+        let d_260 = sanitize_held_detail("EIO", &long_260);
+        assert!(d_260.len() <= PATCH_DETAIL_MAX);
+        assert_eq!(d_260, format!("patch held at {long_260}"));
+
+        let very_long = format!("/{}/éé/out\t.md.nonce.patch", "d".repeat(320));
+        let d_long = sanitize_held_detail("E\nIO", &very_long);
+        assert!(d_long.len() <= PATCH_DETAIL_MAX);
+        assert!(!d_long.chars().any(char::is_control));
+        assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
+        assert!(d_long.starts_with("patch held at ..."));
     }
 }
