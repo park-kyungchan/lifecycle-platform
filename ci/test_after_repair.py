@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -20,13 +21,19 @@ OLD = "b" * 40
 BASE = "c" * 40
 
 FAKE_CLI = r"""#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import fcntl, json, os, subprocess, sys, time
 cmd = os.path.basename(sys.argv[0])
 argv = sys.argv[1:]
 state = json.loads(open(os.environ["FAKE_STATE"], encoding="utf-8").read())
 body = sys.stdin.read() if cmd in ("ap", "ont") else None
-with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+log_path = os.environ["FAKE_LOG"]
+with open(log_path, "a+", encoding="utf-8") as fh:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    fh.seek(0)
+    prev = fh.read()
     fh.write(json.dumps({"cmd": cmd, "argv": argv, "extra": body, "ts": time.monotonic()}) + "\n")
+    fh.flush()
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 if cmd == "gh":
     if state.get("gh_rc"):
@@ -93,8 +100,8 @@ elif cmd == "git":
     elif "diff" in argv and "--numstat" in argv:
         slow_after = state.get("git_slow_after")
         if slow_after is not None:
-            calls = sum(1 for ln in open(os.environ["FAKE_LOG"], encoding="utf-8") if '"cmd": "git"' in ln and '"--numstat"' in ln)
-            if calls > slow_after:
+            calls = sum(1 for ln in prev.splitlines() if '"cmd": "git"' in ln and '"--numstat"' in ln)
+            if calls >= slow_after:
                 time.sleep(state.get("git_sleep", 10))
         real_git = state.get("real_git")
         if real_git:
@@ -116,7 +123,11 @@ elif cmd == "ap-adhoc-run":
 """
 
 
-def review_obj(key, repo, pr, head, verdict, at, status="closed", kind="packet"):
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def review_obj(key, repo, pr, head, verdict, started, closed=None, status="closed", kind="packet"):
     return {
         "id": {"object_type": "review", "native_key": key},
         "head": {
@@ -127,15 +138,30 @@ def review_obj(key, repo, pr, head, verdict, at, status="closed", kind="packet")
                 "pull_request": {"value": pr},
                 "head": {"value": head},
                 "verdict": {"value": verdict},
-                "closed_at": {"value": at},
+                "started_at": {"value": started},
+                "closed_at": {"value": closed or started},
             }
         },
     }
 
 
-def make_commit_repo(root):
+def row(key, repo, pr, head, verdict, started, closed=None, status="closed", kind="packet"):
+    return {
+        "key": key,
+        "kind": kind,
+        "status": status,
+        "repository": repo,
+        "pull_request": pr,
+        "head": head,
+        "verdict": verdict,
+        "started_at": started,
+        "closed_at": closed or started,
+    }
+
+
+def make_commit_repo(root, name="gitrepo"):
     real_git = shutil.which("git")
-    repo = root / "gitrepo"
+    repo = root / name
     repo.mkdir()
 
     def g(*args):
@@ -271,14 +297,13 @@ class AfterRepairTest(unittest.TestCase):
         )
 
     def test_01_repair_verdict_prints_lines_after_report_and_stores_first(self):
-        h1, h2 = "1" * 40, "2" * 40
-        h3, h4 = "3" * 40, "4" * 40
+        h1, h2, h3, h4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
         self.cfg["reviews"] = [
-            {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-            {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
-            {"key": "r3", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": h3, "verdict": "repair", "closed_at": "2026-12-02T10:00:00Z"},
-            {"key": "r4", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": h4, "verdict": "repair", "closed_at": "2026-12-02T11:00:00Z"},
-            {"key": "r5", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 10, "head": HEAD, "verdict": "repair", "closed_at": "2026-12-03T10:00:00Z"},
+            row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+            row("r3", "o/r", 2, h3, "repair", "2026-12-16T09:50:00Z", "2026-12-16T10:00:00Z"),
+            row("r4", "o/r", 2, h4, "repair", "2026-12-16T11:00:00Z", "2026-12-16T11:05:00Z"),
+            row("r5", "o/r", 10, HEAD, "repair", "2026-12-17T10:00:00Z", "2026-12-17T10:05:00Z"),
         ]
         self._save()
         self.memo.write_text(json.dumps({f"{h1}..{h2}": 20, f"{h3}..{h4}": 200}), encoding="utf-8")
@@ -286,14 +311,12 @@ class AfterRepairTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("x.py:1: fix me", r.stdout)
         tail = r.stdout.split("x.py:1: fix me", 1)[1].strip().splitlines()
-        self.assertGreaterEqual(len(tail), 2, r.stdout)
-        self.assertLessEqual(len(tail), 5, r.stdout)
-        self.assertIn("o/r#10", tail[0])
-        self.assertIn("repair #1", tail[0])
-        self.assertIn("2 past mends", tail[0])
-        self.assertIn("2026-12-01", tail[0])
-        self.assertEqual(tail[-1], ADVICE)
-        # Verdict stored (ap review close) strictly before ont is queried.
+        self.assertEqual(tail, [
+            "after a repair (r#10, repair 1): 2 past mends since 12-14",
+            "  mend of up to 50 lines: accepted at the next look 1 of 1 (100 %), median 60 min",
+            "  mend of over 150: accepted at the next look 0 of 1 (0 %), median 60 min",
+            ADVICE,
+        ], r.stdout)
         calls = self._calls()
         close_idx = next(i for i, c in enumerate(calls) if c["cmd"] == "ap" and c["argv"][:2] == ["review", "close"])
         ont_idx = next(i for i, c in enumerate(calls) if c["cmd"] == "ont")
@@ -347,29 +370,24 @@ class AfterRepairTest(unittest.TestCase):
     def test_05_memo_missing_corrupt_and_unwritable(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
         repo, real_git, add_lines = make_commit_repo(self.root)
-        h1 = add_lines(1, "a")
-        h2 = add_lines(10, "b")
+        h1, h2 = add_lines(1, "a"), add_lines(10, "b")
         self.cfg.update({
             "real_git": real_git,
             "reviews": [
-                {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-                {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
+                row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+                row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
             ],
         })
         self._save()
-        # No memo yet: computes, saves, prints.
         r1 = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(repo)})
         self.assertEqual((r1.returncode, r1.stderr), (0, ""), r1.stderr)
         self.assertIn(ADVICE, r1.stdout)
-        saved = json.loads(self.memo.read_text(encoding="utf-8"))
-        self.assertEqual(saved.get(f"{h1}..{h2}"), 10)
-        # Corrupt memo: overwrites cleanly, no stderr, prints.
+        self.assertEqual(json.loads(self.memo.read_text(encoding="utf-8")).get(f"{h1}..{h2}"), 10)
         self.memo.write_text("{broken json", encoding="utf-8")
         r2 = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(repo)})
         self.assertEqual((r2.returncode, r2.stderr), (0, ""), r2.stderr)
         self.assertIn(ADVICE, r2.stdout)
         self.assertEqual(json.loads(self.memo.read_text(encoding="utf-8")).get(f"{h1}..{h2}"), 10)
-        # Unwritable memo (path is a directory): no stderr, prints.
         unwritable = self.root / "memo_is_dir"
         unwritable.mkdir()
         r3 = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(repo), "AFTER_REPAIR_MEMO": str(unwritable)})
@@ -382,29 +400,26 @@ class AfterRepairTest(unittest.TestCase):
         commits = [add_lines(5, f"c{i}") for i in range(11)]
         reviews = []
         for i in range(10):
-            reviews.append({"key": f"r{i}a", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 100 + i, "head": commits[i], "verdict": "repair", "closed_at": f"2026-12-01T10:{i:02d}:00Z"})
-            reviews.append({"key": f"r{i}b", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 100 + i, "head": commits[i + 1], "verdict": "accept", "closed_at": f"2026-12-01T11:{i:02d}:00Z"})
+            reviews.append(row(f"r{i}a", "o/r", 100 + i, commits[i], "repair", f"2026-12-15T09:{i:02d}:00Z", f"2026-12-15T10:{i:02d}:00Z"))
+            reviews.append(row(f"r{i}b", "o/r", 100 + i, commits[i + 1], "accept", f"2026-12-15T11:{i:02d}:00Z", f"2026-12-15T11:{i:02d}:30Z"))
         self.memo.write_text(json.dumps({f"{commits[i]}..{commits[i + 1]}": 5 for i in range(5)}), encoding="utf-8")
         self.cfg.update({"real_git": real_git, "reviews": reviews, "git_slow_after": 1, "git_sleep": 10})
         self._save()
         r = self._run_after(["o/r", "100"], extra={"LEAD_CLONE": str(repo)})
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), (r.stdout, r.stderr))
-        after = json.loads(self.memo.read_text(encoding="utf-8"))
-        self.assertGreater(len(after), 5)
+        self.assertGreater(len(json.loads(self.memo.read_text(encoding="utf-8"))), 5)
 
     def test_07_missing_git_head_leaves_pair_out(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
         repo, real_git, add_lines = make_commit_repo(self.root)
-        h1 = add_lines(1, "a")
-        h2 = add_lines(12, "b")
-        gone = "f" * 40
+        h1, h2, gone = add_lines(1, "a"), add_lines(12, "b"), "f" * 40
         self.cfg.update({
             "real_git": real_git,
             "reviews": [
-                {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-                {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
-                {"key": "r3", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": gone, "verdict": "repair", "closed_at": "2026-12-02T10:00:00Z"},
-                {"key": "r4", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": h2, "verdict": "accept", "closed_at": "2026-12-02T11:00:00Z"},
+                row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+                row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+                row("r3", "o/r", 2, gone, "repair", "2026-12-16T09:50:00Z", "2026-12-16T10:00:00Z"),
+                row("r4", "o/r", 2, h2, "accept", "2026-12-16T11:00:00Z", "2026-12-16T11:05:00Z"),
             ],
         })
         self._save()
@@ -415,56 +430,56 @@ class AfterRepairTest(unittest.TestCase):
 
     def test_08_zero_mends_and_empty_size_bucket(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
-        # Zero mends.
         self.cfg["reviews"] = []
         self._save()
-        r0 = self._run_after(["o/r", "10"])
+        r0 = self._run_after(["o/r", "10"], extra={"LEAD_CLONE": str(self.task)})
         self.assertEqual((r0.returncode, r0.stderr), (0, ""), r0.stderr)
-        self.assertIn("0 past mends", r0.stdout)
-        self.assertEqual(r0.stdout.strip().splitlines()[-1], ADVICE)
-        # Only <=50 and >150 populated, 51-150 empty.
+        self.assertEqual(r0.stdout.strip().splitlines(), [
+            "after a repair (r#10, repair 0): 0 past mends since 12-14",
+            ADVICE,
+        ])
         h1, h2, h3, h4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
         self.cfg["reviews"] = [
-            {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-            {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
-            {"key": "r3", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": h3, "verdict": "repair", "closed_at": "2026-12-02T10:00:00Z"},
-            {"key": "r4", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 2, "head": h4, "verdict": "repair", "closed_at": "2026-12-02T11:00:00Z"},
+            row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+            row("r3", "o/r", 2, h3, "repair", "2026-12-16T09:50:00Z", "2026-12-16T10:00:00Z"),
+            row("r4", "o/r", 2, h4, "repair", "2026-12-16T11:00:00Z", "2026-12-16T11:05:00Z"),
         ]
         self._save()
         self.memo.write_text(json.dumps({f"{h1}..{h2}": 15, f"{h3}..{h4}": 300}), encoding="utf-8")
-        r1 = self._run_after(["o/r", "2"])
+        r1 = self._run_after(["o/r", "2"], extra={"LEAD_CLONE": str(self.task)})
         self.assertEqual((r1.returncode, r1.stderr), (0, ""), r1.stderr)
         lines = r1.stdout.strip().splitlines()
         self.assertEqual(len(lines), 4, r1.stdout)
-        self.assertFalse(any("51-150" in ln for ln in lines), r1.stdout)
+        self.assertFalse(any("51 to 150" in ln for ln in lines), r1.stdout)
 
     def test_09_duplicate_repairs_on_same_head_count_as_one(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
         h1, h2 = "1" * 40, "2" * 40
         self.cfg["reviews"] = [
-            {"key": "r1a", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 5, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-            {"key": "r1b", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 5, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:05:00Z"},
-            {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 5, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
+            row("r1a", "o/r", 5, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r1b", "o/r", 5, h1, "repair", "2026-12-15T10:02:00Z", "2026-12-15T10:05:00Z"),
+            row("r2", "o/r", 5, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
         ]
         self._save()
         self.memo.write_text(json.dumps({f"{h1}..{h2}": 10}), encoding="utf-8")
-        r = self._run_after(["o/r", "5"])
+        r = self._run_after(["o/r", "5"], extra={"LEAD_CLONE": str(self.task)})
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
-        self.assertIn("repair #1", r.stdout)
+        self.assertIn("repair 1", r.stdout)
         self.assertIn("1 past mends", r.stdout)
 
     def test_10_second_repair_of_same_pr_counts_itself_and_first_pair_once(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
         h1, h2 = "1" * 40, "2" * 40
         self.cfg["reviews"] = [
-            {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 7, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-            {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 7, "head": h2, "verdict": "repair", "closed_at": "2026-12-01T11:00:00Z"},
+            row("r1", "o/r", 7, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r2", "o/r", 7, h2, "repair", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
         ]
         self._save()
         self.memo.write_text(json.dumps({f"{h1}..{h2}": 40}), encoding="utf-8")
-        r = self._run_after(["o/r", "7"])
+        r = self._run_after(["o/r", "7"], extra={"LEAD_CLONE": str(self.task)})
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
-        self.assertIn("repair #2", r.stdout)
+        self.assertIn("repair 2", r.stdout)
         self.assertIn("1 past mends", r.stdout)
 
     def test_11_multiple_store_pages_are_all_read(self):
@@ -473,22 +488,22 @@ class AfterRepairTest(unittest.TestCase):
         self.cfg["ont_pages"] = {
             "__first__": {
                 "objects": [
-                    review_obj("r1", "o/r", 1, h1, "repair", "2026-12-01T10:00:00Z"),
-                    review_obj("r2", "o/r", 1, h2, "accept", "2026-12-01T11:00:00Z"),
+                    review_obj("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+                    review_obj("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
                 ],
                 "continuation": "c1:page2",
             },
             "c1:page2": {
                 "objects": [
-                    review_obj("r3", "o/r", 2, h3, "repair", "2026-12-02T10:00:00Z"),
-                    review_obj("r4", "o/r", 2, h4, "accept", "2026-12-02T11:00:00Z"),
+                    review_obj("r3", "o/r", 2, h3, "repair", "2026-12-16T09:50:00Z", "2026-12-16T10:00:00Z"),
+                    review_obj("r4", "o/r", 2, h4, "accept", "2026-12-16T11:00:00Z", "2026-12-16T11:05:00Z"),
                 ],
                 "continuation": None,
             },
         }
         self._save()
         self.memo.write_text(json.dumps({f"{h1}..{h2}": 10, f"{h3}..{h4}": 100}), encoding="utf-8")
-        r = self._run_after(["o/r", "2"])
+        r = self._run_after(["o/r", "2"], extra={"LEAD_CLONE": str(self.task)})
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         self.assertIn("2 past mends", r.stdout)
         self.assertEqual(len(self._calls("ont")), 2)
@@ -513,19 +528,149 @@ class AfterRepairTest(unittest.TestCase):
     def test_13_fill_computes_all_and_prints_nothing(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
         repo, real_git, add_lines = make_commit_repo(self.root)
-        h1 = add_lines(1, "a")
-        h2 = add_lines(25, "b")
+        h1, h2 = add_lines(1, "a"), add_lines(25, "b")
         self.cfg.update({
             "real_git": real_git,
             "reviews": [
-                {"key": "r1", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h1, "verdict": "repair", "closed_at": "2026-12-01T10:00:00Z"},
-                {"key": "r2", "kind": "packet", "status": "closed", "repository": "o/r", "pull_request": 1, "head": h2, "verdict": "accept", "closed_at": "2026-12-01T11:00:00Z"},
+                row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+                row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
             ],
         })
         self._save()
         r = self._run_after(["--fill", "o/r", "1"], extra={"LEAD_CLONE": str(repo)})
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), (r.stdout, r.stderr))
         self.assertEqual(json.loads(self.memo.read_text(encoding="utf-8")).get(f"{h1}..{h2}"), 25)
+
+    def test_14_ont_query_has_select_and_since_date(self):
+        self.cfg["reviews"] = []
+        self._save()
+        r = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(self.task)})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        ont_calls = self._calls("ont")
+        self.assertEqual(len(ont_calls), 1)
+        q = json.loads(ont_calls[0]["extra"])
+        self.assertEqual(q["object_type"], "review")
+        self.assertEqual(q["where"], {"all": [{"ge": ["started_at", "2026-12-14T00:00:00Z"]}, {"eq": ["kind", "packet"]}]})
+        self.assertEqual(q["select"], ["repository", "pull_request", "head", "verdict", "started_at", "closed_at"])
+        self.assertEqual(q["limit"], 1000)
+
+    def test_15_two_repositories_both_counted_and_uncloned_left_out(self):
+        repo_a, real_git, add_a = make_commit_repo(self.root, "alpha")
+        repo_b, _, add_b = make_commit_repo(self.root, "beta")
+        a1, a2 = add_a(1, "a1"), add_a(10, "a2")
+        b1, b2 = add_b(1, "b1"), add_b(80, "b2")
+        pol = self.root / "policy.json"
+        pol.write_text(json.dumps({
+            "repositories": {
+                "o/alpha": {"clone": str(repo_a)},
+                "o/beta": {"clone": str(repo_b)},
+            }
+        }), encoding="utf-8")
+        self.cfg.update({
+            "real_git": real_git,
+            "reviews": [
+                row("r1", "o/alpha", 1, a1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+                row("r2", "o/alpha", 1, a2, "accept", "2026-12-15T10:10:00Z", "2026-12-15T10:15:00Z"),
+                row("r3", "o/beta", 2, b1, "repair", "2026-12-16T09:50:00Z", "2026-12-16T10:00:00Z"),
+                row("r4", "o/beta", 2, b2, "accept", "2026-12-16T10:20:00Z", "2026-12-16T10:25:00Z"),
+                row("r5", "o/noclone", 3, "d" * 40, "repair", "2026-12-17T09:50:00Z", "2026-12-17T10:00:00Z"),
+                row("r6", "o/noclone", 3, "e" * 40, "accept", "2026-12-17T10:20:00Z", "2026-12-17T10:25:00Z"),
+            ],
+        })
+        self._save()
+        r = self._run_after(["o/alpha", "1"], extra={"AP_POLICY_FILE": str(pol), "LEAD_CLONE": str(repo_a)})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "after a repair (alpha#1, repair 1): 2 past mends since 12-14",
+            "  mend of up to 50 lines: accepted at the next look 1 of 1 (100 %), median 10 min",
+            "  mend of 51 to 150: accepted at the next look 1 of 1 (100 %), median 20 min",
+            ADVICE,
+        ])
+        memo = json.loads(self.memo.read_text(encoding="utf-8"))
+        self.assertEqual(memo.get(f"{a1}..{a2}"), 10)
+        self.assertEqual(memo.get(f"{b1}..{b2}"), 80)
+        self.assertNotIn(f"{'d' * 40}..{'e' * 40}", memo)
+
+    def test_16_accept_after_repair_on_same_head_stays_repair(self):
+        h1, h2 = "1" * 40, "2" * 40
+        self.cfg["reviews"] = [
+            row("r1", "o/r", 9, h1, "repair", "2026-12-15T09:00:00Z", "2026-12-15T09:10:00Z"),
+            row("r2", "o/r", 9, h1, "accept", "2026-12-15T09:20:00Z", "2026-12-15T09:30:00Z"),
+            row("r3", "o/r", 9, h2, "accept", "2026-12-15T09:40:00Z", "2026-12-15T09:50:00Z"),
+        ]
+        self._save()
+        self.memo.write_text(json.dumps({f"{h1}..{h2}": 12}), encoding="utf-8")
+        r = self._run_after(["o/r", "9"], extra={"LEAD_CLONE": str(self.task)})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "after a repair (r#9, repair 1): 1 past mends since 12-14",
+            "  mend of up to 50 lines: accepted at the next look 1 of 1 (100 %), median 30 min",
+            ADVICE,
+        ])
+
+    def test_17_exact_output_lines_letter_by_letter(self):
+        pairs = [
+            ("1", "2", 10, "accept", 4),
+            ("3", "4", 50, "accept", 6),
+            ("5", "6", 40, "repair", 2),
+            ("7", "8", 51, "accept", 12),
+            ("9", "a", 150, "repair", 18),
+            ("b", "c", 151, "repair", 30),
+        ]
+        reviews, memo = [], {}
+        for idx, (c1, c2, lines, next_v, mins) in enumerate(pairs, 1):
+            h1, h2 = c1 * 40, c2 * 40
+            closed = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc) + timedelta(hours=idx)
+            reviews.append(row(f"p{idx}a", "o/r", idx, h1, "repair", iso(closed - timedelta(minutes=5)), iso(closed)))
+            reviews.append(row(f"p{idx}b", "o/r", idx, h2, next_v, iso(closed + timedelta(minutes=mins)), iso(closed + timedelta(minutes=mins + 1))))
+            memo[f"{h1}..{h2}"] = lines
+        self.cfg["reviews"] = reviews
+        self._save()
+        self.memo.write_text(json.dumps(memo), encoding="utf-8")
+        r = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(self.task)})
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        expected = "\n".join([
+            "after a repair (r#1, repair 1): 6 past mends since 12-14",
+            "  mend of up to 50 lines: accepted at the next look 2 of 3 (66 %), median 4 min",
+            "  mend of 51 to 150: accepted at the next look 1 of 2 (50 %), median 15 min",
+            "  mend of over 150: accepted at the next look 0 of 1 (0 %), median 30 min",
+            ADVICE,
+        ]) + "\n"
+        self.assertEqual(r.stdout, expected)
+
+    def test_18_missing_head_two_day_memo_rule(self):
+        repo, real_git, add_lines = make_commit_repo(self.root)
+        h1, h2 = add_lines(1, "a"), add_lines(10, "b")
+        gone_new, gone_old = "d" * 40, "e" * 40
+        now = datetime.now(timezone.utc)
+        recent = now - timedelta(hours=2)
+        old = now - timedelta(days=3)
+        self.cfg.update({
+            "real_git": real_git,
+            "reviews": [
+                row("r1", "o/r", 1, h1, "repair", iso(old - timedelta(minutes=10)), iso(old - timedelta(minutes=5))),
+                row("r2", "o/r", 1, h2, "accept", iso(old), iso(old + timedelta(minutes=5))),
+                row("r3", "o/r", 2, gone_new, "repair", iso(recent - timedelta(minutes=10)), iso(recent - timedelta(minutes=5))),
+                row("r4", "o/r", 2, h2, "accept", iso(recent), iso(recent + timedelta(minutes=5))),
+                row("r5", "o/r", 3, gone_old, "repair", iso(old - timedelta(minutes=10)), iso(old - timedelta(minutes=5))),
+                row("r6", "o/r", 3, h2, "accept", iso(old), iso(old + timedelta(minutes=5))),
+            ],
+        })
+        self._save()
+        r1 = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(repo)})
+        self.assertEqual((r1.returncode, r1.stderr), (0, ""), r1.stderr)
+        memo = json.loads(self.memo.read_text(encoding="utf-8"))
+        self.assertEqual(memo.get(f"{h1}..{h2}"), 10)
+        self.assertNotIn(f"{gone_new}..{h2}", memo)
+        self.assertIn(f"{gone_old}..{h2}", memo)
+        self.assertIsNone(memo[f"{gone_old}..{h2}"])
+
+        self.log.unlink(missing_ok=True)
+        r2 = self._run_after(["o/r", "1"], extra={"LEAD_CLONE": str(repo)})
+        self.assertEqual((r2.returncode, r2.stderr), (0, ""), r2.stderr)
+        git_calls = [c["argv"] for c in self._calls("git") if "--numstat" in c["argv"]]
+        self.assertTrue(any(gone_new in argv for argv in git_calls), git_calls)
+        self.assertFalse(any(gone_old in argv for argv in git_calls), git_calls)
 
 
 if __name__ == "__main__":

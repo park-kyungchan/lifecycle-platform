@@ -35,4 +35,4 @@ Design basis (corpus citations):
 - Implementation: `crates/ap/src/review.rs`
 - Tests: `crates/ap/tests/review.rs`
 
-On a `repair` verdict, `lead-review` runs `content/skills/lead/scripts/after-repair` after storing the verdict and printing the report; those lines are advice and no gate.
+On a `repair` verdict, `lead-review` runs `content/skills/lead/scripts/after-repair` in a new session (killed as a group at 5 s) after storing the verdict and printing the report; it queries `packet` reviews started since 2026-12-14 across all cloned repositories, prints at most five advice lines (never a gate), and keeps its diff-size memo on disk.
