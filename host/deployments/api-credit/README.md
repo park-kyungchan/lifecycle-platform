@@ -15,9 +15,9 @@ Amounts are whole USD, as JSON integers.
 | Name | Value | What it bounds |
 | --- | --- | --- |
 | `key_file` | `/etc/agent-platform/credentials/anthropic-api-key` | The path of the key file (owner root, mode 0600). The policy holds the path and never a byte of the key |
-| `stops_usd.standard` | 75 | The month's stop for the standard queue (within Claude Max $100/mo non-rollover API credit) |
-| `stops_usd.soak` | 90 | The month's stop during the last 6 UTC days of the month; safely below the $100 monthly credit |
-| `day_cap_usd` | 25 | The most a day may spend, all jobs together |
+| `stops_usd.standard` | 210 | The month's stop for the standard queue (within the plan's $213.02/mo non-rollover API credit; `credit_grants.claude-max-api-monthly.amount` is kept at 210; approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
+| `stops_usd.soak` | 210 | The month's stop during the last 6 UTC days of the month; safely below the $213.02 monthly credit (approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
+| `day_cap_usd` | 60 | The most a day may spend, all jobs together (approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
 | `jobs.drift.cap_usd` | 30 | The month's spend of job `drift` |
 | `jobs.drift.models` | See `api.jobs.drift.models` in `host/etc/agent-platform/policy.json` | The Claude API models the job may use |
 | `jobs.drift.max_tokens` | 8000 | The output cap of one request |
@@ -26,11 +26,11 @@ Amounts are whole USD, as JSON integers.
 | `jobs.merge-review.models` | See `api.jobs.merge-review.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.merge-review.max_tokens` | 8000 | The output cap of one request |
 | `jobs.merge-review.max_requests` | 100 | The most requests of one batch |
-| `jobs.mining.cap_usd` | 15 | The month's spend of job `mining` |
+| `jobs.mining.cap_usd` | 120 | The month's spend of job `mining` (bounded together with the other jobs by the month's stop of 210) |
 | `jobs.mining.models` | See `api.jobs.mining.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.mining.max_tokens` | 8000 | The output cap of one request |
 | `jobs.mining.max_requests` | 400 | The most requests of one batch |
-| `jobs.evals.cap_usd` | 60 | The month's spend of job `evals` |
+| `jobs.evals.cap_usd` | 120 | The month's spend of job `evals` (bounded together with the other jobs by the month's stop of 210) |
 | `jobs.evals.models` | See `api.jobs.evals.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.evals.max_tokens` | 8000 | The output cap of one request |
 | `jobs.evals.max_requests` | 300 | The most requests of one batch |
