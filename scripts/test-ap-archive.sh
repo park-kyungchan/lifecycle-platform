@@ -263,6 +263,7 @@ print(json.dumps(recs[sys.argv[2]], separators=(",", ":")))' "$state/log.jsonl" 
 lines() { wc -l < "$state/log.jsonl" 2> /dev/null || echo 0; }
 state_files() { ls -A "$state" | tr '\n' ' '; }
 seed_held() { mkdir -m 0700 -p "$1"; printf '{"schema_version":1,"held":[]}\n' > "$1/held-paths.json"; chmod 0600 "$1/held-paths.json"; }
+held_snap() { stat -c '%a %Y %y' "$1/held-paths.json"; sha256sum < "$1/held-paths.json" | cut -d' ' -f1; }
 calls() { grep -c "^$1" "$FAKE_LOG" || true; }
 homes_gone() { ! sed -n 's|^home ||p' "$FAKE_LOG" | sort -u | while read -r h; do [ ! -e "$h" ] || echo "$h"; done | grep -q .; }
 
@@ -304,16 +305,16 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R8
 # spec: specs/ap/archive.md#R9
 # spec: specs/ap/archive.md#R10
-rm -rf -- "$state"; seed_held "$state"; reset
+rm -rf -- "$state"; seed_held "$state"; state_held_before=$(held_snap "$state"); reset
 run plan session-records
 plan_want='{"class":"session-records","cutoff":"2026-12-09T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1,"left_sessions":0,"left_bytes":0}'
 { [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 2 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
-{ [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state: no state directory, no process" || bad "plan touched $(cat "$FAKE_LOG")"
+{ [ "$(state_files)" = "held-paths.json " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state beyond held-paths.json: no lock, log or manifest, held-paths.json unchanged, no process" || bad "plan touched $(state_files) $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
 
 # spec: specs/ap/archive.md#R6
-rm -rf -- "$state"; seed_held "$state"
+rm -rf -- "$state"; seed_held "$state"; state_held_before=$(held_snap "$state")
 AP_BACKUP_CONFIG=$t/c-norecipient.json run upload session-records; r1=$rc; e1=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/absent.json run upload session-records; r2=$rc; e2=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/c-noremote.json run upload session-records; r3=$rc; e3=$(cat "$t/err")
@@ -322,8 +323,8 @@ AP_BACKUP_CONFIG=$t/c-noremote.json run check-restore x --key-file "$key"; r5=$r
 AP_BACKUP_CONFIG=$t/c-noremote.json run prove x; r6=$rc; e6=$(cat "$t/err")
 { [ "$r1$r2$r3$r4$r5$r6" = 222222 ] && [ "$e1" = '{"error":{"code":"recipient_missing"}}' ] && [ "$e2" = "$e1" ] \
   && [ "$e3" = '{"error":{"code":"remote_missing"}}' ] && [ "$e4" = "$e3" ] && [ "$e5" = "$e3" ] && [ "$e6" = "$e3" ] && [ ! -s "$FAKE_LOG" ] \
-  && [ "$(state_files)" = "lock " ] && [ "$(stat -c %a "$state")" = 700 ]; } \
-  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is made 0700 and holds the lock alone" || bad "settings $r1$r2$r3$r4$r5$r6 $(state_files)"
+  && [ "$(state_files)" = "held-paths.json lock " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ "$(stat -c %a "$state")" = 700 ]; } \
+  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is 0700 and holds held-paths.json and the lock alone" || bad "settings $r1$r2$r3$r4$r5$r6 $(state_files)"
 
 # spec: specs/ap/archive.md#R4
 holder() { python3 -I -c 'import fcntl, subprocess, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); sys.exit(subprocess.run(sys.argv[2:]).returncode)' "$state/lock" "$@"; }
@@ -388,8 +389,8 @@ gl=$(grep '^gpg .* --encrypt ' "$FAKE_LOG" | head -n 1)
 { [ "$(grep '^rcat-first ' "$FAKE_LOG")" = "rcat-first 85" ] && [ "$(head -c 1 "$remote/$id.tar.zst.gpg" | od -An -tx1 | tr -d ' ')" = 85 ] \
   && ! grep -aq 'ALPHA-CONTENT-OF-S7\|tool output of s1' "$remote/$id.tar.zst.gpg" && ! grep -aq '"sha256"' "$remote/$id.tar.zst.gpg"; } \
   && ok "only ciphertext left: the first byte rclone rcat received is an OpenPGP packet's, no plain file or manifest on the remote" || bad "ciphertext"
-{ [ "$(state_files)" = "lock log.jsonl $id.manifest.gz " ] && [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls "$remote")" = "$id.tar.zst.gpg" ]; } \
-  && ok "nothing staged: the state directory holds the lock, the log and the manifest; the temporary directory is empty" || bad "staged: $(state_files) / $(ls -A "$t/tmp")"
+{ [ "$(state_files)" = "held-paths.json lock log.jsonl $id.manifest.gz " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls "$remote")" = "$id.tar.zst.gpg" ]; } \
+  && ok "nothing staged: the state directory holds held-paths.json, the lock, the log and the manifest; the temporary directory is empty" || bad "staged: $(state_files) / $(ls -A "$t/tmp")"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed" || bad "tree changed"
 
 # spec: specs/ap/archive.md#R20
@@ -402,7 +403,7 @@ reset; run check-restore "$id" --key-file "$key"; crec=$(out)
 gi=$(grep '^gpg .*--import' "$FAKE_LOG"); gd=$(grep '^gpg .*--decrypt' "$FAKE_LOG")
 { [[ "$gi" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --import $key" ]] && [[ "$gd" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --decrypt" ]] \
   && [ "$(calls 'rclone cat ')" -eq 1 ] && grep -q "^rclone cat r:vps-session-records-enc/$id.tar.zst.gpg$" "$FAKE_LOG" && homes_gone \
-  && [ "$(state_files)" = "lock log.jsonl $id.manifest.gz " ] && [ -z "$(ls -A "$t/tmp")" ]; } \
+  && [ "$(state_files)" = "held-paths.json lock log.jsonl $id.manifest.gz " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ -z "$(ls -A "$t/tmp")" ]; } \
   && ok "check-restore: the key file imported into a 0700 home under /dev/shm, removed at the end; no member written to disk" || bad "check-restore gpg: $gi / $gd"
 run check-restore "$id" --key-file "$key"; { [ "$rc" -eq 2 ] && err_is record_not_verified && [ ! -s "$t/out" ]; } && ok "check-restore of a restorable record: record_not_verified (exit 2)" || bad "not verified rc=$rc"
 run check-restore no-such-id --key-file "$key"; { [ "$rc" -eq 2 ] && err_is unknown_record; } && ok "check-restore of an id the log does not hold: unknown_record" || bad "unknown rc=$rc"
@@ -800,7 +801,7 @@ test_task_dirs_plan_upload_verify_and_prune() {
   local work=$t/work td_remote=$t/remote/r/vps-task-dirs-enc td_state=$t/state-td
   local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
   local new2=$(( $(ep 2026-12-11T14:00:00Z) - 2 * 86400 ))
-  mkdir -p "$work" "$t/proc-td" "$t/git-remotes"; seed_held "$td_state"
+  mkdir -p "$work" "$t/proc-td" "$t/git-remotes"; seed_held "$td_state"; local td_held_before; td_held_before=$(held_snap "$td_state")
   # 1. Eligible old dir (with a skipped symlink inside)
   mk "$work/eligible-old/notes.txt" 'eligible content' "$old8"
   ln -s /etc/hostname "$work/eligible-old/ext-link"
@@ -946,7 +947,7 @@ assert not m.effect_matches("unrelated-dir", "/root/workspace/work/unrelated-dir
   local td_plan; td_plan=$(out)
   { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
     && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "[]" ] \
-    && [ ! -e "$td_state" ]; } \
+    && [ "$(ls -A "$td_state" | tr '\n' ' ')" = "held-paths.json " ] && [ "$(held_snap "$td_state")" = "$td_held_before" ]; } \
     && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), standing program/host holds resolved" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
 
   # Standing hold with EMPTY effect STILL fails closed (holds_unresolved, exit 2)
@@ -2089,6 +2090,6 @@ reset
   && ok "no rclone verb but lsjson, rcat and cat, no object overwritten; no ont call but get, search, and action validate and apply of use_owner_word" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^fake gpg\|^fake zstd' "$t/calls-all.log") $(grep '^ont ' "$t/calls-all.log" | sort -u)"
 ! grep -q SECRET_TOKEN "$t/all-output" "$state/log.jsonl" && ! grep -q 'PUBKEY-ONE\|KEY ' "$t/all-output" && ok "no output and no record holds what gpg or rclone printed, a key or a recipient" || bad "secret printed"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed or deleted by any run" || bad "tree changed at the end"
-[ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "lock log.jsonl " ] && ok "after every run the state directory holds the lock, the log and manifests only" || bad "state: $(state_files)"
+[ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "held-paths.json lock log.jsonl " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && ok "after every run the state directory holds held-paths.json (unchanged), the lock, the log and manifests only" || bad "state: $(state_files)"
 
 [ "$fails" -eq 0 ] && echo "test-ap-archive: ok" || { echo "test-ap-archive: $fails failed"; exit 1; }

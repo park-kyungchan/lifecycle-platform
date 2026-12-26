@@ -212,6 +212,44 @@ class HeldPathsTest(unittest.TestCase):
             self.assertEqual(self._rclone_calls(), [])
 
     # spec: specs/ap/archive.md#R60
+    def test_pg_dumps_old_and_list_read_before_ont_gpg_rclone(self):
+        spy_bin = os.path.join(self.tmp, "spy-bin")
+        os.makedirs(spy_bin, mode=0o700, exist_ok=True)
+        ont_log = os.path.join(self.tmp, "spy-ont.log")
+        gpg_log = os.path.join(self.tmp, "spy-gpg.log")
+        rclone_log = os.path.join(self.tmp, "spy-rclone.log")
+        for name, log_path in (("ont", ont_log), ("gpg", gpg_log), ("rclone", rclone_log)):
+            p = os.path.join(spy_bin, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(f'#!/usr/bin/env bash\necho "$*" >> "{log_path}"\nexit 9\n')
+            os.chmod(p, 0o755)
+        dumps = os.path.join(self.tmp, "pg-dumps")
+        _write_old(os.path.join(dumps, "ap-pg-20261201T000000Z.dump"), b"dump")
+        env = {
+            "PATH": f"{spy_bin}:{self._env()['PATH']}",
+            "AP_ARCHIVE_PG_DUMPS": dumps,
+        }
+        hp = os.path.join(self.state, "held-paths.json")
+        for payload in (None, b"{not json"):
+            if os.path.lexists(hp):
+                os.unlink(hp)
+            if payload is not None:
+                _set_held(self.state, payload, mode=0o600)
+            for args in (
+                ("plan", "pg-dumps-old"),
+                ("plan", "task-dirs"),
+                ("upload", "session-records"),
+                ("judge", "no-such-id"),
+                ("prune", "no-such-id", "--owner-word", "w", "--client", "c", "--agent", "a", "--session", "s"),
+                ("prune", "no-such-id", "--policy", "p", "--client", "c", "--agent", "a", "--session", "s"),
+            ):
+                rc, out, err = self._cli(*args, extra_env=env)
+                self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'),
+                                 (payload, args))
+        for log_path in (ont_log, gpg_log, rclone_log):
+            self.assertFalse(os.path.exists(log_path), f"unexpected call logged in {log_path}")
+
+    # spec: specs/ap/archive.md#R60
     def test_other_verbs_do_not_read_held_list(self):
         hp = os.path.join(self.state, "held-paths.json")
         os.unlink(hp)
