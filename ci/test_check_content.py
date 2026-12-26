@@ -25,7 +25,7 @@ READ_BY_THE_CHECK = (
     "ontology/work.schema.json",
 )
 # Read and never changed by a test: linked, not copied.
-LINKED = ("crates/ap/src", "engine/crates", "scripts")
+LINKED = ("crates/ap/src", "engine/crates", "scripts", "specs/ap/intent.md", "specs/ap/request.md", ".git")
 TARGET = "runtime-references/NAMING.md"
 
 
@@ -559,6 +559,292 @@ class OptionalSha256Sums(Scratch, unittest.TestCase):
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"sha256_mismatch@content/{space_rel}:", out)
+
+
+class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
+    """Kinds a to f: ont subcommands, ont read object types, ap intent/request ops, repo programs, repo paths, Python flags."""
+
+    def judged(self, line):
+        root = self.fixture()
+        number = self.append(root, line)
+        code, out = run_check(root)
+        return code, out, number
+
+    def test_planted_false_names_a_to_f_fail_with_file_line_and_name(self):
+        cases = (
+            ("Run `ont boguscmd`.", "unknown_ont_command", "ont boguscmd"),
+            ("Run `ont --sql-store DIR boguscmd`.", "unknown_ont_command", "ont boguscmd"),
+            ("Run `ont --sql-store DIR schema boguscmd`.", "unknown_ont_command", "ont schema boguscmd"),
+            ("Run `ont action apply --bogus-flag`.", "unknown_ont_flag", "`ont action apply --bogus-flag`"),
+            ("Run `ont --bogus-global search`.", "unknown_ont_flag", "`ont search --bogus-global`"),
+            ("Run `ont --store DIR search --bogus-flag`.", "unknown_ont_flag", "`ont search --bogus-flag`"),
+            ("Run `ont search --markdown`.", "unknown_ont_flag", "`ont search --markdown`"),
+            ("Run `ont pg check-ddl --now 1`.", "unknown_ont_flag", "`ont pg check-ddl --now`"),
+            ("Run `ont pg check-ddl --store DIR`.", "unknown_ont_flag", "`ont pg check-ddl --store`"),
+            ("Run `ont action apply --bogus=val`.", "unknown_ont_flag", "`ont action apply --bogus`"),
+            ("Run `ont --bogus-flag`.", "unknown_ont_flag", "`ont --bogus-flag`"),
+            ("Run `ont search --store DIR <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+            ("Run `ont --sql-store DIR search <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+            ("Run `ont render --store DIR <<< '{\"view\":\"moons\"}'`.", "unknown_ontology_name", "moons"),
+            ("Run `ont fn --store DIR sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+            ("Run `ont action list --client codex judge_the_moon`.", "unknown_ontology_name", "judge_the_moon"),
+            ('Run `ont search <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont get <<< \'{"id":{"object_type":"bogus_type","namespace":{"instance":"x","account":"y"},"native_key":"z"}}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont log <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont describe <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ap intent <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap intent --store DIR <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap request <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap request --store DIR <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ("Run `ap-bogus-tool run`.", "unknown_program", "ap-bogus-tool"),
+            ("Run `scripts/bogus-script.sh`.", "unknown_program", "scripts/bogus-script.sh"),
+            ("Read `specs/ap/bogus-spec.md`.", "unknown_repo_path", "specs/ap/bogus-spec.md"),
+            ("Read `docs/runbooks/bogus.md`.", "unknown_repo_path", "docs/runbooks/bogus.md"),
+            ("Run `ap-batch-vertex submit --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `lead-review 1 --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `ap-archive plan --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `agy-pick --task extract --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+        )
+        for line, code_name, detail in cases:
+            with self.subTest(line=line):
+                code, out, number = self.judged(line)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{code_name}@content/{TARGET}:{number}:", out)
+                self.assertIn(detail, out)
+                self.assertTrue(out.splitlines()[-1].endswith(" 1 errors"), out)
+
+    def test_true_names_a_to_f_and_placeholders_pass(self):
+        root = self.fixture()
+        for line in (
+            "Run `ont search <<< '{\"object_type\":\"hold\",\"limit\":10}'`.",
+            "Run `ont get <<< '{\"id\":{\"object_type\":\"unit\",\"namespace\":{\"instance\":\"x\",\"account\":\"y\"},\"native_key\":\"k\"}}'`.",
+            "Run `ont log <<< '{\"object_type\":\"intent\"}'`.",
+            "Run `ont describe <<< '{\"object_type\":\"finding\"}'`.",
+            "Run `ont help` and `ont schema check <file>`.",
+            "Run `ont action apply --client codex --sql-store DIR --now 1` and `ont backup --no-prune`.",
+            "Run `ont --sql-store DIR search --store DIR <<< '{\"object_type\":\"hold\",\"limit\":10}'`.",
+            "Run `ont fn --store DIR sql_pace <<< '{\"parameters\":{\"pool\":\"<pool>\"}}'`.",
+            "Run `ont action list --client codex set_hold`.",
+            "Run `ont render --store DIR <<< '{\"view\":\"units_of_intent\",\"args\":{\"intent\":\"<key>\"}}'`.",
+            "Run `ap intent <<< '{\"op\":\"draft\"}'` and `ap request <<< '{\"op\":\"record\"}'`.",
+            "Run `ap intent --store DIR --text <<< '{\"op\":\"draft\"}'` and `ap request --store DIR <<< '{\"op\":\"record\"}'`.",
+            "Run `ap intent <<< '{\"op\":\"<op>\"}'`.",
+            "Run `ap-batch-vertex submit --model gemini-helium --requests r.jsonl` and `scripts/install-ap.sh`.",
+            "Read `specs/ap/run.md`, `docs/runbooks/ap-pg.md`, `specs/ap/<name>.md`, `specs/ap/*.md`, `docs/`.",
+            "Other repo: `academy-platform` uses its `scripts/deliver-host.sh`.",
+            "Run `lead-review 1 --author-model opus --owner-word w`.",
+            "Run `ap-archive prune <id> --owner-word w --client c --agent a --session s`.",
+            "Run `agy-pick --task extract --family helium --effort low`.",
+        ):
+            self.append(root, line)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_short_non_empty_op_list_fails_with_ap_interface_unreadable(self):
+        import re
+
+        cases = (
+            (
+                "intent.rs",
+                lambda text: re.sub(
+                    r"(fn members\(op: &str.*?\n)    Ok\(match op \{",
+                    r"\1    let allowed = match op {",
+                    text,
+                    count=1,
+                    flags=re.S,
+                ),
+                "draft",
+            ),
+            (
+                "request.rs",
+                lambda text: text.replace(
+                    'Some("record" | "supersede") => record(s, store, r, done).map(|v| (v, 0)),',
+                    'Some("record" | "supersede") => { record(s, store, r, done).map(|v| (v, 0)) },',
+                    1,
+                ),
+                "route",
+            ),
+        )
+        for filename, mutate, missing_op in cases:
+            with self.subTest(filename=filename):
+                root = self.fixture()
+                src_dir = root / "crates/ap/src"
+                src_dir.unlink()
+                shutil.copytree(REPO / "crates/ap/src", src_dir)
+                target = src_dir / filename
+                original = target.read_text(encoding="utf-8")
+                mutated = mutate(original)
+                self.assertNotEqual(mutated, original)
+                target.write_text(mutated, encoding="utf-8")
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"ap_interface_unreadable@content/SHA256SUMS: crates/ap/src/{filename} `op` list missed", out)
+                self.assertIn(missing_op, out)
+
+    def test_empty_ont_commands_fails_with_ont_interface_unreadable(self):
+        cases = (
+            ("empty SPECS", "pub const SPECS: &[Spec] = &[];\n"),
+            ("empty OPTIONS", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\nconst OPTIONS: &[(&str, &str)] = &[];\npub(crate) fn allows(command: Command, option: &str) -> bool {\n    true\n}\n"),
+            ("missing OPTIONS", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\npub(crate) fn allows(command: Command, option: &str) -> bool {\n    true\n}\n"),
+            ("missing allows", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\nconst OPTIONS: &[(&str, &str)] = &[(\"--sql-store\", \"DIR\")];\n"),
+        )
+        for label, content in cases:
+            with self.subTest(label=label):
+                root = self.fixture()
+                engine_dir = root / "engine/crates"
+                engine_dir.unlink()
+                shutil.copytree(REPO / "engine/crates", engine_dir)
+                usage = engine_dir / "ont/src/usage.rs"
+                usage.write_text(content, encoding="utf-8")
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("ont_interface_unreadable@content/SHA256SUMS:", out)
+
+    def test_empty_tracked_files_fails_with_tracked_files_unreadable(self):
+        root = self.fixture()
+        (root / ".git").unlink()
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("tracked_files_unreadable@content/SHA256SUMS:", out)
+
+    def test_unreadable_short_and_empty_script_flags_fail_with_script_flags_unreadable(self):
+        # Unparseable Python script.
+        root = self.fixture()
+        scripts_dir = root / "scripts"
+        scripts_dir.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir)
+        (scripts_dir / "ap-archive").write_text("#!/usr/bin/env python3\ndef broken(:\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/ap-archive: cannot parse Python source", out)
+
+        # Short/missing flags: ap-archive parser yields no flags.
+        root2 = self.fixture()
+        scripts_dir2 = root2 / "scripts"
+        scripts_dir2.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir2)
+        archive = scripts_dir2 / "ap-archive"
+        original = archive.read_text(encoding="utf-8")
+        mutated = original.replace(
+            original[original.index("def parse_args(argv):"):original.index("\ndef now_utc():")],
+            "def parse_args(argv):\n    return None\n",
+            1,
+        )
+        self.assertNotEqual(mutated, original)
+        archive.write_text(mutated, encoding="utf-8")
+        code, out = run_check(root2)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/ap-archive: no CLI long flags found", out)
+
+        # New flagless script not listed in NO_FLAG_PROGRAMS.
+        root3 = self.fixture()
+        scripts_dir3 = root3 / "scripts"
+        scripts_dir3.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir3)
+        (scripts_dir3 / "new-tool.py").write_text("print('hi')\n", encoding="utf-8")
+        code, out = run_check(root3)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/new-tool.py: no CLI long flags found", out)
+
+        # Empty script flag table across both scripts/ and content/**/scripts/.
+        root4 = self.fixture()
+        scripts_dir4 = root4 / "scripts"
+        scripts_dir4.unlink()
+        scripts_dir4.mkdir()
+        for rel in ("skills/agy-print/scripts/agy-pick", "skills/claude-print/scripts/claude-pick",
+                    "skills/lead/scripts/lead-review", "skills/report/scripts/width.py"):
+            (root4 / "content" / rel).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            self.refresh_sum(root4, rel)
+        code, out = run_check(root4)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: no Python script flags were found", out)
+
+
+class DifferentialForms(Scratch, unittest.TestCase):
+    """Paired true/planted forms across every verb form in content/ and every shell shape of the one reader."""
+
+    # (label, true_line, planted_line, expected_fault_code, expected_detail)
+    FORMS = (
+        ("ap status brief", "Run `ap status --brief`.", "Run `ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status env+path", "Run `HOME=/root /usr/local/bin/ap status --quota --text`.", "Run `HOME=/root /usr/local/bin/ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status prompt", "Run `$ ap status --all --text`.", "Run `$ ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status opt before", "Run `ap --store work status --brief`.", "Run `ap --moon status --brief`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status body before flag", "Run `ap status <<< '{}' --brief`.", "Run `ap status <<< '{}' --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status pipe", "Run `echo x | ap status --wait --pr <n>`.", "Run `echo x | ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status fence", "```bash\nap status --brief\n```", "```bash\nap status --moon\n```", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status subword", "Run `ap status <key> --text`.", "Run `ap status moon`.", "unknown_ap_command", "`ap status moon`"),
+        ("ap merge status", "Run `ap merge status --text`.", "Run `ap merge moon`.", "unknown_ap_command", "`ap merge moon`"),
+        ("ap merge request path", "Run `/usr/local/bin/ap merge request < request.json`.", "Run `/usr/local/bin/ap merge request --moon`.", "unknown_ap_flag", "`ap merge --moon`"),
+        ("ap review placeholder pipe", "Run `ap review <start|close> < request.json`.", "Run `ap review <start|close> --moon`.", "unknown_ap_flag", "`ap review --moon`"),
+        ("ap check stop at --", "Run `ap check <dir> --timeout 60 -- cargo test --locked`.", "Run `ap check <dir> --moon -- cargo test --locked`.", "unknown_ap_flag", "`ap check --moon`"),
+        ("ap deliver", "Run `ap deliver`.", "Run `ap deliver --moon`.", "unknown_ap_flag", "`ap deliver --moon`"),
+        ("ap explain", "Run `ap explain --here <word>`.", "Run `ap explain --moon <word>`.", "unknown_ap_flag", "`ap explain --moon`"),
+        ("ap evolve", "Run `ap evolve --target a --goal g --suite s`.", "Run `ap evolve --moon`.", "unknown_ap_flag", "`ap evolve --moon`"),
+        ("ap run body", "Run `ap run <<< '{\"role\":\"a|b\"}'`.", "Run `ap run --moon <<< '{\"role\":\"a|b\"}'`.", "unknown_ap_flag", "`ap run --moon`"),
+        ("ap intent sep in body", "Run `ap intent <<< '{\"op\":\"draft\",\"reason\":\"a; b\"}'`.", "Run `ap intent <<< '{\"op\":\"bogus_op\",\"reason\":\"a; b\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent opt before body", "Run `ap intent --store work <<< '{\"op\":\"draft\"}'`.", "Run `ap intent --store work <<< '{\"op\":\"bogus_op\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent opt after body", "Run `ap intent <<< '{\"op\":\"draft\"}' --text`.", "Run `ap intent <<< '{\"op\":\"bogus_op\"}' --text`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent check-design", "Run `ap intent check-design --strict <path>`.", "Run `ap intent check-design --moon <path>`.", "unknown_ap_flag", "`ap intent --moon`"),
+        ("ap request sep in body", "Run `ap request <<< '{\"op\":\"record\",\"text\":\"a & b\"}'`.", "Run `ap request <<< '{\"op\":\"bogus_op\",\"text\":\"a & b\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap request sep after body", "Run `ap request <<< '{\"op\":\"record\"}'; echo ok`.", "Run `ap request <<< '{\"op\":\"record\"}'; ap moon`.", "unknown_ap_command", "`ap moon`"),
+        ("ap subshell parens", "Run `(ap status --brief)`.", "Run `(ap moon)`.", "unknown_ap_command", "`ap moon`"),
+        ("ap markdown escaped pipe", "| `ap status --brief \\| echo ok` |", "| `ap status --brief \\| ap moon` |", "unknown_ap_command", "`ap moon`"),
+        ("ap unbalanced quote fallback", "Run `ap status \"unclosed`.", "Run `ap status \"unclosed --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ont search sep in body", "Run `ont search <<< '{\"object_type\":\"hold\",\"where\":{\"eq\":[\"status\",\"a;b\"]}}'`.", "Run `ont search <<< '{\"object_type\":\"bogus_type\",\"where\":{\"eq\":[\"status\",\"a;b\"]}}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont search opt before", "Run `ont --sql-store DIR search <<< '{\"object_type\":\"hold\"}'`.", "Run `ont --sql-store DIR search <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont search opt after body", "Run `ont search <<< '{\"object_type\":\"hold\"}' --store DIR`.", "Run `ont search <<< '{\"object_type\":\"hold\"}' --bogus`.", "unknown_ont_flag", "`ont search --bogus`"),
+        ("ont get sep in body", "Run `ont get <<< '{\"id\":{\"object_type\":\"unit\",\"namespace\":{\"instance\":\"x\",\"account\":\"a&&b\"},\"native_key\":\"k\"}}'`.", "Run `ont get <<< '{\"id\":{\"object_type\":\"bogus_type\",\"namespace\":{\"instance\":\"x\",\"account\":\"a&&b\"},\"native_key\":\"k\"}}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont log sep in body", "Run `ont log <<< '{\"object_type\":\"intent\",\"x\":\"a||b\"}'`.", "Run `ont log <<< '{\"object_type\":\"bogus_type\",\"x\":\"a||b\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont describe sep in body", "Run `ont describe <<< '{\"object_type\":\"unit\",\"x\":\"a(b)\"}'`.", "Run `ont describe <<< '{\"object_type\":\"bogus_type\",\"x\":\"a(b)\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont render sep in body", "Run `ont render <<< '{\"view\":\"intents_open\"}'`.", "Run `ont render <<< '{\"view\":\"moons\",\"args\":{\"x\":\"a;b\"}}'`.", "unknown_ontology_name", "moons"),
+        ("ont render pipe after body", "Run `ont render <<< '{\"view\":\"credit_pools\"}' | jq .`.", "Run `ont render <<< '{\"view\":\"moons\"}' | jq .`.", "unknown_ontology_name", "moons"),
+        ("ont render fence", "```bash\nont render <<< '{\"view\":\"principles\"}'\n```", "```bash\nont render <<< '{\"view\":\"moons\"}'\n```", "unknown_ontology_name", "moons"),
+        ("ont fn pipe in body", "Run `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "Run `ont fn sql_no_such <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn path before", "Run `/usr/local/bin/ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a\"}}'`.", "Run `/usr/local/bin/ont fn sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn env+prompt+opt between", "Run `$ FOO=1 /usr/local/bin/ont fn --store DIR sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "Run `$ FOO=1 /usr/local/bin/ont fn --store DIR sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn body before name", "Run `ont fn <<< '{\"parameters\":{\"pool\":\"a|b\"}}' sql_pace`.", "Run `ont fn <<< '{}' sql_pace`.", "quoted_call_parameters", "sql_pace"),
+        ("ont fn && after body", "Run `ont fn sql_pool_daily_share <<< '{}' && echo ok`.", "Run `ont fn sql_pool_daily_share <<< '{}' && ont bogus`.", "unknown_ont_command", "`ont bogus`"),
+        ("ont fn || after body", "Run `ont fn sql_decisions_due <<< '{\"parameters\":{\"kind\":\"k\"}}' || true`.", "Run `ont fn sql_decisions_due <<< '{\"parameters\":{\"kind\":\"k\"}}' || ap moon`.", "unknown_ap_command", "`ap moon`"),
+        ("ont fn & after body", "Run `ont fn sql_route_model <<< '{\"parameters\":{\"risk_tier\":\"high\"}}' & wait`.", "Run `ont fn sql_route_model <<< '{\"parameters\":{\"risk_tier\":\"high\"}}' & /usr/local/bin/ont bogus`.", "unknown_ont_command", "`ont bogus`"),
+        ("ont fn markdown table pipe", "| `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}' \\| ap status --brief` |", "| `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}' \\| ont fn sql_no_such <<< '{}'` |", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn unbalanced fallback", "Run `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a\"}}'`.", "Run `ont fn sql_no_such <<< '{\"bad`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont action list opt between", "Run `ont action --client codex list set_hold`.", "Run `ont action --client codex list judge_the_moon`.", "unknown_ontology_name", "judge_the_moon"),
+        ("ont action apply", "Run `ont action apply --client <cli>`.", "Run `ont action apply --bogus`.", "unknown_ont_flag", "`ont action apply --bogus`"),
+        ("ont action validate", "Run `ont action validate --store DIR`.", "Run `ont action validate --bogus`.", "unknown_ont_flag", "`ont action validate --bogus`"),
+        ("ont schema check", "Run `ont schema check <file>`.", "Run `ont schema bogus <file>`.", "unknown_ont_command", "`ont schema bogus`"),
+        ("ont scenario", "Run `ont scenario --store DIR`.", "Run `ont scenario --bogus`.", "unknown_ont_flag", "`ont scenario --bogus`"),
+        ("ap-batch-vertex collect subparser", "Run `ap-batch-vertex --location global collect --job j --out o`.", "Run `ap-batch-vertex --location global collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex collect bare", "Run `ap-batch-vertex submit --academy --model m --requests r`.", "Run `ap-batch-vertex collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex describe subparser", "Run `ap-batch-vertex describe`.", "Run `ap-batch-vertex describe --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex via python", "Run `python3 -I scripts/ap-batch-vertex submit --academy --model m --requests r`.", "Run `python3 -I scripts/ap-batch-vertex collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-claude subparser", "Run `ap-batch-claude collect --academy --batch-id b --out o`.", "Run `ap-batch-claude status --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-drive subparser", "Run `ap-drive offload a b --dry-run`.", "Run `ap-drive status --dry-run`.", "unknown_script_flag", "--dry-run"),
+        ("ap-archive path", "Run `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive plan <id>`.", "Run `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive plan <id> --bogus`.", "unknown_script_flag", "--bogus"),
+        ("agy-pick path", "Run `content/skills/agy-print/scripts/agy-pick --task <extract|bounded|debug>`.", "Run `content/skills/agy-print/scripts/agy-pick --task extract --bogus`.", "unknown_script_flag", "--bogus"),
+        ("claude-pick path", "Run `content/skills/claude-print/scripts/claude-pick --task <review|lookup|check|design|author>`.", "Run `content/skills/claude-print/scripts/claude-pick --task review --bogus`.", "unknown_script_flag", "--bogus"),
+        ("lead-review path", "Run `/root/.agents/skills/lead/scripts/lead-review --author-model <m> --owner-word <k>`.", "Run `/root/.agents/skills/lead/scripts/lead-review --bogus`.", "unknown_script_flag", "--bogus"),
+        ("width.py via python", "Run `python3 -I /root/.agents/skills/report/scripts/width.py --box <title>`.", "Run `python3 -I /root/.agents/skills/report/scripts/width.py --bogus`.", "unknown_script_flag", "--bogus"),
+    )
+
+    def test_differential_forms_table(self):
+        root = self.fixture()
+        target = root / "content" / TARGET
+        base = target.read_text(encoding="utf-8")
+        # All true forms pass together.
+        target.write_text(base + "\n" + "\n".join(t for _, t, _, _, _ in self.FORMS) + "\n", encoding="utf-8")
+        self.refresh_sum(root, TARGET)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        # Each planted fault fails with its exact code and detail.
+        for label, _, planted, fault_code, detail in self.FORMS:
+            with self.subTest(label=label, planted=planted):
+                target.write_text(base + "\n" + planted + "\n", encoding="utf-8")
+                self.refresh_sum(root, TARGET)
+                code, out = run_check(root)
+                self.assertEqual(code, 1, f"{label}: expected failure, got:\n{out}")
+                self.assertIn(f"{fault_code}@content/{TARGET}:", out)
+                self.assertIn(detail, out)
 
 
 if __name__ == "__main__":
