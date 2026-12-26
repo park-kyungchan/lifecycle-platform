@@ -295,7 +295,7 @@ class LiveCopyTest(unittest.TestCase):
         def mutating_fdopen(fd, mode="r", *a, **kw):
             nonlocal call_n
             if os.path.samefile(fd, b_same) and call_n == 0:
-                call_n += 1; os.close(fd); return MutatedReader(b"changed-during-read\n")
+                call_n += 1; return MutatedReader(b"changed-during-read\n")
             return real_fdopen(fd, mode, *a, **kw)
         with mock.patch("tarfile.open", side_effect=spy_open), mock.patch("os.fdopen", side_effect=mutating_fdopen):
             mod.build_archive(self.work, self.repos, tar_path, self.tmp)
@@ -972,5 +972,25 @@ class LiveCopyTest(unittest.TestCase):
         self.assertNotIn("가상둘째", equal_txt)
         eq_paths = {json.loads(ln.split(" ", 3)[3]) for ln in equal_txt.splitlines()}
         self.assertEqual(eq_paths, {"work/ws-task-a/same_clean.txt"})
+
+    def test_interrupted_inside_fdopen_propagates_and_closes_fd(self) -> None:
+        sample = self.write_work("ws-task-a/stop-fdopen.txt", "small\n")
+        mod = load_script()
+        tar_path = self.tmp / "stop-fdopen.tar.gz"
+        real_fdopen = os.fdopen
+        noted: list[int] = []
+        def interrupting_fdopen(fd, *a, **kw):
+            fh = real_fdopen(fd, *a, **kw)
+            fh.close()
+            noted.append(fd)
+            raise mod.Interrupted(signal.SIGTERM)
+        with tarfile.open(tar_path, "w:gz") as tar, mock.patch("os.fdopen", side_effect=interrupting_fdopen):
+            with self.assertRaises(mod.Interrupted) as ctx:
+                mod.add_live_file(tar, str(sample), "work/ws-task-a/stop-fdopen.txt", self.tmp / ".spool")
+        self.assertEqual(ctx.exception.signum, signal.SIGTERM)
+        self.assertEqual(len(noted), 1)
+        with self.assertRaises(OSError) as fstat_ctx:
+            os.fstat(noted[0])
+        self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
 
 if __name__ == "__main__": unittest.main()
