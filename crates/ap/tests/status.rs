@@ -51,6 +51,7 @@ struct F {
     unqualified: Option<&'static str>,
     truncated: bool,
     refuse: Option<(&'static str, Value)>,
+    read_override: Option<(bool, Vec<u8>)>,
     /// A review the view lists and `get` does not know.
     ghost: Option<String>,
     /// The view states one row too many.
@@ -97,6 +98,7 @@ impl F {
             unqualified: None,
             truncated: false,
             refuse: None,
+            read_override: None,
             ghost: None,
             skew: false,
             log: vec![],
@@ -132,33 +134,90 @@ impl F {
     }
     fn fields(o: &Value) -> Value {
         let mine = o.as_object().unwrap().iter();
-        mine.map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
-            .collect()
+        mine.map(|(k, v)| {
+            let wrapped = if v.is_object() && v.get("kind").and_then(Value::as_str).is_some() {
+                v.clone()
+            } else {
+                json!({"kind": "value", "value": v})
+            };
+            (k.clone(), wrapped)
+        })
+        .collect()
     }
     fn search(&self, b: &Value) -> Answer {
+        self.search_with(b, false)
+    }
+    fn search_with(&self, b: &Value, r11: bool) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().unwrap();
         let props = &self.schema["object_types"][kind]["properties"];
         let mut qualified = self.unqualified != Some(kind);
         let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
-        for c in all {
-            // As on the engine: a filter on an optional property is not qualified.
-            qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+        if !r11 {
+            for c in all {
+                // As on the engine: a filter on an optional property is not qualified.
+                qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+            }
         }
-        let holds = |o: &Value| {
-            all.iter().all(|c| match (c.get("eq"), c.get("in")) {
-                (Some(e), _) => o[e[0].as_str().unwrap()] == e[1],
-                (_, Some(i)) => i[1]
-                    .as_array()
-                    .unwrap()
-                    .contains(&o[i[0].as_str().unwrap()]),
+        // 0 = false, 1 = unknown, 2 = true (engine/specs/ont/read-sql.md R11).
+        let eval_cond = |o: &Value, c: &Value| -> u8 {
+            let name = prop(c);
+            let name = name.as_str().unwrap();
+            let raw = o.as_object().and_then(|m| m.get(name));
+            let explicit_non_val = raw.is_some_and(|v| {
+                v.is_object()
+                    && v.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k != "value")
+            });
+            if explicit_non_val {
+                return 1;
+            }
+            if raw.is_none() {
+                return if props[name]["required"] == true {
+                    1
+                } else {
+                    0
+                };
+            }
+            let val = raw.unwrap();
+            let ok = match (c.get("eq"), c.get("in")) {
+                (Some(e), _) => val == &e[1],
+                (_, Some(i)) => i[1].as_array().unwrap().contains(val),
                 _ => panic!("filter {c}"),
-            })
+            };
+            if ok { 2 } else { 0 }
         };
-        let found: Vec<Value> = (self.objects.iter())
-            .filter(|((k, _), o)| k == kind && holds(o))
-            .map(|((k, key), o)| json!({"id": oid(k, key), "head": {"fields": Self::fields(o)}}))
-            .collect();
+        let mut found: Vec<Value> = vec![];
+        for ((k, key), o) in &self.objects {
+            if k != kind {
+                continue;
+            }
+            let mut verdict = 2u8;
+            for c in all {
+                let v = eval_cond(o, c);
+                if v == 0 {
+                    verdict = 0;
+                    break;
+                }
+                if v == 1 {
+                    verdict = 1;
+                }
+            }
+            if r11 && verdict == 1 {
+                qualified = false;
+            }
+            if verdict == 2 {
+                let mut fields = Self::fields(o);
+                if let Some(sel) = b.get("select").and_then(Value::as_array)
+                    && let Some(map) = fields.as_object_mut()
+                {
+                    let keep: Vec<&str> = sel.iter().filter_map(Value::as_str).collect();
+                    map.retain(|k, _| keep.contains(&k.as_str()));
+                }
+                found.push(json!({"id": oid(k, key), "head": {"fields": fields}}));
+            }
+        }
         let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
         let page = b["limit"].as_u64().unwrap() as usize;
         assert!((1..=1000).contains(&page), "a page of {page}");
@@ -167,6 +226,33 @@ impl F {
         self.ok(
             json!({"basis": {"qualified": qualified}, "objects": found[from..to], "continuation": next}),
         )
+    }
+    fn read_list(&self, b: &Value) -> Answer {
+        if let Some((success, bytes)) = &self.read_override {
+            return Ok(Reply {
+                success: *success,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        assert_eq!(b["domain"], "work");
+        let reads = b["reads"].as_array().unwrap();
+        let answers: Vec<Value> = reads
+            .iter()
+            .map(|item| {
+                let ans = match item["op"].as_str().unwrap() {
+                    "get" => self.get(&item["request"]),
+                    "search" => self.search_with(&item["request"], true),
+                    "log" => self.log(&item["request"]),
+                    other => panic!("ont read item {other}"),
+                }
+                .unwrap();
+                let body: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                json!({"exit": if ans.success { 0 } else { 2 }, "answer": body})
+            })
+            .collect();
+        reply(true, json!({"status": "ok", "answers": answers}))
     }
     fn get(&self, b: &Value) -> Answer {
         let (kind, key) = (
@@ -355,6 +441,7 @@ impl System for F {
         match args[0].as_str() {
             "get" => self.get(input),
             "search" => self.search(input),
+            "read" => self.read_list(input),
             "render" => self.render(input),
             "log" => self.log(input),
             "fn" => {
@@ -793,7 +880,7 @@ fn r2_the_verb_only_reads() {
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "render"].contains(n)),
+                .all(|n| ["get", "search", "read", "render"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
@@ -810,7 +897,7 @@ fn r2_the_verb_only_reads() {
 fn r2_the_log_is_read_by_the_indicators_only() {
     let mut f = indicator_store();
     indicators_of(&mut f, None);
-    let reads = ["get", "search", "render", "log"];
+    let reads = ["get", "search", "read", "render", "log"];
     assert!(
         f.names().iter().all(|n| reads.contains(n)),
         "{:?}",
@@ -7041,4 +7128,65 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
     let last = erules.last().unwrap();
     assert!(last.starts_with("rules not shown: "), "{last}");
     assert!(last.ends_with("more)"), "{last}");
+}
+
+// spec: specs/ap/status.md#R3
+#[test]
+fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
+    let setup = || {
+        let mut f = fixture();
+        f.put(
+            "request",
+            "q-routed",
+            json!({"topic": "walk/one", "kind": "order", "said_at": "2026-11-17T08:30:00Z", "status": "current",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-sub",
+            json!({"topic": "walk/two", "kind": "order", "said_at": "2026-11-17T08:31:00Z", "status": "current",
+                "route": "subject", "subject": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-aside",
+            json!({"topic": "walk/three", "kind": "order", "said_at": "2026-11-17T08:32:00Z", "status": "set_aside",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-miss",
+            json!({"topic": "walk/four", "kind": "order", "said_at": "2026-11-17T08:33:00Z", "status": "set_aside",
+                "route": "intent", "intent": {"kind": "missing"}, "words_verified": true}),
+        );
+        f
+    };
+    let mut old_f = setup();
+    old_f.read_override = Some((
+        false,
+        serde_json::to_vec(&json!({"status": "refused", "code": "invalid_argument"})).unwrap(),
+    ));
+    let old_v = run(&mut old_f, &key("alpha-report"));
+    let mut new_f = setup();
+    let new_v = run(&mut new_f, &key("alpha-report"));
+    assert_eq!(
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
+    );
+    assert_eq!(new_f.names().iter().filter(|n| **n == "read").count(), 1);
+    assert_eq!(
+        new_f
+            .calls
+            .iter()
+            .filter(|c| c.0[0] == "search"
+                && matches!(c.1["object_type"].as_str(), Some("criterion" | "request")))
+            .count(),
+        0
+    );
+    let read_call = new_f.calls.iter().find(|c| c.0[0] == "read").unwrap();
+    assert_eq!(read_call.1["reads"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        strs(&column(&new_v["requests"], "request")),
+        ["q-routed", "q-sub"]
+    );
 }
