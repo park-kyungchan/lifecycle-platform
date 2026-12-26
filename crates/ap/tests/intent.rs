@@ -1923,12 +1923,15 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     let reads = f.calls[0].1["reads"].as_array().unwrap();
     assert_eq!(reads.len(), 5);
     assert_eq!(reads[0]["op"], "get");
+    assert_eq!(reads[0]["request"]["id"], oid("intent", "widget-report"));
     assert_eq!(reads[1]["op"], "search");
+    assert_eq!(reads[1]["request"]["object_type"], "criterion");
     assert_eq!(
         reads[1]["request"]["where"],
         json!({"all": [{"eq": ["intent", oid("intent", "widget-report")]}]})
     );
     assert_eq!(reads[2]["op"], "search");
+    assert_eq!(reads[2]["request"]["object_type"], "request");
     assert_eq!(
         reads[2]["request"]["where"],
         json!({"all": [
@@ -1943,6 +1946,7 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     );
     assert_eq!(reads[2]["request"]["limit"], 1000);
     assert_eq!(reads[3]["op"], "search");
+    assert_eq!(reads[3]["request"]["object_type"], "request");
     assert_eq!(
         reads[3]["request"]["where"],
         json!({"all": [
@@ -1957,6 +1961,7 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     );
     assert_eq!(reads[3]["request"]["limit"], 1000);
     assert_eq!(reads[4]["op"], "log");
+    assert_eq!(reads[4]["request"]["action_type"], "add_criterion");
     assert_eq!(reads[4]["request"]["param_intent_key"], "widget-report");
     assert!(f.applies().is_empty());
     let keys = |v: &Value, k: &str| {
@@ -2268,8 +2273,14 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
     assert_eq!(requests, ["q-start", "q-old", "q-free"]);
     let reads = f.calls[0].1["reads"].as_array().unwrap();
     assert_eq!(reads.len(), 5);
+    let req_searches: Vec<&Value> = reads
+        .iter()
+        .filter(|r| r["op"] == "search" && r["request"]["object_type"] == "request")
+        .map(|r| &r["request"])
+        .collect();
+    assert_eq!(req_searches.len(), 2);
     assert_eq!(
-        reads[2]["request"]["where"],
+        req_searches[0]["where"],
         json!({"all": [
             {"eq": ["intent", oid("intent", "widget-report")]},
             {"eq": ["status", "current"]},
@@ -2277,12 +2288,12 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
         ]})
     );
     assert_eq!(
-        reads[2]["request"]["select"],
+        req_searches[0]["select"],
         json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(reads[2]["request"]["limit"], 1000);
+    assert_eq!(req_searches[0]["limit"], 1000);
     assert_eq!(
-        reads[3]["request"]["where"],
+        req_searches[1]["where"],
         json!({"all": [
             {"eq": ["subject", oid("intent", "widget-report")]},
             {"eq": ["status", "current"]},
@@ -2290,10 +2301,12 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
         ]})
     );
     assert_eq!(
-        reads[3]["request"]["select"],
+        req_searches[1]["select"],
         json!(["subject", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(reads[3]["request"]["limit"], 1000);
+    assert_eq!(req_searches[1]["limit"], 1000);
+    assert_eq!(reads[4]["op"], "log");
+    assert_eq!(reads[4]["request"]["action_type"], "add_criterion");
     assert_eq!(reads[4]["request"]["param_intent_key"], "widget-report");
     assert_eq!(
         f.calls.iter().filter(|c| c.0[0] == "log").count(),
@@ -3827,17 +3840,20 @@ fn r18_show_request_filters_match_client_filter_for_older_schema_heads() {
     assert_eq!(v2["requests"], v["requests"]);
 
     // Explicit `{"kind": "missing"}` on optional `subject` with `route: "subject"` and
-    // `status: "current"` has verdict unknown (not false) and stays unqualified.
+    // `status: "current"` makes the `ont read` request search unqualified; `show` falls back once
+    // to the filter-free single calls and excludes it.
     f.put(
         "q-subj-missing",
         json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:22:30Z",
             "status": "current", "route": "subject", "subject": {"kind": "missing"},
             "topic": "missing-subj", "words_verified": true}),
     );
-    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    f.calls.clear();
+    let v3 = show(&mut f);
+    assert_eq!(v3["requests"], v["requests"]);
     assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("store_answer_unqualified", "requests")
+        f.calls.iter().map(|c| c.0[0].as_str()).collect::<Vec<_>>(),
+        ["read", "get", "search", "search", "search", "log"]
     );
 }
 
@@ -4488,4 +4504,180 @@ fn engine_r18_show_with_routed_other_subject_and_aside_request() {
         "\n"
     );
     assert_eq!(out.stdout, want.as_bytes());
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_falls_back_to_filter_free_searches_on_pre_1155_engine() {
+    struct Pre1155 {
+        inner: F,
+        knows_read: bool,
+        unqualified_criterion: bool,
+    }
+    impl Pre1155 {
+        fn has_missing_request_field(&self, field: &str) -> bool {
+            self.inner.objects.values().any(|o| {
+                o["object_type"] == "request" && o.get(field) == Some(&json!({"kind": "missing"}))
+            })
+        }
+        fn apply_pre_1155(&self, req: &Value, mut parsed: Value) -> Value {
+            let kind = req["object_type"].as_str().unwrap_or_default();
+            if self.unqualified_criterion && kind == "criterion" {
+                parsed["result"]["basis"]["qualified"] = json!(false);
+                return parsed;
+            }
+            if kind == "request"
+                && let Some(all) = req["where"]["all"].as_array()
+            {
+                let filters_opt_ref = all.iter().any(|c| {
+                    let p = c["eq"][0].as_str().or(c["in"][0].as_str());
+                    matches!(p, Some(f @ ("intent" | "subject")) if self.has_missing_request_field(f))
+                });
+                if filters_opt_ref {
+                    parsed["result"]["basis"]["qualified"] = json!(false);
+                }
+            }
+            parsed
+        }
+    }
+    impl System for Pre1155 {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("read") {
+                if !self.knows_read {
+                    self.inner.calls.push((a.to_vec(), i.clone()));
+                    return refused(json!({"code": "invalid_argument", "field": "command"}));
+                }
+                let ans = self.inner.call(p, a, i, ms).unwrap();
+                let mut v: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                let reads = i["reads"].as_array().unwrap();
+                for (req, slot) in reads.iter().zip(v["answers"].as_array_mut().unwrap()) {
+                    if req["op"] == "search" && slot["exit"] == 0 {
+                        let patched = self.apply_pre_1155(&req["request"], slot["answer"].take());
+                        slot["answer"] = patched;
+                    }
+                }
+                return reply(ans.success, v);
+            }
+            let ans = self.inner.call(p, a, i, ms)?;
+            if a.first().map(String::as_str) == Some("search") && ans.success {
+                let v: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                return reply(true, self.apply_pre_1155(i, v));
+            }
+            Ok(ans)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let make = || {
+        let mut f = led();
+        f.route("q-yes", "widget-report");
+        f.route("q-two", "other-one");
+        f.route_subject("q-free", oid("intent", "widget-report"));
+        f.route_subject("q-stop", oid("unit", "widget-report"));
+        f.put(
+            "q-aside",
+            json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T12:01:00Z",
+                "status": "current", "route": "unrouted", "topic": "aside", "words_verified": true}),
+        );
+        f.set_aside("q-aside", "remark");
+        f.calls.clear();
+        f
+    };
+
+    let want_bytes = concat!(
+        r#"{"amended_at":"2026-11-17T12:00:00Z","confirmed":"no","criteria":["#,
+        r#"{"baseline":null,"check":"count rows","checked_at":null,"criterion":"cr1","evidence":null,"state":"open","statement":"All listed."},"#,
+        r#"{"baseline":"none","check":"make report","checked_at":null,"criterion":"cr2","evidence":null,"state":"open","statement":"First use: a reader has built it."}"#,
+        r#"],"first_user":"An invented reader.","intent":"widget-report","lead_named_by":{"namespace":{"account":"root","instance":"vps://palantirkc"},"native_key":"q-name","object_type":"request"},"lead_session":"s-lead","origin":{"namespace":{"account":"root","instance":"vps://palantirkc"},"native_key":"q-start","object_type":"request"},"outcome":"Every widget is listed.","requests":["#,
+        r#"{"kind":"order","request":"q-start","said_at":"2026-11-17T11:00:00Z","topic":"walk/one","words_verified":true},"#,
+        r#"{"kind":"order","request":"q-name","said_at":"2026-11-17T11:40:00Z","topic":"walk/one","words_verified":true},"#,
+        r#"{"kind":"order","request":"q-yes","said_at":"2026-11-17T12:00:05Z","topic":"walk/one","words_verified":true},"#,
+        r#"{"kind":"order","request":"q-free","said_at":"2026-11-17T12:00:06Z","topic":"walk/one","words_verified":true}"#,
+        r#"],"status":"draft"}"#
+    )
+    .as_bytes();
+
+    // 1. Engine refuses `read` and lacks PR #1155: single calls use status/route only and match bytes.
+    let mut no_read = Pre1155 {
+        inner: make(),
+        knows_read: false,
+        unqualified_criterion: false,
+    };
+    let got_no_read = execute(
+        &mut no_read,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&got_no_read).unwrap(), want_bytes);
+    assert_eq!(
+        no_read
+            .inner
+            .calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<_>>(),
+        ["read", "get", "search", "search", "search", "log"]
+    );
+    let single_req_searches: Vec<&Value> = no_read
+        .inner
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(
+        single_req_searches[0]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+    );
+    assert_eq!(
+        single_req_searches[1]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+    );
+
+    // 2. Engine knows `read` and lacks PR #1155: falls back once to single calls and matches bytes.
+    let mut with_read = Pre1155 {
+        inner: make(),
+        knows_read: true,
+        unqualified_criterion: false,
+    };
+    let got_with_read = execute(
+        &mut with_read,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&got_with_read).unwrap(), want_bytes);
+    assert_eq!(
+        with_read
+            .inner
+            .calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<_>>(),
+        ["read", "get", "search", "search", "search", "log"]
+    );
+
+    // 3. Unqualified `criterion` search inside `read` stays refused with no fallback.
+    let mut bad_crit = Pre1155 {
+        inner: make(),
+        knows_read: true,
+        unqualified_criterion: true,
+    };
+    let err = execute(
+        &mut bad_crit,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code.as_str(), err.field.as_str()),
+        ("store_answer_unqualified", "criteria")
+    );
+    assert_eq!(bad_crit.inner.names(), ["read"]);
 }

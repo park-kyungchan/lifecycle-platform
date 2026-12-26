@@ -412,12 +412,19 @@ impl System for F {
                         }));
                         continue;
                     }
+                    let op = item["op"].as_str().unwrap();
                     let req = &item["request"];
-                    let ans = match item["op"].as_str().unwrap() {
-                        "get" => self.get(req),
-                        "search" => self.search(req),
-                        "log" => self.log(req),
-                        other => panic!("ont read op {other}"),
+                    let ans = if let Some((command, answer)) = &self.refuse
+                        && *command == op
+                    {
+                        refused(answer.clone())
+                    } else {
+                        match op {
+                            "get" => self.get(req),
+                            "search" => self.search(req),
+                            "log" => self.log(req),
+                            other => panic!("ont read op {other}"),
+                        }
                     }
                     .unwrap();
                     let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
@@ -941,21 +948,40 @@ fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
         .filter(|c| c.0[0] == "search" && c.1["object_type"] == "unit")
         .count();
     assert!(pages >= 3, "{pages} pages of units");
-    for (args, body) in &f.calls {
-        if args[0] != "search" {
-            continue;
+    let check_searches = |f: &F, allow_optional: &[(&str, &str)]| {
+        let check = |body: &Value| {
+            let kind = body["object_type"].as_str().unwrap();
+            for c in body["where"]["all"].as_array().unwrap() {
+                let p = c.as_object().unwrap().values().next().unwrap()[0]
+                    .as_str()
+                    .unwrap();
+                if allow_optional.contains(&(kind, p)) {
+                    continue;
+                }
+                assert_eq!(
+                    f.schema["object_types"][kind]["properties"][p]["required"], true,
+                    "{kind}.{p}"
+                );
+            }
+        };
+        for (args, body) in &f.calls {
+            if args[0] == "search" {
+                check(body);
+            } else if args[0] == "read" {
+                for item in body["reads"].as_array().unwrap() {
+                    if item["op"] == "search" {
+                        check(&item["request"]);
+                    }
+                }
+            }
         }
-        let kind = body["object_type"].as_str().unwrap();
-        for c in body["where"]["all"].as_array().unwrap() {
-            let p = c.as_object().unwrap().values().next().unwrap()[0]
-                .as_str()
-                .unwrap();
-            assert_eq!(
-                f.schema["object_types"][kind]["properties"][p]["required"], true,
-                "{kind}.{p}"
-            );
-        }
-    }
+    };
+    check_searches(&f, &[]);
+    // `ap status <intent>` may filter `request` by optional `intent` or `subject` inside `ont read`,
+    // and by no other non-required property.
+    let mut f_intent = fixture();
+    run(&mut f_intent, &key("alpha-report"));
+    check_searches(&f_intent, &[("request", "intent"), ("request", "subject")]);
     // A list that is not qualified is refused naming the list.
     for (kind, list) in [
         ("request", "requests"),
@@ -1931,6 +1957,15 @@ fn r22_a_refusal_of_the_store_keeps_its_code_and_names_the_step() {
         ("store_refused", "requests", json!("store_unavailable"))
     );
     assert_eq!(ap::store::code(&e), "store_unavailable");
+    // `F.refuse` for `search` also applies to search items inside `ont read`.
+    let mut f = fixture();
+    f.refuse = Some(("search", json!({"code": "store_unavailable"})));
+    let e = refusal(&mut f, &key("alpha-report"));
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail["code"].clone()),
+        ("store_refused", "criteria", json!("store_unavailable"))
+    );
+    assert!(f.names().contains(&"read"));
     // An answer that is not the engine's is unreadable, never printed.
     let mut f = fixture();
     f.refuse = None;
@@ -7137,6 +7172,24 @@ fn r18_intent_shown_read_list_timeout_reasks_timed_out_searches() {
     );
 
     let full = ap::store::intent_shown(&mut f, None, "widget-report", fields.clone()).unwrap();
+    assert_eq!(
+        full["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["criterion"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["cr-1"]
+    );
+    assert_eq!(
+        full["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["request"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["q-1"]
+    );
     f.timeout_from = Some(1);
     f.calls.clear();
     let retried = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap();
@@ -7185,16 +7238,209 @@ fn r18_intent_shown_explicit_missing_ref_qualified_when_filter_false() {
         .collect();
     assert_eq!(reqs, ["q-1"]);
 
-    // Explicitly missing `subject` on a current `route: "subject"` request: verdict is unknown.
+    // Explicitly missing `subject` on a current `route: "subject"` request: `ont read`'s
+    // subject search is unqualified, so `intent_shown` falls back once to the filter-free
+    // single calls and keeps only `q-1`.
     f.objects.insert(
         ("request".into(), "q-subj-missing".into()),
         json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
             "status": "current", "route": "subject",
             "topic": "missing", "kind": "order", "said_at": "2026-11-17T12:02:00Z", "words_verified": true}),
     );
-    let err = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap_err();
+    f.calls.clear();
+    let shown = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap();
+    let reqs: Vec<&str> = shown["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request"].as_str().unwrap())
+        .collect();
+    assert_eq!(reqs, ["q-1"]);
+    assert_eq!(
+        f.calls.iter().map(|c| c.0[0].as_str()).collect::<Vec<_>>(),
+        ["read", "search", "search", "search"]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_status_intent_falls_back_to_filter_free_searches_on_pre_1155_engine() {
+    struct Pre1155 {
+        inner: F,
+        knows_read: bool,
+        unqualified_criterion: bool,
+    }
+    impl Pre1155 {
+        fn has_missing_request_field(&self, field: &str) -> bool {
+            self.inner.objects.iter().any(|((k, _), o)| {
+                k == "request" && o.get(field) == Some(&json!({"kind": "missing"}))
+            })
+        }
+        fn apply_pre_1155(&self, req: &Value, mut parsed: Value) -> Value {
+            let kind = req["object_type"].as_str().unwrap_or_default();
+            if self.unqualified_criterion && kind == "criterion" {
+                parsed["result"]["basis"]["qualified"] = json!(false);
+                return parsed;
+            }
+            if kind == "request"
+                && let Some(all) = req["where"]["all"].as_array()
+            {
+                let filters_opt_ref = all.iter().any(|c| {
+                    let p = c["eq"][0].as_str().or(c["in"][0].as_str());
+                    matches!(p, Some(f @ ("intent" | "subject")) if self.has_missing_request_field(f))
+                });
+                if filters_opt_ref {
+                    parsed["result"]["basis"]["qualified"] = json!(false);
+                }
+            }
+            parsed
+        }
+    }
+    impl System for Pre1155 {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("read") {
+                if !self.knows_read {
+                    self.inner.calls.push((a.to_vec(), i.clone()));
+                    return refused(json!({"code": "invalid_argument", "field": "command"}));
+                }
+                let ans = self.inner.call(p, a, i, ms).unwrap();
+                let mut v: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                let reads = i["reads"].as_array().unwrap();
+                for (req, slot) in reads.iter().zip(v["answers"].as_array_mut().unwrap()) {
+                    if req["op"] == "search" && slot["exit"] == 0 {
+                        let patched = self.apply_pre_1155(&req["request"], slot["answer"].take());
+                        slot["answer"] = patched;
+                    }
+                }
+                return reply(ans.success, v);
+            }
+            let ans = self.inner.call(p, a, i, ms)?;
+            if a.first().map(String::as_str) == Some("search") && ans.success {
+                let v: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                return reply(true, self.apply_pre_1155(i, v));
+            }
+            Ok(ans)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let make = || {
+        let mut f = F::empty();
+        intent(
+            &mut f,
+            "widget-report",
+            "draft",
+            json!({"outcome": "O", "first_user": "U"}),
+        );
+        criterion(&mut f, "cr-1", "widget-report", "open");
+        f.put(
+            "request",
+            "q-1",
+            json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
+                "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-subj",
+            json!({"subject": oid("intent", "widget-report"), "status": "current", "route": "subject",
+                "topic": "S", "kind": "order", "said_at": "2026-11-17T12:00:01Z", "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-aside",
+            json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
+                "status": "current", "route": "aside",
+                "topic": "aside", "kind": "order", "said_at": "2026-11-17T12:01:00Z", "words_verified": true}),
+        );
+        f.calls.clear();
+        f
+    };
+
+    let want_bytes = concat!(
+        r#"{"amended_at":"2026-11-17T09:00:00Z","confirmed":"no","criteria":["#,
+        r#"{"baseline":null,"check":"count","checked_at":null,"criterion":"cr-1","evidence":null,"state":"open","statement":"cr-1 holds."}"#,
+        r#"],"findings":[],"findings_elsewhere":0,"first_user":"U","holds":[],"intent":"widget-report","origin":{"namespace":{"account":"root","instance":"vps://palantirkc"},"native_key":"q-start","object_type":"request"},"outcome":"O","plan_reviews":[],"requests":["#,
+        r#"{"kind":"order","request":"q-1","said_at":"2026-11-17T12:00:00Z","topic":"T","words_verified":true},"#,
+        r#"{"kind":"order","request":"q-subj","said_at":"2026-11-17T12:00:01Z","topic":"S","words_verified":true}"#,
+        r#"],"requests_count":2,"status":"draft","units":[]}"#
+    )
+    .as_bytes();
+
+    // 1. Engine refuses `read` and lacks PR #1155: single calls use status/route only and match bytes.
+    let mut no_read = Pre1155 {
+        inner: make(),
+        knows_read: false,
+        unqualified_criterion: false,
+    };
+    let got_no_read = execute(&mut no_read, None, &key("widget-report")).unwrap();
+    assert_eq!(serde_json::to_vec(&got_no_read).unwrap(), want_bytes);
+    let single_req_searches: Vec<&Value> = no_read
+        .inner
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(single_req_searches.len(), 2);
+    assert_eq!(
+        single_req_searches[0]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+    );
+    assert_eq!(
+        single_req_searches[1]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+    );
+
+    // 2. Engine knows `read` and lacks PR #1155: falls back once to single calls and matches bytes.
+    let mut with_read = Pre1155 {
+        inner: make(),
+        knows_read: true,
+        unqualified_criterion: false,
+    };
+    let got_with_read = execute(&mut with_read, None, &key("widget-report")).unwrap();
+    assert_eq!(serde_json::to_vec(&got_with_read).unwrap(), want_bytes);
+    assert_eq!(
+        with_read
+            .inner
+            .calls
+            .iter()
+            .filter(|c| c.0[0] == "read")
+            .count(),
+        1
+    );
+    assert_eq!(
+        with_read
+            .inner
+            .calls
+            .iter()
+            .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+            .count(),
+        2
+    );
+
+    // 3. Unqualified `criterion` search inside `read` stays refused with no fallback.
+    let mut bad_crit = Pre1155 {
+        inner: make(),
+        knows_read: true,
+        unqualified_criterion: true,
+    };
+    let err = execute(&mut bad_crit, None, &key("widget-report")).unwrap_err();
     assert_eq!(
         (ap::store::code(&err).as_str(), err.field.as_str()),
-        ("store_answer_unqualified", "requests")
+        ("store_answer_unqualified", "criteria")
+    );
+    assert_eq!(
+        bad_crit
+            .inner
+            .calls
+            .iter()
+            .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+            .count(),
+        0
     );
 }

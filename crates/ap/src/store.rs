@@ -769,11 +769,11 @@ pub(crate) fn read_batch(
 
 /// Sends 1 to 32 read items of `domain` in one `ont read` call (`engine/specs/ont/read-sql.md` R48).
 /// Retries `store_busy` up to `RETRIES` times; returns `Ok(None)` when the installed `ont`
-/// refuses the command `read` (`invalid_argument` at `command`), an older door service refuses
-/// `op: "read"` (`invalid_request` at `op`), the combined answer exceeds `host::ANSWER_LIMIT`
-/// (`output_too_large`), or the door ends the list `bound` (e.g. `SERVICE_STREAM_MAX`), so the
-/// caller can fall back to single calls for that one call. Any item refused `read_list_timeout`
-/// (exit 2) is asked again once by its single call (with `output_too_large` page halving for
+/// refuses the command `read` (`invalid_argument` at `command`), the door service refuses
+/// `op: "read"` (`invalid_request` at `op`; today's door service does not take `read`), the combined
+/// answer exceeds `host::ANSWER_LIMIT` (`output_too_large`), or the door ends the list `bound`
+/// (e.g. `SERVICE_STREAM_MAX`), so the caller can fall back to single calls for that one call. Any
+/// item refused `read_list_timeout` (exit 2) is asked again once by its single call (with `output_too_large` page halving for
 /// searches; no loop and no other item refusal is retried). Any other failure or unreadable
 /// envelope is returned as `Err`.
 pub fn read_list(
@@ -1725,7 +1725,7 @@ fn assemble_intent_shown(
     v: Value,
     (mut q_criteria, mut q_intent_req, mut q_subject_req): (Value, Value, Value),
     answers: &[ReadSlot],
-) -> Result<Value, Failure> {
+) -> Result<Option<Value>, Failure> {
     if let Some(lim) = answers[0].1 {
         q_criteria["limit"] = json!(lim);
     }
@@ -1748,6 +1748,9 @@ fn assemble_intent_shown(
         "criteria",
     )?;
     let intent_req_first = at(unpack_read("search", &answers[1].0), "requests")?;
+    if intent_req_first["result"]["basis"]["qualified"] != true {
+        return Ok(None);
+    }
     let requests = at(
         search_from_first(
             s,
@@ -1760,6 +1763,9 @@ fn assemble_intent_shown(
         "requests",
     )?;
     let subject_req_first = at(unpack_read("search", &answers[2].0), "requests")?;
+    if subject_req_first["result"]["basis"]["qualified"] != true {
+        return Ok(None);
+    }
     let routed = at(
         search_from_first(
             s,
@@ -1771,7 +1777,9 @@ fn assemble_intent_shown(
         ),
         "requests",
     )?;
-    Ok(finish_intent_shown(key, v, criteria, requests, routed))
+    Ok(Some(finish_intent_shown(
+        key, v, criteria, requests, routed,
+    )))
 }
 
 fn order_criteria(v: &mut Value, logged: &[String]) {
@@ -1794,7 +1802,8 @@ fn criteria_needed(v: &Value) -> std::collections::HashSet<String> {
 /// The intent `key`, whose fields `v` were read, as `ap intent show` prints it: with `intent`, its
 /// `criteria` (by `added_at`), the `requests` routed to it (by `said_at`) and `confirmed`.
 /// Sends its three searches in one `ont read` call, falling back once to single calls when the
-/// installed `ont` or door service does not accept `read`.
+/// installed `ont` or door service does not accept `read`, or when either `request` search item is
+/// answered `ok` but unqualified.
 pub fn intent_shown(
     s: &mut impl System,
     store: Option<&str>,
@@ -1817,19 +1826,23 @@ pub fn intent_shown(
         read_list_with_limits(s, store, work::DOMAIN, &items),
         "criteria",
     )? {
-        Some(answers) => assemble_intent_shown(
+        Some(answers) => match assemble_intent_shown(
             s,
             store,
             key,
-            v,
+            v.clone(),
             (q_criteria, q_intent_req, q_subject_req),
             &answers,
-        ),
+        )? {
+            Some(shown) => Ok(shown),
+            None => intent_shown_single(s, store, key, v),
+        },
         None => intent_shown_single(s, store, key, v),
     }
 }
 
-/// Single-call fallback (and reference path for byte-parity tests) for [`intent_shown`].
+/// Single-call fallback for [`intent_shown`], using the `status`/`route`-only `request` searches
+/// from before `ont read` and engine PR #1155 and keeping the intent's rows in [`finish_intent_shown`].
 pub fn intent_shown_single(
     s: &mut impl System,
     store: Option<&str>,
@@ -1839,14 +1852,10 @@ pub fn intent_shown_single(
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let intent_id = id("intent", key);
     let criteria = at(
-        search(s, store, "criterion", vec![eq("intent", intent_id.clone())]),
+        search(s, store, "criterion", vec![eq("intent", intent_id)]),
         "criteria",
     )?;
-    let all = vec![
-        eq("intent", intent_id.clone()),
-        eq("status", json!("current")),
-        eq("route", json!("intent")),
-    ];
+    let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
     let requests = at(
         search_selected(
             s,
@@ -1860,7 +1869,6 @@ pub fn intent_shown_single(
     )?;
     // Schema version 24 on: a request routed to the intent as its subject.
     let all = vec![
-        eq("subject", intent_id),
         eq("status", json!("current")),
         eq("route", json!("subject")),
     ];
@@ -1880,7 +1888,8 @@ pub fn intent_shown_single(
 
 /// Reads everything `ap intent show` needs for `key` in one `ont read` call (`get intent`,
 /// `search criterion`, both `search request`, and `log add_criterion`), falling back once to
-/// single calls when the installed `ont` or door service does not accept `read`.
+/// single calls when the installed `ont` or door service does not accept `read`, or when either
+/// `request` search item is answered `ok` but unqualified.
 pub fn intent_show(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, Failure> {
     let (q_criteria, q_intent_req, q_subject_req) = intent_shown_queries(key);
     let q_log = criteria_log_query(key, BULK_PAGE);
@@ -1936,14 +1945,17 @@ pub fn intent_show(s: &mut impl System, store: Option<&str>, key: &str) -> Resul
             "intent",
         )?,
     ];
-    let mut v = assemble_intent_shown(
+    let Some(mut v) = assemble_intent_shown(
         s,
         store,
         key,
         fields,
         (q_criteria, q_intent_req, q_subject_req),
         &search_slots,
-    )?;
+    )?
+    else {
+        return intent_show_single(s, store, key);
+    };
     let needed = criteria_needed(&v);
     // 0 or 1 criteria has only one order, so R18 ignores the log answer and does not retry it.
     if needed.len() <= 1 {
@@ -1959,7 +1971,8 @@ pub fn intent_show(s: &mut impl System, store: Option<&str>, key: &str) -> Resul
     Ok(v)
 }
 
-/// Single-call fallback (and reference path for byte-parity tests) for [`intent_show`].
+/// Single-call fallback for [`intent_show`], delegating to [`intent_shown_single`] for the
+/// `status`/`route`-only `request` searches from before `ont read` and engine PR #1155.
 pub fn intent_show_single(
     s: &mut impl System,
     store: Option<&str>,
