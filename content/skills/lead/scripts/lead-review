@@ -12,6 +12,9 @@ def run(argv, timeout=60, **kw):
 def fail(code, msg):
     if a.status_file: Path(a.status_file).write_text(json.dumps({"code": code, "detail": msg[:300]}), encoding="utf-8")
     print(f"{code}: {msg}", file=sys.stderr); sys.exit(2)
+LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
+if a.lead_decision is not None and not LEAD_DECISION_RE.fullmatch(a.lead_decision):
+    fail("lead_decision_invalid", a.lead_decision)
 def family_of(m):
     if m in ("opus", "sonnet", "haiku", "fable") or m.startswith("claude-"): return "anthropic"
     if m.startswith("gemini-"): return "google"
@@ -384,16 +387,28 @@ def check_series_limit(trace_id, num_parts):
     if a.lead_decision:
         return
     r = run(["ap-adhoc-run", "--series-of", trace_id], timeout=30)
-    if r.returncode != 0 or not r.stdout.strip():
+    if r.returncode != 0:
+        print(f"series count not read: exit {r.returncode}", file=sys.stderr)
+        return
+    if not r.stdout.strip():
+        print("series count not read: empty output", file=sys.stderr)
         return
     try:
         info = json.loads(r.stdout.strip().splitlines()[-1])
     except ValueError:
+        print("series count not read: invalid JSON", file=sys.stderr)
         return
     if not isinstance(info, dict):
+        print("series count not read: JSON root is not an object", file=sys.stderr)
         return
     runs, limit = info.get("runs"), info.get("limit")
-    if type(runs) is not int or type(limit) is not int or runs + num_parts <= limit:
+    if type(runs) is not int or type(limit) is not int:
+        print("series count not read: missing runs or limit", file=sys.stderr)
+        return
+    unreadable = info.get("unreadable")
+    if type(unreadable) is int and unreadable > 0:
+        print(f"series count: {unreadable} unreadable record(s) counted by name", file=sys.stderr)
+    if runs + num_parts <= limit:
         return
     series = info.get("series") or trace_id
     cost, costed = info.get("cost_usd"), info.get("costed")
@@ -451,7 +466,13 @@ role, guard = ("same_family_review", []) if own else ("cross_family_review", ["-
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 ld_args = ["--lead-decision", a.lead_decision] if a.lead_decision else []
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    if r.returncode != 0 and r.stderr:
+        for ln in r.stderr.splitlines():
+            if "series_limit" in ln or "look_limit" in ln:
+                print(ln, file=sys.stderr)
+                break
+    return r
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)

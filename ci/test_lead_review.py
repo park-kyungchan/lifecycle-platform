@@ -94,13 +94,19 @@ elif cmd == 'git':
     elif 'show' in a: print('Review policy')
 elif cmd == 'ap-adhoc-run':
     if '--series-of' in a:
-        if S.get('series_rc'): sys.exit(S['series_rc'])
+        if S.get('series_rc'):
+            if S.get('series_err'): print(S['series_err'], file=sys.stderr)
+            sys.exit(S['series_rc'])
         if 'series_out' in S: print(S['series_out']); sys.exit(0)
-        print(json.dumps({'series': 'pr10', 'runs': 0, 'limit': 20, 'output_tokens': 0, 'cost_usd': None, 'costed': 0})); sys.exit(0)
+        print(json.dumps({'series': 'pr10', 'runs': 0, 'limit': 20, 'output_tokens': 0, 'cost_usd': None, 'costed': 0, 'unreadable': 0})); sys.exit(0)
     open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
     out = a[a.index('--out') + 1]; silent = '.p%s.' % S.get('silent_part', 0) in out or S.get('silent_always') and '.p%s-again.' % S['silent_part'] in out
     key = next((k for k in S.get('part_outs', {}) if k in out), None)
     text = S['part_outs'][key] if key is not None else ('Ready for the next part.' if silent else S['adhoc_out'])
+    err_key = next((k for k in S.get('part_errs', {}) if k in out), None)
+    if err_key is not None: print(S['part_errs'][err_key], file=sys.stderr)
+    rc_key = next((k for k in S.get('part_rcs', {}) if k in out), None)
+    if rc_key is not None: open(out, 'w').write(text); sys.exit(S['part_rcs'][rc_key])
     open(out, 'w').write(text); sys.exit(S['adhoc_rc'])
 """
 class LeadReviewTest(unittest.TestCase):
@@ -1304,11 +1310,54 @@ class LeadReviewTest(unittest.TestCase):
         for c in adhoc_calls:
             i = c["argv"].index("--lead-decision")
             self.assertEqual(c["argv"][i + 1], "act-rq-x")
-        # 4) Count fails (non-zero exit or non-JSON) -> goes on.
+        # 4) Count fails (non-zero exit or non-JSON) -> goes on and logs one line to stderr.
         for bad in ({"series_rc": 1}, {"series_rc": 0, "series_out": "not json"}):
             self.cfg.update(bad); self._save()
             self.log.unlink(missing_ok=True)
             r = self._run(REVIEW, self._rargs(g, "--part", "180"))
             self.assertEqual(r.returncode, 0, (bad, r.stderr))
+            self.assertIn("series count not read:", r.stderr)
             self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        # 5) unreadable > 0 -> prints one line to stderr and goes on.
+        self.cfg.update({"series_rc": 0, "series_out": json.dumps({"series": "pr10", "runs": 2, "limit": 20, "output_tokens": 0, "cost_usd": None, "costed": 0, "unreadable": 3})})
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("3 unreadable", r.stderr)
+
+    # spec: specs/ap/review.md#R20
+    def test_54_lead_decision_validated(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        # Invalid --lead-decision refused before --series-of and before ap review start.
+        for bad in ("", "bad-key", "act-", "act-with space"):
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, self._rargs(g, "--lead-decision", bad))
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertTrue(r.stderr.startswith("lead_decision_invalid: "), (bad, r.stderr))
+            self.assertEqual(self._calls("series_of"), [])
+            self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+
+    # spec: specs/ap/review.md#R20
+    def test_55_limit_stderr_surfaced(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        # series_limit on part run stderr is surfaced once; verdict/exit code unchanged.
+        self.cfg["part_outs"] = {".p1.": "", ".p1-again.": ""}
+        self.cfg["part_rcs"] = {".p1.": 2, ".p1-again.": 2}
+        self.cfg["part_errs"] = {".p1.": json.dumps({"code": "series_limit", "detail": "pr10 has 20 runs"}) + "\nextra"}
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.splitlines()[-1].startswith("no_verdict: "), r.stderr)
+        self.assertEqual(r.stderr.count("series_limit"), 1, r.stderr)
+        # look_limit on gate run stderr is surfaced once; verdict/exit code unchanged.
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["part_outs"] = {".p1.": f"Verdict: accept\n{HEAD}\n\nFine.\n", ".p1-gate.": ""}
+        self.cfg["part_rcs"] = {".p1-gate.": 2}
+        self.cfg["part_errs"] = {".p1-gate.": json.dumps({"code": "look_limit", "detail": "2 looks"})}
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.splitlines()[-1].startswith("gate_answer_missing: "), r.stderr)
+        self.assertEqual(r.stderr.count("look_limit"), 1, r.stderr)
 if __name__ == "__main__": unittest.main()

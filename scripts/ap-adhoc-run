@@ -286,6 +286,7 @@ MAX_ACT_LOOKS = 2
 MAX_SERIES_RUNS = 20
 LOOK_HEX_RE = re.compile(r"-[0-9a-f]{7,40}\Z", re.I)
 LEAD_REVIEW_TRACE_RE = re.compile(r"^(pr\d+)-r\d+-p\d+(?:-(?:again|gate))?-[0-9a-f]{7,40}\Z", re.I)
+LEAD_REVIEW_REPEAT_RE = re.compile(r"^(pr\d+-r\d+-p\d+)-(?:again|gate)(-[0-9a-f]{7,40})\Z", re.I)
 SERIES_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|p|rev|round|part)?\d+[a-z]?)+\Z", re.I)
 REVISION_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|rev|round)\d+[a-z]?)+$", re.I)
 LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
@@ -742,43 +743,133 @@ def series_of(trace_id: str) -> str:
     return s if s else trace_id
 
 
-def scan_runs_dirs(
+def lead_review_repeat_base(trace_id: str) -> str | None:
+    """Return the base trace id of a lead-review -again or -gate repeat run, or None."""
+    m = LEAD_REVIEW_REPEAT_RE.match(trace_id)
+    return (m.group(1) + m.group(2)) if m else None
+
+
+def _load_sidecar_object(sidecar: Path) -> dict | None:
+    """Read a *.run.json sidecar as a dict, or None when unreadable or not a JSON object."""
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _earlier_counts_from_record(obj: dict) -> dict:
+    prev = obj.get("earlier")
+    prev_dict = prev if isinstance(prev, dict) else {}
+    prev_runs = _nonneg_int(prev_dict.get("runs")) or 0
+    prev_looks = _nonneg_int(prev_dict.get("looks")) or 0
+    prev_tokens = _nonneg_int(prev_dict.get("output_tokens")) or 0
+    prev_cost = _nonneg_finite_float(prev_dict.get("cost_usd")) or 0.0
+    is_real = obj.get("dry_run") is False
+    is_claude_run = is_real and obj.get("runtime") == "claude"
+    is_review_look = (
+        is_real
+        and obj.get("task_class") == "review"
+        and type(obj.get("exit_code")) is int
+        and obj["exit_code"] == 0
+    )
+    own_tokens = 0
+    own_cost = 0.0
+    if is_claude_run:
+        toks = obj.get("tokens")
+        if isinstance(toks, dict):
+            t = _nonneg_int(toks.get("output"))
+            if t is not None:
+                own_tokens = t
+        c = _nonneg_finite_float(obj.get("cost_usd"))
+        if c is not None:
+            own_cost = c
+    return {
+        "runs": prev_runs + (1 if is_claude_run else 0),
+        "looks": prev_looks + (1 if is_review_look else 0),
+        "output_tokens": prev_tokens + own_tokens,
+        "cost_usd": round(prev_cost + own_cost, 6),
+    }
+
+
+def _read_earlier_sidecar(path: Path) -> dict | None:
+    """Read an existing sidecar before replacing it, returning summed earlier counts or None if absent."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    if not isinstance(data, dict):
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    return _earlier_counts_from_record(data)
+
+
+def _scan_runs_dirs(
     runs_dirs: set[Path],
     *,
     series: str | None = None,
     act: str | None = None,
-) -> tuple[dict, int]:
+) -> tuple[dict, int, int]:
     """Single pass over *.run.json sidecars for series counts (A) and act look counts (C)."""
     runs = 0
     output_tokens = 0
     cost_sum = 0.0
     costed = 0
     act_looks = 0
+    series_unreadable = 0
+    act_unreadable = 0
     for runs_dir in runs_dirs:
         for sidecar in runs_dir.glob("*.run.json"):
-            obj = _load_policy_dict(sidecar)
-            rec_trace = obj.get("trace_id")
-            if not isinstance(rec_trace, str) or obj.get("dry_run") is not False:
+            obj = _load_sidecar_object(sidecar)
+            if obj is None:
+                name_trace = sidecar.name[:-len(".run.json")]
+                if series is not None and series_of(name_trace) == series:
+                    runs += 1
+                    series_unreadable += 1
+                if act is not None and look_act(name_trace) == act:
+                    act_looks += 1
+                    act_unreadable += 1
                 continue
-            if series is not None and obj.get("runtime") == "claude" and series_of(rec_trace) == series:
-                runs += 1
-                toks = obj.get("tokens")
-                if isinstance(toks, dict):
-                    out_tok = _nonneg_int(toks.get("output"))
-                    if out_tok is not None:
-                        output_tokens += out_tok
-                cost = _nonneg_finite_float(obj.get("cost_usd"))
-                if cost is not None:
-                    cost_sum += cost
-                    costed += 1
-            if (
-                act is not None
-                and obj.get("task_class") == "review"
-                and type(obj.get("exit_code")) is int
-                and obj["exit_code"] == 0
-                and look_act(rec_trace) == act
-            ):
-                act_looks += 1
+            rec_trace = obj.get("trace_id")
+            if not isinstance(rec_trace, str):
+                continue
+            prev = obj.get("earlier")
+            prev_dict = prev if isinstance(prev, dict) else {}
+            prev_runs = _nonneg_int(prev_dict.get("runs")) or 0
+            prev_looks = _nonneg_int(prev_dict.get("looks")) or 0
+            prev_tokens = _nonneg_int(prev_dict.get("output_tokens")) or 0
+            prev_cost = _nonneg_finite_float(prev_dict.get("cost_usd"))
+            is_real = obj.get("dry_run") is False
+            if series is not None and series_of(rec_trace) == series:
+                own_claude = is_real and obj.get("runtime") == "claude"
+                runs += (1 if own_claude else 0) + prev_runs
+                if own_claude:
+                    toks = obj.get("tokens")
+                    if isinstance(toks, dict):
+                        out_tok = _nonneg_int(toks.get("output"))
+                        if out_tok is not None:
+                            output_tokens += out_tok
+                    cost = _nonneg_finite_float(obj.get("cost_usd"))
+                    if cost is not None:
+                        cost_sum += cost
+                        costed += 1
+                output_tokens += prev_tokens
+                if prev_cost is not None and prev_cost > 0:
+                    cost_sum += prev_cost
+                    costed += prev_runs if prev_runs > 0 else 1
+            if act is not None and look_act(rec_trace) == act:
+                own_look = (
+                    is_real
+                    and obj.get("task_class") == "review"
+                    and type(obj.get("exit_code")) is int
+                    and obj["exit_code"] == 0
+                )
+                act_looks += (1 if own_look else 0) + prev_looks
     stats = {
         "series": series,
         "runs": runs,
@@ -786,22 +877,36 @@ def scan_runs_dirs(
         "output_tokens": output_tokens,
         "cost_usd": round(cost_sum, 6) if costed > 0 else None,
         "costed": costed,
+        "unreadable": series_unreadable,
     }
+    return stats, act_looks, act_unreadable
+
+
+def scan_runs_dirs(
+    runs_dirs: set[Path],
+    *,
+    series: str | None = None,
+    act: str | None = None,
+) -> tuple[dict, int]:
+    """Single pass over *.run.json sidecars for series counts (A) and act look counts (C)."""
+    stats, act_looks, _ = _scan_runs_dirs(runs_dirs, series=series, act=act)
     return stats, act_looks
 
 
 def count_act_looks(act: str, runs_dirs: set[Path]) -> int:
     """The completed review runs of one act that the sidecars record."""
-    return scan_runs_dirs(runs_dirs, act=act)[1]
+    return _scan_runs_dirs(runs_dirs, act=act)[1]
 
 
 def _format_series_detail(stats: dict) -> str:
     cost_part = ""
     if stats["costed"] > 0 and stats["cost_usd"] is not None:
         cost_part = f", ${stats['cost_usd']:.2f} recorded for {stats['costed']} of them"
+    unreadable = stats.get("unreadable", 0)
+    unreadable_part = f", {unreadable} unreadable" if unreadable > 0 else ""
     return (
         f"{stats['series']} has {stats['runs']} runs "
-        f"({stats['output_tokens']:,} output tokens{cost_part}); "
+        f"({stats['output_tokens']:,} output tokens{cost_part}{unreadable_part}); "
         f"another needs --lead-decision <key>"
     )
 
@@ -2654,6 +2759,11 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code=2,
             )
 
+    repeat_base = lead_review_repeat_base(args.trace_id)
+    repeat_admitted = bool(
+        repeat_base is not None
+        and any((d / f"{repeat_base}.run.json").is_file() for d in runs_dirs)
+    )
     want_series = (
         series_of(args.trace_id)
         if (not args.dry_run and args.lead_decision is None and args.runtime in ("claude", "auto"))
@@ -2662,15 +2772,17 @@ def main(argv: list[str] | None = None) -> int:
     want_act = look_act(args.trace_id) if args.task == "review" else None
     series_stats: dict | None = None
     if want_series is not None or want_act is not None:
-        series_stats, act_looks = scan_runs_dirs(runs_dirs, series=want_series, act=want_act)
+        series_stats, act_looks, act_unreadable = _scan_runs_dirs(runs_dirs, series=want_series, act=want_act)
         if want_act is not None and act_looks >= MAX_ACT_LOOKS and args.lead_decision is None:
+            unreadable_part = f" ({act_unreadable} unreadable)" if act_unreadable > 0 else ""
             refuse(
                 "look_limit",
-                f"{act_looks} looks of {want_act} recorded; another needs --lead-decision <key>",
+                f"{act_looks} looks of {want_act} recorded{unreadable_part}; another needs --lead-decision <key>",
                 exit_code=2,
             )
         if (
             args.runtime == "claude"
+            and not repeat_admitted
             and series_stats is not None
             and series_stats["runs"] >= MAX_SERIES_RUNS
         ):
@@ -2751,6 +2863,7 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.out)
         log_path = Path(args.log) if args.log else runs_dir / f"{args.trace_id}.err"
         sidecar_path = runs_dir / f"{args.trace_id}.run.json"
+        earlier = _read_earlier_sidecar(sidecar_path)
         session = args.session or args.trace_id
 
         agy_prompt_text = _agy_prompt_text(prompt_text, args.read_dir)
@@ -2769,6 +2882,7 @@ def main(argv: list[str] | None = None) -> int:
             runtime == "claude"
             and not args.dry_run
             and args.lead_decision is None
+            and not repeat_admitted
             and series_stats is not None
             and series_stats["runs"] >= MAX_SERIES_RUNS
         ):
@@ -2970,6 +3084,8 @@ def main(argv: list[str] | None = None) -> int:
             "candidates_skipped": skipped,
             "fallback_reason": fallback_reason,
         }
+        if earlier is not None:
+            sidecar["earlier"] = earlier
         if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
             sidecar["refused_paths"] = final_refused_paths
             print(
