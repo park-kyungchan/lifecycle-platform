@@ -980,7 +980,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-9a19a02daf189a5a329d07b8306def87).
-    // Opus 5.6 is the only reviewer; Neon, claude-opus-5-5-high and Fable are removed (owner request act-rq-d04b1ac8da5396f945955dd5fe9bf07d).
+    // Opus 5.6 is the only reviewer; Neon, claude-opus-5-5-high and Fable are removed (owner request act-rq-b353d2f808bda70e484f709256a37d50).
     const REVIEW_MODELS: [&str; 1] = ["opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
@@ -1114,10 +1114,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["claude", "opus"]
         ])
     );
-    // One row for every kind (owner request act-rq-d04b1ac8da5396f945955dd5fe9bf07d):
+    // One row for every kind (owner request act-rq-b353d2f808bda70e484f709256a37d50):
     // every verifier is claude/opus.
-    let tier =
-        |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "opus"]});
+    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "opus"]});
     assert_eq!(
         p["routing"]["map"],
         json!({"default": {"small": tier("gemini-helium-medium"), "large": tier("gemini-helium-high")}})
@@ -1138,7 +1137,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
     // Cross-family enforcement is disabled on this host; Opus 5.6 reviews every change
-    // (owner request act-rq-d04b1ac8da5396f945955dd5fe9bf07d).
+    // (owner request act-rq-b353d2f808bda70e484f709256a37d50).
     assert_eq!(p["routing"]["cross_family"], json!(false));
     assert_eq!(p["work"]["slots"], json!(5));
     assert_eq!(p["hosts"]["pc"]["min_available_mb"], json!(3072));
@@ -3289,7 +3288,10 @@ fn reviews_same_family_pairs_validation() {
     // Mechanism still validates when present (with or without `reviews.rank`).
     let mut with_pair = repo.clone();
     with_pair["reviews"]["same_family_pairs"] = json!([["opus", "opus"]]);
-    assert_eq!(check(&Fake::json(&with_pair), None).unwrap()["status"], "ok");
+    assert_eq!(
+        check(&Fake::json(&with_pair), None).unwrap()["status"],
+        "ok"
+    );
     let mut no_rank = with_pair;
     no_rank["reviews"].as_object_mut().unwrap().remove("rank");
     assert_eq!(check(&Fake::json(&no_rank), None).unwrap()["status"], "ok");

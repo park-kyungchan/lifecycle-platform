@@ -302,10 +302,17 @@ def count_changed_lines(diff_text):
         elif in_hunk and ln[:1] in ("+", "-"): count += 1
         elif not saw_hunk and ((ln.startswith("+") and not ln.startswith("+++ ")) or (ln.startswith("-") and not ln.startswith("--- "))): count += 1
     return count
+approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
+guarded = approval.get("guarded") if isinstance(approval, dict) else None
+if not cross_family and a.author_model == model and isinstance(guarded, list) and not a.owner_word:
+    if matches_guarded(guarded, get_all_changed_paths()) or gate_files:
+        fail(
+            "review_same_family",
+            f"{a.author_model} wrote a guarded change on {repo}#{a.pr}; pass --owner-word <key> "
+            f"(target {repo}#{a.pr}:same_family_review, class bypass_merge)",
+        )
 if a.effort is not None: effort = a.effort
 else:
-    approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
-    guarded = approval.get("guarded") if isinstance(approval, dict) else None
     changed_lines = max(count_changed_lines(diff), int(info.get("additions") or 0) + int(info.get("deletions") or 0))
     if not isinstance(guarded, list) or (guarded and matches_guarded(guarded, get_all_changed_paths())) or gate_files or changed_lines > 1000: effort = "high"
     elif changed_lines <= 150: effort = "low"

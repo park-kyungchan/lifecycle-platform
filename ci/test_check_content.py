@@ -246,6 +246,7 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/lead/SKILL.md", "the policy file, ", "", "policy and whole-host designs are reviewed"),
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
             ("AGENTS.md", "in a fresh run that did not write the change", "in any run", "the reviewer is always Opus 5.6 in a fresh run"),
+            ("AGENTS.md", "and a guarded change written by Opus also needs the owner's word for that pull request", "on any pull request", "the reviewer is always Opus 5.6 in a fresh run"),
         )
         for name, old, new, rule in cases:
             with self.subTest(name=name, old=old):

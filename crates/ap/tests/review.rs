@@ -1434,35 +1434,84 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
 
 // spec: specs/ap/review.md#R6
 #[test]
-fn start_admits_sonnet_under_repository_policy() {
-    let mut policy: Value = serde_json::from_slice(include_bytes!(
+fn start_refuses_sonnet_and_helium_and_admits_opus_under_repository_policy() {
+    let policy: Value = serde_json::from_slice(include_bytes!(
         "../../../host/etc/agent-platform/policy.json"
     ))
     .unwrap();
-    // Keep only Claude accounts (and their capacity entries) so the quota snapshot probes no unrelated runtime.
-    policy["accounts"]
+    let want_models = json!(["opus"]);
+
+    // Reviewers outside `reviews.models` (`sonnet`, `gemini-helium-high`) are refused
+    // `reviewer_not_admitted` before the rank check and before any store write, regardless of
+    // author model, `owner_word`, `unit`, or landed packet shape.
+    for (reviewer, author_model, author_family) in [
+        ("sonnet", "gemini-helium-high", Some("google")),
+        ("gemini-helium-high", "gemini-helium-high", Some("google")),
+        ("gemini-helium-high", "sonnet", Some("anthropic")),
+    ] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request(reviewer, author_family);
+        req["author_model"] = json!(author_model);
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": reviewer, "models": want_models}));
+    }
+
+    // `owner_word` does not lift `reviewer_not_admitted`.
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req["author_model"] = json!("gemini-helium-high");
+        req["owner_word"] = json!("w-1");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+
+    // Applies to a pull request with a unit and to a landed packet without a pull request.
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req["author_model"] = json!("gemini-helium-high");
+        req["unit"] = json!("u-1");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req.as_object_mut().unwrap().remove("pull_request");
+        req["author_model"] = json!("gemini-helium-high");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+
+    // Reviewer `opus` on author `gemini-helium-high` is admitted without a quota probe.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "google"})),
+    ])
+    .with_policy(&policy);
+    let mut req = admission_request("opus", Some("google"));
+    req["author_model"] = json!("gemini-helium-high");
+    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+
+    // A policy without `reviews.models` keeps admitting reviewers as before.
+    let mut no_models = policy.clone();
+    no_models["reviews"]
         .as_object_mut()
         .unwrap()
-        .retain(|k, _| k == "claude" || k.starts_with("claude/"));
-    let kept: std::collections::BTreeSet<String> = policy["accounts"]
-        .as_object()
-        .unwrap()
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    if let Some(cap) = policy["quota_routing"]["capacity"].as_object_mut() {
-        cap.retain(|k, _| kept.contains(k));
-    }
-    // With routing.cross_family false in the repository policy, no quota probe runs before start.
+        .remove("models");
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
     ])
-    .with_policy(&policy);
+    .with_policy(&no_models);
     let mut req = admission_request("sonnet", Some("google"));
     req["author_model"] = json!("gemini-helium-high");
     assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
@@ -6203,4 +6252,345 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
         assert_eq!(detail["cause"], "gate_files_unread");
         h.finish();
     }
+}
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+#[test]
+fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
+    let mut h = GateHarness::new("cf-false-same-model");
+    let wt = h.seed_work("wt");
+    std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+    std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+    std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
+    gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
+    GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs", "gate-target.sh"]);
+    let base_sha = GateHarness::commit_at(&wt, "base", None);
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "safe-br", &base_sha]);
+    std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "safe.txt"]);
+    let safe_head = GateHarness::commit_at(&wt, "safe change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+    );
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "guarded-br", &base_sha]);
+    std::fs::write(wt.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "guarded.rs"]);
+    let guarded_head = GateHarness::commit_at(&wt, "guarded change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &guarded_head],
+    );
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "gate-br", &base_sha]);
+    std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
+    let gate_head = GateHarness::commit_at(&wt, "gate change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &gate_head],
+    );
+
+    let prompt_path = h
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h.files
+        .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
+
+    let clone_path = h.clone.to_str().unwrap().to_owned();
+    let set_policy = |h: &mut GateHarness, with_approval: bool| {
+        let mut p = json!({
+            "models": {
+                "allowed": ["opus", "sonnet", "gemini-helium-high"],
+                "never": ["*-xhigh"],
+            },
+            "accounts": {
+                "claude": ["/scratch/a"],
+                "agy": ["/scratch/g"],
+            },
+            "reviews": {
+                "models": ["opus"],
+                "rank": [["opus"], ["sonnet"], ["gemini-helium-*"]],
+            },
+            "routing": {
+                "cross_family": false,
+            },
+            "repositories": {
+                "owner/repo": {"clone": clone_path},
+            },
+        });
+        if with_approval {
+            p["units"] = json!({"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}});
+        }
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+    };
+    let req_with =
+        |author_model: &str, base: Option<&str>, head: &str, with_pr: bool, word: Option<&str>| {
+            let mut r = admission_request("opus", None);
+            r["prompt"] = json!(prompt_path);
+            r["author_model"] = json!(author_model);
+            r["head"] = json!(head);
+            if let Some(b) = base {
+                r["base"] = json!(b);
+            } else {
+                r.as_object_mut().unwrap().remove("base");
+            }
+            if !with_pr {
+                r.as_object_mut().unwrap().remove("pull_request");
+            }
+            if let Some(w) = word {
+                r["owner_word"] = json!(w);
+            }
+            r
+        };
+    let start_step = |head: &str, base: Option<&str>, extra: Value| {
+        let prompt_hash = hash(b"Review prompt\n");
+        let mut params = json!({
+            "kind": "packet",
+            "head": head,
+            "model": "opus",
+            "effort": "high",
+            "prompt": prompt_path,
+            "prompt_sha256": prompt_hash,
+            "family": "anthropic",
+            "repository": "owner/repo",
+            "pull_request": 12,
+        });
+        if let Some(b) = base {
+            params["base"] = json!(b);
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+            ),
+            params,
+        )
+    };
+
+    set_policy(&mut h, true);
+
+    // 1. Opus on Opus without guarded path: admitted (same_family_admitted: true).
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&safe_head, "OPEN", "main"),
+        start_step(
+            &safe_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &safe_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 2. Opus on Opus with guarded path and no word: refused review_same_family (guarded_path).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["family"], "anthropic");
+    assert_eq!(detail["author_family"], "anthropic");
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
+    h.finish();
+
+    // 3. Opus on Opus with gate file and no word: refused review_same_family (guarded_path).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &gate_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+    h.finish();
+
+    // 4. Opus on Opus with guarded path and a good word: admitted.
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-ok",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-ok"))
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 5. Opus on Opus with guarded path and expired, foreign, or unverified word: refused.
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-exp",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW + 1,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+    ]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-exp")),
+        "word_expired",
+        "owner_word",
+    );
+    h.finish();
+
+    h.steps = VecDeque::from(vec![word_get(
+        "w-other",
+        same_family_word("owner/repo#99:same_family_review"),
+        NOW,
+    )]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            "opus",
+            Some(&base_sha),
+            &guarded_head,
+            true,
+            Some("w-other"),
+        ),
+        "word_other_target",
+        "owner_word",
+    );
+    h.finish();
+
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-unv",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": false})),
+    ]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-unv")),
+        "word_not_verified",
+        "owner_word",
+    );
+    h.finish();
+
+    // 6. Opus on Opus with unreadable paths (missing base): refused review_same_family (paths_unreadable).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", None, &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "paths_unreadable");
+    h.finish();
+
+    // 7. Landed packet (no pull_request) with guarded path: refused, and no word opens it.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, false, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    h.finish();
+
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, false, Some("w-ok")),
+        "invalid_input",
+        "owner_word",
+    );
+    h.finish();
+
+    // 8. Helium (and Sonnet) author with a guarded path and reviewer opus: admitted without a word.
+    for (author_model, author_family, extra) in [
+        (
+            "gemini-helium-high",
+            "google",
+            json!({"author_family": "google"}),
+        ),
+        (
+            "sonnet",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ] {
+        h.steps = VecDeque::from(vec![
+            search_reviews(vec![]),
+            pr(&guarded_head, "OPEN", "main"),
+            start_step(&guarded_head, Some(&base_sha), extra),
+        ]);
+        let mut req = req_with(author_model, Some(&base_sha), &guarded_head, true, None);
+        req["author_family"] = json!(author_family);
+        assert_eq!(
+            execute(&mut h, "start", &req).unwrap().1,
+            0,
+            "{author_model}"
+        );
+        h.finish();
+    }
+
+    // 9. Policy without `units.approval`: keeps previous `cross_family: false` behavior.
+    set_policy(&mut h, false);
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &guarded_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
 }

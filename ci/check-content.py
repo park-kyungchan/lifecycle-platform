@@ -111,7 +111,7 @@ OWNER_RULES = (
     ("AGENTS.md", "global configuration is not edited to find one's way", ("never", "global config")),
     ("AGENTS.md", "no private data enters a public repository", ("public repositories", "never", "student", "private data")),
     ("AGENTS.md", "only the policy file admits models", ("models: only", "/etc/agent-platform/policy.json", "admits")),
-    ("AGENTS.md", "the reviewer is always Opus 5.6 in a fresh run", ("reviewer", "opus 5.6", "fresh run", "did not write")),
+    ("AGENTS.md", "the reviewer is always Opus 5.6 in a fresh run", ("reviewer", "opus 5.6", "fresh run", "did not write", "guarded change", "owner's word")),
     ("AGENTS.md", "the first-class languages", ("rust", "typescript", "python", "first-class")),
     ("AGENTS.md", "write to the user in Korean", ("write to the user in korean",)),
     ("AGENTS.md", "long-term memory is off", ("long-term memory", "off", "no memory tool")),
