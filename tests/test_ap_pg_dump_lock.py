@@ -103,10 +103,18 @@ class ApPgDumpLockTests(unittest.TestCase):
 
     # stderr sanitization on pg_dump failure
     def test_pg_dump_stderr_sanitized(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def fake_snap(_db, _excluded):
+            yield "snap-1", {"work.heads": 1}
+
         orig_run = self.pg.run
         orig_container = self.pg.container
+        orig_snap = self.pg._snapshot_session
         try:
             self.pg.container = lambda: "fake-pg"
+            self.pg._snapshot_session = fake_snap
             cp = subprocess.CompletedProcess(args=[], returncode=7, stdout=b"", stderr=b"SECRET_PASSWORD_LEAK")
             self.pg.run = lambda *a, **k: cp
             with self.assertRaises(self.pg.Fail) as ctx:
@@ -117,6 +125,7 @@ class ApPgDumpLockTests(unittest.TestCase):
         finally:
             self.pg.run = orig_run
             self.pg.container = orig_container
+            self.pg._snapshot_session = orig_snap
 
     def test_lock_wait_sec_default_nonblocking_and_bounded_wait(self):
         import threading
