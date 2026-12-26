@@ -264,6 +264,8 @@ struct Request {
     initial_head: Option<String>,
     /// Front-end notice line prepended to the prompt for non-writers with a writable tree (R92).
     front_end_note: Option<String>,
+    /// Allowed writers from policy `front_end.writers` for refusal messages (R92).
+    front_end_writers: Vec<String>,
     /// Resolved front-end list for a PC author patch check (R92).
     front_end_list: Option<FrontEndList>,
     /// Resolved `(toplevel, list)` pairs for local writable Git trees checked once in `execute` (R92).
@@ -1762,6 +1764,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         !limits.write.is_empty() || !limits.over.is_empty()
     };
     let mut front_end_note = None;
+    let mut front_end_writers = Vec::new();
     let mut front_end_list = None;
     let mut front_end_trees = Vec::new();
     let mut argument = argument
@@ -1771,6 +1774,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         && has_writable
         && !fe.writers.iter().any(|w| w == &model)
     {
+        front_end_writers = fe.writers.clone();
         let clean = self::base_env(s, &[]);
         let mut note_paths = std::collections::BTreeSet::new();
         if host {
@@ -1778,9 +1782,14 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             note_paths.extend(list.paths.iter().cloned());
             front_end_list = Some(list);
         } else {
-            let mut candidates = vec![cwd.clone()];
-            candidates.extend(limits.write.iter().cloned());
-            candidates.extend(limits.over.iter().map(|(_, t)| t.clone()));
+            let mut writable: Vec<&str> = Vec::new();
+            writable.extend(limits.write.iter().map(String::as_str));
+            writable.extend(limits.over.iter().map(|(_, t)| t.as_str()));
+            let mut candidates: Vec<String> = Vec::new();
+            if writable.iter().any(|w| path_covers(w, &cwd)) {
+                candidates.push(cwd.clone());
+            }
+            candidates.extend(writable.into_iter().map(str::to_owned));
             let mut seen_tops = std::collections::BTreeSet::new();
             for dir in candidates {
                 if let Some(top) = git_toplevel(s, &clean, &dir)?
@@ -1865,6 +1874,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         place_wait_seconds,
         initial_head,
         front_end_note,
+        front_end_writers,
         front_end_list,
         front_end_trees,
     })
@@ -3889,11 +3899,30 @@ fn shell_arg(s: &str) -> String {
 fn fe_unread(detail: impl Into<String>) -> Failure {
     fail("front_end_list_unread", "cwd", json!(detail.into()))
 }
+fn path_covers(parent: &str, child: &str) -> bool {
+    let p = std::fs::canonicalize(parent).unwrap_or_else(|_| PathBuf::from(parent));
+    let c = std::fs::canonicalize(child).unwrap_or_else(|_| PathBuf::from(child));
+    c.starts_with(&p)
+}
 fn git_toplevel(
     s: &mut impl System,
     clean: &[(String, String)],
     dir: &str,
 ) -> Result<Option<String>, Failure> {
+    let inside = git(s, clean, dir, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|_| fe_unread("git rev-parse failed"))?;
+    if !inside.success {
+        let msg = String::from_utf8_lossy(&inside.bytes);
+        if msg.contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(fe_unread(format!("cannot read git tree {dir}")));
+    }
+    match std::str::from_utf8(&inside.stdout).map(str::trim) {
+        Ok("true") => {}
+        Ok("false") => return Ok(None),
+        _ => return Err(fe_unread(format!("cannot read git tree {dir}"))),
+    }
     let reply = git(s, clean, dir, &["rev-parse", "--show-toplevel"])
         .map_err(|_| fe_unread("git rev-parse failed"))?;
     if reply.success {
@@ -3909,6 +3938,33 @@ fn git_toplevel(
         Ok(None)
     } else {
         Err(fe_unread(format!("cannot read git tree {dir}")))
+    }
+}
+fn git_origin_main_oid(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+) -> Result<Option<String>, Failure> {
+    let om = git(
+        s,
+        clean,
+        top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main^{commit}",
+        ],
+    )
+    .map_err(|_| fe_unread("git rev-parse origin/main failed"))?;
+    if om.success
+        && let Ok(oid) = std::str::from_utf8(&om.stdout).map(str::trim)
+        && oid.len() == 40
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(Some(oid.to_owned()))
+    } else {
+        Ok(None)
     }
 }
 fn git_head_oid(
@@ -4035,27 +4091,10 @@ fn resolve_front_end_list(
     if let Some(head) = git_head_oid(s, clean, top)? {
         commits.push(head);
     }
-    let om = git(
-        s,
-        clean,
-        top,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/remotes/origin/main^{commit}",
-        ],
-    )
-    .map_err(|_| fe_unread("git rev-parse origin/main failed"))?;
-    if om.success
-        && let Ok(oid) = std::str::from_utf8(&om.stdout).map(str::trim)
-        && oid.len() == 40
-        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+    if let Some(oid) = git_origin_main_oid(s, clean, top)?
+        && !commits.contains(&oid)
     {
-        let owned = oid.to_owned();
-        if !commits.contains(&owned) {
-            commits.push(owned);
-        }
+        commits.push(oid);
     }
     let mut found = Vec::new();
     for c in &commits {
@@ -4187,6 +4226,56 @@ fn snapshot_tree(
         files,
     })
 }
+fn hash_rev_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rev: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", rel])
+        .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
+    if !out.success {
+        return Err(fe_unread(format!("ls-tree failed at {rev}")));
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let entry = out
+        .stdout
+        .strip_suffix(b"\0")
+        .filter(|b| !b.contains(&b'\0'))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    let (meta, path) = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .map(|i| (&entry[..i], &entry[i + 1..]))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    if path != rel.as_bytes() {
+        return Ok(None);
+    }
+    let parts: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+    if parts.len() != 3 || parts[1] != b"blob" {
+        return Ok(Some("other".to_owned()));
+    }
+    let oid = std::str::from_utf8(parts[2])
+        .ok()
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| fe_unread(format!("bad blob oid at {rev}")))?;
+    let cat = git(s, clean, top, &["cat-file", "blob", oid])
+        .map_err(|_| fe_unread(format!("cat-file failed at {rev}")))?;
+    if !cat.success {
+        return Err(fe_unread(format!("cat-file failed at {rev}")));
+    }
+    let prefix = if parts[0] == b"120000" {
+        "link"
+    } else if matches!(parts[0], b"100644" | b"100755") {
+        "file"
+    } else {
+        return Ok(Some("other".to_owned()));
+    };
+    Ok(Some(format!("{prefix}:{}", digest(&cat.stdout))))
+}
 fn diff_tree_snap(
     s: &mut impl System,
     clean: &[(String, String)],
@@ -4221,7 +4310,10 @@ fn diff_tree_snap(
                     if let Ok(p) = std::str::from_utf8(entry)
                         && before.list.matches(p)
                     {
-                        changed.insert(p.to_owned());
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
                     }
                 }
             }
@@ -4240,12 +4332,37 @@ fn diff_tree_snap(
                     if let Ok(p) = std::str::from_utf8(entry)
                         && before.list.matches(p)
                     {
-                        changed.insert(p.to_owned());
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
                     }
                 }
             }
             (Some(_), None) | (None, None) => {}
         }
+    }
+    if !changed.is_empty()
+        && let Some(om) = git_origin_main_oid(s, clean, &before.top)?
+    {
+        let mut kept = std::collections::BTreeSet::new();
+        for p in changed {
+            let wt_now = after.files.get(&p);
+            let om_entry = hash_rev_entry(s, clean, &before.top, &om, &p)?;
+            let wt_matches_om = wt_now.is_some() && wt_now == om_entry.as_ref();
+            let head_matches_om = match (&before.head, &after.head) {
+                (b, a) if b == a => true,
+                (_, Some(a)) => {
+                    let c = hash_rev_entry(s, clean, &before.top, a, &p)?;
+                    c.as_ref() == before.files.get(&p) || (c.is_some() && c == om_entry)
+                }
+                (_, None) => true,
+            };
+            if !(wt_matches_om && head_matches_om) {
+                kept.insert(p);
+            }
+        }
+        changed = kept;
     }
     Ok(changed.into_iter().collect())
 }
@@ -5171,14 +5288,12 @@ fn attempt(
                 .join(" ");
             let apply_rest = format!("git apply {excludes} {}", shell_arg(&kept_path));
             let shown: Vec<String> = fe_hits.into_iter().take(20).collect();
-            let msg = format!(
-                "{} Rest: {apply_rest}",
-                crate::policy::FRONT_END_REFUSAL_LINE
-            );
+            let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
+            let msg = format!("{message} Rest: {apply_rest}");
             record["front_end_not_yours"] = json!({
                 "model": q.model,
                 "paths": shown,
-                "message": crate::policy::FRONT_END_REFUSAL_LINE,
+                "message": message,
                 "apply_rest": apply_rest,
             });
             record["state"] = json!("failed");
@@ -6119,35 +6234,64 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         if !before_fe_snaps.is_empty() {
             let clean_env = base_env(s, &[]);
             let mut changed = std::collections::BTreeSet::new();
+            let mut unread = Vec::new();
             for snap in &before_fe_snaps {
                 match diff_tree_snap(s, &clean_env, snap) {
                     Ok(paths) => changed.extend(paths),
-                    Err(_) => {
-                        changed.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
-                    }
+                    Err(f) => unread.push(format!(
+                        "{}: {}",
+                        snap.top,
+                        f.detail.as_str().unwrap_or("unreadable")
+                    )),
                 }
             }
+            let keep_state = last["state"] == "cut" || last["state"] == "timeout";
+            let mut dirty = false;
             if !changed.is_empty() {
                 let shown: Vec<String> = changed.into_iter().take(20).collect();
+                let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
                 last["front_end_not_yours"] = json!({
                     "model": q.model,
                     "paths": shown,
-                    "message": crate::policy::FRONT_END_REFUSAL_LINE,
+                    "message": message,
                 });
-                if last["state"] == "ok" || last["state"] == "no_result" {
-                    last["state"] = json!("failed");
-                }
-                if last["unmet"].is_null()
-                    || (last["state"] == "failed" && last["unmet"] == "answer")
-                {
-                    last["unmet"] = json!("front_end_not_yours");
+                if !keep_state {
+                    if last["state"] == "ok" || last["state"] == "no_result" {
+                        last["state"] = json!("failed");
+                    }
+                    if last["unmet"].is_null()
+                        || (last["state"] == "failed" && last["unmet"] == "answer")
+                    {
+                        last["unmet"] = json!("front_end_not_yours");
+                    }
                 }
                 eprintln!(
-                    "ap run: front_end_not_yours ({}): {} {}",
+                    "ap run: front_end_not_yours ({}): {} {message}",
                     q.model,
                     shown.join(", "),
-                    crate::policy::FRONT_END_REFUSAL_LINE
                 );
+                dirty = true;
+            }
+            if !unread.is_empty() {
+                let detail = unread.join("; ");
+                last["front_end_unread"] = json!({
+                    "model": q.model,
+                    "detail": detail,
+                });
+                if !keep_state {
+                    if last["state"] == "ok" || last["state"] == "no_result" {
+                        last["state"] = json!("failed");
+                    }
+                    if last["unmet"].is_null()
+                        || (last["state"] == "failed" && last["unmet"] == "answer")
+                    {
+                        last["unmet"] = json!("front_end_unread");
+                    }
+                }
+                eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
+                dirty = true;
+            }
+            if dirty {
                 clean &= persist(&q.out, &last);
             }
         }
@@ -7334,6 +7478,7 @@ mod tests {
                     place_wait_seconds: 0,
                     initial_head: None,
                     front_end_note: None,
+                    front_end_writers: Vec::new(),
                     front_end_list: None,
                     front_end_trees: Vec::new(),
                 };

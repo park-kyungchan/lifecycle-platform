@@ -38,7 +38,10 @@ def matches_guarded(patterns, paths):
         elif any(pt == raw for pt in paths): return True
     return False
 FRONT_END_LIST_PATH = "ci/front-end.json"
-FRONT_END_REFUSAL_LINE = "Only Opus 5.6 makes what a person sees. Cut the order: this part to Opus, the rest stays."
+def front_end_refusal_line(writers):
+    who = ", ".join(writers)
+    verb = "makes" if len(writers) == 1 else "make"
+    return f"Only {who} {verb} what a person sees. Cut the order: this part to {who}, the rest stays."
 def front_end_glob_ok(pat):
     if not isinstance(pat, str) or not (1 <= len(pat.encode("utf-8")) <= 200): return False
     if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pat): return False
@@ -269,7 +272,7 @@ if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
         )
     })
     if fe_hits:
-        fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {FRONT_END_REFUSAL_LINE}")
+        fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
 if a.effort is not None: effort = a.effort
 elif a.runtime == "agy": effort = "high"
 else:

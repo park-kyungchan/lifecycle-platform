@@ -1087,8 +1087,13 @@ pub fn stage_tokens(policy: &Value) -> Result<Vec<(String, u64)>, Failure> {
 /// The path of a repository's own front-end list (`specs/ap/policy.md` R31, `specs/ap/run.md` R92).
 pub const FRONT_END_LIST_PATH: &str = "ci/front-end.json";
 /// The line shown when a non-writer touches a front-end file (`specs/ap/run.md` R92).
-pub const FRONT_END_REFUSAL_LINE: &str =
-    "Only Opus 5.6 makes what a person sees. Cut the order: this part to Opus, the rest stays.";
+pub fn front_end_refusal_line(writers: &[String]) -> String {
+    let who = writers.join(", ");
+    let verb = if writers.len() == 1 { "makes" } else { "make" };
+    format!(
+        "Only {who} {verb} what a person sees. Cut the order: this part to {who}, the rest stays."
+    )
+}
 /// The top-level member `front_end` (`specs/ap/policy.md` R31).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrontEnd {

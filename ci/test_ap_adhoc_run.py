@@ -2357,6 +2357,93 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
 
+    # spec: specs/ap/run.md#R92
+    def test_front_end_refuses_front_end_list_unread_instead_of_fallback(self) -> None:
+        fe_pol = self.t / "fe-unread-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        repo = self.t / "fe-repo"
+        repo.mkdir()
+        def g(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        g("init", "-q", "-b", "main")
+        g("config", "user.name", "t")
+        g("config", "user.email", "t@e")
+        (repo / "ci").mkdir()
+        (repo / "target.txt").write_text("ok\n", encoding="utf-8")
+        (repo / "ci" / "front-end.json").symlink_to("other.json")
+        g("add", "ci/front-end.json", "target.txt")
+        g("commit", "-q", "-m", "symlink list")
+        prompt = self.t / "fe-unread-prompt.md"
+        prompt.write_text("Check target.txt.\n", encoding="utf-8")
+
+        # 1. Symlink ci/front-end.json -> refused front_end_list_unread.
+        r_sym = self._run(
+            "--trace-id", "fe-sym-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_sym.returncode, 2, r_sym.stdout)
+        self.assertEqual(json.loads(r_sym.stderr)["code"], "front_end_list_unread")
+
+        # 2. ls-tree failure -> refused front_end_list_unread.
+        fake_bin = self.t / "fake-git-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"ls-tree\" ] && exit 128; done\nexec /usr/bin/git \"$@\"\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
+        env_ls = self._env()
+        env_ls["PATH"] = f"{fake_bin}:{env_ls.get('PATH', '')}"
+        r_ls = self._run(
+            "--trace-id", "fe-ls-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=env_ls,
+        )
+        self.assertEqual(r_ls.returncode, 2, r_ls.stdout)
+        self.assertEqual(json.loads(r_ls.stderr)["code"], "front_end_list_unread")
+
+        # 3. Timeout reading git -> refused front_end_list_unread.
+        with mock.patch.object(
+            self.mod.subprocess, "run",
+            side_effect=subprocess.TimeoutExpired(["git"], 5),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod._check_front_end_inputs(
+                    "gemini-4-neon-high", "design", fe_pol, [str(repo / "target.txt")], None,
+                )
+        self.assertEqual(cm.exception.code, 2)
+
+        # 4. Refusal message names the policy's writers, not a fixed model.
+        custom_pol = self.t / "fe-writers-policy.json"
+        custom_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus", "claude-opus-5-5-high"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        css = self.t / "w.css"
+        css.write_text("a{}\n", encoding="utf-8")
+        r_w = self._run(
+            "--trace-id", "fe-writers-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(custom_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_w.returncode, 2, r_w.stdout)
+        err = json.loads(r_w.stderr)
+        self.assertEqual(err["code"], "front_end_not_yours")
+        self.assertIn("opus, claude-opus-5-5-high", err["detail"])
+        self.assertNotIn("Opus 5.6", err["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
