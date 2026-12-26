@@ -841,7 +841,7 @@ class State:
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(errno.EINVAL, "not a regular file")
             os.fchmod(fd, 0o600)
-            data = (dumps(key) + "\n").encode("utf-8")
+            data = ("\n" + dumps(key) + "\n").encode("utf-8")
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
@@ -2249,7 +2249,7 @@ def record_offload_archive(rec):
     Returns `(ok: bool, err_code: str | None)` so callers surface failures instead of discarding them (F2)."""
     if not should_record_live():
         return True, None
-    if rec.get("state") not in ("uploading", "abandoned", "uploaded", "verified", "restorable", "planned"):
+    if rec.get("state") not in ("uploading", "abandoned", "uploaded", "verified", "restorable"):
         return True, None
     params = archive_params_from_rec(rec, include_post_prune=False)
     body = {
@@ -2618,12 +2618,14 @@ def _jsonl_stamps_ok(stamps, skip=()):
     return True
 
 
-def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None):
+def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, skipped_jsonls=()):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
     the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
-    a failed test stops the session. `on_before_unlink` runs once directly before the first unlink; returning
-    False leaves the session untouched. Returns the number of emptied directories removed."""
+    a failed test stops the session. Directly before the first unlink, the session's `.jsonl` files are listed
+    again (`_session_disk_jsonls`); any unjudged path keeps the session (`kept_protected`). `on_before_unlink` runs
+    once directly before the first unlink; returning False leaves the session untouched. Returns the number of
+    emptied directories removed."""
     held = open_inodes()
     if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
         for r in rows:
@@ -2665,8 +2667,17 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None):
             for rem in todo[n:]:
                 counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
             return 0
-        if not started_marked and on_before_unlink is not None:
-            if not on_before_unlink():
+        if not started_marked:
+            if jsonl_stamps is not None:
+                disk = _session_disk_jsonls(key, rows)
+                if disk is None or any(
+                    p not in jsonl_stamps and not (p in skipped_jsonls and file_absent({"path": p}))
+                    for p in disk
+                ):
+                    for rem in todo[n:]:
+                        counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
+                    return 0
+            if on_before_unlink is not None and not on_before_unlink():
                 for rem in todo[n:]:
                     counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
                 return 0
@@ -2857,29 +2868,46 @@ def _single_repo_protected(path, git_env):
 
 
 def repo_protected(path):
-    """Rule P: from the real path of `path` up to `/`, judge every directory holding a `.git` entry
-    (and `path` itself for bare repos / non-repo confirmation); True when any is protected or cannot be judged."""
+    """Rule P: from both the normalized absolute path as written and the real path of `path` up to `/`, judge
+    every directory holding a `.git` entry or bare repository entries (`HEAD`, `objects`, `refs`) (and the real
+    directory itself for bare repos / non-repo confirmation); True when any is protected or cannot be judged."""
     if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
         return True
     git_env = _git_env()
     try:
+        written = os.path.normpath(path)
         real = os.path.realpath(path)
         if _single_repo_protected(real, git_env):
             return True
-        cur = os.path.dirname(real)
-        while True:
-            try:
-                os.lstat(os.path.join(cur, ".git"))
-                if _single_repo_protected(cur, git_env):
+        seen = set()
+        for start in (written, real):
+            cur = os.path.dirname(start)
+            while cur not in seen:
+                seen.add(cur)
+                try:
+                    is_repo = False
+                    try:
+                        os.lstat(os.path.join(cur, ".git"))
+                        is_repo = True
+                    except (FileNotFoundError, NotADirectoryError):
+                        pass
+                    if not is_repo:
+                        found = 0
+                        for name in ("HEAD", "objects", "refs"):
+                            try:
+                                os.lstat(os.path.join(cur, name))
+                                found += 1
+                            except (FileNotFoundError, NotADirectoryError):
+                                break
+                        is_repo = found == 3
+                    if is_repo and _single_repo_protected(cur, git_env):
+                        return True
+                except OSError:
                     return True
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except OSError:
-                return True
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return True
@@ -2924,7 +2952,7 @@ def _session_disk_jsonls(key, rows):
     return found
 
 
-def _judge_session(rows, key=None, started_keys=None):
+def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
     """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None.
     Absent nested manifest `.jsonl` files are skipped only when `key` stands in `started_keys`."""
     try:
@@ -2936,6 +2964,7 @@ def _judge_session(rows, key=None, started_keys=None):
         manifest_jsonls = {r["path"] for r in rows if r["path"].endswith(".jsonl")}
         own_jsonl = key + ".jsonl" if key is not None else None
         seen_cwds, stamps = set(), {}
+        own_has_cwd = False
         for rpath in jsonl_paths:
             can_skip = (
                 rpath in manifest_jsonls
@@ -2947,6 +2976,8 @@ def _judge_session(rows, key=None, started_keys=None):
             got = walk_parent(rpath)
             if got == "absent":
                 if can_skip:
+                    if skipped_out is not None:
+                        skipped_out.add(rpath)
                     continue
                 return None
             if isinstance(got, str):
@@ -2956,6 +2987,8 @@ def _judge_session(rows, key=None, started_keys=None):
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
             except FileNotFoundError:
                 if can_skip:
+                    if skipped_out is not None:
+                        skipped_out.add(rpath)
                     continue
                 return None
             except OSError:
@@ -2988,6 +3021,8 @@ def _judge_session(rows, key=None, started_keys=None):
                         for v in found:
                             if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
                                 return None
+                            if rpath == own_jsonl:
+                                own_has_cwd = True
                             if v not in seen_cwds:
                                 try:
                                     v.encode("utf-8")
@@ -3006,6 +3041,8 @@ def _judge_session(rows, key=None, started_keys=None):
             finally:
                 if fd is not None:
                     os.close(fd)
+        if own_jsonl is not None and not own_has_cwd:
+            return None
         return stamps if seen_cwds else None
     except (OSError, ValueError, RecursionError, UnicodeError, subprocess.SubprocessError):
         return None
@@ -3087,8 +3124,9 @@ def do_prune(rid, opts):
             return True
 
         for key, rs in sessions_of(rows):
+            skipped = set()
             try:
-                stamps = _judge_session(rs, key=key, started_keys=started_keys)
+                stamps = _judge_session(rs, key=key, started_keys=started_keys, skipped_out=skipped)
             except Exception:
                 stamps = None
             if stamps is None:
@@ -3103,7 +3141,8 @@ def do_prune(rid, opts):
                     remove_dirs(key, rs)
                 continue
             prune_session(key, rs, counts, jsonl_stamps=stamps,
-                          on_before_unlink=lambda k=key: _mark_started(k))
+                          on_before_unlink=lambda k=key: _mark_started(k),
+                          skipped_jsonls=skipped)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
     return use_word(state, new, opts["--session"], schema_ver=schema_ver)
@@ -3120,6 +3159,7 @@ def do_close(rid, opts):
     if rec.get("client") != opts["--client"] or rec.get("agent") != opts["--agent"]:
         raise refuse("close_other_actor")
     if rec["state"] == "closed":
+        state.remove_started(rid)
         return rec
     return use_word(state, rec, opts["--session"])
 

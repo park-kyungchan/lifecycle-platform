@@ -60,12 +60,9 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "frozen_preconditions_unmet",
     "source_in_use",
     # The other codes ap-archive names (tests/test_ap_archive_openpgp.py).
-    "build_busy",
-    "build_lock_unavailable",
     "close_other_actor",
     "delete_failed",
     "into_not_empty",
-    "record_not_planned",
     "record_not_pruned",
     "record_not_restorable",
     "record_not_uploaded",

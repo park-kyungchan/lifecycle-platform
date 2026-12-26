@@ -139,6 +139,41 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rec.get("kept_protected"), 1, rec)
         self.assertEqual(counts["unlinks"], 1, counts)
 
+    def test_late_nested_jsonl_before_first_unlink_kept(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        cwd = self.neutral_cwd()
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                extra_files={"subagents/old.txt": "x\n"})
+        rid = self.e.upload_and_verify("session-records")
+        late = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                            "s1", "subagents", "late.jsonl")
+        old_txt = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                               "s1", "subagents", "old.txt")
+        calls = {"open": 0}
+        orig_open_inodes = ap.open_inodes
+
+        def hook_open_inodes():
+            calls["open"] += 1
+            if calls["open"] == 2:
+                write_file(late, json.dumps({"cwd": cwd}) + "\n")
+            return orig_open_inodes()
+
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                   "native_key": "w-late"}
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(ap, "open_inodes", side_effect=hook_open_inodes), \
+             mock.patch.object(ap, "find_word", return_value=(word_id, {
+                 "status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}",
+             }, 55)), \
+             mock.patch.object(ap, "ont_read", return_value={"valid": True}), \
+             mock.patch.object(ap, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
+            rec = ap.do_prune(rid, {"--owner-word": "w-late", "--client": "c", "--agent": "a", "--session": "s"})
+        self.assertEqual(calls["open"], 2, calls)
+        self.assertTrue(os.path.exists(j), rec)
+        self.assertTrue(os.path.exists(old_txt), rec)
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+
     # 3. Non-JSON constants (NaN, Infinity, -Infinity) accepted by json.loads -> session deleted.
     def test_non_json_constants_kept(self):
         cwd = self.neutral_cwd()
@@ -242,7 +277,8 @@ class AttackTest(unittest.TestCase):
                                  extra_files={"subagents/nested.jsonl": json.dumps({"cwd": cwd}) + "\n",
                                               "subagents/other.txt": "x\n"})
         j2 = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}],
-                                 extra_files={"subagents/keep.txt": "k\n"})
+                                 extra_files={"subagents/nested.jsonl": json.dumps({"cwd": cwd}) + "\n",
+                                              "subagents/keep.txt": "k\n"})
         j3 = self.e.make_session("-root-workspace-neutral", "s3", [{"cwd": cwd}],
                                  extra_files={"subagents/gone.jsonl": json.dumps({"cwd": cwd}) + "\n"})
         rid = self.e.upload_and_verify("session-records")
@@ -250,11 +286,13 @@ class AttackTest(unittest.TestCase):
                                  "s1", "subagents", "nested.jsonl")
         s1_other = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
                                 "s1", "subagents", "other.txt")
+        s2_nested = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                                 "s2", "subagents", "nested.jsonl")
         s2_keep = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
                                "s2", "subagents", "keep.txt")
         s3_gone = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
                                "s3", "subagents", "gone.jsonl")
-        os.unlink(j2)
+        os.unlink(s2_nested)
         os.unlink(s3_gone)
         os.unlink(j3)
 
@@ -308,11 +346,74 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(j1))
         self.assertFalse(os.path.exists(s1_other))
+        self.assertTrue(os.path.exists(j2))
         self.assertTrue(os.path.exists(s2_keep))
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(rec.get("deleted"), 2, rec)
         self.assertEqual(rec.get("already_absent"), 4, rec)
-        self.assertEqual(rec.get("kept_protected"), 1, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+
+    def test_started_marker_broken_tail_line_does_not_swallow_next_key(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        cwd = self.neutral_cwd()
+        j1 = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                 extra_files={"subagents/nested.jsonl": json.dumps({"cwd": cwd}) + "\n",
+                                              "subagents/other.txt": "x\n"})
+        rid = self.e.upload_and_verify("session-records")
+        s1_nested = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                                 "s1", "subagents", "nested.jsonl")
+        s1_other = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                                "s1", "subagents", "other.txt")
+        marker = os.path.join(self.e.state, f"{rid}.started.jsonl")
+        write_file(marker, '"half-written', mode=0o600)
+        orig_probe = ap.probe
+
+        class CutRun(BaseException):
+            pass
+
+        def cut_after_first(row, held, delete=False):
+            res = orig_probe(row, held, delete=delete)
+            if delete and res == "deleted":
+                raise CutRun()
+            return res
+
+        wkey = f"w-{rid[-12:]}"
+        self.e.add_word(wkey, f"ap-archive:session-records:{rid}")
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                   "native_key": wkey}
+        states = []
+        orig_state = ap.State
+
+        def make_state():
+            st = orig_state()
+            states.append(st)
+            return st
+
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(ap, "State", side_effect=make_state), \
+             mock.patch.object(ap, "probe", side_effect=cut_after_first), \
+             mock.patch.object(ap, "find_word", return_value=(word_id, {
+                 "status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}",
+             }, 55)), \
+             mock.patch.object(ap, "ont_read", return_value={"valid": True}):
+            try:
+                with self.assertRaises(CutRun):
+                    ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+            finally:
+                for st in states:
+                    st.unlock()
+
+        self.assertFalse(os.path.exists(s1_nested))
+        self.assertTrue(os.path.exists(s1_other))
+        self.assertTrue(os.path.exists(j1))
+        rc, rec, err = self.e.run("prune", rid, "--owner-word", wkey, "--client", "cli", "--agent", "ag", "--session", "s1")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(j1))
+        self.assertFalse(os.path.exists(s1_other))
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(rec.get("deleted"), 2, rec)
+        self.assertEqual(rec.get("already_absent"), 1, rec)
+        self.assertEqual(rec.get("kept_protected"), 0, rec)
 
     def test_nested_jsonl_removed_before_prune_kept(self):
         cwd = self.neutral_cwd()

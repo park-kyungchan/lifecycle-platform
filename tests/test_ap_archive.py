@@ -376,6 +376,10 @@ class ProtectionRulesTest(unittest.TestCase):
             with mock.patch.object(ap_archive, "settings", return_value=(None, "r")):
                 exc = call_unlock(ap_archive.do_verify, rid)
                 self.assertEqual((exc.exit_code, exc.code), (2, "record_not_uploaded"))
+            with mock.patch.dict(os.environ, {"AP_ARCHIVE_RECORD": "1"}, clear=False), \
+                 mock.patch.object(ap_archive, "ont") as m_ont:
+                self.assertEqual(ap_archive.record_offload_archive(legacy), (True, None))
+                m_ont.assert_not_called()
 
 
 if __name__ == "__main__":

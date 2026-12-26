@@ -230,7 +230,7 @@ class ArchiveEnv:
     def base_env(self, extra=None):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("GIT_") and not k.startswith("AP_ARCHIVE_")
-               and k not in ("ONT_ROLE", "AP_BACKUP_CONFIG", "AP_BUILD_LOCK")}
+               and k not in ("ONT_ROLE", "AP_BACKUP_CONFIG")}
         env.update({
             "LC_ALL": "C",
             "PATH": f"{self.bin}:{env.get('PATH', '/usr/bin:/bin')}",
@@ -306,10 +306,10 @@ class ArchiveEnv:
             raise AssertionError(f"check-restore {rid} failed rc={rc} rec={rec} err={err}")
         return rid
 
-    def prune_record(self, rid, cls="session-records", verb="prune", extra_env=None, cwd=None):
+    def prune_record(self, rid, cls="session-records", extra_env=None, cwd=None):
         wkey = f"w-{rid[-12:]}"
         self.add_word(wkey, f"ap-archive:{cls}:{rid}")
-        return self.run(verb, rid, "--owner-word", wkey, "--client", "cli", "--agent", "ag", "--session", "s1",
+        return self.run("prune", rid, "--owner-word", wkey, "--client", "cli", "--agent", "ag", "--session", "s1",
                         extra_env=extra_env, cwd=cwd)
 
     def read_manifest(self, rid):
@@ -689,6 +689,31 @@ class TestSessionRecords(BaseCase):
         self.assertTrue(os.path.exists(j))
         self.assertTrue(os.path.exists(sub_p))
 
+    def test_cwd_only_in_nested_jsonl_kept(self):
+        cwd = self.neutral_cwd()
+        sub_txt = json.dumps({"cwd": cwd}) + "\n"
+        j, rec = self._prune_session([{"msg": "no cwd"}],
+                                     extra_files={"subagents/agent-1.jsonl": sub_txt})
+        sub_p = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1", "subagents", "agent-1.jsonl")
+        self.assertTrue(os.path.exists(j))
+        self.assertTrue(os.path.exists(sub_p))
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+
+    def test_close_already_closed_removes_left_started_marker(self):
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": self.neutral_cwd()}])
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(rec.get("state"), "closed", rec)
+        self.assertFalse(os.path.exists(j))
+        marker = os.path.join(self.e.state, f"{rid}.started.jsonl")
+        write_file(marker, json.dumps("leftover") + "\n", mode=0o600)
+        rc, rec2, err = self.e.run("close", rid, "--client", "cli", "--agent", "ag", "--session", "s1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(rec2.get("state"), "closed", rec2)
+        self.assertFalse(os.path.exists(marker))
+
 
 class TestProtectedRepository(BaseCase):
     def _prune_in_repo(self, repo, extra_env=None):
@@ -779,6 +804,40 @@ class TestProtectedRepository(BaseCase):
         self.e.git(["remote", "add", "origin", "https://example.com/plain-inner.git"], cwd=inner)
         set_dir_old(outer)
         self.assertTrue(os.path.exists(self._prune_in_repo(inner)))
+
+    def test_symlink_inside_protected_outer_to_neutral_dir_kept(self):
+        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
+        self.e.git(["remote", "add", "origin", "https://example.com/edu-outer.git"], cwd=outer)
+        neutral = os.path.join(self.e.tmp, "outside-neutral")
+        os.makedirs(neutral)
+        link = os.path.join(outer, "link")
+        os.symlink(neutral, link)
+        set_dir_old(outer)
+        self.assertTrue(os.path.exists(self._prune_in_repo(link)))
+
+    def test_neutral_clone_inside_bare_repo_protected_vs_neutral(self):
+        for tag, remote, expect_kept in (
+            ("prot", "https://example.com/edu-bare.git", True),
+            ("ok", "https://example.com/clean-bare.git", False),
+        ):
+            with self.subTest(remote=tag):
+                td = tempfile.TemporaryDirectory(prefix="ap-keeps-bare-")
+                try:
+                    e = ArchiveEnv(td.name)
+                    bare = os.path.join(td.name, "outer-bare")
+                    os.makedirs(bare)
+                    e.git(["init", "--bare", bare])
+                    e.git(["remote", "add", "origin", remote], cwd=bare)
+                    inner = e.init_repo(os.path.join(bare, "inner"))
+                    e.git(["remote", "add", "origin", "https://example.com/plain-inner.git"], cwd=inner)
+                    set_dir_old(bare)
+                    j = e.make_session("-root-workspace-neutral", "s1", [{"cwd": inner}])
+                    rid = e.upload_and_verify("session-records")
+                    rc, rec, err = e.prune_record(rid)
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(os.path.exists(j), expect_kept, rec)
+                finally:
+                    td.cleanup()
 
 
 class TestCountsAndStoreParams(BaseCase):
