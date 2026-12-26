@@ -230,6 +230,8 @@ enum Start {
     Fail,
 }
 
+type ProbeEnv = (String, String, Vec<(String, String)>);
+
 struct W {
     t: PathBuf,
     /// Every program, in order: (program, arguments, JSON body, or for a launch its cwd and env).
@@ -404,11 +406,25 @@ struct W {
     /// Scripted replies for R90/R91 pre-swap probes keyed by `(which, probe_name)`.
     probe_mock: BTreeMap<(String, String), std::collections::VecDeque<ProbeReply>>,
     /// Recorded `(which, probe_name, env)` for R90/R91 probe invocations.
-    probe_envs: Vec<(String, String, Vec<(String, String)>)>,
+    probe_envs: Vec<ProbeEnv>,
     /// Simulated duration added to `clock_offset` after each probe call.
     probe_advance: std::time::Duration,
     /// Ordered `(which, probe_name)` list of probe calls seen.
     probe_seen: Vec<(String, String)>,
+    /// Count of `git show <commit>:host/etc/agent-platform/policy.json` calls seen.
+    tip_policy_calls: usize,
+    /// Optional scripted reply for the 2nd (probe) `git show` of tip policy.
+    probe_tip_policy_reply: Option<ProbeReply>,
+    /// Simulated duration added to `clock_offset` on the 2nd (probe) `git show` of tip policy.
+    probe_tip_policy_advance: std::time::Duration,
+    /// Recorded `ms` timeout passed to the 2nd (probe) `git show` of tip policy.
+    probe_tip_policy_ms: Option<u64>,
+    /// When true, probe calls for `ap` invoke the real binary via `Host::call_env`.
+    real_ap_probes: bool,
+    /// Optional `PATH` override passed to real `ap` probes.
+    real_probe_path: Option<String>,
+    /// Optional real built `ap` binary path substituted for both installed and staged probes.
+    real_ap_bin: Option<String>,
 }
 
 #[derive(Clone)]
@@ -626,6 +642,13 @@ impl W {
             probe_envs: vec![],
             probe_advance: std::time::Duration::ZERO,
             probe_seen: vec![],
+            tip_policy_calls: 0,
+            probe_tip_policy_reply: None,
+            probe_tip_policy_advance: std::time::Duration::ZERO,
+            probe_tip_policy_ms: None,
+            real_ap_probes: false,
+            real_probe_path: None,
+            real_ap_bin: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1192,10 +1215,27 @@ impl W {
                             stdout: bytes,
                         })
                     }
-                    "host/etc/agent-platform/policy.json" => Self::text(
-                        true,
-                        &json!({"deliver": {"train_release": self.tip_switch}}).to_string(),
-                    ),
+                    "host/etc/agent-platform/policy.json" => {
+                        self.tip_policy_calls += 1;
+                        if self.tip_policy_calls >= 2 {
+                            self.probe_tip_policy_ms = Some(ms);
+                            self.clock_offset += self.probe_tip_policy_advance;
+                            if let Some(reply) = self.probe_tip_policy_reply.clone() {
+                                return match reply {
+                                    ProbeReply::Timeout => Err(Failure {
+                                        code: "process_failed",
+                                        field: "git".to_owned(),
+                                        detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                                    }),
+                                    ProbeReply::Exit(code, out) => W::reply(code, &out),
+                                };
+                            }
+                        }
+                        Self::text(
+                            true,
+                            &json!({"deliver": {"train_release": self.tip_switch}}).to_string(),
+                        )
+                    }
                     "deploy/roles.json" => {
                         Self::text(self.roles_blob.is_some(), self.roles_blob.unwrap_or(""))
                     }
@@ -1915,6 +1955,14 @@ impl System for W {
                     .collect(),
             ));
             self.clock_offset += self.probe_advance;
+            if self.real_ap_probes && program.ends_with("/ap") {
+                let mut e: Vec<(&str, &str)> = env.to_vec();
+                if let Some(p) = self.real_probe_path.as_deref() {
+                    e.push(("PATH", p));
+                }
+                let bin = self.real_ap_bin.as_deref().unwrap_or(program);
+                return ap::deliver::run_probe_command(bin, args, input, ms, &e);
+            }
             return self.probe_reply(which, name, ms);
         }
         self.call(program, args, input, ms)
@@ -13404,7 +13452,7 @@ fn r90_both_failing_reports_no_difference() {
     w.set_probe("staged", "status", vec![ProbeReply::Exit(2, "down".into())]);
     let (v, exit) = w.run_with(&req);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "ok", "{v}");
+    assert_eq!(v["probes"]["result"], "not_compared", "{v}");
     assert_eq!(probe_row(&v, "status")["result"], "no_difference", "{v}");
     assert_eq!(v["probes"]["difference"], Value::Null, "{v}");
 }
@@ -13675,4 +13723,286 @@ fn policy_deliver_probes_reader() {
     assert!(run_check(json!({"train_release": true, "probes": "stop"})).is_ok());
     assert!(!ap::policy::train_release(&json!({"deliver": {"probes": "stop"}})).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_every_probe_gets_read_only_and_scratch_tmpdir() {
+    // ap probes (installed and staged)
+    let mut w = W::new().train_with_probes(None);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "ok", "{v}");
+    let outer_tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    for which in ["installed", "staged"] {
+        for probe in ["status", "deliver_check", "check_here"] {
+            let env = &w
+                .probe_envs
+                .iter()
+                .find(|(wh, n, _)| wh == which && n == probe)
+                .unwrap_or_else(|| panic!("missing {which} {probe}"))
+                .2;
+            assert!(
+                env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
+                "{which} {probe} missing ONT_FN_READ_ONLY=1: {env:?}"
+            );
+            let tmpdir = env
+                .iter()
+                .find(|(k, _)| k == "TMPDIR")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("{which} {probe} missing TMPDIR: {env:?}"));
+            assert!(
+                tmpdir.contains("ap-deliver-probes-") && tmpdir != outer_tmp,
+                "{which} {probe} bad TMPDIR={tmpdir:?}"
+            );
+        }
+    }
+
+    // ont probes (installed and staged)
+    let mut w = W::engine_tree().train_with_probes(None);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "ok", "{v}");
+    for which in ["installed", "staged"] {
+        for probe in ["ont_search", "ont_validate"] {
+            let env = &w
+                .probe_envs
+                .iter()
+                .find(|(wh, n, _)| wh == which && n == probe)
+                .unwrap_or_else(|| panic!("missing {which} {probe}"))
+                .2;
+            assert!(
+                env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
+                "{which} {probe} missing ONT_FN_READ_ONLY=1: {env:?}"
+            );
+            let tmpdir = env
+                .iter()
+                .find(|(k, _)| k == "TMPDIR")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| panic!("{which} {probe} missing TMPDIR: {env:?}"));
+            assert!(
+                tmpdir.contains("ap-deliver-probes-") && tmpdir != outer_tmp,
+                "{which} {probe} bad TMPDIR={tmpdir:?}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_tip_policy_read_shares_60s_budget_and_fails_as_no_answer() {
+    // 1. Timeout reading tip policy -> no_answer with reason, delivery proceeds.
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.probe_tip_policy_reply = Some(ProbeReply::Timeout);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
+    assert_eq!(v["probes"]["why"], "policy_timeout", "{v}");
+    assert!(
+        w.probe_tip_policy_ms.is_some_and(|ms| ms <= 15_000),
+        "tip policy git timeout must be bounded <= 15s, got {:?}",
+        w.probe_tip_policy_ms
+    );
+
+    // 2. Non-zero exit reading tip policy -> no_answer with reason, delivery proceeds.
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.probe_tip_policy_reply = Some(ProbeReply::Exit(128, "fatal".into()));
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
+    assert_eq!(v["probes"]["why"], "policy_read_failed", "{v}");
+
+    // 3. Slow tip policy read consumes part of the shared 60s budget.
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.probe_tip_policy_advance = std::time::Duration::from_secs(50);
+    w.probe_advance = std::time::Duration::from_secs(12);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
+    assert_eq!(
+        probe_row(&v, "status")["why"],
+        "budget_exhausted",
+        "tip policy read must consume the shared 60s budget: {v}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r91_installed_failure_reports_not_compared_for_ont_too() {
+    let mut w = W::engine_tree().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe(
+        "installed",
+        "ont_validate",
+        vec![ProbeReply::Exit(2, "down".into())],
+    );
+    w.set_probe(
+        "staged",
+        "ont_validate",
+        vec![ProbeReply::Exit(2, "down".into())],
+    );
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "not_compared", "{v}");
+    assert_eq!(
+        probe_row(&v, "ont_validate")["result"],
+        "no_difference",
+        "{v}"
+    );
+    assert_eq!(
+        probe_row(&v, "ont_validate")["why"],
+        "installed_failed",
+        "{v}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_real_ap_probes_pass_read_only_and_tmpdir_to_ont() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new().train_with_probes(None);
+    let ap_bin = env!("CARGO_BIN_EXE_ap");
+    let copied_ap = w.t.join("real-ap");
+    std::fs::copy(ap_bin, &copied_ap).unwrap();
+    std::fs::set_permissions(&copied_ap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake `ont` on PATH that logs ONT_FN_READ_ONLY and TMPDIR for every call, and answers
+    // `status --brief` with a 00. principle so "first rules:" is printed.
+    let fake_bin = w.t.join("fake-bin");
+    let log_file = w.t.join("ont-env.log");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let ont_script = fake_bin.join("ont");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'ro=%s tmp=%s args=%s\n' "${{ONT_FN_READ_ONLY:-}}" "${{TMPDIR:-}}" "$*" >> "{log}"
+body="$(cat)"
+case "$1" in
+  fn)
+    printf '{{"function":"%s","domain":"work","answer":[],"elapsed_ms":1}}\n' "$2"
+    ;;
+  search)
+    case "$body" in
+      *'"object_type":"principle"'*)
+        printf '%s\n' '{{"status":"ok","now":1766707200,"schema_version":1,"result":{{"basis":{{"qualified":true}},"continuation":null,"objects":[{{"id":{{"native_key":"p00"}},"head":{{"fields":{{"order_key":{{"kind":"value","value":"00.1"}},"statement":{{"kind":"value","value":"rule one"}},"status":{{"kind":"value","value":"current"}}}}}}}}]}}}}'
+        ;;
+      *)
+        printf '%s\n' '{{"status":"ok","now":1766707200,"schema_version":1,"result":{{"basis":{{"qualified":true}},"continuation":null,"objects":[]}}}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '%s\n' '{{"status":"ok","result":{{}}}}'
+    ;;
+esac
+"#,
+        log = log_file.display()
+    );
+    std::fs::write(&ont_script, script).unwrap();
+    std::fs::set_permissions(&ont_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    w.real_probe_path = Some(path_env);
+    w.real_ap_bin = Some(copied_ap.to_string_lossy().into_owned());
+    w.real_ap_probes = true;
+
+    let before_entries: std::collections::BTreeSet<String> =
+        std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("ap-check."))
+            .collect();
+
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+    if v["probes"]["result"] != "ok" {
+        let diag = std::process::Command::new(&copied_ap)
+            .args(["status", "--brief"])
+            .env("PATH", w.real_probe_path.as_deref().unwrap_or(""))
+            .env("ONT_FN_READ_ONLY", "1")
+            .env("AP_DOOR_SERVICE", "")
+            .output()
+            .map(|o| {
+                format!(
+                    "exit={:?} out={} err={}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_else(|e| e.to_string());
+        panic!("probes not ok: {v}\nont_log:\n{log_text}\ndiag: {diag}");
+    }
+    let fn_lines: Vec<&str> = log_text
+        .lines()
+        .filter(|l| l.contains("args=fn sql_front_door"))
+        .collect();
+    assert!(
+        fn_lines.len() >= 2,
+        "expected installed and staged status --brief to call ont fn: {log_text}"
+    );
+    for line in &fn_lines {
+        assert!(
+            line.contains("ro=1 "),
+            "real ap status --brief called ont without ONT_FN_READ_ONLY=1: {line}"
+        );
+        assert!(
+            line.contains("ap-deliver-probes-"),
+            "real ap status --brief called ont without scratch TMPDIR: {line}"
+        );
+    }
+
+    let after_entries: std::collections::BTreeSet<String> = std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("ap-check."))
+        .collect();
+    let leaked: Vec<&String> = after_entries.difference(&before_entries).collect();
+    assert!(
+        leaked.is_empty(),
+        "ap-check.* leaked into host tmp: {leaked:?}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R90
+#[test]
+fn r90_probe_timeout_kills_process_group() {
+    let dir = std::env::temp_dir().join(format!(
+        "ap-probe-pgkill-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("child.pid");
+    let script = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
+    let Err(err) =
+        ap::deliver::run_probe_command("/bin/sh", &args(&["-c", &script]), &Value::Null, 300, &[])
+    else {
+        panic!("timed-out probe must error");
+    };
+    assert_eq!(err.detail["cause"], "timeout", "{err:?}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists()
+        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!alive, "grandchild pid {pid} survived probe timeout");
 }

@@ -220,6 +220,8 @@ struct Call<'a> {
     build_seconds: Option<i64>,
     /// The verified release of T, when a train's run built one (R87); without it the installers build.
     release: Option<release::Release>,
+    /// True on the real `Host` CLI path so pre-swap probes execute in their own process group (R90).
+    real_probes: bool,
 }
 impl Call<'_> {
     /// The words of an installer that installs `commit`: with the release, also the file it takes and its
@@ -6796,11 +6798,225 @@ fn record() -> Value {
 const PROBE_BUDGET_MS: u64 = 60_000;
 const PROBE_DEFAULT_MS: u64 = 15_000;
 const PROBE_CHECK_MS: u64 = 20_000;
+const PROBE_GIT_MS: u64 = 15_000;
 const PROBE_STATUS_WORD: &str = "first rules:";
 static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Kills the process group of a probe or scratch git process so no child (such as `ont` under
+/// `ap status`) outlives a timeout or read failure (`specs/ap/deliver.md` R90).
+fn kill_probe_group(pid: u32) {
+    let _ = std::process::Command::new("/bin/kill")
+        .env_clear()
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Runs a pre-swap probe command in its own process group, killing the entire group on timeout,
+/// read failure, or oversized output (`specs/ap/deliver.md` R90).
+pub fn run_probe_command(
+    program: &str,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+    extra_env: &[(&str, &str)],
+) -> crate::host::Answer {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let start = Instant::now();
+    let failed = |cause: &str, stream: Option<&str>| {
+        let mut detail = json!({
+            "cause": cause,
+            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "bound_ms": ms,
+        });
+        if let Some(stream) = stream {
+            detail["stream"] = json!(stream);
+        }
+        crate::host::fail("process_failed", program, detail)
+    };
+    let out_limit =
+        if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+            crate::host::ANSWER_LIMIT
+        } else {
+            crate::host::LIMIT
+        };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .envs(extra_env.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    let mut child = {
+        let _launching = crate::host::LAUNCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cmd.spawn().map_err(|_| failed("spawn", None))?
+    };
+    let pid = child.id();
+    let kill_and_wait = |child: &mut std::process::Child| {
+        kill_probe_group(pid);
+        let _ = child.wait();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        kill_and_wait(&mut child);
+        return Err(failed("spawn", None));
+    };
+    let body = if input.is_null() {
+        vec![]
+    } else {
+        match serde_json::to_vec(input) {
+            Ok(b) => b,
+            Err(_) => {
+                kill_and_wait(&mut child);
+                return Err(failed("stdin", None));
+            }
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(stdin.write_all(&body));
+    });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_and_wait(&mut child);
+        return Err(failed("spawn", None));
+    };
+    for (which, pipe, limit) in [
+        (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
+        (
+            false,
+            Box::new(stderr) as Box<dyn Read + Send>,
+            crate::host::LIMIT,
+        ),
+    ] {
+        let tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| (which, bytes, limit));
+            let _ = tx.send(result);
+        });
+    }
+    let deadline = start + std::time::Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                kill_and_wait(&mut child);
+                return Err(failed("timeout", None));
+            }
+        }
+    };
+    let written = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(w) => w,
+        Err(_) => {
+            kill_probe_group(pid);
+            return Err(failed("stdin", None));
+        }
+    };
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
+    let mut out = vec![];
+    let mut err = vec![];
+    for _ in 0..2 {
+        let (which, bytes, limit) =
+            match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(item)) => item,
+                _ => {
+                    kill_probe_group(pid);
+                    return Err(failed("output_read", None));
+                }
+            };
+        if bytes.len() as u64 > limit {
+            kill_probe_group(pid);
+            return Err(failed(
+                "output_too_large",
+                Some(if which { "stdout" } else { "stderr" }),
+            ));
+        }
+        if which {
+            out = bytes;
+        } else {
+            err = bytes;
+        }
+    }
+    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
+    Ok(crate::host::Reply {
+        success: status.success(),
+        exit,
+        bytes: if out.is_empty() { err } else { out.clone() },
+        stdout: out,
+    })
+}
+
+fn run_scratch_git(
+    repo: &str,
+    tmp: &str,
+    path_env: &std::ffi::OsStr,
+    argv: &[&str],
+    ms: u64,
+) -> Result<(), &'static str> {
+    use std::os::unix::process::CommandExt;
+    if ms == 0 {
+        return Err("budget_exhausted");
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", repo])
+        .args(argv)
+        .env_clear()
+        .env("PATH", path_env)
+        .env("TMPDIR", tmp)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "probe")
+        .env("GIT_AUTHOR_EMAIL", "probe@local")
+        .env("GIT_COMMITTER_NAME", "probe")
+        .env("GIT_COMMITTER_EMAIL", "probe@local")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut child = {
+        let _launching = crate::host::LAUNCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cmd.spawn().map_err(|_| "scratch_failed")?
+    };
+    let pid = child.id();
+    let deadline = Instant::now() + std::time::Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                kill_probe_group(pid);
+                let _ = child.wait();
+                return Err("scratch_git_timeout");
+            }
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err("scratch_failed")
+    }
+}
+
 struct ProbeScratch {
     dir: std::path::PathBuf,
+    dir_s: String,
     repo: std::path::PathBuf,
     checks_log: String,
     build_lock: String,
@@ -6812,82 +7028,102 @@ impl Drop for ProbeScratch {
     }
 }
 impl ProbeScratch {
-    fn new(tip_policy_text: Option<&str>) -> std::io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    fn dir_only() -> Result<Self, &'static str> {
+        use std::os::unix::fs::DirBuilderExt;
         let n = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("ap-deliver-probes-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| "scratch_failed")?;
+        let dir_s = dir.to_string_lossy().into_owned();
         let repo = dir.join("repo");
-        std::fs::DirBuilder::new().mode(0o700).create(&repo)?;
         let checks_log = dir.join("checks.jsonl").to_string_lossy().into_owned();
-        let build_lock_path = dir.join("build.lock");
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&build_lock_path)?;
-        let build_lock = build_lock_path.to_string_lossy().into_owned();
-        let tip_policy = match tip_policy_text {
-            Some(text) => {
-                let p = dir.join("tip-policy.json");
-                let mut f = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&p)?;
-                f.write_all(text.as_bytes())?;
-                Some(p.to_string_lossy().into_owned())
-            }
-            None => None,
-        };
-        let repo_s = repo.to_string_lossy().into_owned();
-        let path_env = std::env::var_os("PATH").unwrap_or_default();
-        let run_git = |argv: &[&str]| -> std::io::Result<bool> {
-            let status = {
-                let _launching = crate::host::LAUNCH
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::process::Command::new("git")
-                    .args(["-C", &repo_s])
-                    .args(argv)
-                    .env_clear()
-                    .env("PATH", &path_env)
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_AUTHOR_NAME", "probe")
-                    .env("GIT_AUTHOR_EMAIL", "probe@local")
-                    .env("GIT_COMMITTER_NAME", "probe")
-                    .env("GIT_COMMITTER_EMAIL", "probe@local")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()?
-            };
-            Ok(status.success())
-        };
-        let ok = run_git(&["init", "--quiet"])?
-            && run_git(&[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/owner/repo.git",
-            ])?
-            && run_git(&["commit", "--quiet", "--allow-empty", "-m", "probe"])?;
-        if !ok {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(std::io::Error::other("scratch git init failed"));
-        }
+        let build_lock = dir.join("build.lock").to_string_lossy().into_owned();
         Ok(Self {
             dir,
+            dir_s,
             repo,
             checks_log,
             build_lock,
-            tip_policy,
+            tip_policy: None,
         })
+    }
+    fn new(tip_policy_text: Option<&str>, rem_ms: u64) -> Result<Self, &'static str> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        if rem_ms == 0 {
+            return Err("budget_exhausted");
+        }
+        let mut scratch = Self::dir_only()?;
+        let init_repo = (|| -> Result<(), &'static str> {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&scratch.repo)
+                .map_err(|_| "scratch_failed")?;
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&scratch.build_lock)
+                .map_err(|_| "scratch_failed")?;
+            scratch.tip_policy = match tip_policy_text {
+                Some(text) => {
+                    let p = scratch.dir.join("tip-policy.json");
+                    let mut f = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&p)
+                        .map_err(|_| "scratch_failed")?;
+                    f.write_all(text.as_bytes()).map_err(|_| "scratch_failed")?;
+                    Some(p.to_string_lossy().into_owned())
+                }
+                None => None,
+            };
+            let repo_s = scratch.repo.to_string_lossy().into_owned();
+            let path_env = std::env::var_os("PATH").unwrap_or_default();
+            let deadline = Instant::now() + std::time::Duration::from_millis(rem_ms);
+            let step_ms = || {
+                u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX)
+                .min(PROBE_GIT_MS)
+            };
+            run_scratch_git(
+                &repo_s,
+                &scratch.dir_s,
+                &path_env,
+                &["init", "--quiet"],
+                step_ms(),
+            )?;
+            run_scratch_git(
+                &repo_s,
+                &scratch.dir_s,
+                &path_env,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/owner/repo.git",
+                ],
+                step_ms(),
+            )?;
+            run_scratch_git(
+                &repo_s,
+                &scratch.dir_s,
+                &path_env,
+                &["commit", "--quiet", "--allow-empty", "-m", "probe"],
+                step_ms(),
+            )?;
+            Ok(())
+        })();
+        init_repo.map(|()| scratch)
     }
 }
 
@@ -6924,14 +7160,35 @@ fn record_not_probed(s: &impl System, c: &mut Call, why: &str) {
     });
 }
 
+fn record_probe_no_answer(s: &impl System, c: &mut Call, why: &str) {
+    c.rec["probes"] = json!({
+        "mode": probes_mode(s),
+        "result": "no_answer",
+        "why": why,
+        "bypassed": false,
+        "difference": null,
+        "probes": [],
+    });
+}
+
+fn probe_remaining_ms(deadline: Instant, now: Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+}
+
 fn run_one_probe(
     s: &mut impl System,
+    real_probes: bool,
     binary: &str,
     spec: &ProbeSpec<'_>,
     env: &[(&str, &str)],
     ms: u64,
 ) -> ProbeOutcome {
-    match s.call_env(binary, &spec.argv, &spec.input, ms, env) {
+    let answer = if real_probes {
+        run_probe_command(binary, &spec.argv, &spec.input, ms, env)
+    } else {
+        s.call_env(binary, &spec.argv, &spec.input, ms, env)
+    };
+    match answer {
         Err(f) if f.detail["cause"] == "timeout" => ProbeOutcome::NoAnswer(None, "timeout"),
         Err(_) => ProbeOutcome::NoAnswer(None, "spawn_failed"),
         Ok(r) if spec.is_check_here && r.exit == Some(124) => {
@@ -6947,7 +7204,7 @@ fn run_one_probe(
     }
 }
 
-/// Runs `specs` comparing `installed` and `staged` under one 60-second budget (R90, R91).
+/// Runs `specs` comparing `installed` and `staged` under the shared monotonic `deadline` (R90, R91).
 /// Returns `true` when policy `deliver.probes` is `"stop"`, the request is not a Lead's, and a
 /// difference was confirmed twice.
 fn run_probes(
@@ -6956,17 +7213,15 @@ fn run_probes(
     installed: &str,
     staged: &str,
     specs: &[ProbeSpec<'_>],
+    deadline: Instant,
 ) -> bool {
-    let budget = std::time::Duration::from_millis(PROBE_BUDGET_MS);
-    let deadline = s.now() + budget;
-    let remaining = |now: Instant| -> u64 {
-        u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
-    };
+    let real_probes = c.real_probes;
     let mut rows = Vec::with_capacity(specs.len());
     let mut first_diff: Option<Value> = None;
     let mut any_no_answer = false;
+    let mut any_not_compared = false;
     for spec in specs {
-        let rem = remaining(s.now());
+        let rem = probe_remaining_ms(deadline, s.now());
         if rem == 0 {
             any_no_answer = true;
             rows.push(json!({
@@ -6979,7 +7234,7 @@ fn run_probes(
             continue;
         }
         let ms = spec.timeout_ms.min(rem);
-        let ie = match run_one_probe(s, installed, spec, &spec.installed_env, ms) {
+        let ie = match run_one_probe(s, real_probes, installed, spec, &spec.installed_env, ms) {
             ProbeOutcome::NoAnswer(code, why) => {
                 any_no_answer = true;
                 rows.push(json!({
@@ -6992,6 +7247,7 @@ fn run_probes(
                 continue;
             }
             ProbeOutcome::Fail(code, _) => {
+                any_not_compared = true;
                 rows.push(json!({
                     "name": spec.name,
                     "result": "no_difference",
@@ -7003,7 +7259,7 @@ fn run_probes(
             }
             ProbeOutcome::Pass(code) => code,
         };
-        let rem = remaining(s.now());
+        let rem = probe_remaining_ms(deadline, s.now());
         if rem == 0 {
             any_no_answer = true;
             rows.push(json!({
@@ -7016,7 +7272,7 @@ fn run_probes(
             continue;
         }
         let ms = spec.timeout_ms.min(rem);
-        match run_one_probe(s, staged, spec, &spec.staged_env, ms) {
+        match run_one_probe(s, real_probes, staged, spec, &spec.staged_env, ms) {
             ProbeOutcome::Pass(se) => {
                 rows.push(json!({
                     "name": spec.name,
@@ -7037,7 +7293,7 @@ fn run_probes(
                 }));
             }
             ProbeOutcome::Fail(se1, _) => {
-                let rem = remaining(s.now());
+                let rem = probe_remaining_ms(deadline, s.now());
                 if rem == 0 {
                     any_no_answer = true;
                     rows.push(json!({
@@ -7050,7 +7306,7 @@ fn run_probes(
                     continue;
                 }
                 let ms = spec.timeout_ms.min(rem);
-                match run_one_probe(s, staged, spec, &spec.staged_env, ms) {
+                match run_one_probe(s, real_probes, staged, spec, &spec.staged_env, ms) {
                     ProbeOutcome::Pass(se2) => {
                         rows.push(json!({
                             "name": spec.name,
@@ -7094,6 +7350,8 @@ fn run_probes(
         "differs"
     } else if any_no_answer {
         "no_answer"
+    } else if any_not_compared {
+        "not_compared"
     } else {
         "ok"
     };
@@ -7121,33 +7379,54 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
         record_not_probed(s, c, "source_build");
         return false;
     };
+    let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
     let installed = format!("{}/ap", c.dir);
-    let tip_policy_text = release::policy_text(s, c, tip);
-    let Ok(scratch) = ProbeScratch::new(tip_policy_text.as_deref()) else {
-        c.rec["probes"] = json!({
-            "mode": probes_mode(s),
-            "result": "no_answer",
-            "why": "scratch_failed",
-            "bypassed": false,
-            "difference": null,
-            "probes": [],
-        });
+    let rem = probe_remaining_ms(deadline, s.now());
+    if rem == 0 {
+        record_probe_no_answer(s, c, "budget_exhausted");
         return false;
+    }
+    let policy_spec = format!("{tip}:{}", crate::policy::POLICY_SOURCE);
+    let tip_policy_text = match s.call(
+        "git",
+        &args(&["-C", &c.clone, "show", &policy_spec]),
+        &Value::Null,
+        PROBE_GIT_MS.min(rem),
+    ) {
+        Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
+        Err(f) if f.detail["cause"] == "timeout" => {
+            record_probe_no_answer(s, c, "policy_timeout");
+            return false;
+        }
+        Err(_) | Ok(_) => {
+            record_probe_no_answer(s, c, "policy_read_failed");
+            return false;
+        }
+    };
+    let rem = probe_remaining_ms(deadline, s.now());
+    let scratch = match ProbeScratch::new(Some(&tip_policy_text), rem) {
+        Ok(sc) => sc,
+        Err(why) => {
+            record_probe_no_answer(s, c, why);
+            return false;
+        }
     };
     let repo = scratch.repo.to_string_lossy().into_owned();
-    let mut staged_base_env: Vec<(&str, &str)> = vec![];
-    let mut staged_check_env: Vec<(&str, &str)> = vec![
-        ("AP_CHECKS_LOG", &scratch.checks_log),
-        ("HOST_CARGO_LOCK", &scratch.build_lock),
+    let installed_base_env: Vec<(&str, &str)> = vec![
+        ("ONT_FN_READ_ONLY", "1"),
+        ("TMPDIR", scratch.dir_s.as_str()),
+        ("AP_DOOR", ""),
+        ("AP_DOOR_SERVICE", ""),
     ];
+    let mut staged_base_env = installed_base_env.clone();
+    let mut installed_check_env = installed_base_env.clone();
+    installed_check_env.push(("AP_CHECKS_LOG", scratch.checks_log.as_str()));
+    installed_check_env.push(("HOST_CARGO_LOCK", scratch.build_lock.as_str()));
+    let mut staged_check_env = installed_check_env.clone();
     if let Some(p) = scratch.tip_policy.as_deref() {
         staged_base_env.push(("AP_POLICY_FILE", p));
         staged_check_env.push(("AP_POLICY_FILE", p));
     }
-    let installed_check_env = vec![
-        ("AP_CHECKS_LOG", scratch.checks_log.as_str()),
-        ("HOST_CARGO_LOCK", scratch.build_lock.as_str()),
-    ];
     let specs = vec![
         ProbeSpec {
             name: "status",
@@ -7156,7 +7435,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             want_word: Some(PROBE_STATUS_WORD),
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
-            installed_env: vec![],
+            installed_env: installed_base_env.clone(),
             staged_env: staged_base_env.clone(),
         },
         ProbeSpec {
@@ -7166,7 +7445,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             want_word: None,
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
-            installed_env: vec![],
+            installed_env: installed_base_env,
             staged_env: staged_base_env,
         },
         ProbeSpec {
@@ -7180,7 +7459,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             staged_env: staged_check_env,
         },
     ];
-    run_probes(s, c, &installed, &staged, &specs)
+    run_probes(s, c, &installed, &staged, &specs, deadline)
 }
 
 fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) -> bool {
@@ -7192,10 +7471,22 @@ fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) 
         record_not_probed(s, c, "source_build");
         return false;
     };
+    let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
+    let scratch = match ProbeScratch::dir_only() {
+        Ok(sc) => sc,
+        Err(why) => {
+            record_probe_no_answer(s, c, why);
+            return false;
+        }
+    };
     let installed = format!("{}/ont", c.ont_dir);
-    let ro_env = vec![("ONT_FN_READ_ONLY", "1")];
+    let ro_env = vec![
+        ("ONT_FN_READ_ONLY", "1"),
+        ("TMPDIR", scratch.dir_s.as_str()),
+    ];
     let val_env = vec![
         ("ONT_FN_READ_ONLY", "1"),
+        ("TMPDIR", scratch.dir_s.as_str()),
         ("ONT_AGENT", "ap-deliver"),
         ("ONT_ROLE", "deliver"),
     ];
@@ -7229,7 +7520,7 @@ fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) 
             staged_env: val_env,
         },
     ];
-    run_probes(s, c, &installed, &staged, &specs)
+    run_probes(s, c, &installed, &staged, &specs, deadline)
 }
 fn invalid(field: &str) -> (Value, u8) {
     let mut rec = record();
@@ -7912,6 +8203,10 @@ fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
 /// `invalid_input`, unless an earlier run of the same invocation says more (R84).
 pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
+    execute_inner(s, r, false)
+}
+
+fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u8) {
     let env = s.environment();
     if let Err(field) = check(r) {
         let out = invalid(&field);
@@ -7963,6 +8258,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         attempt_start_wall: None,
         build_seconds: None,
         release: None,
+        real_probes,
         env,
     };
     if r.get("etc").is_some() {
@@ -8180,9 +8476,10 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     } else {
-        execute(
+        execute_inner(
             &mut Host,
             &serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            true,
         )
     };
     let _ = writeln!(std::io::stdout(), "{rec}");
@@ -8285,6 +8582,7 @@ mod pg_ddl_tests {
             attempt_start_wall: None,
             build_seconds: None,
             release: None,
+            real_probes: false,
         }
     }
 
