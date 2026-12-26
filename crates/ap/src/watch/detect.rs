@@ -69,7 +69,12 @@ const PASSING: [&str; 4] = [
     "deliver_ci_pending",
 ];
 /// Delivery's refusals that yield no signal while an `end failed` is kept.
-const AFTER_FAILED: [&str; 3] = ["pair_differs", "suppressed", "held_by_rollback"];
+const AFTER_FAILED: [&str; 4] = [
+    "pair_differs",
+    "suppressed",
+    "held_by_rollback",
+    "held_by_window",
+];
 const MS: u64 = 10_000;
 
 /// The standard output of one call that ran and succeeded, as text; else the cause.
@@ -215,19 +220,27 @@ pub(crate) fn delivery(
                 r.unknown.push("end".into());
             }
         } else if known == Some(None) || !AFTER_FAILED.contains(&code.as_str()) {
-            let what = format!("the last delivery ended {end} with {code}");
-            // A release that is another than GitHub or its manifest says (`specs/ap/deliver.md` R88).
-            let urgent = code == "release_differs";
-            r.signals.push(Signal::new(
-                format!("end {end} {code}"),
-                if urgent {
-                    Severity::Urgent
-                } else {
-                    Severity::Act
-                },
-                &what,
-                evidence,
-            ));
+            let held_ok = end == "refused"
+                && code == "held_by_window"
+                && last["detail"]["until_at"]
+                    .as_str()
+                    .and_then(epoch)
+                    .is_some_and(|until| until <= now.saturating_add(24 * 60 * 60));
+            if !held_ok {
+                let what = format!("the last delivery ended {end} with {code}");
+                // A release that is another than GitHub or its manifest says (`specs/ap/deliver.md` R88).
+                let urgent = code == "release_differs";
+                r.signals.push(Signal::new(
+                    format!("end {end} {code}"),
+                    if urgent {
+                        Severity::Urgent
+                    } else {
+                        Severity::Act
+                    },
+                    &what,
+                    evidence,
+                ));
+            }
         }
     }
     match last["checkouts"].as_array() {

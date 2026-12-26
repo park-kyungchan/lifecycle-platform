@@ -425,6 +425,12 @@ struct W {
     real_probe_path: Option<String>,
     /// Optional real built `ap` binary path substituted for both installed and staged probes.
     real_ap_bin: Option<String>,
+    /// Active suppression rows answered by `ont fn sql_active_suppressions` (R92).
+    window_rows: Vec<Value>,
+    /// Optional queued answers for `ont fn sql_active_suppressions` (consumed before `window_rows`).
+    window_replies: std::collections::VecDeque<Answer>,
+    /// Parameters sent to `ont fn sql_active_suppressions` (R92).
+    window_calls: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -649,6 +655,9 @@ impl W {
             real_ap_probes: false,
             real_probe_path: None,
             real_ap_bin: None,
+            window_rows: vec![],
+            window_replies: std::collections::VecDeque::new(),
+            window_calls: vec![],
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1637,6 +1646,23 @@ impl W {
                 )
             }
             "fn" => {
+                if a.get(1).map(String::as_str) == Some("sql_active_suppressions") {
+                    assert_eq!(a, args(&["fn", "sql_active_suppressions"]));
+                    self.window_calls.push(body["parameters"].clone());
+                    if let Some(reply) = self.window_replies.pop_front() {
+                        return reply;
+                    }
+                    return Self::reply(
+                        0,
+                        &json!({
+                            "function": "sql_active_suppressions",
+                            "domain": "work",
+                            "answer": self.window_rows,
+                            "elapsed_ms": 1
+                        })
+                        .to_string(),
+                    );
+                }
                 assert_eq!(a, args(&["fn", "sql_check_host"]));
                 let host = body["parameters"]["host"].as_str().unwrap_or("");
                 match self.host_holds.get(host) {
@@ -13903,4 +13929,352 @@ fn r90_probe_timeout_kills_process_group() {
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!alive, "grandchild pid {pid} survived probe timeout");
+}
+
+// ---- R92, R93, R94: host delivery window --------------------------------------------------------
+
+fn window_row(key: &str, target: &str, until_at: &str) -> Value {
+    json!({
+        "key": key,
+        "scope": "host",
+        "target": target,
+        "starts_at": "2026-12-26T23:00:00Z",
+        "until_at": until_at,
+        "reason": "lesson",
+        "finishing": false,
+        "created_by": "lead"
+    })
+}
+
+fn window_answer(rows: Value) -> Answer {
+    W::reply(
+        0,
+        &json!({
+            "function": "sql_active_suppressions",
+            "domain": "work",
+            "answer": rows,
+            "elapsed_ms": 1
+        })
+        .to_string(),
+    )
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_no_window_asks_host_scope_and_installs() {
+    let mut w = W::new();
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        w.window_calls,
+        vec![json!({"scope": "host"}), json!({"scope": "host"})]
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_with_new_tip_refuses_before_fetch() {
+    let mut w = W::new();
+    w.window_rows = vec![window_row("sup-1", "host", "2026-12-27T12:00:00Z")];
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(
+        v["detail"],
+        json!({"suppression": "sup-1", "until_at": "2026-12-27T12:00:00Z"})
+    );
+    assert_eq!(w.git_words("fetch"), 0);
+    assert!(w.applies("start_install").is_empty());
+    assert_eq!(w.last().as_ref(), Some(&v));
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_with_other_target_refuses() {
+    let mut w = W::new();
+    w.window_rows = vec![window_row(
+        "sup-other",
+        "ap-deliver",
+        "2026-12-27T14:00:00Z",
+    )];
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(
+        v["detail"],
+        json!({"suppression": "sup-other", "until_at": "2026-12-27T14:00:00Z"})
+    );
+    assert_eq!(w.git_words("fetch"), 0);
+    assert!(w.applies("start_install").is_empty());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_with_tip_installed_refuses_without_post_steps() {
+    let mut w = W::new();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.own_etc = true;
+    w.pc = Some(pc_target(&w));
+    w.unit([2], "a.timer", "[Timer]\n");
+    w.window_rows = vec![window_row("sup-cur", "host", "2026-12-27T12:00:00Z")];
+    let mut req = w.timer();
+    req["checkouts"] = json!([w.co_path("a")]);
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(w.git_words("fetch"), 0);
+    assert!(w.systemctl().is_empty());
+    assert_eq!(v["units"], Value::Null);
+    assert_eq!(v["etc"], Value::Null);
+    assert_eq!(v["checkouts"], Value::Null);
+    assert_eq!(v["pc"], Value::Null);
+    assert!(
+        !w.calls
+            .iter()
+            .any(|(p, _, _)| p == "tailscale" || p.ends_with("install-etc.sh"))
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_appearing_before_marker_with_higher_schema_refuses() {
+    let mut w = W::at_pin();
+    w.tip_schema = 9;
+    w.migrate_mode = Some("100755");
+    w.window_replies.push_back(window_answer(json!([])));
+    w.window_replies.push_back(window_answer(json!([window_row(
+        "sup-late",
+        "host",
+        "2026-12-27T12:00:00Z"
+    )])));
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(
+        v["detail"],
+        json!({"suppression": "sup-late", "until_at": "2026-12-27T12:00:00Z"})
+    );
+    assert!(!w.marker_present());
+    assert_eq!(v["roles"], Value::Null);
+    assert_eq!(v["schema"], Value::Null);
+    assert!(
+        !w.calls
+            .iter()
+            .any(|(p, a, _)| p == "ont" && a.first().map(String::as_str) == Some("schema"))
+    );
+    assert!(w.applies("start_install").is_empty());
+    assert!(w.launched().is_empty());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_appearing_before_marker_on_owed_migration_refuses() {
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.schema = 9;
+    w.tip_schema = 9;
+    w.migrate_mode = Some("100755");
+    w.set_marker(8, 9);
+    w.window_replies.push_back(window_answer(json!([])));
+    w.window_replies.push_back(window_answer(json!([window_row(
+        "sup-mig",
+        "host",
+        "2026-12-27T12:00:00Z"
+    )])));
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(w.marker(), Some(json!({"from": 8, "to": 9})));
+    assert!(w.launched().is_empty());
+    assert_eq!(v["schema"], Value::Null);
+}
+
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_same_invocation_after_engine_install_bypasses_window_other_held() {
+    let mut w = W::engine_tree();
+    w.invocation = Some("inv-eng-1".into());
+    let req = w.timer();
+    let (v1, exit1) = w.run_with(&req);
+    assert_eq!((end(&v1), exit1), (("installed", ""), 0), "{v1}");
+    assert_eq!(v1["target"], ENGINE);
+    // Second run of the same invocation installs the pair even with a window active.
+    w.window_calls.clear();
+    w.window_rows = vec![window_row("sup-eng", "host", "2026-12-27T12:00:00Z")];
+    let (v2, exit2) = w.run_with(&req);
+    assert_eq!((end(&v2), exit2), (("installed", ""), 0), "{v2}");
+    assert_eq!(v2["target"], TARGET);
+    assert!(w.window_calls.is_empty(), "{:?}", w.window_calls);
+
+    // Another invocation sees the window and is held.
+    let mut w2 = W::engine_tree();
+    w2.invocation = Some("inv-eng-a".into());
+    let req_a = w2.timer();
+    let (va, exita) = w2.run_with(&req_a);
+    assert_eq!((end(&va), exita), (("installed", ""), 0), "{va}");
+    assert_eq!(va["target"], ENGINE);
+    w2.invocation = Some("inv-eng-b".into());
+    w2.window_calls.clear();
+    w2.window_rows = vec![window_row("sup-eng", "host", "2026-12-27T12:00:00Z")];
+    let req_b = w2.timer();
+    let (vb, exitb) = w2.run_with(&req_b);
+    assert_eq!(
+        (end(&vb), exitb),
+        (("refused", "held_by_window"), 2),
+        "{vb}"
+    );
+    assert_eq!(
+        vb["detail"],
+        json!({"suppression": "sup-eng", "until_at": "2026-12-27T12:00:00Z"})
+    );
+    assert_eq!(w2.last().as_ref(), Some(&vb));
+    assert_eq!(w2.launched(), ["ont"]);
+    assert_eq!(w2.window_calls, vec![json!({"scope": "host"})]);
+}
+
+// spec: specs/ap/deliver.md#R94
+#[test]
+fn r94_held_second_run_keeps_first_installed_last_json() {
+    let mut w = W::new();
+    w.invocation = Some("inv-keep-1".into());
+    let req = w.timer();
+    let (v1, exit1) = w.run_with(&req);
+    assert_eq!((end(&v1), exit1), (("installed", ""), 0), "{v1}");
+    assert_eq!(w.last().as_ref(), Some(&v1));
+
+    w.window_rows = vec![window_row("sup-after", "host", "2026-12-27T12:00:00Z")];
+    let (v2, exit2) = w.run_with(&req);
+    assert_eq!(
+        (end(&v2), exit2),
+        (("refused", "held_by_window"), 2),
+        "{v2}"
+    );
+    assert_eq!(w.last().as_ref(), Some(&v1));
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_two_window_rows_detail_names_latest_until_at() {
+    let mut w = W::new();
+    // Later row placed first so taking the last element would fail.
+    w.window_rows = vec![
+        window_row("sup-later", "host", "2026-12-27T18:00:00Z"),
+        window_row("sup-earlier", "host", "2026-12-27T10:00:00Z"),
+    ];
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "held_by_window");
+    assert_eq!(
+        v["detail"],
+        json!({"suppression": "sup-later", "until_at": "2026-12-27T18:00:00Z"})
+    );
+}
+
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_lead_install_and_rollback_pass_without_asking_window() {
+    let mut w = W::new();
+    w.window_rows = vec![window_row("sup-lead", "host", "2026-12-27T12:00:00Z")];
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert!(w.window_calls.is_empty(), "{:?}", w.window_calls);
+
+    let mut wr = W::new();
+    installed_by_a(&mut wr);
+    wr.window_rows = vec![window_row("sup-rb", "host", "2026-12-27T12:00:00Z")];
+    let (vr, exitr) = rolls(&mut wr);
+    assert_eq!((end(&vr), exitr), (("installed", ""), 0), "{vr}");
+    assert!(wr.window_calls.is_empty(), "{:?}", wr.window_calls);
+}
+
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_dead_attempt_repaired_before_window_check() {
+    let mut w = W::new();
+    let id = dead_forward(&mut w, None, None);
+    w.window_rows = vec![window_row("sup-dead", "host", "2026-12-27T12:00:00Z")];
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("refused", "held_by_window"), 2), "{v}");
+    assert_eq!(w.launched(), ["ap", "content"]);
+    assert_eq!(v["closed"], json!({"install": id, "outcome": "installed"}));
+    assert_eq!(w.git_words("fetch"), 0);
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_window_unreadable_answers_refuse_store_unreadable() {
+    let cases: Vec<(&str, Answer)> = vec![
+        (
+            "refused",
+            W::ok(json!({"status": "refused", "code": "not_granted"})),
+        ),
+        (
+            "timeout",
+            Err(Failure {
+                code: "timeout",
+                field: "ont".into(),
+                detail: Value::Null,
+            }),
+        ),
+        ("not_json", W::reply(0, "not json")),
+        (
+            "continuation",
+            W::reply(
+                0,
+                &json!({
+                    "function": "sql_active_suppressions",
+                    "domain": "work",
+                    "answer": [],
+                    "continuation": "next-page",
+                    "elapsed_ms": 1
+                })
+                .to_string(),
+            ),
+        ),
+        (
+            "truncated",
+            W::reply(
+                0,
+                &json!({
+                    "function": "sql_active_suppressions",
+                    "domain": "work",
+                    "answer": [],
+                    "truncated": true,
+                    "elapsed_ms": 1
+                })
+                .to_string(),
+            ),
+        ),
+    ];
+    for (name, reply) in cases {
+        let mut w = W::new();
+        w.window_replies.push_back(reply);
+        let req = w.timer();
+        let (v, exit) = w.run_with(&req);
+        refused(&w, &v, exit, "store_unreadable");
+        assert_eq!(v["detail"], json!({"store": null}), "{name}: {v}");
+        assert_eq!(w.git_words("fetch"), 0, "{name}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R94
+#[test]
+fn r94_pass_line_for_held_by_window_is_skipped() {
+    const CASE: &str = "AP_TEST_R94_HELD";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::new();
+        w.invocation = Some("inv-held-123".into());
+        w.window_rows = vec![window_row("sup-pass", "host", "2026-12-27T12:00:00Z")];
+        let req = w.timer();
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (2, ("refused", "held_by_window")), "{v}");
+        return;
+    }
+    let err = run_pass_case("r94_pass_line_for_held_by_window_is_skipped", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-held-123", "{p}");
+    let m = pass_member(&p, "deliver");
+    assert_eq!(m["member_result"], "skipped", "{p}");
+    assert_eq!(m["reason_code"], "held_by_window", "{p}");
 }

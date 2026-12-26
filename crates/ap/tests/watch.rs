@@ -12309,3 +12309,106 @@ fn r60_restricted_effect_never_reaches_summary_or_evidence() {
     );
     assert!(unscoped_evidence.contains("ont get"), "{unscoped_evidence}");
 }
+
+// ---- R61: delivery window -----------------------------------------------------------------------
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_under_24h_is_silent() {
+    let mut f = F::quiet();
+    let until = ap::watch::utc(f.wall.get() + 5 * 3600);
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"], d["detail"]) = (
+        json!("refused"),
+        json!("held_by_window"),
+        json!({"suppression": "sup-5h", "until_at": until}),
+    );
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    assert_eq!(v["detectors"]["delivery"]["signals"], 0, "{v}");
+    assert!(f.state()["delivery"]["refusal"].is_null(), "{}", f.state());
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_over_24h_is_act_at_once() {
+    let mut f = F::quiet();
+    let until = ap::watch::utc(f.wall.get() + 25 * 3600);
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"], d["detail"]) = (
+        json!("refused"),
+        json!("held_by_window"),
+        json!({"suppression": "sup-25h", "until_at": until}),
+    );
+    let v = f.pass();
+    let key = k("delivery", "end refused held_by_window");
+    assert_eq!(v["opened"], json!([key]), "{v}");
+    assert_eq!(f.finding(&key)["severity"], "act");
+    assert!(f.state()["delivery"]["refusal"].is_null(), "{}", f.state());
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_missing_or_bad_until_at_is_act_at_once() {
+    for detail in [
+        Value::Null,
+        json!({"suppression": "sup-missing"}),
+        json!({"suppression": "sup-bad", "until_at": "not-a-time"}),
+    ] {
+        let mut f = F::quiet();
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"], d["detail"]) =
+            (json!("refused"), json!("held_by_window"), detail.clone());
+        let v = f.pass();
+        let key = k("delivery", "end refused held_by_window");
+        assert_eq!(v["opened"], json!([key]), "{detail}: {v}");
+        assert_eq!(f.finding(&key)["severity"], "act", "{detail}");
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_keeps_end_failed_urgent_and_stale_works() {
+    let mut f = F::quiet();
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"]) = (json!("failed"), json!("migrate_failed"));
+    let kf = k("delivery", "end failed migrate_failed");
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([kf]));
+    assert_eq!(f.finding(&kf)["severity"], "urgent");
+
+    // Held within 24h while `end failed` is kept: no extra signal, urgent stays.
+    let until = ap::watch::utc(f.wall.get() + 5 * 3600);
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"], d["detail"]) = (
+        json!("refused"),
+        json!("held_by_window"),
+        json!({"suppression": "sup-kept", "until_at": until}),
+    );
+    f.reset();
+    f.at(5);
+    let v = f.pass();
+    assert!(f.actions().is_empty(), "{v}");
+    assert_eq!(f.finding(&kf)["state"], "open");
+    assert_eq!(f.finding(&kf)["severity"], "urgent");
+    assert_eq!(v["detectors"]["delivery"]["signals"], 1);
+
+    // Held over 24h while `end failed` is kept: `held_by_window` is in AFTER_FAILED, urgent stays.
+    let until_long = ap::watch::utc(f.wall.get() + 25 * 3600);
+    f.deliver.as_mut().unwrap()["detail"] =
+        json!({"suppression": "sup-kept-long", "until_at": until_long});
+    f.reset();
+    f.at(10);
+    let v = f.pass();
+    assert!(f.actions().is_empty(), "{v}");
+    assert_eq!(f.finding(&kf)["state"], "open");
+    assert_eq!(v["detectors"]["delivery"]["signals"], 1);
+
+    // `stale` still fires when a held `last.json` is older than 30 minutes.
+    f.deliver_age = 31 * 60;
+    f.reset();
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("delivery", "stale")]), "{v}");
+    assert_eq!(f.finding(&kf)["state"], "open");
+}

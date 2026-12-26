@@ -2282,6 +2282,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     if c.r.get("rollback").is_some() {
         return rollback(s, c, &target);
     }
+    window(s, c)?;
     // 3. The clone at the fetched tip.
     let url = c.r["url"].as_str().unwrap_or_default();
     let refspec = "+refs/heads/main:refs/remotes/origin/main";
@@ -2312,6 +2313,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
                 }
                 room(s, c)?;
                 judged(s, c, &tip)?;
+                window(s, c)?;
                 marker(s, c, &tip)?;
             }
             c.scripts_at = Some((tip.clone(), tip.clone()));
@@ -2397,6 +2399,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     release::take(s, c, &tip, &pin)?;
     room(s, c)?;
     judged(s, c, &tip)?;
+    window(s, c)?;
     marker(s, c, &tip)?;
     if engine_moves {
         // The review that accepts T accepts its engine (R67); the pair stays at `from` until the next call.
@@ -3508,6 +3511,64 @@ fn migrate(s: &mut impl System, c: &mut Call, from: u64, to: u64) -> bool {
     let ok = ran.exit == Some(0) && std::fs::remove_file(format!("{}/{MARKER}", c.state)).is_ok();
     c.rec["schema"]["migrate"] = json!(if ok { "ok" } else { "failed" });
     ok
+}
+/// Delivery window (`specs/ap/deliver.md` R92, R93): a timer call installs nothing while the store
+/// holds an active `suppression` row of scope `host`, except the second run of a systemd invocation
+/// whose first run installed the engine. A Lead's request (with `by`) does not ask.
+fn window(s: &mut impl System, c: &Call) -> Step<()> {
+    if c.r.get("by").is_some() {
+        return Ok(());
+    }
+    if c.by.as_str().is_some_and(|b| b.starts_with("timer:")) {
+        let last = format!("{}/last.json", c.state);
+        if let Some(earlier) = std::fs::read(&last)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            && earlier["by"] == c.by
+            && earlier["target"] == ENGINE
+            && earlier["end"] == "installed"
+        {
+            return Ok(());
+        }
+    }
+    let body = json!({ "parameters": { "scope": "host" } });
+    let reply = ont(s, c.r, &["fn", "sql_active_suppressions"], &body)
+        .map_err(|_| store_unreadable(Value::Null))?;
+    let v: Value =
+        serde_json::from_slice(&reply.bytes).map_err(|_| store_unreadable(Value::Null))?;
+    if !reply.success
+        || refused(&v)
+        || v["function"] != "sql_active_suppressions"
+        || !v["continuation"].is_null()
+        || v["truncated"] == true
+        || v["has_more"] == true
+    {
+        return Err(store_unreadable(Value::Null));
+    }
+    let rows = v["answer"]
+        .as_array()
+        .ok_or_else(|| store_unreadable(Value::Null))?;
+    let mut latest: Option<(&str, &str)> = None;
+    for row in rows {
+        let key = row["key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| store_unreadable(Value::Null))?;
+        let until = row["until_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| store_unreadable(Value::Null))?;
+        if latest.is_none_or(|(k, u)| (until, key) > (u, k)) {
+            latest = Some((key, until));
+        }
+    }
+    if let Some((key, until)) = latest {
+        return Err(No(
+            "held_by_window",
+            json!({ "suppression": key, "until_at": until }),
+        ));
+    }
+    Ok(())
 }
 /// Acting on the marker (README "The engine and the schema"); no marker, nothing to do.
 fn marker(s: &mut impl System, c: &mut Call, tip: &str) -> Step<()> {
@@ -7711,7 +7772,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         )
     } else if matches!(end, "installed" | "current" | "ddl_activated") {
         ("ok", end.to_owned(), String::new())
-    } else if end == "refused" && matches!(code, "busy" | "attempt_exists") {
+    } else if end == "refused" && matches!(code, "busy" | "attempt_exists" | "held_by_window") {
         ("skipped", code.to_owned(), String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
@@ -8171,9 +8232,10 @@ fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
     let etc_failed = rec["etc"]["result"]
         .as_str()
         .is_some_and(|r| !["same", "installed"].contains(&r));
-    let nothing_to_do = rec["end"] == "current"
+    let nothing_to_do = (rec["end"] == "current"
         && !etc_failed
-        && rec["merges"]["failed"].as_u64().unwrap_or(0) == 0;
+        && rec["merges"]["failed"].as_u64().unwrap_or(0) == 0)
+        || (rec["end"] == "refused" && rec["code"] == "held_by_window");
     let installed = ["installed", "ddl_activated"].contains(&earlier["end"].as_str().unwrap_or(""));
     rec["by"].as_str().is_some_and(|b| b.starts_with("timer:"))
         && earlier["by"] == rec["by"]
