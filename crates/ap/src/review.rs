@@ -101,9 +101,11 @@ pub(crate) fn field<'a>(o: &'a Value, k: &str) -> &'a Value {
     &o["head"]["fields"][k]["value"]
 }
 /// Every object of one search, over its pages; the answer must be `ok` and qualified. On the
-/// engine a filter on an optional property answers `qualified: false` as soon as one scanned
-/// object lacks it, so `all` names only properties every object of the type has. The second value
-/// is the last answer, whose `schema` names the installed schema's version.
+/// SQL store core (`engine/specs/ont/read-sql.md` R11), an absent `required: false` property of
+/// an Ontology-owned type is null and does not make `qualified` false; `missing` and other
+/// non-value kinds, an absent required property, and every property of a source-owned type stay
+/// unknown unless the filter's three-valued verdict is false. The second value is the last
+/// answer, whose `schema` names the installed schema's version.
 pub(crate) fn objects(
     s: &mut impl System,
     r: &Value,
@@ -1076,6 +1078,11 @@ fn resolve_unit_by_branch(
 
 /// Total wall-clock bound for looking up `author_run` on `ap review start`.
 const AUTHOR_RUN_SEARCH_MS: u64 = 5_000;
+/// Bound of `crate::host::ont`, used by `apply` and the single recovery read on
+/// `request_id_reused`.
+const APPLY_ONT_MS: u64 = 30_000;
+/// Only runs that started within the last 14 days are candidates for `author_run`.
+const AUTHOR_RUN_MAX_AGE_SECS: u64 = 14 * 86_400;
 
 struct AuthorRunSearch {
     found: Option<String>,
@@ -1136,26 +1143,69 @@ fn head_fields(v: &Value, object: &Value) -> Option<serde_json::Map<String, Valu
     only["fields"].as_object().cloned()
 }
 
-/// Resolves `author_run` for `ap review start` on a pull request:
+/// Reads the derived review object for `request_id` within `ms` milliseconds.
+/// Returns `Ok(Some(author_run))` when the review exists, `Ok(None)` when the store answers
+/// `unavailable`, or `Err("timeout" | "refused")` on timeout, refusal, or unreadable reply.
+fn read_derived_review(
+    s: &mut impl System,
+    r: &Value,
+    request_id: &str,
+    ms: u64,
+) -> Result<Option<Option<Value>>, &'static str> {
+    let agent = effective_agent(s, r);
+    let key = derived_review_key("lead", &agent, request_id);
+    let review_obj = crate::host::id("review", &key);
+    let v = match crate::host::ont_within(s, r, &["get"], &json!({"id": review_obj}), ms) {
+        Err(f) if f.code == "process_failed" && f.detail["cause"] == "timeout" => {
+            return Err("timeout");
+        }
+        Err(_) => return Err("refused"),
+        Ok(reply) => {
+            let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes) else {
+                return Err("refused");
+            };
+            if v["status"] == "refused" && v["code"] == "unavailable" {
+                return Ok(None);
+            }
+            if !reply.success || v["status"] != "ok" {
+                return Err("refused");
+            }
+            v
+        }
+    };
+    let Some(obj_fields) = head_fields(&v, &review_obj) else {
+        return Err("refused");
+    };
+    let existing = obj_fields
+        .get("author_run")
+        .filter(|f| f["kind"] == "value")
+        .map(|f| &f["value"])
+        .filter(|val| complete_id(val) && val["object_type"] == "run")
+        .cloned();
+    Ok(Some(existing))
+}
+
+/// Resolves `author_run` for `ap review start` on a pull request (`specs/ap/review.md` R20):
 /// 1. Caller-supplied `author_run` wins untouched (`why: "caller"`).
 /// 2. Check the review derived from this call's `request_id`; if it already exists, carry
 ///    the `author_run` it holds (or none) so a retry never differs from the first call
 ///    (`why: "already_started"`).
-/// 3. Search `run` objects with `trace_id == "branch:<repository>#<headRefName>"` (using
-///    `headRefName` from `pr()`, never from the caller), role `implementer` or `fixer`,
-///    `status == "closed"` and `state == "ok"`, choosing the newest by
+/// 3. When `isCrossRepository` is `Some(false)`, search `run` objects with
+///    `trace_id == "branch:<repository>#<headRefName>"` (using `headRefName` from `pr()`,
+///    never from the caller), role `implementer` or `fixer`, `status == "closed"`,
+///    `state == "ok"`, and `started_at` within the last 14 days, choosing the newest by
 ///    `(ended_at, started_at, native_key)`.
 ///
 /// The whole lookup (steps 2 and 3) is bounded to `AUTHOR_RUN_SEARCH_MS` (5 s) and never
-/// refuses or writes anything on a miss, multi-page result, timeout, or store refusal.
-/// Returns `(author_run_id, author_run_search, retry_without_author_run_on_reused)`.
+/// refuses or writes anything on a miss, multi-page result (`why: "too_many"`), timeout, or
+/// store refusal.
 fn resolve_author_run(
     s: &mut impl System,
     r: &Value,
     request_id: &str,
     repository: &str,
     pr_info: &Value,
-) -> (Option<Value>, AuthorRunSearch, bool) {
+) -> (Option<Value>, AuthorRunSearch) {
     if let Some(v) = r.get("author_run").filter(|v| !v.is_null()) {
         let key = v["native_key"]
             .as_str()
@@ -1168,7 +1218,6 @@ fn resolve_author_run(
                 matched: 0,
                 why: Some("caller"),
             },
-            false,
         );
     }
     let deadline = s.now() + std::time::Duration::from_millis(AUTHOR_RUN_SEARCH_MS);
@@ -1180,69 +1229,32 @@ fn resolve_author_run(
                 matched: 0,
                 why: Some(why),
             },
-            false,
         )
     };
     let ms = time_left(s, deadline);
     if ms == 0 {
         return miss("timeout");
     }
-    let agent = effective_agent(s, r);
-    let key = derived_review_key("lead", &agent, request_id);
-    let review_obj = crate::host::id("review", &key);
-    let get_v = match crate::host::ont_within(s, r, &["get"], &json!({"id": review_obj}), ms) {
-        Err(f) if f.code == "process_failed" && f.detail["cause"] == "timeout" => {
-            return miss("timeout");
+    match read_derived_review(s, r, request_id, ms) {
+        Ok(_) | Err(_) if s.now() >= deadline => return miss("timeout"),
+        Err(why) => return miss(why),
+        Ok(Some(existing)) => {
+            let found = existing
+                .as_ref()
+                .and_then(|val| val["native_key"].as_str())
+                .map(str::to_owned);
+            return (
+                existing,
+                AuthorRunSearch {
+                    found,
+                    matched: 0,
+                    why: Some("already_started"),
+                },
+            );
         }
-        Err(_) => {
-            return miss(if s.now() >= deadline {
-                "timeout"
-            } else {
-                "refused"
-            });
-        }
-        Ok(reply) => {
-            if s.now() >= deadline {
-                return miss("timeout");
-            }
-            let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes) else {
-                return miss("refused");
-            };
-            if v["status"] == "refused" && v["code"] == "unavailable" {
-                None
-            } else if !reply.success || v["status"] != "ok" {
-                return miss("refused");
-            } else {
-                Some(v)
-            }
-        }
-    };
-    if let Some(v) = get_v {
-        let Some(obj_fields) = head_fields(&v, &review_obj) else {
-            return miss("refused");
-        };
-        let existing = obj_fields
-            .get("author_run")
-            .filter(|f| f["kind"] == "value")
-            .map(|f| &f["value"])
-            .filter(|val| complete_id(val) && val["object_type"] == "run")
-            .cloned();
-        let found = existing
-            .as_ref()
-            .and_then(|val| val["native_key"].as_str())
-            .map(str::to_owned);
-        let retry_ok = existing.is_some();
-        return (
-            existing,
-            AuthorRunSearch {
-                found,
-                matched: 0,
-                why: Some("already_started"),
-            },
-            retry_ok,
-        );
+        Ok(None) => {}
     }
-    if pr_info["isCrossRepository"].as_bool() == Some(true) {
+    if pr_info["isCrossRepository"].as_bool() != Some(false) {
         return miss("none");
     }
     let Some(head_branch) = pr_info["headRefName"].as_str().filter(|b| !b.is_empty()) else {
@@ -1289,8 +1301,12 @@ fn resolve_author_run(
         return miss("refused");
     };
     if !v["result"]["continuation"].is_null() {
-        return miss("none");
+        return miss("too_many");
     }
+    let now = s
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let mut matches: Vec<&Value> = objects
         .iter()
         .filter(|o| {
@@ -1300,6 +1316,10 @@ fn resolve_author_run(
                 && matches!(field(o, "role").as_str(), Some("implementer" | "fixer"))
                 && field(o, "status") == "closed"
                 && field(o, "state") == "ok"
+                && field(o, "started_at")
+                    .as_str()
+                    .and_then(crate::run::parse_rfc3339)
+                    .is_some_and(|started| now <= started.saturating_add(AUTHOR_RUN_MAX_AGE_SECS))
         })
         .collect();
     let matched = matches.len();
@@ -1323,7 +1343,6 @@ fn resolve_author_run(
             matched,
             why: None,
         },
-        true,
     )
 }
 
@@ -1399,7 +1418,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
     let mut delegated_cap = None;
     let mut author_run_search: Option<AuthorRunSearch> = None;
-    let mut retry_without_author_run = false;
     if let Some(number) = r.get("pull_request") {
         let repository = text(r, "repository")?;
         require!(number.as_u64().is_some_and(|n| n > 0) => "invalid_input", "pull_request");
@@ -1424,12 +1442,11 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
                 parameters["intent"] = intent_id;
             }
         }
-        let (author_run, search, retry_ok) = resolve_author_run(s, r, &request, repository, &p);
+        let (author_run, search) = resolve_author_run(s, r, &request, repository, &p);
         if let Some(ar) = author_run {
             parameters["author_run"] = ar;
         }
         author_run_search = Some(search);
-        retry_without_author_run = retry_ok;
     } else if let Some(v) = r.get("author_run").filter(|v| !v.is_null()) {
         parameters["author_run"] = v.clone();
     }
@@ -1445,12 +1462,25 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         request.clone(),
         parameters.clone(),
     ) {
-        Err(f) if retry_without_author_run && refused_only(&f, "request_id_reused") => {
-            if let Some(m) = parameters.as_object_mut() {
+        Err(f)
+            if author_run_search
+                .as_ref()
+                .is_some_and(|search| search.why != Some("caller"))
+                && refused_only(&f, "request_id_reused") =>
+        {
+            let Ok(Some(existing)) = read_derived_review(s, r, &request, APPLY_ONT_MS) else {
+                return Err(f);
+            };
+            if let Some(ar) = &existing {
+                parameters["author_run"] = ar.clone();
+            } else if let Some(m) = parameters.as_object_mut() {
                 m.remove("author_run");
             }
             if let Some(search) = author_run_search.as_mut() {
-                search.found = None;
+                search.found = existing
+                    .as_ref()
+                    .and_then(|val| val["native_key"].as_str())
+                    .map(str::to_owned);
                 search.why = Some("reused");
             }
             apply(s, r, "start_unit_review", request, parameters)?
