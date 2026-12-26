@@ -900,7 +900,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     let answer = check(&fake, None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // The two regrouped repositories by their new names and the corpus, their clones and their stage tokens; no absorbed one.
+    // The two regrouped repositories by their new names, the corpus and studio, their clones and their stage tokens; no absorbed one.
     let clones: Vec<(&str, &Value)> = p["repositories"]
         .as_object()
         .unwrap()
@@ -921,6 +921,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
             (
                 "park-kyungchan/lifecycle-platform",
                 &json!("/root/workspace/platforms/lifecycle-platform")
+            ),
+            (
+                "park-kyungchan/studio",
+                &json!("/root/workspace/platforms/studio")
             )
         ]
     );
@@ -956,7 +960,8 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
         json!({
             "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
             "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
-            "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus"
+            "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus",
+            "park-kyungchan/studio": "/etc/agent-platform/credentials/stage-token-studio"
         })
     );
     let named = json!([&p["repositories"], &p["units"]["github"]["stage_tokens"]]).to_string();

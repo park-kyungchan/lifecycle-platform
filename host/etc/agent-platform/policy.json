@@ -104,6 +104,9 @@
           ]
         }
       ]
+    },
+    "park-kyungchan/studio": {
+      "clone": "/root/workspace/platforms/studio"
     }
   },
   "reviews": {
@@ -162,7 +165,8 @@
       "stage_tokens": {
         "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
         "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
-        "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus"
+        "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus",
+        "park-kyungchan/studio": "/etc/agent-platform/credentials/stage-token-studio"
       }
     },
     "approval": {
