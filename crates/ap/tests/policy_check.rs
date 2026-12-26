@@ -3324,6 +3324,7 @@ fn reviews_same_family_pairs_validation() {
     // Model matching `models.never` as `opus` directly is also refused.
     {
         let mut p = repo.clone();
+        p.as_object_mut().unwrap().remove("front_end");
         p["models"]["never"]
             .as_array_mut()
             .unwrap()
@@ -3496,4 +3497,127 @@ fn hosts_pc_windows_of_each_form() {
             "hosts.pc.windows.min_free_mb",
         );
     }
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn front_end_is_read_by_its_form() {
+    let default_paths = json!([
+        "**/*.css",
+        "**/*.html",
+        "**/*.svg",
+        "**/*.glb",
+        "**/*.gltf",
+        "**/res/layout*/**",
+        "**/res/drawable*/**",
+        "**/res/values*/**",
+        "**/res/mipmap*/**"
+    ]);
+    let plain = check(&Fake::json(&host()), None).unwrap();
+    let mut p = host();
+    p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus"));
+    p["front_end"] = json!({"writers": ["opus"], "paths": default_paths});
+    let with = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(with["readers"], plain["readers"]);
+    assert_eq!(with["status"], "ok");
+    let parsed = ap::policy::front_end(&p).unwrap().unwrap();
+    assert_eq!(parsed.writers, vec!["opus"]);
+    assert_eq!(parsed.paths.len(), 9);
+    // Absent member passes as None.
+    assert!(ap::policy::front_end(&host()).unwrap().is_none());
+    // Refusals: reader `models`, code `policy_invalid`, field `policy`, detail starting `front_end`.
+    let begins = |v: Value| {
+        let mut bad_p = host();
+        bad_p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus"));
+        bad_p["front_end"] = v;
+        let Refusal { reader, failure } = check(&Fake::json(&bad_p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code, failure.field.as_str()),
+            (Some("models"), "policy_invalid", "policy")
+        );
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("front_end"),
+            "{}",
+            failure.detail
+        );
+    };
+    for bad in [
+        json!(null),
+        json!([]),
+        json!("opus"),
+        json!({}),
+        json!({"writers": ["opus"]}),
+        json!({"paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": ["**/*.css"], "extra": 1}),
+        json!({"writers": [], "paths": ["**/*.css"]}),
+        json!({"writers": ["a","b","c","d","e","f","g","h","i"], "paths": ["**/*.css"]}),
+        json!({"writers": ["not-in-allowed"], "paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": []}),
+        json!({"writers": ["opus"], "paths": (0..65).map(|i| format!("a/{i}.css")).collect::<Vec<_>>()}),
+        json!({"writers": ["opus"], "paths": ["/abs.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/../b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a//b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/"]}),
+        json!({"writers": ["opus"], "paths": ["a**b.css"]}),
+        json!({"writers": ["opus"], "paths": [""]}),
+    ] {
+        begins(bad);
+    }
+    // A writer matching models.never is refused too.
+    let mut never_p = host();
+    never_p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus-xhigh"));
+    never_p["models"]["never"] = json!(["*-xhigh"]);
+    never_p["front_end"] = json!({"writers": ["opus-xhigh"], "paths": ["**/*.css"]});
+    let err = check(&Fake::json(&never_p), None).unwrap_err();
+    assert_eq!(err.reader, Some("models"));
+    assert_eq!(err.failure.code, "policy_invalid");
+    assert!(
+        err.failure
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with("front_end")
+    );
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn a_star_stays_in_its_segment() {
+    let m = ap::policy::front_end_matches;
+    assert!(!m("*.css", "web/a.css"));
+    assert!(!m("a/*.css", "a/sub/b.css"));
+    assert!(!m("a*b", "a/b"));
+    assert!(m("*.css", "a.css"));
+    assert!(m("**/*.css", "a.css"));
+    assert!(m("**/*.css", "web/a.css"));
+    assert!(m("**/*.css", "web/sub/a.css"));
+    assert!(m("**/res/layout*/**", "res/layout/main.xml"));
+    assert!(m(
+        "**/res/layout*/**",
+        "app/src/main/res/layout-v21/main.xml"
+    ));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/layout"));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/raw/main.xml"));
+    assert!(m("a/**/b.html", "a/b.html"));
+    assert!(m("a/**/b.html", "a/x/y/b.html"));
+    assert!(!m("a/**/b.html", "a/x/c.html"));
+    assert!(m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets/a.js"
+    ));
+    assert!(!m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets"
+    ));
+    assert!(!m("**/*.css", ""));
+    assert!(!m("**/*.css", "/a.css"));
 }

@@ -37,10 +37,107 @@ def matches_guarded(patterns, paths):
             if any(pt.startswith(prefix) and len(pt) > len(prefix) for pt in paths): return True
         elif any(pt == raw for pt in paths): return True
     return False
+FRONT_END_LIST_PATH = "ci/front-end.json"
+def front_end_refusal_line(writers):
+    who = ", ".join(writers)
+    verb = "makes" if len(writers) == 1 else "make"
+    return f"Only {who} {verb} what a person sees. Cut the order: this part to {who}, the rest stays."
+def front_end_glob_ok(pat):
+    if not isinstance(pat, str) or not (1 <= len(pat.encode("utf-8")) <= 200): return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pat): return False
+    if pat.startswith("/") or pat.endswith("/"): return False
+    for seg in pat.split("/"):
+        if not seg or seg in (".", ".."): return False
+        if seg != "**" and "**" in seg: return False
+    return True
+def seg_matches(pat, text):
+    pi = ti = 0; star = None; mark = 0
+    while ti < len(text):
+        if pi < len(pat) and pat[pi] == "*":
+            star = pi; pi += 1; mark = ti
+        elif pi < len(pat) and pat[pi] == text[ti]:
+            pi += 1; ti += 1
+        elif star is not None:
+            pi = star + 1; mark += 1; ti = mark
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+def front_end_matches(pattern, path):
+    if not path or path.startswith("/"): return False
+    ps, ts = pattern.split("/"), path.split("/")
+    n, m = len(ps), len(ts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[n][m] = True
+    for i in range(n - 1, -1, -1):
+        if ps[i] == "**":
+            for j in range(m, -1, -1):
+                dp[i][j] = (j < m) if i == n - 1 else (dp[i + 1][j] or (j < m and dp[i][j + 1]))
+        else:
+            for j in range(m - 1, -1, -1):
+                if seg_matches(ps[i], ts[j]) and dp[i + 1][j + 1]:
+                    dp[i][j] = True
+    return dp[0][0]
+def parse_front_end_policy(pol):
+    if "front_end" not in pol: return None
+    fe = pol["front_end"]
+    if not isinstance(fe, dict) or set(fe.keys()) != {"writers", "paths"}:
+        fail("policy_invalid", "front_end is invalid")
+    writers, paths = fe["writers"], fe["paths"]
+    if not isinstance(writers, list) or not (1 <= len(writers) <= 8) or not all(isinstance(w, str) and valid_model_name(w, False) for w in writers):
+        fail("policy_invalid", "front_end.writers is invalid")
+    models_cfg = pol.get("models")
+    if isinstance(models_cfg, dict) and isinstance(models_cfg.get("allowed"), list):
+        allowed = models_cfg["allowed"]
+        never = models_cfg.get("never") if isinstance(models_cfg.get("never"), list) else []
+        for w in writers:
+            if w not in allowed or any(isinstance(pat, str) and fnmatch.fnmatchcase(w, pat) for pat in never):
+                fail("policy_invalid", "front_end.writers is invalid")
+    if not isinstance(paths, list) or not (1 <= len(paths) <= 64) or not all(front_end_glob_ok(x) for x in paths):
+        fail("policy_invalid", "front_end.paths is invalid")
+    return {"writers": list(writers), "paths": list(paths)}
+def read_front_end_list(git_argv, commits, fallback_paths):
+    found = []
+    for commit in commits:
+        r = run(git_argv + ["ls-tree", "-z", commit, "--", FRONT_END_LIST_PATH])
+        if r.returncode != 0:
+            fail("front_end_list_unread", f"ls-tree failed at {commit}")
+        if not r.stdout:
+            continue
+        raw = r.stdout.rstrip("\0")
+        if "\0" in raw or "\t" not in raw:
+            fail("front_end_list_unread", f"bad ls-tree entry at {commit}")
+        meta, path = raw.split("\t", 1)
+        parts = meta.split(" ")
+        if path != FRONT_END_LIST_PATH or len(parts) != 3 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} is not a regular file at {commit}")
+        cat = run(git_argv + ["cat-file", "blob", parts[2]])
+        if cat.returncode != 0:
+            fail("front_end_list_unread", f"cat-file failed at {commit}")
+        try:
+            obj = json.loads(cat.stdout)
+        except ValueError:
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} is not valid JSON at {commit}")
+        if not isinstance(obj, dict) or "paths" not in obj or not (set(obj.keys()) <= {"paths", "not"}):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} has invalid shape at {commit}")
+        lp = obj["paths"]
+        if not isinstance(lp, list) or not (1 <= len(lp) <= 64) or not all(front_end_glob_ok(x) for x in lp):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH}.paths is invalid at {commit}")
+        ln = obj.get("not", [])
+        if not isinstance(ln, list) or len(ln) > 64 or not all(front_end_glob_ok(x) for x in ln):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH}.not is invalid at {commit}")
+        found.append((lp, set(ln)))
+    if not found:
+        return list(fallback_paths) + [FRONT_END_LIST_PATH], []
+    paths = sorted({x for lp, _ in found for x in lp} | {FRONT_END_LIST_PATH})
+    nots = sorted(set.intersection(*(ln for _, ln in found)))
+    return paths, nots
 if not valid_model_name(a.author_model): fail("invalid_input", f"author_model: {a.author_model}")
 model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + (a.effort or "high"))
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
+fe_cfg = parse_front_end_policy(pol)
 reviews_cfg = pol.get("reviews") if isinstance(pol.get("reviews"), dict) else {}
 def parse_same_family_pairs(reviews_cfg, rank_groups, models_cfg):
     if "same_family_pairs" not in reviews_cfg: return []
@@ -154,6 +251,28 @@ ends = [a.since if narrow else base, head]
 *fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
 listed = [(m.split(b" "), path) for m, path in zip(fields[::2], fields[1::2])]
 if end or len(fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in listed): fail("paths_unread", "the list of changed paths is not of its form")
+all_changed_paths = None
+def get_all_changed_paths():
+    global all_changed_paths
+    if all_changed_paths is None:
+        if narrow:
+            *all_fields, all_end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
+            if all_end or len(all_fields) % 2: fail("paths_unread", "the list of changed paths is not of its form")
+            all_changed_paths = [pt.decode("utf-8", "replace") for pt in all_fields[1::2]]
+        else:
+            all_changed_paths = [pt.decode("utf-8", "replace") for _, pt in listed]
+    return all_changed_paths
+if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
+    fe_paths, fe_not = read_front_end_list(git, [base, "refs/remotes/origin/main"], fe_cfg["paths"])
+    fe_hits = sorted({
+        pt for pt in get_all_changed_paths()
+        if pt == FRONT_END_LIST_PATH or (
+            not any(front_end_matches(np, pt) for np in fe_not)
+            and any(front_end_matches(pp, pt) for pp in fe_paths)
+        )
+    })
+    if fe_hits:
+        fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
 if a.effort is not None: effort = a.effort
 elif a.runtime == "agy": effort = "high"
 else:
@@ -161,13 +280,7 @@ else:
     guarded = approval.get("guarded") if isinstance(approval, dict) else None
     if not isinstance(guarded, list): effort = "high"
     elif guarded:
-        if narrow:
-            *all_fields, all_end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
-            if all_end or len(all_fields) % 2: fail("paths_unread", "the list of changed paths is not of its form")
-            changed_paths = [pt.decode("utf-8", "replace") for pt in all_fields[1::2]]
-        else:
-            changed_paths = [pt.decode("utf-8", "replace") for _, pt in listed]
-        effort = "high" if matches_guarded(guarded, changed_paths) else "medium"
+        effort = "high" if matches_guarded(guarded, get_all_changed_paths()) else "medium"
     else: effort = "medium"
 named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]

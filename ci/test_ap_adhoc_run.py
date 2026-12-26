@@ -2297,6 +2297,187 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
         self.assertEqual(ok_cl.read_text(encoding="utf-8"), "good claude answer")
 
+    # spec: specs/ap/run.md#R92
+    def test_front_end_refuses_design_and_arch_for_non_writer_only(self) -> None:
+        fe_pol = self.t / "fe-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css", "**/*.html", "content/skills/interview/assets/**"],
+            },
+        }), encoding="utf-8")
+        web = self.t / "web"
+        web.mkdir()
+        css = web / "style.css"
+        css.write_text("body{}\n", encoding="utf-8")
+        prompt = self.t / "fe-prompt.md"
+        prompt.write_text("Look at web/style.css.\n", encoding="utf-8")
+
+        # design with a listed context file refused for agy.
+        r_des = self._run(
+            "--trace-id", "fe-design-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_des.returncode, 2, r_des.stdout)
+        self.assertEqual(json.loads(r_des.stderr)["code"], "front_end_not_yours")
+
+        # arch with a listed target artifact refused for agy.
+        r_arch = self._run(
+            "--trace-id", "fe-arch-agy", "--runtime", "agy", "--task", "arch",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--target-artifact", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_arch.returncode, 2, r_arch.stdout)
+        self.assertEqual(json.loads(r_arch.stderr)["code"], "front_end_not_yours")
+
+        # extract with the same context file is NOT refused.
+        r_ext = self._run(
+            "--trace-id", "fe-extract-agy", "--runtime", "agy", "--task", "extract",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+
+        # --read-dir and prompt words are NOT searched.
+        r_rd = self._run(
+            "--trace-id", "fe-readdir-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--read-dir", str(web), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_rd.returncode, 0, r_rd.stderr)
+
+        # opus (in writers) is NOT refused for design.
+        r_opus = self._run(
+            "--trace-id", "fe-design-opus", "--runtime", "claude", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._claude_env(),
+        )
+        self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
+
+    # spec: specs/ap/run.md#R92
+    def test_front_end_refuses_front_end_list_unread_instead_of_fallback(self) -> None:
+        fe_pol = self.t / "fe-unread-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        repo = self.t / "fe-repo"
+        repo.mkdir()
+        def g(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        g("init", "-q", "-b", "main")
+        g("config", "user.name", "t")
+        g("config", "user.email", "t@e")
+        (repo / "ci").mkdir()
+        (repo / "target.txt").write_text("ok\n", encoding="utf-8")
+        (repo / "ci" / "front-end.json").symlink_to("other.json")
+        g("add", "ci/front-end.json", "target.txt")
+        g("commit", "-q", "-m", "symlink list")
+        prompt = self.t / "fe-unread-prompt.md"
+        prompt.write_text("Check target.txt.\n", encoding="utf-8")
+
+        # 1. Symlink ci/front-end.json -> refused front_end_list_unread.
+        r_sym = self._run(
+            "--trace-id", "fe-sym-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_sym.returncode, 2, r_sym.stdout)
+        self.assertEqual(json.loads(r_sym.stderr)["code"], "front_end_list_unread")
+
+        # 2. ls-tree failure -> refused front_end_list_unread.
+        fake_bin = self.t / "fake-git-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"ls-tree\" ] && exit 128; done\nexec /usr/bin/git \"$@\"\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
+        env_ls = self._env()
+        env_ls["PATH"] = f"{fake_bin}:{env_ls.get('PATH', '')}"
+        r_ls = self._run(
+            "--trace-id", "fe-ls-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=env_ls,
+        )
+        self.assertEqual(r_ls.returncode, 2, r_ls.stdout)
+        self.assertEqual(json.loads(r_ls.stderr)["code"], "front_end_list_unread")
+
+        # 3. Timeout reading git -> refused front_end_list_unread.
+        with mock.patch.object(
+            self.mod.subprocess, "run",
+            side_effect=subprocess.TimeoutExpired(["git"], 5),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod._check_front_end_inputs(
+                    "gemini-4-neon-high", "design", fe_pol, [str(repo / "target.txt")], None,
+                )
+        self.assertEqual(cm.exception.code, 2)
+
+        # 4. Refusal message names the policy's writers, not a fixed model.
+        custom_pol = self.t / "fe-writers-policy.json"
+        custom_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus", "claude-opus-5-5-high"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        css = self.t / "w.css"
+        css.write_text("a{}\n", encoding="utf-8")
+        r_w = self._run(
+            "--trace-id", "fe-writers-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(custom_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_w.returncode, 2, r_w.stdout)
+        err = json.loads(r_w.stderr)
+        self.assertEqual(err["code"], "front_end_not_yours")
+        self.assertIn("opus, claude-opus-5-5-high", err["detail"])
+        self.assertNotIn("Opus 5.6", err["detail"])
+
+    # spec: specs/ap/run.md#R92
+    def test_front_end_non_utf8_list_refuses_without_traceback(self) -> None:
+        fe_pol = self.t / "fe-nonutf8-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        repo = self.t / "fe-nonutf8-repo"
+        repo.mkdir()
+        def g(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        g("init", "-q", "-b", "main")
+        g("config", "user.name", "t")
+        g("config", "user.email", "t@e")
+        (repo / "ci").mkdir()
+        (repo / "target.txt").write_text("ok\n", encoding="utf-8")
+        (repo / "ci" / "front-end.json").write_bytes(b"\xff\xfe\x00")
+        g("add", "ci/front-end.json", "target.txt")
+        g("commit", "-q", "-m", "non-utf8 list")
+        prompt = self.t / "fe-nonutf8-prompt.md"
+        prompt.write_text("Check target.txt.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "fe-nonutf8-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(json.loads(r.stderr)["code"], "front_end_list_unread")
+
 
 if __name__ == "__main__":
     unittest.main()

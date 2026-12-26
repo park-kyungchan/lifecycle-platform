@@ -866,4 +866,31 @@ class LeadReviewTest(unittest.TestCase):
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
+    # spec: specs/ap/review.md#R19
+    def test_46_front_end_refuses_non_writer_without_starting_review(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy-fe.json"
+        pol.write_text(json.dumps({
+            "models": {"allowed": ["opus", "gemini-helium-high"], "never": []},
+            "reviews": {"rank": [["opus"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "front_end": {"writers": ["opus"], "paths": ["**/*.css", "**/*.html"]},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        # Helium author with a .css file -> refused front_end_not_yours, no review started.
+        self.cfg["diff"] = "diff --git a/web/a.css b/web/a.css\n+body{}\n"
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g), extra=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("front_end_not_yours: "), r.stderr)
+        self.assertIn("web/a.css", r.stderr)
+        self.assertEqual(self._calls("ap") + self._calls("ap-adhoc-run"), [])
+        # Same author without a front-end file -> passes.
+        self.cfg["diff"] = "diff --git a/src/lib.rs b/src/lib.rs\n+fn f(){}\n"
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g), extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()

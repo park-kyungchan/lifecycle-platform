@@ -262,6 +262,43 @@ struct Request {
     place_wait_seconds: u64,
     /// For an author with `host` `pc`, `HEAD` read at admission so a post-wait recheck detects movement (R58, R84).
     initial_head: Option<String>,
+    /// Front-end notice line prepended to the prompt for non-writers with a writable tree (R92).
+    front_end_note: Option<String>,
+    /// Allowed writers from policy `front_end.writers` for refusal messages (R92).
+    front_end_writers: Vec<String>,
+    /// Resolved front-end list for a PC author patch check (R92).
+    front_end_list: Option<FrontEndList>,
+    /// Resolved `(toplevel, list)` pairs for local writable Git trees checked once in `execute` (R92).
+    front_end_trees: Vec<(String, FrontEndList)>,
+}
+#[derive(Clone, Debug)]
+struct FrontEndList {
+    paths: Vec<String>,
+    not: Vec<String>,
+}
+impl FrontEndList {
+    fn matches(&self, path: &str) -> bool {
+        if path == crate::policy::FRONT_END_LIST_PATH {
+            return true;
+        }
+        if self
+            .not
+            .iter()
+            .any(|p| crate::policy::front_end_matches(p, path))
+        {
+            return false;
+        }
+        self.paths
+            .iter()
+            .any(|p| crate::policy::front_end_matches(p, path))
+    }
+}
+struct TreeSnap {
+    top: String,
+    list: FrontEndList,
+    over_objects: Option<String>,
+    head: Option<String>,
+    files: std::collections::BTreeMap<String, String>,
 }
 /// What a request with `limits` holds: its scratch directory, the paths it writes, binds over or
 /// reads only (R1, R5), whether `~/.config/gh` is shown (R10), and the home of the passwd entry of
@@ -1178,6 +1215,8 @@ pub(crate) struct Policy {
     pc: Option<crate::check::Pc>,
     /// `stage_tokens`: the token ceiling of a stage's role (`specs/ap/policy.md` R29).
     stage_tokens: Vec<(String, u64)>,
+    /// `front_end`: writers and default front-end globs (`specs/ap/policy.md` R31).
+    front_end: Option<crate::policy::FrontEnd>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
@@ -1282,6 +1321,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         None
     };
     let stage_tokens = crate::policy::stage_tokens(&value)?;
+    let front_end = crate::policy::front_end(&value)?;
     Ok(Some(Policy {
         path,
         sha256,
@@ -1292,6 +1332,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         batch_key_file,
         pc,
         stage_tokens,
+        front_end,
     }))
 }
 /// An account directory as `api_key_accounts` names it (`specs/ap/policy.md` R17): absolute, no NUL
@@ -1407,12 +1448,26 @@ fn base_env(s: &impl System, extra: &[(String, String)]) -> Vec<(String, String)
     env.extend(extra.iter().cloned());
     env
 }
+/// Bound for front-end path-list Git commands (`ls-files -z`, `ls-tree -r -z --name-only`,
+/// `status --porcelain=v1 -z`, `diff --name-only -z`) that can exceed `LIMIT` (1 MiB) in
+/// large repositories without raising `host::LIMIT`.
+const FE_PATH_LIST_LIMIT: u64 = 128 * 1024 * 1024;
 /// `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller), messages in C.
 fn git(
     s: &mut impl System,
     env: &[(String, String)],
     cwd: &str,
     command: &[&str],
+) -> Result<crate::host::Reply, Failure> {
+    git_limit(s, env, cwd, command, LIMIT)
+}
+/// Like `git`, with an explicit stdout byte bound (stderr stays capped at `LIMIT`).
+fn git_limit(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
 ) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
@@ -1424,7 +1479,7 @@ fn git(
     // No hook or fsmonitor program of the worktree runs.
     a.extend(args(&crate::review::GIT_SAFE));
     a.extend(args(command));
-    s.call("env", &a, &Value::Null, 10_000)
+    s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
@@ -1668,7 +1723,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     if at_cwd && earlier.is_none() && role == "implementer" {
         // Fails closed: only "not a repository" lets an implementer start without the check. Git
         // gets the fixed short list only: the request's `env` (a `GIT_DIR`) cannot skip it.
-        let clean = base_env(s, &[]);
+        let clean = self::base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
             .map_err(|_| error("worktree_unreadable", "cwd"))?;
         if inside.success && inside.stdout == b"true\n" {
@@ -1718,6 +1773,62 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     if let Some(p) = &policy {
         p.admit(runtime, role, &model, &accounts)?;
     }
+    let has_writable = if host {
+        pc::author(role)
+    } else {
+        !limits.write.is_empty() || !limits.over.is_empty()
+    };
+    let mut front_end_note = None;
+    let mut front_end_writers = Vec::new();
+    let mut front_end_list = None;
+    let mut front_end_trees = Vec::new();
+    let mut argument = argument
+        .filter(|_| runtime.prompt_argument())
+        .unwrap_or_default();
+    if let Some(fe) = policy.as_ref().and_then(|p| p.front_end.as_ref())
+        && has_writable
+        && !fe.writers.iter().any(|w| w == &model)
+    {
+        front_end_writers = fe.writers.clone();
+        let clean = self::base_env(s, &[]);
+        let mut note_paths = std::collections::BTreeSet::new();
+        if host {
+            let list = resolve_front_end_list(s, &clean, &cwd, &fe.paths)?;
+            note_paths.extend(list.paths.iter().cloned());
+            front_end_list = Some(list);
+        } else {
+            let mut writable: Vec<&str> = Vec::new();
+            writable.extend(limits.write.iter().map(String::as_str));
+            writable.extend(limits.over.iter().map(|(_, t)| t.as_str()));
+            let mut candidates: Vec<String> = Vec::new();
+            if writable.iter().any(|w| path_covers(w, &cwd)) {
+                candidates.push(cwd.clone());
+            }
+            candidates.extend(writable.into_iter().map(str::to_owned));
+            let mut seen_tops = std::collections::BTreeSet::new();
+            for dir in candidates {
+                if let Some(top) = git_toplevel(s, &clean, &dir)?
+                    && seen_tops.insert(top.clone())
+                {
+                    let list = resolve_front_end_list(s, &clean, &top, &fe.paths)?;
+                    note_paths.extend(list.paths.iter().cloned());
+                    front_end_trees.push((top, list));
+                }
+            }
+            if note_paths.is_empty() {
+                note_paths.extend(fe.paths.iter().cloned());
+            }
+        }
+        note_paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+        let joined = note_paths.into_iter().collect::<Vec<_>>().join(", ");
+        let note = format!("Not yours: {joined}. If the work needs one of them, stop and say so.");
+        if runtime.prompt_argument() {
+            let combined_len = note.len() + 2 + argument.len();
+            require!(combined_len <= ARGUMENT_MAX => "invalid_input", "prompt");
+            argument = format!("{note}\n\n{argument}");
+        }
+        front_end_note = Some(note);
+    }
     let pc = policy.as_ref().and_then(|p| p.pc.clone());
     let token_ceiling = policy.as_ref().and_then(|p| {
         let found = p.stage_tokens.iter().find(|(r, _)| r == role);
@@ -1760,9 +1871,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         moved,
         base_env,
         runtime,
-        argument: argument
-            .filter(|_| runtime.prompt_argument())
-            .unwrap_or_default(),
+        argument,
         home,
         key_accounts: policy
             .as_ref()
@@ -1779,6 +1888,10 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         pc_env,
         place_wait_seconds,
         initial_head,
+        front_end_note,
+        front_end_writers,
+        front_end_list,
+        front_end_trees,
     })
 }
 /// Checks that `cwd` is a clean Git worktree for a PC author (R84) and, when `expected_head` is
@@ -3788,6 +3901,710 @@ fn mirror(record: &mut Value, worked: bool) {
         }
     }
 }
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./+@=,:".contains(&b))
+    {
+        s.to_owned()
+    } else {
+        crate::check::quote(s)
+    }
+}
+/// Escapes glob metacharacters so `git apply --exclude=` matches a literal path.
+fn escape_git_apply_pattern(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+fn parse_oid(bytes: &[u8], msg: &str) -> Result<String, Failure> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| fe_unread(msg))
+}
+fn git_merge_base(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    a: &str,
+    b: &str,
+) -> Result<Option<String>, Failure> {
+    let r = git(s, clean, top, &["merge-base", a, b])
+        .map_err(|_| fe_unread("git merge-base failed"))?;
+    if r.success {
+        Ok(Some(parse_oid(&r.stdout, "merge-base oid unreadable")?))
+    } else if r.exit == Some(1) {
+        Ok(None)
+    } else {
+        Err(fe_unread_git("git merge-base failed", &r))
+    }
+}
+fn hash_bytes_no_filters(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    bytes: &[u8],
+) -> Result<String, Failure> {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let nonce =
+        new_session_id(s).map_err(|_| fe_unread("cannot generate temp name for symlink hash"))?;
+    let tmp = std::env::temp_dir().join(format!("ap-fe-lnk-{}-{nonce}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| fe_unread("cannot create temp file for symlink hash"))?;
+    let _guard = RemoveOnDrop(tmp.clone());
+    f.write_all(bytes)
+        .and_then(|()| f.flush())
+        .map_err(|_| fe_unread("cannot write temp file for symlink hash"))?;
+    drop(f);
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| fe_unread("non-UTF-8 temp path for symlink hash"))?;
+    let out = git(
+        s,
+        clean,
+        top,
+        &["hash-object", "--no-filters", "--", tmp_str],
+    )
+    .map_err(|_| fe_unread("hash-object failed for symlink"))?;
+    if !out.success {
+        return Err(fe_unread_git("hash-object failed for symlink", &out));
+    }
+    parse_oid(&out.stdout, "bad hash-object oid for symlink")
+}
+fn git_error_first_line(reply: &crate::host::Reply) -> Option<String> {
+    if !reply.stdout.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply.bytes);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let line = std::iter::once(first)
+        .chain(lines)
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .unwrap_or(first);
+    Some(line.chars().take(200).collect())
+}
+fn fe_unread_git(prefix: &str, reply: &crate::host::Reply) -> Failure {
+    match git_error_first_line(reply) {
+        Some(line) => fe_unread(format!("{prefix}: {line}")),
+        None => fe_unread(prefix),
+    }
+}
+fn with_alternate_objects(clean: &[(String, String)], alt: Option<&str>) -> Vec<(String, String)> {
+    let Some(u) = alt else {
+        return clean.to_vec();
+    };
+    let mut env: Vec<(String, String)> = clean
+        .iter()
+        .filter(|(k, _)| k != "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .cloned()
+        .collect();
+    env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.to_owned()));
+    env
+}
+fn front_end_objects_source(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    over: &[(String, String)],
+) -> Result<Option<String>, Failure> {
+    if over.is_empty() {
+        return Ok(None);
+    }
+    let reply = git(s, clean, top, &["rev-parse", "--git-path", "objects"])
+        .map_err(|_| fe_unread("git rev-parse --git-path objects failed"))?;
+    if !reply.success {
+        return Err(fe_unread_git(
+            "git rev-parse --git-path objects failed",
+            &reply,
+        ));
+    }
+    let raw = std::str::from_utf8(&reply.stdout)
+        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| fe_unread("empty git objects path"))?;
+    let p = Path::new(raw);
+    let obj_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(top).join(p)
+    };
+    let resolved_obj = std::fs::canonicalize(&obj_path).unwrap_or(obj_path);
+    let found = over.iter().rev().find_map(|(src, target)| {
+        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        (t == resolved_obj).then(|| src.clone())
+    });
+    Ok(found)
+}
+fn fe_unread(detail: impl Into<String>) -> Failure {
+    fail("front_end_list_unread", "cwd", json!(detail.into()))
+}
+fn path_covers(parent: &str, child: &str) -> bool {
+    let p = std::fs::canonicalize(parent).unwrap_or_else(|_| PathBuf::from(parent));
+    let c = std::fs::canonicalize(child).unwrap_or_else(|_| PathBuf::from(child));
+    c.starts_with(&p)
+}
+fn git_toplevel(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    dir: &str,
+) -> Result<Option<String>, Failure> {
+    let inside = git(s, clean, dir, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|_| fe_unread("git rev-parse failed"))?;
+    if !inside.success {
+        let msg = String::from_utf8_lossy(&inside.bytes);
+        if msg.contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(fe_unread(format!("cannot read git tree {dir}")));
+    }
+    match std::str::from_utf8(&inside.stdout).map(str::trim) {
+        Ok("true") => {}
+        Ok("false") => return Ok(None),
+        _ => return Err(fe_unread(format!("cannot read git tree {dir}"))),
+    }
+    let reply = git(s, clean, dir, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| fe_unread("git rev-parse failed"))?;
+    if reply.success {
+        let top = std::str::from_utf8(&reply.stdout)
+            .map(|t| t.trim())
+            .ok()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| fe_unread("empty toplevel"))?;
+        return Ok(Some(top.to_owned()));
+    }
+    let msg = String::from_utf8_lossy(&reply.bytes);
+    if msg.contains("not a git repository") {
+        Ok(None)
+    } else {
+        Err(fe_unread(format!("cannot read git tree {dir}")))
+    }
+}
+fn git_origin_main_oid(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+) -> Result<Option<String>, Failure> {
+    let om = git(
+        s,
+        clean,
+        top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main^{commit}",
+        ],
+    )
+    .map_err(|_| fe_unread("git rev-parse origin/main failed"))?;
+    if om.success
+        && let Ok(oid) = std::str::from_utf8(&om.stdout).map(str::trim)
+        && oid.len() == 40
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(Some(oid.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+fn git_head_oid(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+) -> Result<Option<String>, Failure> {
+    let r = git(
+        s,
+        clean,
+        top,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .map_err(|_| fe_unread("git rev-parse HEAD failed"))?;
+    if r.success {
+        let oid = std::str::from_utf8(&r.stdout)
+            .map(str::trim)
+            .ok()
+            .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| fe_unread("HEAD oid unreadable"))?;
+        return Ok(Some(oid.to_owned()));
+    }
+    // Unborn branch: symbolic-ref HEAD succeeds while HEAD has no commit yet.
+    let sym = git(s, clean, top, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|_| fe_unread("git symbolic-ref HEAD failed"))?;
+    if sym.success {
+        Ok(None)
+    } else {
+        let err_reply = if git_error_first_line(&sym).is_some() {
+            &sym
+        } else {
+            &r
+        };
+        Err(fe_unread_git("HEAD unreadable", err_reply))
+    }
+}
+struct RawFrontEndList {
+    paths: Vec<String>,
+    not: std::collections::BTreeSet<String>,
+}
+fn read_fe_list_at(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rev: &str,
+) -> Result<Option<RawFrontEndList>, Failure> {
+    let list_path = crate::policy::FRONT_END_LIST_PATH;
+    let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", list_path])
+        .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
+    if !out.success {
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let entry = out
+        .stdout
+        .strip_suffix(b"\0")
+        .filter(|b| !b.contains(&b'\0'))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    let (meta, path) = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .map(|i| (&entry[..i], &entry[i + 1..]))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    if path != list_path.as_bytes() {
+        return Err(fe_unread(format!("unexpected ls-tree path at {rev}")));
+    }
+    let parts: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+    if parts.len() != 3 || !matches!(parts[0], b"100644" | b"100755") || parts[1] != b"blob" {
+        return Err(fe_unread(format!(
+            "{list_path} is not a regular file at {rev}"
+        )));
+    }
+    let oid = std::str::from_utf8(parts[2])
+        .ok()
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| fe_unread(format!("bad blob oid at {rev}")))?;
+    let cat = git(s, clean, top, &["cat-file", "blob", oid])
+        .map_err(|_| fe_unread(format!("cat-file failed at {rev}")))?;
+    if !cat.success {
+        return Err(fe_unread_git(&format!("cat-file failed at {rev}"), &cat));
+    }
+    let v: Value = serde_json::from_slice(&cat.stdout)
+        .map_err(|_| fe_unread(format!("{list_path} is not valid JSON at {rev}")))?;
+    let obj = v
+        .as_object()
+        .filter(|o| o.contains_key("paths") && o.keys().all(|k| k == "paths" || k == "not"))
+        .ok_or_else(|| fe_unread(format!("{list_path} has invalid shape at {rev}")))?;
+    let lp = obj["paths"]
+        .as_array()
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| fe_unread(format!("{list_path}.paths is invalid at {rev}")))?;
+    let mut paths = Vec::with_capacity(lp.len());
+    for item in lp {
+        let p = item
+            .as_str()
+            .filter(|x| crate::policy::front_end_glob_ok(x))
+            .ok_or_else(|| {
+                fe_unread(format!("{list_path}.paths holds an invalid glob at {rev}"))
+            })?;
+        paths.push(p.to_owned());
+    }
+    let mut not = std::collections::BTreeSet::new();
+    if let Some(nv) = obj.get("not") {
+        let arr = nv
+            .as_array()
+            .filter(|a| a.len() <= 64)
+            .ok_or_else(|| fe_unread(format!("{list_path}.not is invalid at {rev}")))?;
+        for item in arr {
+            let p = item
+                .as_str()
+                .filter(|x| crate::policy::front_end_glob_ok(x))
+                .ok_or_else(|| {
+                    fe_unread(format!("{list_path}.not holds an invalid glob at {rev}"))
+                })?;
+            not.insert(p.to_owned());
+        }
+    }
+    Ok(Some(RawFrontEndList { paths, not }))
+}
+fn resolve_front_end_list(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    fallback_paths: &[String],
+) -> Result<FrontEndList, Failure> {
+    let mut commits = Vec::new();
+    if let Some(head) = git_head_oid(s, clean, top)? {
+        commits.push(head);
+    }
+    if let Some(oid) = git_origin_main_oid(s, clean, top)?
+        && !commits.contains(&oid)
+    {
+        commits.push(oid);
+    }
+    let mut found = Vec::new();
+    for c in &commits {
+        if let Some(entry) = read_fe_list_at(s, clean, top, c)? {
+            found.push(entry);
+        }
+    }
+    if found.is_empty() {
+        let mut paths: std::collections::BTreeSet<String> =
+            fallback_paths.iter().cloned().collect();
+        paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+        return Ok(FrontEndList {
+            paths: paths.into_iter().collect(),
+            not: Vec::new(),
+        });
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+    for entry in &found {
+        paths.extend(entry.paths.iter().cloned());
+    }
+    let mut iter = found.into_iter().map(|entry| entry.not);
+    let mut not = iter.next().unwrap_or_default();
+    for next in iter {
+        not.retain(|p| next.contains(p));
+    }
+    Ok(FrontEndList {
+        paths: paths.into_iter().collect(),
+        not: not.into_iter().collect(),
+    })
+}
+fn hash_tree_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let full = Path::new(top).join(rel);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(fe_unread(format!("cannot stat {rel}"))),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = match std::fs::read_link(&full) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(fe_unread(format!("cannot read symlink {rel}"))),
+        };
+        use std::os::unix::ffi::OsStrExt;
+        let oid = hash_bytes_no_filters(s, clean, top, target.as_os_str().as_bytes())?;
+        Ok(Some(format!("120000:{oid}")))
+    } else if ft.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if meta.permissions().mode() & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        let path_arg = format!("--path={rel}");
+        let out = git(s, clean, top, &["hash-object", &path_arg, "--", rel])
+            .map_err(|_| fe_unread(format!("hash-object failed for {rel}")))?;
+        if !out.success {
+            if std::fs::symlink_metadata(&full)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(fe_unread_git(
+                &format!("hash-object failed for {rel}"),
+                &out,
+            ));
+        }
+        let oid = parse_oid(&out.stdout, &format!("bad hash-object oid for {rel}"))?;
+        Ok(Some(format!("{mode}:{oid}")))
+    } else {
+        Ok(Some("other".to_owned()))
+    }
+}
+fn collect_matching_paths(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    list: &FrontEndList,
+    head: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, Failure> {
+    let mut matched = std::collections::BTreeSet::new();
+    let mut push = |raw: &[u8]| {
+        if let Ok(p) = std::str::from_utf8(raw)
+            && list.matches(p)
+        {
+            matched.insert(p.to_owned());
+        }
+    };
+    let tracked = git_limit(s, clean, top, &["ls-files", "-z"], FE_PATH_LIST_LIMIT)
+        .map_err(|_| fe_unread("git ls-files failed"))?;
+    if !tracked.success {
+        return Err(fe_unread_git("git ls-files failed", &tracked));
+    }
+    for entry in tracked.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        push(entry);
+    }
+    let st = git_limit(
+        s,
+        clean,
+        top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        FE_PATH_LIST_LIMIT,
+    )
+    .map_err(|_| fe_unread("git status failed"))?;
+    if !st.success {
+        return Err(fe_unread_git("git status failed", &st));
+    }
+    let fields: Vec<&[u8]> = st.stdout.split(|b| *b == 0).collect();
+    let mut i = 0;
+    while i < fields.len() {
+        let rec = fields[i];
+        i += 1;
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (rec[0], rec[1]);
+        push(&rec[3..]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(old) = fields.get(i)
+                && !old.is_empty()
+            {
+                push(old);
+            }
+            i += 1;
+        }
+    }
+    if let Some(h) = head {
+        let tree = git_limit(
+            s,
+            clean,
+            top,
+            &["ls-tree", "-r", "-z", "--name-only", h],
+            FE_PATH_LIST_LIMIT,
+        )
+        .map_err(|_| fe_unread("git ls-tree HEAD failed"))?;
+        if tree.success {
+            for entry in tree.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                push(entry);
+            }
+        }
+    }
+    Ok(matched)
+}
+fn snapshot_tree(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    list: &FrontEndList,
+) -> Result<TreeSnap, Failure> {
+    let head = git_head_oid(s, clean, top)?;
+    let paths = collect_matching_paths(s, clean, top, list, head.as_deref())?;
+    let mut files = std::collections::BTreeMap::new();
+    for p in paths {
+        if let Some(h) = hash_tree_entry(s, clean, top, &p)? {
+            files.insert(p, h);
+        }
+    }
+    Ok(TreeSnap {
+        top: top.to_owned(),
+        list: list.clone(),
+        over_objects: None,
+        head,
+        files,
+    })
+}
+fn hash_rev_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rev: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", rel])
+        .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
+    if !out.success {
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let entry = out
+        .stdout
+        .strip_suffix(b"\0")
+        .filter(|b| !b.contains(&b'\0'))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    let (meta, path) = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .map(|i| (&entry[..i], &entry[i + 1..]))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    if path != rel.as_bytes() {
+        return Ok(None);
+    }
+    let parts: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+    if parts.len() != 3 || parts[1] != b"blob" {
+        return Ok(Some("other".to_owned()));
+    }
+    let mode = match parts[0] {
+        b"100644" => "100644",
+        b"100755" => "100755",
+        b"120000" => "120000",
+        _ => return Ok(Some("other".to_owned())),
+    };
+    let oid = parse_oid(parts[2], &format!("bad blob oid at {rev}"))?;
+    Ok(Some(format!("{mode}:{oid}")))
+}
+fn diff_tree_snap(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    before: &TreeSnap,
+) -> Result<Vec<String>, Failure> {
+    let env = with_alternate_objects(clean, before.over_objects.as_deref());
+    let clean = env.as_slice();
+    let after = snapshot_tree(s, clean, &before.top, &before.list)?;
+    let mut changed = std::collections::BTreeSet::new();
+    for (p, h) in &before.files {
+        if after.files.get(p) != Some(h) {
+            changed.insert(p.clone());
+        }
+    }
+    for (p, h) in &after.files {
+        if before.files.get(p) != Some(h) {
+            changed.insert(p.clone());
+        }
+    }
+    if before.head != after.head {
+        match (&before.head, &after.head) {
+            (Some(b), Some(a)) => {
+                let d = git_limit(
+                    s,
+                    clean,
+                    &before.top,
+                    &["diff", "--no-renames", "--name-only", "-z", b, a],
+                    FE_PATH_LIST_LIMIT,
+                )
+                .map_err(|_| fe_unread("git diff failed"))?;
+                if !d.success {
+                    return Err(fe_unread_git("git diff failed", &d));
+                }
+                for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                    if let Ok(p) = std::str::from_utf8(entry)
+                        && before.list.matches(p)
+                    {
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
+            (None, Some(a)) => {
+                let d = git_limit(
+                    s,
+                    clean,
+                    &before.top,
+                    &["ls-tree", "-r", "-z", "--name-only", a],
+                    FE_PATH_LIST_LIMIT,
+                )
+                .map_err(|_| fe_unread("git ls-tree failed"))?;
+                if !d.success {
+                    return Err(fe_unread_git("git ls-tree failed", &d));
+                }
+                for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                    if let Ok(p) = std::str::from_utf8(entry)
+                        && before.list.matches(p)
+                    {
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
+            (Some(_), None) | (None, None) => {}
+        }
+    }
+    if !changed.is_empty()
+        && let Some(om) = git_origin_main_oid(s, clean, &before.top)?
+    {
+        let mut merge_base: Option<Option<String>> = None;
+        let mut kept = std::collections::BTreeSet::new();
+        for p in changed {
+            let wt_now = after.files.get(&p);
+            let om_entry = hash_rev_entry(s, clean, &before.top, &om, &p)?;
+            let excused = match (wt_now, om_entry.as_ref()) {
+                (Some(wt), Some(om_e)) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => {
+                            let c = hash_rev_entry(s, clean, &before.top, a, &p)?;
+                            c.as_ref() == before.files.get(&p) || c.as_ref() == Some(om_e)
+                        }
+                        (_, None) => true,
+                    };
+                    wt == om_e && head_ok
+                }
+                (None, None) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => hash_rev_entry(s, clean, &before.top, a, &p)?.is_none(),
+                        (_, None) => true,
+                    };
+                    if !head_ok {
+                        false
+                    } else if let Some(bh) = before.head.as_deref() {
+                        let mb = match &merge_base {
+                            Some(cached) => cached.as_deref(),
+                            None => {
+                                let computed = git_merge_base(s, clean, &before.top, bh, &om)?;
+                                merge_base.insert(computed).as_deref()
+                            }
+                        };
+                        match mb {
+                            Some(base_oid) => {
+                                hash_rev_entry(s, clean, &before.top, base_oid, &p)?.is_some()
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !excused {
+                kept.insert(p);
+            }
+        }
+        changed = kept;
+    }
+    Ok(changed.into_iter().collect())
+}
 /// What the launch reads on stdin: the prompt file, or with a `lead` (the continuation, or the
 /// line of a move) that text, an empty line and the file's bytes, through a pipe that a thread
 /// fills (no file); an ask reads its sentence alone.
@@ -3797,10 +4614,18 @@ fn input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<File> {
         Runtime::Agy => return File::open("/dev/null"),
         Runtime::Claude | Runtime::Codex => File::open(&q.prompt)?,
     };
-    let Some(lead) = lead else {
+    let note = q.front_end_note.as_deref().filter(|_| !ask);
+    if lead.is_none() && note.is_none() {
         return Ok(file);
-    };
-    let mut bytes = lead.as_bytes().to_vec();
+    }
+    let mut bytes = Vec::new();
+    if let Some(note) = note {
+        bytes.extend_from_slice(note.as_bytes());
+        bytes.extend_from_slice(b"\n\n");
+    }
+    if let Some(lead) = lead {
+        bytes.extend_from_slice(lead.as_bytes());
+    }
     if !ask {
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     }
@@ -4590,6 +5415,7 @@ fn attempt(
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let mut head = None;
+        let mut fe_hits: Vec<String> = Vec::new();
         let (reason, detail, unsettled) = match fetched {
             pc::Fetched::Patch {
                 bytes,
@@ -4616,9 +5442,26 @@ fn attempt(
                     head = pc::head(s, &q.cwd);
                 }
                 let applied = match pc::screened(s, &q.cwd, &bytes, &q.instruction_files) {
-                    Ok(patch) if ok => pc::apply(s, q, made, &patch)
-                        .map(|member| (member, patch.top, patch.entries))
-                        .map_err(pc::PatchErr::of),
+                    Ok(patch) if ok => {
+                        if let Some(fe) = &q.front_end_list {
+                            let mut hits: Vec<String> = patch
+                                .entries
+                                .iter()
+                                .filter(|e| fe.matches(&e.path))
+                                .map(|e| e.path.clone())
+                                .collect();
+                            hits.sort();
+                            hits.dedup();
+                            fe_hits = hits;
+                        }
+                        if !fe_hits.is_empty() {
+                            Err(pc::PatchErr::of("front_end_not_yours"))
+                        } else {
+                            pc::apply(s, q, made, &patch)
+                                .map(|member| (member, patch.top, patch.entries))
+                                .map_err(pc::PatchErr::of)
+                        }
+                    }
                     Ok(_) => Err(pc::PatchErr::of("not_ok")),
                     Err(err) => Err(err),
                 };
@@ -4671,11 +5514,36 @@ fn attempt(
                 record["patch"] = keep_patch(&q.out, held, &bytes, state, head.as_deref());
             }
         }
+        let mut fe_detail = detail;
+        if reason == Some("front_end_not_yours") && !fe_hits.is_empty() {
+            let kept_path = record["patch"]["path"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}.patch", q.out));
+            let excludes = fe_hits
+                .iter()
+                .map(|p| format!("--exclude={}", shell_arg(&escape_git_apply_pattern(p))))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let apply_rest = format!("git apply {excludes} {}", shell_arg(&kept_path));
+            let shown: Vec<String> = fe_hits.into_iter().take(20).collect();
+            let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
+            let msg = format!("{message} Rest: {apply_rest}");
+            record["front_end_not_yours"] = json!({
+                "model": q.model,
+                "paths": shown,
+                "message": message,
+                "apply_rest": apply_rest,
+            });
+            record["state"] = json!("failed");
+            record["unmet"] = json!("front_end_not_yours");
+            fe_detail = Some(pc::sanitize_detail(&msg));
+        }
         record["patch_reason"] = json!(reason);
-        record["patch_detail"] = json!(detail);
+        record["patch_detail"] = json!(fe_detail);
         record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
-        record["attempts"][earlier.len()]["patch_detail"] = json!(detail);
-        if let Some(d) = &detail
+        record["attempts"][earlier.len()]["patch_detail"] = json!(fe_detail);
+        if let Some(d) = &fe_detail
             && let Some(r) = reason
         {
             eprintln!("ap run: {}: patch_reason {r} ({d})", record_path(&q.out));
@@ -5222,6 +6090,31 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
         // wait in FIFO order up to `place_wait_seconds`.
+        let before_fe_snaps: Vec<TreeSnap> = if !q.host && !q.front_end_trees.is_empty() {
+            let clean_env = base_env(s, &[]);
+            let mut snaps = Vec::with_capacity(q.front_end_trees.len());
+            for (top, list) in &q.front_end_trees {
+                match front_end_objects_source(s, &clean_env, top, &q.limits.over).and_then(
+                    |over_objects| {
+                        let tree_env = with_alternate_objects(&clean_env, over_objects.as_deref());
+                        let mut snap = snapshot_tree(s, &tree_env, top, list)?;
+                        snap.over_objects = over_objects;
+                        Ok(snap)
+                    },
+                ) {
+                    Ok(snap) => snaps.push(snap),
+                    Err(f) => {
+                        let _ = std::fs::remove_file(record_path(&q.out));
+                        let _ = std::fs::remove_file(format!("{}.stream.jsonl", q.out));
+                        let _ = std::fs::remove_file(&errors);
+                        return Err(f);
+                    }
+                }
+            }
+            snaps
+        } else {
+            Vec::new()
+        };
         let author_pc_only = q.host && pc::author(&q.role);
         let (
             mut placed,
@@ -5372,9 +6265,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let owed_refused = author && last["unmet"] == "pc_patch_owed";
             // A launch ended at its token ceiling is not made again here (R86).
             let at_ceiling = last["unmet"] == "token_ceiling" || !last["token_ceiling"].is_null();
+            let front_end_refused = author && last["patch_reason"] == "front_end_not_yours";
             lost = clean
                 && !at_ceiling
                 && !owed_refused
+                && !front_end_refused
                 && (last["state"] != "ok" || !last["patch_reason"].is_null());
             // An author's launch that never started on the PC has no patch (R84).
             if lost && author && last["patch_reason"].is_null() {
@@ -5580,6 +6475,58 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // A call that ran out of its deadline before a launch ends `timeout`, `unmet` `deadline`.
         if out_of_time && clean {
             clean &= out_of_deadline(&q.out, &mut last);
+        }
+        // Front-end ownership check once at the end of execute, never per attempt (R92).
+        if !before_fe_snaps.is_empty() {
+            let clean_env = base_env(s, &[]);
+            let mut changed = std::collections::BTreeSet::new();
+            let mut unread = Vec::new();
+            for snap in &before_fe_snaps {
+                match diff_tree_snap(s, &clean_env, snap) {
+                    Ok(paths) => changed.extend(paths),
+                    Err(f) => unread.push(format!(
+                        "{}: {}",
+                        snap.top,
+                        f.detail.as_str().unwrap_or("unreadable")
+                    )),
+                }
+            }
+            let mut dirty = false;
+            if !changed.is_empty() {
+                let shown: Vec<String> = changed.into_iter().take(20).collect();
+                let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
+                last["front_end_not_yours"] = json!({
+                    "model": q.model,
+                    "paths": shown,
+                    "message": message,
+                });
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_not_yours");
+                }
+                eprintln!(
+                    "ap run: front_end_not_yours ({}): {} {message}",
+                    q.model,
+                    shown.join(", "),
+                );
+                dirty = true;
+            }
+            if !unread.is_empty() {
+                let detail = unread.join("; ");
+                last["front_end_unread"] = json!({
+                    "model": q.model,
+                    "detail": detail,
+                });
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_unread");
+                }
+                eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
+                dirty = true;
+            }
+            if dirty {
+                clean &= persist(&q.out, &last);
+            }
         }
         // The proxy is closed after the last launch, before the scratch directory goes (R20); the
         // door too (R13).
@@ -5790,7 +6737,8 @@ mod tests {
     use super::{
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
         agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
-        duration_seconds, glob, limit_text, lossy, parse_rfc3339, stamp, usage_seconds,
+        duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
+        usage_seconds,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -6763,6 +7711,10 @@ mod tests {
                     pc_env: vec![],
                     place_wait_seconds: 0,
                     initial_head: None,
+                    front_end_note: None,
+                    front_end_writers: Vec::new(),
+                    front_end_list: None,
+                    front_end_trees: Vec::new(),
                 };
                 let tally = Tally::default();
                 let launch = Launch {
@@ -6895,5 +7847,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_error_first_line_prefers_fatal_or_error() {
+        let reply = |bytes: &[u8]| crate::host::Reply {
+            success: false,
+            exit: Some(128),
+            bytes: bytes.to_vec(),
+            stdout: Vec::new(),
+        };
+        assert_eq!(
+            git_error_first_line(&reply(
+                b"warning: unable to access '/root/.config/git/attributes': Permission denied\n\
+                  fatal: bad object HEAD\n"
+            )),
+            Some("fatal: bad object HEAD".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: something\nerror: bad ref\n")),
+            Some("error: bad ref".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: only a warning\n")),
+            Some("warning: only a warning".to_owned())
+        );
+        assert_eq!(git_error_first_line(&reply(b"")), None);
+        assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
     }
 }
