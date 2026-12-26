@@ -44,7 +44,7 @@ What each job reads:
 
 The models are Claude API identifiers, not the CLI's names: `fable`, `opus`, `sonnet` and `haiku` stay in `models.allowed` alone.
 
-The pairs that can never send a full batch. Batch rates in `scripts/ap-batch-claude` (`BATCH_RATES_USD_PER_M`) are half of the list rates in `evals/prices.tsv` (with `claude-haiku-5-5` at its `+long` row). For the current `max_requests`, `max_tokens`, and caps in `host/etc/agent-platform/policy.json`, output alone (`max_requests` × `max_tokens` × batch output rate) exceeds neither the job cap nor the day cap for any admitted job and model pair (recompute from `evals/prices.tsv` and the policy when either changes). `scripts/ap-batch-claude` therefore refuses such a full batch before any call. Under these caps, no admitted pair is excluded by output alone, though a full batch can still be refused once input or cache-write worst-case spend, or earlier spend of the job, day or month, is added.
+Whether a pair can send a full batch. Batch rates in `scripts/ap-batch-claude` (`BATCH_RATES_USD_PER_M`) are half of the list rates in `evals/prices.tsv` (with `claude-haiku-5-5` at its `+long` row). For the current `max_requests`, `max_tokens`, and caps in `host/etc/agent-platform/policy.json`, output alone (`max_requests` × `max_tokens` × batch output rate) exceeds neither the job cap nor the day cap for any admitted job and model pair (recompute from `evals/prices.tsv` and the policy when either changes). Under these caps, no admitted pair is excluded by output alone, though a full batch can still be refused once input or cache-write worst-case spend, or earlier spend of the job, day or month, is added.
 
 ## The hand steps
 
