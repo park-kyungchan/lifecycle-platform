@@ -267,15 +267,65 @@ class PrivateDatabase(unittest.TestCase):
                 self.assertEqual((code, out["databases"]), (0, held), out)
                 text = ""
                 with tarfile.open(out["file"]) as tar:
-                    self.assertEqual(tar.getnames(), [f"{n}.dump" for n in held])
-                    for member in tar:
+                    expected = [m for n in held for m in (f"{n}.dump", f"{n}.counts.json")]
+                    self.assertEqual(tar.getnames(), expected)
+                    for n in held:
                         # The archive is compressed, so a grep of the file itself would find nothing in either.
                         cp = subprocess.run(["docker", "exec", "-i", "--user", "postgres", NAME, "pg_restore", "-f", "-"],
-                                            input=tar.extractfile(member).read(), capture_output=True, timeout=120)
+                                            input=tar.extractfile(f"{n}.dump").read(), capture_output=True, timeout=120)
                         self.assertEqual(cp.returncode, 0, cp.stderr)
                         text += cp.stdout.decode()
+                        c = json.loads(tar.extractfile(f"{n}.counts.json").read())
+                        self.assertEqual((c["schema"], c["database"]), (1, n))
+                        if verb == "dump-hot":
+                            self.assertFalse(any(k.startswith("public.") for k in c["tables"]), c)
                 self.assertGreater(text.count(own), 0)
                 self.assertEqual((text.count(other), text.count("invented-row-of-a-scratch-copy")), (0, 0))
+
+    def test_b_dump_counts_and_pg_dump_share_one_snapshot(self):
+        # spec: specs/ap/archive.md#R61
+        # Write a row into work.note after pg_export_snapshot() is called and before pg_dump finishes.
+        self.assertEqual(W.psql('CREATE TABLE IF NOT EXISTS "work"."Odd Table" (id int);\n', "corpus").returncode, 0)
+        self.assertEqual(W.psql('INSERT INTO "work"."Odd Table" VALUES (1);\n', "corpus").returncode, 0)
+        wrapper_dir = W.root / "snap-wrap"
+        wrapper_dir.mkdir(exist_ok=True)
+        real_docker = shutil.which("docker")
+        marker = W.root / "snap-wrote"
+        wrapper = wrapper_dir / "docker"
+        wrapper.write_text(f"""#!/usr/bin/env python3
+import os, subprocess, sys
+argv = sys.argv[1:]
+if "pg_dump" in argv and any(a.startswith("--snapshot=") for a in argv) and not os.path.exists({str(marker)!r}):
+    open({str(marker)!r}, "w").write("1")
+    subprocess.run([{real_docker!r}, "exec", "--user", "postgres", {NAME!r}, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+                    "-U", "postgres", "-d", "corpus", "-c", 'INSERT INTO "work"."Odd Table" VALUES (2);'],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.execv({real_docker!r}, [{real_docker!r}, *argv])
+""")
+        wrapper.chmod(0o755)
+        env = {**W.env, "PATH": f"{wrapper_dir}:{W.env['PATH']}"}
+        cp = subprocess.run([sys.executable, "-I", "-B", str(AP_PG), "dump-hot"], capture_output=True, text=True,
+                            timeout=300, env=env)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        out = json.loads(cp.stdout)
+        self.assertTrue(marker.exists())
+        with tarfile.open(out["file"]) as tar:
+            counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            self.assertEqual(counts["tables"]["work.Odd Table"], 1)
+            dump_bytes = tar.extractfile("corpus.dump").read()
+        self.assertEqual(W.ap_pg("scratch-create", "rehearse_snap")[0], 0)
+        self.addCleanup(W.ap_pg, "scratch-drop", "rehearse_snap")
+        cp = subprocess.run([real_docker, "exec", "-i", "--user", "postgres", NAME, "pg_restore", "-U", "postgres",
+                             "-d", "rehearse_snap", "--no-owner"], input=dump_bytes, capture_output=True, timeout=120)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        cnt = W.psql('SELECT count(*) FROM "work"."Odd Table";\n', "rehearse_snap").stdout.strip()
+        self.assertEqual(cnt, "1")
+        # Live database holds both rows.
+        self.assertEqual(W.psql('SELECT count(*) FROM "work"."Odd Table";\n', "corpus").stdout.strip(), "2")
+        # No idle snapshot session left open in the server.
+        left = W.psql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'corpus' AND state <> 'active'"
+                      " AND pid <> pg_backend_pid() AND application_name = 'psql';\n").stdout.strip()
+        self.assertEqual(left, "0")
 
     def test_c_the_dump_of_the_work_is_restored_alone(self):
         for verb in ("dump", "dump-hot"):

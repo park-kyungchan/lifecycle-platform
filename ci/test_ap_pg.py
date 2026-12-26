@@ -52,10 +52,16 @@ while argv[:1] == ["exec"] and rest and rest[0].startswith("-"):
         opts["user"], rest = rest[1], rest[2:]
     else:
         opts[rest[0]], rest = True, rest[1:]
-if "-i" in opts:
+def _log(entry):
+    with open(os.environ["FAKE_LOG"], "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+interactive_psql = (
+    argv[:1] == ["exec"] and "-i" in opts and len(rest) >= 2 and rest[1] == "psql"
+)
+if "-i" in opts and not interactive_psql:
     stdin = sys.stdin.read()
-with open(os.environ["FAKE_LOG"], "a") as fh:
-    fh.write(json.dumps({"prog": "docker", "argv": argv, "stdin": stdin}) + "\n")
+if not interactive_psql:
+    _log({"prog": "docker", "argv": argv, "stdin": stdin})
 
 def rules(name):
     path = os.path.join(env("AP_PG_DIR"), "data", name)
@@ -95,8 +101,73 @@ if argv[:1] == ["exec"]:
     if cmd[0] == "psql":
         rc = int(env("FAKE_PSQL_RC", "0"))
         if rc:
+            if interactive_psql:
+                stdin = sys.stdin.read()
+                _log({"prog": "docker", "argv": argv, "stdin": stdin})
             sys.stderr.write("ERROR:  fake failure\n")
             sys.exit(rc)
+        if interactive_psql:
+            first_line = sys.stdin.readline()
+            if "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in first_line:
+                mode = env("FAKE_SNAPSHOT_MODE", "ok")
+                db_name = cmd[cmd.index("-d") + 1]
+                all_tables = [
+                    ["public", "docs", 10],
+                    ["work", "action_log", 4],
+                    ["work", "heads", 3],
+                    ["work", "history", 5],
+                ]
+                if env("FAKE_DB_TABLES_JSON"):
+                    all_tables = json.loads(env("FAKE_DB_TABLES_JSON")).get(db_name, all_tables)
+                elif env("FAKE_TABLES_JSON"):
+                    all_tables = json.loads(env("FAKE_TABLES_JSON"))
+                _log({"prog": "docker-snap-open", "argv": argv, "stdin": first_line})
+                if mode == "eof":
+                    sys.exit(1)
+                if mode == "hang":
+                    import time
+                    time.sleep(5)
+                    sys.exit(0)
+                buf = ""
+                while True:
+                    line = sys.stdin.readline()
+                    if not line or line.strip() == "\\q":
+                        break
+                    buf += line
+                    if not line.strip().endswith(";"):
+                        continue
+                    q = buf
+                    buf = ""
+                    if "pg_export_snapshot" in q:
+                        if mode == "no_snapshot":
+                            print(json.dumps({"snapshot": "", "tables": [["work", "heads"]]}), flush=True)
+                            continue
+                        chosen = []
+                        for s, t, n in all_tables:
+                            if s in ("pg_catalog", "information_schema", "pg_toast"):
+                                continue
+                            if "NOT IN" in q and "'" + s.replace("'", "''") + "'" in q:
+                                continue
+                            chosen.append([s, t])
+                        print(json.dumps({"snapshot": f"snap-{db_name}-1", "tables": chosen}), flush=True)
+                    elif "json_agg(json_build_array(" in q:
+                        _log({"prog": "docker-snap-sql", "argv": argv, "stdin": q})
+                        counts = []
+                        for s, t, n in all_tables:
+                            lit_s = "'" + s.replace("'", "''") + "'"
+                            lit_t = "'" + t.replace("'", "''") + "'"
+                            if lit_s in q and lit_t in q:
+                                counts.append([s, t, n])
+                        print(json.dumps(counts), flush=True)
+                        if mode == "die_after_counts":
+                            _log({"prog": "docker-snap-died", "argv": argv, "stdin": ""})
+                            sys.exit(0)
+                    elif q.strip().startswith(("COMMIT", "ROLLBACK")):
+                        _log({"prog": "docker-snap-end", "argv": argv, "stdin": q})
+                _log({"prog": "docker-snap-closed", "argv": argv, "stdin": ""})
+                sys.exit(0)
+            stdin = first_line + sys.stdin.read()
+            _log({"prog": "docker", "argv": argv, "stdin": stdin})
         if "pg_available_extensions" in stdin:
             print("1\t17.12 (Debian 17.12-1.pgdg120+1)\t%s" % env("FAKE_VECTOR", "1.0.0"))
         elif "FROM pg_database WHERE datallowconn" in stdin:
@@ -601,7 +672,11 @@ class Dump(Bed):
         for n in old:
             (dumps / n).write_bytes(b"old")
         (dumps / "other.dump").write_bytes(b"not ours")
-        code, out, _ = self.ap_pg("dump")
+        db_tables = {
+            "corpus": [["public", "docs", 10], ["work", "action_log", 4], ["work", "heads", 3], ["work", "history", 5]],
+            "postgres": [["public", "notes", 7]],
+        }
+        code, out, _ = self.ap_pg("dump", FAKE_DB_TABLES_JSON=json.dumps(db_tables))
         self.assertEqual((code, out["ok"]), (0, True), out)
         self.assertEqual(out["databases"], ["corpus", "postgres"])
         name = Path(out["file"]).name
@@ -613,11 +688,25 @@ class Dump(Bed):
         )
         self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
         with tarfile.open(dumps / name) as tar:
-            self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
             self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            p_counts = json.loads(tar.extractfile("postgres.counts.json").read())
+            self.assertEqual(c_counts, {
+                "schema": 1, "database": "corpus",
+                "tables": {"public.docs": 10, "work.action_log": 4, "work.heads": 3, "work.history": 5},
+            })
+            self.assertEqual(p_counts, {
+                "schema": 1, "database": "postgres",
+                "tables": {"public.notes": 7},
+            })
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
-        self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
+        self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc",
+                                   f"--snapshot=snap-{db}-1", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
+        # Both snapshot sessions were closed cleanly.
+        self.assertEqual(len(self.calls("docker-snap-open")), 2)
+        self.assertEqual(len(self.calls("docker-snap-closed")), 2)
 
     def test_dump_hot_excludes_public_and_leaves_full_dumps_alone(self):
         self.ap_pg("prepare")
@@ -628,19 +717,68 @@ class Dump(Bed):
         (dumps / full).write_bytes(b"full")
         for n in old_hot:
             (dumps / n).write_bytes(b"old-hot")
-        code, out, _ = self.ap_pg("dump-hot")
+        db_tables = {
+            "corpus": [["public", "docs", 10], ["work", "heads", 3]],
+            "postgres": [["public", "notes", 7]],
+        }
+        code, out, _ = self.ap_pg("dump-hot", FAKE_DB_TABLES_JSON=json.dumps(db_tables))
         self.assertEqual((code, out["ok"], out["verb"]), (0, True, "dump-hot"), out)
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
         self.assertIn(full, os.listdir(dumps))
         # Day 1 03:00 is pruned (superseded by 03:40 in same hour/day, and 24 newer hourly buckets exist)
         self.assertIn("ap-pg-hot-20200101T030000Z.dump", out["removed"])
+        with tarfile.open(dumps / name) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            p_counts = json.loads(tar.extractfile("postgres.counts.json").read())
+            self.assertEqual(c_counts["tables"], {"work.heads": 3})
+            self.assertNotIn("public.docs", c_counts["tables"])
+            self.assertEqual(p_counts["tables"], {})
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(
             dumped,
-            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-U", "postgres", "-d", db]
+            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public",
+              f"--snapshot=snap-{db}-1", "-U", "postgres", "-d", db]
              for db in ("corpus", "postgres")],
         )
+
+    def test_dump_counts_table_name_needing_quotes(self):
+        # spec: specs/ap/archive.md#R61
+        self.ap_pg("prepare")
+        tables = [["My Schema", "Odd Table", 9], ["work", "heads", 3]]
+        code, out, _ = self.ap_pg("dump", FAKE_TABLES_JSON=json.dumps(tables), FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        with tarfile.open(out["file"]) as tar:
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+        self.assertEqual(c_counts["tables"], {"My Schema.Odd Table": 9, "work.heads": 3})
+        sqls = [c["stdin"] for c in self.calls("docker-snap-sql")]
+        self.assertTrue(any('"My Schema"."Odd Table"' in s for s in sqls), sqls)
+
+    def test_dump_fails_when_pg_dump_fails_or_psql_dies_early(self):
+        # spec: specs/ap/archive.md#R61
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        # pg_dump fails: no file, no .part, no .partial, snapshot session closed.
+        code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
+        self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
+        self.assertEqual(len(self.calls("docker-snap-open")), 1)
+        self.assertEqual(len(self.calls("docker-snap-closed")), 1)
+
+        # psql session dies before pg_dump ends: dump_counts_failed, no file/part/partial left.
+        self.log.unlink()
+        code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="die_after_counts", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["error"]), (1, "dump_counts_failed"))
+        self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
+
+        # no snapshot or early EOF: dump_counts_failed, no file left.
+        for mode in ("no_snapshot", "eof"):
+            with self.subTest(mode=mode):
+                self.log.unlink()
+                code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE=mode, FAKE_DATABASES="corpus")
+                self.assertEqual((code, out["error"]), (1, "dump_counts_failed"))
+                self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
 
     def test_dump_hot_skips_scratch_and_refuses_empty_or_low_disk(self):
         import importlib.machinery, importlib.util
@@ -1007,7 +1145,7 @@ class PrivateDatabase(Bed):
             code, out, _ = self.ap_pg(verb, FAKE_DATABASES="corpus\npostgres\nrehearse_copy")
             self.assertEqual((code, out["databases"]), (0, ["corpus", "postgres"]), verb)
             with tarfile.open(out["file"]) as tar:
-                self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+                self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
 
     def test_the_private_dump_holds_that_database_alone_in_a_directory_of_its_own(self):
         self.created()
@@ -1018,8 +1156,17 @@ class PrivateDatabase(Bed):
         self.assertRegex(path.name, r"^ap-pg-academy-\d{8}T\d{6}Z\.dump$")
         self.assertEqual((stat.S_IMODE(path.stat().st_mode), stat.S_IMODE(path.parent.stat().st_mode)), (0o600, 0o700))
         with tarfile.open(path) as tar:
-            self.assertEqual(tar.getnames(), ["academy.dump"])
+            self.assertEqual(tar.getnames(), ["academy.dump", "academy.counts.json"])
         self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n.endswith(".dump")], [])
+
+    def test_restore_handles_tar_with_counts_member(self):
+        # spec: specs/ap/archive.md#R61
+        self.created()
+        _, own, _ = self.ap_pg("dump-private")
+        with tarfile.open(own["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["academy.dump", "academy.counts.json"])
+        code, out, _ = self.ap_pg("restore", "--file", own["file"], "--database", "academy", "--into", "rehearse_cnt")
+        self.assertEqual((code, out["ok"]), (0, True), out)
 
     def test_a_private_dump_that_cannot_be_read_back_leaves_no_file(self):
         self.created()
