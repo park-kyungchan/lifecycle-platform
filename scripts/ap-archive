@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -50,6 +51,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 
 DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_RCLONE_CONFIG = "/root/.config/rclone/rclone.conf"
@@ -62,6 +64,7 @@ DEFAULT_CORPUS_RELEASES = "/var/lib/agent-platform/corpus-releases"
 DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
 DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
 DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
+DEFAULT_REVIEWS = "/var/lib/agent-platform/reviews"
 DEFAULT_ONT_V2 = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 DEFAULT_KEY_SECRET = "vps-store-backup-key-2026-12"
@@ -90,6 +93,14 @@ CLASSES = {
 }
 ALLOWED_PROD_REMOTE = "gdrive-lifecycle"
 UPLOAD_ONLY_CLASSES = frozenset(k for k, v in CLASSES.items() if v.get("upload_only"))
+POLICY_PRUNE_CLASSES = frozenset({
+    "session-records", "agy-sessions", "task-dirs", "evals-gt7d",
+    "units-closed-gt7d", "deliver-reviews-gt7d", "corpus-releases-old",
+})
+REVIEW_PREFIX_RE = re.compile(r"^(act-rq-[0-9a-f]{32})")
+FILE_URI_BYTES_RE = re.compile(rb"file://[^\x00-\x20\x7f\"'<>\\|]+")
+FILE_URI_STR_RE = re.compile(r"file://[^\s\"'<>\\|]+")
+BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 STRICT_NO_HARDLINK_CLASSES = frozenset({
     "session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old",
     "ont-v2-frozen", "pg-hot-dumps-old",
@@ -166,7 +177,7 @@ def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
     known = {"plan": (), "plan-rebuildable": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
              "prove": (), "restore": ("--into", "--key-file"),
-             "prune": ("--owner-word", "--client", "--agent", "--session"),
+             "prune": ("--owner-word", "--policy", "--client", "--agent", "--session"),
              "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
@@ -196,7 +207,12 @@ def parse_args(argv):
         return verb, words[0], opts
     if verb == "prove" and len(words) == 1 and not opts:
         return verb, words[0], opts
-    if verb in ("restore", "prune", "prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+    if verb == "prune":
+        base = {"--client", "--agent", "--session"}
+        if len(words) == 1 and set(opts) in (base | {"--owner-word"}, base | {"--policy"}) and all(opts.values()):
+            return verb, words[0], opts
+        return None
+    if verb in ("restore", "prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
         return verb, words[0], opts
     return None
@@ -1329,21 +1345,37 @@ def do_reconcile_only(cls):
         state.unlock()
 
 
-def verify_step(state, rec, remote):
-    """R18: `verified` when the listing holds exactly one object of the name with the record's MD5 and byte count."""
+def check_remote_object(rec, remote, fail_fn=fail, require_id=False):
+    """R18 Drive check: return remote object ID when listing holds exactly one object matching name, MD5, size
+    (and rec['remote_id'] when set or required)."""
     listing = list_remote(remote, CLASSES[rec["class"]]["dir"])
     if listing is None:
-        raise fail("remote_failed", rec)
+        raise fail_fn("remote_failed")
     objs = [o for o in listing if o.get("Name") == object_name(rec["id"])]
     if len(objs) != 1:
-        raise fail("readback_mismatch", rec)
+        raise fail_fn("readback_mismatch")
     o = objs[0]
     hashes = o.get("Hashes") if isinstance(o.get("Hashes"), dict) else {}
     md5 = hashes.get("md5") or hashes.get("MD5") or ""
-    if not isinstance(md5, str) or md5.lower() != rec["md5"] or o.get("Size") != rec["remote_bytes"]:
-        raise fail("readback_mismatch", rec)
+    want_md5 = rec.get("md5")
+    want_size = rec.get("remote_bytes")
+    if (
+        not isinstance(md5, str) or not isinstance(want_md5, str) or not want_md5
+        or md5.lower() != want_md5.lower()
+        or want_size is None or o.get("Size") != want_size
+    ):
+        raise fail_fn("readback_mismatch")
     rid = o.get("ID")
-    new = dict(rec, state="verified", remote_id=rid if isinstance(rid, str) else "")
+    rid = rid if isinstance(rid, str) else ""
+    if require_id and (not rec.get("remote_id") or rid != rec["remote_id"]):
+        raise fail_fn("readback_mismatch")
+    return rid
+
+
+def verify_step(state, rec, remote):
+    """R18: `verified` when the listing holds exactly one object of the name with the record's MD5 and byte count."""
+    rid = check_remote_object(rec, remote, fail_fn=lambda code: fail(code, rec))
+    new = dict(rec, state="verified", remote_id=rid)
     state.append(new)
     _record_store_or_fail(new)
     return new
@@ -2368,6 +2400,147 @@ def live_archive_state(rec):
     return (st if isinstance(st, str) else None), sv, True
 
 
+def ont_fn(name, parameters, role_env=None):
+    """One call of `ont fn <name>`: ("ok", answer), ("refused", code) or ("unreadable", None)."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    if role_env:
+        env["ONT_ROLE"] = role_env
+    try:
+        done = subprocess.run(["ont", "fn", name], input=dumps({"parameters": parameters}).encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unreadable", None
+    if not isinstance(v, dict):
+        return "unreadable", None
+    if v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v["code"]
+    if done.returncode != 0 or "answer" not in v:
+        return "unreadable", None
+    return "ok", v["answer"]
+
+
+def policy_oid(key):
+    return {"object_type": "standing_prune_policy", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key}
+
+
+def check_policy(policy_key, cls):
+    """Read standing_prune_policy `policy_key`; refuse policy_<reason> unless active, enforce, v3_host_restore,
+    and listing `cls`."""
+    kind, env_v = ont_raw_envelope(["get"], {"id": policy_oid(policy_key)}, role_env="prune_runner")
+    if kind == "refused":
+        code = env_v.get("code")
+        raise refuse("policy_missing" if code == "unavailable" else f"policy_{code}")
+    if kind != "ok":
+        raise refuse("policy_unreadable")
+    objs = (env_v.get("result") or {}).get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict):
+        raise refuse("policy_missing")
+    obj = objs[0]
+    pk = head_field(obj, "policy_key")
+    if isinstance(pk, str) and pk != policy_key:
+        raise refuse("policy_mismatch")
+    if head_field(obj, "status") != "active":
+        raise refuse("policy_not_active")
+    if head_field(obj, "mode") != "enforce":
+        raise refuse("policy_not_enforced")
+    if head_field(obj, "verification_profile") != "v3_host_restore":
+        raise refuse("policy_profile_invalid")
+    classes = head_field(obj, "classes")
+    if not isinstance(classes, list) or cls not in classes:
+        raise refuse("policy_class_not_allowed")
+    return obj
+
+
+def check_auto_prune_gate(policy_key, rec):
+    """Ask `sql_auto_prune_gate_ok` via `ont fn` with `bytes_freed = rec['bytes']` before the first delete."""
+    rec_bytes = rec.get("bytes")
+    if not isinstance(rec_bytes, int) or isinstance(rec_bytes, bool) or rec_bytes < 0:
+        raise refuse("archive_bytes_missing")
+    kind, ans = ont_fn(
+        "sql_auto_prune_gate_ok",
+        {"policy_key": policy_key, "archive_word_target": target_of(rec), "bytes_freed": rec_bytes},
+        role_env="prune_runner",
+    )
+    if kind == "refused":
+        raise refuse(ans)
+    if kind != "ok":
+        raise refuse("store_unreadable")
+    if ans != "ok":
+        raise refuse(ans if isinstance(ans, str) and ans else "auto_prune_gate_refused")
+
+
+def auto_prune_body(rec, policy_key, agent, session):
+    """Store request: auto_prune_offload_archive under policy `policy_key`, request id `<id>-auto-prune`."""
+    params = {
+        "archive": archive_oid(rec),
+        "policy": policy_oid(policy_key),
+        "policy_key": policy_key,
+        "deleted": rec.get("deleted", 0),
+        "bytes_freed": rec.get("bytes_freed", 0),
+        "client": rec.get("client", "ap-archive"),
+        "agent": agent,
+    }
+    for k in ("kept_changed", "kept_open", "kept_with_session", "already_absent"):
+        if isinstance(rec.get(k), int):
+            params[k] = rec[k]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {
+        "action_type": "auto_prune_offload_archive",
+        "request_id": _bounded_req_id("", rec["id"], "-auto-prune"),
+        "agent": agent,
+        "session": session,
+        "role": "prune_runner",
+        "parameters": params,
+    }
+
+
+def close_policy_body(rec, policy_key, agent, session):
+    """Store request: close_offload_archive with `prune_policy_id`, request id `<id>-close`."""
+    params = {"archive": archive_oid(rec), "prune_policy_id": policy_key, "agent": agent}
+    for k in ("kept_changed", "kept_open", "kept_with_session", "already_absent"):
+        if isinstance(rec.get(k), int):
+            params[k] = rec[k]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {
+        "action_type": "close_offload_archive",
+        "request_id": _bounded_req_id("", rec["id"], "-close"),
+        "agent": agent,
+        "session": session,
+        "role": "prune_runner",
+        "parameters": params,
+    }
+
+
+def finish_policy_prune(state, rec, policy_key, session):
+    """Apply idempotent `auto_prune_offload_archive` + `close_offload_archive` (prune_policy_id) and record `closed`."""
+    live_st, _, ok = live_archive_state(rec)
+    if not ok:
+        raise fail("policy_apply_refused", rec)
+    if live_st != "closed":
+        if live_st != "pruned":
+            k1, g1 = ont(["action", "apply", "--client", rec["client"]],
+                         auto_prune_body(rec, policy_key, rec["agent"], session),
+                         role_env="prune_runner")
+            if k1 != "ok" or g1.get("outcome") not in ("applied", "already_applied"):
+                raise fail("policy_apply_refused", rec)
+        k2, g2 = ont(["action", "apply", "--client", rec["client"]],
+                     close_policy_body(rec, policy_key, rec["agent"], session),
+                     role_env="prune_runner")
+        if k2 != "ok" or g2.get("outcome") not in ("applied", "already_applied"):
+            raise fail("policy_apply_refused", rec)
+    new = dict(rec, state="closed")
+    state.append(new)
+    return new
+
+
 def use_word(state, rec, session, schema_ver=None):
     """R28: apply `<id>-prune` + `<id>-close` on work@56+ (detected from confirmed live store schema version),
     skipping prune if backfilled archive is already `pruned`; failing closed on unreadable schema or state."""
@@ -2465,7 +2638,7 @@ def walk_parent(path):
     return fd, parts[-1]
 
 
-def probe(row, held, delete=False):
+def probe(row, held, delete=False, require_single_link=False):
     """The state of one manifest file now: "absent", "changed", "open" or "same"; with `delete`, a file found "same"
     is deleted through the same descriptor of its directory, and "deleted" is answered."""
     got = walk_parent(row["path"])
@@ -2477,7 +2650,13 @@ def probe(row, held, delete=False):
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return "absent"
-        if not stat.S_ISREG(st.st_mode) or st.st_size != row["size"] or st.st_mtime_ns != row["mtime_ns"]:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size != row["size"]
+            or st.st_mtime_ns != row["mtime_ns"]
+            or (row.get("st_ino") is not None and st.st_ino != row["st_ino"])
+            or (require_single_link and st.st_nlink > 1)
+        ):
             return "changed"
         if held is None or (st.st_dev, st.st_ino) in held:
             return "open"
@@ -2571,17 +2750,90 @@ def _jsonl_stamps_ok(stamps, skip=()):
     return True
 
 
-def prune_session(key, rows, counts, jsonl_stamps=None):
+def _unlink_symlink(rpath):
+    """Unlink a skipped symlink inside a pruned unit without following symlinks."""
+    got = walk_parent(rpath)
+    if isinstance(got, str):
+        return
+    fd, name = got
+    try:
+        st = os.lstat(name, dir_fd=fd)
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(name, dir_fd=fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _remove_dirs_list(dirs):
+    """Remove directories in `dirs` deepest first; leave non-empty or replaced directories."""
+    removed = 0
+    for d in sorted(set(dirs), key=lambda d: (-d.count("/"), d)):
+        got = walk_parent(d)
+        if isinstance(got, str):
+            continue
+        fd, name = got
+        try:
+            os.rmdir(name, dir_fd=fd)
+            removed += 1
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return removed
+
+
+def _walk_unit_extra(unit_dir, manifest_paths, links_budget):
+    """Walk `unit_dir` without following symlinks directly before the first delete of a policy unit.
+    Returns `(extra_links, extra_dirs)` when every entry is a dir, a manifest regular file, or a symlink inside
+    `links_budget`; else None (unknown/unreadable entry, extra regular file, special file, or too many links)."""
+    try:
+        dst = os.lstat(unit_dir)
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return None
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+        return None
+    links, dirs, stack = [], [rel(unit_dir)], [unit_dir]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(est.st_mode):
+                if len(links) >= links_budget:
+                    return None
+                links.append(rel(e.path))
+            elif stat.S_ISDIR(est.st_mode):
+                dirs.append(rel(e.path))
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                if rel(e.path) not in manifest_paths:
+                    return None
+            else:
+                return None
+    return links, dirs
+
+
+def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False,
+                  require_single_link=False, extra_links=(), extra_dirs=None, rmdir_key=True):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
-    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
+    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() at most once per
+    PRUNE_SESSION_PROC_INTERVAL_S when `proc_once_per_unit` is set (else per-file for small units as before);
     a failed test stops the session. Returns the number of emptied directories removed."""
     held = open_inodes()
+    last_scan = time.monotonic()
     if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
         for r in rows:
             counts["already_absent" if file_absent(r) else "kept_protected"] += 1
         return 0
-    seen = [(r, probe(r, held)) for r in rows]
+    seen = [(r, probe(r, held, require_single_link=require_single_link)) for r in rows]
     if any(s in ("changed", "open") for _, s in seen):
         for _, s in seen:
             counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
@@ -2594,20 +2846,25 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
         else:
             todo.append(r)
     if not todo:
-        return remove_dirs(key, rows)
-    held = open_inodes()
-    if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
-        for r in todo:
-            counts["already_absent" if file_absent(r) else "kept_protected"] += 1
-        return 0
-    last_scan = time.monotonic()
-    per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
+        for lp in extra_links:
+            _unlink_symlink(lp)
+        if extra_dirs is not None:
+            return _remove_dirs_list(extra_dirs)
+        return remove_dirs(key, rows) if rmdir_key else 0
+    if not proc_once_per_unit:
+        held = open_inodes()
+        last_scan = time.monotonic()
+        if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
+            for r in todo:
+                counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+            return 0
+    per_file = (not proc_once_per_unit) and (len(todo) <= PRUNE_SESSION_PROC_BATCH)
     deleted_paths = set()
     for n, r in enumerate(todo):
         now_m = time.monotonic()
         if n > 0 and (
             per_file
-            or n % PRUNE_SESSION_PROC_BATCH == 0
+            or (not proc_once_per_unit and n % PRUNE_SESSION_PROC_BATCH == 0)
             or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
         ):
             held = open_inodes()
@@ -2616,7 +2873,7 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
             for rem in todo[n:]:
                 counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
             return 0
-        s = probe(r, held, delete=True)
+        s = probe(r, held, delete=True, require_single_link=require_single_link)
         if s == "absent":
             counts["already_absent"] += 1
         elif s == "deleted":
@@ -2627,7 +2884,11 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
             counts["kept_changed" if s == "changed" else "kept_open"] += 1
             counts["kept_with_session"] += len(todo) - n - 1
             return 0
-    return remove_dirs(key, rows)
+    for lp in extra_links:
+        _unlink_symlink(lp)
+    if extra_dirs is not None:
+        return _remove_dirs_list(extra_dirs)
+    return remove_dirs(key, rows) if rmdir_key else 0
 
 
 def _rename_noreplace_at(dir_fd, src_name, dst_name):
@@ -2905,6 +3166,34 @@ def _session_disk_jsonls(key, rows):
     return found
 
 
+def _cwd_protected(v):
+    """True when a session/conversation cwd fails N/P. An existing path must be a dir clear of N and P; a missing
+    path is judged by its name as written and by the real path of its nearest existing parent (N only)."""
+    if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
+        return True
+    try:
+        v.encode("utf-8")
+        if name_protected(v):
+            return True
+        if os.path.lexists(v):
+            return (not os.path.isdir(v)) or repo_protected(v)
+        cur = os.path.normpath(v)
+        tail = []
+        while True:
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            tail.append(os.path.basename(cur))
+            cur = parent
+            if os.path.lexists(cur):
+                real_parent = os.path.realpath(cur)
+                if name_protected(real_parent):
+                    return True
+                return name_protected(os.path.join(real_parent, *reversed(tail)))
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        return True
+
+
 def _judge_session(rows, key=None):
     """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None."""
     try:
@@ -2952,12 +3241,7 @@ def _judge_session(rows, key=None):
                             if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
                                 return None
                             if v not in seen_cwds:
-                                try:
-                                    v.encode("utf-8")
-                                    bad = name_protected(v) or not os.path.isdir(v) or repo_protected(v)
-                                except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
-                                    return None
-                                if bad:
+                                if _cwd_protected(v):
                                     return None
                                 seen_cwds.add(v)
                     st2 = os.fstat(f.fileno())
@@ -2979,12 +3263,554 @@ def session_protected(rows, key=None):
     return _judge_session(rows, key=key) is None
 
 
+# ---- policy prune helpers (work@63) ----
+
+def _claude_project_slug(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.normpath(path))
+
+
+def proc_snapshot():
+    """Read living processes' `cwds`, `cwd_slugs`, and raw `cmdline`/`environ` texts from /proc (AP_ARCHIVE_PROC);
+    None when /proc cannot be read."""
+    base = os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    try:
+        pids = [n for n in os.listdir(base) if n.isdigit()]
+    except OSError:
+        return None
+    cwds, cwd_slugs, texts = set(), set(), []
+    for pid in pids:
+        pdir = os.path.join(base, pid)
+        try:
+            target = os.readlink(os.path.join(pdir, "cwd"))
+            norm = os.path.normpath(target)
+            cwds.add(norm)
+            cwd_slugs.add(_claude_project_slug(norm))
+            try:
+                cwd_slugs.add(_claude_project_slug(os.path.realpath(norm)))
+            except OSError:
+                pass
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return None
+        for fname in ("cmdline", "environ"):
+            try:
+                with open(os.path.join(pdir, fname), "rb") as f:
+                    raw = f.read()
+                if raw:
+                    texts.append(raw.replace(b"\x00", b" ").decode("utf-8", "replace"))
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            except OSError:
+                return None
+    return {"cwds": cwds, "cwd_slugs": cwd_slugs, "texts": texts}
+
+
+def _id_in_proc_texts(ident, texts):
+    if not ident or not texts:
+        return False
+    pat = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(ident) + r"(?![A-Za-z0-9_-])", re.IGNORECASE)
+    return any(pat.search(t) for t in texts)
+
+
+def _session_in_proc(key, snap):
+    parts = key.split("/")
+    sid = parts[-1]
+    proj = parts[-2] if len(parts) >= 3 and parts[-3] == "projects" else None
+    if proj is not None and proj in snap["cwd_slugs"]:
+        return True
+    return _id_in_proc_texts(sid, snap["texts"])
+
+
+def _decode_file_uri(raw_uri):
+    """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_uri)
+    except ValueError:
+        return None
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    if BAD_PCT_RE.search(parsed.path):
+        return None
+    try:
+        decoded = urllib.parse.unquote(parsed.path, encoding="utf-8", errors="strict")
+    except (UnicodeError, ValueError):
+        return None
+    if not decoded or "\x00" in decoded or not os.path.isabs(decoded):
+        return None
+    return decoded
+
+
+def _agy_db_uris(db_abs):
+    """Return decoded paths for every `file://` URI in `trajectory_metadata_blob.data` (opened immutable=1);
+    None when unreadable, undecodable, or empty."""
+    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    paths = []
+    for (data,) in rows:
+        if isinstance(data, str):
+            raw_uris = FILE_URI_STR_RE.findall(data)
+        elif isinstance(data, (bytes, bytearray, memoryview)):
+            raw_bytes = FILE_URI_BYTES_RE.findall(bytes(data))
+            try:
+                raw_uris = [b.decode("utf-8") for b in raw_bytes]
+            except UnicodeError:
+                return None
+        else:
+            return None
+        for u in raw_uris:
+            p = _decode_file_uri(u)
+            if p is None:
+                return None
+            paths.append(p)
+    return paths if paths else None
+
+
+def _judge_agy_session(db_rel, rows):
+    """Judge an agy conversation by `trajectory_metadata_blob.data` (immutable=1, no `-wal`).
+    Returns `{db_rel: (dev, ino, size, mtime_ns)}` when safe, else None."""
+    if not db_rel:
+        return None
+    if any(name_protected(r["path"]) for r in rows):
+        return None
+    db_abs = "/" + db_rel
+    if any(r["path"] == db_rel + "-wal" for r in rows) or os.path.lexists(db_abs + "-wal"):
+        return None
+    got = walk_parent(db_rel)
+    if isinstance(got, str):
+        return None
+    pfd, name = got
+    try:
+        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        os.close(pfd)
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    paths = _agy_db_uris(db_abs)
+    if not paths:
+        return None
+    for p in paths:
+        if _cwd_protected(p):
+            return None
+    try:
+        st2 = os.lstat(db_abs)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st2.st_mode) or (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) != stamp:
+        return None
+    return {db_rel: stamp}
+
+
+def agy_sessions_of(rows):
+    """Group `agy-sessions` manifest rows by `(acct_cli_root, sid)`. Returns `(units, bad_rows)` where each unit is
+    `(unit_key, sid, db_rel, brain_dir_abs, sorted_rows_with_db_last)`."""
+    pat = re.compile(r"^(.*/\.gemini/antigravity-cli)/(brain|conversations)/([^/]+)(?:/.*)?$")
+    groups, order, bad = {}, [], []
+    for r in rows:
+        m = pat.match(r["path"])
+        if not m:
+            bad.append(r)
+            continue
+        cli_root, sub, entry = m.group(1), m.group(2), m.group(3)
+        sid = entry.split(".", 1)[0]
+        if not UUID_RE.fullmatch(sid):
+            bad.append(r)
+            continue
+        key = f"{cli_root}/{sid.lower()}"
+        if key not in groups:
+            groups[key] = (cli_root, sid.lower(), [])
+            order.append(key)
+        groups[key][2].append(r)
+    units = []
+    for key in order:
+        cli_root, sid, rs = groups[key]
+        db_rel = f"{cli_root}/conversations/{sid}.db"
+        db_row = next((r["path"] for r in rs if r["path"].lower() == db_rel.lower()), None)
+        brain_dir = f"/{cli_root}/brain/{sid}"
+        # Keep the actual casing if present in manifest.
+        for r in rs:
+            m = pat.match(r["path"])
+            if m and m.group(2) == "brain":
+                brain_dir = f"/{m.group(1)}/brain/{m.group(3)}"
+                break
+        rs_sorted = sorted(rs, key=lambda r: (r["path"] == db_row, r["path"]))
+        units.append((key, sid, db_row, brain_dir, rs_sorted))
+    return units, bad
+
+
+def prefix_dirs_of(rows, root_rel, depth):
+    """Group manifest rows by their path prefix `depth` components below `root_rel`; refuses `work_root_differs`
+    when any row lies outside `root_rel`."""
+    rparts = [p for p in root_rel.split("/") if p]
+    groups, order = {}, []
+    for r in rows:
+        parts = r["path"].split("/")
+        if parts[: len(rparts)] != rparts or len(parts) < len(rparts) + depth:
+            raise refuse("work_root_differs")
+        key = "/".join(parts[: len(rparts) + depth])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order]
+
+
+def reviews_of(rows, root_rel):
+    """Group `deliver-reviews-gt7d` rows directly inside `root_rel` sharing `act-rq-<32 hex>`.
+    Rows under `kept` or not directly inside `root_rel` or without the prefix return in `protected`."""
+    rparts = [p for p in root_rel.split("/") if p]
+    groups, order, protected = {}, [], []
+    for r in rows:
+        parts = r["path"].split("/")
+        if parts[: len(rparts)] != rparts or len(parts) <= len(rparts):
+            raise refuse("work_root_differs")
+        if len(parts) != len(rparts) + 1 or parts[len(rparts)] == "kept":
+            protected.append(r)
+            continue
+        m = REVIEW_PREFIX_RE.match(parts[-1])
+        if not m:
+            protected.append(r)
+            continue
+        key = f"{root_rel}/{m.group(1)}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order], protected
+
+
+@contextlib.contextmanager
+def _corpus_locks_and_keep(root):
+    """Hold shared non-blocking flocks on `.build.lock` and `.current.lock` while yielding `current.json` keep set
+    (`release_id`, `previous`), or None when locked/unreadable."""
+    fds = []
+    keep = None
+    try:
+        for lock_name in (".build.lock", ".current.lock"):
+            lp = os.path.join(root, lock_name)
+            try:
+                lst = os.lstat(lp)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                yield None
+                return
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                yield None
+                return
+            try:
+                fd = os.open(lp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                yield None
+                return
+            fds.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                yield None
+                return
+        try:
+            with open(os.path.join(root, "current.json"), "rb") as f:
+                cur = json.loads(f.read().decode("utf-8"))
+        except (OSError, ValueError):
+            yield None
+            return
+        if not isinstance(cur, dict):
+            yield None
+            return
+        rel_id = cur.get("release_id")
+        if not isinstance(rel_id, str) or not rel_id.strip():
+            yield None
+            return
+        keep = {rel_id.strip()}
+        prev = cur.get("previous")
+        if isinstance(prev, str) and prev.strip():
+            keep.add(prev.strip())
+        yield keep
+    finally:
+        for fd in fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _count_unit_kept(rs, counts, bucket="kept_protected"):
+    for r in rs:
+        counts["already_absent" if file_absent(r) else bucket] += 1
+
+
+def _policy_prune_unit(cls, key, rs, counts, rec, links_budget, snap, effect_occurred=False,
+                       db_rel=None, brain_dir=None, sid=None):
+    """Run checks and delete one policy unit; returns `(new_links_budget, new_effect_occurred)`."""
+    manifest_paths = {r["path"] for r in rs}
+    if any(name_protected(r["path"]) for r in rs):
+        _count_unit_kept(rs, counts, "kept_protected")
+        return links_budget, effect_occurred
+
+    def _kept_delta():
+        return counts["kept_changed"] + counts["kept_open"] + counts["kept_with_session"] + counts["kept_protected"]
+
+    if cls == "session-records":
+        if _session_in_proc(key, snap):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        stamps = _judge_session(rs, key=key)
+        if stamps is None:
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        abs_dir = "/" + key
+        extra_links, extra_dirs = [], None
+        if os.path.lexists(abs_dir):
+            if dir_has_repo(abs_dir):
+                _count_unit_kept(rs, counts, "kept_protected")
+                return links_budget, effect_occurred
+            walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
+            if walked is None:
+                _count_unit_kept(rs, counts, "kept_changed")
+                return links_budget, effect_occurred
+            extra_links, extra_dirs = walked
+        kb = _kept_delta()
+        d = prune_session(key, rs, counts, jsonl_stamps=stamps, proc_once_per_unit=True,
+                          require_single_link=True, extra_links=extra_links, extra_dirs=extra_dirs)
+        if _kept_delta() == kb:
+            links_budget -= len(extra_links)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    if cls == "agy-sessions":
+        if _id_in_proc_texts(sid, snap["texts"]):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        stamps = _judge_agy_session(db_rel, rs)
+        if stamps is None:
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        extra_links, extra_dirs = [], None
+        if os.path.lexists(brain_dir):
+            if dir_has_repo(brain_dir):
+                _count_unit_kept(rs, counts, "kept_protected")
+                return links_budget, effect_occurred
+            walked = _walk_unit_extra(brain_dir, manifest_paths, links_budget)
+            if walked is None:
+                _count_unit_kept(rs, counts, "kept_changed")
+                return links_budget, effect_occurred
+            extra_links, extra_dirs = walked
+        kb = _kept_delta()
+        d = prune_session(key, rs, counts, jsonl_stamps=stamps, proc_once_per_unit=True,
+                          require_single_link=True, extra_links=extra_links, extra_dirs=extra_dirs, rmdir_key=False)
+        if _kept_delta() == kb:
+            links_budget -= len(extra_links)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    if cls == "task-dirs":
+        exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
+        abs_dir = "/" + key
+        if os.path.lexists(abs_dir) and dir_has_repo(abs_dir):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
+            _count_unit_kept(rs, counts, "kept_with_session")
+            return links_budget, effect_occurred
+        walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
+        if walked is None:
+            _count_unit_kept(rs, counts, "kept_changed")
+            return links_budget, effect_occurred
+        extra_links, extra_dirs = walked
+        kb = _kept_delta()
+        d = prune_session(key, rs, counts, proc_once_per_unit=True, extra_links=extra_links, extra_dirs=extra_dirs)
+        if _kept_delta() == kb:
+            links_budget -= len(extra_links)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    if cls == "deliver-reviews-gt7d":
+        d = prune_session(key, rs, counts, proc_once_per_unit=True, require_single_link=True, rmdir_key=False)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    abs_dir = "/" + key
+    unit_name = os.path.basename(key)
+    if cls == "evals-gt7d":
+        suite_name = os.path.basename(os.path.dirname(key))
+        if "gate-mol" in suite_name or "gate-mol" in unit_name or _cwd_under(abs_dir, snap["cwds"]):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        is_dir_unit = os.path.isdir(abs_dir) and not os.path.islink(abs_dir)
+        extra_links, extra_dirs = [], None
+        if os.path.lexists(abs_dir):
+            if os.path.islink(abs_dir):
+                _count_unit_kept(rs, counts, "kept_changed")
+                return links_budget, effect_occurred
+            if is_dir_unit:
+                if dir_has_repo(abs_dir):
+                    _count_unit_kept(rs, counts, "kept_protected")
+                    return links_budget, effect_occurred
+                walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
+                if walked is None:
+                    _count_unit_kept(rs, counts, "kept_changed")
+                    return links_budget, effect_occurred
+                extra_links, extra_dirs = walked
+        kb = _kept_delta()
+        d = prune_session(key, rs, counts, proc_once_per_unit=True, extra_links=extra_links,
+                          extra_dirs=extra_dirs, rmdir_key=is_dir_unit)
+        if _kept_delta() == kb:
+            links_budget -= len(extra_links)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    if cls == "units-closed-gt7d":
+        if unit_name == "_base" or _cwd_under(abs_dir, snap["cwds"]):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        if os.path.lexists(abs_dir) and dir_has_repo(abs_dir):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
+        if walked is None:
+            _count_unit_kept(rs, counts, "kept_changed")
+            return links_budget, effect_occurred
+        extra_links, extra_dirs = walked
+        kb = _kept_delta()
+        d = prune_session(key, rs, counts, proc_once_per_unit=True, extra_links=extra_links, extra_dirs=extra_dirs)
+        if _kept_delta() == kb:
+            links_budget -= len(extra_links)
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    if cls == "corpus-releases-old":
+        if unit_name.startswith(".") or _cwd_under(abs_dir, snap["cwds"]):
+            _count_unit_kept(rs, counts, "kept_protected")
+            return links_budget, effect_occurred
+        corpus_root = os.path.abspath(os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES)
+        with _corpus_locks_and_keep(corpus_root) as keep_set:
+            if keep_set is None or unit_name in keep_set:
+                _count_unit_kept(rs, counts, "kept_protected")
+                return links_budget, effect_occurred
+            if os.path.lexists(abs_dir) and dir_has_repo(abs_dir):
+                _count_unit_kept(rs, counts, "kept_protected")
+                return links_budget, effect_occurred
+            walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
+            if walked is None:
+                _count_unit_kept(rs, counts, "kept_changed")
+                return links_budget, effect_occurred
+            extra_links, extra_dirs = walked
+            kb = _kept_delta()
+            d = prune_session(key, rs, counts, proc_once_per_unit=True, require_single_link=True,
+                              extra_links=extra_links, extra_dirs=extra_dirs)
+            if _kept_delta() == kb:
+                links_budget -= len(extra_links)
+            return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+
+    _count_unit_kept(rs, counts, "kept_protected")
+    return links_budget, effect_occurred
+
+
+def do_prune_policy(state, rec, opts):
+    """Autonomous `prune <id> --policy <key>`: policy -> gate -> Drive -> units (STOP/policy recheck each) -> store."""
+    policy_key = opts["--policy"]
+    cls = rec.get("class")
+    if cls not in POLICY_PRUNE_CLASSES:
+        raise refuse("upload_only_class")
+    if rec.get("state") == "pruned":
+        if rec.get("prune_policy_id") != policy_key:
+            raise refuse("record_not_restorable")
+        if rec.get("client") != opts["--client"] or rec.get("agent") != opts["--agent"]:
+            raise refuse("close_other_actor")
+        return finish_policy_prune(state, rec, policy_key, opts["--session"])
+    if rec.get("state") != "restorable":
+        raise refuse("record_not_restorable")
+    rows = manifest_rows(state, rec)
+    if rows is None:
+        raise refuse("record_not_restorable")
+    if cls == "task-dirs":
+        rec_work = rec.get("work_root")
+        if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
+            raise refuse("work_root_differs")
+    check_policy(policy_key, cls)
+    check_auto_prune_gate(policy_key, rec)
+    _, remote = settings()
+    if remote is None:
+        raise refuse("remote_missing")
+    check_remote_object(rec, remote, fail_fn=refuse, require_id=True)
+
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
+              "already_absent": 0, "bytes_freed": 0}
+    bad_rows = []
+    if cls == "session-records":
+        units = [(key, rs, None, None, None) for key, rs in sessions_of(rows)]
+    elif cls == "agy-sessions":
+        agy_units, bad_rows = agy_sessions_of(rows)
+        units = [(key, rs, db_rel, brain_dir, sid) for key, sid, db_rel, brain_dir, rs in agy_units]
+    elif cls == "task-dirs":
+        units = [(key, rs, None, None, None) for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"])))]
+    elif cls == "evals-gt7d":
+        root_rel = rel(os.path.abspath(os.environ.get("AP_ARCHIVE_EVALS") or DEFAULT_EVALS))
+        units = [(key, rs, None, None, None) for key, rs in prefix_dirs_of(rows, root_rel, 2)]
+    elif cls == "units-closed-gt7d":
+        root_rel = rel(os.path.abspath(os.environ.get("AP_ARCHIVE_UNITS") or DEFAULT_UNITS))
+        units = [(key, rs, None, None, None) for key, rs in prefix_dirs_of(rows, root_rel, 1)]
+    elif cls == "corpus-releases-old":
+        root_rel = rel(os.path.abspath(os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES))
+        units = [(key, rs, None, None, None) for key, rs in prefix_dirs_of(rows, root_rel, 1)]
+    elif cls == "deliver-reviews-gt7d":
+        root_rel = rel(os.path.abspath(os.environ.get("AP_ARCHIVE_REVIEWS") or DEFAULT_REVIEWS))
+        groups, bad_rows = reviews_of(rows, root_rel)
+        units = [(key, rs, None, None, None) for key, rs in groups]
+    else:
+        raise refuse("upload_only_class")
+
+    stop_path = os.path.join(state.dir, "STOP")
+    links_budget = rec.get("links_skipped", 0)
+    if not isinstance(links_budget, int) or isinstance(links_budget, bool) or links_budget < 0:
+        links_budget = 0
+    effect_occurred = False
+    for key, rs, db_rel, brain_dir, sid in units:
+        if os.path.lexists(stop_path):
+            raise fail("stopped", rec)
+        try:
+            check_policy(policy_key, cls)
+        except Stop:
+            raise fail("stopped", rec)
+        snap = proc_snapshot()
+        if snap is None:
+            _count_unit_kept(rs, counts, "kept_protected")
+            continue
+        links_budget, effect_occurred = _policy_prune_unit(
+            cls, key, rs, counts, rec, links_budget, snap,
+            effect_occurred=effect_occurred, db_rel=db_rel, brain_dir=brain_dir, sid=sid,
+        )
+    if bad_rows:
+        _count_unit_kept(bad_rows, counts, "kept_protected")
+    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"],
+               prune_policy_id=policy_key)
+    state.append(new)
+    return finish_policy_prune(state, new, policy_key, opts["--session"])
+
+
 def do_prune(rid, opts):
     state = State()
     state.lock()
     rec = state.records().get(rid)
     if rec is None:
         raise refuse("unknown_record")
+    if "--policy" in opts:
+        return do_prune_policy(state, rec, opts)
     if rec.get("state") != "restorable" or rec.get("class") not in CLASSES:
         raise refuse("record_not_restorable")
     if rec.get("class") in UPLOAD_ONLY_CLASSES:

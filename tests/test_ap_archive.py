@@ -265,7 +265,7 @@ class ProtectionRulesTest(unittest.TestCase):
         self.assertTrue(ap_archive.session_protected(make_sess("rel", [json.dumps({"cwd": "rel/path"})])))
         self.assertTrue(ap_archive.session_protected(make_sess("num", [json.dumps({"cwd": 123})])))
         self.assertTrue(ap_archive.session_protected(make_sess("obj", [json.dumps({"cwd": {"cwd": self.plain}})])))
-        self.assertTrue(ap_archive.session_protected(make_sess("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})])))
+        self.assertFalse(ap_archive.session_protected(make_sess("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})])))
         reg = os.path.join(self.base, "afile")
         with open(reg, "w") as f:
             f.write("f")

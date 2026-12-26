@@ -207,6 +207,8 @@ class ArchiveEnv:
         self.words_path = os.path.join(tmp, "words.json")
         write_file(self.words_path, "[]")
         self.ont_log = os.path.join(tmp, "ont-bodies.log")
+        write_file(self.ont_log, "")
+        write_file(os.path.join(tmp, "applied.json"), "{}")
         self._install_fakes()
         self._chmods_to_restore = []
 
@@ -672,9 +674,9 @@ class TestSessionRecords(BaseCase):
         j, _ = self._prune_session([{"cwd": "relative/path"}])
         self.assertTrue(os.path.exists(j))
 
-    def test_missing_cwd_dir_kept(self):
+    def test_missing_cwd_dir_neutral_deleted(self):
         j, _ = self._prune_session([{"cwd": os.path.join(self.e.tmp, "does-not-exist")}])
-        self.assertTrue(os.path.exists(j))
+        self.assertFalse(os.path.exists(j))
 
     def test_cwd_is_file_not_dir_kept(self):
         f = write_file(os.path.join(self.e.tmp, "afile.txt"))
