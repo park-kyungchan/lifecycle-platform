@@ -30,18 +30,18 @@ Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":
 
 For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`):
 
-- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use `helium`, and `neon` only where a measured Helium run failed; corpus embeddings keep the embedding model from `describe`.
-- Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag both runners refuse Academy paths.
+- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use `gemini-helium`, and `gemini-4-neon` only where a measured Helium run failed; corpus embeddings keep the embedding model from `describe`.
+- Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag, `submit` on both runners and `collect` on `ap-batch-claude` refuse Academy paths (`collect` on `ap-batch-vertex` takes no `--academy` and does not check the output path).
 - **`ap-batch-claude`** (key file): `merge-review`, `mining`, `evals`, `drift` when Claude-family judging is required. Interactive Claude runs on `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
 
 ## 4. Archival (`ap-archive`) & `rclone` stalls
 
 - `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive` auto-sets `RCLONE_CONFIG` and tracks ledgers in `work.object_offload_archive` (`sql_archives_pending_prune`).
-- **Upload-only safety boundary**: the 6 cold offload classes defined in `ap-archive` (separate from section 2's six axes) are **upload-only** (`ap-archive` refuses prune). Any deletion requires offline GPG `check-restore` verification AND explicit `owner_word` (`act_class=deletion`).
+- **Upload-only safety boundary**: the classes marked `upload_only` in `ap-archive` (`UPLOAD_ONLY_CLASSES`) are **upload-only** (`ap-archive` refuses `prune` with `upload_only_class`). For the other archive classes, `prune` requires a `restorable` record (set by `check-restore`) and a granted `owner_word` (`act_class=deletion`) for the exact target; `prune-rebuildable` requires that `owner_word` on a `planned` rebuildable record.
 - Never rely on built-in shared `rclone` OAuth clients (`403`/`429` stalls): use managed remote MCP where configured, `gcloud storage` for bulk GCS, or a dedicated user-owned GCP OAuth `client_id` for scheduled Drive sync.
 
 ## 5. Safety boundaries
 
 - Never print, log, commit, or write to store records any OAuth tokens, client secrets, service-account keys, `rclone` configs, or ADC files.
 - Never modify, move, or delete external shared Drive/GCS folders without explicit user instruction in the current task.
-- Verify remote object presence, checksum/size, and required recovery copy before deleting local files after offload; for the 6 cold offload classes, section 4's upload-only gate (`check-restore` + `owner_word`) also applies.
+- Verify remote object presence, checksum/size, and required recovery copy before deleting local files after offload; for classes marked `upload_only` in `ap-archive`, `prune` is refused, and for the other classes section 4's `check-restore` and `owner_word` requirements apply.

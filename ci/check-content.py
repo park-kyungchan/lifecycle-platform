@@ -12,6 +12,7 @@ ontology/work.schema.json does not have, or a name that neither the schema nor t
 Requirements: specs/content/agents-file.md.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
+import ast
 import hashlib
 import json
 import os
@@ -162,19 +163,99 @@ for name, text in texts.items():
 SCHEMA_PATH = ROOT.parent / "ontology/work.schema.json"
 SOURCES = ("crates/ap/src", "engine/crates", "scripts", "content")  # where a code or a member that is no schema name is a literal
 FOREIGN_NAMES = {"academy_operations"}  # a server of another repository, which this check cannot read
+# Programs that live outside this repository (each with its reason).
+FOREIGN_PROGRAMS = {
+    "ap-yt-transcribe": "external YouTube transcription CLI referenced by google-ultra, not stored in this repository",
+}
+PLACEHOLDER = re.compile(r"[<>*{}]")
+
+
+def quoted_spans(text):
+    """(line number, code, text before inline backtick, fence language or None) for every inline span and fenced line."""
+    fence_lang = None
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            if fence_lang is None:
+                info = stripped[3:].strip().split()
+                fence_lang = info[0].lower() if info else ""
+            else:
+                fence_lang = None
+        elif fence_lang is not None:
+            yield number, line, "", fence_lang
+        else:
+            for m in re.finditer(r"`([^`]+)`", line):
+                yield number, m.group(1), line[:m.start()], None
 
 
 def quoted_code(text):
     """(line number, code) of every inline code span and of every line of a fence."""
-    fenced = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-        elif fenced:
-            yield number, line
-        else:
-            for m in re.finditer(r"`([^`]+)`", line):
-                yield number, m.group(1)
+    for number, code, _, _ in quoted_spans(text):
+        yield number, code
+
+
+def ont_commands():
+    """Subcommands of `ont` read from SPECS in engine/crates/ont/src/usage.rs, plus `help`."""
+    text = (ROOT.parent / "engine/crates/ont/src/usage.rs").read_text(encoding="utf-8")
+    cmds = {("help",)}
+    for block in re.findall(r"words:\s*&\[([^\]]+)\]", text):
+        words = tuple(re.findall(r'"([a-z][\w-]*)"', block))
+        if words:
+            cmds.add(words)
+    return cmds
+
+
+def ap_ops():
+    """`op` values accepted by `ap intent` and `ap request`, read from their Rust dispatchers."""
+    found = {}
+    for verb in ("intent", "request"):
+        text = (CRATE / "src" / f"{verb}.rs").read_text(encoding="utf-8")
+        ops = set()
+        for m in re.finditer(r'match r\["op"\]\.as_str\(\)\s*\{([^}]*)\}', text, re.S):
+            for arm in re.findall(r"Some\(([^)]+)\)", m.group(1)):
+                ops.update(re.findall(r'"([a-z_]+)"', arm))
+        if verb == "intent":
+            m = re.search(r"fn members\(op: &str.*?\n    Ok\(match op \{(.*?)\n    \}\)", text, re.S)
+            if m:
+                for line in m.group(1).splitlines():
+                    if "=>" in line and not line.lstrip().startswith("Some("):
+                        ops.update(re.findall(r'"([a-z_]+)"', line.split("=>", 1)[0]))
+        found[verb] = ops
+    return found
+
+
+def tracked_files():
+    """Paths tracked by Git in this repository (from `git ls-files`)."""
+    out = subprocess.run(["git", "-C", str(ROOT.parent), "ls-files", "-z"], capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        return set()
+    return {p for p in out.stdout.split("\0") if p}
+
+
+def py_flags():
+    """Per Python program basename in scripts/ or content/**/scripts/, its argparse `--flag` options."""
+    found = {}
+    paths = [p for p in (ROOT.parent / "scripts").iterdir() if p.is_file()] + list(ROOT.rglob("scripts/*"))
+    for path in sorted(paths):
+        if not path.is_file() or (path.suffix != ".py" and b"python" not in path.read_bytes()[:40]):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+        except SyntaxError:
+            continue
+        flags = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+                flags.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--"))
+            elif isinstance(node, ast.For) and isinstance(node.iter, (ast.List, ast.Tuple)) and any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument" for n in ast.walk(node)
+            ):
+                for elt in node.iter.elts:
+                    if isinstance(elt, (ast.List, ast.Tuple)) and elt.elts and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str) and elt.elts[0].value.startswith("--"):
+                        flags.add(elt.elts[0].value)
+        if flags:
+            found[path.name] = flags
+    return found
 
 
 def ap_usage():
@@ -234,11 +315,28 @@ def call_body(code, at):
 schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 schema_names = names_of(schema, set())
 usage_words, usage_flags = ap_usage()
+ont_cmds = ont_commands()
+ont_first = {c[0] for c in ont_cmds}
+ap_op_sets = ap_ops()
+tracked = tracked_files()
+repo_roots = sorted(p.split("/", 1)[0] for p in tracked if "/" in p and p.split("/", 1)[0] != "scripts")
+tracked_programs = {Path(p).name for p in tracked if p.startswith("scripts/")}
+py_program_flags = py_flags()
+py_flag_rx = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(k) for k in sorted(py_program_flags, key=len, reverse=True)) + r")([^|;&]*)") if py_program_flags else None
+repo_path_rx = re.compile(r"(?<![\w./:-])((?:" + "|".join(re.escape(r) for r in repo_roots) + r")/[A-Za-z0-9_.*<>{}/-]+)") if repo_roots else None
 if not usage_words:
     fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
+if ont_cmds == {("help",)}:
+    fail("ont_interface_unreadable", "SHA256SUMS", "no command spec of engine/crates/ont/src/usage.rs was found")
+if not ap_op_sets["intent"] or not ap_op_sets["request"]:
+    fail("ap_interface_unreadable", "SHA256SUMS", "no `op` table of crates/ap/src/{intent,request}.rs was found")
+if not tracked:
+    fail("tracked_files_unreadable", "SHA256SUMS", "git ls-files returned no paths")
+ROUTES_FILE = "runtime-references/OFFICIAL-DOCS.md"
 for name, text in texts.items():
-    for number, code in quoted_code(text):
+    for number, code, before, fence_lang in quoted_spans(text):
         where = f"{name}:{number}"
+        other_repo = fence_lang is None and re.search(r"\bits\s+$", before) is not None
         for m in re.finditer(r"(?<![\w./-])ap ([a-z][\w-]*)([^|;&]*)", code):
             verb, rest = m.group(1), m.group(2).split(" -- ")[0]
             if verb not in usage_words:
@@ -250,6 +348,40 @@ for name, text in texts.items():
             for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
                 if flag != "--help" and flag not in usage_flags[verb]:
                     fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
+        for m in re.finditer(r"(?<![\w./-])ap (intent|request)(?=\s|$)", code):
+            verb = m.group(1)
+            try:
+                body = call_body(code, m.end())
+            except ValueError as error:
+                fail("quoted_call_malformed", where, f"`{code}`: {error}")
+                continue
+            op = body.get("op") if body else None
+            if isinstance(op, str) and not PLACEHOLDER.search(op) and op not in ap_op_sets[verb]:
+                fail("unknown_ap_op", where, f"`ap {verb}` op `{op}` is not in crates/ap/src/{verb}.rs")
+        for m in re.finditer(r"(?<![\w./-])ont\s+([a-z][\w-]*)(?:\s+([a-z][\w-]*))?(?=\s|$)", code):
+            first, second = m.groups()
+            if first not in ont_first:
+                fail("unknown_ont_command", where, f"`ont {first}`: engine/crates/ont/src/usage.rs has no such subcommand")
+            elif second and any(len(c) > 1 and c[0] == first for c in ont_cmds) and (first, second) not in ont_cmds:
+                fail("unknown_ont_command", where, f"`ont {first} {second}`: engine/crates/ont/src/usage.rs has no such subcommand")
+        for m in re.finditer(r"(?<![\w./-])ont (search|get|log|describe)(?=\s|$)", code):
+            kind = m.group(1)
+            try:
+                body = call_body(code, m.end())
+            except ValueError as error:
+                fail("quoted_call_malformed", where, f"`{code}`: {error}")
+                continue
+            if not body:
+                continue
+            for holder in (body, body.get("id"), body.get("object")):
+                if isinstance(holder, dict):
+                    ot = holder.get("object_type")
+                    if isinstance(ot, str) and not PLACEHOLDER.search(ot) and ot not in schema["object_types"]:
+                        fail("unknown_ontology_name", where, f"object_type `{ot}` in `ont {kind}`")
+            if kind in ("log", "describe"):
+                at = body.get("action_type")
+                if isinstance(at, str) and not PLACEHOLDER.search(at) and at not in schema["action_types"]:
+                    fail("unknown_ontology_name", where, f"action_type `{at}` in `ont {kind}`")
         for m in re.finditer(r"\bont (fn|render|action list)(?: ([a-z]\w*))?(?=\s|$)", code):
             kind, called = m.groups()
             try:
@@ -277,6 +409,33 @@ for name, text in texts.items():
                 declared = required = set(table[called].get("args") or [])
             if required - set(given) or set(given) - set(declared):
                 fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
+        if fence_lang != "text" and not other_repo:
+            for m in re.finditer(r"(?<![\w./-])(ap-[a-z][\w-]*)(?![\w.-])", code):
+                prog = m.group(1)
+                if not PLACEHOLDER.search(prog) and prog not in tracked_programs and prog not in FOREIGN_PROGRAMS:
+                    fail("unknown_program", where, f"`{prog}` is not in scripts/ or FOREIGN_PROGRAMS")
+            for m in re.finditer(r"(?<![\w./:-])(scripts/[A-Za-z0-9_.*<>{}/-]+)", code):
+                tok = m.group(1).split(":")[0].rstrip(".,;)")
+                if PLACEHOLDER.search(tok) or tok.endswith("/"):
+                    continue
+                local = f"content/{Path(name).parent}/{tok}"
+                if tok not in tracked and local not in tracked and not any(t.startswith(tok + "/") for t in tracked):
+                    fail("unknown_program", where, f"`{tok}` is not tracked by Git in this repository")
+            if repo_path_rx:
+                for m in repo_path_rx.finditer(code):
+                    tok = m.group(1).split(":")[0].rstrip(".,;)")
+                    if PLACEHOLDER.search(tok) or tok.endswith("/"):
+                        continue
+                    if tok.startswith("docs/") and (name == ROUTES_FILE or (fence_lang is None and re.search(r"\bCite\s+$", before))):
+                        continue
+                    if tok not in tracked and not any(t.startswith(tok + "/") for t in tracked):
+                        fail("unknown_repo_path", where, f"`{tok}` is not tracked by Git in this repository")
+        if py_flag_rx:
+            for m in py_flag_rx.finditer(code):
+                prog, rest = m.group(1), m.group(2).split(" -- ")[0]
+                for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
+                    if flag != "--help" and flag not in py_program_flags[prog]:
+                        fail("unknown_script_flag", where, f"`{prog} {flag}`: {prog} argparse has no such flag")
         if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", code):
             known = code in schema["functions"] if code.startswith("sql_") else code in schema_names | FOREIGN_NAMES or in_source(code)
             if not known:

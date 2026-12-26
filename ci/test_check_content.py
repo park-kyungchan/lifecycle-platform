@@ -25,7 +25,7 @@ READ_BY_THE_CHECK = (
     "ontology/work.schema.json",
 )
 # Read and never changed by a test: linked, not copied.
-LINKED = ("crates/ap/src", "engine/crates", "scripts")
+LINKED = ("crates/ap/src", "engine/crates", "scripts", ".git")
 TARGET = "runtime-references/NAMING.md"
 
 
@@ -558,6 +558,59 @@ class OptionalSha256Sums(Scratch, unittest.TestCase):
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"sha256_mismatch@content/{space_rel}:", out)
+
+
+class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
+    """Kinds a to f: ont subcommands, ont read object types, ap intent/request ops, repo programs, repo paths, Python flags."""
+
+    def judged(self, line):
+        root = self.fixture()
+        number = self.append(root, line)
+        code, out = run_check(root)
+        return code, out, number
+
+    def test_planted_false_names_a_to_f_fail_with_file_line_and_name(self):
+        cases = (
+            ("Run `ont boguscmd`.", "unknown_ont_command", "ont boguscmd"),
+            ('Run `ont search <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont get <<< \'{"id":{"object_type":"bogus_type","namespace":{"instance":"x","account":"y"},"native_key":"z"}}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont log <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ont describe <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
+            ('Run `ap intent <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap request <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ("Run `ap-bogus-tool run`.", "unknown_program", "ap-bogus-tool"),
+            ("Run `scripts/bogus-script.sh`.", "unknown_program", "scripts/bogus-script.sh"),
+            ("Read `specs/ap/bogus-spec.md`.", "unknown_repo_path", "specs/ap/bogus-spec.md"),
+            ("Read `docs/runbooks/bogus.md`.", "unknown_repo_path", "docs/runbooks/bogus.md"),
+            ("Run `ap-batch-vertex submit --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `lead-review 1 --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+        )
+        for line, code_name, detail in cases:
+            with self.subTest(line=line):
+                code, out, number = self.judged(line)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{code_name}@content/{TARGET}:{number}:", out)
+                self.assertIn(detail, out)
+                self.assertTrue(out.splitlines()[-1].endswith(" 1 errors"), out)
+
+    def test_true_names_a_to_f_and_placeholders_pass(self):
+        root = self.fixture()
+        for line in (
+            "Run `ont search <<< '{\"object_type\":\"hold\",\"limit\":10}'`.",
+            "Run `ont get <<< '{\"id\":{\"object_type\":\"unit\",\"namespace\":{\"instance\":\"x\",\"account\":\"y\"},\"native_key\":\"k\"}}'`.",
+            "Run `ont log <<< '{\"object_type\":\"intent\"}'`.",
+            "Run `ont describe <<< '{\"object_type\":\"finding\"}'`.",
+            "Run `ont help` and `ont schema check <file>`.",
+            "Run `ap intent <<< '{\"op\":\"draft\"}'` and `ap request <<< '{\"op\":\"record\"}'`.",
+            "Run `ap intent <<< '{\"op\":\"<op>\"}'`.",
+            "Run `ap-batch-vertex submit --model gemini-helium --requests r.jsonl` and `scripts/install-ap.sh`.",
+            "Read `specs/ap/run.md`, `docs/runbooks/ap-pg.md`, `specs/ap/<name>.md`, `specs/ap/*.md`, `docs/`.",
+            "Other repo: `academy-platform` uses its `scripts/deliver-host.sh`.",
+            "Run `lead-review 1 --author-model opus --owner-word w`.",
+        ):
+            self.append(root, line)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
 
 
 if __name__ == "__main__":
