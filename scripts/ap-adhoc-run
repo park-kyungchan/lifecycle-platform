@@ -226,12 +226,16 @@ def _check_front_end_inputs(
                         refuse("front_end_list_unread", f"bad blob oid at {rev}", exit_code=2)
                     cat_cp = subprocess.run(
                         ["git", "-C", str(top), "cat-file", "blob", parts[2]],
-                        capture_output=True, text=True, timeout=5,
+                        capture_output=True, timeout=5,
                     )
                     if cat_cp.returncode != 0:
                         refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} unreadable at {rev}", exit_code=2)
                     try:
-                        obj = json.loads(cat_cp.stdout)
+                        cat_text = cat_cp.stdout.decode("utf-8")
+                    except UnicodeDecodeError:
+                        refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} is not valid UTF-8 at {rev}", exit_code=2)
+                    try:
+                        obj = json.loads(cat_text)
                     except ValueError:
                         refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} invalid JSON at {rev}", exit_code=2)
                     if not isinstance(obj, dict) or "paths" not in obj or not (set(obj.keys()) <= {"paths", "not"}):

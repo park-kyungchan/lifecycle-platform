@@ -2444,6 +2444,40 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertIn("opus, claude-opus-5-5-high", err["detail"])
         self.assertNotIn("Opus 5.6", err["detail"])
 
+    # spec: specs/ap/run.md#R92
+    def test_front_end_non_utf8_list_refuses_without_traceback(self) -> None:
+        fe_pol = self.t / "fe-nonutf8-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css"],
+            },
+        }), encoding="utf-8")
+        repo = self.t / "fe-nonutf8-repo"
+        repo.mkdir()
+        def g(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        g("init", "-q", "-b", "main")
+        g("config", "user.name", "t")
+        g("config", "user.email", "t@e")
+        (repo / "ci").mkdir()
+        (repo / "target.txt").write_text("ok\n", encoding="utf-8")
+        (repo / "ci" / "front-end.json").write_bytes(b"\xff\xfe\x00")
+        g("add", "ci/front-end.json", "target.txt")
+        g("commit", "-q", "-m", "non-utf8 list")
+        prompt = self.t / "fe-nonutf8-prompt.md"
+        prompt.write_text("Check target.txt.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "fe-nonutf8-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(repo / "target.txt"), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(json.loads(r.stderr)["code"], "front_end_list_unread")
+
 
 if __name__ == "__main__":
     unittest.main()

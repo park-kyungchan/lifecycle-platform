@@ -1447,12 +1447,26 @@ fn base_env(s: &impl System, extra: &[(String, String)]) -> Vec<(String, String)
     env.extend(extra.iter().cloned());
     env
 }
+/// Bound for front-end path-list Git commands (`ls-files -z`, `ls-tree -r -z --name-only`,
+/// `status --porcelain=v1 -z`, `diff --name-only -z`) that can exceed `LIMIT` (1 MiB) in
+/// large repositories without raising `host::LIMIT`.
+const FE_PATH_LIST_LIMIT: u64 = 128 * 1024 * 1024;
 /// `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller), messages in C.
 fn git(
     s: &mut impl System,
     env: &[(String, String)],
     cwd: &str,
     command: &[&str],
+) -> Result<crate::host::Reply, Failure> {
+    git_limit(s, env, cwd, command, LIMIT)
+}
+/// Like `git`, with an explicit stdout byte bound (stderr stays capped at `LIMIT`).
+fn git_limit(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
 ) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
@@ -1464,7 +1478,7 @@ fn git(
     // No hook or fsmonitor program of the worktree runs.
     a.extend(args(&crate::review::GIT_SAFE));
     a.extend(args(command));
-    s.call("env", &a, &Value::Null, 10_000)
+    s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
@@ -3896,6 +3910,84 @@ fn shell_arg(s: &str) -> String {
         crate::check::quote(s)
     }
 }
+/// Escapes glob metacharacters so `git apply --exclude=` matches a literal path.
+fn escape_git_apply_pattern(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+fn parse_oid(bytes: &[u8], msg: &str) -> Result<String, Failure> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| fe_unread(msg))
+}
+fn git_merge_base(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    a: &str,
+    b: &str,
+) -> Result<Option<String>, Failure> {
+    let r = git(s, clean, top, &["merge-base", a, b])
+        .map_err(|_| fe_unread("git merge-base failed"))?;
+    if r.success {
+        Ok(Some(parse_oid(&r.stdout, "merge-base oid unreadable")?))
+    } else if r.exit == Some(1) {
+        Ok(None)
+    } else {
+        Err(fe_unread("git merge-base failed"))
+    }
+}
+fn hash_bytes_no_filters(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    bytes: &[u8],
+) -> Result<String, Failure> {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let nonce =
+        new_session_id(s).map_err(|_| fe_unread("cannot generate temp name for symlink hash"))?;
+    let tmp = std::env::temp_dir().join(format!("ap-fe-lnk-{}-{nonce}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| fe_unread("cannot create temp file for symlink hash"))?;
+    let _guard = RemoveOnDrop(tmp.clone());
+    f.write_all(bytes)
+        .and_then(|()| f.flush())
+        .map_err(|_| fe_unread("cannot write temp file for symlink hash"))?;
+    drop(f);
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| fe_unread("non-UTF-8 temp path for symlink hash"))?;
+    let out = git(
+        s,
+        clean,
+        top,
+        &["hash-object", "--no-filters", "--", tmp_str],
+    )
+    .map_err(|_| fe_unread("hash-object failed for symlink"))?;
+    if !out.success {
+        return Err(fe_unread("hash-object failed for symlink"));
+    }
+    parse_oid(&out.stdout, "bad hash-object oid for symlink")
+}
 fn fe_unread(detail: impl Into<String>) -> Failure {
     fail("front_end_list_unread", "cwd", json!(detail.into()))
 }
@@ -4126,19 +4218,57 @@ fn resolve_front_end_list(
         not: not.into_iter().collect(),
     })
 }
-fn hash_tree_entry(top: &Path, rel: &str) -> Option<String> {
-    let full = top.join(rel);
-    let meta = std::fs::symlink_metadata(&full).ok()?;
+fn hash_tree_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let full = Path::new(top).join(rel);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(fe_unread(format!("cannot stat {rel}"))),
+    };
     let ft = meta.file_type();
     if ft.is_symlink() {
-        let target = std::fs::read_link(&full).ok()?;
+        let target = match std::fs::read_link(&full) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(fe_unread(format!("cannot read symlink {rel}"))),
+        };
         use std::os::unix::ffi::OsStrExt;
-        Some(format!("link:{}", digest(target.as_os_str().as_bytes())))
+        let oid = hash_bytes_no_filters(s, clean, top, target.as_os_str().as_bytes())?;
+        Ok(Some(format!("120000:{oid}")))
     } else if ft.is_file() {
-        let bytes = std::fs::read(&full).ok()?;
-        Some(format!("file:{}", digest(&bytes)))
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if meta.permissions().mode() & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        let path_arg = format!("--path={rel}");
+        let out = git(s, clean, top, &["hash-object", &path_arg, "--", rel])
+            .map_err(|_| fe_unread(format!("hash-object failed for {rel}")))?;
+        if !out.success {
+            if std::fs::symlink_metadata(&full)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(fe_unread(format!("hash-object failed for {rel}")));
+        }
+        let oid = parse_oid(&out.stdout, &format!("bad hash-object oid for {rel}"))?;
+        Ok(Some(format!("{mode}:{oid}")))
     } else {
-        Some("other".to_owned())
+        Ok(Some("other".to_owned()))
     }
 }
 fn collect_matching_paths(
@@ -4156,19 +4286,20 @@ fn collect_matching_paths(
             matched.insert(p.to_owned());
         }
     };
-    let tracked =
-        git(s, clean, top, &["ls-files", "-z"]).map_err(|_| fe_unread("git ls-files failed"))?;
+    let tracked = git_limit(s, clean, top, &["ls-files", "-z"], FE_PATH_LIST_LIMIT)
+        .map_err(|_| fe_unread("git ls-files failed"))?;
     if !tracked.success {
         return Err(fe_unread("git ls-files failed"));
     }
     for entry in tracked.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         push(entry);
     }
-    let st = git(
+    let st = git_limit(
         s,
         clean,
         top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        FE_PATH_LIST_LIMIT,
     )
     .map_err(|_| fe_unread("git status failed"))?;
     if !st.success {
@@ -4194,8 +4325,14 @@ fn collect_matching_paths(
         }
     }
     if let Some(h) = head {
-        let tree = git(s, clean, top, &["ls-tree", "-r", "-z", "--name-only", h])
-            .map_err(|_| fe_unread("git ls-tree HEAD failed"))?;
+        let tree = git_limit(
+            s,
+            clean,
+            top,
+            &["ls-tree", "-r", "-z", "--name-only", h],
+            FE_PATH_LIST_LIMIT,
+        )
+        .map_err(|_| fe_unread("git ls-tree HEAD failed"))?;
         if tree.success {
             for entry in tree.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
                 push(entry);
@@ -4212,10 +4349,9 @@ fn snapshot_tree(
 ) -> Result<TreeSnap, Failure> {
     let head = git_head_oid(s, clean, top)?;
     let paths = collect_matching_paths(s, clean, top, list, head.as_deref())?;
-    let top_path = Path::new(top);
     let mut files = std::collections::BTreeMap::new();
     for p in paths {
-        if let Some(h) = hash_tree_entry(top_path, &p) {
+        if let Some(h) = hash_tree_entry(s, clean, top, &p)? {
             files.insert(p, h);
         }
     }
@@ -4258,23 +4394,14 @@ fn hash_rev_entry(
     if parts.len() != 3 || parts[1] != b"blob" {
         return Ok(Some("other".to_owned()));
     }
-    let oid = std::str::from_utf8(parts[2])
-        .ok()
-        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| fe_unread(format!("bad blob oid at {rev}")))?;
-    let cat = git(s, clean, top, &["cat-file", "blob", oid])
-        .map_err(|_| fe_unread(format!("cat-file failed at {rev}")))?;
-    if !cat.success {
-        return Err(fe_unread(format!("cat-file failed at {rev}")));
-    }
-    let prefix = if parts[0] == b"120000" {
-        "link"
-    } else if matches!(parts[0], b"100644" | b"100755") {
-        "file"
-    } else {
-        return Ok(Some("other".to_owned()));
+    let mode = match parts[0] {
+        b"100644" => "100644",
+        b"100755" => "100755",
+        b"120000" => "120000",
+        _ => return Ok(Some("other".to_owned())),
     };
-    Ok(Some(format!("{prefix}:{}", digest(&cat.stdout))))
+    let oid = parse_oid(parts[2], &format!("bad blob oid at {rev}"))?;
+    Ok(Some(format!("{mode}:{oid}")))
 }
 fn diff_tree_snap(
     s: &mut impl System,
@@ -4296,11 +4423,12 @@ fn diff_tree_snap(
     if before.head != after.head {
         match (&before.head, &after.head) {
             (Some(b), Some(a)) => {
-                let d = git(
+                let d = git_limit(
                     s,
                     clean,
                     &before.top,
                     &["diff", "--no-renames", "--name-only", "-z", b, a],
+                    FE_PATH_LIST_LIMIT,
                 )
                 .map_err(|_| fe_unread("git diff failed"))?;
                 if !d.success {
@@ -4318,11 +4446,12 @@ fn diff_tree_snap(
                 }
             }
             (None, Some(a)) => {
-                let d = git(
+                let d = git_limit(
                     s,
                     clean,
                     &before.top,
                     &["ls-tree", "-r", "-z", "--name-only", a],
+                    FE_PATH_LIST_LIMIT,
                 )
                 .map_err(|_| fe_unread("git ls-tree failed"))?;
                 if !d.success {
@@ -4345,20 +4474,52 @@ fn diff_tree_snap(
     if !changed.is_empty()
         && let Some(om) = git_origin_main_oid(s, clean, &before.top)?
     {
+        let mut merge_base: Option<Option<String>> = None;
         let mut kept = std::collections::BTreeSet::new();
         for p in changed {
             let wt_now = after.files.get(&p);
             let om_entry = hash_rev_entry(s, clean, &before.top, &om, &p)?;
-            let wt_matches_om = wt_now.is_some() && wt_now == om_entry.as_ref();
-            let head_matches_om = match (&before.head, &after.head) {
-                (b, a) if b == a => true,
-                (_, Some(a)) => {
-                    let c = hash_rev_entry(s, clean, &before.top, a, &p)?;
-                    c.as_ref() == before.files.get(&p) || (c.is_some() && c == om_entry)
+            let excused = match (wt_now, om_entry.as_ref()) {
+                (Some(wt), Some(om_e)) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => {
+                            let c = hash_rev_entry(s, clean, &before.top, a, &p)?;
+                            c.as_ref() == before.files.get(&p) || c.as_ref() == Some(om_e)
+                        }
+                        (_, None) => true,
+                    };
+                    wt == om_e && head_ok
                 }
-                (_, None) => true,
+                (None, None) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => hash_rev_entry(s, clean, &before.top, a, &p)?.is_none(),
+                        (_, None) => true,
+                    };
+                    if !head_ok {
+                        false
+                    } else if let Some(bh) = before.head.as_deref() {
+                        let mb = match &merge_base {
+                            Some(cached) => cached.as_deref(),
+                            None => {
+                                let computed = git_merge_base(s, clean, &before.top, bh, &om)?;
+                                merge_base.insert(computed).as_deref()
+                            }
+                        };
+                        match mb {
+                            Some(base_oid) => {
+                                hash_rev_entry(s, clean, &before.top, base_oid, &p)?.is_some()
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
             };
-            if !(wt_matches_om && head_matches_om) {
+            if !excused {
                 kept.insert(p);
             }
         }
@@ -5283,7 +5444,7 @@ fn attempt(
                 .unwrap_or_else(|| format!("{}.patch", q.out));
             let excludes = fe_hits
                 .iter()
-                .map(|p| format!("--exclude={}", shell_arg(p)))
+                .map(|p| format!("--exclude={}", shell_arg(&escape_git_apply_pattern(p))))
                 .collect::<Vec<_>>()
                 .join(" ");
             let apply_rest = format!("git apply {excludes} {}", shell_arg(&kept_path));
@@ -6245,7 +6406,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     )),
                 }
             }
-            let keep_state = last["state"] == "cut" || last["state"] == "timeout";
             let mut dirty = false;
             if !changed.is_empty() {
                 let shown: Vec<String> = changed.into_iter().take(20).collect();
@@ -6255,15 +6415,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     "paths": shown,
                     "message": message,
                 });
-                if !keep_state {
-                    if last["state"] == "ok" || last["state"] == "no_result" {
-                        last["state"] = json!("failed");
-                    }
-                    if last["unmet"].is_null()
-                        || (last["state"] == "failed" && last["unmet"] == "answer")
-                    {
-                        last["unmet"] = json!("front_end_not_yours");
-                    }
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_not_yours");
                 }
                 eprintln!(
                     "ap run: front_end_not_yours ({}): {} {message}",
@@ -6278,15 +6432,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     "model": q.model,
                     "detail": detail,
                 });
-                if !keep_state {
-                    if last["state"] == "ok" || last["state"] == "no_result" {
-                        last["state"] = json!("failed");
-                    }
-                    if last["unmet"].is_null()
-                        || (last["state"] == "failed" && last["unmet"] == "answer")
-                    {
-                        last["unmet"] = json!("front_end_unread");
-                    }
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_unread");
                 }
                 eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
                 dirty = true;

@@ -671,16 +671,27 @@ fn kill_group(pgid: u32) {
 /// `spawn()` with waiting for exit; holding `forks::forking` across `Host::call` would keep the
 /// fork gate read-locked until the child exits and deadlock with `forks::settled()`.
 fn host_call(program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+    host_call_limit(program, args, input, ms, None)
+}
+fn host_call_limit(
+    program: &str,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+    limit: Option<u64>,
+) -> Answer {
     use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
     use std::time::Duration;
     const LIMIT: u64 = 1_048_576;
-    let out_limit = if Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
-        ap::host::ANSWER_LIMIT
-    } else {
-        LIMIT
-    };
+    let out_limit = limit.unwrap_or_else(|| {
+        if Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+            ap::host::ANSWER_LIMIT
+        } else {
+            LIMIT
+        }
+    });
     let start = Instant::now();
     let failed = |cause: &str, stream: Option<&str>| {
         let mut detail = json!({
@@ -777,8 +788,15 @@ fn host_call(program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         stdout: out,
     })
 }
-impl System for Fake {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+impl Fake {
+    fn call_with_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: Option<u64>,
+    ) -> Answer {
         // The sign-in's renewal (`specs/ap/run-limits.md` R15): answered here, never by the CLI.
         if program == "env" && args.ends_with(&["claude".into(), "auth".into(), "status".into()]) {
             self.auth.push((args.to_vec(), ms));
@@ -894,7 +912,7 @@ impl System for Fake {
             });
         }
         if program != "systemctl" {
-            return host_call(program, args, input, ms);
+            return host_call_limit(program, args, input, ms, limit);
         }
         let unit = args.last().unwrap();
         let (success, stdout) = match args[0].as_str() {
@@ -945,6 +963,21 @@ impl System for Fake {
             bytes: stdout.clone(),
             stdout,
         })
+    }
+}
+impl System for Fake {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        self.call_with_limit(program, args, input, ms, None)
+    }
+    fn call_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+    ) -> Answer {
+        self.call_with_limit(program, args, input, ms, Some(limit))
     }
     fn directory(&self, path: &str) -> std::io::Result<PathBuf> {
         match self.dirs.get(path) {
@@ -11114,6 +11147,15 @@ if [ "$(cat "$here/mode" 2>/dev/null)" = author-fe ]; then
   for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
   for ((i = 2; i < ${#w[@]}; i++)); do [ "${w[i-2]}" = --bind ] && [ "${w[i]}" = "$dir" ] && tree=${w[i-1]}; done
   printf 'ok\n' > "$tree/n.txt"; mkdir -p -- "$tree/web"; printf 'body{}\n' > "$tree/web/a.css"
+fi
+if [ "$(cat "$here/mode" 2>/dev/null)" = author-fe-glob ]; then
+  dir= tree=
+  for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
+  for ((i = 2; i < ${#w[@]}; i++)); do [ "${w[i-2]}" = --bind ] && [ "${w[i]}" = "$dir" ] && tree=${w[i-1]}; done
+  printf 'ok\n' > "$tree/n.txt"
+  mkdir -p -- "$tree/app/[slug]"
+  printf 'body{}\n' > "$tree/app/[slug]/page.css"
+  printf 'x{}\n' > "$tree/app/q?s*b\\x.css"
 fi
 for ((i = 2; i < ${#w[@]}; i++)); do
   if [ "${w[i]}" = "$tok" ] && [ "${w[i-2]}" = --ro-bind ]; then
@@ -22116,4 +22158,445 @@ fn front_end_passes_over_git_dirs_in_over_and_write() {
     let (v2, status2) = f.run_exact(&r2).unwrap();
     assert_eq!(status2, 0, "{v2}");
     assert_eq!(v2["state"], "ok", "{v2}");
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_merge_main_delete_and_rename_rules() {
+    // 1. Merging origin/main that deleted a listed file passes.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/old.css"), "old{}\n").unwrap();
+        git_in(p, &["add", "web/old.css"]);
+        git_in(p, &["commit", "-q", "-m", "add old"]);
+        let mb = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &mb]);
+        git_in(p, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(cwd.join("feat.txt"), "feat\n").unwrap();
+        git_in(p, &["add", "feat.txt"]);
+        git_in(p, &["commit", "-q", "-m", "feat"]);
+        // Main deletes web/old.css.
+        git_in(p, &["checkout", "-q", "main"]);
+        git_in(p, &["rm", "-q", "web/old.css"]);
+        git_in(p, &["commit", "-q", "-m", "delete old on main"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        git_in(p, &["checkout", "-q", "feature"]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "git -c user.name=t -c user.email=t@e merge --no-edit -q refs/remotes/origin/main && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("merge-del.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+    // 2. Merging origin/main that renamed a listed file passes.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/old.css"), "old{}\n").unwrap();
+        git_in(p, &["add", "web/old.css"]);
+        git_in(p, &["commit", "-q", "-m", "add old"]);
+        let mb = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &mb]);
+        git_in(p, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(cwd.join("feat.txt"), "feat\n").unwrap();
+        git_in(p, &["add", "feat.txt"]);
+        git_in(p, &["commit", "-q", "-m", "feat"]);
+        // Main renames web/old.css -> web/new.css.
+        git_in(p, &["checkout", "-q", "main"]);
+        git_in(p, &["mv", "web/old.css", "web/new.css"]);
+        git_in(p, &["commit", "-q", "-m", "rename on main"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        git_in(p, &["checkout", "-q", "feature"]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "git -c user.name=t -c user.email=t@e merge --no-edit -q refs/remotes/origin/main && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("merge-ren.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+    // 3. Deleting a listed file that exists only on the branch (never on main) stays refused.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        git_in(p, &["checkout", "-q", "-b", "feature"]);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/branch.css"), "branch{}\n").unwrap();
+        git_in(p, &["add", "web/branch.css"]);
+        git_in(p, &["commit", "-q", "-m", "branch only"]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "rm web/branch.css && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("del-branch-only.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/branch.css"]),
+            "{v}"
+        );
+    }
+    // 4. Deleting a listed file that origin/main still has stays refused.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/kept.css"), "kept{}\n").unwrap();
+        git_in(p, &["add", "web/kept.css"]);
+        git_in(p, &["commit", "-q", "-m", "kept on main"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "rm web/kept.css && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("del-main-has.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/kept.css"]),
+            "{v}"
+        );
+    }
+    // 5. Committing a change to a file main deleted and then deleting it from the worktree stays refused.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/old.css"), "old{}\n").unwrap();
+        git_in(p, &["add", "web/old.css"]);
+        git_in(p, &["commit", "-q", "-m", "add old"]);
+        let mb = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &mb]);
+        git_in(p, &["checkout", "-q", "-b", "feature"]);
+        git_in(p, &["checkout", "-q", "main"]);
+        git_in(p, &["rm", "-q", "web/old.css"]);
+        git_in(p, &["commit", "-q", "-m", "delete old on main"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        git_in(p, &["checkout", "-q", "feature"]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "echo 'evil{}' > web/old.css && git add web/old.css && git -c user.name=t -c user.email=t@e commit -qm sneak && rm web/old.css && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("del-head-moved.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/old.css"]),
+            "{v}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_large_blob_and_large_path_list() {
+    // 1. A 3 MiB .glb merged from origin/main passes (no front_end_unread).
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        git_in(p, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(cwd.join("feat.txt"), "feat\n").unwrap();
+        git_in(p, &["add", "feat.txt"]);
+        git_in(p, &["commit", "-q", "-m", "feat"]);
+        git_in(p, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(cwd.join("assets")).unwrap();
+        std::fs::write(cwd.join("assets/model.glb"), vec![b'G'; 3 * 1024 * 1024]).unwrap();
+        git_in(p, &["add", "assets/model.glb"]);
+        git_in(p, &["commit", "-q", "-m", "big glb on main"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        git_in(p, &["checkout", "-q", "feature"]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "git -c user.name=t -c user.email=t@e merge --no-edit -q refs/remotes/origin/main && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("big-glb-main.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        assert!(v.get("front_end_unread").is_none(), "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+    // 2. A 3 MiB .glb edited by the run is refused front_end_not_yours naming it, not front_end_unread.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("assets")).unwrap();
+        std::fs::write(cwd.join("assets/model.glb"), vec![b'G'; 3 * 1024 * 1024]).unwrap();
+        git_in(p, &["add", "assets/model.glb"]);
+        git_in(p, &["commit", "-q", "-m", "big glb"]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "printf 'X' | dd of=assets/model.glb bs=1 count=1 conv=notrunc status=none && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("big-glb-edit.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert!(v.get("front_end_unread").is_none(), "{v}");
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["assets/model.glb"]),
+            "{v}"
+        );
+    }
+    // 3. A repository whose tracked path list (`git ls-files -z`) exceeds 1 MiB passes.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        let seg_a = "a".repeat(200);
+        let seg_b = "b".repeat(200);
+        let seg_c = "c".repeat(200);
+        let seg_d = "d".repeat(200);
+        let seg_e = "e".repeat(200);
+        let empty_blob = git_in(p, &["hash-object", "-w", "--stdin"]);
+        let mut index_lines = String::new();
+        // ~1020 bytes per path * 1200 files ≈ 1.22 MiB in `git ls-files -z`.
+        for i in 0..1200 {
+            index_lines.push_str(&format!(
+                "100644 {empty_blob}\t{seg_a}/{seg_b}/{seg_c}/{seg_d}/{seg_e}/f_{i:04}.txt\0"
+            ));
+        }
+        let mut child = std::process::Command::new("git")
+            .args(["-C", p, "update-index", "-z", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(index_lines.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        git_in(p, &["commit", "-q", "-m", "many long paths"]);
+        // Check out the files so the worktree is clean (otherwise git status exceeds 1 MiB before front-end runs).
+        git_in(p, &["checkout", "-q", "--", "."]);
+        let main_sha = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &main_sha]);
+        let ls_out = std::process::Command::new("git")
+            .args(["-C", p, "ls-files", "-z"])
+            .output()
+            .unwrap();
+        assert!(
+            ls_out.stdout.len() > 1_048_576,
+            "expected >1 MiB ls-files -z, got {}",
+            ls_out.stdout.len()
+        );
+        f.policy_is(&fe_policy(&f));
+        let mut r = f.request("large-ls-files.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        assert!(v.get("front_end_unread").is_none(), "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+}
+
+// spec: specs/ap/run.md#R92
+// spec: specs/ap/run.md#R86
+// spec: specs/ap/run.md#R15
+#[test]
+fn front_end_preserves_token_ceiling_and_stop_unmet() {
+    // 1. Non-writer edits a listed file and passes its token ceiling: unmet stays token_ceiling,
+    // front_end_not_yours recorded beside it.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        let fake_tok_fe = FAKE_TOKENS.replacen(
+            "msg m1 10 20 500000 100000",
+            "mkdir -p web && echo 'a{}' > web/cap.css\nmsg m1 10 20 500000 100000",
+            1,
+        );
+        f.claude_is(&fake_tok_fe);
+        std::fs::write(f.t.join("bin/hang"), "").unwrap();
+        let mut policy = fe_policy(&f);
+        policy["stage_tokens"] = json!({"implementer": 1_000_000});
+        f.policy_is(&policy);
+        let mut r = f.request("fe-cap.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("failed"), Some("token_ceiling")),
+            "{v}"
+        );
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/cap.css"]),
+            "{v}"
+        );
+    }
+    // 2. Non-writer edits a listed file and stop is not confirmed: unmet stays stop,
+    // front_end_not_yours recorded beside it.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        f.stop_fails = true;
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "mkdir -p web && echo 'a{}' > web/stop.css && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("fe-stop.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("failed"), Some("stop")),
+            "{v}"
+        );
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/stop.css"]),
+            "{v}"
+        );
+        for pgid in f.groups.values() {
+            kill_group(*pgid);
+        }
+    }
+    // 3. Non-writer edits a listed file and ends no_result (unmet answer): keeps no_result/answer,
+    // front_end_not_yours recorded beside it.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        f.policy_is(&fe_policy(&f));
+        let fake_empty_fe = FAKE_TOKENS
+            .replacen(
+                "msg m1 10 20 500000 100000",
+                "mkdir -p web && echo 'a{}' > web/empty.css\nmsg m1 10 20 0 0",
+                1,
+            )
+            .replacen("\"Done.\"", "\"\"", 1);
+        f.claude_is(&fake_empty_fe);
+        let mut r = f.request("fe-empty.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("no_result"), Some("answer")),
+            "{v}"
+        );
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/empty.css"]),
+            "{v}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_apply_rest_escapes_glob_characters() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-fe-glob");
+    let mut pol = fe_policy(&f);
+    pol["hosts"] = f.hosts(true);
+    let agy_acc = f.agy_home("g1");
+    f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+    pol["accounts"]["agy"] = json!([agy_acc]);
+    f.policy_is(&pol);
+    let mut req = f.pc_author("implementer", "fe-glob.md");
+    req["runtime"] = json!("agy");
+    req["account"] = json!(agy_acc);
+    req["model"] = json!("gemini-helium-high");
+    req["effort"] = json!("high");
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["patch_reason"], "front_end_not_yours", "{v}");
+    let cmd = v["front_end_not_yours"]["apply_rest"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        cmd.contains(r"--exclude='app/\[slug\]/page.css'"),
+        "expected escaped brackets: {cmd}"
+    );
+    assert!(
+        cmd.contains(r"--exclude='app/q\?s\*b\\x.css'"),
+        "expected escaped glob chars: {cmd}"
+    );
+    let st = std::process::Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(f.t.join("cwd"))
+        .status()
+        .unwrap();
+    assert!(st.success(), "apply_rest failed: {cmd}");
+    assert_eq!(
+        std::fs::read_to_string(f.t.join("cwd/n.txt")).unwrap(),
+        "ok\n"
+    );
+    assert!(!f.t.join("cwd/app/[slug]/page.css").exists());
+    assert!(!f.t.join("cwd/app/q?s*b\\x.css").exists());
 }
