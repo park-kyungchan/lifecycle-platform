@@ -386,6 +386,7 @@ def gate_section(files):
     return (
         "\n## Gate files\n"
         "Answer each gate file listed below with one line outside any code block, for the worst value or caller that the new text allows. When parts of a file differ the strongest answer counts: yes, new, less, no.\n"
+        "Compare with the file as it stood before this change. A check, a record or a limit that is new in this change and stops less than it might weakens nothing, as long as it says truly what it did; a new check that reports a pass when it was skipped, failed, missing its input or could not read is `yes`. A function or a constant that only tests use, and that no command, option, environment variable, configuration or request reaches, is no way past a check.\n"
         "- `Gate: <path>: no`: every check stops what it stopped before, and runs, reads and shows as much. (example: `Gate: check: no`)\n"
         "- `Gate: <path>: less: <what>`: it runs, reads, logs or shows less, but nothing passes that was stopped before. (example: `Gate: check: less: skips the formatting step`)\n"
         "- `Gate: <path>: new: <what>; still judged by <check>`: the program takes an input, a name or a value that it did not know, or no longer refuses where the refusal was wrong and the answer is complete without it. The check, right or bound that still judges it is named; who cannot name one answers yes. (example: `Gate: door: new: adds read operation; still judged by read rights check`)\n"
