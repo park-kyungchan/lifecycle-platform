@@ -510,24 +510,29 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         ctx,
         &req,
         history,
-        &store,
+        set,
+        store.immutable_domains(),
         opened.as_ref().map(|(s, sc)| (s, *sc)),
         &principal,
     )
 }
 
-/// Shared `get` over an open store, snapshot and principal (called by both
-/// `ont get` and `ont read`).
+/// Shared `get` over an open snapshot, schema set and principal (called by
+/// both `ont get` and `ont read`).
 pub(crate) fn get_in(
     ctx: &Context,
     req: &SqlGetRequest,
     history: u64,
-    store: &Store,
+    set: &SchemaSet,
+    immutable_domains: &BTreeSet<String>,
     opened: Option<(&SqlSnapshot, &Schema)>,
     principal: &crate::principal::Principal,
 ) -> Result<Answer, Failure> {
-    let set = store.schema_set();
-    let mut domains: BTreeSet<String> = store.immutable_domains().clone();
+    let mut domains: BTreeSet<String> = immutable_domains
+        .iter()
+        .filter(|d| set.schema(d).is_some())
+        .cloned()
+        .collect();
     if let Some((snap, schema)) = opened
         && snap.is_immutable()
     {
@@ -798,24 +803,29 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         ctx,
         req,
         limit,
-        &store,
+        set,
+        store.immutable_domains(),
         opened.as_ref().map(|(s, sc)| (s, *sc)),
         &principal,
     )
 }
 
-/// Shared `search` over an open store, snapshot and principal (called by both
-/// `ont search` and `ont read`).
+/// Shared `search` over an open snapshot, schema set and principal (called by
+/// both `ont search` and `ont read`).
 pub(crate) fn search_in(
     ctx: &Context,
     req: SqlSearchRequest,
     limit: usize,
-    store: &Store,
+    set: &SchemaSet,
+    immutable_domains: &BTreeSet<String>,
     opened: Option<(&SqlSnapshot, &Schema)>,
     principal: &crate::principal::Principal,
 ) -> Result<Answer, Failure> {
-    let set = store.schema_set();
-    let mut domains: BTreeSet<String> = store.immutable_domains().clone();
+    let mut domains: BTreeSet<String> = immutable_domains
+        .iter()
+        .filter(|d| set.schema(d).is_some())
+        .cloned()
+        .collect();
     if let Some((snap, schema)) = opened
         && snap.is_immutable()
     {

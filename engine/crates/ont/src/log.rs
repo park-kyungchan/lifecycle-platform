@@ -487,13 +487,16 @@ pub(crate) fn read_log_sql(
 
 /// Pre-open validation of a SQL `log` request (shared by `ont log` and
 /// `ont read`).
-struct PreparedLog {
+pub(crate) struct PreparedLog {
     limit: usize,
     filter: Filter,
     position: Option<SqlPosition>,
 }
 
-fn prepare_log_sql(req: &LogRequest, additions: &LogAdditions) -> Result<PreparedLog, Failure> {
+pub(crate) fn prepare_log_sql(
+    req: &LogRequest,
+    additions: &LogAdditions,
+) -> Result<PreparedLog, Failure> {
     let limit = limit_of(req)?;
     let filter = Filter::from(req)?;
     let position = req
@@ -524,16 +527,16 @@ fn prepare_log_sql(req: &LogRequest, additions: &LogAdditions) -> Result<Prepare
     })
 }
 
-/// Shared `log` over already-opened domain snapshots (called by both `ont log`
-/// and `ont read`).
-pub(crate) fn read_log_in(
-    req: &LogRequest,
+/// Shared `log` over already-validated request and opened domain snapshots
+/// (called by `ont read` after binding the role in the same order as
+/// `ont log`).
+pub(crate) fn read_log_in_prepared(
+    prepared: PreparedLog,
     additions: &LogAdditions,
     set: &SchemaSet,
     role: Option<&str>,
     snapshots: &[(&str, &dyn DomainRead)],
 ) -> Result<Answer, Failure> {
-    let prepared = prepare_log_sql(req, additions)?;
     read_log_in_bounded(prepared, additions, set, role, snapshots, SCAN_LIMIT)
 }
 

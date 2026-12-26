@@ -581,10 +581,6 @@ fn parse_read_list(bytes: &[u8]) -> Result<ReadListRequest<'_>, Refusal> {
     Ok(ReadListRequest { domain, reads })
 }
 
-fn other_domain(field: &str) -> Failure {
-    Refusal::input("read_other_domain", field, "the domain of this read list").into()
-}
-
 fn item_answer(result: Result<Answer, Failure>, cmd: Command, now: u64) -> Value {
     match result {
         Err(Failure::Internal(i)) => json!({
@@ -644,8 +640,17 @@ pub(crate) fn read_list(ctx: &Context, bytes: &[u8], dir: &Path) -> Result<Answe
     let req = parse_read_list(bytes)?;
     let store = open_read_only(dir)?;
     let snapshot = store.snapshot(&req.domain).map_err(crate::sql::sql_err)?;
-    let set = store.schema_set();
-    let list_schema: Option<&Schema> = set.schema(&req.domain);
+    let domain_set = store
+        .schema_set()
+        .only_domain(&req.domain)
+        .ok_or(Failure::Internal(crate::internal!("store_failure")))?;
+    let list_schema: Option<&Schema> = domain_set.schema(&req.domain);
+    let immutable_domains: BTreeSet<String> = store
+        .immutable_domains()
+        .iter()
+        .filter(|d| *d == &req.domain)
+        .cloned()
+        .collect();
 
     let mut cached_role: Option<Option<String>> = None;
     let mut cached_principal: Option<Principal> = None;
@@ -671,86 +676,97 @@ pub(crate) fn read_list(ctx: &Context, bytes: &[u8], dir: &Path) -> Result<Answe
             || match item.op {
                 ReadOp::Get => {
                     let (get_req, history) = SqlGetRequest::parse_checked(item.request)?;
-                    let schema = set.schema_of(&get_req.id.object_type);
-                    if let Some(s) = schema
-                        && s.domain != req.domain
-                    {
-                        return Err(other_domain("/id/object_type"));
-                    }
+                    let schema = domain_set.schema_of(&get_req.id.object_type);
                     let principal = if schema.is_some() {
                         ensure_principal(
                             &mut cached_principal,
                             &mut cached_role,
                             ctx,
                             dir,
-                            set,
+                            &domain_set,
                             list_schema,
                         )?
                     } else {
                         if unbound_principal.is_none() {
-                            unbound_principal = Some(Principal::bind_read(set, None)?);
+                            unbound_principal = Some(Principal::bind_read(&domain_set, None)?);
                         }
                         unbound_principal
                             .as_ref()
                             .ok_or(Failure::Internal(crate::internal!("authority_failure")))?
                     };
                     let opened = schema.map(|s| (&snapshot, s));
-                    crate::sql::get_in(ctx, &get_req, history, &store, opened, principal)
+                    crate::sql::get_in(
+                        ctx,
+                        &get_req,
+                        history,
+                        &domain_set,
+                        &immutable_domains,
+                        opened,
+                        principal,
+                    )
                 }
                 ReadOp::Search => {
                     let (search_req, limit) = SqlSearchRequest::parse_checked(item.request)?;
-                    let schema = set
+                    let schema = domain_set
                         .schema_of(&search_req.object_type)
-                        .or_else(|| set.schema_of_interface(&search_req.object_type));
-                    if let Some(s) = schema
-                        && s.domain != req.domain
-                    {
-                        return Err(other_domain("/object_type"));
-                    }
+                        .or_else(|| domain_set.schema_of_interface(&search_req.object_type));
                     let principal = if schema.is_some() {
                         ensure_principal(
                             &mut cached_principal,
                             &mut cached_role,
                             ctx,
                             dir,
-                            set,
+                            &domain_set,
                             list_schema,
                         )?
                     } else {
                         if unbound_principal.is_none() {
-                            unbound_principal = Some(Principal::bind_read(set, None)?);
+                            unbound_principal = Some(Principal::bind_read(&domain_set, None)?);
                         }
                         unbound_principal
                             .as_ref()
                             .ok_or(Failure::Internal(crate::internal!("authority_failure")))?
                     };
                     let opened = schema.map(|s| (&snapshot, s));
-                    crate::sql::search_in(ctx, search_req, limit, &store, opened, principal)
+                    crate::sql::search_in(
+                        ctx,
+                        search_req,
+                        limit,
+                        &domain_set,
+                        &immutable_domains,
+                        opened,
+                        principal,
+                    )
                 }
                 ReadOp::Log => {
                     let (log_req, additions) = parse_log_request(item.request)?;
+                    let prepared = crate::log::prepare_log_sql(&log_req, &additions)?;
+                    let role = ensure_role(&mut cached_role, ctx, dir, list_schema)?;
                     if let Some(d) = additions.domain.as_deref()
                         && d != req.domain
                     {
-                        if set.schema(d).is_some() {
-                            return Err(other_domain("/domain"));
-                        }
-                        // Unknown domain: let the shared log reader refuse as alone.
-                        let role = ensure_role(&mut cached_role, ctx, dir, list_schema)?;
-                        return crate::log::read_log_in(&log_req, &additions, set, role, &[]);
+                        return crate::log::read_log_in_prepared(
+                            prepared,
+                            &additions,
+                            &domain_set,
+                            role,
+                            &[],
+                        );
                     }
-                    let role = ensure_role(&mut cached_role, ctx, dir, list_schema)?;
                     let snaps: [(&str, &dyn DomainRead); 1] =
                         [(req.domain.as_str(), &snapshot as &dyn DomainRead)];
-                    crate::log::read_log_in(&log_req, &additions, set, role, &snaps)
+                    crate::log::read_log_in_prepared(
+                        prepared,
+                        &additions,
+                        &domain_set,
+                        role,
+                        &snaps,
+                    )
                 }
                 ReadOp::Fn => {
                     let name = item.name.as_deref().unwrap_or("");
                     let fn_req = FnRequest::parse_stdin(name, item.request)?;
-                    let (domain, def) = find_fn(set, &fn_req)?;
-                    if domain != req.domain {
-                        return Err(other_domain("/domain"));
-                    }
+                    let (domain, def) = find_fn(&domain_set, &fn_req)?;
                     let found = Instant::now();
                     let Some(id) = identity.as_ref() else {
                         return Err(Failure::Internal(crate::internal!("store_failure")));
@@ -764,7 +780,7 @@ pub(crate) fn read_list(ctx: &Context, bytes: &[u8], dir: &Path) -> Result<Answe
                         &store,
                         Some(&snapshot),
                         false,
-                        (set, &domain, &def),
+                        (&domain_set, &domain, &def),
                         &mut action_seq,
                     );
                     if !ctx.read_only {

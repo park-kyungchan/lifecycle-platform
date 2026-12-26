@@ -340,7 +340,6 @@ fn acceptance_1_parity_with_single_commands_and_refusals() {
     let t = Temp::new("parity");
     let prog = t.program("echo.sh", "echo '{\"ok\":true}'");
     t.install(&desk_schema(&prog, false));
-    t.install(&other_schema());
     let t1 = apply_task(&t, "First", 10, "r1");
     let _t2 = apply_task(&t, "Second", 30, "r2");
 
@@ -461,7 +460,8 @@ fn acceptance_1_parity_with_single_commands_and_refusals() {
         );
     }
 
-    // Cross-domain refusals inside the list (read_other_domain) and kind program refusal.
+    // Cross-domain lookups inside the list (indistinguishable from undeclared) and kind program refusal.
+    t.install(&other_schema());
     let extra = json!({
         "domain": "desk",
         "reads": [
@@ -484,12 +484,15 @@ fn acceptance_1_parity_with_single_commands_and_refusals() {
         .as_array()
         .unwrap()
         .clone();
-    for (i, item) in ea.iter().enumerate().take(4) {
+    let expected_codes = [
+        "unavailable",
+        "unavailable",
+        "unknown_domain",
+        "unknown_function",
+    ];
+    for (i, (item, code)) in ea.iter().zip(expected_codes).enumerate() {
         assert_eq!(item["exit"], 2, "item {i}: {item}");
-        assert_eq!(
-            item["answer"]["code"], "read_other_domain",
-            "item {i}: {item}"
-        );
+        assert_eq!(item["answer"]["code"], code, "item {i}: {item}");
     }
     assert_eq!(ea[4]["exit"], 2);
     assert_eq!(ea[4]["answer"]["code"], "function_kind_not_in_list");
@@ -1339,4 +1342,404 @@ fn acceptance_6_pg_savepoint_recovery_and_broken_connection() {
     let _ = handle3.join();
     assert_eq!(out3.code, 2, "{} {}", out3.stdout, out3.stderr);
     assert_eq!(parse_json(&out3.stdout)["code"], "store_busy");
+}
+
+fn other_schema_rich() -> Value {
+    json!({
+        "format": "ontology-schema/v1",
+        "domain": "other",
+        "version": 1,
+        "pii_classification": "none",
+        "namespace": { "instance": NS_INSTANCE, "account": NS_ACCOUNT },
+        "interfaces": {
+            "other_iface": {
+                "properties": {
+                    "body": { "type": "string", "required": true }
+                }
+            }
+        },
+        "object_types": {
+            "other_note": {
+                "owner": "ontology",
+                "primary_key": { "from": "$action_id" },
+                "title": "body",
+                "implements": ["other_iface"],
+                "properties": {
+                    "body": { "type": "string", "required": true }
+                }
+            }
+        },
+        "action_types": {
+            "create_note": {
+                "parameters": {
+                    "body": { "type": "string", "required": true }
+                },
+                "rules": [{
+                    "create_object": "other_note",
+                    "set": { "body": "$body" }
+                }]
+            }
+        },
+        "functions": {
+            "other_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_other_note",
+                "answer_bytes": 256
+            },
+            "shared_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT 999",
+                "answer_bytes": 256
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["other_note"],
+            "derive": [],
+            "actions": ["create_note"],
+            "functions": ["other_count", "shared_count"]
+        }]
+    })
+}
+
+fn desk_schema_with_shared(program_path: &str, role_checked: bool) -> Value {
+    let mut s = desk_schema(program_path, role_checked);
+    s["functions"]["shared_count"] = json!({
+        "kind": "sql",
+        "parameters": {},
+        "returns": "integer",
+        "sql": "SELECT count(*) FROM object_desk_task",
+        "answer_bytes": 256
+    });
+    s["grants"][0]["functions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("shared_count"));
+    s
+}
+
+fn apply_note(t: &Temp, body_text: &str, req_id: &str) -> String {
+    let body = json!({
+        "action_type": "create_note",
+        "parameters": { "body": body_text },
+        "request_id": req_id
+    });
+    let out = t.run(&["action", "apply"], body.to_string().as_bytes());
+    assert_eq!(
+        out.code, 0,
+        "apply note failed: {} {}",
+        out.stdout, out.stderr
+    );
+    parse_json(&out.stdout)["result"]["edits"][0]["id"]["native_key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn assert_no_other_leak(label: &str, item_json: &str) {
+    for needle in [
+        "other",
+        "other_note",
+        "other_iface",
+        "other_count",
+        "shared_count_other",
+    ] {
+        assert!(
+            !item_json.contains(needle),
+            "{label} leaked {needle:?}: {item_json}"
+        );
+    }
+}
+
+fn check_cross_domain_indistinguishable(t: &Temp, note_key: &str, label: &str) {
+    let pairs: Vec<(&str, Value, Value)> = vec![
+        (
+            "get_type",
+            json!({ "op": "get", "request": { "id": note_id(note_key) } }),
+            json!({ "op": "get", "request": { "id": {
+                "object_type": "no_such_type",
+                "namespace": { "instance": NS_INSTANCE, "account": NS_ACCOUNT },
+                "native_key": note_key
+            } } }),
+        ),
+        (
+            "search_type",
+            json!({ "op": "search", "request": { "object_type": "other_note" } }),
+            json!({ "op": "search", "request": { "object_type": "no_such_type" } }),
+        ),
+        (
+            "search_interface",
+            json!({ "op": "search", "request": { "object_type": "other_iface" } }),
+            json!({ "op": "search", "request": { "object_type": "no_such_iface" } }),
+        ),
+        (
+            "log_domain",
+            json!({ "op": "log", "request": { "domain": "other" } }),
+            json!({ "op": "log", "request": { "domain": "no_such_dom" } }),
+        ),
+        (
+            "fn_other_only",
+            json!({ "op": "fn", "name": "other_count", "request": {} }),
+            json!({ "op": "fn", "name": "no_such_fn", "request": {} }),
+        ),
+        (
+            "fn_shared_domain_other",
+            json!({ "op": "fn", "name": "shared_count", "request": { "domain": "other" } }),
+            json!({ "op": "fn", "name": "shared_count", "request": { "domain": "no_such_dom" } }),
+        ),
+        (
+            "fn_desk_domain_other",
+            json!({ "op": "fn", "name": "count_tasks", "request": { "domain": "other" } }),
+            json!({ "op": "fn", "name": "count_tasks", "request": { "domain": "no_such_dom" } }),
+        ),
+    ];
+
+    let mut reads = Vec::new();
+    for (_, a, b) in &pairs {
+        reads.push(a.clone());
+        reads.push(b.clone());
+    }
+    let body = json!({ "domain": "desk", "reads": reads });
+    let out = t.run_read(body.to_string().as_bytes());
+    assert_eq!(out.code, 0, "{label}: {} {}", out.stdout, out.stderr);
+    let answers = parse_json(&out.stdout)["answers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(answers.len(), pairs.len() * 2);
+    for (i, (case_name, _, _)) in pairs.iter().enumerate() {
+        let other_raw = serde_json::to_string(&answers[i * 2]).unwrap();
+        let unknown_raw = serde_json::to_string(&answers[i * 2 + 1]).unwrap();
+        assert_eq!(
+            other_raw, unknown_raw,
+            "{label}/{case_name} mismatch:\n  other:   {other_raw}\n  unknown: {unknown_raw}"
+        );
+        assert_no_other_leak(&format!("{label}/{case_name}"), &other_raw);
+    }
+}
+
+#[test]
+fn r48_cross_domain_indistinguishable_and_shared_fn_no_role() {
+    // spec: specs/ont/read-sql.md#R48
+    let t = Temp::new("r48-norole");
+    let prog = t.program("echo.sh", "echo '{\"ok\":true}'");
+    t.install(&desk_schema_with_shared(&prog, false));
+    t.install(&other_schema_rich());
+    let _t1 = apply_task(&t, "First", 10, "r1");
+    let _t2 = apply_task(&t, "Second", 30, "r2");
+    let n1 = apply_note(&t, "Secret note", "n1");
+
+    check_cross_domain_indistinguishable(&t, &n1, "no_role");
+
+    // Parity against single commands in a store whose only domain is `desk`.
+    let ts = Temp::new("r48-single");
+    let prog_s = ts.program("echo.sh", "echo '{\"ok\":true}'");
+    ts.install(&desk_schema_with_shared(&prog_s, false));
+    let _st1 = apply_task(&ts, "First", 10, "r1");
+    let _st2 = apply_task(&ts, "Second", 30, "r2");
+    let single_checks: Vec<(&str, Vec<&str>, Vec<u8>, Value)> = vec![
+        (
+            "get_other",
+            vec!["get"],
+            json!({ "id": note_id(&n1) }).to_string().into_bytes(),
+            json!({ "op": "get", "request": { "id": note_id(&n1) } }),
+        ),
+        (
+            "search_other_type",
+            vec!["search"],
+            json!({ "object_type": "other_note" })
+                .to_string()
+                .into_bytes(),
+            json!({ "op": "search", "request": { "object_type": "other_note" } }),
+        ),
+        (
+            "search_other_iface",
+            vec!["search"],
+            json!({ "object_type": "other_iface" })
+                .to_string()
+                .into_bytes(),
+            json!({ "op": "search", "request": { "object_type": "other_iface" } }),
+        ),
+        (
+            "log_other_domain",
+            vec!["log"],
+            json!({ "domain": "other" }).to_string().into_bytes(),
+            json!({ "op": "log", "request": { "domain": "other" } }),
+        ),
+        (
+            "fn_other_only",
+            vec!["fn", "other_count"],
+            b"{}".to_vec(),
+            json!({ "op": "fn", "name": "other_count", "request": {} }),
+        ),
+        (
+            "fn_shared_other_domain",
+            vec!["fn", "shared_count"],
+            json!({ "domain": "other" }).to_string().into_bytes(),
+            json!({ "op": "fn", "name": "shared_count", "request": { "domain": "other" } }),
+        ),
+    ];
+    let p_body = json!({
+        "domain": "desk",
+        "reads": single_checks.iter().map(|(_, _, _, r)| r.clone()).collect::<Vec<_>>()
+    });
+    let p_out = t.run_read(p_body.to_string().as_bytes());
+    assert_eq!(p_out.code, 0, "{} {}", p_out.stdout, p_out.stderr);
+    let p_ans = parse_json(&p_out.stdout)["answers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for ((label, args, stdin, _), got) in single_checks.iter().zip(&p_ans) {
+        let single_out = ts.run(args, stdin);
+        let expected = json!({
+            "exit": single_out.code,
+            "answer": parse_json(&single_out.stdout),
+        });
+        assert_eq!(
+            serde_json::to_string(got).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "single-domain parity mismatch for {label}"
+        );
+    }
+
+    // Single `ont fn shared_count` is ambiguous across both domains.
+    let single_amb = t.run(&["fn", "shared_count"], b"{}");
+    assert_eq!(single_amb.code, 2, "{}", single_amb.stdout);
+    assert_eq!(parse_json(&single_amb.stdout)["code"], "function_ambiguous");
+
+    // Inside `ont read` on `desk`:
+    // - shared_count without domain runs desk's declaration (2), not ambiguous.
+    // - log without domain reads only desk rows and pins only desk.
+    // - count_tasks without domain runs desk's declaration (2).
+    let list_body = json!({
+        "domain": "desk",
+        "reads": [
+            { "op": "fn", "name": "shared_count", "request": {} },
+            { "op": "fn", "name": "count_tasks", "request": {} },
+            { "op": "log", "request": { "limit": 10 } }
+        ]
+    });
+    let out = t.run_read(list_body.to_string().as_bytes());
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let answers = parse_json(&out.stdout)["answers"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(answers[0]["exit"], 0, "{}", answers[0]);
+    assert_eq!(answers[0]["answer"]["domain"], "desk");
+    assert_eq!(answers[0]["answer"]["answer"], 2);
+    assert_eq!(answers[1]["exit"], 0, "{}", answers[1]);
+    assert_eq!(answers[1]["answer"]["domain"], "desk");
+    assert_eq!(answers[1]["answer"]["answer"], 2);
+    assert_eq!(answers[2]["exit"], 0, "{}", answers[2]);
+    let log_ans = &answers[2]["answer"];
+    assert_eq!(
+        log_ans["schema"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["desk"]
+    );
+    for row in log_ans["result"]["rows"].as_array().unwrap() {
+        assert_eq!(row["domain"], "desk");
+    }
+    assert_no_other_leak("log_no_domain", &serde_json::to_string(log_ans).unwrap());
+}
+
+#[test]
+fn r48_cross_domain_indistinguishable_with_role() {
+    // spec: specs/ont/read-sql.md#R48
+    if let (Some(dir), Some(role), Some(note_key)) = (
+        std::env::var_os("ORL_R48_DIR"),
+        std::env::var_os("ORL_R48_ROLE_NAME"),
+        std::env::var_os("ORL_R48_NOTE_KEY"),
+    ) {
+        let t = Temp {
+            root: PathBuf::from(dir).parent().unwrap().to_path_buf(),
+        };
+        let label = role.to_string_lossy().to_string();
+        let note_key = note_key.to_string_lossy().to_string();
+        check_cross_domain_indistinguishable(&t, &note_key, &label);
+        // Prevent Temp::drop from deleting parent's dir in child.
+        std::mem::forget(t);
+        return;
+    }
+
+    let t = Temp::new("r48-role");
+    let prog = t.program("echo.sh", "echo '{\"ok\":true}'");
+    t.install(&desk_schema_with_shared(&prog, true));
+    t.install(&other_schema_rich());
+    let n1 = apply_note(&t, "Secret note", "n1");
+    let uid_key = format!("uid:{}", rustix::process::getuid().as_raw());
+    std::fs::write(
+        t.dir().join("roles.json"),
+        json!({"principals": { uid_key: ["reader", "limited"] }})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+
+    for role in ["reader", "limited", "not_admitted_role"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "r48_cross_domain_indistinguishable_with_role",
+                "--nocapture",
+            ])
+            .env("ORL_R48_DIR", t.dir())
+            .env("ORL_R48_ROLE_NAME", role)
+            .env("ORL_R48_NOTE_KEY", &n1)
+            .env("ONT_ROLE", role)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child failed for role {role}");
+    }
+}
+
+#[test]
+fn r48_pg_broken_connection_writes_no_fn_calls() {
+    // spec: specs/ont/read-sql.md#R48
+    let t = Temp::new("pg-brk-fn");
+    let prog = t.program("echo.sh", "echo '{\"ok\":true}'");
+    let schema = desk_schema(&prog, false);
+    let schema_bytes = serde_json::to_vec(&schema).unwrap();
+    let marker = json!({
+        "backend": "postgresql",
+        "socket_dir": t.root.display().to_string(),
+        "port": 5432,
+        "database": "scratch",
+        "user": "ont_engine",
+        "domains": [{ "name": "desk", "pg_schema": "desk_pg" }]
+    });
+    std::fs::write(
+        t.dir().join("backend.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let (seen, handle) = spawn_pg_mock(&t.root, schema_bytes, false, true, false);
+    let body = json!({
+        "domain": "desk",
+        "reads": [
+            { "op": "fn", "name": "echo_prog", "request": {} },
+            { "op": "get", "request": { "id": task_id("first") } }
+        ]
+    });
+    let out = t.run_read(body.to_string().as_bytes());
+    let _ = handle.join();
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+    let sqls = seen.lock().unwrap();
+    assert!(
+        !sqls
+            .iter()
+            .any(|s| s.contains("fn_calls") || s.to_ascii_uppercase().contains("INSERT")),
+        "expected no fn_calls write after broken connection, saw: {sqls:?}"
+    );
 }
