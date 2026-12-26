@@ -77,6 +77,8 @@ class Wave19AArchiveTests(unittest.TestCase):
 
         state_dir = self.tmp / "state"
         state_dir.mkdir(mode=0o700)
+        (state_dir / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(state_dir / "held-paths.json", 0o600)
         cfg = self.tmp / "backup.json"
         rcp = self.tmp / "rcp.asc"
         rcp.write_bytes(b"PUB")
