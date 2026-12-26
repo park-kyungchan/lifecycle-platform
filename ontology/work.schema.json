@@ -4178,17 +4178,17 @@
     "max_bytes_per_cycle": {
      "type": "integer",
      "required": true,
-     "description": "Per-cycle byte reclamation ceiling (<= 5 GiB)."
+     "description": "Per-cycle byte reclamation ceiling (<= 5 GiB for v1/v2, <= 20 GiB for v3_host_restore)."
     },
     "max_bytes_per_day": {
      "type": "integer",
      "required": true,
-     "description": "Rolling 24h byte reclamation ceiling (<= 10 GiB)."
+     "description": "Rolling 24h byte reclamation ceiling (<= 10 GiB for v1/v2, <= 64 GiB for v3_host_restore)."
     },
     "max_files_per_cycle": {
      "type": "integer",
      "required": true,
-     "description": "Per-cycle file unlink ceiling (<= 50000)."
+     "description": "Per-cycle file unlink ceiling (<= 50000 for v1/v2, <= 300000 for v3_host_restore)."
     },
     "canary_max_age_days": {
      "type": "integer",
@@ -22683,7 +22683,7 @@
   },
   "sql_policy_word_target": {
    "kind": "sql",
-   "description": "Compute canonical store-verified owner_word.target directly from all policy scope fields (MF-3; :v1-r25-ack for V1 enforce; sorted comma-joined disregarded_holds keys after a colon for v3_host_restore).",
+   "description": "Compute canonical store-verified owner_word.target directly from all policy scope fields (MF-3; :v1-r25-ack for V1 enforce; sorted comma-joined disregarded_holds keys after a colon for v3_host_restore; answer_bytes counts the two JSON quotes, so policy text holds at most 598 bytes).",
    "parameters": {
     "policy_id": {
      "type": "string",

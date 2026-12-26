@@ -2896,7 +2896,7 @@ w62_refuse("grant_standing_prune_policy", "w62-g-bad-class", {
     "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
     "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
 }, now=W62_T_GRANT, want_failed="policy_scope_invalid")
-w62_refuse("grant_standing_prune_policy", "w62-g-grace0", {
+w62_refuse("grant_standing_prune_policy", "w62-g-gracenegative", {
     "policy": oid("standing_prune_policy", "polbadg"), "policy_id": "polbadg",
     "classes": ["claude-homes"], "verification_profile": "v3_host_restore",
     "grace_days": -1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
