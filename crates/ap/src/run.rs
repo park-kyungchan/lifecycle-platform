@@ -1925,6 +1925,47 @@ fn git_call(
     out_limit: u64,
     read_only: bool,
 ) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        out_limit,
+        read_only,
+        (10_000, read_only),
+    )
+}
+/// Bounded lineage Git call: 4 s limit and no retry so all lineage Git calls stay under 30 s
+/// before launch (4 calls, 16 s) and after end (7 calls, 28 s) (`specs/ap/run-object.md` R10).
+const LINEAGE_GIT_MS: u64 = 4_000;
+/// Total deadline for resolving an author lineage run's intent from the directory before launch.
+const LINEAGE_INTENT_MS: u64 = 5_000;
+fn git_lineage(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    read_only: bool,
+) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        LIMIT,
+        read_only,
+        (LINEAGE_GIT_MS, false),
+    )
+}
+fn git_call_in(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+    read_only: bool,
+    (timeout_ms, retry): (u64, bool),
+) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
         env.iter()
@@ -1938,9 +1979,9 @@ fn git_call(
         a.push("--no-optional-locks".to_owned());
     }
     a.extend(args(command));
-    match s.call_limit("env", &a, &Value::Null, 10_000, out_limit) {
-        Err(f) if read_only && is_git_timeout(&f) => {
-            s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
+    match s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit) {
+        Err(f) if retry && is_git_timeout(&f) => {
+            s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit)
         }
         other => other,
     }
@@ -4566,6 +4607,25 @@ fn with_alternate_objects(clean: &[(String, String)], alt: Option<&str>) -> Vec<
     env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.to_owned()));
     env
 }
+fn match_over_objects(over: &[(String, String)], resolved_obj: &Path) -> Option<String> {
+    over.iter().rev().find_map(|(src, target)| {
+        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        (t == resolved_obj).then(|| src.clone())
+    })
+}
+fn objects_dir_from_reply(top: &str, reply: &crate::host::Reply) -> Option<PathBuf> {
+    let raw = std::str::from_utf8(&reply.stdout)
+        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
+        .ok()
+        .filter(|t| !t.is_empty())?;
+    let p = Path::new(raw);
+    let obj_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(top).join(p)
+    };
+    Some(std::fs::canonicalize(&obj_path).unwrap_or(obj_path))
+}
 fn front_end_objects_source(
     s: &mut impl System,
     clean: &[(String, String)],
@@ -4583,23 +4643,9 @@ fn front_end_objects_source(
             &reply,
         ));
     }
-    let raw = std::str::from_utf8(&reply.stdout)
-        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
-        .ok()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| fe_unread("empty git objects path"))?;
-    let p = Path::new(raw);
-    let obj_path = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(top).join(p)
-    };
-    let resolved_obj = std::fs::canonicalize(&obj_path).unwrap_or(obj_path);
-    let found = over.iter().rev().find_map(|(src, target)| {
-        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
-        (t == resolved_obj).then(|| src.clone())
-    });
-    Ok(found)
+    let resolved_obj =
+        objects_dir_from_reply(top, &reply).ok_or_else(|| fe_unread("empty git objects path"))?;
+    Ok(match_over_objects(over, &resolved_obj))
 }
 fn fe_unread(detail: impl Into<String>) -> Failure {
     fail("front_end_list_unread", "cwd", json!(detail.into()))
@@ -6217,6 +6263,7 @@ static LINEAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 struct Lineage {
     repository: String,
     branch: Option<String>,
+    branch_end: Option<String>,
     base: Option<String>,
     tree: Option<String>,
     policy_installed: Option<String>,
@@ -6228,6 +6275,7 @@ impl Lineage {
         json!({
             "repository": self.repository,
             "branch": self.branch,
+            "branch_end": self.branch_end,
             "base": self.base,
             "tree": self.tree,
             "policy_installed": self.policy_installed,
@@ -6269,11 +6317,18 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
         return None;
     }
     let clean = base_env(s, &[]);
-    let inside = git(s, &clean, &q.cwd, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    let inside = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "--is-inside-work-tree"],
+        true,
+    )
+    .ok()?;
     if !inside.success || std::str::from_utf8(&inside.stdout).ok()?.trim() != "true" {
         return None;
     }
-    let remote = git(s, &clean, &q.cwd, &["remote", "get-url", "origin"]).ok()?;
+    let remote = git_lineage(s, &clean, &q.cwd, &["remote", "get-url", "origin"], true).ok()?;
     if !remote.success {
         return None;
     }
@@ -6283,11 +6338,12 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
     if !LINEAGE_REPOS.contains(&repository.as_str()) {
         return None;
     }
-    let base = git(
+    let base = git_lineage(
         s,
         &clean,
         &q.cwd,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
     )
     .ok()
     .filter(|r| r.success)
@@ -6298,9 +6354,15 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
             && o.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
-    let sym = git(s, &clean, &q.cwd, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    let sym = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        true,
+    );
     let (branch, why, trace_id) = match sym {
-        Some(r) if r.success => match String::from_utf8(r.stdout) {
+        Ok(r) if r.success => match String::from_utf8(r.stdout) {
             Ok(raw) => {
                 let raw = raw.strip_suffix('\n').unwrap_or(&raw);
                 match raw.strip_prefix("refs/heads/") {
@@ -6322,9 +6384,9 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
             }
             Err(_) => (None, Some("name_form"), None),
         },
-        Some(r) if r.exit == Some(1) || base.is_some() => (None, Some("detached"), None),
-        Some(_) => (None, Some("name_form"), None),
-        None => (None, Some("detached"), None),
+        Ok(r) if r.exit == Some(1) => (None, Some("detached"), None),
+        Ok(_) => (None, Some("unread"), None),
+        Err(_) => (None, Some("unread"), None),
     };
     let policy_installed = s
         .read(POLICY_DEFAULT)
@@ -6334,6 +6396,7 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
     Some(Lineage {
         repository,
         branch,
+        branch_end: None,
         base,
         tree: None,
         policy_installed,
@@ -6341,17 +6404,81 @@ fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
         trace_id,
     })
 }
+/// Resolves an author lineage run's intent from `cwd` using the same rule as `ap measure sessions`
+/// (`specs/ap/measure.md` R5), bounded to 5 s total; returns `None` on any failure and never
+/// refuses the run.
+fn resolve_lineage_intent(s: &mut impl System, store: Option<&str>, cwd: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(LINEAGE_INTENT_MS);
+    let mut q = json!({
+        "object_type": "intent",
+        "select": ["directory"],
+        "limit": store::BULK_PAGE,
+    });
+    let mut found = vec![];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        if remaining == 0 {
+            return None;
+        }
+        let v = store::call_in(s, store, &["search"], &q, (0, remaining)).ok()?;
+        let r = &v["result"];
+        for o in r["objects"].as_array()? {
+            let key = o["id"]["native_key"].as_str()?;
+            let fields = o["head"]["fields"].as_object()?;
+            found.push((key.to_owned(), store::values(fields)));
+        }
+        match &r["continuation"] {
+            Value::Null => return crate::measure::intent_of(&found, cwd, ""),
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
+/// Reads the branch at the end of the run and returns it only when it differs from the start
+/// branch (`specs/ap/run-object.md` R8).
+fn lineage_branch_end(
+    s: &mut impl System,
+    cwd: &str,
+    start_branch: Option<&str>,
+) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let sym = git_lineage(s, &clean, cwd, &["symbolic-ref", "--quiet", "HEAD"], true).ok()?;
+    let end_branch = if sym.success {
+        let raw = String::from_utf8(sym.stdout).ok()?;
+        let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+        raw.strip_prefix("refs/heads/").map(str::to_owned)
+    } else if sym.exit == Some(1) {
+        None
+    } else {
+        return None;
+    };
+    if end_branch.as_deref() == start_branch {
+        None
+    } else {
+        end_branch
+    }
+}
 struct LineageTempDir(PathBuf);
 impl Drop for LineageTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-/// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE`; never touches
-/// the repository's real index (`specs/ap/run-object.md` R7, `specs/ap/run.md` R25).
-fn lineage_tree(s: &mut impl System, cwd: &str) -> Option<String> {
+/// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE` and a
+/// temporary `GIT_OBJECT_DIRECTORY` with the real object store (and any alternate from
+/// `limits.over`) as alternates; never touches the repository's real index or object store
+/// (`specs/ap/run-object.md` R7, R8, `specs/ap/run.md` R25).
+fn lineage_tree(
+    s: &mut impl System,
+    cwd: &str,
+    base_known: bool,
+    over: &[(String, String)],
+) -> Option<String> {
     let clean = base_env(s, &[]);
-    let top_reply = git(s, &clean, cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top_reply = git_lineage(s, &clean, cwd, &["rev-parse", "--show-toplevel"], true).ok()?;
     if !top_reply.success {
         return None;
     }
@@ -6359,6 +6486,24 @@ fn lineage_tree(s: &mut impl System, cwd: &str) -> Option<String> {
         .ok()
         .map(|t| t.strip_suffix('\n').unwrap_or(&t).to_owned())
         .filter(|t| !t.is_empty())?;
+    let obj_reply = git_lineage(
+        s,
+        &clean,
+        &top,
+        &["rev-parse", "--git-path", "objects"],
+        true,
+    )
+    .ok()?;
+    if !obj_reply.success {
+        return None;
+    }
+    let real_obj_path = objects_dir_from_reply(&top, &obj_reply)?;
+    let real_objects = real_obj_path.to_str()?;
+    let over_objects = if over.is_empty() {
+        None
+    } else {
+        match_over_objects(over, &real_obj_path)
+    };
     let dir = {
         use std::os::unix::fs::DirBuilderExt;
         let nanos = SystemTime::now()
@@ -6370,31 +6515,55 @@ fn lineage_tree(s: &mut impl System, cwd: &str) -> Option<String> {
             LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
-        LineageTempDir(p)
+        let guard = LineageTempDir(p);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(guard.0.join("objects"))
+            .ok()?;
+        guard
     };
     let idx = dir.0.join("index");
     let idx_str = idx.to_str()?;
-    let mut idx_env = clean;
+    let tmp_objects = dir.0.join("objects");
+    let tmp_objects_str = tmp_objects.to_str()?;
+    let alt = match over_objects.as_deref() {
+        Some(u) if u != real_objects => format!("{u}:{real_objects}"),
+        _ => real_objects.to_owned(),
+    };
+    let mut idx_env = with_alternate_objects(&clean, Some(&alt));
+    idx_env.push((
+        "GIT_OBJECT_DIRECTORY".to_owned(),
+        tmp_objects_str.to_owned(),
+    ));
     idx_env.push(("GIT_INDEX_FILE".to_owned(), idx_str.to_owned()));
-    let has_head = git(
+    let head = git_lineage(
         s,
         &idx_env,
         &top,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
     )
-    .is_ok_and(|r| r.success);
-    let read_args = if has_head {
+    .ok()?;
+    let read_args = if head.success {
         &["read-tree", "HEAD"][..]
-    } else {
+    } else if !base_known && head.exit == Some(1) {
         &["read-tree", "--empty"][..]
+    } else {
+        return None;
     };
-    if !git_rw(s, &idx_env, &top, read_args).ok()?.success {
+    if !git_lineage(s, &idx_env, &top, read_args, false)
+        .ok()?
+        .success
+    {
         return None;
     }
-    if !git_rw(s, &idx_env, &top, &["add", "-A"]).ok()?.success {
+    if !git_lineage(s, &idx_env, &top, &["add", "-A"], false)
+        .ok()?
+        .success
+    {
         return None;
     }
-    let written = git_rw(s, &idx_env, &top, &["write-tree"]).ok()?;
+    let written = git_lineage(s, &idx_env, &top, &["write-tree"], false).ok()?;
     if !written.success {
         return None;
     }
@@ -7043,6 +7212,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         }
         object.lineage = lineage_start(s, &q);
         if object.active() && !(author_pc_only && placed.is_none()) {
+            if object.intent.is_none() && object.lineage.is_some() {
+                object.intent = resolve_lineage_intent(s, q.store.as_deref(), &q.cwd);
+            }
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -7423,7 +7595,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     if let Some(lin) = object.lineage.as_mut() {
         let pc_patch_applied = last["patch"].is_object() && last["patch"]["applied"] != false;
         if !q.host || pc_patch_applied {
-            lin.tree = lineage_tree(s, &q.cwd);
+            lin.tree = lineage_tree(s, &q.cwd, lin.base.is_some(), &q.limits.over);
+            lin.branch_end = lineage_branch_end(s, &q.cwd, lin.branch.as_deref());
         }
         last["lineage"] = lin.member();
         touched = true;
