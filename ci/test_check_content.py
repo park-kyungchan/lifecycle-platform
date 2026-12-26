@@ -585,6 +585,8 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
             ("Read `docs/runbooks/bogus.md`.", "unknown_repo_path", "docs/runbooks/bogus.md"),
             ("Run `ap-batch-vertex submit --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
             ("Run `lead-review 1 --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `ap-archive plan --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
+            ("Run `agy-pick --task extract --bogus-flag`.", "unknown_script_flag", "--bogus-flag"),
         )
         for line, code_name, detail in cases:
             with self.subTest(line=line):
@@ -608,6 +610,8 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
             "Read `specs/ap/run.md`, `docs/runbooks/ap-pg.md`, `specs/ap/<name>.md`, `specs/ap/*.md`, `docs/`.",
             "Other repo: `academy-platform` uses its `scripts/deliver-host.sh`.",
             "Run `lead-review 1 --author-model opus --owner-word w`.",
+            "Run `ap-archive prune <id> --owner-word w --client c --agent a --session s`.",
+            "Run `agy-pick --task extract --family helium --effort low`.",
         ):
             self.append(root, line)
         code, out = run_check(root)
@@ -653,6 +657,77 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"ap_interface_unreadable@content/SHA256SUMS: crates/ap/src/{filename} `op` list missed", out)
                 self.assertIn(missing_op, out)
+
+    def test_empty_ont_commands_fails_with_ont_interface_unreadable(self):
+        root = self.fixture()
+        engine_dir = root / "engine/crates"
+        engine_dir.unlink()
+        shutil.copytree(REPO / "engine/crates", engine_dir)
+        usage = engine_dir / "ont/src/usage.rs"
+        usage.write_text("pub const SPECS: &[Spec] = &[];\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("ont_interface_unreadable@content/SHA256SUMS:", out)
+
+    def test_empty_tracked_files_fails_with_tracked_files_unreadable(self):
+        root = self.fixture()
+        (root / ".git").unlink()
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("tracked_files_unreadable@content/SHA256SUMS:", out)
+
+    def test_unreadable_short_and_empty_script_flags_fail_with_script_flags_unreadable(self):
+        # Unparseable Python script.
+        root = self.fixture()
+        scripts_dir = root / "scripts"
+        scripts_dir.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir)
+        (scripts_dir / "ap-archive").write_text("#!/usr/bin/env python3\ndef broken(:\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/ap-archive: cannot parse Python source", out)
+
+        # Short/missing flags: ap-archive parser yields no flags.
+        root2 = self.fixture()
+        scripts_dir2 = root2 / "scripts"
+        scripts_dir2.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir2)
+        archive = scripts_dir2 / "ap-archive"
+        original = archive.read_text(encoding="utf-8")
+        mutated = original.replace(
+            original[original.index("def parse_args(argv):"):original.index("\ndef now_utc():")],
+            "def parse_args(argv):\n    return None\n",
+            1,
+        )
+        self.assertNotEqual(mutated, original)
+        archive.write_text(mutated, encoding="utf-8")
+        code, out = run_check(root2)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/ap-archive: no CLI long flags found", out)
+
+        # New flagless script not listed in NO_FLAG_PROGRAMS.
+        root3 = self.fixture()
+        scripts_dir3 = root3 / "scripts"
+        scripts_dir3.unlink()
+        shutil.copytree(REPO / "scripts", scripts_dir3)
+        (scripts_dir3 / "new-tool.py").write_text("print('hi')\n", encoding="utf-8")
+        code, out = run_check(root3)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: scripts/new-tool.py: no CLI long flags found", out)
+
+        # Empty script flag table across both scripts/ and content/**/scripts/.
+        root4 = self.fixture()
+        scripts_dir4 = root4 / "scripts"
+        scripts_dir4.unlink()
+        scripts_dir4.mkdir()
+        for rel in ("skills/agy-print/scripts/agy-pick", "skills/claude-print/scripts/claude-pick",
+                    "skills/lead/scripts/lead-review", "skills/report/scripts/width.py"):
+            (root4 / "content" / rel).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            self.refresh_sum(root4, rel)
+        code, out = run_check(root4)
+        self.assertEqual(code, 1, out)
+        self.assertIn("script_flags_unreadable@content/SHA256SUMS: no Python script flags were found", out)
 
 
 if __name__ == "__main__":

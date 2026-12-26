@@ -167,6 +167,13 @@ FOREIGN_NAMES = {"academy_operations"}  # a server of another repository, which 
 FOREIGN_PROGRAMS = {
     "ap-yt-transcribe": "external YouTube transcription CLI referenced by google-ultra, not stored in this repository",
 }
+# Python files in scripts/ and content/**/scripts/ that intentionally take no CLI long flags (each with its reason).
+NO_FLAG_PROGRAMS = {
+    "interview": "takes only positional subcommands (form, check, page, read), no long flags",
+    "ap_pupil_store.py": "shared library module imported by ap-pupil-terms and ap-live-copy, no CLI",
+    "test-ap-adhoc-run.py": "test suite for ap-adhoc-run, not a CLI program",
+}
+FLAG_RX = re.compile(r"^--[a-z][a-z0-9-]*$")
 PLACEHOLDER = re.compile(r"[<>*{}]")
 
 
@@ -186,12 +193,6 @@ def quoted_spans(text):
         else:
             for m in re.finditer(r"`([^`]+)`", line):
                 yield number, m.group(1), line[:m.start()], None
-
-
-def quoted_code(text):
-    """(line number, code) of every inline code span and of every line of a fence."""
-    for number, code, _, _ in quoted_spans(text):
-        yield number, code
 
 
 def ont_commands():
@@ -245,29 +246,82 @@ def tracked_files():
     return {p for p in out.stdout.split("\0") if p}
 
 
+def flag_strings(node):
+    """CLI `--flag` string constants in a literal or nested list/tuple/set AST node."""
+    out = set()
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and FLAG_RX.fullmatch(node.value):
+        out.add(node.value)
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for elt in node.elts:
+            out.update(flag_strings(elt))
+    return out
+
+
+def extract_flags(tree):
+    """CLI `--flag` options of a Python program from argparse, or else from flag tables and comparisons."""
+    flags = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            flags.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--"))
+        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.List, ast.Tuple)) and any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument" for n in ast.walk(node)
+        ):
+            for elt in node.iter.elts:
+                if isinstance(elt, (ast.List, ast.Tuple)) and elt.elts and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str) and elt.elts[0].value.startswith("--"):
+                    flags.add(elt.elts[0].value)
+    if not flags:
+        parsers = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ("parse", "parse_args")]
+        if parsers:
+            for fn in parsers:
+                table = set()
+                for sub in ast.walk(fn):
+                    if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict) and any(
+                        isinstance(t, ast.Name) and t.id in ("known", "opts") for t in sub.targets
+                    ):
+                        for k, v in zip(sub.value.keys, sub.value.values):
+                            if k is not None:
+                                table.update(flag_strings(k))
+                            table.update(flag_strings(v))
+                if table:
+                    flags.update(table)
+                else:
+                    for sub in ast.walk(fn):
+                        if isinstance(sub, ast.Compare):
+                            for part in [sub.left, *sub.comparators]:
+                                flags.update(flag_strings(part))
+        else:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_parse_kv_flags":
+                    for arg in node.args[1:]:
+                        flags.update(flag_strings(arg))
+                elif isinstance(node, ast.FunctionDef) and node.name == "main":
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Compare):
+                            for part in [sub.left, *sub.comparators]:
+                                flags.update(flag_strings(part))
+    flags.discard("--help")
+    return flags
+
+
 def py_flags():
-    """Per Python program basename in scripts/ or content/**/scripts/, its argparse `--flag` options."""
+    """Per Python program basename in scripts/ or content/**/scripts/, its CLI `--flag` options."""
     found = {}
-    paths = [p for p in (ROOT.parent / "scripts").iterdir() if p.is_file()] + list(ROOT.rglob("scripts/*"))
+    scripts_dir = ROOT.parent / "scripts"
+    paths = ([p for p in scripts_dir.iterdir() if p.is_file()] if scripts_dir.is_dir() else []) + list(ROOT.rglob("scripts/*"))
     for path in sorted(paths):
         if not path.is_file() or (path.suffix != ".py" and b"python" not in path.read_bytes()[:40]):
             continue
+        rel = path.relative_to(ROOT.parent)
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
-        except SyntaxError:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (SyntaxError, UnicodeDecodeError) as error:
+            fail("script_flags_unreadable", "SHA256SUMS", f"{rel}: cannot parse Python source ({error})")
             continue
-        flags = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
-                flags.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--"))
-            elif isinstance(node, ast.For) and isinstance(node.iter, (ast.List, ast.Tuple)) and any(
-                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument" for n in ast.walk(node)
-            ):
-                for elt in node.iter.elts:
-                    if isinstance(elt, (ast.List, ast.Tuple)) and elt.elts and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str) and elt.elts[0].value.startswith("--"):
-                        flags.add(elt.elts[0].value)
+        flags = extract_flags(tree)
         if flags:
             found[path.name] = flags
+        elif path.name not in NO_FLAG_PROGRAMS:
+            fail("script_flags_unreadable", "SHA256SUMS", f"{rel}: no CLI long flags found and not listed in NO_FLAG_PROGRAMS")
     return found
 
 
@@ -335,7 +389,7 @@ tracked = tracked_files()
 repo_roots = sorted(p.split("/", 1)[0] for p in tracked if "/" in p and p.split("/", 1)[0] != "scripts")
 tracked_programs = {Path(p).name for p in tracked if p.startswith("scripts/")}
 py_program_flags = py_flags()
-py_flag_rx = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(k) for k in sorted(py_program_flags, key=len, reverse=True)) + r")([^|;&]*)") if py_program_flags else None
+py_flag_rx = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(k) for k in sorted(py_program_flags, key=len, reverse=True)) + r")(?![\w.-])([^|;&]*)") if py_program_flags else None
 repo_path_rx = re.compile(r"(?<![\w./:-])((?:" + "|".join(re.escape(r) for r in repo_roots) + r")/[A-Za-z0-9_.*<>{}/-]+)") if repo_roots else None
 if not usage_words:
     fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
@@ -353,6 +407,8 @@ else:
             fail("ap_interface_unreadable", "SHA256SUMS", f"crates/ap/src/{verb}.rs `op` list missed {', '.join(missing)} from specs/ap/{verb}.md Interface")
 if not tracked:
     fail("tracked_files_unreadable", "SHA256SUMS", "git ls-files returned no paths")
+if not py_program_flags:
+    fail("script_flags_unreadable", "SHA256SUMS", "no Python script flags were found in scripts/ or content/**/scripts/")
 ROUTES_FILE = "runtime-references/OFFICIAL-DOCS.md"
 for name, text in texts.items():
     for number, code, before, fence_lang in quoted_spans(text):
@@ -456,7 +512,7 @@ for name, text in texts.items():
                 prog, rest = m.group(1), m.group(2).split(" -- ")[0]
                 for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
                     if flag != "--help" and flag not in py_program_flags[prog]:
-                        fail("unknown_script_flag", where, f"`{prog} {flag}`: {prog} argparse has no such flag")
+                        fail("unknown_script_flag", where, f"`{prog} {flag}`: {prog} has no such flag")
         if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", code):
             known = code in schema["functions"] if code.startswith("sql_") else code in schema_names | FOREIGN_NAMES or in_source(code)
             if not known:
