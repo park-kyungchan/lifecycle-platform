@@ -23,6 +23,10 @@ ALL_STATUSES = OPEN_STATUSES | CLOSED_STATUSES
 PANE_STATES = frozenset(("working", "idle", "blocked", "done", "unknown", "gone"))
 VALID_VERDICTS = frozenset(("accept", "repair", "abandoned"))
 VALID_OUTCOMES = frozenset(("landed", "needs_approval", "conflict", "withdrawn", "check_failed", "other"))
+INSTALL_OUTCOMES = frozenset(("installed", "not_started", "failed_restored", "failed"))
+QUESTION_CLASSES = frozenset(("decision", "parked_act", "clarification", "reminder"))
+QUESTION_TARGETS = frozenset(("user", "design_lead"))
+FINDING_SEVERITIES = frozenset(("info", "act", "urgent"))
 ALERT_CODES = frozenset(("storage", "host", "services", "holds", "transcripts", "bypass", "checks", "accounts", "other"))
 WRITE_ACTIONS = frozenset(("draft_intent", "amend_intent", "confirm_intent", "confirm_intent_delegated", "assume_intent", "clarify_intent"))
 CLOSE_ACTIONS = frozenset(("close_intent", "retire_intent"))
@@ -100,12 +104,12 @@ def win_bounds(read_at_dt: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
     return max(read_at_dt - dt.timedelta(days=WIN_DAYS), WINDOW_FLOOR_DT), read_at_dt
 
 def work_dir(v: object, exact: bool) -> str | None:
-    # R5: exact /root/workspace/work/<name> for intents; first segment for panes
+    # R5, R7: exact /root/workspace/work/<name> for intents; first segment for panes; valid key only
     prefix = WORK_PREFIX + "/"
     if not isinstance(v, str) or not v.startswith(prefix): return None
     rest = v[len(prefix):]
     name = rest if exact else rest.split("/", 1)[0]
-    return None if not name or (exact and "/" in name) or name in (".", "..") else name
+    return None if not name or (exact and "/" in name) or not valid_key(name) else name
 
 def run_cmd(argv: list[str], stdin_bytes: bytes | None = None) -> tuple[int | None, bytes]:
     # R4: no shell, bounded timeout <= 60 s
@@ -147,7 +151,8 @@ def write_atomic(path: str, payload: bytes, mode: int = 0o600) -> None:
         raise
 
 def load_json(path: str) -> object | None:
-    try: return json.loads(open(path, encoding="utf-8").read())
+    try:
+        with open(path, encoding="utf-8") as fh: return json.loads(fh.read())
     except (OSError, ValueError): return None
 
 def save_state(state_dir: str, name: str, data: object) -> None:
@@ -170,6 +175,25 @@ def norm_model(v: object) -> str | None:
 def valid_key(v: object) -> bool:
     return isinstance(v, str) and bool(KEY_RE.fullmatch(v)) and not HEX40_ANY_RE.search(v)
 
+def norm_key(v: object) -> str | None:
+    return v if valid_key(v) else None
+
+def norm_role(v: object) -> str | None:
+    # R7: role is lead or other (free text in record_session)
+    return None if not ne_str(v) else ("lead" if v == "lead" else "other")
+
+def norm_repository(v: object) -> str | None:
+    # R7: <owner>/<name> of two valid keys
+    if not ne_str(v): return None
+    parts = v.split("/")
+    return v if len(parts) == 2 and valid_key(parts[0]) and valid_key(parts[1]) else None
+
+def norm_verdict(v: object) -> str | None:
+    return v if isinstance(v, str) and v in VALID_VERDICTS else None
+
+def norm_install_outcome(v: object) -> str | None:
+    return v if isinstance(v, str) and v in INSTALL_OUTCOMES else None
+
 def valid_unit(v: object) -> bool:
     return isinstance(v, str) and bool(UNIT_RE.fullmatch(v)) and not HEX40_ANY_RE.search(v)
 
@@ -183,6 +207,34 @@ def norm_outcome(v: object) -> str | None:
     # R13: failed -> check_failed; unknown -> other
     return None if not ne_str(v) else ("check_failed" if v == "failed" else (v if v in VALID_OUTCOMES else "other"))
 
+def norm_param(scope: str, pn: str, val: object) -> object | None:
+    # R7: single intake filter for every parameter/field value
+    if pn in ("said_at", "started_at", "ended_at"): return norm_ts(val)
+    if pn == "pull_request": return val if is_int(val) and val >= 0 else None
+    _, nk = ref_parts(val)
+    short = nk if nk is not None else val
+    if pn == "role": return norm_role(short)
+    if pn == "model": return norm_model(short)
+    if pn == "repository": return norm_repository(short)
+    if pn == "class": return short if isinstance(short, str) and short in QUESTION_CLASSES else None
+    if pn == "to": return short if isinstance(short, str) and short in QUESTION_TARGETS else None
+    if pn == "verdict": return norm_verdict(short)
+    if pn == "outcome": return norm_install_outcome(short) if scope == "close_install" else norm_outcome(short)
+    return norm_key(short)
+
+def norm_kept_params(scope: str, raw_p: object, allowed: tuple[str, ...], *, check_subject_type: bool = False) -> dict[str, object]:
+    out: dict[str, object] = {}
+    if not isinstance(raw_p, dict): return out
+    for pn in allowed:
+        if pn not in raw_p: continue
+        val = raw_p[pn]
+        if scope == "route_request" and pn == "subject" and check_subject_type:
+            ot, nk = ref_parts(val)
+            if ot == "intent": out[pn] = norm_key(nk)
+        else:
+            out[pn] = norm_param(scope, pn, val)
+    return out
+
 def parse_lead(name: object) -> tuple[str, int] | None:
     # R11, R20: role is name without -<digits>; only lead-* counts, no 40+ hex run
     if not isinstance(name, str) or not LEAD_RE.fullmatch(name) or HEX40_ANY_RE.search(name): return None
@@ -191,43 +243,28 @@ def parse_lead(name: object) -> tuple[str, int] | None:
 
 def convert_log_row(row: object) -> tuple[dict | None, tuple[str, str] | None]:
     if not isinstance(row, dict): return None, None
-    outcome, at, atype = row.get("outcome"), norm_ts(row.get("submitted_at")), ne_str(row.get("action_type"))
+    outcome, at, atype = row.get("outcome"), norm_ts(row.get("submitted_at")), norm_key(row.get("action_type"))
     if outcome not in ("applied", "refused") or at is None or atype is None: return None, None
     if outcome == "refused":
         # R7: refused rows keep only id, at, type, outcome
-        rid = ne_str(row.get("request_id"))
+        rid = norm_key(row.get("request_id"))
         return ({"id": rid, "at": at, "type": atype, "outcome": "refused"}, None) if rid else (None, None)
-    aid = ne_str(row.get("action_id"))
+    aid = norm_key(row.get("action_id"))
     if not aid: return None, None
     actor = row.get("actor") if isinstance(row.get("actor"), dict) else {}
-    session, role, raw_p = ne_str(actor.get("session")), ne_str(actor.get("role")), row.get("parameters")
+    session, role, raw_p = norm_key(actor.get("session")), norm_role(actor.get("role")), row.get("parameters")
     # R5: native keys of initial edits; fallback to first edit of each type
     init, first = {}, {}
     for e in row.get("edits") if isinstance(row.get("edits"), list) else ():
         eid = e.get("id") if isinstance(e, dict) else None
         ot, nk = (eid.get("object_type"), eid.get("native_key")) if isinstance(eid, dict) else (None, None)
-        if isinstance(ot, str) and isinstance(nk, str):
+        if valid_key(ot) and valid_key(nk):
             if e.get("change") == "initial": init.setdefault(ot, nk)
             first.setdefault(ot, nk)
     chosen = init or first
     keys = {k: chosen[k] for k in sorted(chosen)}
     if atype in ACTION_PARAMS:
-        params: dict[str, object] = {}
-        if isinstance(raw_p, dict):
-            for pn in ACTION_PARAMS[atype]:
-                if pn not in raw_p: continue
-                val = raw_p[pn]
-                if atype == "route_request" and pn == "subject":
-                    ot, nk = ref_parts(val)
-                    if ot == "intent" and nk is not None: params[pn] = nk
-                elif pn in ("said_at", "started_at", "ended_at"):
-                    if (ts := norm_ts(val)) is not None: params[pn] = ts
-                elif pn == "pull_request":
-                    if is_int(val) and val >= 0: params[pn] = val
-                else:
-                    _, nk = ref_parts(val)
-                    short = nk if nk is not None else val
-                    if short is not None and not isinstance(short, (dict, list)): params[pn] = short
+        params = norm_kept_params(atype, raw_p, ACTION_PARAMS[atype], check_subject_type=True)
     elif role == "lead":
         params = {}
     else:
@@ -235,8 +272,8 @@ def convert_log_row(row: object) -> tuple[dict | None, tuple[str, str] | None]:
     commit = None
     if atype == "close_merge" and params.get("outcome") == "landed" and isinstance(raw_p, dict):
         # R7: merged_commit stays in its own state file until R9 reads its change
-        mc, mk = raw_p.get("merged_commit"), params.get("merge") or keys.get("merge")
-        if isinstance(mc, str) and HEX40_RE.fullmatch(mc) and ne_str(mk): commit = (mk, mc)
+        mc, mk = raw_p.get("merged_commit"), norm_key(params.get("merge") or keys.get("merge"))
+        if isinstance(mc, str) and HEX40_RE.fullmatch(mc) and mk: commit = (mk, mc)
     return {"id": aid, "at": at, "type": atype, "outcome": "applied", "session": session, "role": role, "keys": keys, "p": params}, commit
 
 def ont_call(subcmd: str, req: dict) -> dict | None:
@@ -279,35 +316,28 @@ def ont_paginate(subcmd: str, base_req: dict, list_key: str, stop_empty: int = 0
             streak = 0
             items.extend(x for x in page if isinstance(x, dict))
         nxt = ne_str(res.get("continuation"))
-        if not nxt or nxt in seen: return items
+        if not nxt: return items
+        if nxt in seen: return None
         seen.add(nxt); cont = nxt
     return None
 
 def filter_get(ot: str, fields: dict[str, object]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for fn in GET_FIELDS.get(ot, ()):
-        if fn not in fields: continue
-        fv = fields[fn]
-        if fn == "pull_request":
-            if is_int(fv) and fv >= 0: out[fn] = fv
-        else:
-            _, nk = ref_parts(fv)
-            short = nk if nk is not None else fv
-            if short is not None and not isinstance(short, (dict, list)): out[fn] = short
-    return out
+    return norm_kept_params(ot, fields, GET_FIELDS.get(ot, ()))
 
-def fetch_get_cached(cache: dict[str, dict | None], ot: str, rk: str) -> tuple[dict | None, bool]:
+def fetch_get_cached(cache: dict[str, dict | None], ot: str, rk: str) -> tuple[dict | None, bool, bool]:
     # R6: cache allowlisted fields on ok, or None only on refusal unavailable (exit 2)
+    # Returns (value, cache_dirty, get_ok); get_ok is False only on a failed read without unavailable
+    if ot not in GET_FIELDS or not valid_key(rk): return None, False, True
     ck = f"{ot}:{rk}"
-    if ck in cache: return cache[ck], False
+    if ck in cache: return cache[ck], False, True
     state, res = ont_get({"id": {"object_type": ot, "namespace": STORE_NAMESPACE, "native_key": rk}})
     if state == "unavailable":
         cache[ck] = None
-        return None, True
-    if state != "ok" or res is None: return None, False
+        return None, True, True
+    if state != "ok" or res is None: return None, False, False
     objs = res.get("objects")
     if not (isinstance(objs, list) and objs and isinstance(objs[0], dict) and isinstance(objs[0].get("observations"), list)):
-        return None, False
+        return None, False, False
     fields: dict[str, object] = {}
     for obs in objs[0]["observations"]:
         for k, rv in (obs.get("fields") if isinstance(obs, dict) and isinstance(obs.get("fields"), dict) else {}).items():
@@ -316,7 +346,7 @@ def fetch_get_cached(cache: dict[str, dict | None], ot: str, rk: str) -> tuple[d
             else: fields.pop(k, None)
     val = filter_get(ot, fields)
     cache[ck] = val
-    return val, True
+    return val, True, True
 
 def head_fields(obj: dict) -> tuple[str | None, dict[str, object]]:
     oid = obj.get("id")
@@ -339,19 +369,18 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
         for obj in raw_i:
             k, f = head_fields(obj)
             st, ca, rd = f.get("status"), norm_ts(f.get("closed_at")), f.get("directory")
-            if not k or st not in ALL_STATUSES: continue
+            if not valid_key(k) or st not in ALL_STATUSES: continue
             if st in CLOSED_STATUSES and not in_win(parse_ts(ca), closed_floor, read_at_dt): continue
-            intents.append({"key": k, "status": st, "lead_session": ne_str(f.get("lead_session")), "directory": work_dir(rd, True), "closed_at": ca, "_no_dir": not (isinstance(rd, str) and bool(rd.strip()))})
+            intents.append({"key": k, "status": st, "lead_session": norm_key(f.get("lead_session")), "directory": work_dir(rd, True), "closed_at": ca, "_no_dir": not (isinstance(rd, str) and bool(rd.strip()))})
         intents.sort(key=lambda x: x["key"])
         questions = []
         for obj in raw_q:
             k, f = head_fields(obj)
             aa, da = norm_ts(f.get("asked_at")), f.get("default_answer")
-            if not k or f.get("to") != "user" or aa is None: continue
-            _, ik = ref_parts(f.get("intent"))
-            questions.append({"key": k, "class": f.get("class") if isinstance(f.get("class"), str) else None, "intent": ik if ik is not None else (f.get("intent") if isinstance(f.get("intent"), str) else None), "asked_at": aa, "due_at": norm_ts(f.get("due_at")), "has_default": isinstance(da, str) and bool(da.strip()), "from_session": ne_str(f.get("from"))})
+            if not valid_key(k) or f.get("to") != "user" or aa is None: continue
+            questions.append({"key": k, "class": norm_param("question", "class", f.get("class")), "intent": norm_param("question", "intent", f.get("intent")), "asked_at": aa, "due_at": norm_ts(f.get("due_at")), "has_default": isinstance(da, str) and bool(da.strip()), "from_session": norm_key(f.get("from"))})
         questions.sort(key=lambda x: x["key"])
-        holds = sorted(({"type": ot, "key": ok} for obj in raw_h for ot, ok in (ref_parts(head_fields(obj)[1].get("subject")),) if ot and ok), key=lambda x: (x["type"], x["key"]))
+        holds = sorted(({"type": ot, "key": ok} for obj in raw_h for ot, ok in (ref_parts(head_fields(obj)[1].get("subject")),) if valid_key(ot) and valid_key(ok)), key=lambda x: (x["type"], x["key"]))
         heads_data = {"intents": intents, "questions": questions, "holds": holds}
 
     alerts_ok, findings = raw_f is not None, None
@@ -360,7 +389,7 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
         for obj in raw_f:
             k, f = head_fields(obj)
             det, sev, fa = f.get("detector"), f.get("severity"), norm_ts(f.get("first_seen_at"))
-            if not k or not isinstance(det, str) or not det.startswith("watch") or not isinstance(sev, str) or fa is None: continue
+            if not valid_key(k) or not valid_key(det) or not det.startswith("watch") or sev not in FINDING_SEVERITIES or fa is None: continue
             m = FAILED_UNIT_RE.search(f["summary"]) if isinstance(f.get("summary"), str) else None
             findings.append({"key": k, "detector": det, "severity": sev, "first_seen_at": fa, "unit": m.group(1) if m and valid_unit(m.group(1)) else None})
         findings.sort(key=lambda x: x["key"])
@@ -375,7 +404,7 @@ def collect_panes() -> list[dict] | None:
     if not isinstance(agents, list): return None
     panes = []
     for a in agents:
-        sess = ne_str(a["agent_session"].get("value")) if isinstance(a, dict) and isinstance(a.get("agent_session"), dict) else None
+        sess = norm_key(a["agent_session"].get("value")) if isinstance(a, dict) and isinstance(a.get("agent_session"), dict) else None
         if sess:
             rs, raw_name = a.get("agent_status"), a.get("terminal_title_stripped")
             name = raw_name if parse_lead(raw_name) is not None else None
@@ -404,7 +433,7 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
     # R5, R9, R14(b), R21: walk only directories named by intents; unreadable existing dir -> ok false
     work_root = root_path(WORK_PREFIX)
     if not os.path.isdir(work_root): return False, None, None
-    dirs = sorted({it["directory"] for it in intents if isinstance(it.get("directory"), str) and DIR_RE.fullmatch(it["directory"]) and it["directory"] not in (".", "..")})
+    dirs = sorted({it["directory"] for it in intents if valid_key(it.get("directory"))})
     files_out, rounds_out, files_ok = [], [], True
     def on_walk_err(_exc: OSError) -> None:
         nonlocal files_ok
@@ -419,7 +448,8 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
             for fn in fnames:
                 full = os.path.join(cur, fn)
                 try: st = os.lstat(full)
-                except OSError: continue
+                except FileNotFoundError: continue
+                except OSError: files_ok = False; continue
                 mt = dt.datetime.fromtimestamp(int(st.st_mtime), tz=dt.timezone.utc)
                 if not stat.S_ISREG(st.st_mode) or not in_win(mt, win_from, read_at_dt): continue
                 rel = os.path.relpath(full, dp).replace(os.sep, "/")
@@ -434,8 +464,16 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
         files_out.extend({"directory": dn, "station": sn, "n": n, "last_at": fmt_ts(la)} for sn, (n, la) in counts.items())
         idir = os.path.join(dp, "interview")
         if os.path.isdir(idir):
-            try: entries = {e.name: e for e in os.scandir(idir) if e.is_file(follow_symlinks=False)}
-            except OSError: entries = {}; files_ok = False
+            entries = {}
+            try:
+                with os.scandir(idir) as it:
+                    for e in it:
+                        try:
+                            if e.is_file(follow_symlinks=False): entries[e.name] = e
+                        except FileNotFoundError: pass
+                        except OSError: files_ok = False
+            except FileNotFoundError: pass
+            except OSError: files_ok = False
             max_ans = max((int(m.group(1)) for n in entries if (m := ROUND_ANS_RE.match(n))), default=-1)
             for rnd in sorted({int(m.group(1)) for n in entries if (m := ROUND_JSON_RE.match(n))}, reverse=True):
                 if rnd <= max_ans: continue
@@ -443,7 +481,8 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
                 for fn, e in entries.items():
                     if fn == f"r{rnd}.link.md" or fn.startswith(f"r{rnd}.given-"):
                         try: mts.append(dt.datetime.fromtimestamp(int(e.stat(follow_symlinks=False).st_mtime), tz=dt.timezone.utc))
-                        except OSError: pass
+                        except FileNotFoundError: pass
+                        except OSError: files_ok = False
                 if mts:
                     rounds_out.append({"directory": dn, "round": rnd, "given_at": fmt_ts(min(mts))}); break
     if not files_ok: return False, None, None
@@ -451,34 +490,35 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
     rounds_out.sort(key=lambda x: x["directory"])
     return True, files_out, rounds_out
 
-def resolve_specs(rows: list[dict], commits: dict[str, str], known: set[str], cache: dict[str, dict | None], keep_unseen: bool = False) -> tuple[list[str], dict[str, str], set[str], bool]:
+def resolve_specs(rows: list[dict], commits: dict[str, str], known: set[str], cache: dict[str, dict | None], keep_unseen: bool = False) -> tuple[list[str], dict[str, str], set[str], bool, bool]:
     # R9: landed merge touches specs/ via git diff --name-only <commit>^1 <commit>
     repos: dict[str, str] = {}
     landed: set[str] = set()
     for r in rows:
         if r["outcome"] != "applied": continue
         at, p, ks = r["type"], r["p"], r["keys"]
-        if at == "request_merge" and (mk := ks.get("merge")) and (rp := norm_repo(p.get("repository"))): repos[mk] = rp
-        elif at == "close_merge" and p.get("outcome") == "landed" and (mk := ne_str(p.get("merge") or ks.get("merge"))):
+        if at == "request_merge" and (mk := norm_key(ks.get("merge"))) and (rp := norm_repo(p.get("repository"))): repos[mk] = rp
+        elif at == "close_merge" and p.get("outcome") == "landed" and (mk := norm_key(p.get("merge") or ks.get("merge"))):
             landed.add(mk)
             if (rp := norm_repo(p.get("repository"))): repos[mk] = rp
-    rem, updated, dirty = {}, known & landed, False
+    rem, updated, dirty, get_ok = {}, {k for k in (known & landed) if valid_key(k)}, False, True
     for mk, c in sorted(commits.items()):
-        if not HEX40_RE.fullmatch(c) or mk in updated: continue
+        if not valid_key(mk) or not HEX40_RE.fullmatch(c) or mk in updated: continue
         if mk not in landed:
             if keep_unseen: rem[mk] = c
             continue
         rp = repos.get(mk)
         if not rp:
-            f, fetched = fetch_get_cached(cache, "merge", mk)
+            f, fetched, ok = fetch_get_cached(cache, "merge", mk)
             dirty = dirty or fetched
+            get_ok = get_ok and ok
             rp = norm_repo(f.get("repository")) if f else None
         co = root_path(f"{PLATFORMS_PREFIX}/{rp}") if rp and valid_key(rp) else ""
         if not co or not os.path.isdir(co): rem[mk] = c; continue
         rc, out = run_cmd(["git", "-C", co, "diff", "--name-only", f"{c}^1", c])
         if rc != 0: rem[mk] = c; continue
         if any(ln.startswith("specs/") for ln in out.decode("utf-8", errors="replace").splitlines()): updated.add(mk)
-    return sorted(updated), rem, updated, dirty
+    return sorted(updated), rem, updated, dirty, get_ok
 
 def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[str, bool], dict]:
     # R16-R18: server, pc, cloud, gate
@@ -496,7 +536,7 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
         dfb = int(sv.f_bavail * sv.f_frsize)
     except OSError: s_ok = False
     try:
-        txt = open(root_path("/proc/meminfo"), encoding="utf-8").read()
+        with open(root_path("/proc/meminfo"), encoding="utf-8") as fh: txt = fh.read()
         ma, mt = MEM_AVAIL_RE.search(txt), MEM_TOTAL_RE.search(txt)
         mfk, mtk = (int(ma.group(1)) if ma else None), (int(mt.group(1)) if mt else None)
         s_ok = s_ok and bool(ma and mt)
@@ -543,8 +583,9 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
     gl_ok, g_at, g_pct, gs_ok, g_res = False, None, None, False, None
     try:
         last = ""
-        for raw in open(root_path(f"{WORK_PREFIX}/ws-opus56-brain/cloud-cost/watch.log"), encoding="utf-8"):
-            if raw.strip(): last = raw.strip()
+        with open(root_path(f"{WORK_PREFIX}/ws-opus56-brain/cloud-cost/watch.log"), encoding="utf-8") as fh:
+            for raw in fh:
+                if raw.strip(): last = raw.strip()
         it = json.loads(last) if last else None
         if isinstance(it, dict) and (pa := norm_ts(it.get("at"))) and is_num(up := it.get("used_pct")) and up >= 0:
             g_at, g_pct, gl_ok = pa, up, True
@@ -552,7 +593,9 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
     rc, out = run_cmd(["systemctl", "show", "-p", "Result", "cloud-cost-gate.service"])
     if rc == 0 and out:
         for ln in out.decode("utf-8", errors="replace").splitlines():
-            if ln.startswith("Result=") and (val := ln[7:].strip()): g_res, gs_ok = val, True; break
+            if ln.startswith("Result=") and (val := ln[7:].strip()):
+                if valid_key(val): g_res, gs_ok = val, True
+                break
     gate_d = None if (not gl_ok and not gs_ok) else {"used_pct": g_pct, "at": g_at, "result": g_res}
     return {"server": s_ok, "pc": pc_ok, "cloud": cl_ok, "gate": gl_ok and gs_ok}, {"server": srv_d, "pc": pc_d, "cloud": cl_d, "gate": gate_d}
 
@@ -570,39 +613,51 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     if isinstance(p_log, list):
         valid_log, tmp_log = True, []
         for it in p_log:
-            if not isinstance(it, dict) or not ne_str(it.get("id")) or not ne_str(it.get("type")) or (idt := parse_ts(it.get("at"))) is None:
+            if not isinstance(it, dict) or not valid_key(it.get("id")) or not valid_key(it.get("type")) or (idt := parse_ts(it.get("at"))) is None:
                 valid_log = False; break
             oc = it.get("outcome")
             if oc == "refused":
                 if in_win(idt, win_from, win_to): tmp_log.append({"id": it["id"], "at": fmt_ts(idt), "type": it["type"], "outcome": "refused"})
             elif oc == "applied":
                 ks, pr = it.get("keys"), it.get("p")
-                if not isinstance(ks, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in ks.items()) or not isinstance(pr, dict):
+                if not isinstance(ks, dict) or not all(valid_key(k) and valid_key(v) for k, v in ks.items()) or not isinstance(pr, dict):
                     valid_log = False; break
-                if in_win(idt, win_from, win_to): tmp_log.append(it)
+                if in_win(idt, win_from, win_to):
+                    at_t = it["type"]
+                    clean_p = norm_kept_params(at_t, pr, ACTION_PARAMS[at_t]) if at_t in ACTION_PARAMS else {}
+                    tmp_log.append({"id": it["id"], "at": fmt_ts(idt), "type": at_t, "outcome": "applied", "session": norm_key(it.get("session")), "role": norm_role(it.get("role")), "keys": dict(ks), "p": clean_p})
             else:
                 valid_log = False; break
         if valid_log: had_log, kept = True, tmp_log
     p_names = load_json(os.path.join(state_dir, "names.json"))
-    names = {k: v for k, v in p_names.items() if ne_str(k) and parse_lead(v) is not None} if isinstance(p_names, dict) else {}
+    names = {k: v for k, v in p_names.items() if valid_key(k) and parse_lead(v) is not None} if isinstance(p_names, dict) else {}
     p_heads, p_panes = load_json(os.path.join(state_dir, "heads.json")), load_json(os.path.join(state_dir, "panes.json"))
     valid_heads = (
         isinstance(p_heads, dict)
-        and isinstance(p_heads.get("intents"), list) and all(isinstance(x, dict) and ne_str(x.get("key")) and x.get("status") in ALL_STATUSES for x in p_heads["intents"])
-        and isinstance(p_heads.get("questions"), list) and all(isinstance(x, dict) for x in p_heads["questions"])
-        and isinstance(p_heads.get("holds"), list) and all(isinstance(x, dict) for x in p_heads["holds"])
+        and isinstance(p_heads.get("intents"), list) and all(isinstance(x, dict) and valid_key(x.get("key")) and x.get("status") in ALL_STATUSES for x in p_heads["intents"])
+        and isinstance(p_heads.get("questions"), list) and all(isinstance(x, dict) and valid_key(x.get("key")) for x in p_heads["questions"])
+        and isinstance(p_heads.get("holds"), list) and all(isinstance(x, dict) and valid_key(x.get("type")) and valid_key(x.get("key")) for x in p_heads["holds"])
     )
-    prior_panes = p_panes if isinstance(p_panes, list) and all(isinstance(p, dict) and ne_str(p.get("session")) and (p.get("name") is None or parse_lead(p.get("name")) is not None) for p in p_panes) else []
+    prior_heads = {
+        "intents": [{"key": x["key"], "status": x["status"], "lead_session": norm_key(x.get("lead_session")), "directory": norm_key(x.get("directory")), "closed_at": norm_ts(x.get("closed_at")), "_no_dir": bool(x.get("_no_dir"))} for x in p_heads["intents"]],
+        "questions": [{"key": x["key"], "class": norm_param("question", "class", x.get("class")), "intent": norm_key(x.get("intent")), "asked_at": norm_ts(x.get("asked_at")), "due_at": norm_ts(x.get("due_at")), "has_default": bool(x.get("has_default")), "from_session": norm_key(x.get("from_session"))} for x in p_heads["questions"]],
+        "holds": [{"type": x["type"], "key": x["key"]} for x in p_heads["holds"]],
+    } if valid_heads and isinstance(p_heads, dict) else None
+    prior_panes = (
+        [{"session": p["session"], "name": p.get("name"), "state": p.get("state") if p.get("state") in PANE_STATES else "unknown", "directory": norm_key(p.get("directory"))} for p in p_panes]
+        if isinstance(p_panes, list) and all(isinstance(p, dict) and valid_key(p.get("session")) and (p.get("name") is None or parse_lead(p.get("name")) is not None) for p in p_panes)
+        else []
+    )
     p_mc = load_json(os.path.join(state_dir, "merged_commits.json"))
-    commits = {k: v for k, v in p_mc.items() if ne_str(k) and isinstance(v, str) and HEX40_RE.fullmatch(v)} if isinstance(p_mc, dict) else {}
+    commits = {k: v for k, v in p_mc.items() if valid_key(k) and isinstance(v, str) and HEX40_RE.fullmatch(v)} if isinstance(p_mc, dict) else {}
     prior_commits = dict(commits)
     p_sp = load_json(os.path.join(state_dir, "specs.json"))
-    known_specs = {k for k in p_sp if ne_str(k)} if isinstance(p_sp, list) else set()
+    known_specs = {k for k in p_sp if valid_key(k)} if isinstance(p_sp, list) else set()
     p_gc = load_json(os.path.join(state_dir, "get_cache.json"))
     get_cache: dict[str, dict | None] = {
         ck: (None if cv is None else filter_get(ck.split(":", 1)[0], cv))
         for ck, cv in (p_gc.items() if isinstance(p_gc, dict) else ())
-        if isinstance(ck, str) and ":" in ck and ck.split(":", 1)[0] in GET_FIELDS and (cv is None or isinstance(cv, dict))
+        if isinstance(ck, str) and ":" in ck and ck.split(":", 1)[0] in GET_FIELDS and valid_key(ck.split(":", 1)[1]) and (cv is None or isinstance(cv, dict))
     }
 
     # R6: ask ont log since newest kept at - 300 s (or window start on first time)
@@ -621,17 +676,18 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     kept.sort(key=lambda r: (r["at"], r["id"]))
 
     first_rows = {(ot, r["keys"][ot]) for r in kept if r["outcome"] == "applied" for ot, _, fa, _ in GET_SPECS if r["type"] in fa and r["keys"].get(ot)}
-    cache_dirty = False
+    cache_dirty, get_ok = False, True
     for r in kept:
         if r["outcome"] != "applied": continue
         p = r["p"]
         for ot, pns, fa, cfs in GET_SPECS:
             if r["type"] in fa: continue
             for pn in pns:
-                rk = ne_str(p.get(pn))
+                rk = norm_key(p.get(pn))
                 if not rk or (fa and (ot, rk) in first_rows): continue
-                f, fetched = fetch_get_cached(get_cache, ot, rk)
+                f, fetched, ok = fetch_get_cached(get_cache, ot, rk)
                 cache_dirty = cache_dirty or fetched
+                get_ok = get_ok and ok
                 if f:
                     for fn in cfs:
                         if fn not in p and fn in f: p[fn] = f[fn]
@@ -645,8 +701,8 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     if heads_ok and heads_data is not None:
         save_state(state_dir, "heads.json", heads_data)
         raw_intents, questions, holds = heads_data["intents"], heads_data["questions"], heads_data["holds"]
-    elif valid_heads and isinstance(p_heads, dict):
-        raw_intents, questions, holds = p_heads["intents"], p_heads["questions"], p_heads["holds"]
+    elif prior_heads is not None:
+        raw_intents, questions, holds = prior_heads["intents"], prior_heads["questions"], prior_heads["holds"]
     else:
         raw_intents, questions, holds = [], [], []
     findings = findings_data if (alerts_ok and findings_data is not None) else None
@@ -657,18 +713,19 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     else: panes = prior_panes
     intents = resolve_intent_dirs(raw_intents, panes)
     for pane in panes:
-        if (s := ne_str(pane.get("session"))) and parse_lead(pane.get("name")) is not None: names[s] = pane["name"]
+        if (s := norm_key(pane.get("session"))) and parse_lead(pane.get("name")) is not None: names[s] = pane["name"]
     names = {k: names[k] for k in sorted(names)}
     save_state(state_dir, "names.json", names)
 
     files_ok, files_list, rounds_list = collect_files_and_rounds(intents, win_from, read_at_dt)
-    specs_list, rem_commits, upd_specs, spec_dirty = resolve_specs(kept, commits, known_specs, get_cache, keep_unseen=not log_ok)
+    specs_list, rem_commits, upd_specs, spec_dirty, spec_get_ok = resolve_specs(kept, commits, known_specs, get_cache, keep_unseen=not log_ok)
     if cache_dirty or spec_dirty: save_state(state_dir, "get_cache.json", get_cache)
     save_state(state_dir, "merged_commits.json", rem_commits)
     save_state(state_dir, "specs.json", sorted(upd_specs))
 
     h_ok, host_data = collect_host(win_from, read_at_dt)
-    smap = {"store_log": log_ok, "store_heads": heads_ok, "panes": panes_ok, "files": files_ok, **h_ok, "alerts": alerts_ok}
+    store_log_ok = log_ok and get_ok and spec_get_ok
+    smap = {"store_log": store_log_ok, "store_heads": heads_ok, "panes": panes_ok, "files": files_ok, **h_ok, "alerts": alerts_ok}
     upd_src = {sid: (read_at_str if smap[sid] else prior_sources.get(sid)) for sid in SOURCE_IDS}
     save_state(state_dir, "sources.json", upd_src)
     return {
@@ -1113,16 +1170,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.buffer.write((json.dumps(inp, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush(); return 0
     if args.command == "project":
         try:
-            inp = json.loads(open(args.inputs, encoding="utf-8").read())
+            with open(args.inputs, encoding="utf-8") as fh: inp = json.loads(fh.read())
             if not isinstance(inp, dict): raise ValueError("inputs not an object")
             raw = serialize_record(project_inputs(inp))
         except (OSError, ValueError) as exc: return fail(f"error: project_failed ({type(exc).__name__})")
         sys.stdout.buffer.write(raw); sys.stdout.buffer.flush(); return 0
     if args.command == "check":
         try:
-            schema = json.loads(open(args.schema, encoding="utf-8").read())
+            with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
             if not isinstance(schema, dict): raise ValueError("schema")
-            raw = open(args.file, "rb").read(MAX_BYTES + 1)
+            with open(args.file, "rb") as fh: raw = fh.read(MAX_BYTES + 1)
         except (OSError, ValueError): return fail("unreadable@$")
         faults = check_record_bytes(raw, schema)
         for f in faults: print(f, file=sys.stderr)
@@ -1134,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc: return 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else fail(f"error: lock_failed ({type(exc).__name__})")
         try:
-            schema = json.loads(open(args.schema, encoding="utf-8").read())
+            with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
             if not isinstance(schema, dict): raise ValueError("schema")
         except (OSError, ValueError): return fail("error: schema_invalid")
         try: inp, fatal_no_log = do_collect(args.state, now_dt=now_dt)
