@@ -17,7 +17,10 @@ if cmd == 'gh':
         seq = S.get('pr_seq'); row = {**dflt, **seq[min(n, len(seq) - 1)]} if seq else S['pr'].get(pr, dflt)
         print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
-    if a[:2] == ['review', 'start']: print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
+    if a[:2] == ['review', 'start']:
+        if S.get('start_rc'):
+            print(json.dumps({'error': {'code': S.get('start_error', 'start_refused'), 'field': S.get('start_error_field', 'pull_request')}})); sys.exit(S['start_rc'])
+        print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
     elif a[:2] == ['review', 'close']:
         n = sum(1 for ln in open(os.environ['FAKE_LOG']) if '"cmd": "ap"' in ln and '"close"' in ln) - 1
         cseq = S.get('close_seq') or []
@@ -1238,4 +1241,24 @@ class LeadReviewTest(unittest.TestCase):
         self.assertNotIn("old answer", text)
         self.assertIn("foo.py:12: real blocking finding", text)
         self.assertIn("- bar.py:3: reviewer note mentioning gate weakened logic", text)
+    # spec: specs/ap/review.md#R7
+    def test_52_again_passed_to_start_and_round_cap_refusal(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        r = self._run(REVIEW, self._rargs(g, "--again", "act-rq-x: reason"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+        self.assertEqual(start.get("again"), "act-rq-x: reason")
+        for extra in ((), ("--again", "")):
+            self.log.unlink()
+            r = self._run(REVIEW, self._rargs(g, *extra))
+            self.assertEqual(r.returncode, 0, (extra, r.stderr))
+            start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+            self.assertNotIn("again", start, extra)
+        self.log.unlink()
+        self.cfg.update({"start_rc": 3, "start_error": "review_round_cap", "start_error_field": "pull_request"}); self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("review_round_cap: "), r.stderr)
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+        self.assertFalse(any(c["argv"][:2] == ["review", "close"] for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()
