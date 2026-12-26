@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Autonomous cold-offload runner for ap-archive (specs/ap/archive.md R52-R56)."""
+import argparse, datetime as dt, errno, fcntl, json, os, signal, subprocess, sys, time, uuid
+
+DEFAULT_STATE = "/var/lib/agent-platform/archive"
+DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
+DEFAULT_AP_ARCHIVE = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive"
+SERVICE_UNIT = "ap-disk-auto-prune.service"
+HOST_OID = {"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "local"}
+CLASSES = ("evals-gt7d", "units-closed-gt7d", "agy-sessions", "session-records", "corpus-releases-old", "deliver-reviews-gt7d", "task-dirs")
+GB = 1_000_000_000
+FREE_GOAL_BYTES = 60 * GB
+BACKOFF_MIN_FREED_BYTES = 1 * GB
+BACKOFF_SECONDS = 86400
+POLICY_ENDS_SOON_SECONDS = 14 * 86400
+MIN_MEM_AVAILABLE_BYTES = 1 * GB
+NEXT_DUE_SECONDS = 3 * 7200
+LOCK_NAME, LAST_NAME, CARDS_NAME, STOP_NAME = "auto-prune.lock", "auto-prune-last.json", "cards.jsonl", "STOP"
+MAX_CAPTURE_BYTES = 262144
+CHILD_ENV_KEYS = (
+    "PATH", "HOME", "TZ", "LANG", "LC_ALL", "AP_RCLONE_CONFIG", "RCLONE_CONFIG",
+    "AP_ARCHIVE_NOW", "AP_ARCHIVE_PROC", "AP_ARCHIVE_ROOTS", "AP_ARCHIVE_EVALS",
+    "AP_ARCHIVE_UNITS", "AP_ARCHIVE_CORPUS_RELEASES", "AP_ARCHIVE_ARCHIVE_ROOT",
+    "AP_ARCHIVE_AGY_ACCOUNTS", "AP_ARCHIVE_PG_DUMPS", "AP_ARCHIVE_WORK", "AP_ARCHIVE_RECORD", "ONT_ROLE",
+)
+_TERM_REQUESTED = False
+_ACTIVE_PGID = None
+
+
+def dumps(obj): return json.dumps(obj, separators=(",", ":"))
+def utc_iso(ep): return dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(text):
+    if not isinstance(text, str) or not text.endswith("Z"): return None
+    try: return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    except ValueError: return None
+
+
+def current_epoch():
+    p = parse_utc(os.environ.get("AP_ARCHIVE_NOW"))
+    return p if p is not None else time.time()
+
+
+def _kill_pgid(pgid, grace):
+    for sig, wait in ((signal.SIGTERM, max(0.0, grace)), (signal.SIGKILL, 2.0)):
+        try: os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError): return
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            try: os.killpg(pgid, 0)
+            except ProcessLookupError: return
+            time.sleep(0.05)
+
+
+def _on_term(_signum, _frame):
+    global _TERM_REQUESTED
+    _TERM_REQUESTED = True
+    if _ACTIVE_PGID is not None:
+        try: os.killpg(_ACTIVE_PGID, signal.SIGTERM)
+        except OSError: pass
+
+
+def open_state_dir(path):
+    norm = os.path.normpath(os.path.abspath(path))
+    if not os.path.exists(norm) and not os.path.islink(norm):
+        os.makedirs(norm, mode=0o700, exist_ok=True); os.chmod(norm, 0o700)
+    return os.open(norm, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def acquire_lock(dir_fd):
+    fd = os.open(LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); return fd
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES): return None
+        raise
+
+
+def stop_present(dir_fd):
+    try: os.lstat(STOP_NAME, dir_fd=dir_fd); return True
+    except FileNotFoundError: return False
+
+
+def free_bytes_of(override):
+    if override is not None: return int(override)
+    st = os.statvfs("/")
+    return int(st.f_bavail * st.f_frsize)
+
+
+def mem_available_bytes():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"): return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError): pass
+    return None
+
+
+def wait_for_host_room(load_wait, load_poll, dir_fd):
+    deadline, cpus = time.monotonic() + max(0.0, load_wait), max(1, os.cpu_count() or 1)
+    while True:
+        if _TERM_REQUESTED or stop_present(dir_fd): return "stopped"
+        try: load1 = os.getloadavg()[0]
+        except OSError: load1 = 0.0
+        mem = mem_available_bytes()
+        if load1 <= 0.95 * cpus and (mem is None or mem >= MIN_MEM_AVAILABLE_BYTES): return "ok"
+        if time.monotonic() >= deadline: return "host_busy"
+        time.sleep(min(max(0.05, load_poll), max(0.05, deadline - time.monotonic())))
+
+
+def child_env(config_path, state_path):
+    env = {k: os.environ[k] for k in CHILD_ENV_KEYS if k in os.environ}
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.setdefault("ONT_ROLE", "prune_runner")
+    env["AP_BACKUP_CONFIG"], env["AP_ARCHIVE_STATE"] = os.path.abspath(config_path), os.path.abspath(state_path)
+    return env
+
+
+def run_archive(cmd, env, timeout, grace):
+    """Run one ap-archive verb in its own process group. Returns (rc, obj, err_code)."""
+    global _ACTIVE_PGID
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env)
+    except OSError:
+        return 3, None, "spawn_failed"
+    _ACTIVE_PGID, timed_out = proc.pid, False
+    try:
+        try: out, err = proc.communicate(timeout=max(0.1, timeout))
+        except subprocess.TimeoutExpired:
+            timed_out = True; _kill_pgid(proc.pid, grace); out, err = proc.communicate()
+    finally:
+        if timed_out or _TERM_REQUESTED: _kill_pgid(proc.pid, grace)
+        _ACTIVE_PGID = None
+    if timed_out: return 3, None, "timeout"
+    if len(out) > MAX_CAPTURE_BYTES: return 3, None, "output_truncated"
+    rc, err_code, obj = proc.returncode, None, None
+    for line in reversed(err[-4096:].decode("utf-8", "replace").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                p = json.loads(line)
+                if isinstance(p, dict) and isinstance(p.get("error"), dict): err_code = p["error"].get("code"); break
+            except ValueError: continue
+    text = out.decode("utf-8", "replace").strip()
+    if text:
+        try:
+            p = json.loads(text.splitlines()[-1])
+            if isinstance(p, dict): obj = p
+        except ValueError:
+            if rc == 0: return 3, None, "invalid_json"
+    if rc == 0 and obj is None: obj = {}
+    return rc, obj, err_code or (f"exit_{rc}" if rc != 0 else None)
+
+
+def ont_call(ont_bin, args, body, env, timeout=120.0):
+    try:
+        done = subprocess.run([ont_bin] + args, input=dumps(body).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=timeout)
+        data = json.loads(done.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError, ValueError): return "unreadable", None
+    if not isinstance(data, dict): return "unreadable", None
+    if data.get("status") == "refused": return "refused", data.get("code")
+    return ("ok", data) if data.get("status") == "ok" else ("unreadable", None)
+
+
+def head_field(obj, name):
+    if not isinstance(obj, dict): return None
+    props = (obj.get("head") or {}).get("properties") if isinstance(obj.get("head"), dict) else None
+    if isinstance(props, dict) and name in props: return props[name]
+    if isinstance(obj.get("properties"), dict) and name in obj["properties"]: return obj["properties"][name]
+    return obj.get(name)
+
+
+def read_active_v3_policy(ont_bin, env, now_epoch):
+    matches, cont = [], None
+    while True:
+        body = {"object_type": "standing_prune_policy", "limit": 1000}
+        if cont: body["continuation"] = cont
+        kind, data = ont_call(ont_bin, ["search"], body, env)
+        if kind != "ok" or not isinstance(data.get("result"), dict): return None, "no_policy"
+        result = data["result"]
+        for obj in (result.get("objects") or result.get("items") or []):
+            if head_field(obj, "status") != "active" or head_field(obj, "verification_profile") != "v3_host_restore": continue
+            key = head_field(obj, "policy_id") or ((obj.get("id") or {}).get("native_key") if isinstance(obj.get("id"), dict) else None)
+            exp_s = head_field(obj, "expires_at")
+            exp_ep = parse_utc(exp_s)
+            if not key or exp_ep is None or exp_ep <= now_epoch: continue
+            classes = head_field(obj, "classes")
+            matches.append({"key": key, "mode": head_field(obj, "mode"), "expires_at": exp_s, "expires_epoch": exp_ep, "classes": set(classes) if isinstance(classes, list) else set()})
+        cont = result.get("continuation")
+        if not cont: break
+    return (matches[0], None) if len(matches) == 1 else (None, "no_policy")
+
+
+def check_gate_dry_run(ont_bin, env, policy_key, cls, rid, archive_bytes):
+    body = {"parameters": {"policy_key": policy_key, "archive_word_target": f"ap-archive:{cls}:{rid}", "bytes_freed": int(archive_bytes or 0)}}
+    kind, data = ont_call(ont_bin, ["fn", "sql_auto_prune_gate_ok"], body, env)
+    if kind != "ok": return "error", "gate_unreadable"
+    ans = data.get("answer")
+    return ("eligible", ans) if ans in ("ok", "policy_not_enforced") else ("blocked", str(ans))
+
+
+def load_jsonl_map(dir_fd, name):
+    out = {}
+    try: fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError: return out
+    with os.fdopen(fd, "rb") as f:
+        for raw in f:
+            try: obj = json.loads(raw)
+            except ValueError: continue
+            if isinstance(obj, dict) and isinstance(obj.get("id"), str): out[obj["id"]] = obj
+    return out
+
+
+def read_prior_status(dir_fd):
+    try: fd = os.open(LAST_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError: return None
+    try:
+        with os.fdopen(fd, "rb") as f: data = json.loads(f.read().decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError): return None
+
+
+def write_status_atomic(dir_fd, obj):
+    tmp, payload = f".{LAST_NAME}.tmp.{os.getpid()}", (dumps(obj) + "\n").encode("utf-8")
+    try: os.unlink(tmp, dir_fd=dir_fd)
+    except FileNotFoundError: pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        view = memoryview(payload)
+        while view: view = view[os.write(fd, view):]
+        os.fchmod(fd, 0o600); os.fsync(fd)
+    finally: os.close(fd)
+    os.replace(tmp, LAST_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd); os.fsync(dir_fd)
+
+
+def policy_has_card(dir_fd, policy_key):
+    try: fd = os.open(CARDS_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError: return False
+    with os.fdopen(fd, "rb") as f:
+        for raw in f:
+            try: obj = json.loads(raw)
+            except ValueError: continue
+            if isinstance(obj, dict) and obj.get("policy") == policy_key: return True
+    return False
+
+
+def append_card(dir_fd, rec, policy_key, now_iso):
+    units = rec.get("sessions") if isinstance(rec.get("sessions"), int) else (rec.get("count") if isinstance(rec.get("count"), int) else int(rec.get("files") or 0))
+    card = {
+        "id": rec["id"], "class": rec.get("class", ""), "units": units,
+        "dates": {"cutoff": rec.get("cutoff", ""), "recorded": now_iso},
+        "bytes": int(rec.get("bytes_freed") if isinstance(rec.get("bytes_freed"), int) else (rec.get("bytes") or 0)),
+        "where": rec.get("remote") or rec.get("remote_object") or "", "policy": policy_key,
+    }
+    fd = os.open(CARDS_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try: os.fchmod(fd, 0o600); os.write(fd, (dumps(card) + "\n").encode("utf-8")); os.fsync(fd)
+    finally: os.close(fd)
+
+
+def compute_outcome(members):
+    failed = sum(1 for m in members if m["member_result"] == "failed")
+    ok = sum(1 for m in members if m["member_result"] == "ok")
+    return "failed" if (failed > 0 and ok == 0) else ("degraded" if failed > 0 else "ok")
+
+
+def record_pass(ont_bin, env, args, cycle_id, started_at, ended_at, ended_epoch, members, outcome):
+    body = {
+        "action_type": "record_service_pass", "request_id": f"sp-auto-prune-{cycle_id}",
+        "agent": args.agent, "session": args.session, "role": "prune_runner",
+        "parameters": {
+            "service": SERVICE_UNIT, "host": HOST_OID, "trigger": "systemd",
+            "started_at": started_at, "ended_at": ended_at, "next_due_by": utc_iso(ended_epoch + NEXT_DUE_SECONDS),
+            "outcome": outcome, "members": members,
+        },
+    }
+    ont_call(ont_bin, ["action", "apply", "--client", args.client], body, env)
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(add_help=True)
+    p.add_argument("--state", default=os.environ.get("AP_ARCHIVE_STATE", DEFAULT_STATE))
+    p.add_argument("--config", default=os.environ.get("AP_BACKUP_CONFIG", DEFAULT_CONFIG))
+    p.add_argument("--ap-archive", default=os.environ.get("AP_ARCHIVE_BIN", DEFAULT_AP_ARCHIVE))
+    p.add_argument("--ont", default=os.environ.get("AP_ONT_BIN", "ont"))
+    p.add_argument("--client", default="ap-auto-prune")
+    p.add_argument("--agent", default="ap-auto-prune")
+    p.add_argument("--session", default=None)
+    p.add_argument("--free-bytes", type=int, default=None)
+    p.add_argument("--load-wait", type=float, default=1200.0)
+    p.add_argument("--load-poll", type=float, default=15.0)
+    p.add_argument("--verb-timeout", type=float, default=1800.0)
+    p.add_argument("--term-grace", type=float, default=35.0)
+    return p.parse_args(argv)
+
+
+def main(argv):
+    signal.signal(signal.SIGTERM, _on_term); signal.signal(signal.SIGINT, _on_term)
+    args = parse_args(argv)
+    cycle_id = uuid.uuid4().hex[:16]
+    args.session = args.session or f"auto-prune-{cycle_id}"
+    started_epoch = current_epoch()
+    started_at, state_path, config_path = utc_iso(started_epoch), os.path.abspath(args.state), os.path.abspath(args.config)
+    py, env, dir_fd, lock_fd = sys.executable or "/usr/bin/python3", child_env(config_path, state_path), open_state_dir(state_path), None
+    try:
+        lock_fd = acquire_lock(dir_fd)
+        if lock_fd is None:
+            print(dumps({"status": "busy", "cycle_id": cycle_id}), flush=True); return 0
+        free_before = free_now = free_bytes_of(args.free_bytes)
+        prior = read_prior_status(dir_fd)
+        summary = {"schema_version": 1, "cycle_id": cycle_id, "started_at": started_at, "ended_at": started_at, "status": "ok", "reason": None, "free_before": free_before, "free_after": free_before, "freed_bytes": 0, "policy": None, "classes": {}, "backoff_until": None}
+
+        def finish(members, reason=None, backoff_until=None):
+            ended_epoch = current_epoch(); ended_at = utc_iso(ended_epoch); outcome = compute_outcome(members)
+            summary.update({"ended_at": ended_at, "status": outcome, "reason": reason, "free_after": free_now, "backoff_until": backoff_until})
+            write_status_atomic(dir_fd, summary)
+            record_pass(args.ont, env, args, cycle_id, started_at, ended_at, ended_epoch, members, outcome)
+            print(dumps(summary), flush=True); return 0
+
+        if stop_present(dir_fd):
+            return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "stopped", "detail": ""}], "stopped")
+        if free_before >= FREE_GOAL_BYTES:
+            return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "enough_room", "detail": ""}], "enough_room")
+        if isinstance(prior, dict) and isinstance(prior.get("backoff_until"), (int, float)) and started_epoch < prior["backoff_until"]:
+            return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "backed_off", "detail": ""}], "backed_off", prior["backoff_until"])
+
+        invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
+        policy, pol_reason = read_active_v3_policy(args.ont, env, current_epoch())
+        if policy: summary["policy"] = {"key": policy["key"], "mode": policy["mode"], "expires_at": policy["expires_at"]}
+        first_enforced = bool(policy and policy["mode"] == "enforce" and not policy_has_card(dir_fd, policy["key"]))
+        policy_ends_soon = bool(policy and (policy["expires_epoch"] - current_epoch()) <= POLICY_ENDS_SOON_SECONDS)
+        total_pruned = total_eligible = total_work = 0
+        failed_classes, stop_all = [], None
+
+        def handle_restorable(rec, cls, stats):
+            nonlocal policy, free_now, total_pruned, total_eligible, total_work, stop_all
+            if _TERM_REQUESTED or stop_present(dir_fd): stop_all = "stopped"; return False
+            free_now = free_bytes_of(args.free_bytes)
+            if free_now >= FREE_GOAL_BYTES: stop_all = "enough_room"; return False
+            policy, _ = read_active_v3_policy(args.ont, env, current_epoch())
+            if policy is None or cls not in policy["classes"]: return True
+            rid = rec["id"]
+            if policy["mode"] == "dry_run":
+                kind, detail = check_gate_dry_run(args.ont, env, policy["key"], cls, rid, rec.get("bytes"))
+                if kind == "eligible": stats["dry_run_eligible"] += 1; total_eligible += 1
+                elif kind == "blocked": stats["gate_blocked"] += 1
+                else: stats["error"] = detail; return False
+                return True
+            if first_enforced and stats["pruned"] >= 1: return True
+            rc, out, err = invoke(["prune", rid, "--policy", policy["key"], "--client", args.client, "--agent", args.agent, "--session", args.session])
+            if rc == 2 and err == "busy": stats["skipped_busy"] = True; return False
+            if rc != 0: stats["error"] = err or "prune_failed"; return False
+            freed = int((out or {}).get("bytes_freed") or rec.get("bytes") or 0)
+            summary["freed_bytes"] += freed; stats["pruned"] += 1; total_pruned += 1; total_work += 1
+            append_card(dir_fd, dict(rec, bytes_freed=freed), policy["key"], utc_iso(current_epoch()))
+            free_now = free_bytes_of(args.free_bytes)
+            return True
+
+        for cls in CLASSES:
+            if stop_all: break
+            if _TERM_REQUESTED or stop_present(dir_fd): stop_all = "stopped"; break
+            stats = {"verified": 0, "proved": 0, "uploaded": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "skipped_busy": False, "error": None}
+            summary["classes"][cls] = stats
+            for st_want, verb_prefix, counter in (("uploaded", ["upload", "--verify"], "verified"), ("verified", ["prove"], "proved")):
+                recs = load_jsonl_map(dir_fd, "log.jsonl")
+                for rid in sorted(k for k, v in recs.items() if v.get("class") == cls and v.get("state") == st_want):
+                    rc, _, err = invoke(verb_prefix + [rid])
+                    if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                    if rc != 0: stats["error"] = err or f"{verb_prefix[-1]}_failed"; break
+                    stats[counter] += 1; total_work += 1
+                if stats["error"] or stats["skipped_busy"]: break
+            if not stats["error"] and not stats["skipped_busy"]:
+                recs = load_jsonl_map(dir_fd, "log.jsonl")
+                for rid in sorted(k for k, v in recs.items() if v.get("class") == cls and v.get("state") == "restorable"):
+                    if not handle_restorable(recs[rid], cls, stats): break
+            seen_rids = set()
+            while not stats["error"] and not stats["skipped_busy"] and not stop_all:
+                if _TERM_REQUESTED or stop_present(dir_fd): stop_all = "stopped"; break
+                free_now = free_bytes_of(args.free_bytes)
+                if free_now >= FREE_GOAL_BYTES: stop_all = "enough_room"; break
+                if first_enforced and stats["pruned"] >= 1: break
+                rc, plan, err = invoke(["plan", cls])
+                if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                if rc != 0: stats["error"] = err or "plan_failed"; break
+                if int((plan or {}).get("files") or 0) <= 0: break
+                room = wait_for_host_room(args.load_wait, args.load_poll, dir_fd)
+                if room != "ok": stop_all = room; break
+                rc, up, err = invoke(["upload", cls])
+                if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                if (rc == 2 and err == "nothing_to_archive") or (rc == 0 and (up or {}).get("state") == "nothing_selected"): break
+                if rc != 0: stats["error"] = err or "upload_failed"; break
+                rid = (up or {}).get("id")
+                if not rid or rid in seen_rids: break
+                seen_rids.add(rid); stats["uploaded"] += 1; total_work += 1; st = (up or {}).get("state")
+                if st == "uploaded":
+                    rc, up2, err = invoke(["upload", "--verify", rid])
+                    if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                    if rc != 0: stats["error"] = err or "verify_failed"; break
+                    stats["verified"] += 1; st = (up2 or {}).get("state") or "verified"
+                if st == "verified":
+                    rc, pr, err = invoke(["prove", rid])
+                    if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                    if rc != 0: stats["error"] = err or "prove_failed"; break
+                    stats["proved"] += 1; st = (pr or {}).get("state") or "restorable"
+                if st == "restorable":
+                    handle_restorable(load_jsonl_map(dir_fd, "log.jsonl").get(rid) or dict(up, id=rid, state="restorable"), cls, stats)
+            if stats["error"]: failed_classes.append((cls, stats["error"]))
+
+        members, pol_obj = [], summary["policy"]
+        if pol_obj:
+            pol_rc = "dry_run_eligible" if (pol_obj["mode"] == "dry_run" and total_eligible > 0) else ("pruned" if total_pruned > 0 else "nothing_to_do")
+            members.append({"member": pol_obj["key"], "member_result": "ok", "reason_code": pol_rc, "detail": ""})
+        elif stop_all == "host_busy":
+            members.append({"member": SERVICE_UNIT, "member_result": "skipped", "reason_code": "host_busy", "detail": ""})
+        elif failed_classes and total_work == 0:
+            members.append({"member": SERVICE_UNIT, "member_result": "failed", "reason_code": pol_reason or "no_policy", "detail": ""})
+        else:
+            members.append({"member": SERVICE_UNIT, "member_result": "ok", "reason_code": stop_all or pol_reason or "no_policy", "detail": ""})
+        for cls, err in failed_classes:
+            members.append({"member": f"class:{cls}", "member_result": "failed", "reason_code": err, "detail": ""})
+        if policy_ends_soon and pol_obj:
+            members.append({"member": "policy-expiry", "member_result": "failed", "reason_code": "policy_ends_soon", "detail": pol_obj["expires_at"]})
+        reason = stop_all or ("policy_ends_soon" if policy_ends_soon else (pol_reason if not pol_obj else members[0]["reason_code"]))
+        free_now = free_bytes_of(args.free_bytes)
+        backoff_until = (current_epoch() + BACKOFF_SECONDS) if (pol_obj and pol_obj["mode"] == "enforce" and stop_all not in ("stopped", "host_busy", "enough_room") and summary["freed_bytes"] < BACKOFF_MIN_FREED_BYTES and free_now < FREE_GOAL_BYTES) else None
+        return finish(members, reason, backoff_until)
+    finally:
+        if lock_fd is not None:
+            try: fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError: pass
+            os.close(lock_fd)
+        os.close(dir_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

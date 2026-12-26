@@ -57,3 +57,4 @@ Write to the user in Korean, as the skill `report` describes. Everything else is
 - Task directories are `/root/workspace/work/<scope>-<topic>/`, with worktrees under `wt/`. The store holds the state and the user's words; what else may stand there, and nothing more, is in `/root/.agents/runtime-references/TASK-DIRECTORY.md`.
 - The design sources are in `/root/workspace/external/reference-docs/`: start at `palantir/START.md` for the Ontology and at `ROUTES.md` for everything else.
 - Skills are in `/root/.agents/skills/`, and short references on the tools of this host in `/root/.agents/runtime-references/`.
+- What stays on this host and what goes to Drive by itself stands in `specs/ap/archive.md`, and no agent asks the owner about it again.

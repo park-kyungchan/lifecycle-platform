@@ -1,0 +1,31 @@
+[Unit]
+Description=Two-hourly cold-offload runner for ap-archive (upload, verify, prove, policy-gated prune)
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-auto-prune
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+MemoryHigh=1200M
+MemoryMax=1800M
+TimeoutStartSec=5400
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=prune_runner
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
