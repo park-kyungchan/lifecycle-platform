@@ -2149,6 +2149,30 @@ pub fn hook_cli(argv: &[OsString]) -> ExitCode {
 mod bind_tests {
     use super::*;
 
+    /// Retries `bind_with_mode` after dropping a listener: in a multithreaded test process, a
+    /// child forked by another test may briefly hold a copy of the listener descriptor before
+    /// `exec`, so the socket can keep answering until that child closes it.
+    fn bind_after_drop(
+        path: &Path,
+        mode: Option<u32>,
+        unlink_stale: bool,
+    ) -> std::io::Result<UnixListener> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match bind_with_mode(path, mode, unlink_stale) {
+                Ok(listener) => return Ok(listener),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     #[test]
     fn bind_with_mode_handles_long_socket_path_over_108_bytes() {
         let base = std::env::temp_dir().join(format!(
@@ -2174,7 +2198,7 @@ mod bind_tests {
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         drop(listener);
         // Stale socket at long path must be cleaned when unlink_stale is true.
-        let listener2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        let listener2 = bind_after_drop(&sock, Some(0o600), true).unwrap();
         drop(listener2);
         let _ = fs::remove_dir_all(&base);
     }
@@ -2191,7 +2215,7 @@ mod bind_tests {
         let err = bind_with_mode(&sock, Some(0o600), true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         drop(l1);
-        let l2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        let l2 = bind_after_drop(&sock, Some(0o600), true).unwrap();
         drop(l2);
         let _ = fs::remove_dir_all(&dir);
     }
