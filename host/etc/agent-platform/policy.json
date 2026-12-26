@@ -237,7 +237,7 @@
     "busy_limit": 90,
     "margin": 5,
     "floor": 10,
-    "ceiling": 25
+    "ceiling": 55
   },
   "stage_tokens": {
     "implementer": 40000000,
@@ -262,7 +262,7 @@
       "max_authors": 3,
       "windows": {
         "target": "/var/lib/agent-platform/private/pc-memory-target.json",
-        "min_free_mb": 3200
+        "min_free_mb": 1500
       },
       "stages": {
         "ssh": "apstage@ap-stages",
