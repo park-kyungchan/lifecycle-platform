@@ -71,7 +71,15 @@ const AGENT_MAX: usize = 128;
 /// Maximum bytes accepted in `cap`.
 const CAP_MAX: usize = 128;
 /// Allowed read operations for verb `read`.
-const READ_OPS: [&str; 6] = ["get", "search", "aggregate", "log", "describe", "render"];
+const READ_OPS: [&str; 7] = [
+    "get",
+    "search",
+    "aggregate",
+    "log",
+    "describe",
+    "render",
+    "read",
+];
 /// Allowed action operations for verb `action`.
 const ACTION_OPS: [&str; 2] = ["validate", "apply"];
 /// Read timeout for client socket calls when waiting on the door service.

@@ -1106,3 +1106,30 @@ fn r11_audit_log_refuses_symlink_and_group_writable_file() {
     );
     assert!(fs::read_to_string(&env.log_path).unwrap().is_empty());
 }
+
+// spec: specs/ap/door.md#R11
+#[test]
+fn r11_read_op_list_is_admitted_by_door_service() {
+    if !is_root() {
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
+        skipped(CHECK_SKIPS, "door-service-root");
+        return;
+    }
+    let env = TempEnv::new("read-list");
+    env.write_roles(json!({"uid:65534": ["lead"]}), 0o644);
+    let _daemon = env.start_daemon();
+    let req = json!({
+        "door": 1,
+        "verb": "read",
+        "op": "read",
+        "role": "lead",
+        "input": {"domain": "work", "reads": [{"op": "get", "request": {"id": {"object_type": "intent", "native_key": "k"}}}]}
+    });
+    let (_, _, end) = env.send_as_nobody(&req.to_string());
+    assert_eq!(end, json!({"exit": 0}));
+    let calls = TempEnv::read_jsonl(&env.calls_log);
+    assert!(
+        calls.iter().any(|c| c["argv"][0] == "read"),
+        "expected ont read call in {calls:?}"
+    );
+}

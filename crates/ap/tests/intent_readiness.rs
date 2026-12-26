@@ -284,6 +284,19 @@ impl System for Fake {
                 }
                 ok(json!({"basis":{"qualified":true},"objects":rows,"continuation":null}))
             }
+            ["read", ..] => {
+                let reads = body["reads"].as_array().unwrap();
+                let mut answers = Vec::with_capacity(reads.len());
+                for item in reads {
+                    let op = item["op"].as_str().unwrap();
+                    let req = &item["request"];
+                    let ans = self.call(_program, &[op.to_owned()], req, _ms).unwrap();
+                    let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                    answers
+                        .push(json!({"exit": if ans.success { 0 } else { 2 }, "answer": parsed}));
+                }
+                reply(true, json!({"status": "ok", "answers": answers}))
+            }
             ["log", ..] => ok(json!({"rows":[],"continuation":null})),
             ["action", "validate", ..] => self.handle_validate(body),
             ["action", "apply", ..] => self.handle_apply(body),

@@ -80,6 +80,16 @@ struct F {
     page: usize,
     /// The files the port reads, by path (R25: a design of an intent of the lane `objective`).
     files: BTreeMap<String, Vec<u8>>,
+    /// Number of upcoming `ont read` calls to refuse as an older engine (`invalid_argument` at `command`).
+    no_read: usize,
+    /// Optional custom refusal for the next `ont read` call itself.
+    refuse_read: Option<Value>,
+    /// Optional refusal for one item index of the next `ont read` call (`(index, exit, body)`).
+    refuse_item: Option<(usize, u64, Value)>,
+    /// If true, returns an unreadable `ont read` envelope (`answers` missing).
+    unreadable_read: bool,
+    /// Per-call search page cap for simulating continuation after `ont read` page 1.
+    search_page_cap: Option<usize>,
 }
 impl F {
     fn new() -> Self {
@@ -102,6 +112,11 @@ impl F {
             rows: vec![],
             page: 200,
             files: BTreeMap::new(),
+            no_read: 0,
+            refuse_read: None,
+            refuse_item: None,
+            unreadable_read: false,
+            search_page_cap: None,
         };
         // Requests of the user, invented: q-* are current and unrouted unless routed below.
         for (key, kind, said) in [
@@ -157,6 +172,7 @@ impl F {
             "get" => format!("get {}", b["id"]["object_type"].as_str().unwrap()),
             "log" => format!("log {}", b["action_type"].as_str().unwrap()),
             "render" => format!("render {}", b["view"].as_str().unwrap()),
+            "read" => "read".into(),
             other => format!("{other} {}", b["object_type"].as_str().unwrap()),
         };
         self.calls.iter().map(name).collect()
@@ -540,13 +556,18 @@ impl F {
             let field = c["eq"][0].as_str().or(c["in"][0].as_str());
             field.unwrap().to_owned()
         };
-        // As on the engine with explicit `missing` values on `request.intent`/`request.subject`:
-        // filtering on optional `intent` or `subject` of a request is not qualified.
-        let by_opt_ref = ["request", "finding"].contains(&kind)
-            && all
-                .iter()
-                .any(|c| matches!(on(c).as_str(), "intent" | "subject"));
-        let qualified = !(self.unqualified || by_opt_ref);
+        // Match `engine/specs/ont/read-sql.md` R11: absent optional refs on an Ontology-owned type
+        // are null (not unknown) and stay qualified; only an explicit non-value `{"kind": "missing"}`
+        // stays unknown and makes the answer unqualified.
+        let has_explicit_missing = ["request", "finding"].contains(&kind)
+            && all.iter().any(|c| {
+                let p = on(c);
+                matches!(p.as_str(), "intent" | "subject")
+                    && self.objects.values().any(|o| {
+                        o["object_type"] == kind && o[p.as_str()] == json!({"kind": "missing"})
+                    })
+            });
+        let qualified = !(self.unqualified || has_explicit_missing);
         let select: Option<Vec<&str>> = body
             .get("select")
             .and_then(Value::as_array)
@@ -570,12 +591,52 @@ impl F {
         let from: usize = body["continuation"]
             .as_str()
             .map_or(0, |c| c.parse().unwrap());
-        let page = body["limit"].as_u64().unwrap() as usize;
+        let mut page = body["limit"].as_u64().unwrap() as usize;
+        if let Some(cap) = self.search_page_cap {
+            page = page.min(cap);
+        }
         let to = (from + page).min(found.len());
         let next = (to < found.len()).then(|| to.to_string());
         ok(
             json!({"basis": {"qualified": qualified}, "objects": found[from..to], "continuation": next}),
         )
+    }
+    fn read_list(&mut self, body: &Value) -> Answer {
+        if self.no_read > 0 {
+            self.no_read -= 1;
+            return refused(json!({"code": "invalid_argument", "field": "command"}));
+        }
+        if let Some(r) = self.refuse_read.take() {
+            return refused(r);
+        }
+        if self.unreadable_read {
+            return reply(true, json!({"status": "ok"}));
+        }
+        assert_eq!(body["domain"], "work");
+        let reads = body["reads"].as_array().unwrap();
+        assert!((1..=32).contains(&reads.len()));
+        let refuse_item = self.refuse_item.take();
+        let mut answers = Vec::with_capacity(reads.len());
+        for (i, item) in reads.iter().enumerate() {
+            if let Some((idx, exit, ref ans)) = refuse_item
+                && idx == i
+            {
+                answers.push(json!({"exit": exit, "answer": ans}));
+                continue;
+            }
+            let req = &item["request"];
+            let ans = match item["op"].as_str().unwrap() {
+                "get" => self.get(req),
+                "search" => self.search(req),
+                "log" => self.log(req),
+                other => panic!("ont read op {other}"),
+            }
+            .unwrap();
+            let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
+            let exit = if ans.success { 0 } else { 2 };
+            answers.push(json!({"exit": exit, "answer": parsed}));
+        }
+        reply(true, json!({"status": "ok", "answers": answers}))
     }
 }
 impl F {
@@ -619,6 +680,7 @@ impl System for F {
             "search" => self.search(input),
             "log" => self.log(input),
             "render" => self.render(input),
+            "read" => self.read_list(input),
             other => panic!("ont {other}"),
         }
     }
@@ -1798,39 +1860,45 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     f.route_subject("q-waive", oid("intent", "other-one"));
     f.calls.clear();
     let v = show(&mut f);
+    assert_eq!(f.names(), ["read"]);
+    let reads = f.calls[0].1["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 5);
+    assert_eq!(reads[0]["op"], "get");
+    assert_eq!(reads[1]["op"], "search");
     assert_eq!(
-        f.names(),
-        [
-            "get intent",
-            "search criterion",
-            "search request",
-            "search request",
-            "log add_criterion"
-        ]
-    );
-    assert_eq!(
-        f.calls[1].1["where"],
+        reads[1]["request"]["where"],
         json!({"all": [{"eq": ["intent", oid("intent", "widget-report")]}]})
     );
+    assert_eq!(reads[2]["op"], "search");
     assert_eq!(
-        f.calls[2].1["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+        reads[2]["request"]["where"],
+        json!({"all": [
+            {"eq": ["intent", oid("intent", "widget-report")]},
+            {"eq": ["status", "current"]},
+            {"eq": ["route", "intent"]}
+        ]})
     );
     assert_eq!(
-        f.calls[2].1["select"],
+        reads[2]["request"]["select"],
         json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(f.calls[2].1["limit"], 1000);
+    assert_eq!(reads[2]["request"]["limit"], 1000);
+    assert_eq!(reads[3]["op"], "search");
     assert_eq!(
-        f.calls[3].1["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+        reads[3]["request"]["where"],
+        json!({"all": [
+            {"eq": ["subject", oid("intent", "widget-report")]},
+            {"eq": ["status", "current"]},
+            {"eq": ["route", "subject"]}
+        ]})
     );
     assert_eq!(
-        f.calls[3].1["select"],
+        reads[3]["request"]["select"],
         json!(["subject", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(f.calls[3].1["limit"], 1000);
-    assert_eq!(f.calls[4].1["param_intent_key"], "widget-report");
+    assert_eq!(reads[3]["request"]["limit"], 1000);
+    assert_eq!(reads[4]["op"], "log");
+    assert_eq!(reads[4]["request"]["param_intent_key"], "widget-report");
     assert!(f.applies().is_empty());
     let keys = |v: &Value, k: &str| {
         v[k].as_array()
@@ -1873,13 +1941,7 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     }
     f.calls.clear();
     let v = show(&mut f);
-    assert_eq!(
-        f.names()
-            .iter()
-            .filter(|n| *n == "search criterion")
-            .count(),
-        2
-    );
+    assert_eq!(f.names(), ["read", "search criterion"]);
     let got = keys(&v, "criteria");
     assert_eq!(got.len(), 22);
     assert_eq!(got[0], "zc01");
@@ -1923,8 +1985,10 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
         f.calls.clear();
         let v = show(&mut f);
         assert_eq!(keys(&v), [json!("k-zz"), json!("k-aa"), json!("k-mm")]);
-        let logs = f.calls.iter().filter(|c| c.0[0] == "log").count();
-        assert_eq!(logs, if page == 1 { 3 } else { 1 });
+        // First page comes in `ont read`; remaining pages continue with single `ont log` calls.
+        let single_logs = f.calls.iter().filter(|c| c.0[0] == "log").count();
+        assert_eq!(f.calls[0].0[0], "read");
+        assert_eq!(single_logs, if page == 1 { 2 } else { 0 });
         assert!(f.applies().is_empty());
     }
     let text = text_of(&show(&mut f));
@@ -2082,9 +2146,11 @@ fn r18_show_breaks_early_once_all_criteria_found_without_reading_trailing_log_pa
         .filter(|c| c.0[0] == "log")
         .map(|c| &c.1)
         .collect();
+    // Page 1 came from `ont read`, so pages 2..=4 are three single `ont log` calls; pages 5..9 are skipped.
+    assert_eq!(f.calls[0].0[0], "read");
     assert_eq!(
         log_calls.len(),
-        4,
+        3,
         "must stop paging ont log as soon as all intent criteria are found"
     );
     assert_eq!(log_calls[0]["limit"], 1000);
@@ -2126,6 +2192,7 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
     f.calls.clear();
 
     let v = show(&mut f);
+    assert_eq!(f.names(), ["read"]);
     let criteria: Vec<&str> = v["criteria"]
         .as_array()
         .unwrap()
@@ -2140,39 +2207,40 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
         .map(|r| r["request"].as_str().unwrap())
         .collect();
     assert_eq!(requests, ["q-start", "q-old", "q-free"]);
-    let req_searches: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(req_searches.len(), 2);
+    let reads = f.calls[0].1["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 5);
     assert_eq!(
-        req_searches[0]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+        reads[2]["request"]["where"],
+        json!({"all": [
+            {"eq": ["intent", oid("intent", "widget-report")]},
+            {"eq": ["status", "current"]},
+            {"eq": ["route", "intent"]}
+        ]})
     );
     assert_eq!(
-        req_searches[0]["select"],
+        reads[2]["request"]["select"],
         json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(req_searches[0]["limit"], 1000);
+    assert_eq!(reads[2]["request"]["limit"], 1000);
     assert_eq!(
-        req_searches[1]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+        reads[3]["request"]["where"],
+        json!({"all": [
+            {"eq": ["subject", oid("intent", "widget-report")]},
+            {"eq": ["status", "current"]},
+            {"eq": ["route", "subject"]}
+        ]})
     );
     assert_eq!(
-        req_searches[1]["select"],
+        reads[3]["request"]["select"],
         json!(["subject", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(req_searches[1]["limit"], 1000);
-    let log_calls: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "log")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(log_calls.len(), 1, "pushdown must skip unrelated intents");
-    assert_eq!(log_calls[0]["param_intent_key"], "widget-report");
+    assert_eq!(reads[3]["request"]["limit"], 1000);
+    assert_eq!(reads[4]["request"]["param_intent_key"], "widget-report");
+    assert_eq!(
+        f.calls.iter().filter(|c| c.0[0] == "log").count(),
+        0,
+        "pushdown must skip unrelated intents in the single ont read call"
+    );
 }
 
 // spec: specs/ap/intent.md#R19
@@ -2328,7 +2396,7 @@ fn r22_only_the_schema_actions_of_the_verb_write() {
     assert!(
         f.calls
             .iter()
-            .all(|c| ["action", "get", "search", "log"].contains(&c.0[0].as_str()))
+            .all(|c| ["action", "get", "search", "log", "read"].contains(&c.0[0].as_str()))
     );
     assert_eq!(f.o("widget-report")["status"], "met");
 }
@@ -3564,4 +3632,284 @@ fn r7_refusal_of_superseded_request_reports_current_key() {
     .expect_err("refused");
     assert_eq!(e.code, "by_not_the_users_word");
     assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_old_and_new_paths_match_byte_for_byte_with_rich_intent_and_refusal() {
+    let mut f = led();
+    // Questions on the intent.
+    f.modify(
+        "widget-report",
+        json!({"questions": [
+            {"question": "Who reads it?", "default": "Leads", "answer": "Every Lead"},
+            {"question": "Deadline?", "default": "Friday", "answer": ""}
+        ]}),
+    );
+    // Requests of both forms (old `route: intent` and v24+ `route: subject`), plus noise.
+    f.route("q-yes", "widget-report");
+    f.route("q-two", "other-one");
+    f.route_subject("q-free", oid("intent", "widget-report"));
+    f.route_subject("q-stop", oid("unit", "widget-report"));
+    f.route_subject("q-waive", oid("intent", "other-one"));
+    // Related findings, holds, and units present in the store (must not leak into `show`).
+    f.put(
+        "f-1",
+        json!({"object_type": "finding", "state": "open", "intent": oid("intent", "widget-report"),
+            "severity": "act", "summary": "Sample finding"}),
+    );
+    f.put(
+        "h-1",
+        json!({"object_type": "hold", "status": "active", "subject": oid("intent", "widget-report"),
+            "effect": "Sample hold"}),
+    );
+    f.put(
+        "u-1",
+        json!({"object_type": "unit", "state": "ready", "intent": oid("intent", "widget-report"),
+            "lane": "objective"}),
+    );
+    // Extra unlogged criterion (must sort before logged criteria) and another logged one.
+    f.put(
+        "cr-unlogged",
+        json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+            "statement": "Unlogged.", "check": "check u", "state": "open", "added_at": "2026-11-17T12:05:00Z"}),
+    );
+
+    f.calls.clear();
+    let old_val = ap::store::intent_show_single(&mut f, None, "widget-report").unwrap();
+    let old_bytes = serde_json::to_vec(&old_val).unwrap();
+    let old_calls = f.calls.len();
+    assert_eq!(old_calls, 5, "old single path makes get + 3 search + log");
+
+    f.calls.clear();
+    let new_val = show(&mut f);
+    let new_bytes = serde_json::to_vec(&new_val).unwrap();
+    assert_eq!(f.names(), ["read"], "new path makes one ont read start");
+    assert_eq!(new_bytes, old_bytes, "JSON output must match byte for byte");
+
+    // Refused read in the middle (`requests` route=intent at index 2): same refusal on both paths.
+    f.refuse_item = Some((2, 2, json!({"status": "refused", "code": "not_granted"})));
+    let err_new = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(
+        (err_new.code.as_str(), err_new.field.as_str()),
+        ("not_granted", "requests")
+    );
+
+    struct RefuseSecondRequestSearch(F);
+    impl System for RefuseSecondRequestSearch {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("search") && i["object_type"] == "request" {
+                return refused(json!({"code": "not_granted"}));
+            }
+            self.0.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+    let mut wrapped = RefuseSecondRequestSearch(f);
+    let err_old = ap::store::intent_show_single(&mut wrapped, None, "widget-report").unwrap_err();
+    assert_eq!(
+        (ap::store::code(&err_old), err_old.field.as_str()),
+        (err_new.code.clone(), err_new.field.as_str())
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_request_filters_match_client_filter_for_older_schema_heads() {
+    let mut f = led();
+    // Simulate a pre-v24 request head: route=intent, no `subject` key at all.
+    f.put(
+        "q-pre-v24",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:20:00Z",
+            "status": "current", "route": "intent", "intent": oid("intent", "widget-report"),
+            "topic": "legacy", "words_verified": true}),
+    );
+    // Simulate a head with route=intent and absent `intent` (must be treated as null, not unqualified).
+    f.put(
+        "q-intent-absent",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:21:00Z",
+            "status": "current", "route": "intent", "topic": "no-intent", "words_verified": true}),
+    );
+    // Simulate a v24+ head routed to a unit of the same key (must not match intent).
+    f.route_subject("q-stop", oid("unit", "widget-report"));
+    // Simulate a v24+ head routed to this intent via `subject`.
+    f.route_subject("q-free", oid("intent", "widget-report"));
+
+    let v = show(&mut f);
+    let reqs: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request"].as_str().unwrap())
+        .collect();
+    assert_eq!(reqs, ["q-start", "q-pre-v24", "q-name", "q-free"]);
+
+    // Explicit `{"kind": "missing"}` on optional `subject` stays unknown and refuses unqualified.
+    f.put(
+        "q-subj-missing",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:22:00Z",
+            "status": "current", "route": "subject", "subject": {"kind": "missing"},
+            "topic": "missing-subj", "words_verified": true}),
+    );
+    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("store_answer_unqualified", "requests")
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_continues_paginated_request_searches_with_single_calls() {
+    let mut f = led();
+    f.route("q-yes", "widget-report");
+    f.route_subject("q-free", oid("intent", "widget-report"));
+    f.route_subject("q-waive", oid("intent", "widget-report"));
+    f.search_page_cap = Some(1);
+    f.calls.clear();
+
+    let v = show(&mut f);
+    assert_eq!(f.calls[0].0[0], "read", "first pages come from ont read");
+    assert!(
+        f.calls.iter().skip(1).all(|c| c.0[0] == "search"),
+        "continuations must use single ont search calls: {:?}",
+        f.names()
+    );
+    let reqs: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request"].as_str().unwrap())
+        .collect();
+    assert_eq!(reqs, ["q-start", "q-name", "q-yes", "q-free", "q-waive"]);
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_unreadable_read_list_and_refused_items() {
+    let mut f = led();
+    // Unreadable envelope fails without falling back.
+    f.unreadable_read = true;
+    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(e.code, "store_answer_unreadable");
+    assert_eq!(f.names(), ["read"]);
+
+    // `read_list_timeout` inside an item propagates as its refusal without falling back.
+    f.unreadable_read = false;
+    f.refuse_item = Some((
+        1,
+        2,
+        json!({"status": "refused", "code": "read_list_timeout"}),
+    ));
+    f.calls.clear();
+    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("read_list_timeout", "criteria")
+    );
+    assert_eq!(f.names(), ["read"]);
+
+    // With >1 criteria, refused `log` item returns error at `criteria`.
+    f.refuse_item = Some((4, 2, json!({"status": "refused", "code": "not_granted"})));
+    f.calls.clear();
+    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("not_granted", "criteria")
+    );
+
+    // With 0 or 1 criteria, refused `log` item is ignored.
+    let mut f1 = F::new();
+    f1.put(
+        "only-one",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+    );
+    f1.put(
+        "c-1",
+        json!({"object_type": "criterion", "intent": oid("intent", "only-one"),
+            "statement": "S", "check": "C", "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+    );
+    f1.refuse_item = Some((4, 2, json!({"status": "refused", "code": "not_granted"})));
+    let v = run(&mut f1, &json!({"op": "show", "intent": "only-one"}));
+    assert_eq!(v["criteria"].as_array().unwrap().len(), 1);
+}
+
+// spec: specs/ap/intent.md#R21
+#[test]
+fn r21_read_list_fallback_is_one_shot_for_unknown_command_and_retries_busy() {
+    let mut f = led();
+    // 1. Old `ont` refuses `read` with `invalid_argument` at `command`: falls back once.
+    f.no_read = 1;
+    f.calls.clear();
+    let v = show(&mut f);
+    assert_eq!(v["intent"], "widget-report");
+    assert_eq!(f.calls[0].0[0], "read");
+    assert_eq!(f.calls[1].0[0], "get");
+    assert!(f.calls.iter().skip(1).all(|c| c.0[0] != "read"));
+
+    // 2. Next call tries `ont read` again (not permanently disabled).
+    f.calls.clear();
+    let v2 = show(&mut f);
+    assert_eq!(v2, v);
+    assert_eq!(f.names(), ["read"]);
+
+    // 3. `store_busy` on `ont read` retries `ont read` (does not fall back).
+    f.busy = 2;
+    f.pauses = 0;
+    f.calls.clear();
+    let v3 = show(&mut f);
+    assert_eq!(v3, v);
+    assert_eq!(f.pauses, 2);
+    assert_eq!(f.names(), ["read", "read", "read"]);
+
+    // 4. Non-unknown-command refusal (`invalid_request` at `domain`) does NOT fall back.
+    f.refuse_read = Some(json!({"code": "invalid_request", "field": "domain"}));
+    f.calls.clear();
+    let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(e.code, "invalid_request");
+    assert_eq!(f.names(), ["read"]);
+
+    // 5. Door service refusal (`invalid_request` at `op`) falls back once to single calls.
+    struct OldDoor(F, bool);
+    impl System for OldDoor {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if self.1 && a.first().map(String::as_str) == Some("read") {
+                self.1 = false;
+                return Err(Failure {
+                    code: "invalid_request",
+                    field: "op".into(),
+                    detail: json!({"code": "invalid_request"}),
+                });
+            }
+            self.0.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+    let mut old_door = OldDoor(f, true);
+    let v4 = execute(
+        &mut old_door,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(v4, v);
+    old_door.0.calls.clear();
+    let v5 = execute(
+        &mut old_door,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(v5, v);
+    assert_eq!(old_door.0.names(), ["read"]);
 }

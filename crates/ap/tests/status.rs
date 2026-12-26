@@ -139,11 +139,16 @@ impl F {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().unwrap();
         let props = &self.schema["object_types"][kind]["properties"];
+        let owner_ontology = self.schema["object_types"][kind]["owner"] == "ontology";
         let mut qualified = self.unqualified != Some(kind);
         let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
         for c in all {
-            // As on the engine: a filter on an optional property is not qualified.
-            qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+            // Under `engine/specs/ont/read-sql.md` R11, absent optional properties of an
+            // Ontology-owned type are null (not unknown) and stay qualified.
+            let name = prop(c).as_str().unwrap().to_owned();
+            if props[&name]["required"] != true && !owner_ontology {
+                qualified = false;
+            }
         }
         let holds = |o: &Value| {
             all.iter().all(|c| match (c.get("eq"), c.get("in")) {
@@ -357,6 +362,24 @@ impl System for F {
             "search" => self.search(input),
             "render" => self.render(input),
             "log" => self.log(input),
+            "read" => {
+                let reads = input["reads"].as_array().unwrap();
+                let mut answers = Vec::with_capacity(reads.len());
+                for item in reads {
+                    let req = &item["request"];
+                    let ans = match item["op"].as_str().unwrap() {
+                        "get" => self.get(req),
+                        "search" => self.search(req),
+                        "log" => self.log(req),
+                        other => panic!("ont read op {other}"),
+                    }
+                    .unwrap();
+                    let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                    answers
+                        .push(json!({"exit": if ans.success { 0 } else { 2 }, "answer": parsed}));
+                }
+                reply(true, json!({"status": "ok", "answers": answers}))
+            }
             "fn" => {
                 let name = args.get(1).map_or("", String::as_str);
                 if let Some(answer) = self.fn_refusals.get(name) {
@@ -793,7 +816,7 @@ fn r2_the_verb_only_reads() {
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "render"].contains(n)),
+                .all(|n| ["get", "search", "render", "read"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
