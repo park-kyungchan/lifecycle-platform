@@ -1220,6 +1220,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "auth_fault",
         "home",
         "limits",
+        "cause",
     ];
     want.sort_unstable();
     assert_eq!(keys, want);
@@ -3306,6 +3307,7 @@ fn cut1_a_stream_without_the_event_has_no_limit_and_attempts_has_one_entry() {
         "limit",
         "auth",
         "auth_fault",
+        "cause",
     ];
     let mut keys: Vec<&str> = attempts[0]
         .as_object()
@@ -4710,6 +4712,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "policy",
         "run_object",
         "limits",
+        "cause",
     ];
     want.sort_unstable();
     // The member `home` is this runtime's own; no member `served_by`: the stream names no serving model.
@@ -22825,4 +22828,272 @@ fn r51_ap_stage_holds_lock_and_drops_payload_paths() {
     assert_eq!(spy.head, b"tar ");
     let dir = spy.stage_dir.expect("launch ran");
     assert!(!dir.exists(), "stage dir should be removed after launch");
+}
+
+// spec: specs/ap/run.md#R93
+#[test]
+fn r93_pc_author_origin_not_github_reports_stage_cause() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    git_in(
+        &f.p("cwd"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.example/o/r.git",
+        ],
+    );
+    let mut r = f.look("origin.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["unmet"], "launch");
+    assert_eq!(v["host_reason"], "pc_lost");
+    assert_eq!(v["patch_reason"], "launch");
+    assert_eq!(
+        v["cause"],
+        json!({"code": "origin_not_github", "at": "stage"}),
+        "{v}"
+    );
+    assert_eq!(
+        v["attempts"][0]["cause"],
+        json!({"code": "origin_not_github", "at": "stage"}),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/run.md#R93
+#[test]
+fn r93_agy_failed_renewal_and_no_turn_vs_renewed_token() {
+    // 1. Failed renewal + error result with 0 turns => agy_renewal_failed at launch.
+    let mut f = Fake::new();
+    let expired = agy_token("a", &agy_stamp(600));
+    let r = f.agy_renewing("fail-renew.md", &expired, 3_600);
+    f.mode("g1", "");
+    f.agy_renew = None;
+    f.agy_lines(&[
+        json!({"event": "init", "conversation_id": "conv-1", "init": {}}),
+        json!({"event": "result", "result": {"status": "ERROR", "error": "authentication failed or timed out", "num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}}}),
+    ]);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(v["turns"], 0);
+    assert_eq!(
+        v["cause"],
+        json!({"code": "agy_renewal_failed", "at": "launch"}),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+
+    // 2. Renewed token + same error result with 0 turns => no_turn at model (not agy_renewal_failed).
+    let mut f = Fake::new();
+    let r = f.agy_renewing("ok-renew-err.md", &expired, 3_600);
+    f.mode("g1", "");
+    f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+    f.agy_lines(&[
+        json!({"event": "init", "conversation_id": "conv-2", "init": {}}),
+        json!({"event": "result", "result": {"status": "ERROR", "error": "model error", "num_turns": 0, "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}}}),
+    ]);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(v["cause"], json!({"code": "no_turn", "at": "model"}), "{v}");
+    assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+
+    // 3. Renewed token + ok run => cause null.
+    let mut f = Fake::new();
+    let r = f.agy_renewing("ok-renew.md", &expired, 3_600);
+    f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert!(v["cause"].is_null(), "{v}");
+    assert!(v["attempts"][0]["cause"].is_null(), "{v}");
+}
+
+// spec: specs/ap/run.md#R93
+#[test]
+fn r93_pc_ssh_255_is_connection_lost_and_unsafe_patch_keeps_patch_level() {
+    // ssh ends 255 => connection_lost at launch.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    std::fs::write(f.t.join("ts/launch-fail"), "").unwrap();
+    let mut r = f.look("lost.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["host_reason"], "pc_lost");
+    assert_eq!(
+        v["cause"],
+        json!({"code": "connection_lost", "at": "launch"}),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+
+    // ssh ends 255 AND fetched patch is unsafe => patch-level cause pc_patch_unsafe wins.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    std::fs::write(f.t.join("ts/launch-fail"), "").unwrap();
+    let unsafe_patch = "diff --git a/.claude/settings.json b/.claude/settings.json\n\
+                        new file mode 100644\nindex 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n\
+                        --- /dev/null\n+++ b/.claude/settings.json\n@@ -0,0 +1 @@\n+{}\n";
+    std::fs::write(f.t.join("ts/patch-text"), unsafe_patch).unwrap();
+    let mut r = f.look("unsafe.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["patch_reason"], "pc_patch_unsafe");
+    assert_eq!(
+        v["cause"],
+        json!({"code": "pc_patch_unsafe", "at": "patch"}),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+}
+
+// spec: specs/ap/run.md#R93
+#[test]
+fn r93_git_timeout_retries_once_and_passes_no_optional_locks() {
+    struct GitSpy {
+        inner: Fake,
+        calls: Vec<Vec<String>>,
+        mode: &'static str,
+    }
+    impl System for GitSpy {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+        ) -> ap::host::Answer {
+            self.inner.call(program, args, input, ms)
+        }
+        fn call_limit(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+            out_limit: u64,
+        ) -> ap::host::Answer {
+            if program == "env" && args.iter().any(|a| a == "git") {
+                self.calls.push(args.to_vec());
+                return match self.mode {
+                    "timeout" => Err(Failure {
+                        code: "process_failed",
+                        field: "env".into(),
+                        detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                    }),
+                    "spawn" => Err(Failure {
+                        code: "process_failed",
+                        field: "env".into(),
+                        detail: json!({"cause": "spawn", "ms": 1, "bound_ms": ms}),
+                    }),
+                    _ => self.inner.call_limit(program, args, input, ms, out_limit),
+                };
+            }
+            self.inner.call_limit(program, args, input, ms, out_limit)
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<std::process::Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    // Timeout: retried once (2 calls), both carry --no-optional-locks, refusal detail is git_timeout.
+    let mut spy = GitSpy {
+        inner: Fake::new(),
+        calls: vec![],
+        mode: "timeout",
+    };
+    let mut r = spy.inner.request("gt.md");
+    r["role"] = json!("implementer");
+    r["limits"]["write"] = json!([spy.inner.p("cwd")]);
+    let err = ap::run::execute(&mut spy, &r).unwrap_err();
+    assert_eq!(err.code, "worktree_unreadable");
+    assert_eq!(err.field, "cwd");
+    assert_eq!(err.detail, json!("git_timeout"));
+    assert_eq!(
+        spy.calls.len(),
+        2,
+        "timeout must retry once: {:?}",
+        spy.calls
+    );
+    for call in &spy.calls {
+        assert!(
+            call.iter().any(|a| a == "--no-optional-locks"),
+            "missing --no-optional-locks: {call:?}"
+        );
+    }
+
+    // Non-timeout failure: no retry (1 call), refusal detail is git_failed.
+    let mut spy = GitSpy {
+        inner: Fake::new(),
+        calls: vec![],
+        mode: "spawn",
+    };
+    let mut r = spy.inner.request("gf.md");
+    r["role"] = json!("implementer");
+    r["limits"]["write"] = json!([spy.inner.p("cwd")]);
+    let err = ap::run::execute(&mut spy, &r).unwrap_err();
+    assert_eq!(err.code, "worktree_unreadable");
+    assert_eq!(err.field, "cwd");
+    assert_eq!(err.detail, json!("git_failed"));
+    assert_eq!(
+        spy.calls.len(),
+        1,
+        "non-timeout must not retry: {:?}",
+        spy.calls
+    );
+    assert!(
+        spy.calls[0].iter().any(|a| a == "--no-optional-locks"),
+        "missing --no-optional-locks: {:?}",
+        spy.calls[0]
+    );
+}
+
+// spec: specs/ap/run.md#R93
+#[test]
+fn r93_ok_run_has_null_cause_and_old_record_without_cause_resumes() {
+    let mut f = Fake::new();
+    let (v, status) = f.run(&f.request("first.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert!(v.as_object().unwrap().contains_key("cause"));
+    assert!(v["cause"].is_null(), "{v}");
+    assert!(v["attempts"][0]["cause"].is_null(), "{v}");
+
+    // Simulate an older record written before `cause` existed: resume still works as before.
+    let rec_path = f.p("first.md.run.json");
+    let mut old: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("cause");
+    for a in old["attempts"].as_array_mut().unwrap() {
+        a.as_object_mut().unwrap().remove("cause");
+    }
+    std::fs::write(&rec_path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+
+    let mut r = f.request("second.md");
+    r["resume"] = json!({"record": rec_path});
+    let (v2, status2) = f.run(&r).unwrap();
+    assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
+    assert!(v2["cause"].is_null(), "{v2}");
 }
