@@ -326,7 +326,7 @@ fn execute_cost_reads(
                 }
                 continue;
             }
-            Err(f) => return store::at(Err(f), batch[0].field()),
+            Err(f) => return Err(f),
             Ok(v) => v,
         };
         let mut next_jobs = Vec::new();

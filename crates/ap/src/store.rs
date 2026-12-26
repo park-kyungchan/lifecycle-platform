@@ -788,14 +788,14 @@ pub fn read_list(
 
 type ReadSlot = (ReadAnswer, Option<u64>);
 
-fn read_list_with_limits(
+fn read_list_raw(
     s: &mut impl System,
     store: Option<&str>,
     domain: &str,
     items: &[ReadItem<'_>],
-) -> Result<Option<Vec<ReadSlot>>, Failure> {
-    let raw = match read_batch(s, store, domain, items, (RETRIES, 30_000)) {
-        Ok(answers) => answers,
+) -> Result<Option<Vec<ReadAnswer>>, Failure> {
+    match read_batch(s, store, domain, items, (RETRIES, 30_000)) {
+        Ok(answers) => Ok(Some(answers)),
         Err(f)
             if (f.code == "invalid_request" && f.field == "op")
                 || (f.code == "process_failed" && f.detail["cause"] == "output_too_large")
@@ -804,17 +804,37 @@ fn read_list_with_limits(
                     && f.detail["code"] == "invalid_argument"
                     && f.detail["field"] == "command") =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(f) => return Err(f),
+        Err(f) => Err(f),
+    }
+}
+
+fn resolve_read_slot(
+    s: &mut impl System,
+    store: Option<&str>,
+    item: &ReadItem<'_>,
+    slot: ReadAnswer,
+) -> Result<ReadSlot, Failure> {
+    if is_read_list_timeout(&slot) {
+        retry_single_read(s, store, item)
+    } else {
+        Ok((slot, None))
+    }
+}
+
+fn read_list_with_limits(
+    s: &mut impl System,
+    store: Option<&str>,
+    domain: &str,
+    items: &[ReadItem<'_>],
+) -> Result<Option<Vec<ReadSlot>>, Failure> {
+    let Some(raw) = read_list_raw(s, store, domain, items)? else {
+        return Ok(None);
     };
     let mut out = Vec::with_capacity(raw.len());
     for (item, slot) in items.iter().zip(raw) {
-        if is_read_list_timeout(&slot) {
-            out.push(retry_single_read(s, store, item)?);
-        } else {
-            out.push((slot, None));
-        }
+        out.push(resolve_read_slot(s, store, item, slot)?);
     }
     Ok(Some(out))
 }
@@ -1882,34 +1902,55 @@ pub fn intent_show(s: &mut impl System, store: Option<&str>, key: &str) -> Resul
             request: q_log.clone(),
         },
     ];
-    let Some(answers) = at(
-        read_list_with_limits(s, store, work::DOMAIN, &items),
-        "intent",
-    )?
-    else {
+    let Some(raw) = at(read_list_raw(s, store, work::DOMAIN, &items), "intent")? else {
         return intent_show_single(s, store, key);
     };
-    let intent_val = match unpack_read("get", &answers[0].0) {
+    let [
+        raw_intent,
+        raw_criteria,
+        raw_intent_req,
+        raw_subject_req,
+        raw_log,
+    ]: [ReadAnswer; 5] = raw
+        .try_into()
+        .map_err(|_| error("store_answer_unreadable", "intent"))?;
+    let intent_slot = at(resolve_read_slot(s, store, &items[0], raw_intent), "intent")?;
+    let intent_val = match unpack_read("get", &intent_slot.0) {
         Err(f) if f.code == REFUSED && f.detail["code"] == "unavailable" => {
             return Err(error("unknown_intent", "intent"));
         }
         other => at(other, "intent")?,
     };
     let (_, fields, _) = at(parse_head_now("intent", key, &intent_val), "intent")?;
+    let search_slots = [
+        at(
+            resolve_read_slot(s, store, &items[1], raw_criteria),
+            "intent",
+        )?,
+        at(
+            resolve_read_slot(s, store, &items[2], raw_intent_req),
+            "intent",
+        )?,
+        at(
+            resolve_read_slot(s, store, &items[3], raw_subject_req),
+            "intent",
+        )?,
+    ];
     let mut v = assemble_intent_shown(
         s,
         store,
         key,
         fields,
         (q_criteria, q_intent_req, q_subject_req),
-        &answers[1..=3],
+        &search_slots,
     )?;
     let needed = criteria_needed(&v);
-    // 0 or 1 criteria has only one order, so R18 ignores the log answer.
+    // 0 or 1 criteria has only one order, so R18 ignores the log answer and does not retry it.
     if needed.len() <= 1 {
         return Ok(v);
     }
-    let log_first = at(unpack_read("log", &answers[4].0), "criteria")?;
+    let log_slot = at(resolve_read_slot(s, store, &items[4], raw_log), "intent")?;
+    let log_first = at(unpack_read("log", &log_slot.0), "criteria")?;
     let logged = at(
         criteria_logged_from_first(s, store, key, Some(&needed), q_log, log_first),
         "criteria",

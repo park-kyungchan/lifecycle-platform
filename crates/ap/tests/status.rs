@@ -855,16 +855,18 @@ fn r1_arguments_are_store_text_all_and_one_key_else_usage() {
 // spec: specs/ap/status.md#R2
 #[test]
 fn r2_the_verb_only_reads() {
-    for call in [Call::Overview, key("alpha-report"), key("u-run")] {
+    for (call, allowed) in [
+        (Call::Overview, &["get", "search", "render"][..]),
+        (
+            key("alpha-report"),
+            &["get", "search", "render", "read"][..],
+        ),
+        (key("u-run"), &["get", "search", "render"][..]),
+    ] {
         let mut f = fixture();
         run(&mut f, &call); // the fake panics on any command that is not a read
         let names = f.names();
-        assert!(
-            names
-                .iter()
-                .all(|n| ["get", "search", "render", "read"].contains(n)),
-            "{names:?}"
-        );
+        assert!(names.iter().all(|n| allowed.contains(n)), "{names:?}");
         // Only the host's two files are read, and nothing is written (the host trait has no write).
         assert!(
             f.reads.borrow().iter().all(|p| p == CONFIG || p == LAST),

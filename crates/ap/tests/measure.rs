@@ -5284,8 +5284,8 @@ fn cost_read_list_not_granted_passes_through() {
     f.read_list_refuse = Some("not_granted");
     let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
     assert_eq!(
-        (e.code, e.detail["code"].as_str()),
-        ("store_refused", Some("not_granted"))
+        (e.code, e.field.as_str(), e.detail["code"].as_str()),
+        ("store_refused", "read", Some("not_granted"))
     );
     assert_eq!(f.calls.len(), 1);
 

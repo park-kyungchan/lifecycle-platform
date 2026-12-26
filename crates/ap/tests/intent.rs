@@ -3954,6 +3954,7 @@ fn r21_read_list_fallback_is_one_shot_for_unknown_command_and_retries_busy() {
         fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
             if self.1 && a.first().map(String::as_str) == Some("read") {
                 self.1 = false;
+                self.0.calls.push((a.to_vec(), i.clone()));
                 return Err(Failure {
                     code: "invalid_request",
                     field: "op".into(),
@@ -3970,13 +3971,26 @@ fn r21_read_list_fallback_is_one_shot_for_unknown_command_and_retries_busy() {
         }
     }
     let mut old_door = OldDoor(f, true);
+    old_door.0.calls.clear();
     let v4 = execute(
         &mut old_door,
         None,
         &json!({"op": "show", "intent": "widget-report"}),
     )
     .unwrap();
-    assert_eq!(v4, v);
+    assert_eq!(
+        serde_json::to_vec(&v4).unwrap(),
+        serde_json::to_vec(&v).unwrap()
+    );
+    assert_eq!(
+        old_door
+            .0
+            .calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<&str>>(),
+        ["read", "get", "search", "search", "search", "log"]
+    );
     old_door.0.calls.clear();
     let v5 = execute(
         &mut old_door,
@@ -4028,6 +4042,52 @@ fn r18_show_read_list_timeout_at_log_only_reasks_log() {
             .collect::<Vec<&str>>(),
         ["read", "log"]
     );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_read_list_timeout_at_log_skips_retry_for_zero_or_one_criterion() {
+    struct FailSingleLog(F);
+    impl System for FailSingleLog {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("log") {
+                self.0.calls.push((a.to_vec(), i.clone()));
+                return refused(json!({"code": "not_granted"}));
+            }
+            self.0.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+
+    for (name, with_criterion) in [("zero-crit", false), ("one-crit", true)] {
+        let mut f = F::new();
+        f.put(
+            name,
+            json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+        );
+        if with_criterion {
+            f.put(
+                "c-1",
+                json!({"object_type": "criterion", "intent": oid("intent", name),
+                    "statement": "S", "check": "C", "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+            );
+        }
+        f.timeout_from = Some(4);
+        f.calls.clear();
+        let mut g = FailSingleLog(f);
+        let v = execute(&mut g, None, &json!({"op": "show", "intent": name}))
+            .expect("must not retry unneeded log item");
+        assert_eq!(
+            v["criteria"].as_array().unwrap().len(),
+            usize::from(with_criterion)
+        );
+        assert_eq!(g.0.names(), ["read"], "{name}: {:?}", g.0.names());
+    }
 }
 
 // spec: specs/ap/intent.md#R18
@@ -4253,7 +4313,7 @@ fn r18_show_whole_list_refusal_names_single_call_field() {
 
 // spec: specs/ap/intent.md#R18
 #[test]
-#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+#[ignore = "needs the engine in ONT_BIN as uid 0; run by hand: sudo env ONT_BIN=/path/to/ont cargo test --locked -p ap --test intent engine_r18_show_with_routed_other_subject_and_aside_request -- --ignored"]
 fn engine_r18_show_with_routed_other_subject_and_aside_request() {
     use std::io::Write;
     use std::path::PathBuf;
