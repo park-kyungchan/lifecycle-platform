@@ -121,18 +121,19 @@ class LiveCopyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="live-copy-test.")); self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.work, self.repos, self.state, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "repos", "state", "remote", "bin"))
-        for d in (self.work, self.repos, self.state, self.remote, self.bin_dir): d.mkdir()
+        self.work, self.repos, self.state, self.archive_state, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "repos", "state", "archive-state", "remote", "bin"))
+        for d in (self.work, self.repos, self.state, self.archive_state, self.remote, self.bin_dir): d.mkdir()
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
         self.default_db = make_student_db(self.tmp / "default-academy_memory.sqlite", name="가상기본학생", slug="synth-default-00", sid="99990001")
 
-    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None, roster_dir=None):
+    def run_copy(self, extra=None, args=(), cwd=None, state=None, archive_state=None, academy_db=None, roster_dir=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
         adb = str(self.default_db) if academy_db is None else str(academy_db)
         st = str(self.state) if state is None else str(state)
+        ast = str(self.archive_state) if archive_state is None else str(archive_state)
         rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--archive-state", ast, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -879,7 +880,7 @@ class LiveCopyTest(unittest.TestCase):
             (task / f"f{i:04d}.txt").write_text(f"{i}\n{payload}", encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg)}
         proc = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -890,8 +891,8 @@ class LiveCopyTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(list(self.state.glob(".work.*")), "never entered walk")
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
-        self.assertEqual(proc.returncode, 143)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 143, f"stdout={out!r} stderr={err!r}")
         self.assertEqual(list(self.state.glob(".work.*")), [])
 
         pid_file = self.tmp / "fake-git.pid"
@@ -900,7 +901,7 @@ class LiveCopyTest(unittest.TestCase):
         fake_git.chmod(0o755)
         (self.repos / "lifecycle-platform" / ".git").mkdir(parents=True)
         proc2 = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -1309,5 +1310,124 @@ finally:
             json.loads(r_always.stdout),
             {"ok": False, "rc": 3, "err": "live-copy: student_terms_failed: store_unreadable", "calls": 3},
         )
+
+    def test_archive_state_members_truncation_unfiltered_and_errors(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "keep\n")
+        astate = self.tmp / "arch-state"; astate.mkdir(mode=0o700)
+        log_full = '{"id":"r1","note":"가상기본학생"}\n{"id":"r2","partial"'
+        (astate / "log.jsonl").write_text(log_full, encoding="utf-8")
+        m_bytes = b"\x1f\x8b\x08\x00" + "가상기본학생-synth-manifest".encode("utf-8")
+        m_name = "session-records-가상기본학생.manifest.gz"
+        (astate / m_name).write_bytes(m_bytes); os.chmod(astate / m_name, 0o644)
+        (astate / "lock").write_bytes(b""); (astate / "hook.lock").write_bytes(b"")
+        (astate / "hook-last.json").write_text('{"ok":true}', encoding="utf-8")
+        (astate / ".manifest.gz").write_bytes(b"bare")
+        (astate / "outside.txt").write_text("no", encoding="utf-8")
+        (astate / "sub.manifest.gz").mkdir(); (astate / "sub.manifest.gz" / "nested.manifest.gz").write_bytes(b"n")
+        outside = self.tmp / "out.manifest.gz"; outside.write_bytes(b"link")
+        (astate / "link.manifest.gz").symlink_to(outside)
+
+        res = self.run_copy(archive_state=astate)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
+        plain = self.tmp / "astate.tar.gz"
+        subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
+        with tarfile.open(plain, "r:gz") as tf:
+            members = {ti.name: ti for ti in tf.getmembers()}
+            astate_names = sorted(n for n in members if n.startswith("archive-state/"))
+            self.assertEqual(astate_names, ["archive-state/log.jsonl", f"archive-state/{m_name}"])
+            for name in astate_names:
+                ti = members[name]
+                self.assertEqual((ti.type, ti.mode, ti.uid, ti.gid), (tarfile.REGTYPE, 0o600, 0, 0))
+            self.assertEqual(tf.extractfile("archive-state/log.jsonl").read(), b'{"id":"r1","note":"\xea\xb0\x80\xec\x83\x81\xea\xb8\xb0\xeb\xb3\xb8\xed\x95\x99\xec\x83\x9d"}\n')
+            self.assertEqual(tf.extractfile(f"archive-state/{m_name}").read(), m_bytes)
+            rtxt = tf.extractfile("RESTORE.txt").read().decode("utf-8")
+            self.assertIn("AP_ARCHIVE_STATE", rtxt)
+            self.assertIn("ap-archive restore <id> --into <empty directory> --key-file <path>", rtxt)
+
+        # Missing and symlinked archive-state count as unread (exit 4) without stopping the rest.
+        for bad_label, bad_state in (("missing", self.tmp / "no-arch-state"), ("symlink", self.tmp / "link-arch-state")):
+            with self.subTest(bad_state=bad_label):
+                if bad_label == "symlink": bad_state.symlink_to(astate)
+                r_bad = self.run_copy(archive_state=bad_state)
+                self.assertEqual(r_bad.returncode, 4, r_bad.stderr)
+                self.assertEqual(parse_summary(r_bad.stdout, state="partial"), (1, 0, 0, 0, 0, 1))
+                (self.tmp / "restored.tar.gz").unlink(missing_ok=True)
+                enc_name = r_bad.stdout.splitlines()[-1].split()[2]
+                out = self.restore(self.remote / "gdrive-lifecycle" / "vps-live-copy-enc" / enc_name)
+                self.assertEqual((out / "work" / "ws-task-a" / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+
+        # Unreadable manifest counts as unread without stopping other archive-state members;
+        # log.jsonl growth past its opening size is capped and cut after the last newline.
+        mod = load_script()
+        bad_m = astate / "zz-denied.manifest.gz"; bad_m.write_bytes(b"denied")
+        (astate / "log.jsonl").write_bytes(b'{"id":"a"}\n{"id":"b"}\n{"id":"grown"}\n')
+        real_open, real_fstat = os.open, os.fstat
+        def deny_one(path, flags, *a, **kw):
+            if os.fsdecode(path) == "zz-denied.manifest.gz": raise PermissionError(errno.EACCES, "denied")
+            return real_open(path, flags, *a, **kw)
+        def smaller_log_fstat(fd):
+            st = real_fstat(fd)
+            if os.path.samefile(fd, astate / "log.jsonl"):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 16, st.st_atime, st.st_mtime, st.st_ctime), {"st_mtime_ns": st.st_mtime_ns})
+            return st
+        tar_err = self.tmp / "astate-err.tar.gz"
+        with mock.patch("os.open", side_effect=deny_one), mock.patch("os.fstat", side_effect=smaller_log_fstat):
+            _, files, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_err, self.tmp, archive_state=astate)
+        self.assertEqual((files, unread), (3, 1))
+        with tarfile.open(tar_err, "r:gz") as tf:
+            self.assertEqual(tf.extractfile("archive-state/log.jsonl").read(), b'{"id":"a"}\n')
+            self.assertEqual(tf.extractfile(f"archive-state/{m_name}").read(), m_bytes)
+
+    def test_archive_state_round_trip_with_ap_archive_restore(self) -> None:
+        arch_bin = self.tmp / "arch-bin"; arch_bin.mkdir()
+        arch_remote = self.tmp / "arch-remote"; (arch_remote / "r").mkdir(parents=True)
+        (arch_bin / "rclone").write_text(
+            "#!/usr/bin/env python3\nimport hashlib,json,os,shutil,sys\nroot=os.environ['AR_REMOTE'];v=sys.argv[1]\n"
+            "p=lambda s: os.path.join(root,*s.split(':',1))\n"
+            "if v=='lsjson':\n d=p(sys.argv[-1]); sys.exit(3) if not os.path.isdir(d) else None; "
+            "print(json.dumps([{'Path':n,'Name':n,'Size':os.path.getsize(os.path.join(d,n)),'IsDir':False,'Hashes':{'md5':hashlib.md5(open(os.path.join(d,n),'rb').read()).hexdigest()},'ID':'id-'+n} for n in sorted(os.listdir(d))]))\n"
+            "elif v=='rcat': f=p(sys.argv[2]); os.makedirs(os.path.dirname(f),exist_ok=True); open(f,'wb').write(sys.stdin.buffer.read())\n"
+            "elif v=='cat': sys.stdout.buffer.write(open(p(sys.argv[2]),'rb').read())\n"
+            "else: sys.exit(9)\n", encoding="utf-8")
+        (arch_bin / "gpg").write_text(
+            "#!/usr/bin/env python3\nimport hashlib,os,shutil,sys\na=sys.argv[1:]\n"
+            "if '--version' in a: print('gpg (GnuPG) 2.4.4-fake'); sys.exit(0)\n"
+            "h=a[a.index('--homedir')+1]; rot=bytes((b+128)%256 for b in range(256))\n"
+            "if '--encrypt' in a: rf=a[a.index('--recipient-file')+1]; sys.stdout.buffer.write(b'\\x85FAKEPGP '+hashlib.sha256(open(rf,'rb').read()).hexdigest().encode()+b'\\n'+sys.stdin.buffer.read().translate(rot))\n"
+            "elif '--import' in a: shutil.copyfile(a[a.index('--import')+1], os.path.join(h,'k'))\n"
+            "elif '--decrypt' in a: want=open(os.path.join(h,'k'),'rb').read().strip().removeprefix(b'KEY '); hdr,body=sys.stdin.buffer.read().split(b'\\n',1); sys.exit(2) if hdr!=b'\\x85FAKEPGP '+want else sys.stdout.buffer.write(body.translate(rot))\n"
+            "else: sys.exit(9)\n", encoding="utf-8")
+        (arch_bin / "gpgconf").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if not shutil.which("zstd"):
+            (arch_bin / "zstd").write_text(
+                "#!/usr/bin/env python3\nimport sys\na=sys.argv[1:]\n"
+                "if a==['--version']: print('zstd v1.5.5-fake')\n"
+                "elif a==['-q','-c']: sys.stdout.buffer.write(b'FAKEZSTD\\n'+sys.stdin.buffer.read())\n"
+                "elif a==['-d','-q','-c']: d=sys.stdin.buffer.read(); sys.exit(1) if not d.startswith(b'FAKEZSTD\\n') else sys.stdout.buffer.write(d[9:])\n"
+                "else: sys.exit(9)\n", encoding="utf-8")
+            (arch_bin / "zstd").chmod(0o755)
+        for nm in ("rclone", "gpg", "gpgconf"): (arch_bin / nm).chmod(0o755)
+
+        rcp = self.tmp / "arch.pub"; rcp.write_text("PUBKEY-RT\n", encoding="utf-8")
+        key = self.tmp / "arch.key"; key.write_text(f"KEY {sha256(rcp)}\n", encoding="utf-8")
+        acfg = self.tmp / "arch-cfg.json"; acfg.write_text(json.dumps({"remote": "r:vps-store-backup-enc", "recipient": str(rcp)}), encoding="utf-8")
+        sess_root = self.tmp / "sessions"; sfile = sess_root / "projects" / "p1" / "s1.jsonl"
+        sfile.parent.mkdir(parents=True); sfile.write_bytes(b'{"s":"roundtrip"}\n'); os.utime(sfile, (1760000000, 1760000000))
+        src_state = self.tmp / "arch-src-state"
+        aenv = {**os.environ, "PATH": f"{arch_bin}:{os.environ['PATH']}", "AR_REMOTE": str(arch_remote), "AP_BACKUP_CONFIG": str(acfg), "AP_ARCHIVE_STATE": str(src_state), "AP_ARCHIVE_ROOTS": str(sess_root), "AP_ARCHIVE_NOW": "2026-12-11T14:00:00Z"}
+        up = subprocess.run(["python3", "-I", "-B", str(REPO / "scripts" / "ap-archive"), "upload", "session-records"], capture_output=True, text=True, env=aenv)
+        self.assertEqual(up.returncode, 0, up.stderr)
+        aid = json.loads(up.stdout)["id"]
+
+        res = self.run_copy(archive_state=src_state)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        new_state = self.tmp / "arch-restored-state"; shutil.copytree(out / "archive-state", new_state); os.chmod(new_state, 0o700)
+        into = self.tmp / "arch-into"; into.mkdir()
+        renv = {**aenv, "AP_ARCHIVE_STATE": str(new_state)}
+        rst = subprocess.run(["python3", "-I", "-B", str(REPO / "scripts" / "ap-archive"), "restore", aid, "--into", str(into), "--key-file", str(key)], capture_output=True, text=True, env=renv)
+        self.assertEqual(rst.returncode, 0, rst.stderr)
+        self.assertEqual((into / str(sfile).lstrip("/")).read_bytes(), b'{"s":"roundtrip"}\n')
 
 if __name__ == "__main__": unittest.main()

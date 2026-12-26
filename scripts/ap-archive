@@ -3530,6 +3530,28 @@ def dir_has_repo(path):
     return False
 
 
+def _config_protected(raw):
+    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word."""
+    for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
+        if not entry:
+            continue
+        key, _, val = entry.partition("\n")
+        low = key.lower()
+        for suf in (".insteadof", ".pushinsteadof"):
+            if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
+                if _has_protected_word(key[4:-len(suf)]) or _has_protected_word(val):
+                    return True
+                break
+        else:
+            if any(low.startswith(pre) and low.endswith(suf) and len(low) > len(pre) + len(suf)
+                   for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
+                                    ("submodule.", ".url"), ("includeif.", ".path"))) \
+                    or low in ("core.worktree", "include.path"):
+                if _has_protected_word(val):
+                    return True
+    return False
+
+
 _REPO_PROT_CACHE = None
 
 
@@ -3562,8 +3584,9 @@ def repo_protected(path):
 
 
 def _repo_protected_uncached(path):
-    """Rule P: True when `path`'s Git repo has a protected common dir (N) or protected local/worktree config word,
-    or on any failure except a confirmed non-repository with no `.git` entry from `path` up to `/`."""
+    """Rule P: True when `path`'s Git repo has a protected common dir (N) or protected location-bearing
+    local/worktree config entry, or on any failure except a confirmed non-repository with no `.git` entry
+    from `path` up to `/`."""
     if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
         return True
     git_env = _git_env()
@@ -3585,7 +3608,7 @@ def _repo_protected_uncached(path):
         if not common or not os.path.isabs(common) or name_protected(common):
             return True
         cfg = git("config", "--list", "--local", "--includes", "-z")
-        if cfg.returncode != 0 or _has_protected_word(cfg.stdout.decode("utf-8", "surrogateescape")):
+        if cfg.returncode != 0 or _config_protected(cfg.stdout):
             return True
         wt_flag = git("config", "--local", "--includes", "--type=bool", "--get", "extensions.worktreeConfig")
         if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
@@ -3610,7 +3633,7 @@ def _repo_protected_uncached(path):
         except OSError:
             return True
         wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
-        if wt_cfg.returncode != 0 or _has_protected_word(wt_cfg.stdout.decode("utf-8", "surrogateescape")):
+        if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
             return True
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
@@ -3692,14 +3715,25 @@ def _judge_session(rows, key=None):
         jsonl_paths = _session_disk_jsonls(key, rows)
         if jsonl_paths is None:
             return None
+        manifest_jsonls = {r["path"] for r in rows if r["path"].endswith(".jsonl")}
+        own_jsonl = key + ".jsonl" if key is not None else None
         seen_cwds, stamps = set(), {}
         for rpath in jsonl_paths:
+            can_skip = rpath in manifest_jsonls and rpath != own_jsonl
             got = walk_parent(rpath)
+            if got == "absent":
+                if can_skip:
+                    continue
+                return None
             if isinstance(got, str):
                 return None
             pfd, name = got
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
+            except FileNotFoundError:
+                if can_skip:
+                    continue
+                return None
             except OSError:
                 return None
             finally:
@@ -5320,105 +5354,69 @@ def do_prune_rebuildable(rid, opts):
                 continue
             pfd, orig_name = got
             try:
-                qstate, qname_found, qinfo = _quarantine_state(pfd, dkey, rs)
+                qstate, qname_found, _ = _quarantine_state(pfd, dkey, rs)
                 if qstate == "uncertain":
                     for r in rs:
                         counts["kept_changed"] += 1
                     continue
                 if qstate == "found":
-                    qkey, present = qinfo
-                    abs_dir, abs_qdir = "/" + dkey, "/" + qkey
-                    parent_dir = "/" + os.path.dirname(dkey.rstrip("/")) if "/" in dkey.rstrip("/") else "/"
-                    present_orig = {r["path"] for r, _ in present}
                     try:
-                        prot = (name_protected(abs_dir) or any(name_protected(r["path"]) for r in rs)
-                                or dir_has_repo(abs_qdir) or repo_protected(parent_dir))
-                    except Exception:
-                        prot = True
-                    if prot:
-                        for r in rs:
-                            absent = r["path"] not in present_orig and file_absent(r)
-                            counts["already_absent" if absent else "kept_protected"] += 1
-                        continue
-                    root_abs = "/" + root_rel if root_rel else "/"
-                    top_name = os.path.relpath(abs_dir, root_abs).split("/", 1)[0]
-                    if (dir_conflicts(abs_dir, exclusions["excluded_dirs"])
-                            or effect_matches(top_name, os.path.join(root_abs, top_name), exclusions["effects"])
-                            or any(abs_dir in eff for eff in exclusions["effects"])
-                            or any(c == abs_qdir or c.startswith(abs_qdir + "/") for c in cwds)):
-                        for r in rs:
-                            absent = r["path"] not in present_orig and file_absent(r)
-                            counts["already_absent" if absent else "kept_with_session"] += 1
-                        continue
-                    qseen = [(r, probe(qrow, held)) for r, qrow in present]
-                    if any(s in ("changed", "open") for _, s in qseen):
-                        smap = {r["path"]: s for r, s in qseen}
-                        for r in rs:
-                            if r["path"] in smap:
-                                counts[{"absent": "already_absent", "changed": "kept_changed",
-                                        "open": "kept_open", "same": "kept_with_session"}[smap[r["path"]]]] += 1
-                            else:
-                                counts["already_absent" if file_absent(r) else "kept_with_session"] += 1
-                        continue
-                    same_paths = {r["path"] for r, s in qseen if s == "same"}
-                    for r in rs:
-                        if r["path"] in same_paths:
-                            todo_rows.append(r)
-                        else:
-                            counts["already_absent"] += 1
-                    qname = qname_found
-                else:
-                    try:
-                        dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        for r in rs:
-                            if file_absent(r):
-                                counts["already_absent"] += 1
-                            else:
-                                counts["kept_changed"] += 1
-                        continue
-                    if not stat.S_ISDIR(dst.st_mode):
+                        _rename_noreplace_at(pfd, qname_found, orig_name)
+                    except OSError:
                         for r in rs:
                             counts["kept_changed"] += 1
                         continue
-                    abs_dir = "/" + dkey
-                    try:
-                        prot = (name_protected(abs_dir) or any(name_protected(r["path"]) for r in rs)
-                                or dir_has_repo(abs_dir) or not git_dir_ignored_or_outside(abs_dir))
-                    except Exception:
-                        prot = True
-                    if prot:
-                        for r in rs:
-                            counts["already_absent" if file_absent(r) else "kept_protected"] += 1
-                        continue
-                    if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
-                        for r in rs:
-                            if file_absent(r):
-                                counts["already_absent"] += 1
-                            else:
-                                counts["kept_with_session"] += 1
-                        continue
-                    seen = [(r, probe(r, held)) for r in rs]
-                    if any(s in ("changed", "open") for _, s in seen):
-                        for _, s in seen:
-                            counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
-                                    "same": "kept_with_session"}[s]] += 1
-                        continue
-                    for r, s in seen:
-                        if s == "absent":
+                try:
+                    dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    for r in rs:
+                        if file_absent(r):
                             counts["already_absent"] += 1
                         else:
-                            todo_rows.append(r)
-                    # O(1) same-filesystem atomic rename inside build.lock using no-follow dir_fd; unlink happens outside.
-                    qname = _quarantine_name(pfd, seq)
-                    try:
-                        _rename_noreplace_at(pfd, orig_name, qname)
-                    except OSError:
-                        qname = None
-                        if effect_occurred:
-                            counts["kept_changed"] += len(todo_rows)
-                            continue
-                        raise fail("delete_failed", rec)
+                            counts["kept_changed"] += 1
+                    continue
+                if not stat.S_ISDIR(dst.st_mode):
+                    for r in rs:
+                        counts["kept_changed"] += 1
+                    continue
+                abs_dir = "/" + dkey
+                try:
+                    prot = (name_protected(abs_dir)
+                            or dir_has_repo(abs_dir) or not git_dir_ignored_or_outside(abs_dir))
+                except Exception:
+                    prot = True
+                if prot:
+                    for r in rs:
+                        counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+                    continue
+                if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
+                    for r in rs:
+                        if file_absent(r):
+                            counts["already_absent"] += 1
+                        else:
+                            counts["kept_with_session"] += 1
+                    continue
+                seen = [(r, probe(r, held)) for r in rs]
+                if any(s in ("changed", "open") for _, s in seen):
+                    for _, s in seen:
+                        counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
+                                "same": "kept_with_session"}[s]] += 1
+                    continue
+                for r, s in seen:
+                    if s == "absent":
+                        counts["already_absent"] += 1
+                    else:
+                        todo_rows.append(r)
+                # O(1) same-filesystem atomic rename inside build.lock using no-follow dir_fd; unlink happens outside.
+                qname = _quarantine_name(pfd, seq)
+                try:
+                    _rename_noreplace_at(pfd, orig_name, qname)
+                except OSError:
+                    qname = None
+                    if effect_occurred:
+                        counts["kept_changed"] += len(todo_rows)
+                        continue
+                    raise fail("delete_failed", rec)
             finally:
                 os.close(pfd)
         finally:

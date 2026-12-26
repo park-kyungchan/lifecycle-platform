@@ -452,8 +452,8 @@ pub(crate) fn now_seconds() -> u64 {
 fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
     use crate::usage::Command::*;
     match command {
-        Describe | Get | Search | Around | Aggregate | Log | ActionValidate | ActionApply
-        | ActionBatch | Scenario => true,
+        Describe | Get | Search | Around | Aggregate | Log | Read | ActionValidate
+        | ActionApply | ActionBatch | Scenario => true,
         ActionList | Fn => cli.command.len() < 3,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
         SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | BackupRetireStaleV2
@@ -498,24 +498,24 @@ fn check_no_body(mut stdin: impl Read, mut ready: impl FnMut() -> bool) -> Resul
     Ok(())
 }
 
-/// Read at most `MAX_REQUEST + 1` bytes; a longer request is refused.
-fn read_request(stdin: impl Read) -> Result<Vec<u8>, Refusal> {
+/// Read at most `max + 1` bytes; a longer request is refused.
+fn read_request_limit(stdin: impl Read, max: usize) -> Result<Vec<u8>, Refusal> {
     let mut bytes = Vec::new();
     stdin
-        .take(MAX_REQUEST as u64 + 1)
+        .take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| {
             Refusal::input(
                 "invalid_request",
                 "",
-                "readable JSON request of at most 65536 bytes",
+                &format!("readable JSON request of at most {max} bytes"),
             )
         })?;
-    if bytes.len() > MAX_REQUEST {
+    if bytes.len() > max {
         return Err(Refusal::input(
             "invalid_request",
             "",
-            "readable JSON request of at most 65536 bytes",
+            &format!("readable JSON request of at most {max} bytes"),
         ));
     }
     // Let typed parsing report the first required field for an empty request;
@@ -524,6 +524,11 @@ fn read_request(stdin: impl Read) -> Result<Vec<u8>, Refusal> {
         bytes = b"{}".to_vec();
     }
     Ok(bytes)
+}
+
+/// Read at most `MAX_REQUEST + 1` bytes; a longer request is refused.
+fn read_request(stdin: impl Read) -> Result<Vec<u8>, Refusal> {
+    read_request_limit(stdin, MAX_REQUEST)
 }
 
 /// Run an operation that takes a JSON request on the store directory in `ctx.store`.
@@ -753,6 +758,10 @@ fn dispatch_command(
         Aggregate => Op::Aggregate,
         Log => Op::Log,
         Describe => Op::Describe,
+        Read => {
+            let bytes = read_request_limit(stdin, crate::read_list::MAX_READ_LIST_BYTES)?;
+            return crate::read_list::read_list(ctx, &bytes, dir);
+        }
         Render => return render_command(cli, stdin, ctx, dir),
         Backup => return crate::sql::backup_with_options(ctx, dir, cli.no_prune),
         // Dedicated 4-phase `ont backup retire-stale-v2` subcommand.

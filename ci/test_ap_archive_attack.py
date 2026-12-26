@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Attack tests for session-record and rule-P protections in scripts/ap-archive.
-Each test fails against the current scripts/ap-archive because of one distinct break.
+Each test guards against one distinct break in scripts/ap-archive.
 No network, no real roots, scratch dirs only."""
 import importlib.machinery
 import importlib.util
@@ -197,6 +197,69 @@ class AttackTest(unittest.TestCase):
         rc, rec, err = self.e.prune_record(rid, extra_env={"LC_ALL": "fr_FR.UTF-8", "LANG": "fr_FR.UTF-8"})
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(j), f"plain dir wrongly kept under non-English locale: {rec}")
+
+    # 10. A prune cut after a nested .jsonl was deleted is finished by the next run;
+    #     missing <key>.jsonl keeps remaining files; all-absent session counts already_absent.
+    def test_cut_prune_after_nested_jsonl_deleted_finishes(self):
+        cwd = self.neutral_cwd()
+        j1 = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                 extra_files={"subagents/nested.jsonl": json.dumps({"cwd": cwd}) + "\n",
+                                              "subagents/other.txt": "x\n"})
+        j2 = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}],
+                                 extra_files={"subagents/keep.txt": "k\n"})
+        j3 = self.e.make_session("-root-workspace-neutral", "s3", [{"cwd": cwd}],
+                                 extra_files={"subagents/gone.jsonl": json.dumps({"cwd": cwd}) + "\n"})
+        rid = self.e.upload_and_verify("session-records")
+        s1_nested = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                                 "s1", "subagents", "nested.jsonl")
+        s1_other = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                                "s1", "subagents", "other.txt")
+        s2_keep = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                               "s2", "subagents", "keep.txt")
+        s3_gone = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                               "s3", "subagents", "gone.jsonl")
+        os.unlink(s1_nested)
+        os.unlink(j2)
+        os.unlink(s3_gone)
+        os.unlink(j3)
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(j1))
+        self.assertFalse(os.path.exists(s1_other))
+        self.assertTrue(os.path.exists(s2_keep))
+        self.assertEqual(rec.get("deleted"), 2, rec)
+        self.assertEqual(rec.get("already_absent"), 4, rec)
+        self.assertEqual(rec.get("kept_protected"), 1, rec)
+
+    # 11. repo_protected judges only location-bearing config entries (remote/submodule URLs, insteadof/pushinsteadof
+    #     with base, core.worktree, include/includeif paths), not branch or remote names.
+    def test_repo_protected_branch_name_vs_locations(self):
+        r_branch = self.e.init_repo(os.path.join(self.e.tmp, "neutral-br"))
+        self.e.git(["remote", "add", "origin", "https://example.com/clean.git"], cwd=r_branch)
+        self.e.git(["checkout", "-b", "gang-a/academy-database"], cwd=r_branch)
+        self.e.git(["config", "branch.gang-a/academy-database.remote", "origin"], cwd=r_branch)
+        self.e.git(["config", "branch.gang-a/academy-database.merge", "refs/heads/gang-a/academy-database"], cwd=r_branch)
+
+        r_remote = self.e.init_repo(os.path.join(self.e.tmp, "neutral-rem"))
+        self.e.git(["remote", "add", "origin", "https://example.com/academy-repo.git"], cwd=r_remote)
+
+        r_instead = self.e.init_repo(os.path.join(self.e.tmp, "neutral-inst"))
+        self.e.git(["config", "url.https://example.com/phone/.insteadOf", "short:"], cwd=r_instead)
+
+        r_push_instead = self.e.init_repo(os.path.join(self.e.tmp, "neutral-pinst"))
+        self.e.git(["config", "url.https://example.com/clean/.pushInsteadOf", "edu:"], cwd=r_push_instead)
+
+        j_br = self.e.make_session("-root-workspace-neutral", "s-br", [{"cwd": r_branch}])
+        j_rem = self.e.make_session("-root-workspace-neutral", "s-rem", [{"cwd": r_remote}])
+        j_inst = self.e.make_session("-root-workspace-neutral", "s-inst", [{"cwd": r_instead}])
+        j_pinst = self.e.make_session("-root-workspace-neutral", "s-pinst", [{"cwd": r_push_instead}])
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(j_br), f"branch name wrongly protected neutral repo: {rec}")
+        self.assertTrue(os.path.exists(j_rem), f"remote url failed to protect repo: {rec}")
+        self.assertTrue(os.path.exists(j_inst), f"insteadOf base failed to protect repo: {rec}")
+        self.assertTrue(os.path.exists(j_pinst), f"pushInsteadOf value failed to protect repo: {rec}")
 
 
 if __name__ == "__main__":

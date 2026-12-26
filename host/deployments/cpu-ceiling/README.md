@@ -24,7 +24,13 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 - `user-0.slice` 80 % (root's logins and the Lead's sessions) + `lanes.slice` 55 % (the workers a Lead starts) +
   `agents.slice` 25 % (the timers and the stages of `ap run`) = 160 %. That leaves 20 % for `system.slice`, whose mean
   use was 11 % over the 13 hours before 2026-12-24T17:00Z (5,600 of 49,800 seconds), so that the usual sum stays under
-  180 %. Why: the host's provider throttles the host when its processors stay busy (steal was 16 % that day).
+  180 %. Why: the host's provider throttles the host when its processors stay busy (steal was 16 % that day). On
+  2026-12-26 at 06:02Z the two shares were swapped to `agents.slice` 55 % and `lanes.slice` 25 % (merged as #1142)
+  because `agents.slice` was throttled in 70 % of its periods (`nr_throttled` 674,990 of `nr_periods` 967,093, read
+  2026-12-26T05:12Z) while `lanes.slice` was almost unused. That left no idle processor on the host and was taken back
+  on the host at 06:05:17Z: over 30 s `user.slice` used 72 % of one CPU, `system.slice` 66 %, `agents.slice` 54 %, and
+  host idle was 0 %; after the way back idle was 14 %. The share that `lanes.slice` does not use is the reserve that
+  keeps the host under the owner's limit.
 - `system.slice` keeps 100 %: PostgreSQL (`ap-pg`) and `ssh.service` run there and are not to wait for the others.
   The three ceilings and that one add to 260 %, so the sum is a budget and not a bound: a database trial in
   `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
@@ -34,11 +40,14 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   runs from 15Z to 21Z, midnight to six in Korea. Its weight gives way to every other slice. `user-0.slice`,
   `lanes.slice`, `agents.slice` and the usual use of `system.slice` stay at 180 per cent; the sum with `night.slice`
   (310 % with `system.slice` at 100 %) is over that and is kept down by the hour, not by the numbers.
-- In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
-  `ap-measure-sessions.service`, `ap-restore-drill.service`, `ap-restore-drill-academy.service`,
-  `ap-load-series.service`, `ap-pg-dump-hot.service`, and transient stage units placed under the policy's `work.slice`.
-- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
-  (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
+- In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-bypass-audit.service`, `ap-credit-feed.service`,
+  `ap-deliver.service`, `ap-load-series.service`, `ap-measure-sessions.service`, `ap-merge.service`,
+  `ap-merge@.service`, `ap-pc-memory.service`, `ap-pg-dump-hot.service`, `ap-pupil-terms.service`,
+  `ap-restore-drill.service`, `ap-restore-drill-academy.service`, `ont-backup.service`, `ont-backup-academy.service`,
+  and transient stage units placed under the policy's `work.slice`.
+- In `system.slice`, under its 100 % (no `Slice=` in `deploy/`): `ap-pg.service` (PostgreSQL),
+  `ap-dashboard-feed.service`, `ap-door.service`, `ap-quota-feed.service`, `ap-record-triage.service`,
+  `ap-watch-settings.service`, `ap-watch.service` (`deploy/ap-watch.service:13`: no `Slice=`), and `ont-serve.service`.
 - `quota.ceiling` 25 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
   turn of `ap quota` (with `ap-quota.service` and `ap-quota.timer`) is retired, so these drop-ins are the only
   setting of both slices' `CPUQuota`.
