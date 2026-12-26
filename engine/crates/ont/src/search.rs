@@ -956,18 +956,6 @@ impl Page<'_, '_> {
                         if item.coverage == ont_core::Coverage::Partial {
                             basis.partial += 1;
                         }
-                        let nulls = if null_rule {
-                            null_properties(ty, &item.fields)
-                        } else {
-                            BTreeSet::new()
-                        };
-                        let used_resolved = self.used.iter().all(|p| {
-                            matches!(item.fields.get(p), Some(Knowledge::Value(_)))
-                                || nulls.contains(p)
-                        });
-                        if !used_resolved {
-                            basis.used_unresolved = true;
-                        }
                         continue;
                     }
                     let fetched = fetched.get_mut(i).and_then(Option::take);
@@ -1034,14 +1022,17 @@ impl Page<'_, '_> {
                     } else {
                         BTreeSet::new()
                     };
-                    let used_resolved = self.used.iter().all(|p| {
-                        matches!(obs.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p)
-                    });
-                    if !used_resolved {
-                        basis.used_unresolved = true;
-                    }
                     let verdict =
                         eval_with_key(filter, &obs.fields, &nulls, Some(&head.id.native_key));
+                    if verdict != Tri::False {
+                        let used_resolved = self.used.iter().all(|p| {
+                            matches!(obs.fields.get(p), Some(Knowledge::Value(_)))
+                                || nulls.contains(p)
+                        });
+                        if !used_resolved {
+                            basis.used_unresolved = true;
+                        }
+                    }
                     match verdict {
                         Tri::False => {}
                         Tri::Unknown => basis.unresolved_excluded += 1,
@@ -1183,16 +1174,18 @@ impl Page<'_, '_> {
                 } else {
                     BTreeSet::new()
                 };
-                let used_resolved = self.used.iter().all(|p| {
-                    matches!(obs.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p)
-                });
-                if !used_resolved {
-                    basis.used_unresolved = true;
-                }
                 let verdict = match self.filter {
                     None => Tri::True,
                     Some(f) => eval_with_key(f, &obs.fields, &nulls, Some(&head.id.native_key)),
                 };
+                if verdict != Tri::False {
+                    let used_resolved = self.used.iter().all(|p| {
+                        matches!(obs.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p)
+                    });
+                    if !used_resolved {
+                        basis.used_unresolved = true;
+                    }
+                }
                 match verdict {
                     Tri::False => {}
                     Tri::Unknown => basis.unresolved_excluded += 1,

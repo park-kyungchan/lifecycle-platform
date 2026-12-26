@@ -3175,15 +3175,29 @@ mod tests {
         }
         fn scan_heads(
             &self,
-            _object_type: &str,
-            _after_key: Option<&str>,
-            _limit: usize,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
         ) -> Result<Vec<ont_sql::HeadAccess>, ont_sql::Refusal> {
             assert!(
                 !self.forbid_scans,
                 "scan_heads must not be called on $key fast-path"
             );
-            Ok(Vec::new())
+            Ok(self
+                .rows
+                .iter()
+                .filter(|(h, _)| {
+                    h.object_type == object_type
+                        && !h.retracted
+                        && after_key.is_none_or(|a| h.key.as_str() > a)
+                })
+                .take(limit)
+                .map(|(h, _)| ont_sql::HeadAccess {
+                    key: h.key.clone(),
+                    scope: h.scope.clone(),
+                    retracted: h.retracted,
+                })
+                .collect())
         }
         fn live_keys(
             &self,
@@ -3796,5 +3810,186 @@ mod tests {
             .collect();
         assert_eq!(got, ["k1", "k3"]);
         assert_eq!(result["basis"]["qualified"], json!(true));
+    }
+
+    #[test]
+    fn false_verdict_does_not_set_used_unresolved_pushed_and_unpushed() {
+        // spec: specs/ont/read-sql.md#R11
+        // spec: specs/ont/read-sql.md#R46
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let pin = set.pin("work").unwrap().clone();
+        let ref_id = |nk: &str| {
+            json!({
+                "object_type": "intent",
+                "namespace": {"instance": "test", "account": "root"},
+                "native_key": nk
+            })
+        };
+        let base_rows = vec![
+            spy_row(
+                1,
+                "r1_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Value(json!("subject"))),
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                ]),
+            ),
+            spy_row(
+                2,
+                "r2_aside_missing",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Value(json!("aside"))),
+                    ("intent".into(), Knowledge::Missing),
+                ]),
+            ),
+        ];
+        let run_both = |rows: &[(_, _)], filter: Filter, expect_pushdown: bool| -> Value {
+            let ctx = Context::new(PathBuf::new(), 1000);
+            let principal = crate::principal::Principal::bind(&set).unwrap();
+            let req = SearchRequest {
+                op: None,
+                object_type: "request".into(),
+                filter: Some(filter),
+                limit: Some(50),
+                continuation: None,
+            };
+            let unpushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: false,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let pushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let unpushed_rd = SqlRead {
+                set: &set,
+                source: Some((&unpushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let pushed_rd = SqlRead {
+                set: &set,
+                source: Some((&pushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let Answer::Enveloped { result: rl, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &unpushed_rd, &principal).unwrap()
+            else {
+                panic!("expected enveloped answer");
+            };
+            let Answer::Enveloped { result: rp, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap()
+            else {
+                panic!("expected enveloped answer");
+            };
+            assert_eq!(rp, rl, "pushed vs unpushed mismatch for {:?}", req.filter);
+            assert_eq!(
+                pushed_spy
+                    .seen_pushdowns
+                    .borrow()
+                    .first()
+                    .is_some_and(Option::is_some),
+                expect_pushdown,
+                "pushdown eligibility mismatch for {:?}",
+                req.filter
+            );
+            rp
+        };
+        let keys = |r: &Value| -> Vec<String> {
+            r["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["id"]["native_key"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Pushed conjunction false by `status` on r2_aside_missing: qualified true.
+        let conj = Filter::All(vec![
+            Filter::Eq("status".into(), json!("subject")),
+            Filter::Eq("intent".into(), ref_id("int-1")),
+        ]);
+        let r = run_both(&base_rows, conj.clone(), true);
+        assert_eq!(keys(&r), ["r1_match"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(true), "{r}");
+
+        // `any` form: True OR Unknown = True (qualified false, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::Any(vec![
+                Filter::Eq("status".into(), json!("aside")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ]),
+            false,
+        );
+        assert_eq!(keys(&r), ["r1_match", "r2_aside_missing"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+
+        // `none` form: NOT (True OR Unknown) = False (qualified true, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::NoneOf(vec![Filter::Any(vec![
+                Filter::Eq("status".into(), json!("aside")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ])]),
+            false,
+        );
+        assert_eq!(keys(&r), Vec::<String>::new(), "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(true), "{r}");
+
+        // `none` form: NOT (False AND Unknown) = True (qualified false, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::NoneOf(vec![Filter::All(vec![
+                Filter::Eq("status".into(), json!("subject")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ])]),
+            false,
+        );
+        assert_eq!(keys(&r), ["r2_aside_missing"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+
+        // Same filter with a head where `status` matches and `intent` is missing:
+        // qualified false, unresolved_excluded 1.
+        let mut with_match = base_rows;
+        with_match.push(spy_row(
+            3,
+            "r3_subject_missing",
+            "public",
+            Coverage::Complete,
+            5000,
+            pin,
+            false,
+            BTreeMap::from([
+                ("status".into(), Knowledge::Value(json!("subject"))),
+                ("intent".into(), Knowledge::Missing),
+            ]),
+        ));
+        let r = run_both(&with_match, conj, true);
+        assert_eq!(keys(&r), ["r1_match"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(1), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
     }
 }

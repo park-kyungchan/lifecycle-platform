@@ -77,7 +77,7 @@ impl Seen {
     }
 }
 /// One call bound to 30 seconds; a `store_busy` answer is called again, at most five more times.
-fn call(
+pub(crate) fn call(
     s: &mut impl System,
     store: Option<&str>,
     command: &[&str],
@@ -86,7 +86,7 @@ fn call(
     call_in(s, store, command, body, (RETRIES, 30_000))
 }
 /// One call with its own `(retries, milliseconds)`: the stage runner makes one attempt of 15 seconds.
-fn call_in(
+pub(crate) fn call_in(
     s: &mut impl System,
     store: Option<&str>,
     command: &[&str],
@@ -175,7 +175,7 @@ fn call_store(
     crate::door::call_service(std::path::Path::new(&sock), &req, ms)
 }
 /// One call whose answer is `ok`, with or without a `result` object (`render` has none).
-fn answer_in(
+pub(crate) fn answer_in(
     s: &mut impl System,
     store: Option<&str>,
     command: &[&str],
@@ -882,7 +882,7 @@ pub fn head_now(
     parse_head_now(kind, key, &v).map(Some)
 }
 /// The fields as one object, each the value or null.
-fn values(fields: &Map<String, Value>) -> Value {
+pub(crate) fn values(fields: &Map<String, Value>) -> Value {
     let value = |v: &Value| match v["kind"] == "value" {
         true => v["value"].clone(),
         false => Value::Null,
@@ -992,7 +992,7 @@ pub fn search_bulk_timed(
 }
 /// Whether a page that failed with `f` is asked again with half its limit: on `output_too_large` (`host::ANSWER_LIMIT`),
 /// and with `late` also on `timeout` (the call's time bound).
-fn halves(f: &Failure, late: bool) -> bool {
+pub(crate) fn halves(f: &Failure, late: bool) -> bool {
     f.code == "process_failed"
         && (f.detail["cause"] == "output_too_large" || (late && f.detail["cause"] == "timeout"))
 }

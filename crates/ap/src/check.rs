@@ -3344,6 +3344,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
 
 const STAGE_LOCK: &str = "lock";
 const STAGE_SWEEP_AGE: Duration = Duration::from_secs(6 * 3600);
+const STAGE_UNLOCKED_SWEEP_AGE: Duration = Duration::from_secs(25 * 3600);
 const STAGE_SWEEP_LIMIT: usize = 50;
 
 /// Removes the staging directory of one call's payload, holding its `lock` descriptor while alive.
@@ -3372,7 +3373,7 @@ fn lock_stage(dir: &Path) -> std::io::Result<File> {
 }
 
 /// Creates a mode-0700 staging directory and holds an exclusive close-on-exec `flock` on its `lock` file (R51).
-fn create_locked_stage(dir: PathBuf) -> std::io::Result<Stage> {
+pub(crate) fn create_locked_stage(dir: PathBuf) -> std::io::Result<Stage> {
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     match lock_stage(&dir) {
         Ok(lock) => Ok(Stage(dir, Some(lock))),
@@ -3404,11 +3405,26 @@ fn is_pid_seq(s: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageKind {
+    Check,
+    Run,
+}
+
+fn stage_dir_kind(name: &OsStr) -> Option<StageKind> {
+    let s = name.to_str()?;
+    if let Some(rest) = s.strip_prefix("ap-check.") {
+        (is_lower_uuid(rest) || is_pid_seq(rest)).then_some(StageKind::Check)
+    } else if let Some(rest) = s.strip_prefix("ap-stage.") {
+        is_lower_uuid(rest).then_some(StageKind::Run)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 fn is_stage_dir_name(name: &OsStr) -> bool {
-    let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("ap-check.")) else {
-        return false;
-    };
-    is_lower_uuid(rest) || is_pid_seq(rest)
+    stage_dir_kind(name).is_some()
 }
 
 /// Checks whether `<path>/lock` is absent (`Some(None)`) or can be exclusively flocked without
@@ -3433,9 +3449,10 @@ fn try_lock_existing_stage(path: &Path) -> Option<Option<File>> {
     }
 }
 
-/// Removes left `ap-check.<uuid>` and `ap-check.<pid>.<n>` staging directories older than 6 hours,
-/// owned by the effective user, not links, and unlocked or without a `lock` file (R51).
-fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
+/// Removes left `ap-check.<uuid>`, `ap-check.<pid>.<n>`, and `ap-stage.<uuid>` staging
+/// directories older than 6 hours (25 hours for `ap-stage.<uuid>` without a `lock` file), owned by
+/// the effective user, not links, and unlocked or without a `lock` file (R51).
+pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(temp) else {
         return;
@@ -3450,9 +3467,9 @@ fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         let Ok(entry) = entry else {
             continue;
         };
-        if !is_stage_dir_name(&entry.file_name()) {
+        let Some(kind) = stage_dir_kind(&entry.file_name()) else {
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -3469,9 +3486,13 @@ fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         if age <= STAGE_SWEEP_AGE {
             continue;
         }
-        let Some(_lock) = try_lock_existing_stage(&path) else {
+        let Some(lock) = try_lock_existing_stage(&path) else {
             continue;
         };
+        if kind == StageKind::Run && lock.is_none() && age <= STAGE_UNLOCKED_SWEEP_AGE {
+            continue;
+        }
+        let _lock = lock;
         if fs::remove_dir_all(&path).is_ok() {
             swept += 1;
         }
@@ -9837,6 +9858,136 @@ exec /usr/bin/git "$@"
         sweep_left_stages(&ctx, &dir);
         assert!(err_buf.lock().unwrap().is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_sweep_handles_ap_stage_dirs() {
+        use rustix::fs::{AtFlags, CWD, FlockOperation, Timespec, Timestamps, flock, utimensat};
+
+        assert!(is_stage_dir_name(OsStr::new(
+            "ap-stage.01234567-89ab-cdef-0123-456789abcdef"
+        )));
+        for bad in [
+            "ap-stage.123.0",
+            "ap-stage.notes",
+            "ap-stage.01234567-89AB-cdef-0123-456789abcdef",
+            "ap-stage-01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert!(!is_stage_dir_name(OsStr::new(bad)), "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-sweep-stage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("symlink-target");
+        fs::create_dir(&target).unwrap();
+        let target_file = target.join("keep.txt");
+        fs::write(&target_file, "keep\n").unwrap();
+
+        let h7 = SystemTime::now() - Duration::from_secs(7 * 3600);
+        let h26 = SystemTime::now() - Duration::from_secs(26 * 3600);
+        let set_mtime = |path: &Path, at: SystemTime| {
+            File::open(path).unwrap().set_modified(at).unwrap();
+        };
+
+        // Free lock, 7h: removed.
+        let free_7h = dir.join("ap-stage.11111111-1111-1111-1111-111111111111");
+        fs::create_dir(&free_7h).unwrap();
+        fs::write(free_7h.join(STAGE_LOCK), "").unwrap();
+        set_mtime(&free_7h, h7);
+
+        // Held lock, 26h: kept.
+        let held_26h = dir.join("ap-stage.22222222-2222-2222-2222-222222222222");
+        fs::create_dir(&held_26h).unwrap();
+        let held = File::create(held_26h.join(STAGE_LOCK)).unwrap();
+        flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+        set_mtime(&held_26h, h26);
+
+        // No lock, 7h: kept (older ap call may live up to 24h).
+        let unlocked_7h = dir.join("ap-stage.33333333-3333-3333-3333-333333333333");
+        fs::create_dir(&unlocked_7h).unwrap();
+        set_mtime(&unlocked_7h, h7);
+
+        // No lock, 26h: removed.
+        let unlocked_26h = dir.join("ap-stage.44444444-4444-4444-4444-444444444444");
+        fs::create_dir(&unlocked_26h).unwrap();
+        set_mtime(&unlocked_26h, h26);
+
+        // Symlink, 26h: link and target kept.
+        set_mtime(&target, h26);
+        let link = dir.join("ap-stage.55555555-5555-5555-5555-555555555555");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let d = h26.duration_since(UNIX_EPOCH).unwrap();
+        let ts = Timespec {
+            tv_sec: i64::try_from(d.as_secs()).unwrap(),
+            tv_nsec: d.subsec_nanos().into(),
+        };
+        utimensat(
+            CWD,
+            &link,
+            &Timestamps {
+                last_access: ts,
+                last_modification: ts,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+
+        // Foreign names, 26h: kept.
+        let foreign_notes = dir.join("ap-stage.notes");
+        fs::create_dir(&foreign_notes).unwrap();
+        set_mtime(&foreign_notes, h26);
+        let foreign_pid = dir.join("ap-stage.123.0");
+        fs::create_dir(&foreign_pid).unwrap();
+        set_mtime(&foreign_pid, h26);
+
+        // ap-check without lock, 7h: still removed under present rule.
+        let check_7h = dir.join("ap-check.66666666-6666-6666-6666-666666666666");
+        fs::create_dir(&check_7h).unwrap();
+        set_mtime(&check_7h, h7);
+
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Io for Capture {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+        let ctx = Ctx::of(Arc::new(vec![]), Arc::new(Capture(err_buf.clone())));
+        sweep_left_stages(&ctx, &dir);
+
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 3 left staging directories\n");
+        assert!(!free_7h.exists(), "free locked ap-stage 7h must be swept");
+        assert!(held_26h.exists(), "held locked ap-stage 26h must stay");
+        assert!(unlocked_7h.exists(), "unlocked ap-stage 7h must stay");
+        assert!(
+            !unlocked_26h.exists(),
+            "unlocked ap-stage 26h must be swept"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must stay"
+        );
+        assert!(target_file.exists(), "symlink target must stay");
+        assert!(foreign_notes.exists(), "ap-stage.notes must stay");
+        assert!(foreign_pid.exists(), "ap-stage.123.0 must stay");
+        assert!(
+            !check_7h.exists(),
+            "unlocked ap-check 7h must still be swept"
+        );
+
+        drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 
