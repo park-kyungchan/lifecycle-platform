@@ -200,6 +200,8 @@ if cmd == "lead-review":
             "closed_at": "2026-12-26T16:01:00Z",
         })
         st_path.write_text(json.dumps(S), encoding="utf-8")
+        if S.get("review_stderr"):
+            print(S["review_stderr"], file=sys.stderr, end="" if S["review_stderr"].endswith("\n") else "\n")
         if sf:
             Path(sf).write_text(json.dumps({"verdict": "repair"}), encoding="utf-8")
         sys.exit(1)
@@ -207,8 +209,8 @@ if cmd == "lead-review":
         code = S.get("review_code", "no_room")
         detail = S.get("review_detail", "quota exhausted")
         if sf:
-            Path(sf).write_text(json.dumps({"code": code, "detail": detail}), encoding="utf-8")
-        print(f"{code}: {detail}", file=sys.stderr)
+            Path(sf).write_text(json.dumps({"detail": detail} if code == "" else {"code": code, "detail": detail}), encoding="utf-8")
+        print(detail if code == "" else f"{code}: {detail}", file=sys.stderr)
         sys.exit(2)
     sys.exit(2)
 """
@@ -814,6 +816,254 @@ class RoadTest(unittest.TestCase):
         self.assertEqual(p3.returncode, 1, p3.stdout)
         self.assertEqual((o3["end"], o3["at_step"], o3["code"]), ("stopped", "merge", "conflict"))
         self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 1)
+
+    def _run_with_merge_req_timeout(self, extra=()):
+        harness = (
+            "import importlib.machinery, importlib.util, subprocess, sys\n"
+            f"loader = importlib.machinery.SourceFileLoader('road_mod', {str(ROAD)!r})\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "orig_run = subprocess.run\n"
+            "def patched(argv, *a, **kw):\n"
+            "    if list(argv)[:3] == ['ap', 'merge', 'request']:\n"
+            "        raise subprocess.TimeoutExpired(argv, kw.get('timeout', 60))\n"
+            "    return orig_run(argv, *a, **kw)\n"
+            "subprocess.run = patched\n"
+            "mod.subprocess.run = patched\n"
+            "mod.main()\n"
+        )
+        argv = [
+            sys.executable, "-I", "-B", "-c", harness,
+            "42",
+            "--repo", OWNER_REPO,
+            "--intent", "i-road",
+            "--goal-file", str(self.goal),
+            "--author-model", "gemini-helium-high",
+            "--session", "sess-1",
+            "--agent", "lead-1",
+            "--dir", str(self.dir),
+            *extra,
+        ]
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "FAKE_STATE": str(self.state),
+            "FAKE_LOG": str(self.log),
+            "ROAD_WAIT_SCALE": "0",
+            "ROAD_LAST_JSON": str(self.last_json),
+            "ROAD_LEAD_REVIEW": str(self.bin / "lead-review"),
+        }
+        p = subprocess.run(argv, cwd=self.dir, env=env, text=True, capture_output=True, timeout=20)
+        return p, (json.loads(p.stdout) if p.stdout.strip() else None)
+
+    # spec: specs/ap/road.md#R3
+    def test_25_weakened_gate_repair_and_gate_word(self):
+        rep_w = self.dir / "rep_weak.md"
+        rep_w.write_text(
+            f"Verdict: repair\n{HEAD}\n\n## Weakened gate files\n- ci/gate-files.json:1: gate weakened: ci/check.py (see Gate answer below)\n",
+            encoding="utf-8",
+        )
+        self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "repair", "report": str(rep_w), "closed_at": "2026-12-26T16:01:00Z"}]
+        self._save()
+
+        # A) No --gate-word -> gate_weakened, exit 3, not recorded as refusal.
+        p1, o1 = self._run()
+        self.assertEqual(p1.returncode, 3, p1.stdout)
+        self.assertEqual((o1["end"], o1["at_step"], o1["code"]), ("stopped", "review", "gate_weakened"))
+        self.assertIn(f"{OWNER_REPO}#42@{HEAD}:weakened_gate", o1["why"])
+        self.assertIn("bypass_merge", o1["why"])
+        self.assertIn("--gate-word", o1["next"])
+        self.assertIn(str(rep_w), o1["next"])
+        rec1 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec1.get("refusal"))
+        self.assertEqual(len(self._calls("lead-review")), 0)
+
+        # B) With --gate-word -> calls lead-review once with the word; if accept, finishes installed.
+        self.cfg["review_action"] = "accept"
+        self.cfg["review_key"] = "rev-2"
+        self.cfg["merge_seq"] = [
+            [],
+            [],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+        ]
+        self._save()
+        p2, o2 = self._run(extra=("--gate-word", "ow-123"))
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(o2["end"], "installed")
+        lr_calls = self._calls("lead-review")
+        self.assertEqual(len(lr_calls), 1)
+        self.assertIn("--gate-word", lr_calls[0]["argv"])
+        self.assertIn("ow-123", lr_calls[0]["argv"])
+
+        # C) With --gate-word, lead-review closes repair again with gate_word_refused on stderr -> stops, why begins with that line.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = None
+        self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "repair", "report": str(rep_w), "closed_at": "2026-12-26T16:01:00Z"}]
+        self.cfg["review_action"] = "repair"
+        self.cfg["review_key"] = "rev-2"
+        self.cfg["review_report"] = str(rep_w)
+        self.cfg["review_stderr"] = "gate_word_refused: word_expired: expired"
+        self._save()
+        p3, o3 = self._run(extra=("--gate-word", "ow-bad"))
+        self.assertEqual(p3.returncode, 3, p3.stdout)
+        self.assertEqual((o3["end"], o3["at_step"], o3["code"]), ("stopped", "review", "gate_weakened"))
+        self.assertTrue(o3["why"].startswith("gate_word_refused: word_expired: expired"), o3["why"])
+        rec3 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec3.get("refusal"))
+        self.assertEqual(len(self._calls("lead-review")), 1)
+
+        # D) Repair without the heading stays as it is even with --gate-word.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        rep_n = self.dir / "rep_normal.md"
+        rep_n.write_text(f"Verdict: repair\n{HEAD}\n\n## Blocking\n- a.py:1: fix me\n", encoding="utf-8")
+        self.cfg["counts"] = {}
+        self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "repair", "report": str(rep_n), "closed_at": "2026-12-26T16:01:00Z"}]
+        self._save()
+        p4, o4 = self._run(extra=("--gate-word", "ow-123"))
+        self.assertEqual(p4.returncode, 1, p4.stdout)
+        self.assertEqual((o4["end"], o4["at_step"], o4["code"]), ("stopped", "review", "repair"))
+        self.assertEqual(len(self._calls("lead-review")), 0)
+
+    # spec: specs/ap/road.md#R7
+    def test_26_old_or_missing_delivery_record_passed_over(self):
+        # 1) No tip, no at -> ignored.
+        # 2) No tip, at before closed_at as time (15:59Z < 16:00Z) though after as text (16:59+01:00 > 16:00Z) -> ignored.
+        # 3) No tip, closed_at missing -> ignored.
+        cases = [
+            ({"end": "failed", "code": "old_fail"}, "2026-12-26T16:00:00Z"),
+            ({"end": "failed", "code": "tz_old", "at": "2026-12-26T16:59:00+01:00"}, "2026-12-26T16:00:00Z"),
+            ({"end": "refused", "code": "no_closed_at", "at": "2026-12-26T17:00:00Z"}, None),
+        ]
+        for rec, closed_at in cases:
+            with self.subTest(rec=rec, closed_at=closed_at):
+                self.log.unlink(missing_ok=True)
+                self._record_path().unlink(missing_ok=True)
+                m = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT}
+                if closed_at:
+                    m["closed_at"] = closed_at
+                mi = dict(m, installed_at="2026-12-26T16:05:00Z")
+                self.cfg["counts"] = {}
+                self.cfg["merge_seq"] = [[m], [m], [mi]]
+                self.last_json.write_text(json.dumps(rec), encoding="utf-8")
+                self._save()
+                p, out = self._run()
+                self.assertEqual(p.returncode, 0, f"{rec}: {p.stdout} {p.stderr}")
+                self.assertEqual(out["end"], "installed")
+
+        # 4) No tip, at equals closed_at as times (17:00+01:00 == 16:00Z) -> stops!
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        m = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:00:00Z"}
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = [[m], [m]]
+        self.last_json.write_text(json.dumps({"end": "failed", "code": "same_time_fail", "at": "2026-12-26T17:00:00+01:00"}), encoding="utf-8")
+        self._save()
+        p2, o2 = self._run()
+        self.assertEqual(p2.returncode, 1, p2.stdout)
+        self.assertEqual((o2["end"], o2["at_step"], o2["code"]), ("stopped", "install", "same_time_fail"))
+
+    # spec: specs/ap/road.md#R4
+    def test_27_duplicate_running_review_waits_without_refusal(self):
+        self.cfg["review_action"] = "fail"
+        self.cfg["review_code"] = "duplicate_running_review"
+        self.cfg["review_detail"] = "another review is running"
+        self.cfg["review_seq"] = [
+            [],
+            [{"key": "rev-9", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "running"}],
+            [{"key": "rev-9", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "accept", "report": "", "closed_at": "2026-12-26T16:02:00Z"}],
+        ]
+        self.cfg["merge_seq"] = [
+            [],
+            [],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+        ]
+        self._save()
+        p, out = self._run()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(out["end"], "installed")
+        self.assertEqual(len(self._calls("lead-review")), 1)
+        rec = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec.get("refusal"))
+
+    # spec: specs/ap/road.md#R6
+    # spec: specs/ap/road.md#R10
+    def test_28_merge_request_timeout_reads_store_then_unanswered(self):
+        self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "accept", "report": "", "closed_at": "2026-12-26T16:01:00Z"}]
+        # Case A: merge shows up on read 2 after timeout -> continues to installed.
+        m_q = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "queued", "outcome": "pending", "queued_at": "2026-12-26T16:02:00Z"}
+        m_l = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}
+        self.cfg["merge_seq"] = [
+            [],    # already-landed check
+            [],    # merge step before request
+            [],    # post-timeout read 1
+            [m_q], # post-timeout read 2 (found!)
+            [m_l], # outer loop sees landed
+            [m_l], # install poll
+        ]
+        self._save()
+        p1, o1 = self._run_with_merge_req_timeout()
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertEqual(o1["end"], "installed")
+
+        # Case B: 3 reads show none -> stops request_unanswered, exit 1, not recorded as refusal.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = [[], [], [], [], []]
+        self._save()
+        p2, o2 = self._run_with_merge_req_timeout()
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+        self.assertEqual((o2["end"], o2["at_step"], o2["code"]), ("stopped", "merge", "request_unanswered"))
+        self.assertIn("rerun road", o2["next"].lower())
+        rec = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec.get("refusal"))
+        self.assertEqual(o2["seconds"]["merge"], 120)
+
+    # spec: specs/ap/road.md#R4
+    # spec: specs/ap/road.md#R5
+    def test_29_known_code_wins_over_free_text_no_room(self):
+        # A) WORD_CODES code with quota in detail -> WORD_CODES wins.
+        self.cfg["review_action"] = "fail"
+        self.cfg["review_code"] = "review_same_family"
+        self.cfg["review_detail"] = "no room text inside detail"
+        self._save()
+        p1, o1 = self._run()
+        self.assertEqual(p1.returncode, 3, p1.stdout)
+        self.assertEqual(o1["code"], "review_same_family")
+        rec1 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertTrue(rec1.get("refusal"))
+
+        # B) Unknown/other code with rate limit in detail -> that code wins.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg["counts"] = {}
+        self.cfg["review_code"] = "invalid_input"
+        self.cfg["review_detail"] = "rate limit mentioned in message"
+        self._save()
+        p2, o2 = self._run()
+        self.assertEqual(p2.returncode, 1, p2.stdout)
+        self.assertEqual(o2["code"], "invalid_input")
+        rec2 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertTrue(rec2.get("refusal"))
+
+        # C) No code, free text matches NO_ROOM_RE -> no_room, exit 3, not recorded as refusal.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg["counts"] = {}
+        self.cfg["review_code"] = ""
+        self.cfg["review_detail"] = "out of quota"
+        self._save()
+        p3, o3 = self._run()
+        self.assertEqual(p3.returncode, 3, p3.stdout)
+        self.assertEqual(o3["code"], "no_room")
+        rec3 = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec3.get("refusal"))
 
 
 if __name__ == "__main__":

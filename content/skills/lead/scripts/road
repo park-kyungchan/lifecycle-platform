@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bring a PR from open to installed via gh, lead-review, ap merge request, ont, and last.json."""
 import argparse, json, os, re, signal, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
 from pathlib import Path
 NO_ROOM_CODES = {"no_room", "cross_family_unavailable", "quota_exhausted", "quota_low", "no_slot", "codex_5h_quota_below_floor",
                  "codex_5h_quota_unmeasured", "insufficient_quota", "usage_limit_reached", "rate_limit_exceeded", "resource_exhausted"}
@@ -115,6 +116,16 @@ def ont_merges(head, repo):
     if err: return None, err
     return sorted([r for r in rows if same_repo(r, repo)], key=lambda r: (r.get("queued_at") or "", r.get("closed_at") or "", r.get("key") or "")), None
 same_repo = lambda row, repo: (not row.get("repository")) or row["repository"].lower() == repo.lower()
+def parse_ts(val):
+    if not isinstance(val, str) or not val.strip(): return None
+    s = val.strip()
+    if s.endswith(("Z", "z")): s = s[:-1] + "+00:00"
+    try: dt = datetime.fromisoformat(s)
+    except ValueError: return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+def has_weakened_gate(path):
+    if not path or not os.path.isfile(path): return False
+    return any(ln.rstrip() == "## Weakened gate files" for ln in Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
 def first_blocking(path):
     if not path or not os.path.isfile(path): return "review asked for repair"
     body = [ln.strip() for ln in Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[2:] if ln.strip() and not ln.strip().startswith("#")]
@@ -124,12 +135,16 @@ def first_blocking(path):
     return body[0] if body else "review asked for repair"
 def classify_review_err(a, head, code, detail, stderr):
     text = f"{code or ''} {detail or ''} {stderr or ''}"
-    if code in NO_ROOM_CODES or NO_ROOM_RE.search(text):
+    if code in NO_ROOM_CODES:
         return "no_room", 3, False, (detail or stderr.strip() or "quota or room unavailable"), "Wait for quota or a free slot, then rerun road."
     if code in WORD_CODES:
         target = f"{a.repo}#{a.pr}@{head}:weakened_gate" if (code == "gate_weakened" or "weakened_gate" in text or "gate_word_refused" in stderr) else f"{a.repo}#{a.pr}:same_family_review"
         return code, 3, True, f"{code}: owner word required for target {target} (class bypass_merge)", f"Obtain an owner word for target {target} and rerun road with that word."
-    return (code or "review_failed"), 1, True, (detail or stderr.strip() or "lead-review failed"), "Inspect the review failure and rerun road."
+    if code:
+        return code, 1, True, (detail or stderr.strip() or "lead-review failed"), "Inspect the review failure and rerun road."
+    if NO_ROOM_RE.search(text):
+        return "no_room", 3, False, (detail or stderr.strip() or "quota or room unavailable"), "Wait for quota or a free slot, then rerun road."
+    return "review_failed", 1, True, (detail or stderr.strip() or "lead-review failed"), "Inspect the review failure and rerun road."
 def step_enter(st, name): st["seconds"][st["step"]] += max(0.0, now() - st["step_t0"]); st["step"], st["step_t0"] = name, now()
 def wait_or_timeout(st, dt, deadline):
     if now() >= deadline or now() + dt > deadline: finish(st, "stopped", st["step"], "timeout", f"exceeded {int(st['timeout'])}s while waiting at {st['step']}", "Rerun road to resume from current state.", 3)
@@ -159,8 +174,8 @@ def run_install(a, st, mkey, commit, closed_at, deadline):
             finish(st, "stopped", "install", "held_by_window", f"held_by_window until {until}" if until else "held_by_window",
                    f"Wait until {until} and rerun road." if until else "Wait until the window ends and rerun road.", 3)
         if rec and rec.get("end") in ("failed", "refused"):
-            tip, at = rec.get("tip"), rec.get("at")
-            if (commit and tip == commit) or (not tip) or (not (at and closed_at and at < closed_at)):
+            tip, at_dt, closed_dt = rec.get("tip"), parse_ts(rec.get("at")), parse_ts(closed_at)
+            if (commit and tip == commit) or (at_dt is not None and closed_dt is not None and at_dt >= closed_dt):
                 code = rec.get("code") or rec["end"]
                 store_code = rec["detail"].get("store") if isinstance(rec.get("detail"), dict) else None
                 passing = rec.get("end") == "refused" and (code in WAIT_DELIVER_CODES or (code == "store_refused" and store_code == "install_running"))
@@ -193,7 +208,7 @@ def main():
         if res == "fail": finish(st, "stopped", "check", "check_failed", f"failed jobs: {info}", f"Run gh run view {rid} --log-failed and push a fix.", 1)
         wait_or_timeout(st, CHECK_WAIT, deadline)
     if a.stop_before == "review": finish(st, "stopped", "review", "stopped_before_review", "check passed", "Rerun road without --stop-before review to continue.", 0)
-    step_enter(st, "review"); errs, ran_review = 0, False
+    step_enter(st, "review"); errs, ran_review, gwr = 0, False, ""
     while True:
         rows, err = ont_search("review", {"eq": ["head", head]})
         if err: errs += 1; check_unread(st, errs, "ont search review", err, deadline); continue
@@ -202,7 +217,15 @@ def main():
         if closed:
             rv = closed[-1]; st["review"] = {"key": rv.get("key"), "verdict": rv.get("verdict"), "file": rv.get("report") or ""}
             if rv.get("verdict") == "accept": break
-            if rv.get("verdict") == "repair": finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
+            if rv.get("verdict") == "repair":
+                if has_weakened_gate(rv.get("report")):
+                    if not (a.gate_word and not ran_review):
+                        target = f"{a.repo}#{a.pr}@{head}:weakened_gate"
+                        why = f"{gwr}; target {target} (class bypass_merge)" if gwr else f"weakened gate on target {target} (class bypass_merge)"
+                        nxt = f"Read {rv.get('report') or 'the review report'}; if it also has other blocking findings, repair them and push; else get the owner word for target {target} and rerun road with --gate-word."
+                        finish(st, "stopped", "review", "gate_weakened", why, nxt, 3, refusal=False)
+                else:
+                    finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
         if any(r.get("status") == "running" for r in revs): wait_or_timeout(st, CHECK_WAIT, deadline); continue
         if ran_review:
             cur, _ = gh_pr_head(a.repo, a.pr)
@@ -218,10 +241,13 @@ def main():
         for flag, val in [("--unit", a.unit), ("--owner-word", a.owner_word), ("--gate-word", a.gate_word), ("--since", a.since), ("--effort", a.effort), ("--clone", a.clone)]:
             if val is not None: cmd += [flag, str(val)]
         rr, timed_out = run_review(cmd, timeout=rem); ran_review = True
+        gwr = next((ln for ln in rr.stderr.splitlines() if ln.startswith("gate_word_refused")), "")
         sd = jdict(Path(sf).read_text(encoding="utf-8", errors="replace")) if os.path.isfile(sf) else None; Path(sf).unlink(missing_ok=True)
         if timed_out: finish(st, "stopped", "review", "timeout", f"lead-review exceeded {int(st['timeout'])}s", "Rerun road to resume from current state.", 3, refusal=False)
         if rr.returncode not in (0, 1):
             code = (sd or {}).get("code") or (rr.stderr.strip().split(":", 1)[0].strip() if ":" in rr.stderr else "")
+            if code == "duplicate_running_review":
+                wait_or_timeout(st, CHECK_WAIT, deadline); continue
             c, rc, refusal, why, nxt = classify_review_err(a, head, code, (sd or {}).get("detail") or "", rr.stderr)
             finish(st, "stopped", "review", c, why, nxt, rc, refusal=refusal)
     if a.stop_before == "merge": finish(st, "stopped", "merge", "stopped_before_merge", "review accepted", "Rerun road without --stop-before merge to continue.", 0)
@@ -252,7 +278,27 @@ def main():
         if err: errs += 1; check_unread(st, errs, "gh pr view", err, deadline); continue
         if cur[0] != head: finish(st, "stopped", "merge", "head_moved", f"head moved from {head[:8]} to {cur[0][:8]}", "Rerun road for the new pull request head.", 1)
         req = {"repository": a.repo, "pull_request": a.pr, "head": head, "agent": a.agent, "session": a.session, **({"unit": a.unit} if a.unit else {}), **({"intent": a.intent} if a.intent else {})}
-        mr = run_cmd(["ap", "merge", "request"], stdin_text=json.dumps(req)); requested = True; md = jdict(mr.stdout) or jdict(mr.stderr) or {}
+        requested = True
+        try:
+            mr = subprocess.run(["ap", "merge", "request"], input=json.dumps(req), text=True, errors="replace", capture_output=True, timeout=60)
+            mr_timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            mr = subprocess.CompletedProcess(["ap", "merge", "request"], 124, "", str(exc)); mr_timed_out = True
+        except OSError as exc:
+            mr = subprocess.CompletedProcess(["ap", "merge", "request"], 124, "", str(exc)); mr_timed_out = False
+        if mr_timed_out:
+            unanswered = 0
+            while True:
+                ms2, err2 = ont_merges(head, a.repo)
+                if err2: errs += 1; check_unread(st, errs, "ont search merge", err2, deadline); continue
+                errs = 0
+                if [r for r in ms2 if r.get("key") not in prior_keys] if prior_keys else ms2: break
+                unanswered += 1
+                if unanswered >= 3:
+                    finish(st, "stopped", "merge", "request_unanswered", "ap merge request timed out and no merge appeared after 3 reads", "Rerun road.", 1, refusal=False)
+                wait_or_timeout(st, READ_FAIL_WAIT, deadline)
+            continue
+        md = jdict(mr.stdout) or jdict(mr.stderr) or {}
         if mr.returncode != 0 or "error" in md:
             er = md.get("error") if isinstance(md.get("error"), dict) else {}; code = er.get("code") or "merge_request_failed"; detail = er.get("detail")
             why = detail if isinstance(detail, str) else (json.dumps(detail) if detail is not None else (mr.stderr.strip() or f"exit {mr.returncode}"))
