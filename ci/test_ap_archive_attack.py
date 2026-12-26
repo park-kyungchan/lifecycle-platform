@@ -262,6 +262,82 @@ class AttackTest(unittest.TestCase):
         self.assertTrue(os.path.exists(j_inst), f"insteadOf base failed to protect repo: {rec}")
         self.assertTrue(os.path.exists(j_pinst), f"pushInsteadOf value failed to protect repo: {rec}")
 
+    # 12. All-absent session removes emptied dirs while leaving any dir holding an entry (R26).
+    def test_all_absent_session_removes_only_empty_dirs(self):
+        cwd = self.neutral_cwd()
+        j1 = self.e.make_session("-root-workspace-neutral", "s-empty", [{"cwd": cwd}],
+                                 extra_files={"subagents/gone.txt": "x\n"})
+        j2 = self.e.make_session("-root-workspace-neutral", "s-nonempty", [{"cwd": cwd}],
+                                 extra_files={"empty/gone.txt": "x\n", "keepdir/gone.txt": "y\n"})
+        rid = self.e.upload_and_verify("session-records")
+        pdir = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral")
+        os.unlink(j1)
+        os.unlink(os.path.join(pdir, "s-empty", "subagents", "gone.txt"))
+        os.unlink(j2)
+        os.unlink(os.path.join(pdir, "s-nonempty", "empty", "gone.txt"))
+        os.unlink(os.path.join(pdir, "s-nonempty", "keepdir", "gone.txt"))
+        extra = write_file(os.path.join(pdir, "s-nonempty", "keepdir", "extra.txt"), "keep\n")
+
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(os.path.join(pdir, "s-empty")))
+        self.assertFalse(os.path.exists(os.path.join(pdir, "s-nonempty", "empty")))
+        self.assertTrue(os.path.exists(os.path.join(pdir, "s-nonempty", "keepdir")))
+        self.assertTrue(os.path.exists(extra))
+        self.assertEqual(rec.get("already_absent"), 5, rec)
+        self.assertEqual(rec.get("deleted"), 0, rec)
+
+    # 13. extensions.worktreeConfig=true in repo config is not hidden by an included false.
+    def test_included_worktree_config_false_cannot_hide_protected_worktree(self):
+        repo = self.e.init_repo(os.path.join(self.e.tmp, "neutral-wtinc"))
+        inc = write_file(os.path.join(self.e.tmp, "neutral-disable.cfg"),
+                         "[extensions]\n\tworktreeConfig = false\n")
+        self.e.git(["config", "extensions.worktreeConfig", "true"], cwd=repo)
+        self.e.git(["config", "include.path", inc], cwd=repo)
+        write_file(os.path.join(repo, ".git", "config.worktree"),
+                   '[remote "origin"]\n\turl = https://example.com/edu-hidden.git\n')
+        j = self.e.make_session("-root-workspace-neutral", "s-wtinc", [{"cwd": repo}])
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(j), f"included worktreeConfig=false hid config.worktree: {rec}")
+
+    # 14. Rule P table: each location-bearing config key protects when holding a word and does not when neutral.
+    def test_repo_protected_config_table(self):
+        inc_bad = write_file(os.path.join(self.e.tmp, "acad-inc.cfg"), "")
+        inc_ok = write_file(os.path.join(self.e.tmp, "plain-inc.cfg"), "")
+        incif_bad = write_file(os.path.join(self.e.tmp, "academy-if.cfg"), "")
+        incif_ok = write_file(os.path.join(self.e.tmp, "plain-if.cfg"), "")
+        wt_bad = os.path.join(self.e.tmp, "education-wt")
+        wt_ok = os.path.join(self.e.tmp, "plain-wt")
+        os.makedirs(wt_bad, exist_ok=True)
+        os.makedirs(wt_ok, exist_ok=True)
+
+        cases = [
+            ("pushurl", "remote.origin.pushurl", "https://example.com/edu-push.git",
+             "https://example.com/plain-push.git"),
+            ("suburl", "submodule.sub.url", "https://example.com/phone-sub.git",
+             "https://example.com/plain-sub.git"),
+            ("incif", "includeif.gitdir:foo/.path", incif_bad, incif_ok),
+            ("inc", "include.path", inc_bad, inc_ok),
+            ("worktree", "core.worktree", wt_bad, wt_ok),
+        ]
+        sessions = []
+        for tag, key, bad_val, ok_val in cases:
+            for side, val, expect_kept in (("bad", bad_val, True), ("ok", ok_val, False)):
+                repo = self.e.init_repo(os.path.join(self.e.tmp, f"p-{tag}-{side}"))
+                self.e.git(["config", key, val], cwd=repo)
+                j = self.e.make_session("-root-workspace-neutral", f"s-{tag}-{side}", [{"cwd": repo}])
+                sessions.append((tag, key, side, expect_kept, j))
+
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        for tag, key, side, expect_kept, j in sessions:
+            with self.subTest(key=key, side=side):
+                self.assertEqual(os.path.exists(j), expect_kept,
+                                 f"{key} ({side}) expected kept={expect_kept}: {rec}")
+
 
 if __name__ == "__main__":
     unittest.main()

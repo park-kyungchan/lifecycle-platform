@@ -2859,7 +2859,7 @@ def repo_protected(path):
         cfg = git("config", "--list", "--local", "--includes", "-z")
         if cfg.returncode != 0 or _config_protected(cfg.stdout):
             return True
-        wt_flag = git("config", "--local", "--includes", "--type=bool", "--get", "extensions.worktreeConfig")
+        wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
         if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
             return False
         if wt_flag.returncode != 0:
@@ -3076,8 +3076,15 @@ def do_prune(rid, opts):
             except Exception:
                 stamps = None
             if stamps is None:
+                all_absent = True
                 for r in rs:
-                    counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_protected"] += 1
+                        all_absent = False
+                if all_absent and not any(name_protected(r["path"]) for r in rs):
+                    remove_dirs(key, rs)
                 continue
             prune_session(key, rs, counts, jsonl_stamps=stamps)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
@@ -3882,6 +3889,7 @@ def do_prune_rebuildable(rid, opts):
                         for r in rs:
                             counts["kept_changed"] += 1
                         continue
+                    exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
                 try:
                     dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
                 except FileNotFoundError:
