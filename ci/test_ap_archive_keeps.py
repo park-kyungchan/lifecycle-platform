@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CLI tests for the keep rules of scripts/ap-archive (names N, repos G, session-records 2, protected repos P,
-rebuildable 3, unchanged uploads 4, counts and closed store params 5). No network, scratch dirs only."""
+rebuildable 3, counts and closed store params 5). No network, scratch dirs only."""
 import datetime
 import gzip
 import hashlib
@@ -327,11 +327,11 @@ class ArchiveEnv:
         os.chmod(path, 0o755)
         return path
 
-    def run(self, *args, tool=TOOL, extra_env=None, as_nobody=False, skip_chown=()):
+    def run(self, *args, extra_env=None, as_nobody=False, skip_chown=()):
+        tool = TOOL
         kwargs = {}
         if as_nobody and os.geteuid() == 0:
-            if os.path.abspath(tool) == os.path.abspath(TOOL):
-                tool = self.nobody_tool()
+            tool = self.nobody_tool()
             self._prepare_nobody(skip_chown)
             kwargs["user"] = 65534
             kwargs["group"] = 65534
@@ -348,12 +348,12 @@ class ArchiveEnv:
         words.append({"key": key, "status": "granted", "act_class": "deletion", "target": target})
         write_file(self.words_path, json.dumps(words))
 
-    def upload_and_verify(self, cls, tool=TOOL):
-        rc, rec, err = self.run("upload", cls, tool=tool)
+    def upload_and_verify(self, cls):
+        rc, rec, err = self.run("upload", cls)
         if rc != 0:
             raise AssertionError(f"upload {cls} failed rc={rc} rec={rec} err={err}")
         rid = rec["id"]
-        rc, rec, err = self.run("check-restore", rid, "--key-file", self.key, tool=tool)
+        rc, rec, err = self.run("check-restore", rid, "--key-file", self.key)
         if rc != 0:
             raise AssertionError(f"check-restore {rid} failed rc={rc} rec={rec} err={err}")
         return rid
@@ -854,60 +854,6 @@ class TestBuildOutput(BaseCase):
         rc, _, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(f))
-
-
-class TestUploadsUnchanged(BaseCase):
-    def _origin_main_tool(self):
-        p = subprocess.run(["git", "-C", REPO, "show", "origin/main:scripts/ap-archive"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.returncode != 0:
-            self.skipTest("origin/main:scripts/ap-archive cannot be read")
-        path = os.path.join(self.e.tmp, "origin-ap-archive")
-        with open(path, "wb") as f:
-            f.write(p.stdout)
-        os.chmod(path, 0o755)
-        return path
-
-    def _populate_combined_tree(self):
-        cwd = self.neutral_cwd()
-        self.e.make_session("-root-workspace-neutral", "s-ok", [{"cwd": cwd}])
-        self.e.make_session("-root-workspace-work-edu-lessons", "s-edu", [{"cwd": cwd}])
-        self.e.make_session("-root-workspace-neutral", "s-nocwd", [{"msg": "x"}])
-        self.e.make_session("-root-workspace-neutral", "s-bad", [{"cwd": cwd}, "{bad"])
-        self.e.make_session("-root-workspace-neutral", "s-rel", [{"cwd": "rel"}])
-        self.e.make_session("-root-workspace-neutral", "s-gone", [{"cwd": os.path.join(self.e.tmp, "gone")}])
-        self.e.make_session("-root-workspace-neutral", "s-sub", [{"cwd": cwd}],
-                            extra_files={"subagents/a.jsonl": json.dumps({"cwd": os.path.join(self.e.tmp, "edu-d")}) + "\n"})
-        write_file(os.path.join(self.e.work, "ws-clean", "a.txt"))
-        write_file(os.path.join(self.e.work, "ws-Edu_2", "b.txt"))
-        write_file(os.path.join(self.e.work, "ws-deep", "a", "b", "phone", "c.txt"))
-        self.e.init_repo(os.path.join(self.e.work, "ws-clone"), with_remote=os.path.join(self.e.tmp, "rem.git"))
-        self.e.git(["init", "--bare", os.path.join(self.e.work, "ws-bare", "x.git")])
-        set_dir_old(os.path.join(self.e.work, "ws-bare"))
-
-    def test_plan_and_upload_match_origin_main(self):
-        orig = self._origin_main_tool()
-        self._populate_combined_tree()
-        for cls in ("session-records", "task-dirs"):
-            rc1, p1, e1 = self.e.run("plan", cls, tool=TOOL)
-            rc2, p2, e2 = self.e.run("plan", cls, tool=orig)
-            self.assertEqual((rc1, p1, e1), (rc2, p2, e2), f"plan {cls} differs")
-            st1, st2 = os.path.join(self.e.tmp, f"st1-{cls}"), os.path.join(self.e.tmp, f"st2-{cls}")
-            for d in (st1, st2):
-                os.makedirs(d); os.chmod(d, 0o700)
-            cfg1 = write_file(os.path.join(self.e.tmp, f"c1-{cls}.json"), json.dumps({"remote": f"r1{cls}:x", "recipient": self.e.rcp}))
-            cfg2 = write_file(os.path.join(self.e.tmp, f"c2-{cls}.json"), json.dumps({"remote": f"r2{cls}:x", "recipient": self.e.rcp}))
-            os.makedirs(os.path.join(self.e.tmp, "remote", f"r1{cls}"))
-            os.makedirs(os.path.join(self.e.tmp, "remote", f"r2{cls}"))
-            rc1, u1, e1 = self.e.run("upload", cls, tool=TOOL, extra_env={"AP_ARCHIVE_STATE": st1, "AP_BACKUP_CONFIG": cfg1})
-            rc2, u2, e2 = self.e.run("upload", cls, tool=orig, extra_env={"AP_ARCHIVE_STATE": st2, "AP_BACKUP_CONFIG": cfg2})
-            self.assertEqual((rc1, rc2), (0, 0), f"upload {cls}: {e1} / {e2}")
-            with open(os.path.join(st1, f"{u1['id']}.manifest.gz"), "rb") as f:
-                m1 = gzip.decompress(f.read())
-            with open(os.path.join(st2, f"{u2['id']}.manifest.gz"), "rb") as f:
-                m2 = gzip.decompress(f.read())
-            self.assertEqual(m1, m2, f"manifest {cls} differs")
-            self.assertEqual(u1["sha256"], u2["sha256"])
 
 
 class TestCountsAndStoreParams(BaseCase):

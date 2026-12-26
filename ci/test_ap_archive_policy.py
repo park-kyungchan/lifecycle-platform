@@ -162,6 +162,26 @@ def write_file(path, text="hello\n", mtime=OLD_TS):
     return path
 
 
+def _varint(n):
+    out = bytearray()
+    while n >= 0x80:
+        out.append((n & 0x7f) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def proto_uri_blob(uri, tail=b"\x1a\x00", after=b"z\xeb\x02\xcb\xd0h\xcd\xd1\xbd2", length=None):
+    b = uri.encode("utf-8") if isinstance(uri, str) else uri
+    ln = len(b) if length is None else length
+    inner = b"\n" + _varint(ln) + b
+    return (b"\n" + _varint(len(inner) + len(tail)) + inner + tail
+            + b"\x12\x0c\x08\xc2\x9b\x83\xd9\x06\x10\x87\xef\xf0\xbc\x01"
+            + b"\x1a$c6b28980-449c-486b-99ed-a55fc11613e1"
+            + b"2$08053e72-3905-4d13-8578-36c47998019a"
+            + b":" + _varint(ln) + b + after)
+
+
 def make_agy_db(path, blobs, create_wal=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path)
@@ -595,13 +615,14 @@ class PolicyPruneTest(unittest.TestCase):
         spaced = os.path.join(self.e.tmp, "plain dir")
         os.makedirs(spaced)
         db_ok, br_ok, p_ok = self.e.make_agy("acct", UUID_A,
-                                             [f"prefix file://{spaced.replace(' ', '%20')}\x00".encode()],
+                                             [proto_uri_blob(f"file://{spaced.replace(' ', '%20')}")],
                                              extra={"notes.txt": "ok"})
-        db_edu, _, p_edu = self.e.make_agy("acct", UUID_B, [f"file://{edu_dir}".encode()], extra={"n.txt": "x"})
+        db_edu, _, p_edu = self.e.make_agy("acct", UUID_B, [proto_uri_blob(f"file://{edu_dir}")], extra={"n.txt": "x"})
         db_none, _, p_none = self.e.make_agy("acct", UUID_C, [b"no uri here"], extra={"n.txt": "x"})
-        db_wal, _, p_wal = self.e.make_agy("acct", UUID_D, [f"file://{self.e.neutral}".encode()],
+        db_wal, _, p_wal = self.e.make_agy("acct", UUID_D, [proto_uri_blob(f"file://{self.e.neutral}")],
                                            extra={"n.txt": "x"}, create_wal=True)
-        db_badpct, _, p_badpct = self.e.make_agy("acct", UUID_E, [b"file:///tmp/bad%ZZpath"], extra={"n.txt": "x"})
+        db_badpct, _, p_badpct = self.e.make_agy("acct", UUID_E, [proto_uri_blob(b"file:///tmp/bad%ZZpath")],
+                                                 extra={"n.txt": "x"})
         rec = self.e.make_record("agy-sessions", p_ok + p_edu + p_none + p_wal + p_badpct)
 
         rc, out, err = self.e.prune(rec["id"])
@@ -613,8 +634,56 @@ class PolicyPruneTest(unittest.TestCase):
             self.assertTrue(os.path.exists(kept_db), f"wrongly deleted {kept_db}")
         self.assertEqual(out["deleted"], len(p_ok))
 
+    def test_agy_proto_varint_cases(self):
+        real_blob = (
+            b"\n2\n.file:///root/workspace/work/ws-credit-pool-use\x1a\x00"
+            b"\x12\x0c\x08\xc2\x9b\x83\xd9\x06\x10\x87\xef\xf0\xbc\x01"
+            b"\x1a$c6b28980-449c-486b-99ed-a55fc11613e1"
+            b"2$08053e72-3905-4d13-8578-36c47998019a"
+            b":.file:///root/workspace/work/ws-credit-pool-usez\xeb\x02\xcb\xd0h\xcd\xd1\xbd2"
+        )
+        self.assertEqual(proto_uri_blob("file:///root/workspace/work/ws-credit-pool-use"), real_blob)
+        real_edu_blob = proto_uri_blob("file:///root/workspace/work/ws-edu-pool-use")
+        long_dir = os.path.join(self.e.tmp, "d" * 128)
+        os.makedirs(long_dir)
+        long_uri = f"file://{long_dir}".encode("utf-8")
+        self.assertGreaterEqual(len(long_uri), 128)
+        ed_dir = os.path.join(self.e.tmp, "ed")
+        os.makedirs(ed_dir)
+        edu_dir = os.path.join(self.e.tmp, "edu")
+        os.makedirs(edu_dir)
+        neutral_uri = f"file://{self.e.neutral}".encode("utf-8")
+
+        cases = (
+            ("real_neutral", real_blob, True),
+            ("real_protected", real_edu_blob, False),
+            ("len_ge_128", proto_uri_blob(long_uri), True),
+            ("len_too_short", proto_uri_blob(neutral_uri, length=6), False),
+            ("len_past_end", b"\n" + _varint(len(neutral_uri) + 1) + neutral_uri, False),
+            ("len_swallows_ctrl", b"\n" + _varint(len(neutral_uri) + 1) + neutral_uri + b"\x1a", False),
+            ("len_with_space", proto_uri_blob(f"file://{self.e.tmp}/a b"), False),
+            ("len_with_quote", proto_uri_blob(f'file://{self.e.tmp}/a"b'), False),
+            ("len_3byte_varint", b"\x80\x80\x01" + neutral_uri, False),
+            ("str_value", f"file://{self.e.neutral}", False),
+            ("next_letter_neutral", proto_uri_blob(f"file://{ed_dir}", tail=b"u\x00", after=b"u\x00"), True),
+            ("next_letter_protected", proto_uri_blob(f"file://{edu_dir}", tail=b"z\x00", after=b"z\x00"), False),
+        )
+        all_paths, want = [], []
+        for idx, (label, blob, should_go) in enumerate(cases, start=1):
+            sid = f"{idx:08d}-1111-4111-8111-111111111111"
+            db, _, paths = self.e.make_agy("acct", sid, [blob], extra={"n.txt": "x"})
+            all_paths.extend(paths)
+            want.append((label, db, should_go))
+        rec = self.e.make_record("agy-sessions", all_paths)
+
+        rc, _, err = self.e.prune(rec["id"])
+        self.assertEqual(rc, 0, err)
+        for label, db, should_go in want:
+            with self.subTest(case=label):
+                self.assertEqual(not os.path.exists(db), should_go, f"{label}: {db}")
+
     def test_agy_deleted_db_last(self):
-        db_ok, _, p_ok = self.e.make_agy("acct", UUID_A, [f"file://{self.e.neutral}".encode()],
+        db_ok, _, p_ok = self.e.make_agy("acct", UUID_A, [proto_uri_blob(f"file://{self.e.neutral}")],
                                          extra={"a.txt": "1", "b.txt": "2"})
         rec = self.e.make_record("agy-sessions", p_ok)
         ap = _load_ap()
@@ -952,7 +1021,7 @@ class JudgeVerbTest(unittest.TestCase):
         r_sr = self.e.make_record("session-records", sr_ok + sr_edu)
 
         # 2. agy-sessions
-        _, _, ag_ok = self.e.make_agy("acct", UUID_A, [f"file://{self.e.neutral}".encode()], extra={"n.txt": "1"})
+        _, _, ag_ok = self.e.make_agy("acct", UUID_A, [proto_uri_blob(f"file://{self.e.neutral}")], extra={"n.txt": "1"})
         _, _, ag_bad = self.e.make_agy("acct", UUID_B, [b"no uri"], extra={"n.txt": "2"})
         r_ag = self.e.make_record("agy-sessions", ag_ok + ag_bad)
 

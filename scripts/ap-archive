@@ -106,8 +106,8 @@ ARCHIVE_ID_TS_RE = re.compile(r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}$")
 CLOSED_RECHECK_SECONDS = 86400
 POLICY_RECHECK_INTERVAL_S = 5.0
 JUDGED_DECISIONS = ("go", "absent", "kept_changed", "kept_open", "kept_protected", "kept_with_session")
-FILE_URI_BYTES_RE = re.compile(rb"file://[^\x00-\x20\x7f\"'<>\\|]+")
-FILE_URI_STR_RE = re.compile(r"file://[^\s\"'<>\\|]+")
+FILE_URI_PREFIX = b"file://"
+FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
 BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 STRICT_NO_HARDLINK_CLASSES = frozenset({
     "session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old",
@@ -3770,6 +3770,32 @@ def _decode_file_uri(raw_uri):
     return decoded
 
 
+def _extract_proto_file_uris(raw):
+    """Extract length-prefixed `file://` byte strings from a protobuf blob; None if any length or byte is invalid."""
+    out = []
+    pos = raw.find(FILE_URI_PREFIX)
+    while pos != -1:
+        if pos < 1:
+            return None
+        last = raw[pos - 1]
+        if last >= 0x80:
+            return None
+        if pos >= 2 and raw[pos - 2] >= 0x80:
+            if pos >= 3 and raw[pos - 3] >= 0x80:
+                return None
+            length = (raw[pos - 2] & 0x7f) | (last << 7)
+        else:
+            length = last
+        if length < len(FILE_URI_PREFIX) or pos + length > len(raw):
+            return None
+        uri_bytes = raw[pos:pos + length]
+        if FILE_URI_BAD_BYTE_RE.search(uri_bytes):
+            return None
+        out.append(uri_bytes)
+        pos = raw.find(FILE_URI_PREFIX, pos + length)
+    return out
+
+
 def _agy_db_uris(db_abs):
     """Return decoded paths for every `file://` URI in `trajectory_metadata_blob.data` (opened immutable=1);
     None when unreadable, undecodable, or empty."""
@@ -3788,15 +3814,14 @@ def _agy_db_uris(db_abs):
                 pass
     paths = []
     for (data,) in rows:
-        if isinstance(data, str):
-            raw_uris = FILE_URI_STR_RE.findall(data)
-        elif isinstance(data, (bytes, bytearray, memoryview)):
-            raw_bytes = FILE_URI_BYTES_RE.findall(bytes(data))
-            try:
-                raw_uris = [b.decode("utf-8") for b in raw_bytes]
-            except UnicodeError:
-                return None
-        else:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None
+        raw_bytes = _extract_proto_file_uris(bytes(data))
+        if raw_bytes is None:
+            return None
+        try:
+            raw_uris = [b.decode("utf-8") for b in raw_bytes]
+        except UnicodeError:
             return None
         for u in raw_uris:
             p = _decode_file_uri(u)
