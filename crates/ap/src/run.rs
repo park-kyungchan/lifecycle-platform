@@ -5311,6 +5311,7 @@ fn attempt(
         "cause": null,
         "policy": policy_member(q),
         "run_object": object.member(),
+        "lineage": object.lineage_member(),
     });
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
@@ -6204,10 +6205,213 @@ fn attempt(
     }
     (record, seen.worked, saved && kept && !write_failed)
 }
-/// The `run` object of a stage that names an `intent` (`specs/ap/run-object.md`).
+/// Repositories whose author runs open a `run` object and carry branch lineage even without an
+/// `intent` (`specs/ap/run-object.md` R1, R7).
+const LINEAGE_REPOS: [&str; 2] = [
+    "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/academy-platform",
+];
+static LINEAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+struct Lineage {
+    repository: String,
+    branch: Option<String>,
+    base: Option<String>,
+    tree: Option<String>,
+    policy_installed: Option<String>,
+    why: Option<&'static str>,
+    trace_id: Option<String>,
+}
+impl Lineage {
+    fn member(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "branch": self.branch,
+            "base": self.base,
+            "tree": self.tree,
+            "policy_installed": self.policy_installed,
+            "why": self.why,
+        })
+    }
+}
+/// Whether a branch name satisfies Git's ref-format rules in one line of printable non-space ASCII
+/// (`specs/ap/run-object.md` R7).
+fn valid_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch == "@"
+        || branch == "HEAD"
+        || branch.starts_with(['/', '-'])
+        || branch.ends_with('/')
+    {
+        return false;
+    }
+    if !branch.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+        return false;
+    }
+    if branch.contains("..") || branch.contains("@{") || branch.contains("//") {
+        return false;
+    }
+    if branch
+        .bytes()
+        .any(|b| matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+    {
+        return false;
+    }
+    branch
+        .split('/')
+        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with('.') && !c.ends_with(".lock"))
+}
+/// Reads branch lineage before the first launch for `implementer` and `fixer` runs in one of the
+/// two platform repositories (`specs/ap/run-object.md` R1, R7).
+fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
+    if !pc::author(&q.role) {
+        return None;
+    }
+    let clean = base_env(s, &[]);
+    let inside = git(s, &clean, &q.cwd, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    if !inside.success || std::str::from_utf8(&inside.stdout).ok()?.trim() != "true" {
+        return None;
+    }
+    let remote = git(s, &clean, &q.cwd, &["remote", "get-url", "origin"]).ok()?;
+    if !remote.success {
+        return None;
+    }
+    let url = String::from_utf8(remote.stdout).ok()?;
+    let url = url.strip_suffix('\n').unwrap_or(&url);
+    let repository = crate::check::github(url)?;
+    if !LINEAGE_REPOS.contains(&repository.as_str()) {
+        return None;
+    }
+    let base = git(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| String::from_utf8(r.stdout).ok())
+    .map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned())
+    .filter(|o| {
+        matches!(o.len(), 40 | 64)
+            && o.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let sym = git(s, &clean, &q.cwd, &["symbolic-ref", "--quiet", "HEAD"]).ok();
+    let (branch, why, trace_id) = match sym {
+        Some(r) if r.success => match String::from_utf8(r.stdout) {
+            Ok(raw) => {
+                let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+                match raw.strip_prefix("refs/heads/") {
+                    Some(b) => {
+                        let branch = Some(b.to_owned());
+                        if !valid_branch_name(b) {
+                            (branch, Some("name_form"), None)
+                        } else {
+                            let candidate = format!("branch:{repository}#{b}");
+                            if candidate.len() > 128 {
+                                (branch, Some("too_long"), None)
+                            } else {
+                                (branch, None, Some(candidate))
+                            }
+                        }
+                    }
+                    None => (None, Some("name_form"), None),
+                }
+            }
+            Err(_) => (None, Some("name_form"), None),
+        },
+        Some(r) if r.exit == Some(1) || base.is_some() => (None, Some("detached"), None),
+        Some(_) => (None, Some("name_form"), None),
+        None => (None, Some("detached"), None),
+    };
+    let policy_installed = s
+        .read(POLICY_DEFAULT)
+        .ok()
+        .filter(|b| b.len() as u64 <= LIMIT)
+        .map(|b| digest(&b));
+    Some(Lineage {
+        repository,
+        branch,
+        base,
+        tree: None,
+        policy_installed,
+        why,
+        trace_id,
+    })
+}
+struct LineageTempDir(PathBuf);
+impl Drop for LineageTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE`; never touches
+/// the repository's real index (`specs/ap/run-object.md` R7, `specs/ap/run.md` R25).
+fn lineage_tree(s: &mut impl System, cwd: &str) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let top_reply = git(s, &clean, cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    if !top_reply.success {
+        return None;
+    }
+    let top = String::from_utf8(top_reply.stdout)
+        .ok()
+        .map(|t| t.strip_suffix('\n').unwrap_or(&t).to_owned())
+        .filter(|t| !t.is_empty())?;
+    let dir = {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "ap-run-lineage-{}-{nanos}-{}",
+            std::process::id(),
+            LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
+        LineageTempDir(p)
+    };
+    let idx = dir.0.join("index");
+    let idx_str = idx.to_str()?;
+    let mut idx_env = clean;
+    idx_env.push(("GIT_INDEX_FILE".to_owned(), idx_str.to_owned()));
+    let has_head = git(
+        s,
+        &idx_env,
+        &top,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .is_ok_and(|r| r.success);
+    let read_args = if has_head {
+        &["read-tree", "HEAD"][..]
+    } else {
+        &["read-tree", "--empty"][..]
+    };
+    if !git_rw(s, &idx_env, &top, read_args).ok()?.success {
+        return None;
+    }
+    if !git_rw(s, &idx_env, &top, &["add", "-A"]).ok()?.success {
+        return None;
+    }
+    let written = git_rw(s, &idx_env, &top, &["write-tree"]).ok()?;
+    if !written.success {
+        return None;
+    }
+    let oid = String::from_utf8(written.stdout).ok()?;
+    let oid = oid.strip_suffix('\n').unwrap_or(&oid);
+    (matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| oid.to_owned())
+}
+/// The `run` object of a stage that names an `intent`, or of an author stage on one of the two
+/// platform repositories (`specs/ap/run-object.md`).
 #[derive(Default)]
 struct Object {
     intent: Option<String>,
+    lineage: Option<Lineage>,
     key: Option<String>,
     start: Option<String>,
     close: Option<String>,
@@ -6220,15 +6424,24 @@ struct Object {
     session: Option<String>,
 }
 impl Object {
+    fn active(&self) -> bool {
+        self.intent.is_some() || self.lineage.is_some()
+    }
     fn member(&self) -> Value {
-        match self.intent {
-            None => Value::Null,
-            Some(_) => json!({"key": self.key, "start": self.start, "close": self.close}),
+        if !self.active() {
+            Value::Null
+        } else {
+            json!({"key": self.key, "start": self.start, "close": self.close})
         }
     }
+    fn lineage_member(&self) -> Value {
+        self.lineage.as_ref().map_or(Value::Null, Lineage::member)
+    }
     fn reference(&self) -> Value {
-        let key = self.intent.as_deref().unwrap_or_default();
-        json!({"intent": crate::host::id("intent", key)})
+        match self.intent.as_deref() {
+            Some(key) => json!({"intent": crate::host::id("intent", key)}),
+            None => json!({}),
+        }
     }
     /// The start: after admission and the claim, before the first launch. `account` is the first
     /// launch's; the paths and the session are as the stage will hold them.
@@ -6255,6 +6468,9 @@ impl Object {
         p["session"] = json!(self.session);
         p["record"] = json!(fits(record_path(&q.out)));
         p["stream"] = json!(fits(format!("{}.stream.jsonl", q.out)));
+        if let Some(tid) = self.lineage.as_ref().and_then(|l| l.trace_id.as_deref()) {
+            p["trace_id"] = json!(tid);
+        }
         p.as_object_mut()
             .into_iter()
             .for_each(|o| o.retain(|_, v| !v.is_null()));
@@ -6288,7 +6504,7 @@ impl Object {
     }
     /// After the stage ended: the repeat of a start that gave no answer, then the close.
     fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value) {
-        if self.intent.is_none() {
+        if !self.active() {
             return;
         }
         if self.unanswered {
@@ -6825,7 +7041,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 owed_detail = collected.detail;
             }
         }
-        if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
+        object.lineage = lineage_start(s, &q);
+        if object.active() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -6954,6 +7171,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "unmet": reason, "resumes": null, "limit": null,
                 "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
+                "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
@@ -7201,10 +7419,22 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let _ = persist(&q.out, &last);
         clean = false;
     }
+    let mut touched = false;
+    if let Some(lin) = object.lineage.as_mut() {
+        let pc_patch_applied = last["patch"].is_object() && last["patch"]["applied"] != false;
+        if !q.host || pc_patch_applied {
+            lin.tree = lineage_tree(s, &q.cwd);
+        }
+        last["lineage"] = lin.member();
+        touched = true;
+    }
     if object.start.is_some() {
         // Whatever the store answers, the stage's state, exit code and answer stand: only the record's member changes.
         object.finish(s, &q, &last);
         last["run_object"] = object.member();
+        touched = true;
+    }
+    if touched {
         let _ = persist(&q.out, &last);
     }
     if std::fs::metadata(&errors).is_ok_and(|m| m.len() == 0) {
@@ -7389,7 +7619,7 @@ mod tests {
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
         agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
         duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
-        usage_seconds,
+        usage_seconds, valid_branch_name,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -9808,5 +10038,49 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 27 + pc::StageErr::ALL.len());
+    }
+
+    #[test]
+    fn lineage_branch_name_rules() {
+        for ok in [
+            "main",
+            "lifecycle/run-lineage",
+            "a/b-c_d.1",
+            "release/v2.0",
+            "x",
+        ] {
+            assert!(valid_branch_name(ok), "expected valid: {ok:?}");
+        }
+        for bad in [
+            "",
+            "@",
+            "HEAD",
+            "-foo",
+            "/a",
+            "a/",
+            "a//b",
+            "a..b",
+            "a@{b}",
+            "a b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            ".hidden",
+            "a/.b",
+            "end.",
+            "a.lock",
+            "a/b.lock/c",
+            "café",
+            "a\x7fb",
+        ] {
+            assert!(!valid_branch_name(bad), "expected invalid: {bad:?}");
+        }
     }
 }

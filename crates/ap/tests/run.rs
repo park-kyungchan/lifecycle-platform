@@ -1216,6 +1216,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "cpu_seconds",
         "policy",
         "run_object",
+        "lineage",
         "auth",
         "auth_fault",
         "home",
@@ -4711,6 +4712,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "home",
         "policy",
         "run_object",
+        "lineage",
         "limits",
         "cause",
     ];
@@ -23096,4 +23098,423 @@ fn r93_ok_run_has_null_cause_and_old_record_without_cause_resumes() {
     let (v2, status2) = f.run(&r).unwrap();
     assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
     assert!(v2["cause"].is_null(), "{v2}");
+}
+
+fn lineage_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test Author")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test Author")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_lineage_repo(dir: &Path, origin: &str, branch: Option<&str>) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    lineage_git(dir, &["init", "-b", "main"]);
+    lineage_git(dir, &["remote", "add", "origin", origin]);
+    std::fs::write(dir.join(".gitignore"), "ignored.tmp\n").unwrap();
+    std::fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+    lineage_git(dir, &["add", "."]);
+    lineage_git(dir, &["commit", "-m", "init"]);
+    if let Some(b) = branch {
+        if b != "main" {
+            lineage_git(dir, &["checkout", "-b", b]);
+        }
+    } else {
+        lineage_git(dir, &["checkout", "--detach", "HEAD"]);
+    }
+    lineage_git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn independent_worktree_tree(dir: &Path) -> String {
+    let tmp = dir.parent().unwrap().join(format!(
+        "indep-idx-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    for args in [
+        &["read-tree", "HEAD"][..],
+        &["add", "-A"][..],
+        &["write-tree"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_INDEX_FILE", &tmp)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "indep git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args == ["write-tree"] {
+            let _ = std::fs::remove_file(&tmp);
+            return String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        }
+    }
+    unreachable!()
+}
+
+fn installed_policy_sha256() -> Value {
+    match std::fs::read("/etc/agent-platform/policy.json") {
+        Ok(bytes) => json!(format!("{:x}", sha2::Sha256::digest(&bytes))),
+        Err(_) => Value::Null,
+    }
+}
+
+// spec: specs/ap/run-object.md#R1
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r1_author_lineage_without_intent_opens_and_closes_run() {
+    for (repo, origin, role, branch, out) in [
+        (
+            "park-kyungchan/lifecycle-platform",
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            "implementer",
+            "lifecycle/test-branch",
+            "lc.md",
+        ),
+        (
+            "park-kyungchan/academy-platform",
+            "git@github.com:park-kyungchan/academy-platform.git",
+            "fixer",
+            "academy/fix-1",
+            "ac.md",
+        ),
+    ] {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let base = init_lineage_repo(&f.t.join("cwd"), origin, Some(branch));
+        let mut r = f.request(out);
+        r["role"] = json!(role);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{repo}: {v}");
+        assert_eq!(v["run_object"]["start"], "applied", "{repo}: {v}");
+        assert_eq!(v["run_object"]["close"], "applied", "{repo}: {v}");
+        assert!(v["run_object"]["key"].is_string(), "{repo}: {v}");
+        let expected_trace = format!("branch:{repo}#{branch}");
+        let calls = &f.store().calls;
+        assert_eq!(calls.len(), 2, "{repo}: {calls:?}");
+        assert_eq!(calls[0].0, ["action", "apply", "--client", "ap"], "{repo}");
+        assert_eq!(calls[1].0, ["action", "apply", "--client", "ap"], "{repo}");
+        let start = &calls[0].1;
+        assert_eq!(start["action_type"], "start_run");
+        assert_eq!(start["agent"], "ap-run");
+        assert_eq!(start["role"], "dispatch");
+        assert_eq!(
+            start["parameters"],
+            json!({
+                "role": role,
+                "runtime": "claude",
+                "model": "sonnet",
+                "effort": "high",
+                "account": "a1",
+                "session": v["attempts"][0]["session"],
+                "record": f.p(&format!("{out}.run.json")),
+                "stream": f.p(&format!("{out}.stream.jsonl")),
+                "host": object_id("host", "local"),
+                "uses": object_id("account", "a1"),
+                "trace_id": expected_trace,
+            }),
+            "{repo}"
+        );
+        assert!(start["parameters"].get("intent").is_none(), "{repo}");
+        assert_eq!(calls[1].1["action_type"], "close_run");
+        assert_eq!(
+            v["lineage"],
+            json!({
+                "repository": repo,
+                "branch": branch,
+                "base": base,
+                "tree": lineage_git(&f.t.join("cwd"), &["rev-parse", "HEAD^{tree}"]).trim(),
+                "policy_installed": installed_policy_sha256(),
+                "why": null,
+            }),
+            "{repo}"
+        );
+    }
+}
+
+// spec: specs/ap/run-object.md#R13
+#[test]
+fn run_object_r13_lineage_skips_other_repo_reviewer_and_non_worktree() {
+    // Another repository with implementer: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/other-owner/other-repo.git",
+            Some("main"),
+        );
+        let mut r = f.request("other.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+    // Reviewer on lifecycle-platform: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("main"),
+        );
+        let (v, status) = f.run(&f.request("rev.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+    // Implementer in a directory that is not a Git worktree: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let mut r = f.request("nogit.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+}
+
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r7_lineage_detached_name_form_and_too_long() {
+    let origin = "https://github.com/park-kyungchan/lifecycle-platform.git";
+    let prefix = "branch:park-kyungchan/lifecycle-platform#";
+    // Detached HEAD: run object opened without trace_id, lineage.why == "detached".
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let base = init_lineage_repo(&f.t.join("cwd"), origin, None);
+        let mut r = f.request("det.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"]["start"], "applied");
+        assert_eq!(v["run_object"]["close"], "applied");
+        let params = &f.store().bodies("start_run")[0]["parameters"];
+        assert!(params.get("trace_id").is_none(), "{params}");
+        assert_eq!(v["lineage"]["branch"], Value::Null);
+        assert_eq!(v["lineage"]["base"], base);
+        assert_eq!(v["lineage"]["why"], "detached");
+    }
+    // Over 128 bytes: run object opened without trace_id, lineage.why == "too_long", branch uncut.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let long_branch = "a".repeat(129 - prefix.len());
+        assert_eq!(format!("{prefix}{long_branch}").len(), 129);
+        init_lineage_repo(&f.t.join("cwd"), origin, Some(&long_branch));
+        let mut r = f.request("long.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert!(
+            f.store().bodies("start_run")[0]["parameters"]
+                .get("trace_id")
+                .is_none()
+        );
+        assert_eq!(v["lineage"]["branch"], long_branch);
+        assert_eq!(v["lineage"]["why"], "too_long");
+    }
+    // Exactly 128 bytes: trace_id IS sent.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let exact_branch = "b".repeat(128 - prefix.len());
+        let expected = format!("{prefix}{exact_branch}");
+        assert_eq!(expected.len(), 128);
+        init_lineage_repo(&f.t.join("cwd"), origin, Some(&exact_branch));
+        let mut r = f.request("exact.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            f.store().bodies("start_run")[0]["parameters"]["trace_id"],
+            expected
+        );
+        assert_eq!(v["lineage"]["why"], Value::Null);
+    }
+    // Non-ASCII UTF-8 branch: valid in Git, invalid for printable ASCII trace_id -> name_form.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(&f.t.join("cwd"), origin, Some("café"));
+        let mut r = f.request("utf8.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert!(
+            f.store().bodies("start_run")[0]["parameters"]
+                .get("trace_id")
+                .is_none()
+        );
+        assert_eq!(v["lineage"]["branch"], "café");
+        assert_eq!(v["lineage"]["why"], "name_form");
+    }
+}
+
+// spec: specs/ap/run-object.md#R10
+#[test]
+fn run_object_r10_lineage_store_refusal_does_not_fail_run() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    f.way("start_run", vec![Way::Refuse("store_busy")]);
+    init_lineage_repo(
+        &f.t.join("cwd"),
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/refused"),
+    );
+    let mut r = f.request("ref.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["state"], "ok", "{v}");
+    assert_eq!(
+        v["run_object"],
+        json!({"key": null, "start": "store_busy", "close": null}),
+        "{v}"
+    );
+    assert_eq!(
+        v["lineage"]["repository"],
+        "park-kyungchan/lifecycle-platform"
+    );
+    assert_eq!(v["lineage"]["branch"], "feat/refused");
+    assert!(v["lineage"]["tree"].is_string(), "{v}");
+    assert_eq!(v["lineage"]["why"], Value::Null);
+}
+
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r8_lineage_tree_reflects_worktree_changes_and_preserves_real_index() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    let base = init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/dirty"),
+    );
+    let base_tree = lineage_git(&cwd, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    let custom_policy = json!({
+        "models": {"allowed": ["sonnet"], "never": []},
+        "accounts": {"claude": [f.p("a1")]},
+    });
+    f.policy_is(&custom_policy);
+    let used_policy_sha = format!(
+        "{:x}",
+        sha2::Sha256::digest(std::fs::read(f.policy.as_ref().unwrap()).unwrap())
+    );
+    let index_path = cwd.join(".git/index");
+    let index_bytes_before = std::fs::read(&index_path).unwrap();
+    let index_mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    f.mode("a1", "script");
+    std::fs::write(
+        f.t.join("bin/script-a1.sh"),
+        "echo after > tracked.txt\necho new > untracked.txt\necho skip > ignored.tmp\necho done\n",
+    )
+    .unwrap();
+    let mut r = f.request("tree.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let index_bytes_after = std::fs::read(&index_path).unwrap();
+    let index_mtime_after = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        index_bytes_after, index_bytes_before,
+        "real index bytes changed"
+    );
+    assert_eq!(
+        index_mtime_after, index_mtime_before,
+        "real index mtime changed"
+    );
+    let expected_tree = independent_worktree_tree(&cwd);
+    assert_ne!(expected_tree, base_tree, "expected changed worktree tree");
+    assert_eq!(v["lineage"]["base"], base);
+    assert_eq!(v["lineage"]["tree"], expected_tree);
+    assert_eq!(v["policy"]["sha256"], used_policy_sha);
+    assert_eq!(v["lineage"]["policy_installed"], installed_policy_sha256());
+    // With host `pc` and no PC config in policy, patch is not applied so lineage.tree is null.
+    let mut f2 = Fake::new();
+    f2.ont = Some(FakeOnt::with(&[]));
+    let base2 = init_lineage_repo(
+        &f2.t.join("cwd"),
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/pc-unplaced"),
+    );
+    let mut r2 = f2.request("pc-unplaced.md");
+    r2["role"] = json!("implementer");
+    r2["host"] = json!("pc");
+    r2["limits"] = json!({"scratch": f2.p("scratch")});
+    let (v2, status2) = f2.run(&r2).unwrap();
+    assert_eq!(status2, 3, "{v2}");
+    assert_eq!(v2["lineage"]["base"], base2);
+    assert_eq!(v2["lineage"]["tree"], Value::Null);
+    assert!(f2.store().bodies("start_run").is_empty());
+}
+
+// spec: specs/ap/run-object.md#R7
+#[test]
+fn run_object_r7_intent_with_lineage_keeps_all_and_adds_trace_id() {
+    // Author with intent on lifecycle-platform: keeps intent + store, adds trace_id + lineage.
+    {
+        let mut f = Fake::new();
+        let mut r = f.for_intent("int-auth.md");
+        r["role"] = json!("implementer");
+        let base = init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("feat/with-intent"),
+        );
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let start = &f.store().bodies("start_run")[0]["parameters"];
+        assert_eq!(start["intent"], object_id("intent", "i-1"));
+        assert_eq!(
+            start["trace_id"],
+            "branch:park-kyungchan/lifecycle-platform#feat/with-intent"
+        );
+        assert_eq!(v["lineage"]["base"], base);
+        assert_eq!(v["lineage"]["why"], Value::Null);
+    }
+    // Reviewer with intent on lifecycle-platform: keeps intent, no trace_id, lineage null.
+    {
+        let mut f = Fake::new();
+        let r = f.for_intent("int-rev.md");
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("feat/with-intent"),
+        );
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let start = &f.store().bodies("start_run")[0]["parameters"];
+        assert_eq!(start["intent"], object_id("intent", "i-1"));
+        assert!(start.get("trace_id").is_none(), "{start}");
+        assert_eq!(v["lineage"], Value::Null);
+    }
 }
