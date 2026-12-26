@@ -5495,6 +5495,7 @@ fn r16_r17_gate_new_forms_order_and_close_answer() {
         "Gate: check: new: adds read op; still judged by read_rights_check",
         "- **Gate: `check`: new: adds read op; still judged by `policy::check`**",
         "Gate: check: NEW: adds read op; Still Judged By ci/test_foo.py",
+        "Gate: check: new: adds filter; still judged by none_of filter of search.rs",
     ] {
         let body = format!("Verdict: accept\nhead\n{line}\nGate: check.py: no\n");
         let v = eval(&mut h, body.as_bytes());
@@ -5516,6 +5517,14 @@ fn r16_r17_gate_new_forms_order_and_close_answer() {
         "Gate: check: new: ; still judged by rights_check",
         "Gate: check: new: still judged by rights_check",
         "Gate: check: new: adds read op; still judged by rights_check; still judged by ",
+        "Gate: check: new: adds read op; still judged by none",
+        "Gate: check: new: adds read op; still judged by **Nothing**.",
+        "Gate: check: new: adds read op; still judged by `no check`",
+        "Gate: check: new: adds read op; still judged by NO ONE",
+        "Gate: check: new: adds read op; still judged by (nobody)",
+        "Gate: check: new: adds read op; still judged by `N/A`",
+        "Gate: check: new: adds read op; still judged by NA",
+        "Gate: check: new: adds read op; still judged by \"unknown\"",
     ] {
         let body = format!("Verdict: accept\nhead\n{bad}\nGate: check.py: no\n");
         let v = eval(&mut h, body.as_bytes());
@@ -5600,25 +5609,28 @@ fn r16_r17_gate_new_forms_order_and_close_answer() {
     assert!(ans.get("less").is_none());
     h.finish();
 
-    // 6. `close` refuses `gate_answer_missing` for `new` without `still judged by <name>` and `gate_weakened` for `new` beside `yes`.
-    let miss_rep = h.report_path(
-        b"Verdict: accept\nhead\nGate: check: new: missing check\nGate: check.py: no\n",
-    );
-    h.steps.push_back(get(
-        "review",
-        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
-    ));
-    let err = execute(
-        &mut h,
-        "close",
-        &json!({"review": id("review"), "report": miss_rep}),
-    )
-    .unwrap_err();
-    assert_eq!(
-        (err.code, err.field.as_str(), err.detail),
-        ("gate_answer_missing", "report", json!({"files": ["check"]}))
-    );
-    h.finish();
+    // 6. `close` refuses `gate_answer_missing` for `new` without `still judged by <name>` or with `still judged by none`, and `gate_weakened` for `new` beside `yes`.
+    for bad_body in [
+        b"Verdict: accept\nhead\nGate: check: new: missing check\nGate: check.py: no\n".as_slice(),
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by none\nGate: check.py: no\n".as_slice(),
+    ] {
+        let miss_rep = h.report_path(bad_body);
+        h.steps.push_back(get(
+            "review",
+            json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+        ));
+        let err = execute(
+            &mut h,
+            "close",
+            &json!({"review": id("review"), "report": miss_rep}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str(), err.detail),
+            ("gate_answer_missing", "report", json!({"files": ["check"]}))
+        );
+        h.finish();
+    }
 
     let weak_rep = h.report_path(
         b"Verdict: accept\nhead\nGate: check: new: ok; still judged by auth\nGate: check: yes: bypass\nGate: check.py: no\n",

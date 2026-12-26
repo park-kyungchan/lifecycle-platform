@@ -682,6 +682,23 @@ fn strip_path_prefix<'a>(s: &'a str, file: &str) -> Option<&'a str> {
     None
 }
 
+fn names_no_check(check: &str) -> bool {
+    let mut parts = check.split_whitespace();
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    match parts.next() {
+        None => ["none", "nothing", "nobody", "n/a", "na", "unknown"]
+            .iter()
+            .any(|w| first.eq_ignore_ascii_case(w)),
+        Some(second) if parts.next().is_none() => {
+            first.eq_ignore_ascii_case("no")
+                && (second.eq_ignore_ascii_case("check") || second.eq_ignore_ascii_case("one"))
+        }
+        Some(_) => false,
+    }
+}
+
 fn parse_verdict(raw: &str) -> Option<AnswerKind> {
     let trimmed = raw.trim();
     let unwrapped = strip_wrapped_pair(trimmed, "**")
@@ -721,14 +738,8 @@ fn parse_verdict(raw: &str) -> Option<AnswerKind> {
                     .trim();
                 let after_phrase = &rest[pos + phrase.len()..];
                 let has_space = after_phrase.starts_with([' ', '\t']);
-                let check = after_phrase
-                    .trim()
-                    .trim_matches(['`', '*', '_', '.', ',', ';', ':', ')']);
-                if before_ok
-                    && has_space
-                    && !what.is_empty()
-                    && check.chars().any(char::is_alphanumeric)
-                {
+                let check = after_phrase.trim_matches(|c: char| !c.is_alphanumeric());
+                if before_ok && has_space && !what.is_empty() && !names_no_check(check) {
                     return Some(AnswerKind::New);
                 }
             }
