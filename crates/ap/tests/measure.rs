@@ -86,6 +86,12 @@ struct Fake {
     bounds: Vec<u64>,
     /// Optional policy file path returned by `System::policy_file`.
     policy: Option<PathBuf>,
+    /// Whole-call refusal code returned by `ont read` (e.g. `store_busy`, `invalid_argument`, `not_granted`).
+    read_list_refuse: Option<&'static str>,
+    /// Per-item refusal `(op, code)` returned once inside `ont read` answers.
+    item_refuse: Vec<(&'static str, &'static str)>,
+    /// Remaining `store_busy` answers for single `ont <op>` calls (and optional `object_type` for `search`).
+    single_busy: Vec<(&'static str, Option<&'static str>, usize)>,
 }
 /// The limits of a read from 1,000 halved down to 1.
 const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
@@ -111,6 +117,9 @@ impl Fake {
             unqualified: vec![],
             bounds: vec![],
             policy: None,
+            read_list_refuse: None,
+            item_refuse: vec![],
+            single_busy: vec![],
         }
     }
     /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
@@ -151,6 +160,9 @@ impl Fake {
     }
     /// The `ont read` handler (`engine/specs/ont/read-sql.md` R48): 1 to 32 items of one domain.
     fn read_list(&mut self, input: &Value, ms: u64) -> Answer {
+        if let Some(code) = self.read_list_refuse {
+            return reply(&json!({"status": "refused", "code": code}));
+        }
         assert_eq!(input["domain"], "work");
         let reads = input["reads"].as_array().expect("reads array");
         assert!((1..=32).contains(&reads.len()), "read list bounds");
@@ -158,6 +170,16 @@ impl Fake {
         for item in reads {
             let op = item["op"].as_str().expect("op");
             let req = &item["request"];
+            if let Some(pos) = self.item_refuse.iter().position(|(o, _)| *o == op) {
+                let (_, code) = self.item_refuse.remove(pos);
+                let exit = if code == "store_busy" || code == "read_list_timeout" {
+                    2
+                } else {
+                    1
+                };
+                answers.push(json!({"exit": exit, "answer": {"status": "refused", "code": code}}));
+                continue;
+            }
             let r = match op {
                 "get" => self.get(req),
                 "search" => match self.failing(req) {
@@ -452,6 +474,14 @@ impl System for Fake {
         assert_eq!(program, "ont");
         self.calls.push((args.to_vec(), input.clone()));
         self.bounds.push(ms);
+        if let Some(pos) = self.single_busy.iter().position(|(op, kind, left)| {
+            *op == args[0]
+                && *left > 0
+                && kind.is_none_or(|k| input["object_type"].as_str() == Some(k))
+        }) {
+            self.single_busy[pos].2 -= 1;
+            return reply(&json!({"status": "refused", "code": "store_busy"}));
+        }
         let failing = (args[0] == "search").then(|| self.failing(input)).flatten();
         match args[0].as_str() {
             "search" if failing.is_some() => Err(ap::host::Failure {
@@ -496,6 +526,7 @@ impl System for Fake {
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
     }
+    fn pause(&mut self, _: Duration) {}
 }
 
 /// Evaluates a store `where` filter against an object's fields in the test fake.
@@ -5123,6 +5154,149 @@ fn cost_answer_is_byte_equal_across_all_by_values_and_intent() {
         assert_eq!(f.calls.len(), 1, "expected 1 batched ont read for {label}");
         assert_eq!(f.calls[0].0[0], "read", "expected ont read for {label}");
     }
+}
+
+fn cost_fallback_fixture(bed: &Bed) -> Fake {
+    let mut f = cost_store(bed);
+    f.put(
+        "intent",
+        "gadget",
+        json!({"status": "confirmed", "lead_session": "lead-s1"}),
+    );
+    f.put(
+        "merge",
+        "m-landed",
+        json!({"outcome": "landed", "intent": oid("intent", "gadget"), "closed_at": "2026-11-17T11:00:00Z"}),
+    );
+    f
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_whole_busy_falls_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("store_busy");
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls[0].0[0], "read");
+    assert!(f.calls[1..].iter().all(|(a, _)| a[0] != "read"));
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_unknown_falls_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("invalid_argument");
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls[0].0[0], "read");
+    assert!(f.calls[1..].iter().all(|(a, _)| a[0] != "read"));
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_item_timeout_and_busy_fall_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    for (op, code) in [("log", "read_list_timeout"), ("search", "store_busy")] {
+        let mut f = cost_fallback_fixture(&bed);
+        f.item_refuse.push((op, code));
+        let got = serde_json::to_string(&cost(&mut f, ask.clone())).unwrap();
+        assert_eq!(got, good_bytes, "item {op} {code}");
+        assert!(f.calls.iter().any(|(a, _)| a[0] == op), "item {op} {code}");
+    }
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_single_search_retries_once_on_store_busy() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "store_busy"));
+    f.single_busy.push(("search", Some("merge"), 1));
+    let got = serde_json::to_string(&cost(&mut f, ask.clone())).unwrap();
+    assert_eq!(got, good_bytes, "single search busy once");
+    assert_eq!(
+        f.calls
+            .iter()
+            .filter(|(a, b)| a[0] == "search" && b["object_type"] == "merge")
+            .count(),
+        2
+    );
+
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "store_busy"));
+    f.single_busy.push(("search", Some("merge"), 2));
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("store_busy"))
+    );
+    assert_eq!(
+        f.calls
+            .iter()
+            .filter(|(a, b)| a[0] == "search" && b["object_type"] == "merge")
+            .count(),
+        2
+    );
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_single_log_retries_twice_on_store_busy() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("log", "store_busy"));
+    f.single_busy.push(("log", None, 2));
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls.iter().filter(|(a, _)| a[0] == "log").count(), 3);
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_not_granted_passes_through() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("not_granted");
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("not_granted"))
+    );
+    assert_eq!(f.calls.len(), 1);
+
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "not_granted"));
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("not_granted"))
+    );
+    assert_eq!(f.calls.len(), 1);
 }
 
 // spec: specs/ap/measure.md#R9

@@ -1,9 +1,9 @@
 //! The function `cost` (`specs/ap/measure.md` R9, R10): what a window of UTC days cost, from the runs' `days`, the
 //! merged units' `merge_unit` log and the API credit's runs. It reads the store only.
 use super::sessions::day_start;
-use crate::host::{Failure, System, error, fail, id, ont_within, unread};
+use crate::host::{Failure, System, error, fail, id};
 use crate::store;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const BY: [&str; 6] = ["role", "intent", "unit", "day", "runtime", "account"];
@@ -51,22 +51,6 @@ fn run_select(w: &Window) -> Vec<&'static str> {
     sel
 }
 
-/// Flatten engine field entries (`{"kind":"value","value":v}`) into plain JSON values.
-/// Candidate to share via `crates/ap/src/store.rs` alongside `lifecycle/intent-show-read`.
-fn field_values(fields: &Map<String, Value>) -> Value {
-    fields
-        .iter()
-        .map(|(k, v)| {
-            let val = if v["kind"] == "value" {
-                v["value"].clone()
-            } else {
-                Value::Null
-            };
-            (k.clone(), val)
-        })
-        .collect()
-}
-
 /// Append search rows from one `ont search` answer and return the next continuation if any.
 fn take_search_page(
     kind: &str,
@@ -84,7 +68,7 @@ fn take_search_page(
         let (Some(key), Some(fields)) = (key, fields) else {
             return Err(error("store_answer_unreadable", kind));
         };
-        out.push((key.to_owned(), field_values(fields)));
+        out.push((key.to_owned(), store::values(fields)));
     }
     match &r["continuation"] {
         Value::Null => Ok(None),
@@ -190,10 +174,6 @@ impl ReadJob {
             ReadJob::Log { .. } => "log",
         }
     }
-    fn halvable_error(f: &Failure) -> bool {
-        f.code == "process_failed"
-            && (f.detail["cause"] == "output_too_large" || f.detail["cause"] == "timeout")
-    }
 }
 
 struct CostReads {
@@ -203,7 +183,27 @@ struct CostReads {
     merge_log: store::Logged,
 }
 
-/// Run a single remaining job through the normal per-command path (preserving halving/retry).
+/// Issue one `ont read` batch (`engine/specs/ont/read-sql.md` R48) through `store::answer_in`
+/// (0 retries, 5 s bound). Named `read_list` to match consolidation into `crates/ap/src/store.rs`
+/// alongside `lifecycle/intent-show-read`.
+fn read_list(s: &mut impl System, st: Option<&str>, body: &Value) -> Result<Value, Failure> {
+    store::answer_in(s, st, &["read"], body, (0, 5_000))
+}
+
+/// True when a whole-`ont read` failure should fall back to single `store.rs` calls:
+/// unknown command (`invalid_argument`), busy at snapshot (`store_busy`), late
+/// (`timeout` / `read_list_timeout`), or too large (`output_too_large`).
+fn read_list_fallback(f: &Failure) -> bool {
+    store::halves(f, true)
+        || (f.code == store::REFUSED
+            && matches!(
+                f.detail["code"].as_str(),
+                Some("invalid_argument" | "store_busy" | "read_list_timeout")
+            ))
+}
+
+/// Run a single remaining job through the `crates/ap/src/store.rs` read calls
+/// (preserving their `store_busy` retries and page-limit halving without adding a second retry).
 fn run_single_job(
     s: &mut impl System,
     st: Option<&str>,
@@ -237,24 +237,12 @@ fn run_single_job(
                 if let Some(c) = &cur_cont {
                     q["continuation"] = c.clone();
                 }
-                let reply = ont_within(s, &json!({"store": st}), &["search"], &q, 5_000);
-                let v: Value = match reply {
-                    Err(f) if ReadJob::halvable_error(&f) && cur_limit > 1 => {
+                let v = match store::call_in(s, st, &["search"], &q, (1, 5_000)) {
+                    Err(f) if store::halves(&f, true) && cur_limit > 1 => {
                         cur_limit = (cur_limit / 2).max(1);
                         continue;
                     }
-                    Err(f) => return Err(f),
-                    Ok(r) => {
-                        let parsed: Value = serde_json::from_slice(&r.bytes)
-                            .map_err(|_| unread("store_answer_unreadable", "search", &r.bytes))?;
-                        if parsed["status"] == "refused" && parsed["code"].is_string() {
-                            return Err(fail(store::REFUSED, "search", parsed));
-                        }
-                        if !r.success || parsed["status"] != "ok" {
-                            return Err(error("store_answer_unreadable", "search"));
-                        }
-                        parsed
-                    }
+                    other => other?,
                 };
                 match take_search_page(kind, &v, cur_cont.as_ref(), &mut out.searches[slot])? {
                     None => break,
@@ -284,15 +272,7 @@ fn run_single_job(
                 if let Some(c) = &cur_cont {
                     q["continuation"] = c.clone();
                 }
-                let r = ont_within(s, &json!({"store": st}), &["log"], &q, 30_000)?;
-                let v: Value = serde_json::from_slice(&r.bytes)
-                    .map_err(|_| unread("store_answer_unreadable", "log", &r.bytes))?;
-                if v["status"] == "refused" && v["code"].is_string() {
-                    return Err(fail(store::REFUSED, "log", v));
-                }
-                if !r.success || v["status"] != "ok" {
-                    return Err(error("store_answer_unreadable", "log"));
-                }
+                let v = store::call(s, st, &["log"], &q)?;
                 match take_log_page(&v, cur_cont.as_ref(), &mut out.merge_log)? {
                     None => break,
                     Some(c) => cur_cont = Some(c),
@@ -315,8 +295,9 @@ fn execute_cost_reads(
         searches: [vec![], vec![], vec![], vec![]],
         merge_log: store::Logged::default(),
     };
+    let mut use_read_list = store::service_socket(s).is_none();
     while !jobs.is_empty() {
-        if jobs.len() == 1 {
+        if !use_read_list || jobs.len() == 1 {
             let job = jobs.remove(0);
             run_single_job(s, st, job, &mut out)?;
             continue;
@@ -325,13 +306,14 @@ fn execute_cost_reads(
         let batch: Vec<ReadJob> = jobs.drain(..batch_len).collect();
         let items: Vec<Value> = batch.iter().map(ReadJob::to_item).collect();
         let body = json!({"domain": READ_DOMAIN, "reads": items});
-        let reply = ont_within(s, &json!({"store": st}), &["read"], &body, 5_000);
-        let v: Value = match reply {
-            Err(f) if ReadJob::halvable_error(&f) => {
-                // Combined batch overflowed ANSWER_LIMIT or hit timeout: run pending jobs singly,
-                // starting search jobs at half their limit so a failing 1000 page isn't repeated.
+        let v: Value = match read_list(s, st, &body) {
+            Err(f) if read_list_fallback(&f) => {
+                let halve = store::halves(&f, true);
+                if f.code == store::REFUSED && f.detail["code"] == "invalid_argument" {
+                    use_read_list = false;
+                }
                 for job in batch {
-                    let halved = match job {
+                    let next = match job {
                         ReadJob::Search {
                             slot,
                             kind,
@@ -339,7 +321,7 @@ fn execute_cost_reads(
                             select,
                             limit,
                             continuation,
-                        } => ReadJob::Search {
+                        } if halve => ReadJob::Search {
                             slot,
                             kind,
                             filter,
@@ -349,22 +331,12 @@ fn execute_cost_reads(
                         },
                         other => other,
                     };
-                    run_single_job(s, st, halved, &mut out)?;
+                    run_single_job(s, st, next, &mut out)?;
                 }
                 continue;
             }
             Err(f) => return Err(f),
-            Ok(r) => {
-                let parsed: Value = serde_json::from_slice(&r.bytes)
-                    .map_err(|_| unread("store_answer_unreadable", "read", &r.bytes))?;
-                if parsed["status"] == "refused" && parsed["code"].is_string() {
-                    return Err(fail(store::REFUSED, "read", parsed));
-                }
-                if !r.success || parsed["status"] != "ok" {
-                    return Err(error("store_answer_unreadable", "read"));
-                }
-                parsed
-            }
+            Ok(v) => v,
         };
         let answers = v["answers"]
             .as_array()
@@ -407,7 +379,7 @@ fn execute_cost_reads(
                     let fields = obs["fields"]
                         .as_object()
                         .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
-                    let flat = field_values(fields);
+                    let flat = store::values(fields);
                     out.lead_session = flat["lead_session"]
                         .as_str()
                         .filter(|l| !l.is_empty())
