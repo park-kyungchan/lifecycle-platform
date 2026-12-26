@@ -1662,7 +1662,7 @@ fn day_value(day: &str, d: &Day) -> Value {
 }
 /// The intent of a run the pass makes (R5): the intent whose `directory` is the cwd or its longest parent, else the
 /// intent whose `lead_session` is the session.
-fn intent_of(intents: &[store::Found], cwd: &str, session: &str) -> Option<String> {
+pub(crate) fn intent_of(intents: &[store::Found], cwd: &str, session: &str) -> Option<String> {
     let by_dir = intents
         .iter()
         .filter_map(|(k, f)| Some((k, f["directory"].as_str()?)))
@@ -1675,6 +1675,9 @@ fn intent_of(intents: &[store::Found], cwd: &str, session: &str) -> Option<Strin
         });
     if let Some((k, _)) = by_dir {
         return Some(k.clone());
+    }
+    if session.is_empty() {
+        return None;
     }
     intents
         .iter()

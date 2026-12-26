@@ -6756,3 +6756,105 @@ fn the_real_engine_without_its_store_is_said_to_be_down() {
         assert_eq!(e["error"]["detail"], ap::host::STORE_DOWN, "{said}");
     }
 }
+
+// spec: specs/ap/run-object.md#R16
+#[test]
+fn lineage_open_and_closed_runs_without_intent_are_joined_not_doubled() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let work = bed.dir.path("work");
+    let rec_open = bed.stage(
+        "units/u1/open.implementer.md.run.json",
+        "implementer",
+        "s-open-nointent",
+        "2026-11-18T09:00:00Z",
+    );
+    let rec_closed = bed.stage(
+        "units/u1/closed.fixer.md.run.json",
+        "fixer",
+        "s-closed-nointent",
+        "2026-11-18T09:05:00Z",
+    );
+    let trace_open = "branch:park-kyungchan/lifecycle-platform#feat/open";
+    let trace_closed = "branch:park-kyungchan/academy-platform#feat/closed";
+    f.put(
+        "run",
+        "run-open-1",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-18T09:00:00Z",
+            "record": rec_open, "session": "s-open-nointent", "trace_id": trace_open
+        }),
+    );
+    f.put(
+        "run",
+        "run-closed-1",
+        json!({
+            "role": "fixer", "runtime": "claude", "model": OPUS,
+            "status": "closed", "state": "ok",
+            "started_at": "2026-11-18T09:05:00Z", "ended_at": "2026-11-18T09:20:00Z",
+            "record": rec_closed, "session": "s-closed-nointent", "trace_id": trace_closed
+        }),
+    );
+    let rec_nostage = "/var/lib/agent-platform/missing/s3.run.json";
+    f.put(
+        "run",
+        "run-open-nostage",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-18T09:10:00Z",
+            "record": rec_nostage, "session": "s-open-nostage",
+            "trace_id": "branch:park-kyungchan/lifecycle-platform#feat/nostage"
+        }),
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-open-nointent/projects/-scratch-work/s-open-nointent.jsonl",
+        &[msg(
+            "s-open-nointent",
+            "2026-11-18T09:01:00Z",
+            &work,
+            "m-open",
+        )],
+        "2026-11-18T09:01:01Z",
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-closed-nointent/projects/-scratch-work/s-closed-nointent.jsonl",
+        &[msg(
+            "s-closed-nointent",
+            "2026-11-18T09:06:00Z",
+            &work,
+            "m-closed",
+        )],
+        "2026-11-18T09:06:01Z",
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-open-nostage/projects/-scratch-work/s-open-nostage.jsonl",
+        &[msg(
+            "s-open-nostage",
+            "2026-11-18T09:11:00Z",
+            &work,
+            "m-nostage",
+        )],
+        "2026-11-18T09:11:01Z",
+    );
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["runs"]["recorded"], 0, "{line}");
+    assert_eq!(line["runs"]["measured"], 3, "{line}");
+    let record_sessions: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, body)| body["action_type"] == "record_session")
+        .collect();
+    assert!(record_sessions.is_empty(), "{record_sessions:?}");
+    let open = f.run_of("record", &rec_open);
+    assert_eq!(open["trace_id"], trace_open);
+    assert_eq!(open["status"], "running");
+    assert_eq!(days(&open), [("2026-11-18".to_owned(), 1)]);
+    let closed = f.run_of("record", &rec_closed);
+    assert_eq!(closed["trace_id"], trace_closed);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(days(&closed), [("2026-11-18".to_owned(), 1)]);
+    let nostage = f.run_of("record", rec_nostage);
+    assert_eq!(nostage["status"], "running");
+    assert_eq!(days(&nostage), [("2026-11-18".to_owned(), 1)]);
+}

@@ -344,12 +344,34 @@ impl FakeOnt {
         if let Some(Way::Refuse(code)) = way {
             return refuse(code);
         }
-        // The read of the holds on host `pc` (R58): one search of the active holds.
+        // The read of the holds on host `pc` (R58) or of intents for lineage resolution (R7).
         if action == "search" {
             if matches!(way, Some(Way::Lost)) {
                 return Err(());
             }
-            assert_eq!(input["object_type"], "hold", "{input}");
+            let kind = input["object_type"].as_str().unwrap_or_default();
+            if kind == "intent" {
+                let objects: Vec<Value> = self
+                    .objects
+                    .iter()
+                    .filter_map(|(k, f)| Some((k.strip_prefix("intent:")?, f)))
+                    .map(|(key, f)| {
+                        let fields: serde_json::Map<String, Value> = f
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                            .collect();
+                        json!({"id": object_id("intent", key), "head": {"fields": fields}})
+                    })
+                    .collect();
+                return Ok((
+                    true,
+                    json!({"status": "ok", "result": {"basis": {"qualified": true},
+                        "objects": objects, "continuation": null}}),
+                ));
+            }
+            assert_eq!(kind, "hold", "{input}");
             assert_eq!(
                 input["where"],
                 json!({"all": [{"eq": ["status", "active"]}]})
@@ -1216,6 +1238,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "cpu_seconds",
         "policy",
         "run_object",
+        "lineage",
         "auth",
         "auth_fault",
         "home",
@@ -4711,6 +4734,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "home",
         "policy",
         "run_object",
+        "lineage",
         "limits",
         "cause",
     ];
@@ -23096,4 +23120,850 @@ fn r93_ok_run_has_null_cause_and_old_record_without_cause_resumes() {
     let (v2, status2) = f.run(&r).unwrap();
     assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
     assert!(v2["cause"].is_null(), "{v2}");
+}
+
+fn lineage_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test Author")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test Author")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_lineage_repo(dir: &Path, origin: &str, branch: Option<&str>) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    lineage_git(dir, &["init", "-b", "main"]);
+    lineage_git(dir, &["remote", "add", "origin", origin]);
+    std::fs::write(dir.join(".gitignore"), "ignored.tmp\n").unwrap();
+    std::fs::write(dir.join("tracked.txt"), "before\n").unwrap();
+    lineage_git(dir, &["add", "."]);
+    lineage_git(dir, &["commit", "-m", "init"]);
+    if let Some(b) = branch {
+        if b != "main" {
+            lineage_git(dir, &["checkout", "-b", b]);
+        }
+    } else {
+        lineage_git(dir, &["checkout", "--detach", "HEAD"]);
+    }
+    lineage_git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn independent_worktree_tree(dir: &Path) -> String {
+    let tmp = dir.parent().unwrap().join(format!(
+        "indep-idx-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    for args in [
+        &["read-tree", "HEAD"][..],
+        &["add", "-A"][..],
+        &["write-tree"][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_INDEX_FILE", &tmp)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "indep git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args == ["write-tree"] {
+            let _ = std::fs::remove_file(&tmp);
+            return String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        }
+    }
+    unreachable!()
+}
+
+fn installed_policy_sha256() -> Value {
+    match std::fs::read("/etc/agent-platform/policy.json") {
+        Ok(bytes) => json!(format!("{:x}", sha2::Sha256::digest(&bytes))),
+        Err(_) => Value::Null,
+    }
+}
+
+// spec: specs/ap/run-object.md#R1
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r1_author_lineage_without_intent_opens_and_closes_run() {
+    for (repo, origin, role, branch, out) in [
+        (
+            "park-kyungchan/lifecycle-platform",
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            "implementer",
+            "lifecycle/test-branch",
+            "lc.md",
+        ),
+        (
+            "park-kyungchan/academy-platform",
+            "git@github.com:park-kyungchan/academy-platform.git",
+            "fixer",
+            "academy/fix-1",
+            "ac.md",
+        ),
+    ] {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let base = init_lineage_repo(&f.t.join("cwd"), origin, Some(branch));
+        let mut r = f.request(out);
+        r["role"] = json!(role);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{repo}: {v}");
+        assert_eq!(v["run_object"]["start"], "applied", "{repo}: {v}");
+        assert_eq!(v["run_object"]["close"], "applied", "{repo}: {v}");
+        assert!(v["run_object"]["key"].is_string(), "{repo}: {v}");
+        let expected_trace = format!("branch:{repo}#{branch}");
+        let calls = &f.store().calls;
+        assert_eq!(calls.len(), 3, "{repo}: {calls:?}");
+        assert_eq!(calls[0].0, ["search"], "{repo}");
+        assert_eq!(calls[0].1["object_type"], "intent", "{repo}");
+        assert!(calls[0].2 <= 5_000, "{repo}: {}", calls[0].2);
+        assert_eq!(calls[1].0, ["action", "apply", "--client", "ap"], "{repo}");
+        assert_eq!(calls[2].0, ["action", "apply", "--client", "ap"], "{repo}");
+        let start = &calls[1].1;
+        assert_eq!(start["action_type"], "start_run");
+        assert_eq!(start["agent"], "ap-run");
+        assert_eq!(start["role"], "dispatch");
+        assert_eq!(
+            start["parameters"],
+            json!({
+                "role": role,
+                "runtime": "claude",
+                "model": "sonnet",
+                "effort": "high",
+                "account": "a1",
+                "session": v["attempts"][0]["session"],
+                "record": f.p(&format!("{out}.run.json")),
+                "stream": f.p(&format!("{out}.stream.jsonl")),
+                "host": object_id("host", "local"),
+                "uses": object_id("account", "a1"),
+                "trace_id": expected_trace,
+            }),
+            "{repo}"
+        );
+        assert!(start["parameters"].get("intent").is_none(), "{repo}");
+        assert_eq!(calls[2].1["action_type"], "close_run");
+        assert_eq!(
+            v["lineage"],
+            json!({
+                "repository": repo,
+                "branch": branch,
+                "branch_end": null,
+                "base": base,
+                "tree": lineage_git(&f.t.join("cwd"), &["rev-parse", "HEAD^{tree}"]).trim(),
+                "policy_installed": installed_policy_sha256(),
+                "why": null,
+            }),
+            "{repo}"
+        );
+    }
+}
+
+// spec: specs/ap/run-object.md#R13
+#[test]
+fn run_object_r13_lineage_skips_other_repo_reviewer_and_non_worktree() {
+    // Another repository with implementer: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/other-owner/other-repo.git",
+            Some("main"),
+        );
+        let mut r = f.request("other.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+    // Reviewer on lifecycle-platform: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("main"),
+        );
+        let (v, status) = f.run(&f.request("rev.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+    // Implementer in a directory that is not a Git worktree: no run object, no lineage, no store call.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let mut r = f.request("nogit.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"], Value::Null);
+        assert_eq!(v["lineage"], Value::Null);
+        assert!(f.store().calls.is_empty(), "{:?}", f.store().calls);
+    }
+}
+
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r7_lineage_detached_name_form_and_too_long() {
+    let origin = "https://github.com/park-kyungchan/lifecycle-platform.git";
+    let prefix = "branch:park-kyungchan/lifecycle-platform#";
+    // Detached HEAD: run object opened without trace_id, lineage.why == "detached".
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let base = init_lineage_repo(&f.t.join("cwd"), origin, None);
+        let mut r = f.request("det.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["run_object"]["start"], "applied");
+        assert_eq!(v["run_object"]["close"], "applied");
+        let params = &f.store().bodies("start_run")[0]["parameters"];
+        assert!(params.get("trace_id").is_none(), "{params}");
+        assert_eq!(v["lineage"]["branch"], Value::Null);
+        assert_eq!(v["lineage"]["base"], base);
+        assert_eq!(v["lineage"]["why"], "detached");
+    }
+    // Over 128 bytes: run object opened without trace_id, lineage.why == "too_long", branch uncut.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let long_branch = "a".repeat(129 - prefix.len());
+        assert_eq!(format!("{prefix}{long_branch}").len(), 129);
+        init_lineage_repo(&f.t.join("cwd"), origin, Some(&long_branch));
+        let mut r = f.request("long.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert!(
+            f.store().bodies("start_run")[0]["parameters"]
+                .get("trace_id")
+                .is_none()
+        );
+        assert_eq!(v["lineage"]["branch"], long_branch);
+        assert_eq!(v["lineage"]["why"], "too_long");
+    }
+    // Exactly 128 bytes: trace_id IS sent.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        let exact_branch = "b".repeat(128 - prefix.len());
+        let expected = format!("{prefix}{exact_branch}");
+        assert_eq!(expected.len(), 128);
+        init_lineage_repo(&f.t.join("cwd"), origin, Some(&exact_branch));
+        let mut r = f.request("exact.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            f.store().bodies("start_run")[0]["parameters"]["trace_id"],
+            expected
+        );
+        assert_eq!(v["lineage"]["why"], Value::Null);
+    }
+    // Non-ASCII UTF-8 branch: valid in Git, invalid for printable ASCII trace_id -> name_form.
+    {
+        let mut f = Fake::new();
+        f.ont = Some(FakeOnt::with(&[]));
+        init_lineage_repo(&f.t.join("cwd"), origin, Some("café"));
+        let mut r = f.request("utf8.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert!(
+            f.store().bodies("start_run")[0]["parameters"]
+                .get("trace_id")
+                .is_none()
+        );
+        assert_eq!(v["lineage"]["branch"], "café");
+        assert_eq!(v["lineage"]["why"], "name_form");
+    }
+}
+
+// spec: specs/ap/run-object.md#R10
+#[test]
+fn run_object_r10_lineage_store_refusal_does_not_fail_run() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    f.way("start_run", vec![Way::Refuse("store_busy")]);
+    init_lineage_repo(
+        &f.t.join("cwd"),
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/refused"),
+    );
+    let mut r = f.request("ref.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["state"], "ok", "{v}");
+    assert_eq!(
+        v["run_object"],
+        json!({"key": null, "start": "store_busy", "close": null}),
+        "{v}"
+    );
+    assert_eq!(
+        v["lineage"]["repository"],
+        "park-kyungchan/lifecycle-platform"
+    );
+    assert_eq!(v["lineage"]["branch"], "feat/refused");
+    assert!(v["lineage"]["tree"].is_string(), "{v}");
+    assert_eq!(v["lineage"]["why"], Value::Null);
+}
+
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r8_lineage_tree_reflects_worktree_changes_and_preserves_real_index() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    let base = init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/dirty"),
+    );
+    let base_tree = lineage_git(&cwd, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    let custom_policy = json!({
+        "models": {"allowed": ["sonnet"], "never": []},
+        "accounts": {"claude": [f.p("a1")]},
+    });
+    f.policy_is(&custom_policy);
+    let used_policy_sha = format!(
+        "{:x}",
+        sha2::Sha256::digest(std::fs::read(f.policy.as_ref().unwrap()).unwrap())
+    );
+    let index_path = cwd.join(".git/index");
+    let index_bytes_before = std::fs::read(&index_path).unwrap();
+    let index_mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    f.mode("a1", "script");
+    std::fs::write(
+        f.t.join("bin/script-a1.sh"),
+        "echo after > tracked.txt\necho new > untracked.txt\necho skip > ignored.tmp\necho done\n",
+    )
+    .unwrap();
+    let mut r = f.request("tree.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let index_bytes_after = std::fs::read(&index_path).unwrap();
+    let index_mtime_after = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        index_bytes_after, index_bytes_before,
+        "real index bytes changed"
+    );
+    assert_eq!(
+        index_mtime_after, index_mtime_before,
+        "real index mtime changed"
+    );
+    let expected_tree = independent_worktree_tree(&cwd);
+    assert_ne!(expected_tree, base_tree, "expected changed worktree tree");
+    assert_eq!(v["lineage"]["base"], base);
+    assert_eq!(v["lineage"]["tree"], expected_tree);
+    assert_eq!(v["policy"]["sha256"], used_policy_sha);
+    assert_eq!(v["lineage"]["policy_installed"], installed_policy_sha256());
+    // With host `pc` and no PC config in policy, patch is not applied so lineage.tree is null.
+    let mut f2 = Fake::new();
+    f2.ont = Some(FakeOnt::with(&[]));
+    let base2 = init_lineage_repo(
+        &f2.t.join("cwd"),
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/pc-unplaced"),
+    );
+    let mut r2 = f2.request("pc-unplaced.md");
+    r2["role"] = json!("implementer");
+    r2["host"] = json!("pc");
+    r2["limits"] = json!({"scratch": f2.p("scratch")});
+    let (v2, status2) = f2.run(&r2).unwrap();
+    assert_eq!(status2, 3, "{v2}");
+    assert_eq!(v2["lineage"]["base"], base2);
+    assert_eq!(v2["lineage"]["tree"], Value::Null);
+    assert!(f2.store().bodies("start_run").is_empty());
+}
+
+// spec: specs/ap/run-object.md#R7
+#[test]
+fn run_object_r7_intent_with_lineage_keeps_all_and_adds_trace_id() {
+    // Author with intent on lifecycle-platform: keeps intent + store, adds trace_id + lineage.
+    {
+        let mut f = Fake::new();
+        let mut r = f.for_intent("int-auth.md");
+        r["role"] = json!("implementer");
+        let base = init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("feat/with-intent"),
+        );
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let start = &f.store().bodies("start_run")[0]["parameters"];
+        assert_eq!(start["intent"], object_id("intent", "i-1"));
+        assert_eq!(
+            start["trace_id"],
+            "branch:park-kyungchan/lifecycle-platform#feat/with-intent"
+        );
+        assert_eq!(v["lineage"]["base"], base);
+        assert_eq!(v["lineage"]["why"], Value::Null);
+    }
+    // Reviewer with intent on lifecycle-platform: keeps intent, no trace_id, lineage null.
+    {
+        let mut f = Fake::new();
+        let r = f.for_intent("int-rev.md");
+        init_lineage_repo(
+            &f.t.join("cwd"),
+            "https://github.com/park-kyungchan/lifecycle-platform.git",
+            Some("feat/with-intent"),
+        );
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let start = &f.store().bodies("start_run")[0]["parameters"];
+        assert_eq!(start["intent"], object_id("intent", "i-1"));
+        assert!(start.get("trace_id").is_none(), "{start}");
+        assert_eq!(v["lineage"], Value::Null);
+    }
+}
+
+fn collect_object_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Intercepts selected `env ... git ...` calls for a deterministic timeout simulation.
+struct GitTimeout<'a> {
+    inner: &'a mut Fake,
+    timeout_subcmd: &'static str,
+    saw_bound_ms: Vec<u64>,
+}
+impl System for GitTimeout<'_> {
+    fn environment(&self) -> Vec<(String, String)> {
+        self.inner.environment()
+    }
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.inner.wall()
+    }
+    fn units(&self) -> bool {
+        self.inner.units()
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.inner.policy_file()
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+    fn directory(&self, path: &str) -> std::io::Result<PathBuf> {
+        self.inner.directory(path)
+    }
+    fn examine_key(&self, path: &str) -> std::io::Result<ap::host::Examined> {
+        self.inner.examine_key(path)
+    }
+    fn home(&self) -> Option<PathBuf> {
+        self.inner.home()
+    }
+    fn work_root(&self) -> PathBuf {
+        self.inner.work_root()
+    }
+    fn pause(&mut self, d: std::time::Duration) {
+        self.inner.pause(d)
+    }
+    fn network(&mut self) -> std::io::Result<Network> {
+        self.inner.network()
+    }
+    fn way_out(&self) -> Arc<dyn WayOut> {
+        self.inner.way_out()
+    }
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        self.inner.call(program, args, input, ms)
+    }
+    fn call_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+    ) -> Answer {
+        if program == "env" && args.iter().any(|a| a == "git") {
+            self.saw_bound_ms.push(ms);
+            if args.iter().any(|a| a == self.timeout_subcmd) {
+                return Err(Failure {
+                    code: "command_failed",
+                    field: "env".into(),
+                    detail: json!({"cause": "timeout"}),
+                });
+            }
+        }
+        self.inner.call_limit(program, args, input, ms, limit)
+    }
+    fn launch(
+        &mut self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &str,
+        files: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        self.inner.launch(argv, env, cwd, files)
+    }
+}
+
+/// Minimal in-memory store for `ap::measure::answer("cost", ...)` checks.
+struct CostStore {
+    objects: BTreeMap<(String, String), Value>,
+}
+impl System for CostStore {
+    fn environment(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn read(&self, _: &str) -> std::io::Result<Vec<u8>> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unused"))
+    }
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _: u64) -> Answer {
+        assert_eq!(program, "ont", "{args:?}");
+        let op = args[0].as_str();
+        let wrap = |f: &Value| -> serde_json::Map<String, Value> {
+            f.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                .collect()
+        };
+        let reply = match op {
+            "get" => {
+                let id = &input["id"];
+                let key = (
+                    id["object_type"].as_str().unwrap().to_owned(),
+                    id["native_key"].as_str().unwrap().to_owned(),
+                );
+                if let Some(f) = self.objects.get(&key) {
+                    json!({"status": "ok", "result": {"objects": [{
+                        "id": object_id(&key.0, &key.1),
+                        "head": "r1",
+                        "observations": [{"revision": "r1", "fields": wrap(f)}],
+                    }]}})
+                } else {
+                    let bytes = serde_json::to_vec(&json!({
+                        "status": "refused",
+                        "code": "unavailable",
+                    }))
+                    .unwrap();
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+            }
+            "search" => {
+                let kind = input["object_type"].as_str().unwrap();
+                let objects: Vec<Value> = self
+                    .objects
+                    .iter()
+                    .filter(|((k, _), _)| k == kind)
+                    .map(|((_, key), f)| {
+                        json!({"id": object_id(kind, key), "head": {"fields": wrap(f)}})
+                    })
+                    .collect();
+                json!({"status": "ok", "result": {
+                    "basis": {"qualified": true},
+                    "objects": objects,
+                    "continuation": null,
+                }})
+            }
+            "log" => {
+                json!({"status": "ok", "result": {"rows": [], "withheld": 0, "continuation": null}})
+            }
+            "read" => {
+                let bytes = serde_json::to_vec(&json!({
+                    "status": "refused",
+                    "code": "invalid_argument",
+                }))
+                .unwrap();
+                return Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    stdout: bytes.clone(),
+                    bytes,
+                });
+            }
+            other => panic!("unexpected ont op: {other}"),
+        };
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        Ok(Reply {
+            success: true,
+            exit: Some(0),
+            stdout: bytes.clone(),
+            bytes,
+        })
+    }
+    fn launch(
+        &mut self,
+        _: &[String],
+        _: &[(String, String)],
+        _: &str,
+        _: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        unreachable!()
+    }
+}
+
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/measure.md#R10
+#[test]
+fn run_object_r7_cost_counts_lineage_run_opened_without_intent() {
+    let mut f = Fake::new();
+    let cwd = f.t.join("cwd");
+    init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/cost-intent"),
+    );
+    let mut ont = FakeOnt::with(&[]);
+    let parent_dir = cwd.parent().unwrap().to_str().unwrap().to_owned();
+    let cwd_str = cwd.to_str().unwrap().to_owned();
+    ont.objects.insert(
+        "intent:i-parent".to_owned(),
+        json!({"directory": parent_dir}),
+    );
+    ont.objects
+        .insert("intent:i-dir".to_owned(), json!({"directory": cwd_str}));
+    f.ont = Some(ont);
+    let mut r = f.request("cost-int.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let run_key = v["run_object"]["key"].as_str().unwrap().to_owned();
+    let start_params = f.store().bodies("start_run")[0]["parameters"].clone();
+    assert_eq!(
+        start_params["intent"],
+        object_id("intent", "i-dir"),
+        "longest matching parent wins: {start_params}"
+    );
+    let mut cs = CostStore {
+        objects: BTreeMap::new(),
+    };
+    cs.objects.insert(
+        ("intent".to_owned(), "i-dir".to_owned()),
+        json!({"directory": cwd_str}),
+    );
+    let mut run_obj = json!({
+        "role": "implementer",
+        "runtime": "claude",
+        "model": "sonnet",
+        "status": "closed",
+        "started_at": "2026-11-18T09:00:00Z",
+        "ended_at": "2026-11-18T09:05:00Z",
+        "measured_at": "2026-11-18T10:00:00Z",
+        "days": [{"day": "2026-11-18", "messages": 3, "usd_micros": 1_250_000, "refusals": 0}],
+    });
+    if let Some(intent) = start_params.get("intent") {
+        run_obj["intent"] = intent.clone();
+    }
+    cs.objects.insert(("run".to_owned(), run_key), run_obj);
+    let out = ap::measure::answer(
+        &mut cs,
+        "cost",
+        "/scratch/store.sqlite",
+        &json!({"since": "2026-11-18", "until": "2026-11-19", "intent": "i-dir"}),
+    )
+    .unwrap();
+    assert_eq!(out["total_usd"], 1.25, "{out}");
+    assert_eq!(
+        out["groups"],
+        json!([{"key": "implementer", "usd": 1.25, "messages": 3, "runs": 1}]),
+        "{out}"
+    );
+
+    // Search failure never refuses the run and leaves intent omitted.
+    let mut f2 = Fake::new();
+    let mut ont2 = FakeOnt::with(&[]);
+    ont2.script
+        .insert("search".to_owned(), vec![Way::Refuse("store_busy")]);
+    f2.ont = Some(ont2);
+    init_lineage_repo(
+        &f2.t.join("cwd"),
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/search-fail"),
+    );
+    let mut r2 = f2.request("sf.md");
+    r2["role"] = json!("implementer");
+    let (v2, status2) = f2.run(&r2).unwrap();
+    assert_eq!(status2, 0, "{v2}");
+    assert_eq!(v2["run_object"]["start"], "applied", "{v2}");
+    assert!(
+        f2.store().bodies("start_run")[0]["parameters"]
+            .get("intent")
+            .is_none()
+    );
+}
+
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r8_lineage_tree_null_when_head_becomes_unreadable() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    let base = init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/break-head"),
+    );
+    f.mode("a1", "script");
+    std::fs::write(
+        f.t.join("bin/script-a1.sh"),
+        "rm -f .git/refs/heads/feat/break-head\necho broken\n",
+    )
+    .unwrap();
+    let mut r = f.request("break.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["lineage"]["base"], base, "{v}");
+    assert_eq!(v["lineage"]["tree"], Value::Null, "{v}");
+}
+
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r8_lineage_untracked_file_leaves_real_object_store_clean() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/no-obj-write"),
+    );
+    let objects_dir = cwd.join(".git/objects");
+    let before = collect_object_files(&objects_dir);
+    f.mode("a1", "script");
+    std::fs::write(
+        f.t.join("bin/script-a1.sh"),
+        "echo brand-new-untracked-content > untracked-only.txt\necho done\n",
+    )
+    .unwrap();
+    let mut r = f.request("no-obj.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let after = collect_object_files(&objects_dir);
+    assert_eq!(
+        after, before,
+        "real object store must not gain blobs from untracked files"
+    );
+    let expected_tree = independent_worktree_tree(&cwd);
+    assert_eq!(v["lineage"]["tree"], expected_tree, "{v}");
+}
+
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-object.md#R8
+// spec: specs/ap/run-object.md#R10
+#[test]
+fn run_object_r10_lineage_symbolic_ref_timeout_gives_why_unread() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/timeout"),
+    );
+    let mut r = f.request("timeout.md");
+    r["role"] = json!("implementer");
+    let r = f.no_bun_cache(&f.writes_cwd(r));
+    let mut wrapped = GitTimeout {
+        inner: &mut f,
+        timeout_subcmd: "symbolic-ref",
+        saw_bound_ms: vec![],
+    };
+    let (v, status) = ap::run::execute(&mut wrapped, &r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["lineage"]["branch"], Value::Null, "{v}");
+    assert_eq!(v["lineage"]["why"], "unread", "{v}");
+    let lineage_bounds: Vec<u64> = wrapped.saw_bound_ms.iter().copied().skip(2).collect();
+    assert_eq!(
+        lineage_bounds.len(),
+        11,
+        "expected 4 lineage git calls before launch and 7 after end: {:?}",
+        wrapped.saw_bound_ms
+    );
+    assert!(
+        lineage_bounds.iter().all(|&ms| ms == 4_000),
+        "expected 4 s bound on every lineage git call: {:?}",
+        wrapped.saw_bound_ms
+    );
+    assert!(
+        f.store().bodies("start_run")[0]["parameters"]
+            .get("trace_id")
+            .is_none()
+    );
+}
+
+// spec: specs/ap/run-object.md#R8
+#[test]
+fn run_object_r8_lineage_branch_end_reports_changed_branch_only() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&[]));
+    let cwd = f.t.join("cwd");
+    init_lineage_repo(
+        &cwd,
+        "https://github.com/park-kyungchan/lifecycle-platform.git",
+        Some("feat/start"),
+    );
+    f.mode("a1", "script");
+    std::fs::write(
+        f.t.join("bin/script-a1.sh"),
+        "git checkout -q -b feat/end\necho moved\n",
+    )
+    .unwrap();
+    let mut r = f.request("branch-end.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["lineage"]["branch"], "feat/start", "{v}");
+    assert_eq!(v["lineage"]["branch_end"], "feat/end", "{v}");
+    assert_eq!(
+        f.store().bodies("start_run")[0]["parameters"]["trace_id"],
+        "branch:park-kyungchan/lifecycle-platform#feat/start"
+    );
 }
