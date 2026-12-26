@@ -516,7 +516,8 @@ pr() { run prune "$rid" --owner-word "$1" --client lead-cli --agent lead-agent -
 snap() { (cd "$1" && find . -exec stat -c '%n %F %s %Y' {} + | sort; find . -type f -exec sha256sum {} + | sort); }
 states_of() { python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]))' "$state/log.jsonl" "$1"; }
 counts() { js "$1" '" ".join(str(r[k]) for k in ("deleted", "kept_changed", "kept_open", "kept_with_session", "already_absent", "bytes_freed"))'; }
-two_files() { mk "$P/s1.jsonl" '{"s":1}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2}' "$old"; }
+plain_cwd=$t/plain-cwd; mkdir -p "$plain_cwd"
+two_files() { mk "$P/s1.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2,"cwd":"'"$plain_cwd"'"}' "$old"; }
 
 # spec: specs/ap/archive.md#R25
 test_prune_refuses_a_record_that_is_not_restorable() {
@@ -575,11 +576,11 @@ test_prune_refuses_a_word_the_store_would_refuse() {
 # spec: specs/ap/archive.md#R37
 test_prune_keeps_a_changed_file_and_an_open_file() {
   mkone() {
-    mk "$P/sa.jsonl" '{"s":"a"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
-    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
-    mk "$P/sb.jsonl" '{"s":"b"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
-    mk "$P/sc.jsonl" '{"s":"c"}' "$old"
-    mk "$P/sd.jsonl" '{"s":"d"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
+    mk "$P/sa.jsonl" '{"s":"a","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
+    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
+    mk "$P/sb.jsonl" '{"s":"b","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
+    mk "$P/sc.jsonl" '{"s":"c","cwd":"'"$plain_cwd"'"}' "$old"
+    mk "$P/sd.jsonl" '{"s":"d","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
   }
   record mixed mkone
   word w-mixed granted deletion "ap-archive:session-records:$rid"
@@ -620,7 +621,7 @@ test_prune_keeps_a_changed_file_and_an_open_file() {
 
 # spec: specs/ap/archive.md#R26
 test_prune_keeps_a_session_whole_when_one_file_changed() {
-  mkwhole() { mk "$P/w.jsonl" '{"w":1}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
+  mkwhole() { mk "$P/w.jsonl" '{"w":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
   record whole mkwhole
   word w-whole granted deletion "ap-archive:session-records:$rid"
   printf 'more\n' >> "$P/w/b.txt"; touch -d "@$old" "$P/w/b.txt"   # the same mtime, another size
@@ -632,7 +633,7 @@ test_prune_keeps_a_session_whole_when_one_file_changed() {
 
 # spec: specs/ap/archive.md#R26
 test_a_session_changed_during_its_deletes_stops_and_counts() {
-  mkduring() { mk "$P/s.jsonl" '{"s":1}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
+  mkduring() { mk "$P/s.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
   record during mkduring
   word w-during granted deletion "ap-archive:session-records:$rid"
   # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
@@ -1052,9 +1053,10 @@ json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_
   word w-td-re granted deletion "ap-archive:task-dirs:$re_id"
   reset
   AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run prune "$re_id" --owner-word w-td-re --client lead-cli --agent lead-agent --session sess-re
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" -gt 0 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 2 ] \
+    && [ "$(js "$(out)" 'r["kept_protected"]')" -gt 0 ] \
     && [ -f "$work_re/recheck-intent/a.txt" ] && [ -f "$work_re/recheck-cwd/a.txt" ] && [ -f "$work_re/recheck-git/wt/a.txt" ]; } \
-    && ok "task-dirs prune: re-checks open intent, /proc cwd and dirty git worktree; preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: re-checks open intent, /proc cwd (kept_with_session=2) and repo rule G (kept_protected>0); preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
   cp "$t/store.saved" "$t/store.json"
   # P2 regression: another class's uploading record is NOT abandoned when upload task-dirs runs
   python3 -I -c '
@@ -1065,14 +1067,14 @@ open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/lo
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
-    && [ "$(js "$(out)" 'r["deleted"]')" = 30 ] \
-    && [ ! -e "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
-    && [ -z "$(find "$work/eligible-git" "$work/eligible-old" -type f)" ] \
+    && [ "$(js "$(out)" 'r["deleted"]')" = 1 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 29 ] \
+    && [ -f "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
+    && [ -z "$(find "$work/eligible-old" -type f)" ] \
     && [ -d "$work/edu-lessons" ] && [ -d "$work/recent-dir" ] && [ -d "$work/open-intent-dir" ] \
     && [ -d "$work/held-unit-dir" ] && [ -d "$work/effect-protected" ] && [ -L "$work/symlink-dir" ] \
     && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
     && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
-    && ok "task-dirs prune: all 30 manifest files removed, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: eligible-old removed (1 file), eligible-git kept whole by rule G (29 kept_protected), eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state AP_ARCHIVE_NOW=2026-12-11T14:25:00Z run upload task-dirs
   local other_state
@@ -1208,9 +1210,9 @@ WRAP
   { [ "$rc" -eq 0 ] && [ "$(js "$pg_out" 'r["state"]')" = closed ] \
     && [ "$(js "$pg_out" 'r["deleted"]')" = 0 ] \
     && [ "$(js "$pg_out" 'r["already_absent"]')" = 2 ] \
-    && [ "$(js "$pg_out" 'r["kept_with_session"]')" = "$want_kept" ] \
+    && [ "$(js "$pg_out" 'r["kept_protected"]')" = "$want_kept" ] \
     && [ -f "$work_pg/partial-git/wt/b.txt" ] && [ -d "$work_pg/partial-git/wt/.git" ]; } \
-    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_with_session; closed" \
+    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_protected; closed" \
     || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
   # P2 regression (r3): rmdir of an empty dir-a (0 files deleted) still counts as an effect, so dir-b guard failure exits 3
   local work_rm=$t/work-mid-rmdir td_state_rm=$t/state-td-rm proc_rm=$t/proc-td-rm
@@ -1281,13 +1283,30 @@ test_rebuildable_plan_and_prune() {
     || bad "rebuildable empty plan rc=$rc $(out) $(cat "$t/err")"
 
   # 2. Build fixture tree covering every R41 inclusion and exclusion.
-  # Eligible: outside-git target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  mk_ign_repo() {
+    local rdir=$1 ign=$2 mtime=$3
+    mkdir -p "$rdir"
+    git init -q -b main "$rdir"
+    git -C "$rdir" config user.email t@example.com
+    git -C "$rdir" config user.name t
+    printf '%s\n' "$ign" > "$rdir/.gitignore"
+    git -C "$rdir" add .gitignore
+    git -C "$rdir" commit -q -m init
+    find "$rdir" -exec touch -h -d "@$mtime" {} +
+  }
+  # Eligible: git-ignored target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  mk_ign_repo "$work_rb/ws-outside/wt/app" 'target/' "$old4"
+  mk_ign_repo "$work_rb/ws-outside/web" 'node_modules/' "$old4"
+  mk_ign_repo "$work_rb/ws-outside/py" '.venv/' "$old4"
   mk "$work_rb/ws-outside/wt/app/target/debug/bin.o" 'obj' "$old4"
   mk "$work_rb/ws-outside/wt/app/target/sub/node_modules/pkg/index.js" 'js' "$old4"
   ln -s /etc/hostname "$work_rb/ws-outside/wt/app/target/ext-link"
   mk "$work_rb/ws-outside/web/node_modules/a/index.js" 'nm' "$old4"
   mk "$work_rb/ws-outside/py/.venv/lib/mod.py" 'py' "$old4"
   find "$work_rb/ws-outside" -exec touch -h -d "@$old4" {} +
+  # Excluded by rule 3: build output outside any Git repository
+  mk "$work_rb/ws-no-git/wt/app/target/debug/outside.o" 'out' "$old4"
+  find "$work_rb/ws-no-git" -exec touch -h -d "@$old4" {} +
 
   # Eligible: git-ignored target/ with zero tracked files
   mkdir -p "$work_rb/ws-git-ok/wt/repo"
@@ -1327,6 +1346,7 @@ test_rebuildable_plan_and_prune() {
   # Excluded: target/ containing .git itself, nested .git (e.g. .venv/src/pkg/.git), and orphaned worktree (.git file -> missing gitdir)
   mkdir -p "$work_rb/ws-git-inside/target/.git"
   mk "$work_rb/ws-git-inside/target/a.txt" 'x' "$old4"
+  mk_ign_repo "$work_rb/ws-nested-git/py" '.venv/' "$old4"
   mkdir -p "$work_rb/ws-nested-git/py/.venv/src/pkg/.git"
   mk "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" 'nested' "$old4"
   mkdir -p "$work_rb/ws-orphan-wt/wt/repo/target/debug"
@@ -1335,6 +1355,9 @@ test_rebuildable_plan_and_prune() {
   find "$work_rb/ws-git-inside" "$work_rb/ws-nested-git" "$work_rb/ws-orphan-wt" -exec touch -h -d "@$old4" {} +
 
   # Excluded: edu-lessons, recent (<=3d), symlink target dir, open intent, active hold (unit subject + effect text), cwd busy, open fd
+  for d in edu-lessons ws-recent ws-open-intent ws-held-unit ws-effect ws-cwd ws-open-fd; do
+    mk_ign_repo "$work_rb/$d/wt" 'target/' "$old4"
+  done
   mk "$work_rb/edu-lessons/wt/target/a.o" 'edu' "$old4"
   mk "$work_rb/ws-recent/wt/target/old.o" 'old' "$old4"
   mk "$work_rb/ws-recent/wt/target/new.o" 'new' "$new1"
@@ -1488,6 +1511,7 @@ time.sleep(10)' "$block" "$t/lock-ready" &
     && [ ! -e "$work_rb/ws-outside/py/.venv" ] \
     && [ ! -e "$work_rb/ws-git-ok/wt/repo/target" ] \
     && [ -f "$work_rb/ws-git-noign/wt/repo/target/debug/app" ] \
+    && [ -f "$work_rb/ws-no-git/wt/app/target/debug/outside.o" ] \
     && [ -f "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" ] \
     && [ -f "$work_rb/ws-git-inside/target/a.txt" ] \
     && [ -f "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" ] \
@@ -1506,6 +1530,8 @@ time.sleep(10)' "$block" "$t/lock-ready" &
   # Mid-prune store failure (after dir-a deleted) exits 3, leaves state=planned and word granted; retry completes and closes
   local work_rbm=$t/work-rb-mid rb_state_m=$t/state-rb-mid proc_rbm=$t/proc-rb-mid
   mkdir -p "$work_rbm" "$proc_rbm" "$t/bin-rb-mid"
+  mk_ign_repo "$work_rbm/ws-a" 'target/' "$old4"
+  mk_ign_repo "$work_rbm/ws-b" 'target/' "$old4"
   mk "$work_rbm/ws-a/target/a.o" 'aaa' "$old4"
   mk "$work_rbm/ws-b/target/b.o" 'bbb' "$old4"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1547,6 +1573,7 @@ WRAP
   # Nested .git added between plan-rebuildable and prune-rebuildable protects the whole dir
   local work_rbn=$t/work-rb-nested rb_state_n=$t/state-rb-nested proc_rbn=$t/proc-rb-nested
   mkdir -p "$work_rbn" "$proc_rbn"
+  mk_ign_repo "$work_rbn/ws-n/py" '.venv/' "$old4"
   mk "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" 'mod' "$old4"
   find "$work_rbn" -exec touch -h -d "@$old4" {} +
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1679,6 +1706,12 @@ test_rebuildable_proc_scan_is_batched_and_lock_released() {
   : > "$block"
   local wt_dir=$t/work-rb-batch st_dir=$t/state-rb-batch pr_dir=$t/proc-rb-batch
   mkdir -p "$wt_dir/ws-big/wt/node_modules" "$pr_dir"
+  git init -q -b main "$wt_dir/ws-big/wt"
+  git -C "$wt_dir/ws-big/wt" config user.email t@example.com
+  git -C "$wt_dir/ws-big/wt" config user.name t
+  printf 'node_modules/\n' > "$wt_dir/ws-big/wt/.gitignore"
+  git -C "$wt_dir/ws-big/wt" add .gitignore
+  git -C "$wt_dir/ws-big/wt" commit -q -m init
   local i
   for i in $(seq 1 40); do
     printf 'x' > "$wt_dir/ws-big/wt/node_modules/f${i}.js"

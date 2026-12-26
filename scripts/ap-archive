@@ -16,17 +16,21 @@ Usage:
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
 /var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz), AP_ARCHIVE_ROOTS (directories joined by `:`,
-replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_BUILD_LOCK (default
-/var/lib/agent-platform/build.lock), and for tests only AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now, never later
-than the clock) and AP_ARCHIVE_PROC (the directory read in place of /proc for the open-file test of prune).
+replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (default
+/root/workspace/private), AP_BUILD_LOCK (default /var/lib/agent-platform/build.lock), and for tests only AP_ARCHIVE_NOW
+(an RFC 3339 UTC time taken as now, never later than the clock) and AP_ARCHIVE_PROC (the directory read in place of
+/proc for the open-file test of prune).
 
 Exits: 0 done; 2 refused before any effect (one line {"error":{"code":...}} on standard error, nothing on standard
 output); 3 a step failed after an effect began (the error line on standard error, the record, when there is one, on
 standard output). The output of gpg, zstd and rclone is read and discarded, never passed on. Every process is started
-from an argument list. The tool deletes nothing on the remote. Only `prune` deletes local files: those of the manifest
-of a `restorable` record, unchanged and held open by no process, under a granted owner word of class deletion for the
-exact target; its one store action is `use_owner_word`, which `close` applies again for a prune that was cut after it
-wrote `pruned` (the store answers it already applied when it went through).
+from an argument list. The tool deletes nothing on the remote. Only `prune` and `prune-rebuildable` delete local files:
+under a granted owner word of class deletion for the exact target, unchanged and held open by no process, and allowed
+by the N/G/P protection rules (protected names/private root, any repository in a task dir, session `.jsonl` `cwd`
+values clear of N and P, build outputs ignored with no tracked files inside a non-protected repo whose top lies in the
+same task dir; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
+store action is `use_owner_word` (or `prune_offload_archive` + `close_offload_archive` on work@56+), which `close`
+applies again for a prune cut after it wrote `pruned`.
 """
 import contextlib
 import datetime
@@ -119,6 +123,9 @@ _STAT_PROC_ENTRY_FN = None
 _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
+DEFAULT_PRIVATE = "/root/workspace/private"
+PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
+_WORD_RE = re.compile(r"[A-Za-z]+")
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
 REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
@@ -2707,6 +2714,139 @@ def check_task_dir_guards(rec, effect_occurred):
         raise
 
 
+# ---- protection rules (N, G, P) ----
+
+def _has_protected_word(text):
+    return any(w.lower() in PROTECTED_WORDS for w in _WORD_RE.findall(text))
+
+
+def name_protected(path):
+    """Rule N: True when any component holds a protected ASCII word or path is at/below AP_ARCHIVE_PRIVATE."""
+    if not isinstance(path, str) or not path:
+        return True
+    abs_p = path if path.startswith("/") else "/" + path
+    try:
+        real_p = os.path.realpath(abs_p)
+        priv = os.path.abspath(os.environ.get("AP_ARCHIVE_PRIVATE") or DEFAULT_PRIVATE)
+        priv_real = os.path.realpath(priv)
+    except OSError:
+        return True
+    for cand in (abs_p, real_p):
+        if any(_has_protected_word(c) for c in cand.split("/")):
+            return True
+    for p in (priv, priv_real):
+        prefix = p if p.endswith("/") else p + "/"
+        for cand in (os.path.normpath(abs_p), real_p):
+            if cand == p or cand.startswith(prefix):
+                return True
+    return False
+
+
+def dir_has_repo(path):
+    """Rule G: True when `path` or any subdir holds a `.git` entry or {HEAD, objects, refs}, or is unreadable."""
+    stack = [path]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return True
+        names = {e.name for e in entries}
+        if ".git" in names or {"HEAD", "objects", "refs"}.issubset(names):
+            return True
+        for e in entries:
+            try:
+                if stat.S_ISDIR(e.stat(follow_symlinks=False).st_mode):
+                    stack.append(e.path)
+            except OSError:
+                return True
+    return False
+
+
+def repo_protected(path):
+    """Rule P: True when `path`'s Git repo has a protected common dir (N) or protected local/worktree config word,
+    or on any failure except a confirmed non-repository with no `.git` entry from `path` up to `/`."""
+    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
+        return True
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env["GIT_OPTIONAL_LOCKS"] = "0"
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", path, "-c", "core.fsmonitor=false", *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=git_env, timeout=30,
+        )
+
+    try:
+        top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if top.returncode != 0:
+            if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
+                return False
+            return True
+        common = top.stdout.decode("utf-8", "surrogateescape").strip()
+        if not common or not os.path.isabs(common) or name_protected(common):
+            return True
+        for scope in ("--local", "--worktree"):
+            cfg = git("config", "--list", scope, "--includes", "-z")
+            if cfg.returncode != 0:
+                return True
+            if _has_protected_word(cfg.stdout.decode("utf-8", "surrogateescape")):
+                return True
+        return False
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+
+
+def session_protected(rows):
+    """Rule 2: True when any row path is protected (N) or the session's `.jsonl` `cwd` values don't clear N and P."""
+    if any(name_protected(r["path"]) for r in rows):
+        return True
+    seen_cwds = set()
+    for r in rows:
+        if not r["path"].endswith(".jsonl"):
+            continue
+        got = walk_parent(r["path"])
+        if isinstance(got, str):
+            return True
+        pfd, name = got
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
+        except OSError:
+            return True
+        finally:
+            os.close(pfd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return True
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                for line in f:
+                    found = []
+
+                    def _hook(pairs):
+                        for k, v in pairs:
+                            if k == "cwd":
+                                found.append(v)
+
+                    try:
+                        json.loads(line, object_pairs_hook=_hook)
+                    except ValueError:
+                        return True
+                    for v in found:
+                        if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
+                            return True
+                        if v not in seen_cwds:
+                            if name_protected(v) or not os.path.isdir(v) or repo_protected(v):
+                                return True
+                            seen_cwds.add(v)
+        except OSError:
+            return True
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return not seen_cwds
+
+
 def do_prune(rid, opts):
     state = State()
     state.lock()
@@ -2742,24 +2882,29 @@ def do_prune(rid, opts):
     result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
-              "bytes_freed": 0}
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
+              "already_absent": 0, "bytes_freed": 0}
     if rec["class"] == "task-dirs":
         effect_occurred = False
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
             exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
             abs_dir = "/" + key
+            if any(name_protected(r["path"]) for r in rs) or (os.path.lexists(abs_dir) and dir_has_repo(abs_dir)):
+                for r in rs:
+                    counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+                continue
             if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
                 for r in rs:
-                    if file_absent(r):
-                        counts["already_absent"] += 1
-                    else:
-                        counts["kept_with_session"] += 1
+                    counts["already_absent" if file_absent(r) else "kept_with_session"] += 1
                 continue
             dirs_removed = prune_session(key, rs, counts)
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
         for key, rs in sessions_of(rows):
+            if session_protected(rs):
+                for r in rs:
+                    counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+                continue
             prune_session(key, rs, counts)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
@@ -3026,10 +3171,10 @@ def select_task_dirs(cutoff_ns, fail_on_unresolved=False):
 
 
 def task_dir_protected_now(abs_dir, exclusions, cwds):
-    """True when `abs_dir` must not be pruned right now under R40 protections."""
+    """True when `abs_dir` must not be pruned right now under R40, N and G protections."""
     norm = os.path.normpath(abs_dir)
     name = os.path.basename(norm)
-    if name in PROTECTED_TASK_DIRS:
+    if name in PROTECTED_TASK_DIRS or name_protected(norm):
         return True
     try:
         st = os.lstat(norm)
@@ -3043,7 +3188,7 @@ def task_dir_protected_now(abs_dir, exclusions, cwds):
         return True
     if any(c == norm or c.startswith(norm + "/") for c in cwds):
         return True
-    if not git_worktree_safe(norm):
+    if dir_has_repo(norm):
         return True
     return False
 
@@ -3091,24 +3236,50 @@ def acquire_build_lock():
 
 
 def has_ancestor_git(dir_path):
-    """True when any parent directory from dirname(dir_path) up to / contains a `.git` entry."""
-    cur = os.path.dirname(os.path.normpath(dir_path))
-    while True:
-        if os.path.lexists(os.path.join(cur, ".git")):
-            return True
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return False
-        cur = parent
+    """True when `dir_path` or any parent up to `/` holds a `.git` entry (or cannot be stat'd)."""
+    try:
+        starts = (os.path.normpath(dir_path), os.path.realpath(dir_path))
+    except OSError:
+        return True
+    for cur in starts:
+        while True:
+            try:
+                os.lstat(os.path.join(cur, ".git"))
+                return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
 
 
 def git_dir_ignored_or_outside(dir_path):
-    """True when `dir_path` is outside any Git tree, or ignored by Git with zero tracked files inside.
-    Fails closed (False) on any Git error, orphaned worktree `.git`, or if `dir_path` itself holds `.git`."""
-    if os.path.lexists(os.path.join(dir_path, ".git")):
+    """Rule 3: True only when `dir_path` is not protected (N), holds no `.git`, lies in a Git working tree whose top
+    lies inside the same task directory (first component below work_root, by real path), is ignored by Git with zero
+    tracked files inside, and its repository is not protected (P). Outside Git is never taken."""
+    try:
+        if not stat.S_ISDIR(os.lstat(dir_path).st_mode):
+            return False
+    except OSError:
         return False
+    if name_protected(dir_path) or os.path.lexists(os.path.join(dir_path, ".git")):
+        return False
+    try:
+        root_real = os.path.realpath(work_root())
+        real_dir = os.path.realpath(dir_path)
+    except OSError:
+        return False
+    rel_work = os.path.relpath(real_dir, root_real)
+    if rel_work in (".", "..") or rel_work.startswith("../"):
+        return False
+    task_dir_real = os.path.join(root_real, rel_work.split("/", 1)[0])
     parent = os.path.dirname(dir_path)
-    git_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         top = subprocess.run(
             ["git", "-C", parent, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"],
@@ -3116,15 +3287,13 @@ def git_dir_ignored_or_outside(dir_path):
             env=git_env, timeout=30,
         )
         if top.returncode != 0:
-            err = (top.stderr or b"").lower()
-            # Orphaned worktrees also emit `not a git repository: <gitdir>`; treat as outside Git only
-            # when no ancestor directory contains a `.git` entry.
-            return b"not a git repository" in err and not has_ancestor_git(dir_path)
-        toplevel = top.stdout.decode("utf-8", "replace").strip()
+            return False
+        toplevel = top.stdout.decode("utf-8", "surrogateescape").strip()
         if not toplevel:
             return False
-        real_dir = os.path.realpath(dir_path)
         real_top = os.path.realpath(toplevel)
+        if real_top != task_dir_real and not real_top.startswith(task_dir_real + "/"):
+            return False
         rel_path = os.path.relpath(real_dir, real_top)
         if rel_path in (".", "..") or rel_path.startswith("../"):
             return False
@@ -3141,6 +3310,8 @@ def git_dir_ignored_or_outside(dir_path):
             env=git_env, timeout=30,
         )
         if trk.returncode != 0 or trk.stdout.strip():
+            return False
+        if repo_protected(real_top):
             return False
         return True
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -3201,7 +3372,7 @@ def select_rebuildable(cutoff_ns):
     for top in entries:
         if not top.is_dir(follow_symlinks=False):
             continue
-        if top.name in PROTECTED_TASK_DIRS:
+        if top.name in PROTECTED_TASK_DIRS or name_protected(top.path):
             continue
         top_norm = os.path.normpath(top.path)
         if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
@@ -3315,7 +3486,7 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
     if rel_from_root in (".", "..") or rel_from_root.startswith("../"):
         return True
     top_name = rel_from_root.split("/", 1)[0]
-    if top_name in PROTECTED_TASK_DIRS:
+    if top_name in PROTECTED_TASK_DIRS or name_protected(norm):
         return True
     top_abs = os.path.join(root_abs, top_name)
     try:
@@ -3434,8 +3605,8 @@ def do_prune_rebuildable(rid, opts):
     result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
-              "bytes_freed": 0}
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
+              "already_absent": 0, "bytes_freed": 0}
     effect_occurred = False
     for seq, (dkey, rs) in enumerate(groups):
         qname = None
@@ -3471,6 +3642,10 @@ def do_prune_rebuildable(rid, opts):
                         counts["kept_changed"] += 1
                     continue
                 abs_dir = "/" + dkey
+                if name_protected(abs_dir) or any(name_protected(r["path"]) for r in rs) or not git_dir_ignored_or_outside(abs_dir):
+                    for r in rs:
+                        counts["already_absent" if file_absent(r) else "kept_protected"] += 1
+                    continue
                 if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
                     for r in rs:
                         if file_absent(r):
