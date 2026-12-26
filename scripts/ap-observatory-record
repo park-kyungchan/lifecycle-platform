@@ -8,7 +8,7 @@
 
 Reads host paths under AP_OBSERVATORY_ROOT (default "/"). Standard library only.
 """
-import argparse, datetime as dt, errno, fcntl, fnmatch, json, math, os, re, signal, stat, subprocess, sys, tempfile
+import argparse, datetime as dt, errno, fcntl, fnmatch, hashlib, json, math, os, re, signal, stat, subprocess, sys, tempfile
 
 INPUTS_VERSION, RECORD_VERSION = "observatory-inputs/v1", "observatory-record/v2"
 SCHEMA_REL_PATH = os.path.join("schemas", "observatory-record-v2.schema.json")
@@ -241,16 +241,17 @@ def parse_lead(name: object) -> tuple[str, int] | None:
     m = LEAD_NUM_RE.fullmatch(name)
     return (m.group(1), int(m.group(2))) if m and LEAD_RE.fullmatch(m.group(1)) else (name, 0)
 
-def convert_log_row(row: object) -> tuple[dict | None, tuple[str, str] | None]:
-    if not isinstance(row, dict): return None, None
+def convert_log_row(row: object) -> tuple[dict | None, tuple[str, str] | None, bool]:
+    if not isinstance(row, dict): return None, None, False
     outcome, at, atype = row.get("outcome"), norm_ts(row.get("submitted_at")), norm_key(row.get("action_type"))
-    if outcome not in ("applied", "refused") or at is None or atype is None: return None, None
+    if outcome not in ("applied", "refused") or at is None or atype is None: return None, None, False
     if outcome == "refused":
-        # R7: refused rows keep only id, at, type, outcome
-        rid = norm_key(row.get("request_id"))
-        return ({"id": rid, "at": at, "type": atype, "outcome": "refused"}, None) if rid else (None, None)
+        # R5, R7: refused rows keep only id (first 32 hex of sha256(request_id)), at, type, outcome
+        rid = ne_str(row.get("request_id"))
+        if rid is None: return None, None, False
+        return {"id": hashlib.sha256(rid.encode("utf-8")).hexdigest()[:32], "at": at, "type": atype, "outcome": "refused"}, None, True
     aid = norm_key(row.get("action_id"))
-    if not aid: return None, None
+    if not aid: return None, None, False
     actor = row.get("actor") if isinstance(row.get("actor"), dict) else {}
     session, role, raw_p = norm_key(actor.get("session")), norm_role(actor.get("role")), row.get("parameters")
     # R5: native keys of initial edits; fallback to first edit of each type
@@ -268,13 +269,25 @@ def convert_log_row(row: object) -> tuple[dict | None, tuple[str, str] | None]:
     elif role == "lead":
         params = {}
     else:
-        return None, None
+        return None, None, True
     commit = None
     if atype == "close_merge" and params.get("outcome") == "landed" and isinstance(raw_p, dict):
         # R7: merged_commit stays in its own state file until R9 reads its change
         mc, mk = raw_p.get("merged_commit"), norm_key(params.get("merge") or keys.get("merge"))
         if isinstance(mc, str) and HEX40_RE.fullmatch(mc) and mk: commit = (mk, mc)
-    return {"id": aid, "at": at, "type": atype, "outcome": "applied", "session": session, "role": role, "keys": keys, "p": params}, commit
+    return {"id": aid, "at": at, "type": atype, "outcome": "applied", "session": session, "role": role, "keys": keys, "p": params}, commit, True
+
+def name_refused(rows: list) -> list:
+    # R5: a refused row without a request id is named by what it holds and its place among its equals
+    out, n = [], {}
+    for r in rows:
+        if isinstance(r, dict) and r.get("outcome") == "refused" and r.get("request_id") is None:
+            actor = r.get("actor") if isinstance(r.get("actor"), dict) else {}
+            base = json.dumps([r.get("submitted_at"), r.get("action_type"), actor.get("session"), r.get("code")])
+            n[base] = n.get(base, 0) + 1
+            r = {**r, "request_id": f"{base}#{n[base]}"}
+        out.append(r)
+    return out
 
 def ont_call(subcmd: str, req: dict) -> dict | None:
     rc, out = run_cmd(["ont", subcmd], json.dumps(req, separators=(",", ":")).encode("utf-8"))
@@ -314,7 +327,7 @@ def ont_paginate(subcmd: str, base_req: dict, list_key: str, stop_empty: int = 0
             if streak >= stop_empty: return items
         else:
             streak = 0
-            items.extend(x for x in page if isinstance(x, dict))
+            items.extend(page)
         nxt = ne_str(res.get("continuation"))
         if not nxt: return items
         if nxt in seen: return None
@@ -340,7 +353,8 @@ def fetch_get_cached(cache: dict[str, dict | None], ot: str, rk: str) -> tuple[d
         return None, False, False
     fields: dict[str, object] = {}
     for obs in objs[0]["observations"]:
-        for k, rv in (obs.get("fields") if isinstance(obs, dict) and isinstance(obs.get("fields"), dict) else {}).items():
+        if not isinstance(obs, dict): return None, False, False
+        for k, rv in (obs.get("fields") if isinstance(obs.get("fields"), dict) else {}).items():
             ok, v = unwrap_field(rv)
             if ok: fields[k] = v
             else: fields.pop(k, None)
@@ -367,50 +381,73 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
     if heads_ok:
         intents = []
         for obj in raw_i:
+            if not isinstance(obj, dict): heads_ok = False; continue
             k, f = head_fields(obj)
             st, ca, rd = f.get("status"), norm_ts(f.get("closed_at")), f.get("directory")
-            if not valid_key(k) or st not in ALL_STATUSES: continue
-            if st in CLOSED_STATUSES and not in_win(parse_ts(ca), closed_floor, read_at_dt): continue
+            if not valid_key(k) or st not in ALL_STATUSES: heads_ok = False; continue
+            if st in CLOSED_STATUSES:
+                cd = parse_ts(ca)
+                if cd is None: heads_ok = False; continue
+                if not in_win(cd, closed_floor, read_at_dt): continue
             intents.append({"key": k, "status": st, "lead_session": norm_key(f.get("lead_session")), "directory": work_dir(rd, True), "closed_at": ca, "_no_dir": not (isinstance(rd, str) and bool(rd.strip()))})
         intents.sort(key=lambda x: x["key"])
         questions = []
         for obj in raw_q:
+            if not isinstance(obj, dict): heads_ok = False; continue
             k, f = head_fields(obj)
-            aa, da = norm_ts(f.get("asked_at")), f.get("default_answer")
-            if not valid_key(k) or f.get("to") != "user" or aa is None: continue
+            to, aa, da = f.get("to"), norm_ts(f.get("asked_at")), f.get("default_answer")
+            if isinstance(to, str) and to != "user": continue
+            if not valid_key(k) or to != "user" or aa is None: heads_ok = False; continue
             questions.append({"key": k, "class": norm_param("question", "class", f.get("class")), "intent": norm_param("question", "intent", f.get("intent")), "asked_at": aa, "due_at": norm_ts(f.get("due_at")), "has_default": isinstance(da, str) and bool(da.strip()), "from_session": norm_key(f.get("from"))})
         questions.sort(key=lambda x: x["key"])
-        holds = sorted(({"type": ot, "key": ok} for obj in raw_h for ot, ok in (ref_parts(head_fields(obj)[1].get("subject")),) if valid_key(ot) and valid_key(ok)), key=lambda x: (x["type"], x["key"]))
+        holds = []
+        for obj in raw_h:
+            if not isinstance(obj, dict): heads_ok = False; continue
+            subject = head_fields(obj)[1].get("subject")
+            if subject is None: continue  # R5: it names a task
+            ot, ok = ref_parts(subject)
+            if not valid_key(ot) or not valid_key(ok): heads_ok = False; continue
+            holds.append({"type": ot, "key": ok})
+        holds.sort(key=lambda x: (x["type"], x["key"]))
         heads_data = {"intents": intents, "questions": questions, "holds": holds}
 
     alerts_ok, findings = raw_f is not None, None
-    if alerts_ok:
+    if raw_f is not None:
         findings = []
         for obj in raw_f:
+            if not isinstance(obj, dict): alerts_ok = False; continue
             k, f = head_fields(obj)
             det, sev, fa = f.get("detector"), f.get("severity"), norm_ts(f.get("first_seen_at"))
-            if not valid_key(k) or not valid_key(det) or not det.startswith("watch") or sev not in FINDING_SEVERITIES or fa is None: continue
+            if not isinstance(det, str): alerts_ok = False; continue
+            if not det.startswith("watch"): continue
+            if not valid_key(k) or sev not in FINDING_SEVERITIES or fa is None: alerts_ok = False; continue
             m = FAILED_UNIT_RE.search(f["summary"]) if isinstance(f.get("summary"), str) else None
-            findings.append({"key": k, "detector": det, "severity": sev, "first_seen_at": fa, "unit": m.group(1) if m and valid_unit(m.group(1)) else None})
+            findings.append({"key": k, "severity": sev, "first_seen_at": fa, "unit": m.group(1) if m and valid_unit(m.group(1)) else None})
         findings.sort(key=lambda x: x["key"])
     return heads_ok, alerts_ok, heads_data, findings
 
-def collect_panes() -> list[dict] | None:
+def collect_panes() -> tuple[bool, list[dict] | None]:
     rc, out = run_cmd(["herdr", "agent", "list"])
-    if rc != 0 or not out: return None
+    if rc != 0 or not out: return False, None
     try: data = json.loads(out.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError): return None
+    except (UnicodeDecodeError, ValueError): return False, None
     agents = data["result"].get("agents") if isinstance(data, dict) and isinstance(data.get("result"), dict) else None
-    if not isinstance(agents, list): return None
-    panes = []
+    if not isinstance(agents, list): return False, None
+    panes_ok, panes = True, []
     for a in agents:
-        sess = norm_key(a["agent_session"].get("value")) if isinstance(a, dict) and isinstance(a.get("agent_session"), dict) else None
-        if sess:
-            rs, raw_name = a.get("agent_status"), a.get("terminal_title_stripped")
-            name = raw_name if parse_lead(raw_name) is not None else None
-            panes.append({"session": sess, "name": name, "state": rs if rs in PANE_STATES else "unknown", "directory": work_dir(a.get("cwd"), False)})
+        if not isinstance(a, dict): panes_ok = False; continue
+        ag_s = a.get("agent_session")
+        if ag_s is None: continue
+        if not isinstance(ag_s, dict): panes_ok = False; continue
+        rv = ag_s.get("value")
+        if rv is None or rv == "": continue
+        sess = norm_key(rv)
+        if sess is None: panes_ok = False; continue
+        rs, raw_name = a.get("agent_status"), a.get("terminal_title_stripped")
+        name = raw_name if parse_lead(raw_name) is not None else None
+        panes.append({"session": sess, "name": name, "state": rs if rs in PANE_STATES else "unknown", "directory": work_dir(a.get("cwd"), False)})
     panes.sort(key=lambda x: x["session"])
-    return panes
+    return panes_ok, panes
 
 def resolve_intent_dirs(intents: list[dict], panes: list[dict]) -> list[dict]:
     # R5: when the store holds no path, use the living pane dir of lead_session if unique
@@ -485,10 +522,9 @@ def collect_files_and_rounds(intents: list[dict], win_from: dt.datetime, read_at
                         except OSError: files_ok = False
                 if mts:
                     rounds_out.append({"directory": dn, "round": rnd, "given_at": fmt_ts(min(mts))}); break
-    if not files_ok: return False, None, None
     files_out.sort(key=lambda x: (x["directory"], x["station"]))
     rounds_out.sort(key=lambda x: x["directory"])
-    return True, files_out, rounds_out
+    return files_ok, files_out, rounds_out
 
 def resolve_specs(rows: list[dict], commits: dict[str, str], known: set[str], cache: dict[str, dict | None], keep_unseen: bool = False) -> tuple[list[str], dict[str, str], set[str], bool, bool]:
     # R9: landed merge touches specs/ via git diff --name-only <commit>^1 <commit>
@@ -547,10 +583,11 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
             for raw in fh:
                 if not raw.strip(): continue
                 try: it = json.loads(raw)
-                except ValueError: continue
+                except ValueError: s_ok = False; continue
                 if isinstance(it, dict) and (ad := parse_ts(it.get("at"))) is not None and isinstance(it.get("fs"), dict) and is_int(fb := it["fs"].get("free_bytes")) and fb >= 0:
                     readable += 1
                     if in_win(ad, win_from, read_at_dt): tmp.append({"at": fmt_ts(ad), "free_bytes": fb})
+                else: s_ok = False
         if readable == 0: s_ok = False
         ds = sorted(tmp, key=lambda x: x["at"])[-MAX_DISK:]
     except (OSError, UnicodeDecodeError): s_ok = False
@@ -665,11 +702,12 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     since = fmt_ts(max(win_from, max(kept_dts) - dt.timedelta(seconds=LOG_OVERLAP)) if kept_dts else win_from)
     raw_app = ont_paginate("log", {"since": since, "parameters": True}, "rows", stop_empty=1)
     raw_ref = ont_paginate("log", {"since": since, "parameters": True, "outcome": "refused"}, "rows", stop_empty=2)
-    log_ok = raw_app is not None and raw_ref is not None
+    log_read_ok, log_rows_ok = raw_app is not None and raw_ref is not None, True
     seen = {(r["id"], r["at"]) for r in kept}
-    if log_ok:
-        for rr in raw_app + raw_ref:
-            conv, ce = convert_log_row(rr)
+    if log_read_ok:
+        for rr in name_refused(raw_app) + name_refused(raw_ref):
+            conv, ce, row_ok = convert_log_row(rr)
+            if not row_ok: log_rows_ok = False; continue
             if conv is None or not in_win(parse_ts(conv["at"]), win_from, win_to) or (conv["id"], conv["at"]) in seen: continue
             seen.add((conv["id"], conv["at"])); kept.append(conv)
             if ce is not None: commits[ce[0]] = ce[1]
@@ -692,24 +730,23 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
                     for fn in cfs:
                         if fn not in p and fn in f: p[fn] = f[fn]
     # R6: save pending merged commits before log.json so an interrupted run loses nothing
-    if log_ok:
+    if log_read_ok:
         if commits != prior_commits: save_state(state_dir, "merged_commits.json", commits)
         save_state(state_dir, "log.json", kept)
 
     # R5, R21: store_heads, alerts, panes
     heads_ok, alerts_ok, heads_data, findings_data = collect_store_heads(win_from, read_at_dt)
-    if heads_ok and heads_data is not None:
+    if heads_data is not None:
         save_state(state_dir, "heads.json", heads_data)
         raw_intents, questions, holds = heads_data["intents"], heads_data["questions"], heads_data["holds"]
     elif prior_heads is not None:
         raw_intents, questions, holds = prior_heads["intents"], prior_heads["questions"], prior_heads["holds"]
     else:
         raw_intents, questions, holds = [], [], []
-    findings = findings_data if (alerts_ok and findings_data is not None) else None
+    findings = findings_data
 
-    panes_data = collect_panes()
-    panes_ok = panes_data is not None
-    if panes_ok and panes_data is not None: save_state(state_dir, "panes.json", panes_data); panes = panes_data
+    panes_ok, panes_data = collect_panes()
+    if panes_data is not None: save_state(state_dir, "panes.json", panes_data); panes = panes_data
     else: panes = prior_panes
     intents = resolve_intent_dirs(raw_intents, panes)
     for pane in panes:
@@ -718,13 +755,13 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     save_state(state_dir, "names.json", names)
 
     files_ok, files_list, rounds_list = collect_files_and_rounds(intents, win_from, read_at_dt)
-    specs_list, rem_commits, upd_specs, spec_dirty, spec_get_ok = resolve_specs(kept, commits, known_specs, get_cache, keep_unseen=not log_ok)
+    specs_list, rem_commits, upd_specs, spec_dirty, spec_get_ok = resolve_specs(kept, commits, known_specs, get_cache, keep_unseen=not log_read_ok)
     if cache_dirty or spec_dirty: save_state(state_dir, "get_cache.json", get_cache)
     save_state(state_dir, "merged_commits.json", rem_commits)
     save_state(state_dir, "specs.json", sorted(upd_specs))
 
     h_ok, host_data = collect_host(win_from, read_at_dt)
-    store_log_ok = log_ok and get_ok and spec_get_ok
+    store_log_ok = log_read_ok and log_rows_ok and get_ok and spec_get_ok
     smap = {"store_log": store_log_ok, "store_heads": heads_ok, "panes": panes_ok, "files": files_ok, **h_ok, "alerts": alerts_ok}
     upd_src = {sid: (read_at_str if smap[sid] else prior_sources.get(sid)) for sid in SOURCE_IDS}
     save_state(state_dir, "sources.json", upd_src)
@@ -734,7 +771,7 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
         "log": kept, "intents": intents, "questions": questions, "holds": holds, "findings": findings,
         "panes": panes, "names": names, "files": files_list or [], "rounds": rounds_list or [],
         "specs": specs_list, "host": host_data,
-    }, (not log_ok and not had_log)
+    }, (not log_read_ok and not had_log)
 
 def project_inputs(inputs: dict) -> dict:
     # R2: pure function of inputs (no clock, file, store, network, or environment)

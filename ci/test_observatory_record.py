@@ -7,6 +7,7 @@ network, or reads real host state.
 import copy
 import datetime as dt
 import errno
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -1153,6 +1154,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                         "a-1",
                         "2026-12-25T10:00:00Z",
                         "draft_intent",
+                        session="11111111-2222-3333-4444-555555555555",
                         edits=[
                             {"change": "update", "id": make_obj_ref("intent", "wrong-mod")},
                             {"change": "initial", "id": make_obj_ref("intent", "work-a")},
@@ -1163,27 +1165,154 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                         "a-2",
                         "2026-12-25T11:00:00Z",
                         "amend_intent",
+                        session="11111111-2222-3333-4444-555555555555",
                         edits=[{"change": "update", "id": make_obj_ref("intent", "work-a")}],
                         parameters={"intent": make_obj_ref("intent", "work-a")},
                     ),
+                    make_ont_log_row(
+                        "a-3",
+                        "2026-12-25T11:05:00Z",
+                        "record_session",
+                        session="11111111-2222-3333-4444-555555555555",
+                        role="other",
+                        parameters={
+                            "intent": make_obj_ref("intent", "work-a"),
+                            "role": "alpha, beta-gamma delta",
+                            "model": "opus",
+                            "started_at": "2026-12-25T10:30:00Z",
+                            "ended_at": "2026-12-25T11:00:00Z",
+                        },
+                    ),
+                    make_ont_log_row(
+                        "a-4",
+                        "2026-12-25T11:10:00Z",
+                        "request_merge",
+                        session="11111111-2222-3333-4444-555555555555",
+                        edits=[{"change": "initial", "id": make_obj_ref("merge", "m-real")}],
+                        parameters={
+                            "intent": make_obj_ref("intent", "work-a"),
+                            "repository": "org-one/life-plat",
+                            "pull_request": 12,
+                        },
+                    ),
+                ],
+                "log_refused_rows": [
+                    make_ont_log_row(
+                        "rq-ab-1T2-cd",
+                        "2026-12-25T11:15:00Z",
+                        "draft_intent",
+                        outcome="refused",
+                        request_id="rq-ab-1T2-cd",
+                    )
                 ],
                 "search": {
                     "intent": [
                         make_search_obj("intent", "work-a", {"status": "confirmed", "directory": "/root/workspace/work/ws-alpha"}),
                         make_search_obj("intent", "work-b", {"status": "draft", "directory": "/root/workspace/work/ws-beta/sub"}),
                     ],
+                    "question": [
+                        make_search_obj(
+                            "question",
+                            "q-shape-1",
+                            {
+                                "state": "open",
+                                "to": "user",
+                                "class": "decision",
+                                "intent": make_obj_ref("intent", "work-a"),
+                                "asked_at": "2026-12-25T09:00:00Z",
+                                "from": "A1 2b",
+                            },
+                        )
+                    ],
                     "finding": [
                         make_search_obj(
                             "finding",
                             "watch-services-1",
                             {
-                                "detector": "watch_services",
+                                "detector": "watch:host",
                                 "severity": "urgent",
                                 "state": "open",
                                 "first_seen_at": "2026-12-25T05:00:00Z",
                                 "summary": "failed alpha.service",
                             },
-                        )
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-bypass-1",
+                            {
+                                "detector": "watch:bypass-audit",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:01:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-storage-1",
+                            {
+                                "detector": "watch:disk-free-low",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:02:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-host-1",
+                            {
+                                "detector": "watch check host-load",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:03:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-holds-1",
+                            {
+                                "detector": "watch:a-b",
+                                "severity": "act",
+                                "state": "planned",
+                                "first_seen_at": "2026-12-25T05:04:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-checks-1",
+                            {
+                                "detector": "watch:a-b-c",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:05:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-accounts-1",
+                            {
+                                "detector": "watch a b-c",
+                                "severity": "urgent",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:06:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "non-watch-1",
+                            {
+                                "detector": "Aa a1b2c3, a-b c d e",
+                                "severity": "urgent",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:07:00Z",
+                                "summary": "failed skip.service",
+                            },
+                        ),
                     ],
                 },
             }
@@ -1194,13 +1323,13 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     "result": {
                         "agents": [
                             make_herdr_agent(
-                                "s-1",
+                                "11111111-2222-3333-4444-555555555555",
                                 "lead-alpha-1",
                                 state="working",
                                 cwd="/root/workspace/work/ws-alpha/wt/unit-1",
                             ),
                             make_herdr_agent(
-                                "s-2",
+                                "22222222-3333-4444-5555-666666666666",
                                 "lead-beta-1",
                                 state="weird_status",
                                 cwd="/tmp/elsewhere",
@@ -1219,14 +1348,46 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         by_key = {it["key"]: it for it in inp["intents"]}
         self.assertEqual(by_key["work-a"]["directory"], "ws-alpha")
         self.assertIsNone(by_key["work-b"]["directory"])
-        self.assertEqual(inp["findings"][0]["unit"], "alpha.service")
+        self.assertIsNone(inp["questions"][0]["from_session"])
+        self.assertEqual(len(inp["findings"]), 7)
+        for f in inp["findings"]:
+            self.assertNotIn("detector", f)
+        for det in (
+            "watch:host",
+            "watch:bypass-audit",
+            "watch:disk-free-low",
+            "watch check host-load",
+            "watch:a-b",
+            "watch:a-b-c",
+            "watch a b-c",
+            "Aa a1b2c3, a-b c d e",
+            "rq-ab-1T2-cd",
+        ):
+            self.assertNotIn(det, res.stdout)
+        findings_by_key = {f["key"]: f for f in inp["findings"]}
+        self.assertEqual(findings_by_key["watch-services-1"]["unit"], "alpha.service")
         panes_by_s = {p["session"]: p for p in inp["panes"]}
-        self.assertEqual(panes_by_s["s-1"]["directory"], "ws-alpha")
-        self.assertEqual(panes_by_s["s-2"]["state"], "unknown")
-        self.assertIsNone(panes_by_s["s-2"]["directory"])
+        self.assertEqual(panes_by_s["11111111-2222-3333-4444-555555555555"]["directory"], "ws-alpha")
+        self.assertEqual(panes_by_s["22222222-3333-4444-5555-666666666666"]["state"], "unknown")
+        self.assertIsNone(panes_by_s["22222222-3333-4444-5555-666666666666"]["directory"])
         rows_by_id = {r["id"]: r for r in inp["log"]}
         self.assertEqual(rows_by_id["a-1"]["keys"], {"intent": "work-a"})
         self.assertEqual(rows_by_id["a-2"]["keys"], {"intent": "work-a"})
+        self.assertEqual(rows_by_id["a-3"]["p"]["role"], "other")
+        self.assertEqual(rows_by_id["a-4"]["p"]["repository"], "org-one/life-plat")
+        ref_id = hashlib.sha256(b"rq-ab-1T2-cd").hexdigest()[:32]
+        self.assertEqual(rows_by_id[ref_id]["outcome"], "refused")
+        _, rec = self.project(inp)
+        alert_total = sum(e["n"] for e in rec["alerts"]["server"]) + sum(e["n"] for e in rec["alerts"]["github"])
+        self.assertEqual(alert_total, 7)
+        for p in self.state.rglob("*"):
+            if p.is_file():
+                body = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn("watch:bypass-audit", body)
+                self.assertNotIn("rq-ab-1T2-cd", body)
+        rec_text = json.dumps(rec)
+        self.assertNotIn("watch:bypass-audit", rec_text)
+        self.assertNotIn("rq-ab-1T2-cd", rec_text)
 
     # spec: specs/ap/observatory.md#R6
     def test_collect_incremental_overlap_dedup_and_pagination(self) -> None:
@@ -1386,10 +1547,11 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 ],
                 "log_refused_rows": [
                     make_ont_log_row(
-                        "rq-refused",
+                        "rq-ab-1T2-ref",
                         "2026-12-25T09:05:00Z",
                         "draft_intent",
                         outcome="refused",
+                        request_id="rq-ab-1T2-ref",
                         parameters={"words": SENTINEL_SENTENCE},
                     )
                 ],
@@ -1414,20 +1576,24 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         self.assertNotIn("merged_commit", rows["cm-1"]["p"])
         self.assertNotIn(MERGED_COMMIT_OK, json.dumps(inp))
         self.assertIn("merge-1", inp["specs"])
-        ref = rows["rq-refused"]
+        ref_id = hashlib.sha256(b"rq-ab-1T2-ref").hexdigest()[:32]
+        ref = rows[ref_id]
         self.assertEqual(
             (ref["id"], ref["at"], ref["type"], ref["outcome"]),
-            ("rq-refused", "2026-12-25T09:05:00Z", "draft_intent", "refused"),
+            (ref_id, "2026-12-25T09:05:00Z", "draft_intent", "refused"),
         )
+        self.assertNotIn("rq-ab-1T2-ref", res.stdout)
         self.assertTrue(set(ref.keys()) <= {"id", "at", "type", "outcome", "session", "role", "keys", "p"})
         self.assertFalse(ref.get("session"))
         self.assertFalse(ref.get("role"))
         self.assertFalse(ref.get("keys"))
         self.assertFalse(ref.get("p"))
-        # merged_commit is removed from state once R9 has read its change.
+        # merged_commit and raw request_id are absent from state once R9 has read its change.
         for p in self.state.rglob("*"):
             if p.is_file():
-                self.assertNotIn(MERGED_COMMIT_OK, p.read_text(encoding="utf-8", errors="ignore"))
+                body = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(MERGED_COMMIT_OK, body)
+                self.assertNotIn("rq-ab-1T2-ref", body)
 
     # spec: specs/ap/observatory.md#R7
     # spec: specs/ap/observatory.md#R20
@@ -1483,10 +1649,11 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 ],
                 "log_refused_rows": [
                     make_ont_log_row(
-                        "ref-1",
+                        f"ref-{SENTINEL_SENTENCE}",
                         "2026-12-25T08:20:00Z",
                         "record_request",
                         outcome="refused",
+                        request_id=f"ref-{SENTINEL_SENTENCE}",
                         parameters=poison,
                     )
                 ],
@@ -1533,7 +1700,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                             "watch-host-1",
                             {
                                 **poison,
-                                "detector": "watch_host",
+                                "detector": f"watch:host {SENTINEL_SENTENCE}",
                                 "severity": "act",
                                 "state": "open",
                                 "first_seen_at": "2026-12-25T08:00:00Z",
@@ -1937,16 +2104,240 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         self.assertTrue({s["id"]: s for s in rec2b["sources"]}["store_log"]["ok"])
         self.assertEqual(json.loads((st2 / "specs.json").read_text(encoding="utf-8")), ["m-1"])
 
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R7
+    # spec: specs/ap/observatory.md#R21
+    def test_refused_rows_without_request_id_and_hold_on_a_task_are_no_fault(self) -> None:
+        # spec: specs/ap/observatory.md#R5
+        twin = make_ont_log_row("", "2026-12-25T07:26:15Z", "waive_criterion", outcome="refused", request_id="x")
+        del twin["request_id"]
+        other = {**twin, "submitted_at": "2026-12-25T07:26:14Z"}
+        self.set_ont_fixture({
+            "log_refused_rows": [dict(twin), dict(twin), other],
+            "search": {"hold": [
+                make_search_obj("hold", "h-task", {"task": "ws-a", "status": "active"}),
+                make_search_obj("hold", "h-sub", {"subject": make_obj_ref("host", "local"), "status": "active"}),
+            ]},
+        })
+        for _ in range(2):
+            _, inputs = self.collect()
+            ok = {s["id"]: s["ok"] for s in inputs["sources"]}
+            self.assertTrue(ok["store_log"])
+            self.assertTrue(ok["store_heads"])
+            self.assertEqual(len([r for r in inputs["log"] if r["outcome"] == "refused"]), 3)
+            self.assertEqual(inputs["holds"], [{"type": "host", "key": "local"}])
+
+    def test_malformed_items_set_source_not_ok_and_keep_rest(self) -> None:
+        # 1. store_log: malformed rows fault store_log, keep & save valid rows, and run exits 0 even on first run.
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    "not-a-dict",
+                    make_ont_log_row("bad-at", "not-a-time", "amend_intent"),
+                    make_ont_log_row("Bad Type", "2026-12-25T06:00:00Z", "Bad Type"),
+                    make_ont_log_row("bad-out", "2026-12-25T06:00:00Z", "amend_intent", outcome="maybe"),
+                    make_ont_log_row("", "2026-12-25T06:00:00Z", "amend_intent"),
+                    make_ont_log_row(
+                        "ok-app",
+                        "2026-12-25T06:01:00Z",
+                        "record_session",
+                        session="11111111-2222-3333-4444-555555555555",
+                        parameters={
+                            "intent": make_obj_ref("intent", "w-keep"),
+                            "role": "alpha, beta-gamma delta",
+                            "model": "opus",
+                            "repository": "bad repo",
+                            "started_at": "2026-12-25T05:00:00Z",
+                            "ended_at": "not-a-time",
+                        },
+                    ),
+                ],
+                "log_refused_rows": [
+                    make_ont_log_row("", "2026-12-25T06:02:00Z", "draft_intent", outcome="refused", request_id=""),
+                    make_ont_log_row("rq-ab-1T2-ok", "2026-12-25T06:03:00Z", "draft_intent", outcome="refused", request_id="rq-ab-1T2-ok"),
+                ],
+                "search": {
+                    "intent": [
+                        "bad-intent",
+                        make_search_obj("intent", "Bad Key", {"status": "confirmed"}),
+                        make_search_obj("intent", "w-bad-st", {"status": "bogus"}),
+                        make_search_obj("intent", "w-closed-no-at", {"status": "met"}),
+                        make_search_obj("intent", "w-old", {"status": "met", "closed_at": "2026-12-25T00:44:31Z"}),
+                        make_search_obj("intent", "w-keep", {"status": "confirmed", "directory": "/root/workspace/work/ws-ok"}),
+                    ],
+                    "question": [
+                        "bad-q",
+                        make_search_obj("question", "Bad Key", {"to": "user", "asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-no-to", {"asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-no-at", {"to": "user"}),
+                        make_search_obj("question", "q-dl", {"to": "design_lead", "asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-keep", {"to": "user", "class": "decision", "intent": make_obj_ref("intent", "w-keep"), "asked_at": "2026-12-25T06:00:00Z", "from": "A1 2b"}),
+                    ],
+                    "hold": [
+                        "bad-hold",
+                        make_search_obj("hold", "h-bad", {"subject": "not-a-ref"}),
+                        make_search_obj("hold", "h-keep", {"subject": make_obj_ref("intent", "w-keep")}),
+                    ],
+                    "finding": [
+                        "bad-finding",
+                        make_search_obj("finding", "f-no-det", {"severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-non-watch", {"detector": "Aa a1b2c3, a-b c d e", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "Bad Key", {"detector": "watch:bad", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-bad-sev", {"detector": "watch:sev", "severity": "weird", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-no-at", {"detector": "watch:at", "severity": "act"}),
+                        make_search_obj("finding", "watch-host-keep", {"detector": "watch:host", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                },
+            }
+        )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            "bad-agent",
+                            {"agent_session": "not-a-dict", "agent_status": "working", "terminal_title_stripped": "lead-bad-1", "cwd": "/tmp"},
+                            make_herdr_agent("bad session", "lead-bad-2"),
+                            {"agent_status": "working", "terminal_title_stripped": "lead-no-sess-1", "cwd": "/tmp"},
+                            {"agent_session": {"value": ""}, "agent_status": "working", "terminal_title_stripped": "lead-no-sess-2", "cwd": "/tmp"},
+                            make_herdr_agent("11111111-2222-3333-4444-555555555555", "lead-ok-1", state="working", cwd="/root/workspace/work/ws-ok"),
+                        ]
+                    }
+                }
+            }
+        )
+        # server: one malformed JSON line + one line missing free_bytes + one valid line.
+        self._write_host_file(
+            "var/lib/agent-platform/measure/disk.jsonl",
+            "{bad\n"
+            + json.dumps({"at": "2026-12-25T07:00:00Z", "fs": {}}) + "\n"
+            + json.dumps({"at": "2026-12-25T08:00:00Z", "fs": {"free_bytes": 20_000_000_000}}) + "\n",
+        )
+        # files: one regular file where dir is expected + one valid dir with file in window.
+        ws_ok = self.fs_root / "root/workspace/work/ws-ok"
+        (ws_ok / "interview").mkdir(parents=True)
+        note = ws_ok / "interview/note.md"
+        note.write_text("x", encoding="utf-8")
+        self._set_mtime(note, "2026-12-25T09:00:00Z")
+        ws_file = self.fs_root / "root/workspace/work/ws-not-dir"
+        ws_file.write_text("x", encoding="utf-8")
+
+        res_run = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(res_run.returncode, 0, res_run.stderr)
+        res_col, inp = self.collect()
+        self.assertEqual(res_col.returncode, 0, res_col.stderr)
+        assert inp is not None
+        smap = {s["id"]: s["ok"] for s in inp["sources"]}
+        self.assertFalse(smap["store_log"])
+        self.assertFalse(smap["store_heads"])
+        self.assertFalse(smap["alerts"])
+        self.assertFalse(smap["panes"])
+        self.assertFalse(smap["server"])
+        ref_id = hashlib.sha256(b"rq-ab-1T2-ok").hexdigest()[:32]
+        self.assertEqual({r["id"] for r in inp["log"]}, {"ok-app", ref_id})
+        self.assertEqual([i["key"] for i in inp["intents"]], ["w-keep"])
+        self.assertEqual([q["key"] for q in inp["questions"]], ["q-keep"])
+        self.assertIsNone(inp["questions"][0]["from_session"])
+        self.assertEqual(inp["holds"], [{"type": "intent", "key": "w-keep"}])
+        self.assertEqual([f["key"] for f in inp["findings"]], ["watch-host-keep"])
+        self.assertEqual([p["session"] for p in inp["panes"]], ["11111111-2222-3333-4444-555555555555"])
+        self.assertEqual(inp["host"]["server"]["disk_series"], [{"at": "2026-12-25T08:00:00Z", "free_bytes": 20_000_000_000}])
+        # Saved in state.
+        self.assertEqual({r["id"] for r in json.loads((self.state / "log.json").read_text(encoding="utf-8"))}, {"ok-app", ref_id})
+        self.assertEqual([i["key"] for i in json.loads((self.state / "heads.json").read_text(encoding="utf-8"))["intents"]], ["w-keep"])
+        self.assertEqual([p["session"] for p in json.loads((self.state / "panes.json").read_text(encoding="utf-8"))], ["11111111-2222-3333-4444-555555555555"])
+
+        # files: existing non-dir sets files ok=False while still keeping valid dir results.
+        self.set_ont_fixture(
+            {
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-ok", {"status": "confirmed", "directory": "/root/workspace/work/ws-ok"}),
+                        make_search_obj("intent", "w-nd", {"status": "confirmed", "directory": "/root/workspace/work/ws-not-dir"}),
+                    ]
+                }
+            }
+        )
+        res_f, inp_f = self.collect()
+        self.assertEqual(res_f.returncode, 0, res_f.stderr)
+        assert inp_f is not None
+        self.assertFalse({s["id"]: s["ok"] for s in inp_f["sources"]}["files"])
+        self.assertEqual([(f["directory"], f["station"], f["n"]) for f in inp_f["files"]], [("ws-ok", "interview", 1)])
+
+        # Rule exclusions are NOT faults: bad param, pane without session, design_lead question, old closed intent, non-watch detector.
+        self._install_default_host()
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    make_ont_log_row(
+                        "ok-param",
+                        "2026-12-25T06:10:00Z",
+                        "start_unit_review",
+                        parameters={"intent": "Bad Intent", "model": "opus", "repository": "Bad/Repo", "pull_request": "nope"},
+                    )
+                ],
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-old", {"status": "met", "closed_at": "2026-12-25T00:44:31Z"}),
+                    ],
+                    "question": [
+                        make_search_obj("question", "q-dl", {"to": "design_lead", "asked_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                    "finding": [
+                        make_search_obj("finding", "f-nw", {"detector": "Aa a1b2c3, a-b c d e", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                },
+            }
+        )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            {"agent_status": "working", "terminal_title_stripped": "lead-none-1", "cwd": "/tmp"},
+                            {"agent_session": {"value": ""}, "agent_status": "working", "terminal_title_stripped": "lead-none-2", "cwd": "/tmp"},
+                            {"agent_session": None, "agent_status": "working", "terminal_title_stripped": "lead-none-3", "cwd": "/tmp"},
+                        ]
+                    }
+                }
+            }
+        )
+        res_clean, inp_clean = self.collect(state=self.root / "state-clean")
+        self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+        assert inp_clean is not None
+        smap_c = {s["id"]: s["ok"] for s in inp_clean["sources"]}
+        self.assertTrue(smap_c["store_log"], smap_c)
+        self.assertTrue(smap_c["store_heads"], smap_c)
+        self.assertTrue(smap_c["alerts"], smap_c)
+        self.assertTrue(smap_c["panes"], smap_c)
+        row_p = inp_clean["log"][0]["p"]
+        self.assertIsNone(row_p["intent"])
+        self.assertIsNone(row_p["repository"])
+        self.assertIsNone(row_p["pull_request"])
+
     # spec: specs/ap/observatory.md#R7
     # spec: specs/ap/observatory.md#R20
     def test_positive_only_allowed_strings_in_state_collect_and_record(self) -> None:
+        mod = self._mod()
         phrase = "alpha beta, gamma"
+        forbidden = ("words", "reading", "statement", "notes", "text", "evidence")
+        poison = {k: phrase for k in forbidden}
         key_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
         hex40_any_re = re.compile(r"[0-9a-fA-F]{40,}")
         hex40_re = re.compile(r"^[0-9a-f]{40}$")
         time_re = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
         unit_re = re.compile(r"^[A-Za-z0-9@._-]{1,64}$")
-        get_types = {"criterion", "question", "merge", "review", "run", "install", "unit"}
+        get_types = {ot for ot, _, _, _ in mod.GET_SPECS}
+        get_triggers = {
+            "criterion": "waive_criterion",
+            "question": "answer_question",
+            "merge": "mark_merge_installed",
+            "review": "close_unit_review",
+            "run": "close_run",
+            "install": "close_install",
+            "unit": "record_use",
+        }
+        self.assertEqual(set(get_triggers), get_types)
         enums = {
             "observatory-inputs/v1",
             "observatory-record/v2",
@@ -2013,93 +2404,101 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     child = f"{path}.{k}" if ok_k else f"{path}.<key[{idx}]>"
                     walk(src, v, child, bad)
 
+        def write_timed(p: Path, content: str = "x") -> None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            self._set_mtime(p, "2026-12-25T12:00:00Z")
+
         def install_source(name: str) -> None:
+            import shutil
+
             self._install_default_host()
             self.set_ont_fixture({})
             self.set_herdr_fixture({"payload": {"result": {"agents": []}}})
             self.set_systemctl_fixture({"result": "success"})
             self.set_git_fixture({"commits": {}})
-            ws_bad = self.fs_root / "root/workspace/work" / phrase
-            if ws_bad.exists():
-                import shutil
-                shutil.rmtree(ws_bad)
-            ws_ok = self.fs_root / "root/workspace/work/ws-pos"
-            if ws_ok.exists():
-                import shutil
-                shutil.rmtree(ws_ok)
+            for dn in (phrase, "ws-pos"):
+                dp = self.fs_root / "root/workspace/work" / dn
+                if dp.exists():
+                    shutil.rmtree(dp)
 
+            ont_data: dict = {}
             if name in ("ont_log", "all"):
                 applied = [
-                    make_ont_log_row("id-phrase-type", "2026-12-25T06:00:00Z", phrase, session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters={"intent": phrase}),
-                    make_ont_log_row(phrase, "2026-12-25T06:01:00Z", "amend_intent", session=phrase, role=phrase, parameters={"intent": phrase}),
-                    make_ont_log_row("id-unlisted-lead", "2026-12-25T06:02:00Z", phrase, session=phrase, role="lead", edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}]),
-                    make_ont_log_row("rs-pos", "2026-12-25T06:03:00Z", "record_session", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters={"intent": make_obj_ref("intent", phrase), "role": phrase, "model": phrase, "started_at": "2026-12-25T05:00:00Z", "ended_at": "2026-12-25T05:30:00Z"}),
-                    make_ont_log_row("sr-pos", "2026-12-25T06:04:00Z", "start_run", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("run", "r-pos")}], parameters={"intent": phrase, "role": phrase, "model": phrase}),
-                    make_ont_log_row("rr-pos", "2026-12-25T06:05:00Z", "route_request", session=phrase, role=phrase, parameters={"request": phrase, "subject": make_obj_ref("intent", phrase)}),
-                    make_ont_log_row("aq-pos", "2026-12-25T06:06:00Z", "ask_question", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("question", "q-pos")}], parameters={"intent": phrase, "class": phrase, "to": phrase}),
-                    make_ont_log_row("rv-pos", "2026-12-25T06:07:00Z", "start_unit_review", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("review", "rv-pos")}], parameters={"intent": phrase, "model": phrase, "repository": phrase, "pull_request": 1}),
-                    make_ont_log_row("crv-pos", "2026-12-25T06:08:00Z", "close_unit_review", session=phrase, role=phrase, parameters={"review": phrase, "verdict": phrase}),
-                    make_ont_log_row("rm-pos", "2026-12-25T06:09:00Z", "request_merge", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("merge", "m-pos")}], parameters={"intent": phrase, "repository": f"owner/{phrase}", "pull_request": 2}),
-                    make_ont_log_row("cm-pos", "2026-12-25T06:10:00Z", "close_merge", session=phrase, role=phrase, parameters={"merge": phrase, "outcome": phrase, "merged_commit": MERGED_COMMIT_OK}),
-                    make_ont_log_row("cm-land", "2026-12-25T06:11:00Z", "close_merge", session=phrase, role=phrase, parameters={"merge": make_obj_ref("merge", phrase), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK}),
-                    make_ont_log_row("nl-pos", "2026-12-25T06:12:00Z", "name_lead", session=phrase, role=phrase, parameters={"intent": phrase, "session": phrase}),
-                    make_ont_log_row("si-pos", "2026-12-25T06:13:00Z", "start_install", session=phrase, role=phrase, parameters={"host": phrase}),
-                    make_ont_log_row("ci-pos", "2026-12-25T06:14:00Z", "close_install", session=phrase, role=phrase, parameters={"install": phrase, "outcome": phrase}),
-                    make_ont_log_row("ru-pos", "2026-12-25T06:15:00Z", "record_use", session=phrase, role=phrase, parameters={"unit": phrase}),
+                    make_ont_log_row(
+                        f"tbl-{idx}",
+                        f"2026-12-25T05:{idx:02d}:00Z",
+                        atype,
+                        session=phrase,
+                        role=phrase,
+                        edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}],
+                        parameters={**poison, **{pn: phrase for pn in pns}},
+                    )
+                    for idx, (atype, pns) in enumerate(sorted(mod.ACTION_PARAMS.items()))
                 ]
+                applied.extend(
+                    [
+                        make_ont_log_row("id-phrase-type", "2026-12-25T06:00:00Z", phrase, session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters={**poison, "intent": phrase}),
+                        make_ont_log_row(phrase, "2026-12-25T06:01:00Z", "amend_intent", session=phrase, role=phrase, parameters={**poison, "intent": phrase}),
+                        make_ont_log_row("id-unlisted-lead", "2026-12-25T06:02:00Z", phrase, session=phrase, role="lead", edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters=poison),
+                        make_ont_log_row("rr-ref", "2026-12-25T06:03:00Z", "route_request", session=phrase, role=phrase, parameters={**poison, "request": make_obj_ref("request", phrase), "subject": make_obj_ref("intent", phrase)}),
+                        make_ont_log_row("rr-bad-ot", "2026-12-25T06:04:00Z", "route_request", session=phrase, role=phrase, parameters={**poison, "request": "r-ok", "subject": make_obj_ref(phrase, "w-ok")}),
+                        make_ont_log_row("rm-owner", "2026-12-25T06:05:00Z", "request_merge", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("merge", "m-pos")}], parameters={**poison, "intent": phrase, "repository": f"owner/{phrase}", "pull_request": 2}),
+                        make_ont_log_row("rm-repo", "2026-12-25T06:06:00Z", "request_merge", session=phrase, role=phrase, parameters={**poison, "intent": phrase, "repository": f"{phrase}/repo", "pull_request": 3}),
+                        make_ont_log_row("cm-bad", "2026-12-25T06:07:00Z", "close_merge", session=phrase, role=phrase, parameters={**poison, "merge": "m-bad", "outcome": "landed", "merged_commit": phrase}),
+                        make_ont_log_row("cm-land", "2026-12-25T06:08:00Z", "close_merge", session=phrase, role=phrase, parameters={**poison, "merge": make_obj_ref("merge", phrase), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK}),
+                    ]
+                )
                 refused = [
-                    make_ont_log_row(phrase, "2026-12-25T06:20:00Z", phrase, outcome="refused", request_id=phrase, parameters={"words": phrase}),
-                    make_ont_log_row("ref-phrase-type", "2026-12-25T06:21:00Z", phrase, outcome="refused", request_id="ref-phrase-type", parameters={"words": phrase}),
+                    make_ont_log_row(phrase, "2026-12-25T06:20:00Z", phrase, outcome="refused", request_id=phrase, parameters=poison),
+                    make_ont_log_row("ref-phrase-type", "2026-12-25T06:21:00Z", phrase, outcome="refused", request_id="ref-phrase-type", parameters=poison),
+                    make_ont_log_row("rq-ab-1T2-pos", "2026-12-25T06:22:00Z", "draft_intent", outcome="refused", request_id="rq-ab-1T2-pos", parameters=poison),
                 ]
-                ont_data: dict = {"log_applied_rows": applied, "log_refused_rows": refused}
-            else:
-                ont_data = {}
+                ont_data.update({"log_applied_rows": applied, "log_refused_rows": refused})
 
             if name in ("ont_heads", "all"):
                 ont_data["search"] = {
                     "intent": [
-                        make_search_obj("intent", phrase, {"status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}"}),
-                        make_search_obj("intent", "w-pos", {"status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}"}),
+                        make_search_obj("intent", phrase, {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos", {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos-sub", {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/ws-pos/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos-met", {**poison, "status": "met", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
                     ],
                     "question": [
-                        make_search_obj("question", phrase, {"state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "from": phrase}),
-                        make_search_obj("question", "q-pos", {"state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "from": phrase}),
+                        make_search_obj("question", phrase, {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "due_at": phrase, "default_answer": phrase, "from": phrase}),
+                        make_search_obj("question", "q-pos", {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "due_at": phrase, "default_answer": phrase, "from": phrase}),
+                        make_search_obj("question", "q-pos-at", {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": phrase, "due_at": phrase, "default_answer": phrase, "from": "A1 2b"}),
                     ],
                     "hold": [
-                        make_search_obj("hold", "h-pos", {"status": "active", "subject": make_obj_ref(phrase, phrase)}),
+                        make_search_obj("hold", "h-pos", {**poison, "status": "active", "subject": make_obj_ref(phrase, phrase)}),
+                        make_search_obj("hold", "h-pos-i", {**poison, "status": "active", "subject": make_obj_ref("intent", phrase)}),
                     ],
                     "finding": [
-                        make_search_obj("finding", phrase, {"detector": f"watch {phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
-                        make_search_obj("finding", "watch-pos", {"detector": f"watch {phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
-                        make_search_obj("finding", "watch-sev", {"detector": "watch_host", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
-                        make_search_obj("finding", "watch-services-pos", {"detector": "watch_services", "severity": "act", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", phrase, {**poison, "detector": f"watch:{phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-pos", {**poison, "detector": f"watch {phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-pos-det", {**poison, "detector": f"watch:{phrase}", "severity": "act", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed alpha-{phrase}.service"}),
+                        make_search_obj("finding", "watch-sev", {**poison, "detector": "watch:host", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-non", {**poison, "detector": f"Aa {phrase}", "severity": "urgent", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-services-pos", {**poison, "detector": "watch:services", "severity": "act", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
                     ],
                 }
 
             if name in ("ont_get", "all"):
                 ont_data.setdefault("log_applied_rows", [])
-                ont_data["log_applied_rows"].extend(
-                    [
-                        make_ont_log_row("g-crit", "2026-12-25T07:00:00Z", "waive_criterion", parameters={"criterion": make_obj_ref("criterion", "c-g")}),
-                        make_ont_log_row("g-q", "2026-12-25T07:01:00Z", "answer_question", parameters={"question": make_obj_ref("question", "q-g")}),
-                        make_ont_log_row("g-m", "2026-12-25T07:02:00Z", "mark_merge_installed", parameters={"merge": make_obj_ref("merge", "m-g")}),
-                        make_ont_log_row("g-rv", "2026-12-25T07:03:00Z", "close_unit_review", parameters={"review": make_obj_ref("review", "rv-g"), "verdict": phrase}),
-                        make_ont_log_row("g-ru", "2026-12-25T07:04:00Z", "close_run", parameters={"run": make_obj_ref("run", "r-g")}),
-                        make_ont_log_row("g-in", "2026-12-25T07:05:00Z", "close_install", parameters={"install": make_obj_ref("install", "in-g"), "outcome": phrase}),
-                        make_ont_log_row("g-un", "2026-12-25T07:06:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-g")}),
-                    ]
-                )
-                ont_data["get"] = {
-                    "criterion:c-g": make_get_obj("criterion", "c-g", {"intent": phrase}),
-                    "question:q-g": make_get_obj("question", "q-g", {"intent": phrase, "class": phrase, "to": phrase}),
-                    "merge:m-g": make_get_obj("merge", "m-g", {"intent": phrase, "repository": phrase, "pull_request": 1}),
-                    "review:rv-g": make_get_obj("review", "rv-g", {"intent": phrase, "model": phrase, "repository": f"owner/{phrase}", "pull_request": 2}),
-                    "run:r-g": make_get_obj("run", "r-g", {"intent": phrase, "role": phrase, "model": phrase}),
-                    "install:in-g": make_get_obj("install", "in-g", {"host": phrase}),
-                    "unit:u-g": make_get_obj("unit", "u-g", {"intent": phrase}),
-                }
-
-            self.set_ont_fixture(ont_data)
+                ont_data.setdefault("get", {})
+                for idx, (ot, pns, _fa, cfs) in enumerate(mod.GET_SPECS):
+                    gk = f"g-{ot}"
+                    ont_data["log_applied_rows"].append(
+                        make_ont_log_row(f"g-{idx}", f"2026-12-25T07:{idx:02d}:00Z", get_triggers[ot], parameters={**poison, pns[0]: make_obj_ref(ot, gk)})
+                    )
+                    fields = {**poison, **{fn: phrase for fn in cfs}}
+                    ont_data["get"][f"{ot}:{gk}"] = make_get_obj(ot, gk, fields)
+                    if "repository" in cfs:
+                        gk2 = f"g2-{ot}"
+                        ont_data["log_applied_rows"].append(
+                            make_ont_log_row(f"g2-{idx}", f"2026-12-25T07:{idx + 30:02d}:00Z", get_triggers[ot], parameters={**poison, pns[0]: make_obj_ref(ot, gk2)})
+                        )
+                        ont_data["get"][f"{ot}:{gk2}"] = make_get_obj(ot, gk2, {**fields, "repository": f"owner/{phrase}"})
 
             if name in ("herdr", "all"):
                 self.set_herdr_fixture(
@@ -2120,40 +2519,54 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 self.set_systemctl_fixture({"result": phrase})
 
             if name in ("git", "all"):
-                if "log_applied_rows" not in ont_data:
-                    ont_data["log_applied_rows"] = []
-                ont_data["log_applied_rows"].append(
+                ont_data.setdefault("log_applied_rows", []).append(
                     make_ont_log_row(
                         "cm-git",
-                        "2026-12-25T07:10:00Z",
+                        "2026-12-25T07:50:00Z",
                         "close_merge",
-                        parameters={"merge": make_obj_ref("merge", "m-git"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK},
+                        parameters={**poison, "merge": make_obj_ref("merge", "m-git"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK},
                     )
                 )
-                ont_data.setdefault("get", {})["merge:m-git"] = make_get_obj("merge", "m-git", {"repository": "owner/lifecycle-platform"})
-                self.set_ont_fixture(ont_data)
+                ont_data.setdefault("get", {})["merge:m-git"] = make_get_obj("merge", "m-git", {**poison, "repository": "owner/lifecycle-platform"})
                 self.set_git_fixture({"commits": {MERGED_COMMIT_OK: {"files": [f"specs/{phrase}.md", phrase]}}})
 
             if name in ("files", "all"):
-                ws_bad.mkdir(parents=True, exist_ok=True)
-                (ws_bad / f"DESIGN {phrase}.md").write_text("x", encoding="utf-8")
-                (ws_bad / f"PLAN {phrase}.md").write_text("x", encoding="utf-8")
-                (ws_bad / "interview").mkdir(parents=True, exist_ok=True)
-                (ws_bad / "interview/r1.json").write_text("{}", encoding="utf-8")
-                (ws_bad / f"interview/r1.given-{phrase}").write_text("x", encoding="utf-8")
-                ws_ok.mkdir(parents=True, exist_ok=True)
-                (ws_ok / f"DESIGN {phrase}.md").write_text("x", encoding="utf-8")
-                (ws_ok / f"PLAN {phrase}.md").write_text("x", encoding="utf-8")
-                (ws_ok / "interview").mkdir(parents=True, exist_ok=True)
-                (ws_ok / "interview/r1.json").write_text("{}", encoding="utf-8")
-                (ws_ok / f"interview/r1.given-{phrase}").write_text("x", encoding="utf-8")
-                if name == "files":
-                    ont_data.setdefault("search", {})["intent"] = [
-                        make_search_obj("intent", "w-file", {"status": "confirmed", "directory": "/root/workspace/work/ws-pos"}),
+                for dn in (phrase, "ws-pos"):
+                    d = self.fs_root / "root/workspace/work" / dn
+                    write_timed(d / f"DESIGN {phrase}.md")
+                    write_timed(d / f"PLAN {phrase}.md")
+                    write_timed(d / f"orders/PLAN {phrase}.md")
+                    write_timed(d / f"review/{phrase}.md")
+                    write_timed(d / f"reviews/{phrase}.md")
+                    write_timed(d / f"research/use-{phrase}/note.md")
+                    write_timed(d / "interview/r1.json", "{}")
+                    write_timed(d / f"interview/r1.given-{phrase}")
+                    write_timed(d / "interview/r1.link.md")
+                ont_data.setdefault("search", {}).setdefault("intent", []).extend(
+                    [
+                        make_search_obj("intent", "w-file", {**poison, "status": "confirmed", "directory": "/root/workspace/work/ws-pos"}),
+                        make_search_obj("intent", "w-file-bad", {**poison, "status": "confirmed", "directory": f"/root/workspace/work/{phrase}"}),
                     ]
-                    self.set_ont_fixture(ont_data)
+                )
 
-        for src_name in ("ont_log", "ont_heads", "ont_get", "herdr", "systemctl", "git", "files", "all"):
+            if name in ("host", "all"):
+                self._write_host_file("proc/meminfo", f"MemTotal:        {phrase} kB\nMemAvailable:    {phrase} kB\nNote: {phrase}\n")
+                self._write_host_file(
+                    "var/lib/agent-platform/measure/disk.jsonl",
+                    json.dumps({"at": phrase, "fs": {"free_bytes": phrase}, "note": phrase}) + "\n"
+                    + json.dumps({"at": "2026-12-25T12:00:00Z", "fs": {"free_bytes": 123456789}, "note": phrase}) + "\n",
+                )
+                self._write_host_file("var/lib/agent-platform/pc-memory/windows.json", json.dumps({"at": phrase, "free_mb": phrase, "note": phrase}) + "\n")
+                self._write_host_file("var/lib/agent-platform/cloud-usage.json", json.dumps({"open_start": phrase, "month_seconds": phrase, "note": phrase}) + "\n")
+                self._write_host_file(
+                    "etc/agent-platform/policy.json",
+                    json.dumps({"hosts": {"pc": {"windows": {"target": phrase, "min_free_mb": phrase}}, "cloud": {"monthly_hours": phrase}}, "note": phrase}) + "\n",
+                )
+                self._write_host_file("root/workspace/work/ws-opus56-brain/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
+
+            self.set_ont_fixture(ont_data)
+
+        for src_name in ("ont_log", "ont_heads", "ont_get", "herdr", "systemctl", "git", "files", "host", "all"):
             with self.subTest(source=src_name):
                 st = self.root / f"state-pos-{src_name}"
                 out = self.root / f"out-pos-{src_name}.json"
@@ -2161,16 +2574,28 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 c_res, c_inp = self.collect(state=st)
                 self.assertEqual(c_res.returncode, 0, f"collect failed for {src_name}")
                 assert c_inp is not None
+                if src_name == "files":
+                    self.assertTrue(any(f["directory"] == "ws-pos" for f in c_inp["files"]))
+                    self.assertTrue(any(r["directory"] == "ws-pos" for r in c_inp["rounds"]))
                 r_res = self.run_cli(["run", "--state", str(st), "--out", str(out), "--now", READ_AT])
                 self.assertEqual(r_res.returncode, 0, f"run failed for {src_name}")
-                rec = json.loads(out.read_text(encoding="utf-8"))
+                rec_raw = out.read_text(encoding="utf-8")
+                rec = json.loads(rec_raw)
+                self.assertNotIn(phrase, c_res.stdout, f"phrase leaked into collect for {src_name}")
+                self.assertNotIn(phrase, rec_raw, f"phrase leaked into record for {src_name}")
+                self.assertNotIn("rq-ab-1T2-pos", c_res.stdout)
+                self.assertNotIn("rq-ab-1T2-pos", rec_raw)
+                for f in c_inp["findings"] or []:
+                    self.assertNotIn("detector", f)
                 bad: list[str] = []
                 walk("collect", c_inp, "$", bad)
                 walk("record.json", rec, "$", bad)
                 for p in sorted(st.iterdir()):
                     if p.is_file() and p.name != "lock":
-                        data = json.loads(p.read_text(encoding="utf-8"))
-                        walk(p.name, data, "$", bad)
+                        raw = p.read_text(encoding="utf-8")
+                        self.assertNotIn(phrase, raw, f"phrase leaked into {p.name} for {src_name}")
+                        self.assertNotIn("rq-ab-1T2-pos", raw, f"request id leaked into {p.name}")
+                        walk(p.name, json.loads(raw), "$", bad)
                 self.assertEqual(bad, [], f"disallowed strings for {src_name}: {bad}")
 
     # spec: specs/ap/observatory.md#R9
