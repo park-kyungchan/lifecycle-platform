@@ -594,6 +594,35 @@ class Probe(Bed):
 
 
 class Dump(Bed):
+    def write_archive_record(self, state_dir, rid, paths, *, state="restorable", cls="pg-dumps-old",
+                             manifest_sha=None, manifest_bytes=None, row_overrides=None):
+        import gzip
+        state_dir.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for idx, p in enumerate(paths):
+            st = os.lstat(p)
+            row = {
+                "path": os.path.abspath(str(p)).lstrip("/"),
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            }
+            if row_overrides and idx in row_overrides:
+                row.update(row_overrides[idx])
+            rows.append(row)
+        raw = ("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n").encode()
+        sha = hashlib.sha256(raw).hexdigest() if manifest_sha is None else manifest_sha
+        mp = state_dir / f"{rid}.manifest.gz"
+        if manifest_bytes is not None:
+            mp.write_bytes(manifest_bytes)
+        else:
+            mp.write_bytes(gzip.compress(raw, mtime=0))
+        rec = {"id": rid, "class": cls, "state": state, "sha256": sha}
+        with (state_dir / "log.jsonl").open("ab") as fh:
+            fh.write((json.dumps(rec, separators=(",", ":")) + "\n").encode())
+        return rec
+
+    # spec: specs/ap/archive.md#R61
     def test_dump_writes_every_database_and_keeps_the_newest_three(self):
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
@@ -601,12 +630,16 @@ class Dump(Bed):
         for n in old:
             (dumps / n).write_bytes(b"old")
         (dumps / "other.dump").write_bytes(b"not ours")
-        code, out, _ = self.ap_pg("dump")
+        state = Path(self.tmp.name) / "archive-state"
+        self.write_archive_record(state, "pg-dumps-old-1", [dumps / old[0]], state="restorable")
+        self.write_archive_record(state, "pg-dumps-old-2", [dumps / old[1]], state="pruned")
+        code, out, _ = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state))
         self.assertEqual((code, out["ok"]), (0, True), out)
         self.assertEqual(out["databases"], ["corpus", "postgres"])
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
         self.assertEqual(out["removed"], old[:2])
+        self.assertEqual(out["kept_not_on_drive"], [])
         self.assertEqual(
             sorted(n for n in os.listdir(dumps) if n != ".dump-daily.lock"),
             sorted([*old[2:], name, "other.dump"]),
@@ -618,6 +651,85 @@ class Dump(Bed):
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_deletes_only_proved_and_keeps_unproved_on_drive(self):
+        import gzip
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "archive-state"
+        # 15 old dumps -> 16 after dump(); keep newest 3, inspect oldest 13
+        names = [f"ap-pg-202001{d:02d}T034000Z.dump" for d in range(1, 16)]
+        for n in names:
+            (dumps / n).write_bytes(b"old-dump-" + n.encode())
+        # Proved: restorable, pruned, closed (deleted)
+        self.write_archive_record(state, "rec-restorable", [dumps / names[0]], state="restorable")
+        self.write_archive_record(state, "rec-pruned", [dumps / names[1]], state="pruned")
+        self.write_archive_record(state, "rec-closed", [dumps / names[2]], state="closed")
+        # names[3]: no record
+        # names[4]: state uploaded
+        self.write_archive_record(state, "rec-uploaded", [dumps / names[4]], state="uploaded")
+        # names[5]: state verified
+        self.write_archive_record(state, "rec-verified", [dumps / names[5]], state="verified")
+        # names[6]: other size
+        self.write_archive_record(state, "rec-size", [dumps / names[6]], row_overrides={0: {"size": 1}})
+        # names[7]: other mtime_ns
+        self.write_archive_record(state, "rec-mtime", [dumps / names[7]], row_overrides={0: {"mtime_ns": 1}})
+        # names[8]: missing manifest
+        self.write_archive_record(state, "rec-missing-mf", [dumps / names[8]])
+        (state / "rec-missing-mf.manifest.gz").unlink()
+        # names[9]: damaged manifest (bad gzip)
+        self.write_archive_record(state, "rec-bad-gz", [dumps / names[9]], manifest_bytes=b"not-gzip")
+        # names[10]: damaged manifest (sha256 mismatch)
+        self.write_archive_record(state, "rec-bad-sha", [dumps / names[10]], manifest_sha="0" * 64)
+        # names[11]: damaged manifest (bad json)
+        self.write_archive_record(state, "rec-bad-json", [dumps / names[11]],
+                                  manifest_bytes=gzip.compress(b"{bad json\n", mtime=0),
+                                  manifest_sha=hashlib.sha256(b"{bad json\n").hexdigest())
+        # names[12]: damaged log line (valid manifest written, truncated JSON line in log)
+        rec12 = self.write_archive_record(state, "rec-damaged-line", [dumps / names[12]])
+        with (state / "log.jsonl").open("r+b") as fh:
+            lines = fh.read().splitlines(keepends=True)
+            lines[-1] = lines[-1][:len(lines[-1]) // 2] + b"\n"
+            fh.seek(0)
+            fh.truncate()
+            fh.writelines(lines)
+        self.assertEqual(rec12["id"], "rec-damaged-line")
+        # > KEEP + 3 fails while keeping the new dump and all unproved dumps.
+        code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state), INVOCATION_ID="inv-unproved-0001")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        self.assertEqual(out["kept_not_on_drive"], names[3:13])
+        remaining = sorted(n for n in os.listdir(dumps) if appg.DUMP_NAME.match(n))
+        self.assertEqual(len(remaining), 13)
+        for n in names[:3]:
+            self.assertNotIn(n, remaining)
+        for n in names[3:]:
+            self.assertIn(n, remaining)
+        ap_pass = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))
+        self.assertEqual(ap_pass["members"][0]["member_result"], "failed")
+        self.assertEqual(ap_pass["members"][0]["reason_code"], "dumps_not_on_drive")
+
+        # Last line per id wins: restorable followed by uploaded -> NOT proved.
+        state2 = Path(self.tmp.name) / "archive-state-2"
+        self.write_archive_record(state2, "rec-last-wins", [dumps / names[3]], state="restorable")
+        self.write_archive_record(state2, "rec-last-wins", [dumps / names[3]], state="uploaded")
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": str(state2)}):
+            self.assertEqual(appg._proved_pg_dumps(), set())
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_no_record_stays(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "empty-archive-state"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old")
+        code, out, _ = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state))
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(out["removed"], [])
+        self.assertEqual(out["kept_not_on_drive"], old[:2])
+        for n in old:
+            self.assertTrue((dumps / n).exists())
 
     def test_dump_hot_excludes_public_and_leaves_full_dumps_alone(self):
         self.ap_pg("prepare")
