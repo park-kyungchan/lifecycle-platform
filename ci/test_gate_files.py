@@ -1,4 +1,5 @@
 """Tests that ci/gate-files.json stays valid, non-empty, and complete (specs/ap/ci.md R19)."""
+import ast
 import json
 import posixpath
 import re
@@ -13,21 +14,85 @@ GATE_LIST_PATH = "ci/gate-files.json"
 GATE_TEST_PATH = "ci/test_gate_files.py"
 POLICY_PATH = "host/etc/agent-platform/policy.json"
 
-# Tracked paths named in .github/workflows/**, check, or a script they follow that are
-# deliberately left out of ci/gate-files.json (targets under test, docs, or unguarded specs).
+# Tracked paths named in .github/workflows/**, check, ci/test-shards.json, or a script/test
+# they follow that are deliberately left out of ci/gate-files.json (Rust tests, targets
+# under test, docs, or unguarded specs).
 LEFT_OUT_ON_PURPOSE = {
     "CLAUDE.md": "subject doc read/named by ci/check-content.py and ci/host-run-scope.sh, not a check",
     "README.md": "subject doc named by ci/check-content.py, ci/check-host.py, and shell tests, not a check",
+    "content/README.md": "subject doc read by ci/test_check_content.py and ci/test_ci_lists.py, not a check",
+    "content/runtime-references/OFFICIAL-DOCS.md": "subject doc checked by ci/check-content.py and ci/test_check_content.py, not a check",
     "content/runtime-references/ONTOLOGY-USE.md": "generated reference doc scanned by ci/check-schema-use.py",
+    "content/skills/agy-print/scripts/agy-pick": "skill helper script under test by ci/test_agy_pick.py and ci/test_ap_adhoc_run.py, not a check",
+    "content/skills/claude-print/scripts/claude-pick": "skill helper script under test by ci/test_claude_pick.py and ci/test_ap_adhoc_run.py, not a check",
+    "content/skills/interview/assets/answers.js": "skill asset under test by ci/test_interview.py, not a check",
+    "content/skills/interview/scripts/interview": "skill script under test by ci/test_interview.py, not a check",
+    "content/skills/lead/SKILL.md": "subject skill doc read by ci/test_batch_evals.py, ci/test_check_schema_use.py, and ci/test_ci_lists.py, not a check",
+    "content/skills/ontology-engineering/SKILL.md": "subject skill doc read by ci/test_batch_design.py and ci/test_skill_ontology.py, not a check",
+    "content/skills/ontology-engineering/references/decision-tables.md": "subject skill doc read by ci/test_skill_ontology.py, not a check",
     "crates/ap/README.md": "subject doc whose headings ci/check-content.py checks, not a check",
+    "crates/ap/tests/**": (
+        "every review of every change already answers 'Which tests does this change remove, skip or loosen?' "
+        "(content/skills/lead/scripts/lead-review:345); nearly every change touches them, and a line for each "
+        "would make the answers a formality"
+    ),
+    "docs/designs/drive-ultra-consolidation.md": "design doc referenced by ci/test_ci_lists.py, not a check",
+    "docs/runbooks/ap-pg.md": "runbook doc referenced by pg/move tests, not a check",
+    "docs/runbooks/recover-host.md": "runbook doc referenced by ci/test_ap_pg.py, not a check",
+    "evals/README.md": "eval documentation referenced by eval tests, not a check",
+    "evals/batch/design/answer.md": "eval prompt doc under test by ci/test_batch_design.py, not a check",
+    "evals/batch/design/build": "eval script under test by ci/test_batch_design.py with scratch copies, not a gate",
+    "evals/batch/design/common.py": "eval helper under test by ci/test_batch_design.py, not a gate",
+    "evals/batch/evals/README.md": "eval documentation referenced by ci/test_batch_evals.py, not a check",
+    "evals/batch/evals/answer.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
+    "evals/batch/evals/blind.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
+    "evals/batch/evals/blind.schema.json": "eval schema under test by ci/test_batch_evals.py, not a gate bar",
+    "evals/batch/evals/build": "eval script under test by ci/test_batch_evals.py with synthetic repos, not a gate",
+    "evals/batch/evals/lead.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
+    "evals/batch/evals/score": "eval script under test by ci/test_batch_evals.py with synthetic inputs, not a gate",
+    "evals/batch/lib.py": "eval helper library under test by ci/test_batch_design.py, not a gate",
+    "evals/goal/read": "eval script under test by ci/test_goal_read.py with fake docker/git, not a gate",
+    "evals/intake/run": "eval suite runner under test by ci/test_intake_suite.py with fakes (its cases and digests are listed), not a gate",
+    "evals/lead/cases.sha256": "eval digest file synthesized/checked in ci/test_batch_evals.py, not a gate bar",
+    "evals/lead/run": "eval suite runner under test by ci/test_lead_suite.py and ci/test_batch_evals.py with fakes, not a gate",
+    "evals/lead/scoring.md": "eval scoring doc read by ci/test_batch_evals.py, not a check",
+    "evals/lesson/replay": "eval script under test by ci/test_lesson_replay.py on synthetic records, not a gate",
+    "evals/ontology-design/index.json": "eval case manifest format-checked by ci/test_ontology_design.py and ci/test_batch_design.py, not a gate bar",
+    "evals/routing/cases.json": "eval cases referenced with synthetic copies in ci/test_batch_evals.py, not read as a gate bar",
+    "evals/routing/run": "eval suite runner under test by ci/test_routing_suite.py, ci/test_intake_suite.py, and ci/test_batch_evals.py with fakes, not a gate",
+    "schemas/lifecycle-arch-snapshot-v1.schema.json": "schema under test by tests/test_dashboard_sanitizer.py for scripts/ap-dashboard-feed, not a gate",
     "scripts/ap-academy-backup": "production script under test by scripts/test-backup-store.sh, not a check",
+    "scripts/ap-academy-move": "production script under test by ci/test_ap_academy_move.py, not a check",
+    "scripts/ap-academy-rehearse": "production script under test by ci/test_ap_academy_rehearse.py, not a check",
     "scripts/ap-archive": "production script under test by scripts/test-ap-archive.sh, not a check",
+    "scripts/ap-bypass-audit": "production script under test by ci/test_bypass_audit.py, not a check",
+    "scripts/ap-credit-feed": "production script under test by ci/test_credit_feed.py, not a check",
+    "scripts/ap-dashboard-feed": "production script under test by tests/test_dashboard_sanitizer.py, not a check",
     "scripts/ap-disk-archive-hook": "production script under test by scripts/test-ap-archive.sh, not a check",
+    "scripts/ap-disk-series": "production script under test by ci/test_ops_drill_disk.py, not a check",
+    "scripts/ap-drive": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
+    "scripts/ap-google-mcp-proxy": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
+    "scripts/ap-live-copy": "production script under test by ci/test_live_copy.py, not a check",
+    "scripts/ap-load-series": "production script under test by ci/test_load_series.py, not a check",
+    "scripts/ap-pc-memory": "production script under test by ci/test_pc_memory.py, not a check",
     "scripts/ap-pg": "production script under test by scripts/test-backup-store.sh, not a check",
+    "scripts/ap-pupil-terms": "production script under test by ci/test_pupil_terms.py, not a check",
+    "scripts/ap-storage-check": "production script under test by ci/test_ap_storage_check.py and tests/test_ap_storage_check.py, not a check",
+    "scripts/ap-store-rehearse": "production script under test by ci/test_ap_store_rehearse.py, not a check",
+    "scripts/ap_pupil_store.py": "production helper under test by ci/test_pupil_terms.py, not a check",
     "scripts/backup-store.sh": "production script under test by scripts/test-backup-store.sh, not a check",
     "scripts/pc-pull.sh": "production script under test by scripts/test-pc-pull.sh, not a check",
+    "scripts/restore-drill.sh": "production script under test by ci/test_ops_drill_disk.py and ci/test_private_database.py, not a check",
+    "scripts/test-ap-drive.sh": "helper shell test invoked by ci/test_ap_drive_and_proxy.py for production script, not a gate",
+    "scripts/test-ap-google-mcp-proxy.sh": "helper shell test invoked by ci/test_ap_drive_and_proxy.py for production script, not a gate",
+    "specs/ap/batch-runners.md": "spec doc cited in scripts/ap-batch-vertex and scripts/ap-credit-feed, not a check",
     "specs/ap/ci.md": "spec doc cited in ci/check-spec-trace.py comments, not in units.approval.guarded",
+    "specs/ap/hygiene.md": "spec doc cited in ci/test_tmpfiles_rule.py, not a check",
+    "specs/ap/measure.md": "spec doc cited in ci/test_load_series.py, not a check",
+    "specs/ap/watch.md": "spec doc cited in ci/test_bypass_audit.py and ci/test_systemd_timers.py, not a check",
     "specs/content/agents-file.md": "spec doc cited in ci/check-content.py comments, not a check",
+    "specs/evals/ontology.md": "spec doc cited in ci/test_batch_design.py and ci/test_ontology_design.py, not a check",
+    "specs/evals/questions.md": "spec doc cited in ci/test_question_set.py and evals/questions/run, not a check",
 }
 
 # Hand-listed gate patterns in lifecycle-platform (absent .gitattributes is omitted).
@@ -43,6 +108,12 @@ HAND_PATTERNS = (
 )
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)*")
+SHEBANG_RE = re.compile(
+    r"^#!\s*(?:/usr/bin/env\s+(?:-\S+\s+)*)?(?:(?:/[A-Za-z0-9_.-]+)*/)?"
+    r"(python3?(?:\.[0-9]+)?|bash|sh|dash|ash)(?:\s|$)"
+)
+CARGO_TEST_FLAG_RE = re.compile(r"--test(?:=|\s+)([A-Za-z0-9_.-]+)")
+CARGO_PKG_FLAG_RE = re.compile(r"(?:-p|--package)(?:=|\s+)([A-Za-z0-9_.-]+)")
 
 
 def is_exact_path(path):
@@ -80,6 +151,11 @@ def matches_pattern(pattern, rel_path):
     return rel_path == pattern
 
 
+def is_left_out(rel_path, left_out):
+    """True when rel_path matches any exact path or dir/** pattern in left_out."""
+    return any(matches_pattern(pat, rel_path) for pat in left_out)
+
+
 def pattern_covers(outer, inner):
     """True when every path matched by `inner` is also matched by `outer`."""
     if outer == inner:
@@ -101,19 +177,233 @@ def tracked_files(repo_root):
     return sorted(p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p)
 
 
-def is_followable_script(rel_path):
+def shebang_interpreter(repo_root, rel_path):
+    """Return the interpreter name from a file's first line if it starts with #!, else None."""
+    if repo_root is None:
+        return None
+    full = repo_root / rel_path
+    if not full.is_file():
+        return None
+    try:
+        with full.open("rb") as fh:
+            first = fh.readline(256)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    line = first.decode("utf-8", errors="ignore").strip()
+    m = SHEBANG_RE.match(line)
+    return m.group(1) if m else None
+
+
+def is_followable_script(rel_path, repo_root=None):
+    if rel_path == GATE_TEST_PATH:
+        return False
     if rel_path == "check" or rel_path.startswith(".github/workflows/"):
         return True
     if rel_path.endswith((".sh", ".py")):
-        name = posixpath.basename(rel_path)
-        if rel_path.startswith(("ci/test_", "tests/test_")) or name == "test_apply.py":
-            return False
         return True
-    return False
+    return shebang_interpreter(repo_root, rel_path) is not None
+
+
+def _norm_join(base, *parts):
+    if base is None:
+        return None
+    joined = "/".join([base, *parts]) if base else "/".join(parts)
+    norm = posixpath.normpath(joined)
+    if norm == "." or norm.startswith("../") or norm == "..":
+        return None
+    return norm
+
+
+def extract_python_joined_paths(text, rel_path, tracked_set):
+    """Extract repo-relative paths formed by pathlib '/', joinpath, os.path.join, or Path()."""
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError:
+        return set()
+
+    cur_dir = posixpath.dirname(rel_path)
+    env = {}
+
+    def eval_path(node):
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            base = eval_path(node.value)
+            if isinstance(base, str):
+                if base in ("", "."):
+                    return ""
+                return posixpath.dirname(base)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+            base = eval_path(node.value.value)
+            if isinstance(base, str) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+                cur = base
+                for _ in range(node.slice.value + 1):
+                    if cur in ("", "."):
+                        return ""
+                    cur = posixpath.dirname(cur)
+                return cur
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr == "resolve" and not node.args:
+                return eval_path(fn.value)
+            if isinstance(fn, ast.Attribute) and fn.attr == "with_name" and len(node.args) == 1:
+                base = eval_path(fn.value)
+                name = eval_path(node.args[0])
+                if isinstance(base, str) and isinstance(name, str):
+                    parent = posixpath.dirname(base)
+                    return _norm_join(parent, name)
+            if isinstance(fn, ast.Attribute) and fn.attr == "joinpath" and node.args:
+                base = eval_path(fn.value)
+                parts = [eval_path(a) for a in node.args]
+                if isinstance(base, str) and all(isinstance(p, str) for p in parts):
+                    return _norm_join(base, *parts)
+            if isinstance(fn, ast.Attribute) and fn.attr == "join" and node.args:
+                parts = [eval_path(a) for a in node.args]
+                if all(isinstance(p, str) for p in parts):
+                    return _norm_join(parts[0], *parts[1:])
+            if isinstance(fn, ast.Attribute) and fn.attr in ("abspath", "realpath") and len(node.args) == 1:
+                return eval_path(node.args[0])
+            if isinstance(fn, ast.Attribute) and fn.attr == "dirname" and len(node.args) == 1:
+                base = eval_path(node.args[0])
+                if isinstance(base, str):
+                    return "" if base in ("", ".") else posixpath.dirname(base)
+            if isinstance(fn, ast.Name) and fn.id in ("Path", "PurePosixPath") and node.args:
+                if len(node.args) == 1 and isinstance(node.args[0], ast.Name) and node.args[0].id == "__file__":
+                    return rel_path
+                parts = [eval_path(a) for a in node.args]
+                if all(isinstance(p, str) for p in parts):
+                    return _norm_join(parts[0], *parts[1:])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left = eval_path(node.left)
+            right = eval_path(node.right)
+            if isinstance(left, str) and isinstance(right, str):
+                return _norm_join(left, right)
+        return None
+
+    # First pass: collect top-level path variable bindings in file order (repeat once for forward refs).
+    for _ in range(2):
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                val = eval_path(stmt.value)
+                if isinstance(val, str):
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            env[tgt.id] = val
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                val = eval_path(stmt.value)
+                if isinstance(val, str):
+                    env[stmt.target.id] = val
+
+    found = set()
+
+    def record_cand(val):
+        if not isinstance(val, str) or not val or "\n" in val or len(val) > 200:
+            return
+        if val in tracked_set and ("/" in val or len(val) > 3):
+            found.add(val)
+        elif cur_dir:
+            joined = posixpath.normpath(f"{cur_dir}/{val}")
+            if joined in tracked_set:
+                found.add(joined)
+
+    # Bound values themselves may be opened via variable name (e.g. CASES.read_text()).
+    for val in env.values():
+        record_cand(val)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.Call)):
+            if isinstance(node, ast.BinOp) and not isinstance(node.op, ast.Div):
+                continue
+            val = eval_path(node)
+            if val is not None:
+                record_cand(val)
+                continue
+            # Partial fallback: literal suffix segments inside an unresolved join (e.g. clone / "a" / "b").
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                parts = []
+                cur = node
+                while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                    if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
+                        parts.append(cur.right.value)
+                        cur = cur.left
+                    else:
+                        break
+                if parts:
+                    parts.reverse()
+                    for i in range(len(parts)):
+                        cand = _norm_join("", *parts[i:])
+                        if cand and "/" in cand:
+                            record_cand(cand)
+    return found
+
+
+def collect_rust_tests(repo_root, tracked):
+    """Derive tracked Rust integration test files from ci/test-shards.json and --test flags."""
+    tracked_set = set(tracked)
+    refs = {}  # target -> set of sources
+
+    shards_path = repo_root / "ci" / "test-shards.json"
+    if "ci/test-shards.json" in tracked_set and shards_path.is_file():
+        data = json.loads(shards_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for names in data.values():
+                if not isinstance(names, list):
+                    continue
+                for name in names:
+                    if not isinstance(name, str) or not name:
+                        continue
+                    cand = f"crates/ap/tests/{name}.rs"
+                    if cand in tracked_set:
+                        refs.setdefault(cand, set()).add("ci/test-shards.json")
+
+    sources = sorted(p for p in tracked if p.startswith(".github/workflows/"))
+    if "check" in tracked_set:
+        sources.append("check")
+
+    for src in sources:
+        full = repo_root / src
+        if not full.is_file():
+            continue
+        text = full.read_text(encoding="utf-8", errors="replace")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            test_names = CARGO_TEST_FLAG_RE.findall(stripped)
+            if not test_names:
+                continue
+            pkgs = CARGO_PKG_FLAG_RE.findall(stripped)
+            in_engine = bool(re.search(r"\bcd\s+engine\b", stripped))
+            for tname in test_names:
+                if tname.startswith(("$", "<")):
+                    continue
+                matched = False
+                if pkgs:
+                    for pkg in pkgs:
+                        order = (
+                            (f"engine/crates/{pkg}/tests/{tname}.rs", f"crates/{pkg}/tests/{tname}.rs")
+                            if in_engine
+                            else (f"crates/{pkg}/tests/{tname}.rs", f"engine/crates/{pkg}/tests/{tname}.rs")
+                        )
+                        for cand in order:
+                            if cand in tracked_set:
+                                refs.setdefault(cand, set()).add(src)
+                                matched = True
+                                break
+                if not matched:
+                    suffix = f"/tests/{tname}.rs"
+                    for p in tracked:
+                        if p.endswith(suffix):
+                            refs.setdefault(p, set()).add(src)
+    return refs
 
 
 def collect_referenced_paths(repo_root, tracked, left_out=LEFT_OUT_ON_PURPOSE):
-    """Collect tracked repo paths started, sourced, or read from .github/workflows/** and check."""
+    """Collect tracked repo paths started, sourced, or read from .github/workflows/**, check, and tests."""
     tracked_set = set(tracked)
     seeds = sorted(p for p in tracked if p.startswith(".github/workflows/"))
     if "check" in tracked_set:
@@ -121,13 +411,13 @@ def collect_referenced_paths(repo_root, tracked, left_out=LEFT_OUT_ON_PURPOSE):
 
     queue = list(seeds)
     visited = set(seeds)
-    refs = {}  # target -> set of referencing files
+    refs = collect_rust_tests(repo_root, tracked)  # target -> set of referencing files
 
     def record(target, source):
         refs.setdefault(target, set()).add(source)
-        if target in left_out or target in visited:
+        if is_left_out(target, left_out) or target in visited:
             return
-        if is_followable_script(target):
+        if is_followable_script(target, repo_root):
             visited.add(target)
             queue.append(target)
 
@@ -175,6 +465,10 @@ def collect_referenced_paths(repo_root, tracked, left_out=LEFT_OUT_ON_PURPOSE):
                         cand = eng
                 if cand is not None:
                     record(cand, cur)
+        is_py = cur.endswith(".py") or (shebang_interpreter(repo_root, cur) or "").startswith("python")
+        if is_py:
+            for cand in extract_python_joined_paths(text, cur, tracked_set):
+                record(cand, cur)
     return refs
 
 
@@ -205,7 +499,7 @@ def validate_gate_files(repo_root, tracked, gate_data, guarded_patterns, left_ou
 
     refs = collect_referenced_paths(repo_root, tracked, left_out=left_out)
     for target in sorted(refs):
-        if target in left_out:
+        if is_left_out(target, left_out):
             continue
         if not any(matches_pattern(pat, target) for pat in valid_patterns):
             srcs = ", ".join(sorted(refs[target]))
@@ -245,11 +539,14 @@ class GateFilesListTest(unittest.TestCase):
                     f"hand-listed pattern missing: {pat}",
                 )
 
-        # Every excluded entry must still exist as a tracked file with a non-empty reason.
-        tracked_set = set(tracked)
-        for path, reason in LEFT_OUT_ON_PURPOSE.items():
-            self.assertIn(path, tracked_set, f"stale LEFT_OUT_ON_PURPOSE entry: {path}")
-            self.assertTrue(isinstance(reason, str) and reason.strip(), f"empty reason for {path}")
+        # Every excluded entry must still be a valid pattern matching a tracked file with a non-empty reason.
+        for pat, reason in LEFT_OUT_ON_PURPOSE.items():
+            self.assertTrue(is_valid_pattern(pat), f"invalid LEFT_OUT_ON_PURPOSE pattern: {pat}")
+            self.assertTrue(
+                any(matches_pattern(pat, t) for t in tracked),
+                f"stale LEFT_OUT_ON_PURPOSE entry: {pat}",
+            )
+            self.assertTrue(isinstance(reason, str) and reason.strip(), f"empty reason for {pat}")
 
     # spec: specs/ap/ci.md#R19
     def test_rejects_pattern_without_tracked_file(self):
@@ -331,6 +628,99 @@ class GateFilesListTest(unittest.TestCase):
             # Adding scripts/guarded.sh satisfies the check while A's absent path stays ignored.
             gate_data["paths"].append("scripts/guarded.sh")
             self.assertEqual(validate_gate_files(root, tracked, gate_data, guarded, left_out={}), [])
+
+    # spec: specs/ap/ci.md#R19
+    def test_derives_rust_tests_from_shards_and_test_flags_and_fails_without_exclusion(self):
+        with tempfile.TemporaryDirectory(prefix="gate-files-rust.") as td:
+            root = Path(td)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / "ci").mkdir()
+            (root / "crates" / "ap" / "tests").mkdir(parents=True)
+            (root / "engine" / "crates" / "ont-pg" / "tests").mkdir(parents=True)
+            (root / ".github" / "workflows" / "rust.yml").write_text(
+                "run: (cd engine && cargo test --locked -p ont-pg --test real_pg)\n",
+                encoding="utf-8",
+            )
+            (root / "check").write_text(
+                "#!/bin/sh\ncargo test --locked -p ap --test beta\n",
+                encoding="utf-8",
+            )
+            (root / "ci" / "test-shards.json").write_text(
+                json.dumps({"one": ["alpha"], "tail": []}),
+                encoding="utf-8",
+            )
+            for p in (
+                "crates/ap/tests/alpha.rs",
+                "crates/ap/tests/beta.rs",
+                "engine/crates/ont-pg/tests/real_pg.rs",
+            ):
+                (root / p).write_text("", encoding="utf-8")
+            tracked = [
+                ".github/workflows/rust.yml",
+                "check",
+                GATE_LIST_PATH,
+                GATE_TEST_PATH,
+                "ci/test-shards.json",
+                "crates/ap/tests/alpha.rs",
+                "crates/ap/tests/beta.rs",
+                "engine/crates/ont-pg/tests/real_pg.rs",
+            ]
+            gate_data = {"paths": [".github/**", "check", GATE_LIST_PATH, GATE_TEST_PATH, "ci/test-shards.json"]}
+            errors = validate_gate_files(root, tracked, gate_data, [], left_out={})
+            self.assertTrue(any("crates/ap/tests/alpha.rs" in e and "ci/test-shards.json" in e for e in errors), errors)
+            self.assertTrue(any("crates/ap/tests/beta.rs" in e and "check" in e for e in errors), errors)
+            self.assertTrue(any("engine/crates/ont-pg/tests/real_pg.rs" in e and "rust.yml" in e for e in errors), errors)
+
+            # Excluding crates/ap/tests/** and covering engine/** passes.
+            gate_data["paths"].append("engine/**")
+            self.assertEqual(
+                validate_gate_files(root, tracked, gate_data, [], left_out={"crates/ap/tests/**": "reason"}),
+                [],
+            )
+
+    # spec: specs/ap/ci.md#R19
+    def test_follows_python_tests_joined_paths_and_shebang_programs(self):
+        with tempfile.TemporaryDirectory(prefix="gate-files-follow.") as td:
+            root = Path(td)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / "ci").mkdir()
+            (root / "evals" / "questions").mkdir(parents=True)
+            (root / ".github" / "workflows" / "rust.yml").write_text("run: ./check\n", encoding="utf-8")
+            (root / "check").write_text(
+                "#!/bin/sh\npython3 -I -B -m unittest discover -s ci -p 'test_*.py'\n",
+                encoding="utf-8",
+            )
+            (root / "ci" / "test_bar.py").write_text(
+                "from pathlib import Path\n"
+                "ROOT = Path(__file__).resolve().parent.parent\n"
+                'RUN = ROOT / "evals" / "questions" / "run"\n'
+                'BASE = ROOT / "evals" / "questions" / "baseline.json"\n',
+                encoding="utf-8",
+            )
+            (root / "evals" / "questions" / "run").write_text(
+                "#!/usr/bin/env -S python3 -I -B\n"
+                "from pathlib import Path\n"
+                "HERE = Path(__file__).resolve().parent\n"
+                'CASES = HERE / "cases.json"\n',
+                encoding="utf-8",
+            )
+            (root / "evals" / "questions" / "baseline.json").write_text("{}", encoding="utf-8")
+            (root / "evals" / "questions" / "cases.json").write_text("[]", encoding="utf-8")
+            tracked = [
+                ".github/workflows/rust.yml",
+                "check",
+                GATE_LIST_PATH,
+                GATE_TEST_PATH,
+                "ci/test_bar.py",
+                "evals/questions/run",
+                "evals/questions/baseline.json",
+                "evals/questions/cases.json",
+            ]
+            gate_data = {"paths": [".github/**", "check", GATE_LIST_PATH, GATE_TEST_PATH, "ci/**"]}
+            errors = validate_gate_files(root, tracked, gate_data, [], left_out={})
+            self.assertTrue(any("evals/questions/run" in e and "ci/test_bar.py" in e for e in errors), errors)
+            self.assertTrue(any("evals/questions/baseline.json" in e and "ci/test_bar.py" in e for e in errors), errors)
+            self.assertTrue(any("evals/questions/cases.json" in e and "evals/questions/run" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
