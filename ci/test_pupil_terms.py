@@ -741,11 +741,13 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         marker.unlink()
 
         # Valid postgresql marker whose socket does not exist reports store_unreadable.
+        no_sock_dir = self.tmp / "no-pg-socket"
+        no_sock_dir.mkdir()
         marker.write_bytes(
             json.dumps(
                 {
                     "backend": "postgresql",
-                    "socket_dir": "/run/ap-pg/socket",
+                    "socket_dir": str(no_sock_dir),
                     "port": 5432,
                     "database": "academy",
                     "user": "academy_engine",

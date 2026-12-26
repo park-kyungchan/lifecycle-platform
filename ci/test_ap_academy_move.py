@@ -744,6 +744,27 @@ class Install(Bed):
                          (1, "signal", "sqlite", False), out)
         self.assertTrue((self.bed / "timer").exists())
 
+    def test_a_signal_while_a_reader_is_asked_ends_with_signal_before_the_freeze(self):
+        ready = self.bed / "reader-started"
+        self.program(self.bed / "clone" / "scripts" / "ap-pupil-terms",
+                     f"import pathlib, time\npathlib.Path({str(ready)!r}).write_text('')\ntime.sleep(60)\n")
+        proc = subprocess.Popen([sys.executable, "-I", "-B", str(self.bed / "clone" / "scripts" / "ap-academy-move"),
+                                 "install"], stdout=subprocess.PIPE, text=True, env=self.env)
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        try:
+            self.assertTrue(ready.exists(), "reader did not start")
+        finally:
+            proc.terminate()
+        out = [json.loads(l) for l in proc.communicate(timeout=20)[0].splitlines()]
+        self.assertEqual((proc.returncode, out[-1]["error"]["code"], out[-1]["store"], out[-1]["frozen"]),
+                         (1, "signal", "sqlite", False), out)
+        self.assertEqual([l["step"] for l in out[:-1]], ["preflight", "names"])
+        self.assertEqual(out[-2]["error"], "signal")
+        self.assertFalse(self.frozen())
+        self.assertTrue((self.bed / "timer").exists())
+
     def test_a_failure_after_the_freeze_is_gone_never_moves_the_store_again(self):
         """The freeze is lifted, somebody writes, and only then the step fails (its line cannot be printed): the action
         lies where the marker points, so the marker stays, there and on the way back."""

@@ -533,6 +533,8 @@ class Move:
         try:
             cp = self.run([sys.executable, "-I", "-B", path, "--check-store", "--academy-db", self.live], self.limit)
         except Stop as e:
+            if e.code == "signal":
+                raise
             raise Stop("names_unread", f"{name}: {e.code}") from None
         lines = cp.stdout.decode("utf-8", "replace").splitlines()
         value = None
