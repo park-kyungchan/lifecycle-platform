@@ -26,6 +26,8 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
 8. Token counts of codex and claude runs are read from the CLI's own JSON output, as agy's are.
 9. A third external review of one design is refused unless the call names a Lead decision (--lead-decision).
    The design is keyed by its --target-artifact path without the revision suffix, never by --role.
+10. A third review run of one act is refused (look_limit) unless the call names a Lead decision (--lead-decision).
+11. A 21st headless Claude run in one series is refused (series_limit) unless the call names a Lead decision (--lead-decision).
 """
 from __future__ import annotations
 
@@ -280,6 +282,12 @@ DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
 MAX_TIMEOUT_SECONDS = 5400
 MAX_DESIGN_REVIEWS = 2
+MAX_ACT_LOOKS = 2
+MAX_SERIES_RUNS = 20
+LOOK_HEX_RE = re.compile(r"-[0-9a-f]{7,40}\Z", re.I)
+LEAD_REVIEW_TRACE_RE = re.compile(r"^(pr\d+)-r\d+-p\d+(?:-(?:again|gate))?-[0-9a-f]{7,40}\Z", re.I)
+LEAD_REVIEW_REPEAT_RE = re.compile(r"^(pr\d+-r\d+-p\d+)-(?:again|gate)(-[0-9a-f]{7,40})\Z", re.I)
+SERIES_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|p|rev|round|part)?\d+[a-z]?)+\Z", re.I)
 REVISION_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|rev|round)\d+[a-z]?)+$", re.I)
 LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
 KILL_GRACE_SECONDS = 15
@@ -698,6 +706,209 @@ def count_design_reviews(key: str, runs_dirs: set[Path]) -> int:
             ):
                 count += 1
     return count
+
+
+def _effective_runs_dirs(runs_dir: Path, policy_path: Path) -> set[Path]:
+    dirs = {runs_dir.resolve()}
+    if is_production_policy(policy_path):
+        dirs.add(Path(DEFAULT_RUNS_DIR).resolve())
+    return dirs
+
+
+def _nonneg_finite_float(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if math.isfinite(f) and f >= 0.0:
+            return f
+    return None
+
+
+def look_act(trace_id: str) -> str | None:
+    """Return the act of a review trace id without its trailing -<7 to 40 hex>, or None."""
+    if not isinstance(trace_id, str) or LEAD_REVIEW_TRACE_RE.match(trace_id):
+        return None
+    m = LOOK_HEX_RE.search(trace_id)
+    if not m or m.start() == 0:
+        return None
+    return trace_id[:m.start()]
+
+
+def series_of(trace_id: str) -> str:
+    """Group related headless runs into one series key."""
+    m = LEAD_REVIEW_TRACE_RE.match(trace_id)
+    if m:
+        return m.group(1).lower()
+    s = LOOK_HEX_RE.sub("", trace_id, count=1)
+    s = SERIES_SUFFIX_RE.sub("", s)
+    return s if s else trace_id
+
+
+def lead_review_repeat_base(trace_id: str) -> str | None:
+    """Return the base trace id of a lead-review -again or -gate repeat run, or None."""
+    m = LEAD_REVIEW_REPEAT_RE.match(trace_id)
+    return (m.group(1) + m.group(2)) if m else None
+
+
+def _load_sidecar_object(sidecar: Path) -> dict | None:
+    """Read a *.run.json sidecar as a dict, or None when unreadable or not a JSON object."""
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _earlier_counts_from_record(obj: dict) -> dict:
+    prev = obj.get("earlier")
+    prev_dict = prev if isinstance(prev, dict) else {}
+    prev_runs = _nonneg_int(prev_dict.get("runs")) or 0
+    prev_looks = _nonneg_int(prev_dict.get("looks")) or 0
+    prev_tokens = _nonneg_int(prev_dict.get("output_tokens")) or 0
+    prev_cost = _nonneg_finite_float(prev_dict.get("cost_usd")) or 0.0
+    is_real = obj.get("dry_run") is False
+    is_claude_run = is_real and obj.get("runtime") == "claude"
+    is_review_look = (
+        is_real
+        and obj.get("task_class") == "review"
+        and type(obj.get("exit_code")) is int
+        and obj["exit_code"] == 0
+    )
+    own_tokens = 0
+    own_cost = 0.0
+    if is_claude_run:
+        toks = obj.get("tokens")
+        if isinstance(toks, dict):
+            t = _nonneg_int(toks.get("output"))
+            if t is not None:
+                own_tokens = t
+        c = _nonneg_finite_float(obj.get("cost_usd"))
+        if c is not None:
+            own_cost = c
+    return {
+        "runs": prev_runs + (1 if is_claude_run else 0),
+        "looks": prev_looks + (1 if is_review_look else 0),
+        "output_tokens": prev_tokens + own_tokens,
+        "cost_usd": round(prev_cost + own_cost, 6),
+    }
+
+
+def _read_earlier_sidecar(path: Path) -> dict | None:
+    """Read an existing sidecar before replacing it, returning summed earlier counts or None if absent."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    if not isinstance(data, dict):
+        return {"runs": 1, "looks": 1, "output_tokens": 0, "cost_usd": 0.0}
+    return _earlier_counts_from_record(data)
+
+
+def _scan_runs_dirs(
+    runs_dirs: set[Path],
+    *,
+    series: str | None = None,
+    act: str | None = None,
+) -> tuple[dict, int, int]:
+    """Single pass over *.run.json sidecars for series counts (A) and act look counts (C)."""
+    runs = 0
+    output_tokens = 0
+    cost_sum = 0.0
+    costed = 0
+    act_looks = 0
+    series_unreadable = 0
+    act_unreadable = 0
+    for runs_dir in runs_dirs:
+        for sidecar in runs_dir.glob("*.run.json"):
+            obj = _load_sidecar_object(sidecar)
+            if obj is None:
+                name_trace = sidecar.name[:-len(".run.json")]
+                if series is not None and series_of(name_trace) == series:
+                    runs += 1
+                    series_unreadable += 1
+                if act is not None and look_act(name_trace) == act:
+                    act_looks += 1
+                    act_unreadable += 1
+                continue
+            rec_trace = obj.get("trace_id")
+            if not isinstance(rec_trace, str):
+                continue
+            prev = obj.get("earlier")
+            prev_dict = prev if isinstance(prev, dict) else {}
+            prev_runs = _nonneg_int(prev_dict.get("runs")) or 0
+            prev_looks = _nonneg_int(prev_dict.get("looks")) or 0
+            prev_tokens = _nonneg_int(prev_dict.get("output_tokens")) or 0
+            prev_cost = _nonneg_finite_float(prev_dict.get("cost_usd"))
+            is_real = obj.get("dry_run") is False
+            if series is not None and series_of(rec_trace) == series:
+                own_claude = is_real and obj.get("runtime") == "claude"
+                runs += (1 if own_claude else 0) + prev_runs
+                if own_claude:
+                    toks = obj.get("tokens")
+                    if isinstance(toks, dict):
+                        out_tok = _nonneg_int(toks.get("output"))
+                        if out_tok is not None:
+                            output_tokens += out_tok
+                    cost = _nonneg_finite_float(obj.get("cost_usd"))
+                    if cost is not None:
+                        cost_sum += cost
+                        costed += 1
+                output_tokens += prev_tokens
+                if prev_cost is not None and prev_cost > 0:
+                    cost_sum += prev_cost
+                    costed += prev_runs if prev_runs > 0 else 1
+            if act is not None and look_act(rec_trace) == act:
+                own_look = (
+                    is_real
+                    and obj.get("task_class") == "review"
+                    and type(obj.get("exit_code")) is int
+                    and obj["exit_code"] == 0
+                )
+                act_looks += (1 if own_look else 0) + prev_looks
+    stats = {
+        "series": series,
+        "runs": runs,
+        "limit": MAX_SERIES_RUNS,
+        "output_tokens": output_tokens,
+        "cost_usd": round(cost_sum, 6) if costed > 0 else None,
+        "costed": costed,
+        "unreadable": series_unreadable,
+    }
+    return stats, act_looks, act_unreadable
+
+
+def scan_runs_dirs(
+    runs_dirs: set[Path],
+    *,
+    series: str | None = None,
+    act: str | None = None,
+) -> tuple[dict, int]:
+    """Single pass over *.run.json sidecars for series counts (A) and act look counts (C)."""
+    stats, act_looks, _ = _scan_runs_dirs(runs_dirs, series=series, act=act)
+    return stats, act_looks
+
+
+def count_act_looks(act: str, runs_dirs: set[Path]) -> int:
+    """The completed review runs of one act that the sidecars record."""
+    return _scan_runs_dirs(runs_dirs, act=act)[1]
+
+
+def _format_series_detail(stats: dict) -> str:
+    cost_part = ""
+    if stats["costed"] > 0 and stats["cost_usd"] is not None:
+        cost_part = f", ${stats['cost_usd']:.2f} recorded for {stats['costed']} of them"
+    unreadable = stats.get("unreadable", 0)
+    unreadable_part = f", {unreadable} unreadable" if unreadable > 0 else ""
+    return (
+        f"{stats['series']} has {stats['runs']} runs "
+        f"({stats['output_tokens']:,} output tokens{cost_part}{unreadable_part}); "
+        f"another needs --lead-decision <key>"
+    )
 
 
 def _norm_account_path(raw: str) -> str:
@@ -1406,46 +1617,47 @@ def _extract_agy_stream_json(raw_bytes: bytes) -> tuple[bool, bool, list[dict], 
     return parsed_ok, saw_event_json, events, native_session, tokens, has_usage
 
 
-def _extract_claude_result_envelope(text: str) -> tuple[dict[str, int | None], str | None, bool]:
+def _extract_claude_result_envelope(text: str) -> tuple[dict[str, int | None], str | None, bool, float | None]:
     """Extract metadata ONLY from an official Claude CLI JSON `type == "result"` envelope."""
     tokens = _empty_tokens()
     if not text:
-        return tokens, None, False
+        return tokens, None, False, None
     stripped = text.strip()
     if not (stripped.startswith("{") and stripped.endswith("}")):
-        return tokens, None, False
+        return tokens, None, False, None
     try:
         obj = json.loads(stripped, parse_constant=_reject_json_constant)
     except ValueError:
-        return tokens, None, False
+        return tokens, None, False, None
     if not isinstance(obj, dict) or obj.get("type") != "result":
-        return tokens, None, False
+        return tokens, None, False, None
     native_session = _validated_session_id(obj.get("session_id"))
+    cost_usd = _nonneg_finite_float(obj.get("total_cost_usd"))
     found_usage = False
     if isinstance(obj.get("usage"), dict):
         extracted = _extract_usage_fields(obj["usage"])
         if any(v is not None for v in extracted.values()):
             found_usage = True
             _merge_tokens(tokens, extracted)
-    return tokens, native_session, found_usage
+    return tokens, native_session, found_usage, cost_usd
 
 
-def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool]:
+def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool, float | None]:
     """Replace the CLI's JSON result envelope in out_path by its result text.
 
-    Returns (tokens, native_session, has_usage, is_error); any other output stays as it is.
+    Returns (tokens, native_session, has_usage, is_error, cost_usd); any other output stays as it is.
     """
     try:
         raw = out_path.read_text(encoding="utf-8")
         obj = json.loads(raw, parse_constant=_reject_json_constant)
     except (OSError, UnicodeDecodeError, ValueError):
-        return _empty_tokens(), None, False, False
-    tokens, native_session, has_usage = _extract_claude_result_envelope(raw)
+        return _empty_tokens(), None, False, False, None
+    tokens, native_session, has_usage, cost_usd = _extract_claude_result_envelope(raw)
     if not isinstance(obj, dict) or obj.get("type") != "result":
-        return tokens, native_session, has_usage, False
+        return tokens, native_session, has_usage, False, cost_usd
     text = obj.get("result")
     write_atomic_bytes(out_path, (text if isinstance(text, str) else "").encode("utf-8"))
-    return tokens, native_session, has_usage, obj.get("is_error") is True
+    return tokens, native_session, has_usage, obj.get("is_error") is True, cost_usd
 
 
 def _extract_codex_events(stdout: str) -> tuple[dict[str, int | None], str | None, bool, list[str], bool]:
@@ -2026,7 +2238,7 @@ def run_attempt(
     log_path: Path,
     traceparent: str | None = None,
     sig_state: dict | None = None,
-) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str]]:
+) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str], float | None]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
@@ -2207,13 +2419,13 @@ def run_attempt(
     try:
         raw_out = b""
         claude_head = ""
-        claude_tokens, claude_session, claude_measured, claude_error = _empty_tokens(), None, False, False
+        claude_tokens, claude_session, claude_measured, claude_error, claude_cost_usd = _empty_tokens(), None, False, False, None
         if runtime == "claude" and attempt_out.is_file():
             try:
                 raw_out = attempt_out.read_bytes()
             except OSError:
                 raw_out = b""
-            claude_tokens, claude_session, claude_measured, claude_error = _unwrap_claude_result(attempt_out)
+            claude_tokens, claude_session, claude_measured, claude_error, claude_cost_usd = _unwrap_claude_result(attempt_out)
             claude_head = _read_head_text(attempt_out, 4096)
 
         attempt_duration_seconds = int(round(time.monotonic() - attempt_t0))
@@ -2386,6 +2598,7 @@ def run_attempt(
             native_session,
             attempt_duration_seconds,
             refused_paths,
+            claude_cost_usd if runtime == "claude" else None,
         )
     finally:
         if tmp_out is not None:
@@ -2400,9 +2613,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ap-adhoc-run",
         description="Run one bounded headless agy-print, claude-print, or codex read-only call with atomic sidecar.",
     )
-    p.add_argument("--trace-id", required=True, help="Unique trace identifier [A-Za-z0-9._-]{1,128}.")
+    p.add_argument("--series-of", default=None, help="Print JSON summary of runs, tokens, and cost for the series of this trace id and exit.")
+    p.add_argument("--trace-id", default=None, help="Unique trace identifier [A-Za-z0-9._-]{1,128}.")
     p.add_argument("--runtime", choices=("agy", "claude", "codex", "auto"), default="agy", help="Target runtime (auto runs 3-tier cross-family fallback for review).")
-    p.add_argument("--task", required=True, help="Task class passed to picker (e.g. extract, bounded, debug, review, design).")
+    p.add_argument("--task", default=None, help="Task class passed to picker (e.g. extract, bounded, debug, review, design).")
     p.add_argument("--role", default="adhoc_review", help="Role label recorded in sidecar.")
     p.add_argument("--lane", choices=VALID_LANES, default="execution_order", help="Request lane recorded in sidecar.")
     p.add_argument("--family", choices=("helium", "neon", "carbon", "opus"), default=None, help="Optional agy family override (opus=claude-opus-5-5-high; opus and carbon stand in no group of reviews.rank and are refused for --task review).")
@@ -2421,11 +2635,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author-family", choices=VALID_MODEL_FAMILIES, default=None, help="Stage 1 author model family to exclude for independent cross-family review.")
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
     p.add_argument("--target-artifact", default=None, help="Path to the artifact under review; required with --author-sidecar.")
-    p.add_argument("--lead-decision", default=None, help=f"Store key of the Lead decision that admits a review of a design already reviewed {MAX_DESIGN_REVIEWS} times.")
-    p.add_argument("--prompt-file", required=True, help="Path to UTF-8 prompt file.")
+    p.add_argument(
+        "--lead-decision",
+        default=None,
+        help=(
+            f"Store key of the Lead decision that opens design_review_limit ({MAX_DESIGN_REVIEWS} design reviews), "
+            f"look_limit ({MAX_ACT_LOOKS} looks at one act), or series_limit ({MAX_SERIES_RUNS} Claude runs per series)."
+        ),
+    )
+    p.add_argument("--prompt-file", default=None, help="Path to UTF-8 prompt file.")
     p.add_argument("--context-file", action="append", default=[], help="Optional UTF-8 context file assembled into prompt (repeatable).")
     p.add_argument("--check-design-strict", action="store_true", help="Run `ap intent check-design --strict` on --target-artifact before LLM execution.")
-    p.add_argument("--out", required=True, help="Path to write stdout output.")
+    p.add_argument("--out", default=None, help="Path to write stdout output.")
     p.add_argument("--log", default=None, help="Path to write stderr log (default: <runs-dir>/<trace-id>.err).")
     p.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR, help="Sidecar directory (must NOT be under /root/workspace/work/).")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help=f"Protected timeout seconds (1..{MAX_TIMEOUT_SECONDS}).")
@@ -2444,7 +2665,30 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.pop(var, None)
     os.environ["AP_REQUEST_SKIP"] = "1"
     os.environ["TRACEPARENT"] = child_traceparent
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.series_of is not None:
+        if not TRACE_RE.match(args.series_of):
+            refuse("invalid_trace_id", args.series_of, exit_code=2)
+        runs_dir = Path(args.runs_dir)
+        if is_under_work_dir(runs_dir):
+            refuse("forbidden_runs_dir", str(runs_dir), exit_code=2)
+        policy_path = Path(args.policy or os.environ.get("AP_ADHOC_POLICY", DEFAULT_POLICY_PATH))
+        stats, _ = scan_runs_dirs(_effective_runs_dirs(runs_dir, policy_path), series=series_of(args.series_of))
+        print(json.dumps(stats, ensure_ascii=False))
+        return 0
+    missing_req = [
+        flag
+        for flag, val in (
+            ("--trace-id", args.trace_id),
+            ("--task", args.task),
+            ("--prompt-file", args.prompt_file),
+            ("--out", args.out),
+        )
+        if val is None
+    ]
+    if missing_req:
+        parser.error(f"the following arguments are required: {', '.join(missing_req)}")
     if not TRACE_RE.match(args.trace_id):
         refuse("invalid_trace_id", args.trace_id, exit_code=2)
     if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECONDS:
@@ -2496,6 +2740,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.lead_decision is not None and not LEAD_DECISION_RE.fullmatch(args.lead_decision):
         refuse("invalid_lead_decision", args.lead_decision, exit_code=2)
+    runs_dirs = _effective_runs_dirs(runs_dir, policy_path)
     design_key: str | None = None
     if (
         args.task == "review"
@@ -2506,9 +2751,6 @@ def main(argv: list[str] | None = None) -> int:
         )
     ):
         design_key = design_review_key(Path(args.target_artifact))
-        runs_dirs = {runs_dir.resolve()}
-        if is_production_policy(policy_path):
-            runs_dirs.add(Path(DEFAULT_RUNS_DIR).resolve())
         done = count_design_reviews(design_key, runs_dirs)
         if done >= MAX_DESIGN_REVIEWS and args.lead_decision is None:
             refuse(
@@ -2516,6 +2758,36 @@ def main(argv: list[str] | None = None) -> int:
                 f"{done} reviews of {design_key} recorded; another needs --lead-decision <key>",
                 exit_code=2,
             )
+
+    repeat_base = lead_review_repeat_base(args.trace_id)
+    repeat_admitted = bool(
+        repeat_base is not None
+        and any((d / f"{repeat_base}.run.json").is_file() for d in runs_dirs)
+        and not any(os.path.lexists(d / f"{args.trace_id}.run.json") for d in runs_dirs)
+    )
+    want_series = (
+        series_of(args.trace_id)
+        if (not args.dry_run and args.lead_decision is None and args.runtime in ("claude", "auto"))
+        else None
+    )
+    want_act = look_act(args.trace_id) if args.task == "review" else None
+    series_stats: dict | None = None
+    if want_series is not None or want_act is not None:
+        series_stats, act_looks, act_unreadable = _scan_runs_dirs(runs_dirs, series=want_series, act=want_act)
+        if want_act is not None and act_looks >= MAX_ACT_LOOKS and args.lead_decision is None:
+            unreadable_part = f" ({act_unreadable} unreadable)" if act_unreadable > 0 else ""
+            refuse(
+                "look_limit",
+                f"{act_looks} looks of {want_act} recorded{unreadable_part}; another needs --lead-decision <key>",
+                exit_code=2,
+            )
+        if (
+            args.runtime == "claude"
+            and not repeat_admitted
+            and series_stats is not None
+            and series_stats["runs"] >= MAX_SERIES_RUNS
+        ):
+            refuse("series_limit", _format_series_detail(series_stats), exit_code=2)
 
     # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design reviews).
     should_check_design = bool(args.check_design_strict) or (
@@ -2592,6 +2864,7 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.out)
         log_path = Path(args.log) if args.log else runs_dir / f"{args.trace_id}.err"
         sidecar_path = runs_dir / f"{args.trace_id}.run.json"
+        earlier = _read_earlier_sidecar(sidecar_path)
         session = args.session or args.trace_id
 
         agy_prompt_text = _agy_prompt_text(prompt_text, args.read_dir)
@@ -2606,6 +2879,15 @@ def main(argv: list[str] | None = None) -> int:
         home = str(route.get("home") or "").strip()
         if not model or not home:
             refuse("picker_incomplete", f"runtime={runtime} model={model!r} home_set={bool(home)}", exit_code=2)
+        if (
+            runtime == "claude"
+            and not args.dry_run
+            and args.lead_decision is None
+            and not repeat_admitted
+            and series_stats is not None
+            and series_stats["runs"] >= MAX_SERIES_RUNS
+        ):
+            refuse("series_limit", _format_series_detail(series_stats), exit_code=2)
         _check_front_end_inputs(model, args.task, policy_path, args.context_file, args.target_artifact)
 
         started_at = utc_now()
@@ -2619,6 +2901,7 @@ def main(argv: list[str] | None = None) -> int:
         final_token_status = "missing"
         final_native_session: str | None = None
         final_refused_paths: list[str] = []
+        final_cost_usd: float | None = None
         attempts: list[dict] = []
 
         if not args.dry_run:
@@ -2690,6 +2973,7 @@ def main(argv: list[str] | None = None) -> int:
                         final_native_session,
                         attempt_duration_seconds,
                         final_refused_paths,
+                        final_cost_usd,
                     ) = run_attempt(
                         runtime, route, args, effective_prompt_path,
                         agy_prompt_text if runtime == "agy" else prompt_text,
@@ -2785,6 +3069,7 @@ def main(argv: list[str] | None = None) -> int:
             "permission_denied_observed": permission_denied_observed,
             "tokens": final_tokens,
             "token_telemetry_status": final_token_status,
+            "cost_usd": final_cost_usd,
             "attempts": attempts,
             "prompt_bytes": len(prompt_bytes),
             "output_bytes": output_bytes,
@@ -2800,6 +3085,8 @@ def main(argv: list[str] | None = None) -> int:
             "candidates_skipped": skipped,
             "fallback_reason": fallback_reason,
         }
+        if earlier is not None:
+            sidecar["earlier"] = earlier
         if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
             sidecar["refused_paths"] = final_refused_paths
             print(
