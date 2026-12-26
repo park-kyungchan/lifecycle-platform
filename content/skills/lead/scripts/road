@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Bring a PR from open to installed via gh, lead-review, ap merge request, ont, and last.json."""
+import argparse, json, os, re, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+NO_ROOM_CODES = {"no_room", "cross_family_unavailable", "quota_exhausted", "quota_low", "no_slot", "codex_5h_quota_below_floor",
+                 "codex_5h_quota_unmeasured", "insufficient_quota", "usage_limit_reached", "rate_limit_exceeded", "resource_exhausted"}
+NO_ROOM_RE = re.compile(r"\b(no_room|no room|quota|usage limit|rate.?limit|resource_exhausted|out of quota|hit your .*limit|no slot|no place|not_run)\b", re.I)
+WORD_CODES = {"review_same_family", "gate_weakened", "word_not_granted", "word_other_act", "word_other_target", "word_not_verified", "word_expired"}
+LAST_JSON = os.environ.get("ROAD_LAST_JSON", "/var/lib/agent-platform/deliver/last.json")
+LEAD_REVIEW = os.environ.get("ROAD_LEAD_REVIEW") or str(Path(__file__).resolve().parent / "lead-review")
+WAIT_SCALE = float(os.environ.get("ROAD_WAIT_SCALE", "1"))
+CHECK_WAIT, MERGE_WAIT, INSTALL_WAIT = 60.0, 60.0, 120.0
+vclock, t0 = [0.0], time.monotonic()
+now = lambda: vclock[0] if WAIT_SCALE == 0 else (time.monotonic() - t0)
+def wait(dt): vclock[0] += dt if WAIT_SCALE == 0 else 0; WAIT_SCALE != 0 and time.sleep(dt * WAIT_SCALE)
+def fit(ans, limit=1500):
+    ans, dump = dict(ans), lambda o: json.dumps(o, separators=(",", ":"), ensure_ascii=False)
+    s = dump(ans)
+    for key in ("why", "next"):
+        if len(s) > limit and isinstance(ans.get(key), str) and ans[key]:
+            cut = max(0, len(ans[key]) - (len(s) - limit + 3))
+            ans[key] = ans[key][:cut] + ("..." if len(ans[key]) > cut else ""); s = dump(ans)
+    if len(s) > limit and isinstance(ans.get("review"), dict) and ans["review"].get("file"):
+        f = ans["review"]["file"]; ans["review"] = dict(ans["review"], file=f[-(max(0, len(f) - (len(s) - limit))):]); s = dump(ans)
+    if len(s) > limit and isinstance(ans.get("record"), str):
+        ans["record"] = ans["record"][-(max(0, len(ans["record"]) - (len(s) - limit))):]; s = dump(ans)
+    return dump(dict(ans, why="", next="")) if len(s) > limit else s
+def make_ans(st, end, at_step, code, why, next_msg, again=False):
+    ans = {"end": end, "at_step": at_step, "code": code, "why": why or "", "pr": st["pr"], "repo": st["repo"], "head": st["head"],
+           "review": st["review"], "merge": st["merge"], "installed_at": st["installed_at"], "next": next_msg,
+           "seconds": {k: int(round(v)) for k, v in st["seconds"].items()}, "record": str(st["record"]) if st["record"] else ""}
+    if again: ans["again"] = True
+    return ans
+def save_rec(st, ans, rc, refusal=False):
+    if not st["record"]: return
+    p = Path(st["record"]); p.parent.mkdir(parents=True, exist_ok=True); tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"args": st["args_fp"], "answer": ans, "exit": rc, "refusal": bool(refusal)}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+def finish(st, end, at_step, code, why, next_msg, rc, refusal=False, hard_exit=False):
+    st["seconds"][st["step"]] += max(0.0, now() - st["step_t0"]); ans = make_ans(st, end, at_step, code, why, next_msg)
+    save_rec(st, ans, rc, refusal=refusal); sys.stdout.write(fit(ans) + "\n"); sys.stdout.flush()
+    os._exit(rc) if hard_exit else sys.exit(rc)
+class Parser(argparse.ArgumentParser):
+    def error(self, msg):
+        st = {"pr": 0, "repo": "", "head": "", "review": None, "merge": None, "installed_at": None, "seconds": {"check": 0, "review": 0, "merge": 0, "install": 0}, "step": "check", "step_t0": now(), "record": None}
+        print(fit(make_ans(st, "stopped", "check", "invalid_args", msg, "Fix the command arguments and rerun road.")), flush=True); sys.exit(2)
+def parse_args():
+    p = Parser(add_help=False); p.add_argument("pr", type=int)
+    for f in ("--repo", "--intent", "--goal-file", "--author-model", "--session", "--agent"): p.add_argument(f, required=True)
+    for f in ("--unit", "--owner-word", "--gate-word", "--since", "--clone"): p.add_argument(f, default=None)
+    p.add_argument("--dir", default=os.getcwd()); p.add_argument("--round", type=int, default=1)
+    p.add_argument("--effort", choices=("low", "medium", "high"), default=None); p.add_argument("--timeout", type=float, default=7200.0)
+    p.add_argument("--stop-before", choices=("review", "merge"), default=None); p.add_argument("--retry", action="store_true")
+    a = p.parse_args(); parts = a.repo.split("/")
+    if a.pr <= 0 or len(parts) != 2 or not all(parts) or a.round < 1 or a.timeout <= 0: p.error("invalid pr, --repo, --round, or --timeout")
+    return a
+def run_cmd(argv, stdin_text=None, timeout=60):
+    try: return subprocess.run(argv, input=stdin_text, text=True, errors="replace", capture_output=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc: return subprocess.CompletedProcess(argv, 124, "", str(exc))
+def run_review(cmd, timeout):
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as so, tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as se:
+        try: p = subprocess.Popen(cmd, stdout=so, stderr=se, text=True)
+        except OSError as exc: return subprocess.CompletedProcess(cmd, 124, "", str(exc))
+        try: rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired: return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+        so.seek(0); se.seek(0); return subprocess.CompletedProcess(cmd, rc, so.read(), se.read())
+def jdict(t):
+    try: v = json.loads(t) if t and t.strip() else None; return v if isinstance(v, dict) else None
+    except ValueError: return None
+def gh_pr_head(repo, pr):
+    r = run_cmd(["gh", "pr", "view", str(pr), "-R", repo, "--json", "headRefOid,headRefName,state,baseRefName"]); d = jdict(r.stdout) if r.returncode == 0 else None
+    return ((d["headRefOid"], d.get("headRefName") or ""), None) if (d and d.get("headRefOid")) else (None, r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")
+def gh_api_list(path, key):
+    out, sep = [], "&" if "?" in path else "?"
+    for page in range(1, 11):
+        r = run_cmd(["gh", "api", path if page == 1 else f"{path}{sep}per_page=30&page={page}"]); d = jdict(r.stdout) if r.returncode == 0 else None
+        if d is None or not isinstance(d.get(key), list): return None, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")
+        out.extend(d[key]); total = d.get("total_count")
+        if total is None or len(out) >= total or len(d[key]) < 30: return out, None
+    return out, None
+def check_once(repo, head, branch):
+    wf = ".github/workflows/check.yml" if repo.lower() == "park-kyungchan/lifecycle-corpus" else ".github/workflows/rust.yml"
+    runs, err = gh_api_list(f"repos/{repo}/actions/runs?head_sha={head}", "workflow_runs")
+    if err: return "unread", None, f"actions/runs: {err}"
+    matched = sorted([(r["created_at"], int(r["id"]), r) for r in runs if r.get("head_sha") == head and r.get("path") == wf and r.get("event") == "pull_request"
+                      and (not branch or not r.get("head_branch") or r.get("head_branch") == branch)
+                      and (not ((r.get("head_repository") or {}).get("full_name")) or r["head_repository"]["full_name"].lower() == repo.lower())
+                      and r.get("id") and r.get("created_at")], key=lambda x: (x[0], x[1]), reverse=True)
+    for _, rid, run in matched:
+        jobs, err = gh_api_list(f"repos/{repo}/actions/runs/{rid}/jobs?filter=latest", "jobs")
+        if err: return "unread", None, f"actions/runs/{rid}/jobs: {err}"
+        att = run.get("run_attempt")
+        rjobs = [j for j in jobs if j.get("name") == "rust" and (att is None or j.get("run_attempt") is None or j.get("run_attempt") == att)]
+        if not rjobs: return "pending", rid, None
+        if all(j.get("status") == "completed" and j.get("conclusion") == "skipped" for j in rjobs): continue
+        if any(j.get("status") != "completed" for j in rjobs): return "pending", rid, None
+        if all(j.get("conclusion") == "success" for j in rjobs): return "pass", rid, None
+        failed = sorted({j["name"] for j in jobs if j.get("name") and j.get("status") == "completed" and j.get("conclusion") not in ("success", "skipped", None)})
+        return "fail", rid, ", ".join(failed) or "rust"
+    return "pending", None, None
+def ont_row(obj):
+    if not isinstance(obj, dict): return None
+    row = {k: (v.get("value") if isinstance(v, dict) else v) for k, v in (((obj.get("head") or {}).get("fields")) or {}).items()}
+    key = (obj.get("id") or {}).get("native_key")
+    if key: row["key"] = key
+    return row
+def ont_search(ot, where=None, limit=50):
+    r = run_cmd(["ont", "search"], stdin_text=json.dumps({"object_type": ot, "limit": limit, **({"where": where} if where else {})}))
+    d = jdict(r.stdout) if r.returncode == 0 else None; objs = ((d or {}).get("result") or {}).get("objects")
+    if d is None or not isinstance(objs, list): return None, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")
+    return [x for x in (ont_row(o) for o in objs) if x is not None], None
+def ont_get_merge(key):
+    r = run_cmd(["ont", "get", "merge", key]); d = jdict(r.stdout) if r.returncode == 0 else None
+    row = ont_row(((d or {}).get("result") or {}).get("object"))
+    return (row, None) if row is not None else (None, r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")
+same_repo = lambda row, repo: (not row.get("repository")) or row["repository"].lower() == repo.lower()
+def first_blocking(path):
+    if not path or not os.path.isfile(path): return "review asked for repair"
+    body = [ln.strip() for ln in Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[2:] if ln.strip() and not ln.strip().startswith("#")]
+    for pred in (lambda s: re.search(r"[^\s:`]+:\d+", s), lambda s: re.match(r"^[-*+]\s+", s)):
+        hit = next((ln for ln in body if pred(ln)), None)
+        if hit: return re.sub(r"^[-*+]\s+", "", hit)
+    return body[0] if body else "review asked for repair"
+def classify_review_err(a, head, code, detail, stderr):
+    text = f"{code or ''} {detail or ''} {stderr or ''}"
+    if code in NO_ROOM_CODES or NO_ROOM_RE.search(text):
+        return "no_room", 3, False, (detail or stderr.strip() or "quota or room unavailable"), "Wait for quota or a free slot, then rerun road."
+    if code in WORD_CODES:
+        target = f"{a.repo}#{a.pr}@{head}:weakened_gate" if (code == "gate_weakened" or "weakened_gate" in text or "gate_word_refused" in stderr) else f"{a.repo}#{a.pr}:same_family_review"
+        return code, 3, True, f"{code}: owner word required for target {target} (class bypass_merge)", f"Obtain an owner word for target {target} and rerun road with that word."
+    return (code or "review_failed"), 1, True, (detail or stderr.strip() or "lead-review failed"), "Inspect the review failure and rerun road."
+def step_enter(st, name): st["seconds"][st["step"]] += max(0.0, now() - st["step_t0"]); st["step"], st["step_t0"] = name, now()
+def wait_or_timeout(st, dt, deadline):
+    if now() >= deadline or now() + dt > deadline: finish(st, "stopped", st["step"], "timeout", f"exceeded {int(st['timeout'])}s while waiting at {st['step']}", "Rerun road to resume from current state.", 3)
+    wait(dt)
+def check_unread(st, errs, what, err, dt, deadline):
+    if errs >= 3: finish(st, "stopped", st["step"], "unread", f"{what}: {err}", f"Check {what} and rerun road.", 1)
+    wait_or_timeout(st, dt, deadline)
+def run_install(a, st, mkey, commit, closed_at, deadline):
+    step_enter(st, "install")
+    if a.repo.split("/")[-1].lower() != "lifecycle-platform":
+        finish(st, "landed", "install", "landed", f"{a.repo} is not installed automatically", "Install by hand (for academy-platform use scripts/deliver-host.sh).", 0)
+    errs = 0
+    while True:
+        row, err = ont_get_merge(mkey) if mkey else (None, "missing merge key")
+        if err: errs += 1; check_unread(st, errs, "ont get merge", err, INSTALL_WAIT, deadline); continue
+        if row.get("installed_at"):
+            st["installed_at"], st["merge"] = row["installed_at"], {"key": row.get("key") or mkey, "outcome": "landed", "commit": row.get("merged_commit") or commit}
+            finish(st, "installed", "install", "installed", "installed on host", "Run one real use to confirm.", 0)
+        lp = Path(LAST_JSON); rec = jdict(lp.read_text(encoding="utf-8", errors="replace")) if lp.is_file() else None
+        if lp.is_file() and rec is None: errs += 1; check_unread(st, errs, "last.json", "last.json invalid json", INSTALL_WAIT, deadline); continue
+        errs = 0
+        if rec and rec.get("code") == "held_by_window":
+            until = rec.get("until_at") or (rec["detail"].get("until_at") if isinstance(rec.get("detail"), dict) else None)
+            if not until:
+                sups, serr = ont_search("suppression", {"eq": ["status", "active"]}, limit=20)
+                us = [s["until_at"] for s in (sups or []) if s.get("until_at")]
+                if not serr and us: until = max(us)
+            finish(st, "stopped", "install", "held_by_window", f"held_by_window until {until}" if until else "held_by_window",
+                   f"Wait until {until} and rerun road." if until else "Wait until the window ends and rerun road.", 3)
+        if rec and rec.get("end") in ("failed", "refused"):
+            tip, at = rec.get("tip"), rec.get("at")
+            if (commit and tip == commit) or (not tip) or (not (at and closed_at and at < closed_at)):
+                code = rec.get("code") or rec["end"]
+                finish(st, "stopped", "install", code, f"delivery {rec['end']}: {code}", f"Inspect {LAST_JSON} and repair delivery before rerunning road.", 1)
+        wait_or_timeout(st, INSTALL_WAIT, deadline)
+def main():
+    a = parse_args(); arg_fp = {k: getattr(a, k) for k in ("pr", "repo", "intent", "goal_file", "author_model", "session", "agent", "unit", "owner_word", "gate_word", "since", "round", "effort", "clone", "stop_before")}
+    st = {"pr": a.pr, "repo": a.repo, "head": "", "review": None, "merge": None, "installed_at": None, "seconds": {"check": 0.0, "review": 0.0, "merge": 0.0, "install": 0.0}, "step": "check", "step_t0": now(), "record": None, "args_fp": arg_fp, "timeout": a.timeout}
+    for sig in (signal.SIGTERM, signal.SIGINT): signal.signal(sig, lambda s, _: finish(st, "stopped", st["step"], "interrupted", f"signal {s}", "Rerun road to resume from current state.", 128 + s, hard_exit=True))
+    deadline, repo_name, pr_info, errs = now() + a.timeout, a.repo.split("/")[-1], None, 0
+    while pr_info is None:
+        pr_info, err = gh_pr_head(a.repo, a.pr)
+        if err: errs += 1; check_unread(st, errs, "gh pr view", err, CHECK_WAIT, deadline)
+    head, branch = pr_info; st["head"], st["record"] = head, Path(a.dir) / f"road-{repo_name}-{a.pr}-{head[:8]}.json"
+    if not a.retry and st["record"].is_file():
+        saved = jdict(st["record"].read_text(encoding="utf-8", errors="replace"))
+        if saved and saved.get("refusal") is True and saved.get("args") == arg_fp and isinstance(saved.get("answer"), dict):
+            print(fit(dict(saved["answer"], again=True)), flush=True); sys.exit(int(saved.get("exit", 1)))
+    landed_rows, m_err = ont_search("merge", {"eq": ["head", head]})
+    landed = sorted([r for r in (landed_rows or []) if same_repo(r, a.repo) and r.get("outcome") == "landed"], key=lambda r: (r.get("closed_at") or "", r.get("queued_at") or "", r.get("key") or ""))
+    if not m_err and landed:
+        m = landed[-1]; st["merge"] = {"key": m.get("key"), "outcome": "landed", "commit": m.get("merged_commit")}; run_install(a, st, m.get("key"), m.get("merged_commit"), m.get("closed_at"), deadline)
+    errs = 0
+    while True:
+        res, rid, info = check_once(a.repo, head, branch)
+        if res == "unread": errs += 1; check_unread(st, errs, info.split(":")[0], info, CHECK_WAIT, deadline); continue
+        errs = 0
+        if res == "pass": break
+        if res == "fail": finish(st, "stopped", "check", "check_failed", f"failed jobs: {info}", f"Run gh run view {rid} --log-failed and push a fix.", 1)
+        wait_or_timeout(st, CHECK_WAIT, deadline)
+    if a.stop_before == "review": finish(st, "stopped", "review", "stopped_before_review", "check passed", "Rerun road without --stop-before review to continue.", 0)
+    step_enter(st, "review"); errs, ran_review = 0, False
+    while True:
+        rows, err = ont_search("review", {"eq": ["head", head]})
+        if err: errs += 1; check_unread(st, errs, "ont search review", err, CHECK_WAIT, deadline); continue
+        errs = 0; revs = [r for r in rows if same_repo(r, a.repo) and r.get("kind", "packet") == "packet" and r.get("status") != "revoked" and r.get("verdict") != "abandoned"]
+        closed = sorted([r for r in revs if r.get("status") == "closed"], key=lambda r: (r.get("closed_at") or r.get("started_at") or "", r.get("key") or ""))
+        if closed:
+            rv = closed[-1]; st["review"] = {"key": rv.get("key"), "verdict": rv.get("verdict"), "file": rv.get("report") or ""}
+            if rv.get("verdict") == "accept": break
+            if rv.get("verdict") == "repair": finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
+        if any(r.get("status") == "running" for r in revs): wait_or_timeout(st, CHECK_WAIT, deadline); continue
+        if ran_review:
+            cur, _ = gh_pr_head(a.repo, a.pr)
+            if cur and cur[0] != head: finish(st, "stopped", "review", "head_moved", f"head moved from {head[:8]} to {cur[0][:8]}", "Rerun road for the new pull request head.", 1)
+            finish(st, "stopped", "review", "review_missing", "lead-review ended without a closed review", "Inspect the review record and rerun road.", 1)
+        cur, err = gh_pr_head(a.repo, a.pr)
+        if err: errs += 1; check_unread(st, errs, "gh pr view", err, CHECK_WAIT, deadline); continue
+        if cur[0] != head: finish(st, "stopped", "review", "head_moved", f"head moved from {head[:8]} to {cur[0][:8]}", "Rerun road for the new pull request head.", 1)
+        with tempfile.NamedTemporaryFile(dir=a.dir, prefix="road-rv-", suffix=".json", delete=False) as tf: sf = tf.name
+        cmd = [LEAD_REVIEW, str(a.pr), "--repo", a.repo, "--intent", a.intent, "--goal-file", a.goal_file, "--author-model", a.author_model, "--session", a.session, "--dir", a.dir, "--round", str(a.round), "--status-file", sf]
+        for flag, val in [("--unit", a.unit), ("--owner-word", a.owner_word), ("--gate-word", a.gate_word), ("--since", a.since), ("--effort", a.effort), ("--clone", a.clone)]:
+            if val is not None: cmd += [flag, str(val)]
+        rr = run_review(cmd, timeout=max(60, int(deadline - now()))); ran_review = True
+        sd = jdict(Path(sf).read_text(encoding="utf-8", errors="replace")) if os.path.isfile(sf) else None; Path(sf).unlink(missing_ok=True)
+        if rr.returncode not in (0, 1):
+            code = (sd or {}).get("code") or (rr.stderr.strip().split(":", 1)[0].strip() if ":" in rr.stderr else "")
+            c, rc, refusal, why, nxt = classify_review_err(a, head, code, (sd or {}).get("detail") or "", rr.stderr)
+            finish(st, "stopped", "review", c, why, nxt, rc, refusal=refusal)
+    if a.stop_before == "merge": finish(st, "stopped", "merge", "stopped_before_merge", "review accepted", "Rerun road without --stop-before merge to continue.", 0)
+    step_enter(st, "merge"); errs, requested = 0, False
+    while True:
+        rows, err = ont_search("merge", {"eq": ["head", head]})
+        if err: errs += 1; check_unread(st, errs, "ont search merge", err, MERGE_WAIT, deadline); continue
+        errs = 0; ms = sorted([r for r in rows if same_repo(r, a.repo)], key=lambda r: (r.get("queued_at") or "", r.get("closed_at") or "", r.get("key") or ""))
+        landed = [r for r in ms if r.get("outcome") == "landed"]
+        if landed:
+            m = landed[-1]; st["merge"] = {"key": m.get("key"), "outcome": "landed", "commit": m.get("merged_commit")}; run_install(a, st, m.get("key"), m.get("merged_commit"), m.get("closed_at"), deadline)
+        open_ms = [r for r in ms if r.get("status") in ("queued", "started")]
+        if open_ms:
+            m = open_ms[-1]; st["merge"] = {"key": m.get("key"), "outcome": m.get("outcome") or "pending", "commit": m.get("merged_commit")}; wait_or_timeout(st, MERGE_WAIT, deadline); continue
+        if ms:
+            m = ms[-1]; oc = m.get("outcome") or "failed"; st["merge"] = {"key": m.get("key"), "outcome": oc, "commit": m.get("merged_commit")}
+            finish(st, "stopped", "merge", oc, m.get("detail") or f"merge closed with {oc}", f"Handle merge outcome {oc} and push or approve before rerunning road.", 1)
+        if requested: wait_or_timeout(st, MERGE_WAIT, deadline); continue
+        cur, err = gh_pr_head(a.repo, a.pr)
+        if err: errs += 1; check_unread(st, errs, "gh pr view", err, MERGE_WAIT, deadline); continue
+        if cur[0] != head: finish(st, "stopped", "merge", "head_moved", f"head moved from {head[:8]} to {cur[0][:8]}", "Rerun road for the new pull request head.", 1)
+        req = {"repository": a.repo, "pull_request": a.pr, "head": head, "agent": a.agent, "session": a.session, **({"unit": a.unit} if a.unit else {}), **({"intent": a.intent} if a.intent else {})}
+        mr = run_cmd(["ap", "merge", "request"], stdin_text=json.dumps(req)); requested = True; md = jdict(mr.stdout) or jdict(mr.stderr) or {}
+        if mr.returncode != 0 or "error" in md:
+            er = md.get("error") if isinstance(md.get("error"), dict) else {}; code = er.get("code") or "merge_request_failed"; detail = er.get("detail")
+            why = detail if isinstance(detail, str) else (json.dumps(detail) if detail is not None else (mr.stderr.strip() or f"exit {mr.returncode}"))
+            finish(st, "stopped", "merge", code, why, f"Resolve {code} and rerun road.", 3 if (code in NO_ROOM_CODES or code in WORD_CODES) else 1, refusal=True)
+        st["merge"] = {"key": md.get("merge"), "outcome": "pending", "commit": None}; wait_or_timeout(st, MERGE_WAIT, deadline)
+if __name__ == "__main__": main()

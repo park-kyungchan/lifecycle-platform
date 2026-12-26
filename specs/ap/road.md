@@ -1,0 +1,27 @@
+# The road from pull request to install (`road`)
+
+Purpose: one command (`content/skills/lead/scripts/road`) brings a pull request from open to installed by calling existing read and effect commands (`gh`, `lead-review`, `ap merge request`, `ont get`/`ont search`, and `/var/lib/agent-platform/deliver/last.json`) and answering once with a bounded JSON object.
+
+Design basis (corpus citations):
+- Code runs what must always happen and keeps one typed result per order (`/root/workspace/external/reference-docs/palantir/talks/devcon7/devcon7-02-ZZEv9ZwtVXw.md:99-115`).
+- A task is a session with typed items, events, and a state it can wait in (`/root/workspace/external/reference-docs/palantir/docs/foundry/aip/agent-stack.md:30-56`).
+
+## Requirements
+
+- R1: Arguments, JSON answer, and exit codes. `road` accepts `<pr>`, `--repo`, `--intent`, `--goal-file`, `--author-model`, `--session`, `--agent`, and optional `--unit`, `--owner-word`, `--gate-word`, `--since`, `--round`, `--effort`, `--clone`, `--dir`, `--timeout` (default 7200), `--stop-before review|merge`, and `--retry`. It prints one valid JSON object of at most 1,500 characters (`end`, `at_step`, `code`, `why`, `pr`, `repo`, `head`, `review`, `merge`, `installed_at`, `next`, `seconds`, `record`), cutting free-form text and never codes. Exit is 0 only for `installed` or `landed` (hand-installed repository), 1 for `stopped` with work to do, 2 for invalid arguments, and 3 when only time, room, or a word is missing (`timeout`, `held_by_window`, `no_room`, or missing-word codes).
+- R2: Check step and already-landed shortcut. `road` reads the pull request head once for the call. If the store already holds a `landed` merge for that head, it skips `check`, `review`, and `merge` and goes straight to `install`. Otherwise it waits for the required check `rust` (`specs/ap/gate.md#R5` and `specs/ap/gate.md#R6`), polling once a minute, and stops at `check` (exit 1) on failure with failed job names in `why` and `gh run view <run> --log-failed` in `next`; it never calls `ap merge request` before the check passes.
+- R3: Review step. Before calling `lead-review`, `road` reads the store for reviews of the head: a closed `accept` proceeds, a closed `repair` stops with `repair` (exit 1), the first blocking finding in `why`, and the report path in `review.file` without starting a second review, and a `running` review is waited on. Only when none exists does `road` call sibling `lead-review` once with `--status-file`.
+- R4: Missing room. When `lead-review` fails because quota, a slot, or room is missing, `road` stops at `review` with `code` `no_room` (exit 3), makes no retry loop, and does not record it as a refusal.
+- R5: Guarded or weakened-gate change without a word. When `lead-review` refuses for a missing owner or gate word (`review_same_family`, `gate_weakened`, `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified`, or `word_expired`), `road` stops with that code (exit 3), names the exact target that the word must name, starts no merge request, and never invents, searches for, or suggests a key.
+- R6: Merge step. Before calling `ap merge request`, `road` reads the store for merges of the head: a `landed` merge proceeds to `install`, a `queued` or `started` merge is waited on, and a newest closed merge without landing stops with its `outcome` (exit 1) without requesting again. Otherwise `road` calls `ap merge request` once and waits for the merge to close, polling once a minute.
+- R7: Install step. Only `lifecycle-platform` is installed automatically; any other repository ends `landed` (exit 0) saying it is installed by hand. For `lifecycle-platform`, `road` polls every two minutes for `installed_at` on the merge in the store. A `last.json` record with `end` `failed` or `refused` concerning this commit or a later one stops at `install` with its `code`.
+- R8: Window hold. When `last.json` reports `held_by_window`, `road` stops immediately at `install` with `code` `held_by_window` (exit 3) and `until_at` when given by `last.json` or an active `suppression` in the store. It is not recorded as a refusal, so a later call after the window ends finishes `installed`.
+- R9: Re-read head before effects. Immediately before invoking `lead-review` or `ap merge request`, `road` reads the pull request head again; if it moved from the call's head, `road` stops with `head_moved` (exit 1) and performs no effect.
+- R10: Record and no-repeat of refusals. `road` writes its full record to `<dir>/road-<repo-name>-<pr>-<head8>.json`. When a subsequent call for the same head and arguments finds a recorded refusal of `lead-review` or `ap merge request` (never `timeout`, kill, or `no_room`), it answers that same result with `"again": true` and calls no review, check, or merge command unless `--retry` or different arguments are given.
+- R11: Read retries. One failed read (`gh`, `ont`, or corrupt `last.json`) retries on the next poll; three consecutive failed reads stop with `code` `unread` (exit 1) naming what could not be read.
+- R12: Signal handling and restart recovery. On `SIGTERM` or `SIGINT`, `road` writes its record and exits without killing a running `lead-review` (left to `lead-review`'s own signal handling). Restarting `road` after a kill at any step resumes from live store and GitHub state, yielding at most one review and one merge request in total.
+
+## Interface
+
+- CLI: `content/skills/lead/scripts/road`
+- Tests: `ci/test_road.py`
