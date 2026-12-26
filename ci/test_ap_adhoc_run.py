@@ -2099,7 +2099,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         for task in (*picker.TASK_ROUTES.keys(),):
             for label, include_account, opts in (
                 ("bare", False, dict(family=None, effort=None, floor=None, account=None, model=None)),
-                ("opts", True, dict(family="neon", effort="high", floor=0.1, account="acct1", model="gemini-4-neon-high")),
+                ("opts", True, dict(family="helium", effort="high", floor=0.1, account="acct1", model="gemini-helium-high")),
                 ("opus_family", False, dict(family="opus", effort="high", floor=0.1, account="acct1", model=None)),
             ):
                 with self.subTest(task=task, case=label):
@@ -2117,6 +2117,9 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                         picker.parse_args(argv)
                     except SystemExit as exc:
                         self.fail(f"agy-pick parse_args rejected {argv!r} (exit={exc.code})")
+        with self.assertRaises(SystemExit) as exc:
+            picker.parse_args(["--task", "extract", "--family", "neon"])
+        self.assertEqual(exc.exception.code, 2)
 
     def test_failed_agy_and_claude_runs_leave_out_untouched_and_log_raw_stream(self) -> None:
         agy_spy = self.t / "spy-agy-fail-out"

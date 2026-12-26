@@ -30,7 +30,7 @@ Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":
 
 For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`):
 
-- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use `gemini-helium`, and `gemini-4-neon` only where a measured Helium run failed; corpus embeddings keep the embedding model from `describe`.
+- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use `gemini-helium`; corpus embeddings keep the embedding model from `describe`.
 - Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag, `submit` on both runners and `collect` on `ap-batch-claude` refuse Academy paths (`collect` on `ap-batch-vertex` takes no `--academy` and does not check the output path).
 - **`ap-batch-claude`** (key file): `merge-review`, `mining`, `evals`, `drift` when Claude-family judging is required. Interactive Claude runs on `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
 

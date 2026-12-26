@@ -422,6 +422,32 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
     }
     Ok((directory, timeouts))
 }
+/// Parse and validate `reviews.models` (`specs/ap/policy.md` R12): 1 to 64 non-empty model names.
+pub(crate) fn parse_review_models(v: &Value) -> Result<Vec<String>, Failure> {
+    let list = v
+        .as_array()
+        .filter(|l| (1..=64).contains(&l.len()))
+        .ok_or_else(|| invalid_member("reviews.models", "has the wrong form"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(m) = item.as_str().filter(|m| !m.is_empty()) else {
+            return Err(invalid_member("reviews.models", "has the wrong form"));
+        };
+        out.push(m.to_owned());
+    }
+    Ok(out)
+}
+/// The optional `reviews.models` list of a policy JSON object (`specs/ap/policy.md` R12).
+pub(crate) fn review_models(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
+    match policy
+        .get("reviews")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("models"))
+    {
+        None => Ok(None),
+        Some(v) => parse_review_models(v).map(Some),
+    }
+}
 /// Parse and validate `reviews.rank` (`specs/ap/policy.md` R12): 1 to 16 groups, highest first,
 /// each 1 to 16 model patterns with at most two `*`.
 pub(crate) fn parse_review_rank(v: &Value) -> Result<Vec<Vec<String>>, Failure> {
@@ -639,10 +665,10 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
                             .is_some_and(|p| Path::new(p).is_absolute() && !p.contains('\0'))
                     })
             }),
-            "models" => v.as_array().is_some_and(|l| {
-                (1..=64).contains(&l.len())
-                    && l.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty()))
-            }),
+            "models" => {
+                parse_review_models(v)?;
+                true
+            }
             "rank" => {
                 parse_review_rank(v)?;
                 true
