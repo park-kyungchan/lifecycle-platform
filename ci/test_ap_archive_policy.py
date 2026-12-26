@@ -1067,6 +1067,190 @@ class JudgeVerbTest(unittest.TestCase):
                 self.assertEqual(d["kept_open"]["files"], out_p["kept_open"])
                 self.assertEqual(d["kept_with_session"]["files"], out_p["kept_with_session"])
 
+    # spec: specs/ap/archive.md#R5
+    # spec: specs/ap/archive.md#R59
+    def test_evals_cases_and_host_cases_kept_at_judge_and_prune(self):
+        c1 = write_file(os.path.join(self.e.evals, "lead", "cases", "a.json"), "case1")
+        c2 = write_file(os.path.join(self.e.evals, "lead", "cases", "sub", "b.json"), "case2")
+        hc_file = write_file(os.path.join(self.e.evals, "lead", "host-cases.json"), "hc")
+        hc_dir = write_file(os.path.join(self.e.evals, "lead", "host-cases-2", "c.json"), "hc2")
+        run_f = write_file(os.path.join(self.e.evals, "lead", "run-1", "r.txt"), "ok")
+        store_f = write_file(os.path.join(self.e.evals, "lead", "run-1", "out.store", "s.txt"), "st")
+        cases_old = write_file(os.path.join(self.e.evals, "lead", "cases-old", "old.txt"), "co")
+        rec = self.e.make_record("evals-gt7d", [c1, c2, hc_file, hc_dir, run_f, store_f, cases_old])
+
+        rc_j, out_j, err_j = self.e.run("judge", rec["id"])
+        self.assertEqual(rc_j, 0, err_j)
+        with open(out_j["path"], encoding="utf-8") as f:
+            by_unit = {os.path.basename(r["key"]): r for r in (json.loads(line) for line in f if line.strip())}
+        for kept in ("cases", "host-cases.json", "host-cases-2"):
+            self.assertEqual(by_unit[kept]["decision"], "kept_protected")
+            self.assertEqual(by_unit[kept]["reason"], "gate_mol")
+        for going in ("run-1", "cases-old"):
+            self.assertEqual(by_unit[going]["decision"], "go")
+
+        rc_p, out_p, err_p = self.e.prune(rec["id"])
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertEqual(out_p["deleted"], 3)
+        self.assertEqual(out_p["kept_protected"], 4)
+        for p in (c1, c2, hc_file, hc_dir):
+            self.assertTrue(os.path.exists(p), p)
+        for p in (run_f, store_f, cases_old):
+            self.assertFalse(os.path.exists(p), p)
+
+    # spec: specs/ap/archive.md#R26
+    def test_name_protected_cache_matches_uncached(self):
+        ap = _load_ap()
+        base = os.path.join(self.e.tmp, "np-cmp")
+        neutral_dir = os.path.join(base, "neutral", "sub")
+        os.makedirs(neutral_dir)
+        protected_dir = os.path.join(base, "my-edu-dir", "sub")
+        os.makedirs(protected_dir)
+        priv_real = os.path.join(base, "real-vault")
+        os.makedirs(os.path.join(priv_real, "deep"))
+        priv_link = os.path.join(base, "vault-link")
+        os.symlink(priv_real, priv_link)
+        priv_sibling = os.path.join(base, "real-vault2")
+        os.makedirs(priv_sibling)
+
+        mid_neutral = os.path.join(base, "mid-neutral")
+        os.symlink(neutral_dir, mid_neutral)
+        mid_prot = os.path.join(base, "mid-prot")
+        os.symlink(protected_dir, mid_prot)
+        mid_priv = os.path.join(base, "mid-priv")
+        os.symlink(priv_real, mid_priv)
+        mid_dangling = os.path.join(base, "mid-dangling")
+        os.symlink(os.path.join(base, "missing-edu-target"), mid_dangling)
+
+        nf1 = write_file(os.path.join(neutral_dir, "f1.txt"), "1")
+        nf2 = write_file(os.path.join(neutral_dir, "f2.txt"), "2")
+        nf3 = write_file(os.path.join(neutral_dir, "f3.txt"), "3")
+        pf = write_file(os.path.join(protected_dir, "ok.txt"), "p")
+        vf = write_file(os.path.join(priv_real, "deep", "v.txt"), "v")
+        sf = write_file(os.path.join(priv_sibling, "s.txt"), "s")
+
+        ln_neutral = os.path.join(neutral_dir, "ln-ok")
+        os.symlink(nf1, ln_neutral)
+        ln_prot = os.path.join(neutral_dir, "ln-prot")
+        os.symlink(pf, ln_prot)
+        ln_priv = os.path.join(neutral_dir, "ln-priv")
+        os.symlink(vf, ln_priv)
+        ln_dangling_prot = os.path.join(neutral_dir, "ln-dangling")
+        os.symlink(os.path.join(protected_dir, "nope"), ln_dangling_prot)
+        ln_dangling_ok = os.path.join(neutral_dir, "ln-dangling-ok")
+        os.symlink(os.path.join(neutral_dir, "nope"), ln_dangling_ok)
+
+        samples = [
+            nf1, nf2, nf3, pf, vf, sf,
+            os.path.join(priv_link, "deep", "v.txt"),
+            os.path.join(priv_real, "deep", "v.txt"),
+            priv_link, priv_real,
+            os.path.join(mid_neutral, "f1.txt"),
+            os.path.join(mid_prot, "ok.txt"),
+            os.path.join(mid_priv, "deep", "v.txt"),
+            os.path.join(mid_dangling, "x.txt"),
+            os.path.join(mid_neutral, "ln-prot"),
+            os.path.join(mid_neutral, "missing.txt"),
+            os.path.join(mid_prot, "missing.txt"),
+            ln_neutral, ln_prot, ln_priv, ln_dangling_prot, ln_dangling_ok,
+            os.path.join(neutral_dir, "module.txt"),
+            os.path.join(neutral_dir, "phone.txt"),
+            os.path.join(neutral_dir, "academic.txt"),
+            os.path.join(neutral_dir, "acad.txt"),
+            os.path.join(neutral_dir, "education.txt"),
+            os.path.join(neutral_dir, "sub") + "/",
+            os.path.join(neutral_dir, ".", "f1.txt"),
+            os.path.join(neutral_dir, "..", "sub", "f1.txt"),
+            os.path.join(mid_neutral, "..", "sub", "f1.txt"),
+            nf1.lstrip("/"),
+            "",
+        ]
+
+        def legacy_name_protected(path):
+            if not isinstance(path, str) or not path:
+                return True
+            abs_p = path if path.startswith("/") else "/" + path
+            try:
+                real_p = os.path.realpath(abs_p)
+                priv = os.path.abspath(os.environ.get("AP_ARCHIVE_PRIVATE") or ap.DEFAULT_PRIVATE)
+                priv_r = os.path.realpath(priv)
+            except (OSError, ValueError, UnicodeError):
+                return True
+            for cand in (abs_p, real_p):
+                if any(ap._has_protected_word(c) for c in cand.split("/")):
+                    return True
+            for p in (priv, priv_r):
+                prefix = p if p.endswith("/") else p + "/"
+                for cand in (os.path.normpath(abs_p), real_p):
+                    if cand == p or cand.startswith(prefix):
+                        return True
+            return False
+
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_PRIVATE": priv_link}):
+            expected = [legacy_name_protected(p) for p in samples]
+            uncached = [ap.name_protected(p) for p in samples]
+            with ap._name_protected_cache():
+                cached = [ap.name_protected(p) for p in samples]
+            self.assertEqual(uncached, expected)
+            self.assertEqual(cached, expected)
+
+            # Verify parent directory realpath and private root are reused across regular files.
+            orig_realpath = os.path.realpath
+            rp_calls = []
+
+            def counting_realpath(p):
+                rp_calls.append(p)
+                return orig_realpath(p)
+
+            with mock.patch.object(ap.os.path, "realpath", side_effect=counting_realpath), \
+                 ap._name_protected_cache():
+                self.assertFalse(ap.name_protected(nf1))
+                self.assertFalse(ap.name_protected(nf2))
+                self.assertFalse(ap.name_protected(nf3))
+            self.assertEqual(rp_calls.count(priv_link), 1)
+            self.assertEqual(rp_calls.count(neutral_dir), 1)
+
+    # spec: specs/ap/archive.md#R26
+    def test_parent_swapped_for_link_after_judgement_deletes_nothing(self):
+        unit_dir = os.path.join(self.e.evals, "suite", "run-swap")
+        target_file = write_file(os.path.join(unit_dir, "keep.txt"), "important")
+        moved_dir = os.path.join(self.e.evals, "suite", "moved-swap-target")
+        rec = self.e.make_record("evals-gt7d", [target_file])
+
+        ap = _load_ap()
+        orig_prune_session = ap.prune_session
+        orig_state = ap.State
+        held_states = []
+        swapped = {"done": False, "cached": False}
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        def swap_before_delete(*args, **kwargs):
+            if not swapped["done"]:
+                swapped["cached"] = unit_dir in (ap._NAME_PROT_CACHE or {}).get("parents", {})
+                os.rename(unit_dir, moved_dir)
+                os.symlink(moved_dir, unit_dir)
+                swapped["done"] = True
+            return orig_prune_session(*args, **kwargs)
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "prune_session", side_effect=swap_before_delete):
+                out = ap.do_prune(rec["id"], {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertTrue(swapped["done"])
+        self.assertTrue(swapped["cached"])
+        self.assertEqual(out["deleted"], 0)
+        self.assertEqual(out["kept_changed"], 1)
+        self.assertTrue(os.path.islink(unit_dir))
+        self.assertTrue(os.path.exists(os.path.join(moved_dir, "keep.txt")))
+
 
 if __name__ == "__main__":
     unittest.main()

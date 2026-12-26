@@ -396,6 +396,25 @@ class ArchiveSelectTest(unittest.TestCase):
         self.assertIsNone(ap_archive.parse_args(["restore", rid, "--into", into_all, "--key-file", self.key, "--path"]))
         self.assertIsNone(ap_archive.parse_args(["restore", rid, "--into", into_all, "--key-file", self.key, "--path", "a", "--path", "b"]))
 
+    # spec: specs/ap/archive.md#R5
+    def test_evals_gt7d_excludes_cases_and_host_cases(self):
+        ev = os.path.join(self.base, "evals")
+        old_ts = NOW_TS - 8 * DAY
+        write_at(os.path.join(ev, "lead", "cases", "a.json"), b"case", old_ts)
+        write_at(os.path.join(ev, "lead", "cases", "sub", "b.json"), b"case2", old_ts)
+        write_at(os.path.join(ev, "lead", "host-cases.json"), b"hc", old_ts)
+        write_at(os.path.join(ev, "lead", "host-cases-extra", "c.json"), b"hc2", old_ts)
+        write_at(os.path.join(ev, "lead", "gate-mol-1", "g.json"), b"gm", old_ts)
+        run_f = write_at(os.path.join(ev, "lead", "run-1", "r.txt"), b"ok", old_ts)
+        store_f = write_at(os.path.join(ev, "lead", "run-1", "out.store", "s.txt"), b"st", old_ts)
+        old_f = write_at(os.path.join(ev, "lead", "cases-old", "old.txt"), b"co", old_ts)
+        for dp, dirs, _ in os.walk(ev, topdown=False):
+            os.utime(dp, (old_ts, old_ts))
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_EVALS": ev}):
+            sel = ap_archive.select_evals_gt7d(int((NOW - datetime.timedelta(days=7)).timestamp()) * 10**9)
+        picked = {p for files, _ in sel for p, _ in files}
+        self.assertEqual(picked, {run_f, store_f, old_f})
+
 
 if __name__ == "__main__":
     unittest.main()

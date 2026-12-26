@@ -3430,25 +3430,84 @@ def _reject_json_constant(token):
     raise ValueError(f"non-JSON constant: {token}")
 
 
+_NAME_PROT_CACHE = None
+
+
+@contextlib.contextmanager
+def _name_protected_cache():
+    """Cache private root paths and parent directory realpaths for the length of one run."""
+    global _NAME_PROT_CACHE
+    if _NAME_PROT_CACHE is not None:
+        yield
+        return
+    _NAME_PROT_CACHE = {"priv": {}, "parents": {}}
+    try:
+        yield
+    finally:
+        _NAME_PROT_CACHE = None
+
+
+def _private_roots(cache):
+    raw_priv = os.environ.get("AP_ARCHIVE_PRIVATE") or DEFAULT_PRIVATE
+    if cache is not None and raw_priv in cache["priv"]:
+        return cache["priv"][raw_priv]
+    priv = os.path.abspath(raw_priv)
+    priv_real = os.path.realpath(priv)
+    pair = (priv, priv_real)
+    if cache is not None:
+        cache["priv"][raw_priv] = pair
+    return pair
+
+
+def _resolve_real_for_name(abs_p, cache):
+    if cache is None:
+        return os.path.realpath(abs_p)
+    parent, base = os.path.split(abs_p)
+    if not base or base in (".", "..") or "/./" in abs_p or "/../" in abs_p:
+        return os.path.realpath(abs_p)
+    try:
+        st = os.lstat(abs_p)
+    except FileNotFoundError:
+        is_link = False
+    except OSError:
+        return os.path.realpath(abs_p)
+    else:
+        is_link = stat.S_ISLNK(st.st_mode)
+    if is_link:
+        return os.path.realpath(abs_p)
+    parents = cache["parents"]
+    if parent in parents:
+        parent_real = parents[parent]
+    else:
+        parent_real = os.path.realpath(parent)
+        parents[parent] = parent_real
+    return os.path.join(parent_real, base)
+
+
 def name_protected(path):
     """Rule N: True when any component holds a protected ASCII word or path is at/below AP_ARCHIVE_PRIVATE."""
     if not isinstance(path, str) or not path:
         return True
     abs_p = path if path.startswith("/") else "/" + path
+    if any(_has_protected_word(c) for c in abs_p.split("/")):
+        return True
+    cache = _NAME_PROT_CACHE
     try:
-        real_p = os.path.realpath(abs_p)
-        priv = os.path.abspath(os.environ.get("AP_ARCHIVE_PRIVATE") or DEFAULT_PRIVATE)
-        priv_real = os.path.realpath(priv)
+        priv, priv_real = _private_roots(cache)
+        norm_p = os.path.normpath(abs_p)
+        for p in (priv, priv_real):
+            prefix = p if p.endswith("/") else p + "/"
+            if norm_p == p or norm_p.startswith(prefix):
+                return True
+        real_p = _resolve_real_for_name(abs_p, cache)
     except (OSError, ValueError, UnicodeError):
         return True
-    for cand in (abs_p, real_p):
-        if any(_has_protected_word(c) for c in cand.split("/")):
-            return True
+    if any(_has_protected_word(c) for c in real_p.split("/")):
+        return True
     for p in (priv, priv_real):
         prefix = p if p.endswith("/") else p + "/"
-        for cand in (os.path.normpath(abs_p), real_p):
-            if cand == p or cand.startswith(prefix):
-                return True
+        if real_p == p or real_p.startswith(prefix):
+            return True
     return False
 
 
@@ -3476,14 +3535,16 @@ _REPO_PROT_CACHE = None
 
 @contextlib.contextmanager
 def _repo_protected_cache():
-    """Cache `repo_protected(path)` answers for the length of one run."""
+    """Cache `repo_protected(path)` and `name_protected` realpaths for the length of one run."""
     global _REPO_PROT_CACHE
     if _REPO_PROT_CACHE is not None:
-        yield
+        with _name_protected_cache():
+            yield
         return
     _REPO_PROT_CACHE = {}
     try:
-        yield
+        with _name_protected_cache():
+            yield
     finally:
         _REPO_PROT_CACHE = None
 
@@ -4049,6 +4110,16 @@ def _maybe_corpus_lock(cls, corpus_root):
         yield None
 
 
+def _eval_unit_excluded(suite_name, unit_name):
+    """True when an `evals-gt7d` suite or direct child is excluded (`gate-mol*`, `cases`, `host-cases*`)."""
+    return (
+        "gate-mol" in suite_name
+        or "gate-mol" in unit_name
+        or unit_name == "cases"
+        or unit_name.startswith("host-cases")
+    )
+
+
 def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain_dir=None, sid=None,
                        task_guards=None, corpus_keep=None):
     """Single source of truth for `judge` and `prune --policy` unit decisions (R57, R59).
@@ -4125,7 +4196,7 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
 
     elif cls == "evals-gt7d":
         suite_name = os.path.basename(os.path.dirname(key))
-        if "gate-mol" in suite_name or "gate-mol" in unit_name:
+        if _eval_unit_excluded(suite_name, unit_name):
             return _verdict("kept_protected", "gate_mol")
         if _cwd_under(abs_dir, snap["cwds"]):
             return _verdict("kept_protected", "live")
@@ -5400,7 +5471,7 @@ def _cwd_under(path, cwds):
 
 
 def select_evals_gt7d(cutoff_ns):
-    """`<evals>/<suite>/<run>` strictly >7d old, excluding `gate-mol*` and active `/proc/*/cwd`."""
+    """`<evals>/<suite>/<run>` strictly >7d old, excluding `gate-mol*`, `cases`, `host-cases*` and active `/proc/*/cwd`."""
     root = os.environ.get("AP_ARCHIVE_EVALS") or DEFAULT_EVALS
     cwds = proc_cwds()
     if cwds is None:
@@ -5410,13 +5481,13 @@ def select_evals_gt7d(cutoff_ns):
         return []
     selected = []
     for suite in suites:
-        if not suite.is_dir(follow_symlinks=False) or "gate-mol" in suite.name:
+        if not suite.is_dir(follow_symlinks=False) or _eval_unit_excluded(suite.name, ""):
             continue
         runs = lsdir(suite.path)
         if runs is None:
             continue
         for run in runs:
-            if "gate-mol" in run.name:
+            if _eval_unit_excluded(suite.name, run.name):
                 continue
             try:
                 rst = run.stat(follow_symlinks=False)
