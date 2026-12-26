@@ -927,12 +927,13 @@ Additive and not breaking.
 - `sql_policy_word_target` appends `:` and the sorted comma-joined native keys of `disregarded_holds` for `v3_host_restore`; `v1_ciphertext_proof` and `v2_pc_decrypt_attest` are byte for byte identical to 61. `answer_bytes` stays `300`, refusing longer targets without cutting.
 - `ontology/migrate` carries nothing for the pair `61 62`.
 
-## Version 63: wider `v3_host_restore` scope and new archive classes
+## Version 63: wider `v3_host_restore` scope, host-local holds, and 600-byte owner word target
 
 Additive and not breaking.
 
-- `archive_class_kind` gains `agy-homes` and `pg-ddl-backups` (`14 -> 16`).
-- `sql_policy_scope_valid` for `v3_host_restore`: admits the 13 classes (`session-records`, `task-dirs`, `evals-gt7d`, `units-closed-gt7d`, `corpus-releases-old`, `archive-cold`, `pg-dumps-old`, `agy-sessions`, `codex-homes`, `deliver-reviews-gt7d`, `claude-homes`, `agy-homes`, `pg-ddl-backups`), refusing `ont-v2-frozen`, `pg-hot-dumps-old` and `rebuildable` (`class_not_allowed_for_v3`); allows `grace_days >= 0` (`grace_negative` below 0); raises bounds for `v3_host_restore` alone to `max_bytes_per_cycle <= 21474836480`, `max_bytes_per_day <= 68719476736`, and `max_files_per_cycle <= 300000`. For `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, every answer stays as in 62, with `agy-homes` and `pg-ddl-backups` refused with `class_requires_v3`.
-- `sql_auto_prune_gate_ok`: returns `upload_only_class` for `codex-homes` and `deliver-reviews-gt7d` only when the policy is not `v3_host_restore`.
-- Owner words, burn-in, `sql_policy_word_target` (300-byte ceiling unchanged), holds, expiry and revoke are unchanged.
+- No new `archive_class_kind` values (`14`, unchanged from 62).
+- `sql_policy_scope_valid` for `v3_host_restore`: admits the 8 classes (`session-records`, `agy-sessions`, `claude-homes`, `task-dirs`, `evals-gt7d`, `units-closed-gt7d`, `deliver-reviews-gt7d`, `corpus-releases-old`), refusing all other 6 (`archive-cold`, `pg-dumps-old`, `codex-homes`, `ont-v2-frozen`, `pg-hot-dumps-old`, `rebuildable`) with `class_not_allowed_for_v3`; allows `grace_days >= 0` (`grace_negative` below 0); raises bounds for `v3_host_restore` alone to `max_bytes_per_cycle <= 21474836480`, `max_bytes_per_day <= 68719476736`, and `max_files_per_cycle <= 300000`. For `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, every answer stays as in 62.
+- `sql_auto_prune_gate_ok`: returns `upload_only_class` for `codex-homes` always, and for `deliver-reviews-gt7d` only when the policy is not `v3_host_restore`. For `v3_host_restore`, an active hold blocks when it has no subject, or its subject is the host `local`, or this archive (excluding `disregarded_holds`); a hold on another host does not block. For `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, every answer stays as in 62.
+- `owner_word.target`, `grant_owner_word.parameters.target`, `use_owner_word.parameters.target` `max_bytes` and `sql_policy_word_target.answer_bytes` are raised from `300` to `600` (refusing longer targets without cutting; `answer_bytes` bounds compact JSON including its 2 quotes).
+- Burn-in, expiry and revoke are unchanged.
 - `ontology/migrate` carries nothing for the pair `62 63`.
