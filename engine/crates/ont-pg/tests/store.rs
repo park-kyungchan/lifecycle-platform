@@ -2751,13 +2751,20 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         let snap = store.snapshot("work").unwrap();
         mock.clear();
         let pd = ont_sql::CandidatePushdown {
-            property: "intent".into(),
-            form: PushdownForm::Ref,
-            values: vec!["int-1".into(), "int-2".into()],
             now_unix: 1000,
-            used: vec![
-                ("intent".into(), JsonType::Object),
-                ("status".into(), JsonType::String),
+            terms: vec![
+                ont_sql::PushdownTerm {
+                    property: "intent".into(),
+                    json_type: JsonType::Object,
+                    form: PushdownForm::Ref,
+                    values: vec!["int-1".into(), "int-2".into()],
+                },
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["current".into()],
+                },
             ],
         };
         let out = snap
@@ -2796,11 +2803,29 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
                 .replace("(fields", "(hd.fields")
         };
         let expected_nk = indexed_expr("idx_ont_request_intent_nk");
+        let expected_status = indexed_expr("idx_ont_request_status");
+        let type_expr = |property: &str| {
+            if is_hot {
+                format!(
+                    "pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', '{property}')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))"
+                )
+            } else {
+                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
+            }
+        };
         assert!(
             q.sql.contains(&format!(
-                "= 'object' THEN ({expected_nk}) = ANY($4::text[]) END)"
+                "= 'object' THEN ({expected_nk}) = ANY($5::text[]) END)"
             )),
             "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
+            q.sql
+        );
+        let status_ty = type_expr("status");
+        assert!(
+            q.sql.contains(&format!(
+                " AND ({status_ty} IS DISTINCT FROM 'string' OR CASE WHEN {status_ty} = 'string' THEN ({expected_status}) = ANY($6::text[]) END)))"
+            )),
+            "expected second conjunction term ({is_hot}): {}",
             q.sql
         );
         assert!(
@@ -2810,22 +2835,13 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         );
         assert!(
             q.sql
-                .contains("AND (hi.coverage <> 'complete' OR hi.fresh_until <= $5 OR ")
+                .contains("AND (hi.coverage <> 'complete' OR hi.fresh_until <= $4 OR (")
         );
         // The schema version a head was written under admits nothing.
         assert!(!q.sql.contains("hi.schema_version <>"), "{}", q.sql);
-        let has_type_arm = |sql: &str, property: &str, json_type: &str| {
-            let value = if is_hot {
-                format!("OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))")
-            } else {
-                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
-            };
-            sql.contains(&format!("{value} IS DISTINCT FROM '{json_type}'"))
-        };
-        assert!(has_type_arm(&q.sql, "intent", "object"), "{}", q.sql);
-        assert!(has_type_arm(&q.sql, "status", "string"), "{}", q.sql);
-        assert_eq!(q.params[3].as_deref(), Some(r#"{"int-1","int-2"}"#));
-        assert_eq!(q.params[4].as_deref(), Some("1000"));
+        assert_eq!(q.params[3].as_deref(), Some("1000"));
+        assert_eq!(q.params[4].as_deref(), Some(r#"{"int-1","int-2"}"#));
+        assert_eq!(q.params[5].as_deref(), Some(r#"{"current"}"#));
 
         // A scalar condition compares the expression of the property's own index.
         for (property, form, json_type, values, cast) in [
@@ -2846,11 +2862,13 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         ] {
             mock.clear();
             let scalar = ont_sql::CandidatePushdown {
-                property: property.into(),
-                form,
-                values,
                 now_unix: 1000,
-                used: vec![(property.into(), json_type)],
+                terms: vec![ont_sql::PushdownTerm {
+                    property: property.into(),
+                    json_type,
+                    form,
+                    values,
+                }],
             };
             snap.object_view_projected_page("request", None, 50, &[property], Some(&scalar))
                 .unwrap()
@@ -2858,47 +2876,41 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
             let q = mock.find("(hd.fields -> $2)::text");
             let expr = indexed_expr(&format!("idx_ont_request_{property}"));
             // The comparison casts only a value of the declared JSON type.
+            let prop_ty = type_expr(property);
             assert!(
-                q.sql.contains(" OR CASE WHEN pg_catalog.jsonb_typeof(")
-                    && q.sql.contains(&format!(
-                        "= '{}' THEN ({expr}) = ANY($3::text[]{cast}) END)",
-                        json_type.as_str()
-                    )),
+                q.sql.contains(&format!(
+                    "OR (({prop_ty} IS DISTINCT FROM '{}' OR CASE WHEN {prop_ty} = '{}' THEN ({expr}) = ANY($4::text[]{cast}) END)))",
+                    json_type.as_str(),
+                    json_type.as_str(),
+                )),
                 "expected the index expression ({is_hot}): {expr}\n  got: {}",
-                q.sql
-            );
-            assert!(
-                has_type_arm(&q.sql, property, json_type.as_str()),
-                "{}",
                 q.sql
             );
         }
 
-        // An invalid property name, more than 4 used properties, or used
-        // properties without the compared one fail closed.
-        let string = |names: &[&str]| -> Vec<(String, JsonType)> {
-            names
-                .iter()
-                .map(|n| (n.to_string(), JsonType::String))
-                .collect()
+        // An invalid property name, empty terms, or more than 4 terms fail closed.
+        let term = |name: &str| ont_sql::PushdownTerm {
+            property: name.into(),
+            json_type: JsonType::String,
+            form: PushdownForm::Text,
+            values: vec!["x".into()],
         };
         for refused in [
             ont_sql::CandidatePushdown {
-                property: "bad;prop".into(),
-                used: string(&["bad;prop"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("bad;prop")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["intent", "bad;prop"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("intent"), term("bad;prop")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["intent", "a", "b", "c", "d"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("a"), term("b"), term("c"), term("d"), term("e")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["status"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![],
             },
         ] {
             assert_eq!(
@@ -2908,6 +2920,37 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
                 "store_failure"
             );
         }
+        // Two leaves on the same property are allowed in CandidatePushdown.
+        mock.clear();
+        let dup_prop = ont_sql::CandidatePushdown {
+            now_unix: 1000,
+            terms: vec![
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["open".into()],
+                },
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["closed".into()],
+                },
+            ],
+        };
+        snap.object_view_projected_page("request", None, 50, &["status"], Some(&dup_prop))
+            .unwrap()
+            .unwrap();
+        let q = mock.find("(hd.fields -> $2)::text");
+        assert!(
+            q.sql
+                .contains(&format!("({expected_status}) = ANY($4::text[])"))
+                && q.sql
+                    .contains(&format!("({expected_status}) = ANY($5::text[])")),
+            "expected two status terms ({is_hot}): {}",
+            q.sql
+        );
     }
 }
 
