@@ -1274,7 +1274,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
     }
-    let (less, list_not_refreshed) = if verdict == "accept" {
+    let gates = if verdict == "accept" {
         let f = fields(s, r, &review, "store_review_unreadable", "review")?;
         if given_unit.is_none() && complete_id(&f["unit"]) && f["unit"]["object_type"] == "unit" {
             parameters["unit"] = f["unit"].clone();
@@ -1289,7 +1289,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         {
             parameters["unit"] = f["unit"].clone();
         }
-        (vec![], false)
+        gate::AcceptGates::default()
     };
     if let Some((sha, bytes)) = kept {
         let path = s
@@ -1306,10 +1306,13 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     );
     apply(s, r, "close_unit_review", request, parameters)?;
     let mut answer = json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256});
-    if !less.is_empty() {
-        answer["less"] = json!(less);
+    if !gates.less.is_empty() {
+        answer["less"] = json!(gates.less);
     }
-    if list_not_refreshed {
+    if !gates.new.is_empty() {
+        answer["new"] = json!(gates.new);
+    }
+    if gates.list_not_refreshed {
         answer["list_not_refreshed"] = json!(true);
     }
     Ok(answer)
