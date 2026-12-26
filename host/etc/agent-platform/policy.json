@@ -1,9 +1,6 @@
 {
   "models": {
     "allowed": [
-      "gemini-4-neon-low",
-      "gemini-4-neon-medium",
-      "gemini-4-neon-high",
       "gemini-helium-low",
       "gemini-helium-medium",
       "gemini-helium-high",
@@ -15,7 +12,6 @@
       "gemini-4-carbon-high",
       "opus",
       "haiku",
-      "claude-opus-5-5-high",
       "sonnet"
     ],
     "never": [
@@ -40,18 +36,6 @@
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
-    "agy/gemini-4-neon-low": [
-      "/root/.agy-accounts/a",
-      "/root/.agy-accounts/b"
-    ],
-    "agy/gemini-4-neon-medium": [
-      "/root/.agy-accounts/a",
-      "/root/.agy-accounts/b"
-    ],
-    "agy/gemini-4-neon-high": [
-      "/root/.agy-accounts/a",
-      "/root/.agy-accounts/b"
-    ],
     "agy/gemini-helium-high": [
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
@@ -73,10 +57,6 @@
       "/root/.agy-accounts/b"
     ],
     "agy/gemini-helium-medium": [
-      "/root/.agy-accounts/a",
-      "/root/.agy-accounts/b"
-    ],
-    "agy/claude-opus-5-5-high": [
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ]
@@ -115,8 +95,6 @@
     "compact_window": 150000,
     "compact_percent": 90,
     "models": [
-      "gemini-4-neon-high",
-      "gemini-helium-high",
       "opus"
     ],
     "rank": [
@@ -124,22 +102,10 @@
         "opus"
       ],
       [
-        "fable"
-      ],
-      [
-        "gemini-4-neon-*"
-      ],
-      [
         "sonnet"
       ],
       [
         "gemini-helium-*"
-      ]
-    ],
-    "same_family_pairs": [
-      [
-        "opus",
-        "opus"
       ]
     ],
     "directory": "/var/lib/agent-platform/reviews",
@@ -311,8 +277,7 @@
       "merge-review": {
         "cap_usd": 20,
         "models": [
-          "claude-opus-5-6",
-          "claude-fable-5-2"
+          "claude-opus-5-6"
         ],
         "max_tokens": 8000,
         "max_requests": 100
@@ -321,8 +286,7 @@
         "cap_usd": 15,
         "models": [
           "claude-haiku-5-5",
-          "claude-sonnet-5-6",
-          "claude-fable-5-2"
+          "claude-sonnet-5-6"
         ],
         "max_tokens": 8000,
         "max_requests": 400
@@ -332,8 +296,7 @@
         "models": [
           "claude-haiku-5-5",
           "claude-sonnet-5-6",
-          "claude-opus-5-6",
-          "claude-fable-5-2"
+          "claude-opus-5-6"
         ],
         "max_tokens": 8000,
         "max_requests": 300
@@ -343,7 +306,6 @@
   "batch": {
     "vertex": {
       "models": [
-        "gemini-4-neon",
         "gemini-helium",
         "gemini-embedding-001"
       ],
@@ -351,7 +313,7 @@
     }
   },
   "routing": {
-    "cross_family": true,
+    "cross_family": false,
     "order": [
       [
         "agy",
@@ -370,24 +332,8 @@
         "sonnet"
       ],
       [
-        "agy",
-        "gemini-4-neon-low"
-      ],
-      [
-        "agy",
-        "gemini-4-neon-medium"
-      ],
-      [
-        "agy",
-        "gemini-4-neon-high"
-      ],
-      [
         "claude",
         "opus"
-      ],
-      [
-        "agy",
-        "claude-opus-5-5-high"
       ]
     ],
     "large_lines": 500,
@@ -405,7 +351,7 @@
           ],
           "verifier": [
             "claude",
-            "sonnet"
+            "opus"
           ]
         },
         "large": {
@@ -415,7 +361,7 @@
           ],
           "verifier": [
             "claude",
-            "sonnet"
+            "opus"
           ]
         }
       }
@@ -468,32 +414,12 @@
           "runtime": "claude",
           "model": "opus",
           "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-4-neon-high",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-helium-high",
-          "effort": "high"
         }
       ],
       "review_medium": [
         {
           "runtime": "claude",
           "model": "opus",
-          "effort": "medium"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-helium-medium",
-          "effort": "medium"
-        },
-        {
-          "runtime": "claude",
-          "model": "sonnet",
           "effort": "medium"
         }
       ]

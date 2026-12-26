@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run one cross-family review of a pull request head and record its verdict in the store."""
+"""Run one fresh Opus 5.6 review of a pull request head and record its verdict in the store."""
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
-p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
     try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
@@ -134,7 +134,8 @@ def read_front_end_list(git_argv, commits, fallback_paths):
     nots = sorted(set.intersection(*(ln for _, ln in found)))
     return paths, nots
 if not valid_model_name(a.author_model): fail("invalid_input", f"author_model: {a.author_model}")
-model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + (a.effort or "high"))
+if a.model is not None and a.model != "opus": fail("invalid_input", f"reviewer model must be opus: {a.model}")
+model = "opus"
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
 fe_cfg = parse_front_end_policy(pol)
@@ -176,7 +177,8 @@ if groups is not None:
 standing_pair = (a.author_model, model) in parse_same_family_pairs(reviews_cfg, groups, pol.get("models"))
 if standing_pair and a.unit:
     fail("review_same_family", "a standing same_family_pairs review cannot be used with --unit because the store refuses the merge later")
-if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True:
+cross_family = isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True
+if cross_family:
     if model_family is None: fail("cross_family_unavailable", f"unknown model family: {model}")
     if author_family is None: fail("invalid_input", f"author_family unknown for author_model: {a.author_model}")
     if model_family == author_family and not a.owner_word and not standing_pair:
@@ -273,15 +275,6 @@ if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
     })
     if fe_hits:
         fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
-if a.effort is not None: effort = a.effort
-elif a.runtime == "agy": effort = "high"
-else:
-    approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
-    guarded = approval.get("guarded") if isinstance(approval, dict) else None
-    if not isinstance(guarded, list): effort = "high"
-    elif guarded:
-        effort = "high" if matches_guarded(guarded, get_all_changed_paths()) else "medium"
-    else: effort = "medium"
 named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
 missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
@@ -301,6 +294,22 @@ if gres.get("unmapped") is True:
     print(f"gate: {repo} is not mapped in policy; no gate list was looked for", file=sys.stderr)
 note_not_refreshed(gres)
 gate_files = gres["files"]
+def count_changed_lines(diff_text):
+    in_hunk = saw_hunk = False; count = 0
+    for ln in diff_text.splitlines():
+        if ln.startswith("diff --git "): in_hunk = saw_hunk = False
+        elif ln.startswith("@@ ") or ln.startswith("@@\t"): in_hunk = saw_hunk = True
+        elif in_hunk and ln[:1] in ("+", "-"): count += 1
+        elif not saw_hunk and ((ln.startswith("+") and not ln.startswith("+++ ")) or (ln.startswith("-") and not ln.startswith("--- "))): count += 1
+    return count
+if a.effort is not None: effort = a.effort
+else:
+    approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
+    guarded = approval.get("guarded") if isinstance(approval, dict) else None
+    changed_lines = max(count_changed_lines(diff), int(info.get("additions") or 0) + int(info.get("deletions") or 0))
+    if not isinstance(guarded, list) or (guarded and matches_guarded(guarded, get_all_changed_paths())) or gate_files or changed_lines > 1000: effort = "high"
+    elif changed_lines <= 150: effort = "low"
+    else: effort = "medium"
 if narrow and gate_files:
     gate_hdrs = {header(gf.encode()) for gf in gate_files}
     g_raw = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head, "--", *gate_files], "diff_failed").split(b"\0")
@@ -359,12 +368,12 @@ def read_dir_args(raw_dirs):
         if rp.is_dir() and any(rp == root or root in rp.parents for root in ALLOWED_READ_ROOTS) and str(rp) not in seen:
             seen.add(str(rp)); out += ["--read-dir", str(rp)]
     return out
-# ap review start has checked the policy pair or owner's word by now; only such a look may run on the author's own family.
-own = bool((a.owner_word or standing_pair) and model_family and author_family and model_family == author_family)
+# A same-family run is allowed when policy sets cross_family to false, or when a standing pair or owner's word applies.
+own = bool((a.owner_word or standing_pair or not cross_family) and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)

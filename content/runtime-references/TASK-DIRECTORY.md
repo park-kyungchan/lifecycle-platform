@@ -41,7 +41,7 @@ The size decides the rest:
 | 13 First use | what one real use showed | its criterion in the store | never |
 | 14 Close | met: each criterion passed with its evidence; retired: no finding left under it | store | never |
 
-**Spec and code.** H, and a shared contract in M: the rules land first, alone, as `[draft]`, before any code is ordered; a fresh run of another model family accepts them, or Claude by his typed word. The code's pull request removes `[draft]` and brings the tests. All else: spec and code in one pull request. He sees what he will notice as cases on the design page, never rule text. A rule that the code shows to be wrong is corrected first, alone.
+**Spec and code.** H, and a shared contract in M: the rules land first, alone, as `[draft]`, before any code is ordered; a fresh Opus 5.6 run that did not write them accepts them. The code's pull request removes `[draft]` and brings the tests. All else: spec and code in one pull request. He sees what he will notice as cases on the design page, never rule text. A rule that the code shows to be wrong is corrected first, alone.
 
 Research and counsel go before steps 4 to 7 and leave their files in `research/`. A finding of step 10 goes back to 9; an answer or a use that changes the outcome goes back to 4.
 

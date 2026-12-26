@@ -210,7 +210,7 @@ class OwnerRules(Scratch, unittest.TestCase):
         for start, rule in (("- Never print or write credentials anywhere.", "no credential is printed or written"),
                             ("- Never touch another agent's session", "another agent's session is not touched"),
                             ("- Public repositories and outputs:", "no private data enters a public repository"),
-                            ("- Models: only those", "the reviewer is of another model family"),
+                            ("- Models: only those", "the reviewer is always Opus 5.6 in a fresh run"),
                             ("- Languages (", "the first-class languages"),
                             ("- Long-term memory is off", "long-term memory is off"),
                             ("- Keep SSH host-key checking", "SSH host keys and the Tailscale boundary stay"),
@@ -245,7 +245,7 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/ontology-engineering/SKILL.md", " in a typed message", "", "the user accepts a schema version in a typed message"),
             ("skills/lead/SKILL.md", "the policy file, ", "", "policy and whole-host designs are reviewed"),
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
-            ("AGENTS.md", "on a pull request with no guarded path", "on any pull request", "the reviewer is of another model family"),
+            ("AGENTS.md", "in a fresh run that did not write the change", "in any run", "the reviewer is always Opus 5.6 in a fresh run"),
         )
         for name, old, new, rule in cases:
             with self.subTest(name=name, old=old):

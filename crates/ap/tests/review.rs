@@ -1456,8 +1456,8 @@ fn start_admits_sonnet_under_repository_policy() {
     if let Some(cap) = policy["quota_routing"]["capacity"].as_object_mut() {
         cap.retain(|k, _| kept.contains(k));
     }
+    // With routing.cross_family false in the repository policy, no quota probe runs before start.
     let mut s = Script::new(vec![
-        quota_search_accounts(&[(".claude", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
