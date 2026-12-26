@@ -91,6 +91,15 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         print(json.dumps(rec))
     elif len(args) == 2 and args[0] == "prove":
         rid = args[1]
+        if rid in cfg.get("sleep_prove", {}):
+            def _hp(sig, _):
+                with open(os.path.join(state, "got_term"), "w") as f:
+                    f.write(str(sig))
+                sys.exit(143)
+            signal.signal(signal.SIGTERM, _hp)
+            time.sleep(cfg["sleep_prove"][rid])
+        if rid in cfg.get("busy_prove", []):
+            err(2, "busy")
         if rid in cfg.get("fail_prove", []):
             err(3, "restore_mismatch")
         rec = dict(read_log()[rid], state="restorable")
@@ -614,6 +623,190 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertIn("RandomizedDelaySec=5m", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("00/2:", tmr)
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_verified_proved_without_prune_or_gate(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("pg-dumps-old-older-2d-20261224T000000Z-11111111", "pg-dumps-old", state="verified")])
+        out = self.run_runner()
+        calls = self.archive_calls()
+        dump_calls = [c for c in calls if "pg-dumps-old" in " ".join(c)]
+        self.assertEqual(dump_calls, [["prove", "pg-dumps-old-older-2d-20261224T000000Z-11111111"]])
+        self.assertFalse(any(c[0] == "prune" for c in calls))
+        self.assertFalse(any(c["args"][:2] == ["fn", "sql_auto_prune_gate_ok"] for c in self.ont_calls()))
+        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
+        self.assertEqual(out["classes"]["pg-dumps-old"]["pruned"], 0)
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_uploaded_verified_then_proved(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-22222222"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="uploaded")])
+        out = self.run_runner()
+        dump_calls = [c for c in self.archive_calls() if rid in c or "pg-dumps-old" in c]
+        self.assertEqual(dump_calls, [["upload", "--verify", rid], ["prove", rid]])
+        self.assertEqual(out["classes"]["pg-dumps-old"]["verified"], 1)
+        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_two_verified_proves_newest_then_next_pass(self):
+        old_rid = "pg-dumps-old-older-2d-20261223T000000Z-aaaaaaaa"
+        new_rid = "pg-dumps-old-older-2d-20261224T000000Z-bbbbbbbb"
+        self.seed_log([
+            dict(make_rec(old_rid, "pg-dumps-old", state="verified"), cutoff="2026-12-23T00:00:00Z"),
+            dict(make_rec(new_rid, "pg-dumps-old", state="verified"), cutoff="2026-12-24T00:00:00Z"),
+        ])
+        out1 = self.run_runner()
+        prove1 = [c for c in self.archive_calls() if c[0] == "prove"]
+        self.assertEqual(prove1, [["prove", new_rid]])
+        self.assertEqual(out1["classes"]["pg-dumps-old"]["proved"], 1)
+
+        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+        out2 = self.run_runner()
+        prove2 = [c for c in self.archive_calls() if c[0] == "prove"]
+        self.assertEqual(prove2, [["prove", old_rid]])
+        self.assertEqual(out2["classes"]["pg-dumps-old"]["proved"], 1)
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_restorable_closed_abandoned_noop(self):
+        self.seed_log([
+            make_rec("pg-dumps-old-r", "pg-dumps-old", state="restorable"),
+            make_rec("pg-dumps-old-c", "pg-dumps-old", state="closed"),
+            make_rec("pg-dumps-old-a", "pg-dumps-old", state="abandoned"),
+        ])
+        out = self.run_runner()
+        self.assertEqual(out["status"], "ok")
+        dump_calls = [c for c in self.archive_calls() if "pg-dumps-old" in " ".join(c)]
+        self.assertEqual(dump_calls, [])
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_no_record_noop_ok(self):
+        out = self.run_runner()
+        self.assertEqual(out["status"], "ok")
+        dump_calls = [c for c in self.archive_calls() if "pg-dumps-old" in " ".join(c)]
+        self.assertEqual(dump_calls, [])
+
+    # spec: specs/ap/archive.md#R52
+    def test_pg_dumps_enough_room_still_proves(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-33333333"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        out = self.run_runner(free_bytes=60_000_000_000)
+        self.assertEqual((out["status"], out["reason"]), ("ok", "enough_room"))
+        self.assertEqual(self.archive_calls(), [["prove", rid]])
+        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
+
+    # spec: specs/ap/archive.md#R52
+    def test_pg_dumps_stop_prevents_prove(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-44444444"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        (self.state / "STOP").write_text("", encoding="utf-8")
+        out = self.run_runner(free_bytes=60_000_000_000)
+        self.assertEqual((out["status"], out["reason"]), ("ok", "stopped"))
+        self.assertEqual(self.archive_calls(), [])
+
+    # spec: specs/ap/archive.md#R53
+    def test_pg_dumps_no_policy_still_proves(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-55555555"
+        self.set_ont_cfg({"policies": []})
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        out = self.run_runner()
+        self.assertEqual((out["status"], out["reason"]), ("ok", "no_policy"))
+        calls = self.archive_calls()
+        self.assertEqual([c for c in calls if "pg-dumps-old" in " ".join(c)], [["prove", rid]])
+        self.assertFalse(any(c[0] == "prune" for c in calls))
+
+    # spec: specs/ap/archive.md#R55
+    def test_pg_dumps_prove_busy_skips_without_failing(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-66666666"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        self.set_archive_cfg({"busy_prove": [rid]})
+        out = self.run_runner()
+        self.assertEqual(out["status"], "ok")
+        self.assertTrue(out["classes"]["pg-dumps-old"]["skipped_busy"])
+        self.assertIsNone(out["classes"]["pg-dumps-old"]["error"])
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertFalse(any(m["member"] == "class:pg-dumps-old" for m in members))
+
+    # spec: specs/ap/archive.md#R55
+    def test_pg_dumps_prove_failure_reports_class_member_and_keeps_seven_classes(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-77777777"
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+        self.seed_log([
+            make_rec("e1", "evals-gt7d", state="restorable", size=1_500_000_000),
+            make_rec(rid, "pg-dumps-old", state="verified"),
+        ])
+        self.set_archive_cfg({"fail_prove": [rid]})
+        out = self.run_runner()
+        self.assertEqual(out["status"], "degraded")
+        self.assertEqual(out["classes"]["evals-gt7d"]["pruned"], 1)
+        self.assertEqual(out["classes"]["pg-dumps-old"]["error"], "restore_mismatch")
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertTrue(any(
+            m["member"] == "class:pg-dumps-old" and m["member_result"] == "failed" and m["reason_code"] == "restore_mismatch"
+            for m in members
+        ))
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_sigterm_during_prove_forwards_to_child(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-88888888"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        self.set_archive_cfg({"sleep_prove": {rid: 10}})
+        env = dict(os.environ, AP_ARCHIVE_STATE=str(self.state), AP_BACKUP_CONFIG=str(self.cfg_path), AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS="0")
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-I", "-B", str(RUNNER),
+                "--state", str(self.state), "--config", str(self.cfg_path),
+                "--ap-archive", str(self.fake_arch), "--ont", str(self.fake_ont),
+                "--free-bytes", "60000000000", "--term-grace", "2",
+            ],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        calls_file = self.state / "archive_calls.jsonl"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if calls_file.exists() and f'"{rid}"' in calls_file.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=5)
+        self.assertTrue((self.state / "got_term").exists())
+
+    # spec: specs/ap/archive.md#R52
+    def test_pg_dumps_only_proved_does_not_trigger_backoff(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-99999999"
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
+        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
+        self.assertEqual(out["freed_bytes"], 0)
+        self.assertIsNone(out["backoff_until"])
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_proved_while_backed_off(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+        self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
+        until = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")["backoff_until"]
+        self.assertIsNotNone(until)
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-dddddddd"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T10:00:00Z")
+        self.assertEqual((out["reason"], out["backoff_until"]), ("backed_off", until))
+        self.assertEqual(self.archive_calls(), [["prove", rid]])
+
+    # spec: specs/ap/archive.md#R54
+    def test_pg_dumps_missing_local_dump_dir_still_proves(self):
+        rid = "pg-dumps-old-older-2d-20261224T000000Z-cccccccc"
+        missing_dir = Path(self.tmp.name) / "nonexistent-pg-dumps"
+        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_PG_DUMPS": str(missing_dir)}):
+            out = self.run_runner(free_bytes=60_000_000_000)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
+        self.assertEqual(self.archive_calls(), [["prove", rid]])
 
 
 if __name__ == "__main__":

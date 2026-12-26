@@ -6,6 +6,7 @@ DEFAULT_STATE, DEFAULT_CONFIG = "/var/lib/agent-platform/archive", "/etc/agent-p
 DEFAULT_AP_ARCHIVE, SERVICE_UNIT = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive", "ap-disk-auto-prune.service"
 HOST_OID = {"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "local"}
 CLASSES = ("evals-gt7d", "units-closed-gt7d", "agy-sessions", "session-records", "corpus-releases-old", "deliver-reviews-gt7d", "task-dirs")
+DUMP_PROVE_CLASS = "pg-dumps-old"
 GB = 1_000_000_000
 FREE_GOAL_BYTES, BACKOFF_MIN_FREED_BYTES, MIN_MEM_AVAILABLE_BYTES = 60 * GB, 1 * GB, 1 * GB
 BACKOFF_SECONDS, POLICY_ENDS_SOON_SECONDS, NEXT_DUE_SECONDS = 86400, 14 * 86400, 3 * 7200
@@ -316,14 +317,44 @@ def main(argv):
             summary["pass_recorded"] = recorded; write_status_atomic(dir_fd, summary)
             print(dumps(summary), flush=True); return 0 if recorded else 1
 
+        invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
+
+        def prove_pg_dumps():
+            stats = {"verified": 0, "proved": 0, "uploaded": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "skipped_busy": False, "error": None}
+            if _TERM_REQUESTED or stop_present(dir_fd): return stats
+            sort_newest = lambda recs, st: sorted(
+                (k for k, v in recs.items() if v.get("class") == DUMP_PROVE_CLASS and v.get("state") == st),
+                key=lambda rid: (parse_utc(recs[rid].get("cutoff")) or 0.0, rid), reverse=True,
+            )
+            recs = load_jsonl_map(dir_fd, "log.jsonl")
+            if not sort_newest(recs, "uploaded") and not sort_newest(recs, "verified"): return stats
+            summary["classes"][DUMP_PROVE_CLASS] = stats
+            for rid in sort_newest(recs, "uploaded"):
+                if _TERM_REQUESTED or stop_present(dir_fd): break
+                rc, _, err = invoke(["upload", "--verify", rid])
+                if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
+                if rc != 0: stats["error"] = err or "verify_failed"; break
+                stats["verified"] += 1
+            if not stats["error"] and not stats["skipped_busy"] and not _TERM_REQUESTED and not stop_present(dir_fd):
+                recs = load_jsonl_map(dir_fd, "log.jsonl")
+                v_ids = sort_newest(recs, "verified")
+                if v_ids:
+                    rc, _, err = invoke(["prove", v_ids[0]])
+                    if rc == 2 and err == "busy": stats["skipped_busy"] = True
+                    elif rc != 0: stats["error"] = err or "prove_failed"
+                    else: stats["proved"] += 1
+            return stats
+
         if stop_present(dir_fd):
             return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "stopped", "detail": ""}], "stopped")
-        if free_before >= FREE_GOAL_BYTES:
-            return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "enough_room", "detail": ""}], "enough_room")
-        if isinstance(prior, dict) and isinstance(prior.get("backoff_until"), (int, float)) and started_epoch < prior["backoff_until"]:
-            return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "backed_off", "detail": ""}], "backed_off", prior["backoff_until"])
+        waits = isinstance(prior, dict) and isinstance(prior.get("backoff_until"), (int, float)) and started_epoch < prior["backoff_until"]
+        if free_before >= FREE_GOAL_BYTES or waits:
+            early, until = ("enough_room", None) if free_before >= FREE_GOAL_BYTES else ("backed_off", prior["backoff_until"])
+            dump_stats = prove_pg_dumps()
+            members = [{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": early, "detail": ""}]
+            if dump_stats["error"]: members.append({"member": f"class:{DUMP_PROVE_CLASS}", "member_result": "failed", "reason_code": dump_stats["error"], "detail": ""})
+            return finish(members, early, until)
 
-        invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
         policy, pol_reason = read_active_v3_policy(args.ont, env, current_epoch())
         if policy: summary["policy"] = {"key": policy["key"], "mode": policy["mode"], "expires_at": policy["expires_at"]}
         first_enforced = bool(policy and policy["mode"] == "enforce" and not policy_has_card(dir_fd, policy["key"]))
@@ -410,6 +441,11 @@ def main(argv):
                     handle_restorable(load_jsonl_map(dir_fd, "log.jsonl").get(rid) or dict(up, id=rid, state="restorable"), cls, stats)
             if stats["error"]: failed_classes.append((cls, stats["error"]))
 
+        dump_stats = {"verified": 0, "proved": 0}
+        if stop_all in (None, "enough_room"):
+            dump_stats = prove_pg_dumps()
+            if dump_stats["error"]: failed_classes.append((DUMP_PROVE_CLASS, dump_stats["error"]))
+
         members, pol_obj = [], summary["policy"]
         if pol_obj:
             pol_rc = "dry_run_eligible" if (pol_obj["mode"] == "dry_run" and total_eligible > 0) else ("pruned" if total_pruned > 0 else "nothing_to_do")
@@ -426,7 +462,8 @@ def main(argv):
             members.append({"member": "policy-expiry", "member_result": "failed", "reason_code": "policy_ends_soon", "detail": pol_obj["expires_at"]})
         reason = stop_all or ("policy_ends_soon" if policy_ends_soon else (pol_reason if not pol_obj else members[0]["reason_code"]))
         free_now = free_bytes_of(args.free_bytes)
-        backoff_until = (current_epoch() + BACKOFF_SECONDS) if (pol_obj and pol_obj["mode"] == "enforce" and not first_enforced and stop_all not in ("stopped", "policy_changed", "host_busy", "enough_room") and summary["freed_bytes"] < BACKOFF_MIN_FREED_BYTES and free_now < FREE_GOAL_BYTES) else None
+        only_dump_work = total_work == 0 and (dump_stats["verified"] > 0 or dump_stats["proved"] > 0)
+        backoff_until = (current_epoch() + BACKOFF_SECONDS) if (pol_obj and pol_obj["mode"] == "enforce" and not first_enforced and not only_dump_work and stop_all not in ("stopped", "policy_changed", "host_busy", "enough_room") and summary["freed_bytes"] < BACKOFF_MIN_FREED_BYTES and free_now < FREE_GOAL_BYTES) else None
         return finish(members, reason, backoff_until)
     finally:
         if lock_fd is not None:
