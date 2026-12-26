@@ -158,61 +158,81 @@ if cmd == "ap":
         sys.exit(0)
     sys.exit(1)
 
+def write_atomic(path, text):
+    p = Path(path)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+
 if cmd == "lead-review":
-    log_call()
-    n = bump("lead_review")
-    sf = argv[argv.index("--status-file") + 1] if "--status-file" in argv else None
-    sleep_s = S.get("review_sleep", 0)
-    if sleep_s:
-        time.sleep(sleep_s)
-    if S.get("review_marker"):
-        Path(S["review_marker"]).write_text("alive", encoding="utf-8")
-    orig_head = S["head"]
-    if S.get("review_move_head_to"):
-        S["head"] = S["review_move_head_to"]
-        st_path.write_text(json.dumps(S), encoding="utf-8")
-    act = S.get("review_action", "accept")
-    rep = S.get("review_report", "")
-    if act == "accept":
-        S.setdefault("reviews", []).append({
-            "key": S.get("review_key", "rev-1"),
-            "kind": "packet",
-            "repository": S.get("repo", "park-kyungchan/lifecycle-platform"),
-            "head": orig_head,
-            "status": "closed",
-            "verdict": "accept",
-            "report": rep,
-            "closed_at": "2026-12-26T16:01:00Z",
-        })
-        st_path.write_text(json.dumps(S), encoding="utf-8")
-        if sf:
-            Path(sf).write_text(json.dumps({"verdict": "accept"}), encoding="utf-8")
-        sys.exit(0)
-    if act == "repair":
-        S.setdefault("reviews", []).append({
-            "key": S.get("review_key", "rev-1"),
-            "kind": "packet",
-            "repository": S.get("repo", "park-kyungchan/lifecycle-platform"),
-            "head": S["head"],
-            "status": "closed",
-            "verdict": "repair",
-            "report": rep,
-            "closed_at": "2026-12-26T16:01:00Z",
-        })
-        st_path.write_text(json.dumps(S), encoding="utf-8")
-        if S.get("review_stderr"):
-            print(S["review_stderr"], file=sys.stderr, end="" if S["review_stderr"].endswith("\n") else "\n")
-        if sf:
-            Path(sf).write_text(json.dumps({"verdict": "repair"}), encoding="utf-8")
-        sys.exit(1)
-    if act == "fail":
-        code = S.get("review_code", "no_room")
-        detail = S.get("review_detail", "quota exhausted")
-        if sf:
-            Path(sf).write_text(json.dumps({"detail": detail[:300]} if code == "" else {"code": code, "detail": detail[:300]}), encoding="utf-8")
-        print(detail if code == "" else f"{code}: {detail}", file=sys.stderr)
+    done_path = S.get("review_done")
+    try:
+        log_call()
+        n = bump("lead_review")
+        if S.get("review_pid"):
+            write_atomic(S["review_pid"], str(os.getpid()))
+        sf = argv[argv.index("--status-file") + 1] if "--status-file" in argv else None
+        rel_path = S.get("review_release")
+        if rel_path:
+            rel = Path(rel_path)
+            end = time.monotonic() + 20.0
+            while not rel.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+        else:
+            sleep_s = S.get("review_sleep", 0)
+            if sleep_s:
+                time.sleep(sleep_s)
+        if S.get("review_marker"):
+            Path(S["review_marker"]).write_text("alive", encoding="utf-8")
+        orig_head = S["head"]
+        if S.get("review_move_head_to"):
+            S["head"] = S["review_move_head_to"]
+            st_path.write_text(json.dumps(S), encoding="utf-8")
+        act = S.get("review_action", "accept")
+        rep = S.get("review_report", "")
+        if act == "accept":
+            S.setdefault("reviews", []).append({
+                "key": S.get("review_key", "rev-1"),
+                "kind": "packet",
+                "repository": S.get("repo", "park-kyungchan/lifecycle-platform"),
+                "head": orig_head,
+                "status": "closed",
+                "verdict": "accept",
+                "report": rep,
+                "closed_at": "2026-12-26T16:01:00Z",
+            })
+            st_path.write_text(json.dumps(S), encoding="utf-8")
+            if sf:
+                Path(sf).write_text(json.dumps({"verdict": "accept"}), encoding="utf-8")
+            sys.exit(0)
+        if act == "repair":
+            S.setdefault("reviews", []).append({
+                "key": S.get("review_key", "rev-1"),
+                "kind": "packet",
+                "repository": S.get("repo", "park-kyungchan/lifecycle-platform"),
+                "head": S["head"],
+                "status": "closed",
+                "verdict": "repair",
+                "report": rep,
+                "closed_at": "2026-12-26T16:01:00Z",
+            })
+            st_path.write_text(json.dumps(S), encoding="utf-8")
+            if S.get("review_stderr"):
+                print(S["review_stderr"], file=sys.stderr, end="" if S["review_stderr"].endswith("\n") else "\n")
+            if sf:
+                Path(sf).write_text(json.dumps({"verdict": "repair"}), encoding="utf-8")
+            sys.exit(1)
+        if act == "fail":
+            code = S.get("review_code", "no_room")
+            detail = S.get("review_detail", "quota exhausted")
+            if sf:
+                Path(sf).write_text(json.dumps({"detail": detail[:300]} if code == "" else {"code": code, "detail": detail[:300]}), encoding="utf-8")
+            print(detail if code == "" else f"{code}: {detail}", file=sys.stderr)
+            sys.exit(2)
         sys.exit(2)
-    sys.exit(2)
+    finally:
+        if done_path:
+            write_atomic(done_path, "done")
 """
 
 
@@ -311,6 +331,39 @@ class RoadTest(unittest.TestCase):
 
     def _record_path(self, repo=OWNER_REPO, pr=42, head=HEAD):
         return self.dir / f"road-{repo.split('/')[-1]}-{pr}-{head[:8]}.json"
+
+    @staticmethod
+    def _pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        try:
+            stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            rp = stat_txt.rfind(")")
+            if rp != -1 and stat_txt[rp + 2 : rp + 3] == "Z":
+                return False
+        except OSError:
+            return False
+        return True
+
+    def _wait_fake_done(self, done, pid_file, timeout=25.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not done.exists():
+            time.sleep(0.02)
+        if not done.exists():
+            return False
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                return False
+            while time.monotonic() < deadline and self._pid_alive(pid):
+                time.sleep(0.02)
+            return not self._pid_alive(pid)
+        return True
 
     # spec: specs/ap/road.md#R1
     # spec: specs/ap/road.md#R2
@@ -602,7 +655,12 @@ class RoadTest(unittest.TestCase):
     # spec: specs/ap/road.md#R12
     def test_18_sigterm_writes_record_without_killing_review(self):
         marker = self.dir / "review_alive"
-        self.cfg["review_sleep"] = 1.5
+        release = self.dir / "review_release"
+        done = self.dir / "review_done"
+        pid_file = self.dir / "review_pid"
+        self.cfg["review_release"] = str(release)
+        self.cfg["review_done"] = str(done)
+        self.cfg["review_pid"] = str(pid_file)
         self.cfg["review_marker"] = str(marker)
         self._save()
         env = {
@@ -620,19 +678,27 @@ class RoadTest(unittest.TestCase):
              "--session", "sess-1", "--agent", "lead-1", "--dir", str(self.dir)],
             cwd=self.dir, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not self._calls("lead-review"):
-            time.sleep(0.05)
-        self.assertTrue(self._calls("lead-review"), "lead-review did not start")
-        proc.send_signal(signal.SIGTERM)
-        out_s, _ = proc.communicate(timeout=5)
-        self.assertTrue(self._record_path().exists())
-        out = json.loads(out_s)
-        self.assertEqual(out["code"], "interrupted")
-        # Wait for detached/surviving fake lead-review to finish writing marker.
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline and not marker.exists():
-            time.sleep(0.05)
+        finished = False
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not (self._calls("lead-review") and pid_file.exists()):
+                time.sleep(0.05)
+            self.assertTrue(self._calls("lead-review"), "lead-review did not start")
+            self.assertTrue(pid_file.exists(), "lead-review did not record pid")
+            proc.send_signal(signal.SIGTERM)
+            out_s, _ = proc.communicate(timeout=5)
+            self.assertTrue(self._record_path().exists())
+            out = json.loads(out_s)
+            self.assertEqual(out["code"], "interrupted")
+            self.assertFalse(marker.exists(), "lead-review exited before release")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+            release.write_text("go", encoding="utf-8")
+            if self._calls("lead-review") or pid_file.exists():
+                finished = self._wait_fake_done(done, pid_file)
+        self.assertTrue(finished, "running lead-review did not finish")
         self.assertTrue(marker.exists(), "running lead-review should not have been killed")
 
     # spec: specs/ap/road.md#R7
@@ -742,10 +808,27 @@ class RoadTest(unittest.TestCase):
     # spec: specs/ap/road.md#R4
     # spec: specs/ap/road.md#R10
     def test_23_review_timeout_exit_3_no_refusal(self):
-        self.cfg["review_sleep"] = 1.0
+        release = self.dir / "review_release"
+        done = self.dir / "review_done"
+        pid_file = self.dir / "review_pid"
+        self.cfg["review_release"] = str(release)
+        self.cfg["review_done"] = str(done)
+        self.cfg["review_pid"] = str(pid_file)
         self.cfg["review_action"] = "accept"
         self._save()
-        p1, o1 = self._run(extra=("--timeout", "0.3"))
+        o1 = None
+        finished = False
+        try:
+            p1, o1 = self._run(extra=("--timeout", "2"))
+        finally:
+            release.write_text("go", encoding="utf-8")
+            if self._calls("lead-review") or pid_file.exists() or (
+                isinstance(o1, dict)
+                and o1.get("at_step") == "review"
+                and o1.get("why", "").startswith("lead-review exceeded")
+            ):
+                finished = self._wait_fake_done(done, pid_file)
+        self.assertTrue(finished, "first fake lead-review did not finish")
         self.assertEqual(p1.returncode, 3, p1.stdout)
         self.assertEqual((o1["end"], o1["at_step"], o1["code"]), ("stopped", "review", "timeout"))
         rec = json.loads(self._record_path().read_text(encoding="utf-8"))
@@ -753,7 +836,8 @@ class RoadTest(unittest.TestCase):
 
         # Second call without --retry does not replay refusal and tries review again.
         self.cfg = json.loads(self.state.read_text(encoding="utf-8"))
-        self.cfg["review_sleep"] = 0
+        for k in ("review_release", "review_done", "review_pid"):
+            self.cfg.pop(k, None)
         self.cfg["reviews"] = []
         self.cfg["merge_seq"] = [
             [],
