@@ -537,7 +537,7 @@ pub(crate) fn read_plan_with_limit(
     let mut oversized_excluded = 0;
     let mut oldest: Option<u64> = None;
     let mut stale_sources = BTreeSet::new();
-    let condition = search::candidate_condition(plan.filter, &used)
+    let condition = search::candidate_condition(plan.filter, &used, false)
         .map(|c| CandidateCondition { fit: true, ..c });
     let scopes = search::read_scopes(principal, plan.object_type);
     let mut after = None;

@@ -28,7 +28,7 @@ For example, the synthetic `render-board.json` test fixture declares:
 - R6: Retracted objects are omitted; stale values have ` (stale)` appended.
 - R7: Unresolved knowledge states appear as `(missing)`, `(null)`, `(blank)`, `(unknown)`, `(not_performed)`.
 - R8: Cells escape pipes, line breaks and HTML comment delimiters.
-- R9: Rendering uses search admission and a 10,000-candidate whole-render bound, with no hidden-object totals.
+- R9: Rendering uses search admission, search candidate narrowing (`read-sql.md` R6, with no null rule), and a 10,000-candidate whole-render bound, with no hidden-object totals.
 
 Three forms (use `--store` with a test store; omitting it selects the host store):
 
