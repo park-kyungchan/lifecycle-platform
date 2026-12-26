@@ -6857,3 +6857,525 @@ fn lineage_open_and_closed_runs_without_intent_are_joined_not_doubled() {
     assert_eq!(nostage["status"], "running");
     assert_eq!(days(&nostage), [("2026-11-18".to_owned(), 1)]);
 }
+
+// Dead records and orphan run objects (`specs/ap/run.md` R25, `specs/ap/measure.md` R8).
+// Separate from `Fake` so other tests stay strict on `systemctl` and `close_run`.
+struct DeadFake {
+    inner: Fake,
+    ids: [Option<String>; 3], // boot_id, machine_id, pid_ns
+    procs: BTreeMap<u64, Result<Option<(char, u64)>, std::io::ErrorKind>>,
+    units: BTreeMap<String, Option<String>>,
+    pauses: Vec<Duration>,
+    on_pause: Option<Box<dyn FnMut()>>,
+    closes: Vec<Value>,
+    refuse: bool,
+}
+impl DeadFake {
+    fn new(dir: &Scratch) -> Self {
+        let ids = [Some("b1".into()), Some("m1".into()), Some("p1".into())];
+        Self {
+            inner: Fake::new(dir),
+            ids,
+            procs: BTreeMap::new(),
+            units: BTreeMap::new(),
+            pauses: vec![],
+            on_pause: None,
+            closes: vec![],
+            refuse: false,
+        }
+    }
+    fn run(&mut self, bed: &Bed) -> (Value, u8) {
+        measure::run(self, &bed.args("2026-11-18")).unwrap()
+    }
+}
+impl System for DeadFake {
+    fn call(&mut self, prog: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        if prog == "systemctl" {
+            return match self.units.get(&args[1]).expect("unexpected systemctl") {
+                Some(st) => Ok(Reply {
+                    success: true,
+                    exit: None,
+                    stdout: st.as_bytes().into(),
+                    bytes: vec![],
+                }),
+                None => Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "systemctl".into(),
+                    detail: Value::Null,
+                }),
+            };
+        }
+        if prog == "ont" && args[0] == "action" && input["action_type"] == "close_run" {
+            assert_eq!(
+                (&input["agent"], &input["role"]),
+                (&json!("ap-run"), &json!("dispatch"))
+            );
+            let p = input["parameters"].clone();
+            self.closes.push(p.clone());
+            if self.refuse {
+                return reply(&json!({"status":"refused","code":"invalid_state"}));
+            }
+            let key = p["run"]["native_key"].as_str().unwrap().to_owned();
+            let obj = self.inner.objects.get_mut(&("run".into(), key)).unwrap();
+            obj["status"] = json!("closed");
+            for (k, v) in p.as_object().unwrap().iter().filter(|(k, _)| *k != "run") {
+                obj[k] = v.clone();
+            }
+            return self.inner.ok(json!({"outcome":"applied","edits":[]}));
+        }
+        self.inner.call(prog, args, input, ms)
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.inner.environment()
+    }
+    fn wall(&self) -> SystemTime {
+        self.inner.wall()
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.inner.policy_file()
+    }
+    fn boot_id(&self) -> Option<String> {
+        self.ids[0].clone()
+    }
+    fn machine_id(&self) -> Option<String> {
+        self.ids[1].clone()
+    }
+    fn pid_ns(&self) -> Option<String> {
+        self.ids[2].clone()
+    }
+    fn proc_stat(&self, pid: u64) -> std::io::Result<Option<(char, u64)>> {
+        match self.procs.get(&pid) {
+            Some(Ok(v)) => Ok(*v),
+            Some(Err(k)) => Err(std::io::Error::from(*k)),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    }
+    fn pause(&mut self, d: Duration) {
+        self.pauses.push(d);
+        if let Some(mut cb) = self.on_pause.take() {
+            cb();
+        }
+    }
+}
+fn drv(pid: u64, ticks: u64, b: &str, m: &str, ns: &str) -> Value {
+    json!({"pid":pid,"start_ticks":ticks,"boot_id":b,"machine_id":m,"pid_ns":ns})
+}
+fn set_age(p: &Path, wall: u64, age: u64) {
+    let t = UNIX_EPOCH + Duration::from_secs(wall - age);
+    std::fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+fn uid_s(n: u32) -> String {
+    format!("ap-run-00000000-0000-0000-0000-{n:012x}.scope")
+}
+fn wrec(bed: &Bed, n: &str, mut v: Value, age: u64, wall: u64) -> PathBuf {
+    let p = bed.dir.at(&format!("work/t/{n}.run.json"));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    v.as_object_mut()
+        .unwrap()
+        .entry("cwd")
+        .or_insert(json!(bed.dir.path("x")));
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    set_age(&p, wall, age);
+    p
+}
+fn rj(p: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+#[test]
+fn dead_records_table_of_gone_and_dead() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    let procs = [
+        (10, Ok(Some(('S', 100)))),
+        (11, Ok(Some(('S', 200)))),
+        (12, Ok(Some(('Z', 300)))),
+        (13, Ok(Some(('X', 400)))),
+        (14, Err(std::io::ErrorKind::PermissionDenied)),
+    ];
+    f.procs.extend(procs);
+    let d0 = drv(99, 1, "b1", "m1", "p1");
+    let mut ps = vec![];
+    // (name, driver, unit_state: Some(Some(s)) | Some(None=fail) | None=null, age, expect_killed)
+    let mut add = |n: &str, d: Option<Value>, u: Option<Option<&str>>, age: u64, ex: bool| {
+        let un = match u {
+            None => Value::Null,
+            Some(st) => {
+                let id = uid_s(ps.len() as u32 + 1);
+                f.units.insert(id.clone(), st.map(|s| format!("{s}\n")));
+                json!(id)
+            }
+        };
+        let st = if n == "ok" { "ok" } else { "running" };
+        let mut r = json!({"state":st,"unit":un,"start":"2026-11-19T10:00:00Z"});
+        if let Some(d) = d {
+            r["driver"] = d;
+        }
+        ps.push((n.to_owned(), wrec(&bed, n, r, age, wall), ex));
+    };
+    let inact = Some(Some("inactive"));
+    add(
+        "living",
+        Some(drv(10, 100, "b1", "m1", "p1")),
+        inact,
+        120,
+        false,
+    );
+    add(
+        "reused",
+        Some(drv(11, 100, "b1", "m1", "p1")),
+        inact,
+        120,
+        true,
+    );
+    add(
+        "boot",
+        Some(drv(10, 100, "b0", "m1", "p1")),
+        inact,
+        120,
+        true,
+    );
+    add("z", Some(drv(12, 300, "b1", "m1", "p1")), inact, 120, true);
+    add("x", Some(drv(13, 400, "b1", "m1", "p1")), inact, 120, true);
+    add(
+        "mach",
+        Some(drv(99, 1, "b0", "m2", "p1")),
+        inact,
+        90_000,
+        false,
+    );
+    add(
+        "ns",
+        Some(drv(99, 1, "b0", "m1", "p2")),
+        inact,
+        90_000,
+        false,
+    );
+    add(
+        "perr",
+        Some(drv(14, 1, "b1", "m1", "p1")),
+        inact,
+        120,
+        false,
+    );
+    for s in [
+        "active",
+        "activating",
+        "deactivating",
+        "reloading",
+        "refreshing",
+        "",
+    ] {
+        add(
+            &format!("u_{s}"),
+            Some(d0.clone()),
+            Some(Some(s)),
+            120,
+            false,
+        );
+    }
+    add("ufail", Some(d0.clone()), Some(None), 120, false);
+    add("unull", Some(d0.clone()), None, 120, true);
+    add("a59", Some(d0.clone()), None, 59, false);
+    add("a61", Some(d0.clone()), None, 61, true);
+    add("n23", None, inact, 23 * 3600, false);
+    add("n25", None, inact, 25 * 3600, true);
+    add("nnull", None, None, 25 * 3600, false);
+    add("ok", Some(d0.clone()), None, 120, false);
+    let s61 = bed.dir.at("work/t/a61.stream.jsonl");
+    std::fs::write(&s61, b"{}\n").unwrap();
+    set_age(&s61, wall, 30);
+    let (line, status) = f.run(&bed);
+    assert_eq!(
+        (status, f.pauses),
+        (0, vec![Duration::from_secs(10)]),
+        "{line}"
+    );
+    let closed = ps.iter().filter(|(_, _, ex)| *ex).count();
+    for (n, p, ex) in &ps {
+        let r = rj(p);
+        let want = if *ex {
+            "killed"
+        } else if n == "ok" {
+            "ok"
+        } else {
+            "running"
+        };
+        assert_eq!(r["state"], want, "{n}: {r}");
+        if *ex {
+            assert_eq!(r["cause"], json!({"code":"driver_gone","at":"ours"}), "{n}");
+            assert_eq!(
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "{n}"
+            );
+        }
+    }
+    assert_eq!(
+        rj(&bed.dir.at("work/t/a61.run.json"))["end"],
+        ap::watch::utc(wall - 30)
+    );
+    assert_eq!(line["records"], json!({"closed":closed,"left":21 - closed}));
+    for i in 0..3 {
+        let b2 = Bed::new();
+        let mut f2 = DeadFake::new(&b2.dir);
+        f2.ids[i] = None;
+        let p = wrec(
+            &b2,
+            "m",
+            json!({"state":"running","unit":null,"driver":d0}),
+            120,
+            f2.inner.wall,
+        );
+        assert_eq!(
+            (f2.run(&b2).1, rj(&p)["state"].as_str()),
+            (0, Some("running")),
+            "{i}"
+        );
+    }
+}
+
+#[test]
+fn dead_objects_table_and_cap() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    f.procs.insert(10, Ok(Some(('S', 100))));
+    let (gd, ld) = (drv(99, 1, "b1", "m1", "p1"), drv(10, 100, "b1", "m1", "p1"));
+    let put = |f: &mut DeadFake, k: &str, p: &Path| {
+        f.inner.put("run", k, json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":p.to_str().unwrap()}));
+    };
+    for (k, v) in [
+        (
+            "r-first",
+            json!({"state":"killed","run_object":{"key":"r-first"},"driver":gd,"session":"s1","start":"2026-11-19T10:00:00Z","end":"2026-11-19T10:01:00Z"}),
+        ),
+        (
+            "r-null",
+            json!({"state":"killed","run_object":{"key":null},"driver":gd}),
+        ),
+        (
+            "r-other",
+            json!({"state":"killed","run_object":{"key":"else"},"driver":gd}),
+        ),
+        (
+            "r-ok",
+            json!({"state":"ok","run_object":{"key":"r-ok","close":"process_failed"},"driver":gd}),
+        ),
+        (
+            "r-live",
+            json!({"state":"ok","run_object":{"key":"r-live"},"driver":ld}),
+        ),
+    ] {
+        put(&mut f, k, &wrec(&bed, k, v, 120, wall));
+    }
+    for (k, b, a) in [
+        ("r-e23", &b""[..], 23 * 3600),
+        ("r-e25", &b""[..], 25 * 3600),
+        ("r-bad", &b"[1]"[..], 25 * 3600),
+    ] {
+        let p = bed.dir.at(&format!("work/t/{k}.run.json"));
+        std::fs::write(&p, b).unwrap();
+        set_age(&p, wall, a);
+        put(&mut f, k, &p);
+    }
+    f.refuse = true;
+    let (l1, s1) = f.run(&bed);
+    assert_eq!((s1, &l1["failed"]["close_run"]), (3, &json!(5)), "{l1}");
+    f.refuse = false;
+    f.closes.clear();
+    let (l2, s2) = f.run(&bed);
+    assert_eq!((s2, f.closes.len()), (0, 5), "{l2}");
+    for (k, pr, ex) in [
+        ("r-first", "state", "killed"),
+        ("r-null", "status", "closed"),
+        ("r-other", "status", "running"),
+        ("r-ok", "state", "ok"),
+        ("r-live", "status", "running"),
+        ("r-e23", "status", "running"),
+        ("r-e25", "state", "failed"),
+        ("r-bad", "state", "failed"),
+    ] {
+        assert_eq!(f.inner.objects[&("run".into(), k.into())][pr], ex, "{k}");
+    }
+    f.closes.clear();
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 0));
+    let bc = Bed::new();
+    let mut fc = DeadFake::new(&bc.dir);
+    let cw = fc.inner.wall;
+    for i in 0..55 {
+        let k = format!("r-cap-{i:02}");
+        put(
+            &mut fc,
+            &k,
+            &wrec(
+                &bc,
+                &k,
+                json!({"state":"killed","run_object":{"key":k},"driver":gd}),
+                120,
+                cw,
+            ),
+        );
+    }
+    assert_eq!((fc.run(&bc).1, fc.closes.len()), (0, 50));
+}
+
+#[test]
+fn dead_records_pause_races_leave_ok_and_keep_patch() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    let d = drv(99, 1, "b1", "m1", "p1");
+    let base = json!({"state":"running","unit":null,"driver":d});
+    let (p_ok, p_pat) = (
+        wrec(&bed, "r_ok", base.clone(), 120, wall),
+        wrec(&bed, "r_pat", base, 120, wall),
+    );
+    let ok_b = serde_json::to_vec(&json!({"state":"ok","keep":1})).unwrap();
+    let pat_b = serde_json::to_vec(
+        &json!({"state":"running","unit":null,"driver":d,"patch":{"sha256":"a"}}),
+    )
+    .unwrap();
+    let (p1, p2, b1, b2) = (p_ok.clone(), p_pat.clone(), ok_b.clone(), pat_b.clone());
+    f.on_pause = Some(Box::new(move || {
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+    }));
+    let (line, st) = f.run(&bed);
+    assert_eq!((st, &line["records"]), (0, &json!({"closed":0,"left":2})));
+    assert_eq!(
+        (
+            std::fs::read(&p_ok).unwrap(),
+            std::fs::read(&p_pat).unwrap()
+        ),
+        (ok_b, pat_b)
+    );
+}
+
+#[test]
+fn dead_pc_record_closes_at_once_leaving_patch_and_debt() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let u = uid_s(77);
+    f.units.insert(u.clone(), Some("inactive\n".into()));
+    let rp = wrec(
+        &bed,
+        "pc",
+        json!({"host":"pc","state":"running","unit":u,"patch":null,"driver":drv(99,1,"b1","m1","p1")}),
+        120,
+        f.inner.wall,
+    );
+    let (pp, dp) = (
+        bed.dir.at("work/t/pc.patch"),
+        bed.dir.at("pc-patches/n1.json"),
+    );
+    std::fs::create_dir_all(dp.parent().unwrap()).unwrap();
+    let (pb, db) = (b"diff --git a/x b/x\n", format!("{{\"unit\":\"{u}\"}}"));
+    std::fs::write(&pp, pb).unwrap();
+    std::fs::write(&dp, &db).unwrap();
+    let (line, st) = f.run(&bed);
+    assert_eq!((st, &line["records"]), (0, &json!({"closed":1,"left":0})));
+    let r = rj(&rp);
+    assert_eq!(
+        (&r["state"], &r["cause"]),
+        (&json!("killed"), &json!({"code":"driver_gone","at":"ours"}))
+    );
+    assert_eq!(
+        (
+            std::fs::read(&pp).unwrap().as_slice(),
+            std::fs::read_to_string(&dp).unwrap()
+        ),
+        (pb.as_slice(), db)
+    );
+}
+
+#[test]
+fn dead_driverless_refused_close_retries_next_pass() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let u = uid_s(88);
+    f.units.insert(u.clone(), Some("inactive\n".into()));
+    let p = wrec(
+        &bed,
+        "dless",
+        json!({"state":"running","unit":u,"run_object":{"key":"r-dless"}}),
+        25 * 3600,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-dless", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-18T10:00:00Z","record":p.to_str().unwrap()}));
+    f.refuse = true;
+    let (l1, s1) = f.run(&bed);
+    assert_eq!(
+        (s1, &l1["records"]["closed"], &l1["failed"]["close_run"]),
+        (3, &json!(1), &json!(1))
+    );
+    assert_eq!(rj(&p)["cause"]["code"], "driver_gone");
+    f.refuse = false;
+    f.closes.clear();
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 1));
+    let obj = &f.inner.objects[&("run".into(), "r-dless".into())];
+    assert_eq!(
+        (&obj["status"], &obj["state"]),
+        (&json!("closed"), &json!("killed"))
+    );
+}
+
+#[test]
+fn dead_request_search_failure_precedes_closes() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    agy_policy(&bed, &mut f.inner);
+    f.inner
+        .fail
+        .push(("request", false, ap::store::BULK_PAGE, "boom"));
+    let d = drv(99, 1, "b1", "m1", "p1");
+    let rp = wrec(
+        &bed,
+        "rec",
+        json!({"state":"running","unit":null,"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    let op = wrec(
+        &bed,
+        "obj",
+        json!({"state":"killed","run_object":{"key":"r-obj"},"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-obj", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":op.to_str().unwrap()}));
+    assert!(measure::run(&mut f, &bed.args("2026-11-18")).is_err());
+    assert_eq!(
+        (rj(&rp)["state"].as_str(), f.closes.len()),
+        (Some("running"), 0)
+    );
+}
+
+#[test]
+fn dead_objects_skip_academy_unless_included() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let d = drv(99, 1, "b1", "m1", "p1");
+    for (k, sub) in [("r-edu", "edu-math/a"), ("r-acad", "academy-ops/b")] {
+        let p = wrec(
+            &bed,
+            sub,
+            json!({"state":"killed","run_object":{"key":k},"driver":d}),
+            120,
+            f.inner.wall,
+        );
+        f.inner.put("run", k, json!({"role":"lesson","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":p.to_str().unwrap()}));
+    }
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 0));
+    f.inner
+        .env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 2));
+}
