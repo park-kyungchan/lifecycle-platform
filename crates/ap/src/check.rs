@@ -3343,6 +3343,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
 }
 
 const STAGE_LOCK: &str = "lock";
+const STAGE_LOCKED_SWEEP_AGE: Duration = Duration::from_secs(15 * 60);
 const STAGE_SWEEP_AGE: Duration = Duration::from_secs(6 * 3600);
 const STAGE_UNLOCKED_SWEEP_AGE: Duration = Duration::from_secs(25 * 3600);
 const STAGE_SWEEP_LIMIT: usize = 50;
@@ -3450,8 +3451,9 @@ fn try_lock_existing_stage(path: &Path) -> Option<Option<File>> {
 }
 
 /// Removes left `ap-check.<uuid>`, `ap-check.<pid>.<n>`, and `ap-stage.<uuid>` staging
-/// directories older than 6 hours (25 hours for `ap-stage.<uuid>` without a `lock` file), owned by
-/// the effective user, not links, and unlocked or without a `lock` file (R51).
+/// directories owned by the effective user and not links: older than 15 minutes when `lock`
+/// exists and can be flocked, else without a `lock` file older than 6 hours (25 hours for
+/// `ap-stage.<uuid>`) (R51).
 pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(temp) else {
@@ -3483,13 +3485,17 @@ pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         let Ok(age) = now.duration_since(modified) else {
             continue;
         };
-        if age <= STAGE_SWEEP_AGE {
+        if age <= STAGE_LOCKED_SWEEP_AGE {
             continue;
         }
         let Some(lock) = try_lock_existing_stage(&path) else {
             continue;
         };
-        if kind == StageKind::Run && lock.is_none() && age <= STAGE_UNLOCKED_SWEEP_AGE {
+        let unlocked_age = match kind {
+            StageKind::Check => STAGE_SWEEP_AGE,
+            StageKind::Run => STAGE_UNLOCKED_SWEEP_AGE,
+        };
+        if lock.is_none() && age <= unlocked_age {
             continue;
         }
         let _lock = lock;
@@ -3662,6 +3668,7 @@ pub(crate) fn payload(
     if !tar(words) {
         return Err("tar");
     }
+    let _ = fs::remove_dir_all(&parts);
     Ok(out)
 }
 
@@ -9989,6 +9996,210 @@ exec /usr/bin/git "$@"
 
         drop(held);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_sweep_uses_15_minute_age_for_free_locks() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-sweep-15m-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let m5 = SystemTime::now() - Duration::from_secs(5 * 60);
+        let m16 = SystemTime::now() - Duration::from_secs(16 * 60);
+        let h26 = SystemTime::now() - Duration::from_secs(26 * 3600);
+        let set_mtime = |path: &Path, at: SystemTime| {
+            File::open(path).unwrap().set_modified(at).unwrap();
+        };
+
+        let mut held_files = Vec::new();
+        let mut make = |name: &str, with_lock: bool, hold: bool, at: SystemTime| {
+            let p = dir.join(name);
+            fs::create_dir(&p).unwrap();
+            if with_lock {
+                let f = File::create(p.join(STAGE_LOCK)).unwrap();
+                if hold {
+                    flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    held_files.push(f);
+                }
+            }
+            set_mtime(&p, at);
+            p
+        };
+
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        // Free lock, 16m: swept for both kinds.
+        gone.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000001",
+            true,
+            false,
+            m16,
+        ));
+        gone.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000002",
+            true,
+            false,
+            m16,
+        ));
+        // Free lock, 5m: stays for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000003",
+            true,
+            false,
+            m5,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000004",
+            true,
+            false,
+            m5,
+        ));
+        // Held lock, 16m and 26h: stays at any age for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000005",
+            true,
+            true,
+            m16,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000006",
+            true,
+            true,
+            m16,
+        ));
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000007",
+            true,
+            true,
+            h26,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000008",
+            true,
+            true,
+            h26,
+        ));
+        // No lock file, 16m: stays for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000009",
+            false,
+            false,
+            m16,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-00000000000a",
+            false,
+            false,
+            m16,
+        ));
+
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Io for Capture {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+        let ctx = Ctx::of(Arc::new(vec![]), Arc::new(Capture(err_buf.clone())));
+        sweep_left_stages(&ctx, &dir);
+
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 2 left staging directories\n");
+        for p in &gone {
+            assert!(!p.exists(), "should be swept: {}", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "should stay: {}", p.display());
+        }
+
+        drop(held_files);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_payload_removes_parts_after_tar() {
+        let base = std::env::temp_dir().join(format!(
+            "ap-check-payload-parts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let head = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let tree = Tree {
+            dir: repo.to_str().unwrap().to_owned(),
+            head,
+            repository: "example/repo".to_owned(),
+            dirty: false,
+            worktree_tree: None,
+        };
+        let stage = create_locked_stage(base.join("stage")).unwrap();
+        let ctx = Ctx::own();
+        let out = payload(&ctx, &tree, None, &stage.0).expect("payload succeeds");
+        assert_eq!(out, stage.0.join("payload.tar"));
+        assert!(out.is_file(), "payload.tar must exist");
+        assert!(!stage.0.join("p").exists(), "parts dir p/ must be removed");
+
+        let listing = String::from_utf8(
+            Command::new("tar")
+                .arg("-tf")
+                .arg(&out)
+                .output()
+                .expect("tar -tf")
+                .stdout,
+        )
+        .unwrap();
+        let members: Vec<&str> = listing.lines().collect();
+        for name in [
+            "head",
+            "index-info",
+            "exclude",
+            "global-excludes",
+            "tree.tar",
+            "head.bundle",
+        ] {
+            assert!(members.contains(&name), "missing {name} in {members:?}");
+        }
+
+        drop(stage);
+        let _ = fs::remove_dir_all(&base);
     }
 
     // spec: specs/ap/check.md#R4
