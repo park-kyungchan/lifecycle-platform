@@ -47,20 +47,20 @@ const PAGE: usize = 256;
 /// The get request of the SQL core: `GetRequest` and `history`, `select`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SqlGetRequest {
+pub(crate) struct SqlGetRequest {
     #[serde(default)]
-    op: Option<String>,
-    id: Id,
+    pub(crate) op: Option<String>,
+    pub(crate) id: Id,
     #[serde(default)]
-    history: Option<u64>,
+    pub(crate) history: Option<u64>,
     #[serde(default)]
-    select: Option<Vec<String>>,
+    pub(crate) select: Option<Vec<String>>,
     /// The export projection (R44).
     #[serde(default)]
-    export: bool,
+    pub(crate) export: bool,
 }
 impl SqlGetRequest {
-    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
         let req: Self = crate::cli::parse_request(bytes)?;
         if req.op.as_deref().is_some_and(|op| op != "get") {
             return Err(Refusal::input(
@@ -71,29 +71,56 @@ impl SqlGetRequest {
         }
         Ok(req)
     }
+    /// Parse and validate `history`, `export` and `select` bounds before opening a store.
+    pub(crate) fn parse_checked(bytes: &[u8]) -> Result<(Self, u64), Failure> {
+        let req = Self::parse(bytes)?;
+        let history = match req.history {
+            None => MAX_HISTORY,
+            Some(n) if n > MAX_HISTORY => {
+                return Err(limit_too_large("/history", "integer from 0 to 100"));
+            }
+            Some(n) => n,
+        };
+        // R44: an export answers the head observation only.
+        let history = if req.export {
+            if history > 1 && req.history.is_some() {
+                return Err(Refusal::input(
+                    "history_forbidden_in_export",
+                    "/history",
+                    "an export answers the head only: history 0 or 1, or no history",
+                )
+                .into());
+            }
+            1
+        } else {
+            history
+        };
+        check_select_form(req.select.as_deref())?;
+        Ok((req, history))
+    }
 }
 
 /// The search request of the SQL core: `SearchRequest`'s members and `select`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SqlSearchRequest {
+pub(crate) struct SqlSearchRequest {
     #[serde(default)]
-    op: Option<String>,
-    object_type: String,
+    pub(crate) op: Option<String>,
+    pub(crate) object_type: String,
     #[serde(rename = "where", default)]
-    filter: Option<Filter>,
+    pub(crate) filter: Option<Filter>,
     #[serde(default)]
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
     #[serde(default)]
-    continuation: Option<String>,
+    pub(crate) continuation: Option<String>,
     #[serde(default)]
-    select: Option<Vec<String>>,
+    pub(crate) select: Option<Vec<String>>,
     /// The export projection (R44).
     #[serde(default)]
-    export: bool,
+    pub(crate) export: bool,
 }
 impl SqlSearchRequest {
-    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
         let value: Value = crate::cli::parse_request(bytes)?;
         if value
             .get("op")
@@ -107,6 +134,19 @@ impl SqlSearchRequest {
             ));
         }
         crate::cli::parse_request(bytes)
+    }
+    /// Parse and validate `limit` and `select` bounds before opening a store.
+    pub(crate) fn parse_checked(bytes: &[u8]) -> Result<(Self, usize), Failure> {
+        let req = Self::parse(bytes)?;
+        let limit = match req.limit {
+            None => DEFAULT_LIMIT,
+            Some(n) if n > MAX_LIMIT => {
+                return Err(limit_too_large("/limit", "integer from 1 to 1000"));
+            }
+            Some(n) => n,
+        } as usize;
+        check_select_form(req.select.as_deref())?;
+        Ok((req, limit))
     }
 }
 
@@ -460,40 +500,43 @@ pub(crate) fn get_req(ctx: &Context, req: &GetRequest, dir: &Path) -> Result<Ans
 
 /// `get` (R2, R8, R9): the present core's reader over the snapshot.
 pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req = SqlGetRequest::parse(request)?;
-    let history = match req.history {
-        None => MAX_HISTORY,
-        Some(n) if n > MAX_HISTORY => {
-            return Err(limit_too_large("/history", "integer from 0 to 100"));
-        }
-        Some(n) => n,
-    };
-    // R44: an export answers the head observation only.
-    let history = if req.export {
-        if history > 1 && req.history.is_some() {
-            return Err(Refusal::input(
-                "history_forbidden_in_export",
-                "/history",
-                "an export answers the head only: history 0 or 1, or no history",
-            )
-            .into());
-        }
-        1
-    } else {
-        history
-    };
-    check_select_form(req.select.as_deref())?;
+    let (req, history) = SqlGetRequest::parse_checked(request)?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.id.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
-    let immutable = immutable_list(&store, opened.as_ref());
+    get_in(
+        ctx,
+        &req,
+        history,
+        &store,
+        opened.as_ref().map(|(s, sc)| (s, *sc)),
+        &principal,
+    )
+}
+
+/// Shared `get` over an open store, snapshot and principal (called by both
+/// `ont get` and `ont read`).
+pub(crate) fn get_in(
+    ctx: &Context,
+    req: &SqlGetRequest,
+    history: u64,
+    store: &Store,
+    opened: Option<(&SqlSnapshot, &Schema)>,
+    principal: &crate::principal::Principal,
+) -> Result<Answer, Failure> {
+    let set = store.schema_set();
+    let mut domains: BTreeSet<String> = store.immutable_domains().clone();
+    if let Some((snap, schema)) = opened
+        && snap.is_immutable()
+    {
+        domains.insert(schema.domain.clone());
+    }
+    let immutable: Vec<String> = domains.into_iter().collect();
     let source = SqlRead {
         set,
-        source: opened
-            .as_ref()
-            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        source: opened.map(|(s, schema)| (s as &dyn DomainRead, schema)),
         null_rule: false,
         window: usize::try_from(history.max(1)).unwrap_or(MAX_HISTORY_OBSERVATIONS),
     };
@@ -501,7 +544,7 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         op: req.op.clone(),
         id: req.id.clone(),
     };
-    let mut answer = crate::get::read_get(ctx, &get, &source, &principal)?;
+    let mut answer = crate::get::read_get(ctx, &get, &source, principal)?;
     if let Some(names) = req.select.as_deref() {
         let declared = search::declared_properties(set, &req.id.object_type, None);
         search::check_select(Some(names), &declared)?;
@@ -743,15 +786,7 @@ fn search_with_narrowing(
 /// through `all` nodes is scanned again over the candidates those leaves
 /// leave (R32), else its answer stands (R5).
 pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req = SqlSearchRequest::parse(request)?;
-    let limit = match req.limit {
-        None => DEFAULT_LIMIT,
-        Some(n) if n > MAX_LIMIT => {
-            return Err(limit_too_large("/limit", "integer from 1 to 1000"));
-        }
-        Some(n) => n,
-    } as usize;
-    check_select_form(req.select.as_deref())?;
+    let (req, limit) = SqlSearchRequest::parse_checked(request)?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
@@ -759,12 +794,37 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         .or_else(|| set.schema_of_interface(&req.object_type));
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
-    let immutable = immutable_list(&store, opened.as_ref());
+    search_in(
+        ctx,
+        req,
+        limit,
+        &store,
+        opened.as_ref().map(|(s, sc)| (s, *sc)),
+        &principal,
+    )
+}
+
+/// Shared `search` over an open store, snapshot and principal (called by both
+/// `ont search` and `ont read`).
+pub(crate) fn search_in(
+    ctx: &Context,
+    req: SqlSearchRequest,
+    limit: usize,
+    store: &Store,
+    opened: Option<(&SqlSnapshot, &Schema)>,
+    principal: &crate::principal::Principal,
+) -> Result<Answer, Failure> {
+    let set = store.schema_set();
+    let mut domains: BTreeSet<String> = store.immutable_domains().clone();
+    if let Some((snap, schema)) = opened
+        && snap.is_immutable()
+    {
+        domains.insert(schema.domain.clone());
+    }
+    let immutable: Vec<String> = domains.into_iter().collect();
     let source = SqlRead {
         set,
-        source: opened
-            .as_ref()
-            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        source: opened.map(|(s, schema)| (s as &dyn DomainRead, schema)),
         null_rule: true,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -791,7 +851,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit,
         set,
         &source,
-        &principal,
+        principal,
     )?;
     if export {
         let restricted = restricted_searched(set, &search.object_type);
@@ -1060,9 +1120,11 @@ struct SqlLogRequest {
     export: bool,
 }
 
-/// `log` (R17 to R22): applied rows from the `action_log` of each domain
-/// file, refused rows from `DIR/refusals.jsonl`.
-pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+/// Parse and validate a `log` request for the SQL core (shared by `ont log`
+/// and `ont read`).
+pub(crate) fn parse_log_request(
+    request: &[u8],
+) -> Result<(crate::log::LogRequest, crate::log::LogAdditions), Failure> {
     let req: SqlLogRequest = crate::cli::parse_request(request)?;
     if req.export {
         return Err(Refusal::input(
@@ -1109,6 +1171,13 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         basis: basis.unwrap_or(false),
         head_seq: head_seq.unwrap_or(false),
     };
+    Ok((log, additions))
+}
+
+/// `log` (R17 to R22): applied rows from the `action_log` of each domain
+/// file, refused rows from `DIR/refusals.jsonl`.
+pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let (log, additions) = parse_log_request(request)?;
     crate::log::read_log_sql(ctx, &log, &additions, dir, || open_read_only(dir))
 }
 
