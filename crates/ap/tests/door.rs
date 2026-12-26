@@ -3750,6 +3750,267 @@ exit 2
     assert_eq!(result.unwrap().1, 0);
 }
 
+// spec: specs/ap/check.md#R52
+// spec: specs/ap/door.md#R1
+// spec: specs/ap/door.md#R4
+#[test]
+fn r52_door_cloud_only_and_cloud_reason() {
+    if on_pc() {
+        return;
+    }
+    let setup_dual = |f: &Fake| {
+        let t = f.t.clone();
+        let ts = format!(
+            r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  if [ "$host" = "fake-pc" ]; then
+    echo ping >> "$pc/calls"
+    [ ! -e "$pc/down" ] && exit 0
+    exit 1
+  fi
+  if [ "$host" = "gce-checks" ]; then
+    echo ping >> "$cloud/calls"
+    [ -e "$cloud/running" ] && exit 0
+    exit 1
+  fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  case $dest in
+  *fake-pc) h=$pc; echo "ssh $dest" >> "$pc/calls" ;;
+  *) h=$cloud; echo "ssh $dest" >> "$cloud/calls" ;;
+  esac
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe#$h/no-ps#; s#(nproc)#(echo 12)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+            pc = f.s("pc"),
+            cloud = f.s("cloud"),
+        );
+        write(&t.join("fakes/tailscale"), &ts, 0o755);
+        write(
+            &t.join("cloud/bin/bwrap"),
+            &PC_BWRAP.replace("@PC@", &f.s("cloud")),
+            0o755,
+        );
+        write(&t.join("cloud/running"), "", 0o644);
+        write(&t.join("cloud/loadavg"), "0.20 0.20 0.20 1/100 1\n", 0o644);
+        write(
+            &t.join("cloud/meminfo"),
+            "MemTotal:       32000000 kB\nMemAvailable:   25165824 kB\n",
+            0o644,
+        );
+        fs::create_dir_all(t.join("cloud/home")).unwrap();
+        let gcloud = format!(
+            r#"#!/bin/sh
+cloud={cloud}
+case $3 in
+describe)
+  if [ -e "$cloud/running" ]; then echo '{{"status":"RUNNING"}}'; else echo '{{"status":"TERMINATED"}}'; fi
+  exit 0 ;;
+esac
+exit 2
+"#,
+            cloud = f.s("cloud"),
+        );
+        write(&t.join("fakes/gcloud"), &gcloud, 0o755);
+        let policy = json!({
+            "models": {"allowed": ["sonnet"], "never": []},
+            "accounts": {"claude": [f.s("a1")]},
+            "hosts": {
+                "pc": {"ssh": "tester@fake-pc", "work": f.s("pc/work"), "busy_load": 1.0, "slot_wait_seconds": 0},
+                "cloud": {
+                    "ssh": "apcheck@gce-checks",
+                    "work": f.s("cloud/work"),
+                    "busy_load": 1.0,
+                    "min_available_mb": 2048,
+                    "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"},
+                    "wait_seconds": 30
+                }
+            }
+        });
+        write(&t.join("policy.json"), &policy.to_string(), 0o644);
+        write(&t.join("repo/check"), GREEN, 0o755);
+        base_with(&t, &[]);
+    };
+
+    // 1. Door opened with AP_CHECK_CLOUD_ONLY=1 never probes the PC, even when the stage request's
+    //    env clears it.
+    {
+        let mut f = Fake::new().with_policy();
+        setup_dual(&f);
+        f.env.push(("AP_CHECK_CLOUD_ONLY".into(), "1".into()));
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let mut r = f.request("implementer");
+        r["env"] = json!({"AP_CHECK_CLOUD_ONLY": ""});
+        let running = f.start(r, true);
+
+        let mut req = check_request(&repo, &["sh", "-c", "echo cloud-only-ok"]);
+        req["timeout"] = json!(900);
+        let (out, err, closing) = ask(&door, &req);
+        assert_eq!(text(&out), "cloud-only-ok\n");
+        assert!(
+            text(&err).starts_with("check: on cloud ("),
+            "{}",
+            text(&err)
+        );
+        assert_eq!(closing, Some(json!({"exit": 0})));
+        assert!(!t.join("pc/calls").exists(), "PC must never be probed");
+
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["host"], "cloud", "{}", rows[0]);
+        assert_eq!(rows[0]["reason"], "cloud_only", "{}", rows[0]);
+        assert!(rows[0].get("cloud_reason").is_none(), "{}", rows[0]);
+
+        // Cloud busy under a cloud-only door: never probes PC, reason is cloud_busy, no cloud_reason.
+        write(
+            &t.join("cloud/loadavg"),
+            "13.00 13.00 13.00 1/100 1\n",
+            0o644,
+        );
+        let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo never"]);
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "check: not run (cloud_busy); no check host took it: say in your answer that this check did not run\n"
+        );
+        assert!(!t.join("pc/calls").exists(), "PC must never be probed");
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1]["host"], "not_run", "{}", rows[1]);
+        assert_eq!(rows[1]["reason"], "cloud_busy", "{}", rows[1]);
+        assert!(rows[1].get("cloud_reason").is_none(), "{}", rows[1]);
+
+        let (_, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+    }
+
+    // 2. Door opened without AP_CHECK_CLOUD_ONLY and with the variable only in the request's env
+    //    behaves as before (probes and runs on the PC; cloud is untouched).
+    {
+        let f = Fake::new().with_policy();
+        setup_dual(&f);
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let mut r = f.request("implementer");
+        r["env"] = json!({"AP_CHECK_CLOUD_ONLY": "1"});
+        f.then(&format!(
+            "AP_POLICY_FILE={policy} ap check {repo} -- sh -c 'echo via-stage' > {out} 2> {err}\n",
+            policy = f.s("policy.json"),
+            out = f.s("stage.out"),
+            err = f.s("stage.err"),
+        ));
+        let running = f.start(r, true);
+        wait_for("stage check", || t.join("bin/then.rc").exists());
+
+        let (_, err, closing) = ask(&door, &check_request(&repo, &["sh", "-c", "echo via-raw"]));
+        assert_eq!(closing, Some(json!({"exit": 0})));
+        assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
+        let (f, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        let stage_out = fs::read_to_string(t.join("stage.out")).unwrap();
+        let stage_err = fs::read_to_string(t.join("stage.err")).unwrap_or_default();
+        assert_eq!(
+            stage_out,
+            "via-stage\n",
+            "then.rc={} stage.err={stage_err:?} then.err={:?}",
+            f.text("bin/then.rc"),
+            f.text("bin/then.err"),
+        );
+        assert!(stage_err.starts_with("check: on pc ("), "{stage_err}");
+        assert!(t.join("pc/calls").exists(), "PC must be probed");
+        assert!(!t.join("cloud/calls").exists(), "cloud must not be probed");
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row["host"], "pc", "{row}");
+            assert!(row.get("cloud_reason").is_none(), "{row}");
+        }
+    }
+
+    // 3. AP_CHECK_CLOUD_ONLY=0 in the ap run process environment ends the opening of the door.
+    {
+        let mut f = Fake::new().with_policy();
+        setup_dual(&f);
+        f.env.push(("AP_CHECK_CLOUD_ONLY".into(), "0".into()));
+        let door = f.door();
+        let r = f.request("implementer");
+        let (f, result) = f.run(r);
+        let (v, status) = result.unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(v["unmet"], "launch", "{v}");
+        assert!(f.launches.is_empty(), "{:?}", f.launches);
+        assert!(fs::symlink_metadata(&door).is_err(), "no door socket");
+    }
+
+    // 4. Cloud busy through the door when the PC is asked first: answers and records cloud_reason.
+    {
+        let f = Fake::new().with_policy();
+        setup_dual(&f);
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let r = f.request("implementer");
+        let running = f.start(r, true);
+
+        // PC answers with low memory, cloud answers busy.
+        write(
+            &t.join("pc/meminfo"),
+            "MemTotal:       16000000 kB\nMemAvailable:   1048576 kB\n",
+            0o644,
+        );
+        write(
+            &t.join("cloud/loadavg"),
+            "13.00 13.00 13.00 1/100 1\n",
+            0o644,
+        );
+        let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo never"]);
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "check: cloud not used (cloud_busy)\ncheck: not run (pc_memory_low); no check host took it: say in your answer that this check did not run\n"
+        );
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["host"], "not_run", "{}", rows[0]);
+        assert_eq!(rows[0]["reason"], "pc_memory_low", "{}", rows[0]);
+        assert_eq!(rows[0]["cloud_reason"], "cloud_busy", "{}", rows[0]);
+        assert_eq!(rows[0]["reported_by"], "stage", "{}", rows[0]);
+
+        // PC unreachable, cloud answers busy.
+        write(&t.join("pc/down"), "", 0o644);
+        let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo never"]);
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        assert_eq!(
+            text(&out.stderr),
+            "check: not run (cloud_busy); no check host took it: say in your answer that this check did not run\n"
+        );
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1]["host"], "not_run", "{}", rows[1]);
+        assert_eq!(rows[1]["reason"], "cloud_busy", "{}", rows[1]);
+        assert_eq!(rows[1]["cloud_reason"], "cloud_busy", "{}", rows[1]);
+        assert_eq!(rows[1]["reported_by"], "stage", "{}", rows[1]);
+
+        let (_, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+    }
+}
+
 // spec: specs/ap/check.md#R27
 // spec: specs/ap/door.md#R4
 #[test]

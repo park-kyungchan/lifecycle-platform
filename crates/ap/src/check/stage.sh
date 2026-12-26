@@ -331,15 +331,24 @@ env_name() {
 }
 ap_check_whole() {
   [ "$#" -ge 2 ] && [ "$1" = check ] || return 1
-  case $2 in -*) return 1 ;; esac
-  shift 2
-  while [ "$#" -ge 2 ]; do
+  shift
+  if [ "$1" = --cloud-only ]; then
+    shift
+    [ "$#" -ge 1 ] || return 1
+  fi
+  case $1 in -*) return 1 ;; esac
+  shift
+  while [ "$#" -gt 0 ]; do
     case $1 in
-      --timeout | --reason) shift 2 ;;
-      *) break ;;
+      --here | --no-wait | --cloud-only) shift ;;
+      --timeout | --reason)
+        [ "$#" -ge 2 ] || return 1
+        shift 2
+        ;;
+      *) return 1 ;;
     esac
   done
-  [ "$#" -eq 0 ]
+  return 0
 }
 cargo_test_whole() {
   while [ "$#" -gt 0 ]; do

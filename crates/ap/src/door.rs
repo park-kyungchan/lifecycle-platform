@@ -249,6 +249,9 @@ struct Given {
     command: Vec<String>,
     /// The reason of `here`, or `door_refused` for a refusal.
     reason: String,
+    /// The cloud host's own reason when the PC was asked first and neither host took the call
+    /// (`specs/ap/check.md` R52).
+    cloud_reason: Option<&'static str>,
     why: Option<String>,
     used: bool,
     /// What the door's probe read for the `check` request that gave the call, for its row (R3,
@@ -354,6 +357,8 @@ struct Shared {
     cwd: Option<String>,
     /// The port's environment and policy file, read once at the opening (R1).
     vars: Arc<Vec<(String, String)>>,
+    /// Whether `AP_CHECK_CLOUD_ONLY=1` stood in `vars` when the door opened (`specs/ap/check.md` R52).
+    cloud_only: bool,
     policy: Option<PathBuf>,
     hooks: Option<PathBuf>,
     stop: AtomicBool,
@@ -598,6 +603,17 @@ fn remove_socket(path: &Path) {
 /// hooks directory.
 pub(crate) fn open(s: &impl System, stage: Stage, path: &str) -> std::io::Result<Door> {
     let vars = Arc::new(s.environment());
+    let cloud_only = check::cloud_only_env(
+        vars.iter()
+            .find(|(k, _)| k == "AP_CHECK_CLOUD_ONLY")
+            .map(|(_, v)| OsStr::new(v.as_str())),
+    )
+    .map_err(|f| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            json!({"error": {"code": f.code, "field": f.field, "detail": f.detail}}).to_string(),
+        )
+    })?;
     let policy = s.policy_file();
     let hooks = s.git_hooks();
     let listener = bind_with_mode(Path::new(path), Some(0o600), false)?;
@@ -613,6 +629,7 @@ pub(crate) fn open(s: &impl System, stage: Stage, path: &str) -> std::io::Result
         stage,
         cwd,
         vars,
+        cloud_only,
         policy,
         hooks,
         stop: AtomicBool::new(false),
@@ -1182,7 +1199,7 @@ fn check_of(
         reason,
         no_wait: false,
         here: false,
-        cloud_only: false,
+        cloud_only: shared.cloud_only,
     };
     Ok(What::Check(call, head))
 }
@@ -1331,6 +1348,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
     });
     let done = Arc::new(AtomicBool::new(false));
     let mut probe: Option<check::Probe> = None;
+    let mut cloud_reason: Option<&'static str> = None;
     let closing = match what {
         Err((code, field)) => Closing::Refused(code.into(), field.into()),
         Ok(_) if req.ended().is_some() => Closing::Ended(String::new()),
@@ -1338,8 +1356,10 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
             watch(&stream, req, &done);
             match what {
                 What::Check(call, head) => {
-                    let (closing, read) = call_check(shared, &client, req, &call, head.as_deref());
+                    let (closing, read, cr) =
+                        call_check(shared, &client, req, &call, head.as_deref());
                     probe = read;
+                    cloud_reason = cr;
                     closing
                 }
                 What::Checked(report) => checked(shared, &client, req, &report),
@@ -1362,6 +1382,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                 own: true,
                 command: vec!["bash".into(), "-c".into(), row.how.clone()],
                 reason: "skip_rows_owed".to_owned(),
+                cloud_reason: None,
                 why: form.why.clone(),
                 used: false,
                 probe: probe.clone(),
@@ -1384,6 +1405,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
             own,
             command: form.command,
             reason,
+            cloud_reason,
             why: form.why,
             used: false,
             probe: probe.clone(),
@@ -1407,7 +1429,7 @@ fn call_check(
     req: &Arc<Req>,
     call: &Call,
     head: Option<&str>,
-) -> (Closing, Option<check::Probe>) {
+) -> (Closing, Option<check::Probe>, Option<&'static str>) {
     let (arrival, at) = {
         let l = lock(&req.line);
         (l.arrival, l.at)
@@ -1418,12 +1440,12 @@ fn call_check(
         None => (None, ctx),
         Some(u) => match own_git(shared, req, u, &ctx.temp_dir(), &call.dir) {
             Some((own, vars)) => (Some(own), ctx.with_git(vars)),
-            None => return (Closing::Here("not_a_worktree".into()), None),
+            None => return (Closing::Here("not_a_worktree".into()), None, None),
         },
     };
     let r = req.clone();
     let served = move || r.ended().is_none();
-    let (ended, read) = check::for_door(
+    let (ended, read, cloud_reason) = check::for_door(
         &ctx,
         call,
         shared.policy.clone(),
@@ -1451,7 +1473,7 @@ fn call_check(
         }
         Ended::Here(reason) => Closing::Here(reason.into()),
     };
-    (closing, read)
+    (closing, read, cloud_reason)
 }
 /// The row of a call the stage ran here, from its report (R3): the door's own record of the call,
 /// the head and repository the door reads of its own worktree, the arrival of `checked` as its end.
@@ -1479,6 +1501,7 @@ fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Clos
             end,
             seconds: r.seconds,
             reason: &r.given.reason,
+            cloud_reason: r.given.cloud_reason,
             dir: &r.given.dir,
             head,
             repository,
@@ -2224,6 +2247,61 @@ mod bind_tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
         let err_g = bind_with_mode(&sock, Some(0o666), true).unwrap_err();
         assert_eq!(err_g.kind(), ErrorKind::PermissionDenied);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R52
+    // spec: specs/ap/door.md#R1
+    #[test]
+    fn r52_door_open_refuses_bad_cloud_only_env() {
+        struct EnvSys(Vec<(String, String)>);
+        impl System for EnvSys {
+            fn call(
+                &mut self,
+                program: &str,
+                _: &[String],
+                _: &Value,
+                _: u64,
+            ) -> crate::host::Answer {
+                Err(crate::host::fail("process_failed", program, Value::Null))
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                self.0.clone()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ap-door-co-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("stage.door");
+        for bad in ["0", "yes"] {
+            let sys = EnvSys(vec![("AP_CHECK_CLOUD_ONLY".into(), bad.into())]);
+            let stage = Stage {
+                role: "implementer".into(),
+                agent: "test".into(),
+                run: dir.join("x.run.json").to_string_lossy().into_owned(),
+                cwd: dir.to_string_lossy().into_owned(),
+                store: None,
+                objects: None,
+            };
+            let err = match open(&sys, stage, sock.to_str().unwrap()) {
+                Ok(door) => {
+                    door.close();
+                    panic!("value={bad} must be refused");
+                }
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "value={bad}: {err}");
+            assert_eq!(
+                err.to_string(),
+                r#"{"error":{"code":"invalid_input","detail":null,"field":"cloud_only"}}"#,
+                "value={bad}"
+            );
+            assert!(
+                fs::symlink_metadata(&sock).is_err(),
+                "no socket must be created for value={bad}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

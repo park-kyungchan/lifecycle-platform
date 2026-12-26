@@ -829,7 +829,7 @@ fn invalid_input(field: &str) -> Failure {
 }
 /// Parses `AP_CHECK_CLOUD_ONLY` (R52): unset or empty is false, `"1"` is true, any other value is
 /// refused `invalid_input` on field `cloud_only`.
-fn cloud_only_env(raw: Option<&OsStr>) -> Result<bool, Failure> {
+pub(crate) fn cloud_only_env(raw: Option<&OsStr>) -> Result<bool, Failure> {
     match raw {
         None => Ok(false),
         Some(v) if v.is_empty() => Ok(false),
@@ -4562,6 +4562,9 @@ pub(crate) struct Reported<'a> {
     pub end: SystemTime,
     pub seconds: f64,
     pub reason: &'a str,
+    /// The cloud host's own reason when the PC was asked first and neither host took the call
+    /// (`specs/ap/check.md` R52).
+    pub cloud_reason: Option<&'a str>,
     pub dir: &'a str,
     pub head: Option<String>,
     pub repository: Option<String>,
@@ -4609,6 +4612,9 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(cloud_reason) = r.cloud_reason {
+        line["cloud_reason"] = json!(cloud_reason);
+    }
     if let Some(tp) = ctx
         .var("TRACEPARENT")
         .and_then(|v| parse_valid_w3c_traceparent(&v))
@@ -4908,7 +4914,8 @@ pub(crate) struct Owed {
 /// stage's to run here, paths Git cannot list leave it not run (R50); met rows, after an exit 0 on the
 /// PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
-/// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
+/// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer,
+/// and the cloud host's own reason when the PC was asked first and neither host took the call (R52).
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -4917,17 +4924,17 @@ pub(crate) fn for_door(
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
     store: Option<&str>,
-) -> (Ended, Option<Probe>) {
+) -> (Ended, Option<Probe>, Option<&'static str>) {
     let tree = match worktree(ctx, &call.dir) {
         Ok(t) => t,
-        Err(f) => return (Ended::Here(f.code), None),
+        Err(f) => return (Ended::Here(f.code), None, None),
     };
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
         Ok(Some(h)) => h,
-        Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
-        Err(f) => return (Ended::Here(f.code), None),
+        Ok(None) => return (Ended::Here("no_pc_in_policy"), None, None),
+        Err(f) => return (Ended::Here(f.code), None, None),
     };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
     let owed = if whole(&call.command) {
@@ -4936,8 +4943,8 @@ pub(crate) fn for_door(
         Skips::No
     };
     match owed {
-        Skips::Here => return (Ended::Here("skip_rows_here"), None),
-        Skips::Unread => return (Ended::Here("skip_paths_unread"), None),
+        Skips::Here => return (Ended::Here("skip_rows_here"), None, None),
+        Skips::Unread => return (Ended::Here("skip_paths_unread"), None, None),
         Skips::No | Skips::Owed(..) => {}
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
@@ -4956,10 +4963,11 @@ pub(crate) fn for_door(
         deadline,
         scratch: &scratch,
     };
-    let (placed, _cloud_reason, ran) = place_and_run(ctx, &configured, &placement, call, &tree);
+    let (placed, cloud_reason, ran) = place_and_run(ctx, &configured, &placement, call, &tree);
     match placed {
-        Place::Here(reason, probe) => (Ended::Here(reason), probe),
+        Place::Here(reason, probe) => (Ended::Here(reason), probe, cloud_reason),
         Place::Pc { probe, .. } => {
+            let mut end_cloud_reason = None;
             let ended = match ran.unwrap_or(Err(PcErr::Lost)) {
                 Ok((exit, low, named, failed)) => {
                     if served() {
@@ -5004,8 +5012,14 @@ pub(crate) fn for_door(
                         _ => Ended::Exit("pc", exit),
                     }
                 }
-                Err(PcErr::Lost) => Ended::Here("pc_lost"),
-                Err(PcErr::QueueTimeout) => Ended::Here("pc_queue_timeout"),
+                Err(PcErr::Lost) => {
+                    end_cloud_reason = cloud_reason;
+                    Ended::Here("pc_lost")
+                }
+                Err(PcErr::QueueTimeout) => {
+                    end_cloud_reason = cloud_reason;
+                    Ended::Here("pc_queue_timeout")
+                }
                 Err(PcErr::Dropped { exit, failed }) => {
                     ctx.say(&format!(
                         "check: pc: pc_ssh_dropped ({} failed tests seen)",
@@ -5033,7 +5047,7 @@ pub(crate) fn for_door(
                     Ended::Exit("pc", exit)
                 }
             };
-            (ended, Some(probe))
+            (ended, Some(probe), end_cloud_reason)
         }
         Place::Cloud {
             probe,
@@ -5041,7 +5055,7 @@ pub(crate) fn for_door(
             reason: pc_reason,
         } => {
             let Some(cloud) = &configured.cloud else {
-                return (Ended::Here("cloud_unreachable"), Some(probe));
+                return (Ended::Here("cloud_unreachable"), Some(probe), None);
             };
             let cloud_pc = cloud.as_pc();
             ctx.say(&on_host_line("cloud", &probe));
@@ -5100,7 +5114,7 @@ pub(crate) fn for_door(
                     Ended::Exit("cloud", exit)
                 }
             };
-            (ended, Some(probe))
+            (ended, Some(probe), None)
         }
     }
 }
