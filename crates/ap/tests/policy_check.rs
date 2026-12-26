@@ -900,7 +900,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     let answer = check(&fake, None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // The two regrouped repositories by their new names and the corpus, their clones and their stage tokens; no absorbed one.
+    // The two regrouped repositories by their new names, the corpus and studio, their clones and their stage tokens; no absorbed one.
     let clones: Vec<(&str, &Value)> = p["repositories"]
         .as_object()
         .unwrap()
@@ -921,6 +921,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
             (
                 "park-kyungchan/lifecycle-platform",
                 &json!("/root/workspace/platforms/lifecycle-platform")
+            ),
+            (
+                "park-kyungchan/studio",
+                &json!("/root/workspace/platforms/studio")
             )
         ]
     );
@@ -956,7 +960,8 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
         json!({
             "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
             "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
-            "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus"
+            "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus",
+            "park-kyungchan/studio": "/etc/agent-platform/credentials/stage-token-studio"
         })
     );
     let named = json!([&p["repositories"], &p["units"]["github"]["stage_tokens"]]).to_string();
@@ -972,7 +977,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     }
     // The engine's tree is guarded as the rest of the protected paths.
     let guarded = p["units"]["approval"]["guarded"].as_array().unwrap();
-    assert!(guarded.contains(&json!("engine/**")), "{guarded:?}");
+    // So are the schema and the program of studio, which hold and move personal data.
+    for path in ["engine/**", "db/**", "studio/**"] {
+        assert!(guarded.contains(&json!(path)), "{path}: {guarded:?}");
+    }
 }
 
 // spec: specs/ap/policy.md#R21
