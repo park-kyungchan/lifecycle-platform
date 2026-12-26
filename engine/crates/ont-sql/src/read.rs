@@ -99,8 +99,7 @@ pub struct PushdownTerm {
 pub struct CandidatePushdown {
     /// Current query timestamp (`ctx.now`).
     pub now_unix: u64,
-    /// Necessary equality / `in` terms in filter order (nonempty, at most 4
-    /// terms and at most 4 distinct properties).
+    /// Necessary equality / `in` terms in filter order (nonempty, at most 4 terms).
     pub terms: Vec<PushdownTerm>,
 }
 

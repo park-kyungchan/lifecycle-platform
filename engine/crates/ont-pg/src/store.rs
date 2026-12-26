@@ -1821,8 +1821,7 @@ impl Reader<'_> {
              WHERE hd.type=$1 AND NOT hd.retracted"
         );
         if let Some(pd) = pushdown {
-            let distinct: BTreeSet<&str> = pd.terms.iter().map(|t| t.property.as_str()).collect();
-            if pd.terms.is_empty() || pd.terms.len() > 4 || distinct.len() > 4 {
+            if pd.terms.is_empty() || pd.terms.len() > 4 {
                 return Err(failure());
             }
             let is_hot = self.is_hot_fields_active()?;

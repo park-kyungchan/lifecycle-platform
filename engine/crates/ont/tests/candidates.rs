@@ -17,7 +17,7 @@ struct Row {
 
 struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    fn new(v1: &Value) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ont-candidates-{}-{}",
@@ -28,32 +28,36 @@ impl Fixture {
         let f = Self(dir);
         ont_sql::Store::open(&f.path())
             .unwrap()
-            .install_schema(
-                &schema(1).to_string().into_bytes(),
-                &ont_sql::Install::default(),
-            )
+            .install_schema(v1.to_string().as_bytes(), &ont_sql::Install::default())
             .unwrap();
         f
     }
     fn path(&self) -> PathBuf {
         self.0.join("sql")
     }
-    fn append(&self, rows: Vec<Row>) {
+    fn append_edits(&self, edits: Vec<ont_sql::Edit>) {
         let mut store = ont_sql::Store::open(&self.path()).unwrap();
         store
             .write("test", |w| {
-                for r in rows {
-                    w.append(&ont_sql::Edit {
-                        object_type: r.id.object_type,
-                        key: r.id.native_key,
-                        scope: r.scope,
-                        observation: r.observation,
-                        ingested_at: 1,
-                    })?;
+                for e in &edits {
+                    w.append(e)?;
                 }
                 Ok(())
             })
             .unwrap();
+    }
+    fn append(&self, rows: Vec<Row>) {
+        self.append_edits(
+            rows.into_iter()
+                .map(|r| ont_sql::Edit {
+                    object_type: r.id.object_type,
+                    key: r.id.native_key,
+                    scope: r.scope,
+                    observation: r.observation,
+                    ingested_at: 1,
+                })
+                .collect(),
+        );
     }
     fn install(&self, schema: &Value) {
         ont_sql::Store::open(&self.path())
@@ -142,7 +146,7 @@ fn history_does_not_consume_candidates_or_make_a_tail_continuation() {
     // spec: specs/ont/read.md#R29
     for count in [201, 1000, 1001] {
         for mode in ["visible", "hidden", "stale"] {
-            let f = Fixture::new();
+            let f = Fixture::new(&schema(1));
             let mut rows: Vec<_> = (0..10001)
                 .map(|i| {
                     row(
@@ -232,7 +236,7 @@ fn history_does_not_consume_candidates_or_make_a_tail_continuation() {
 fn unresolved_stale_partial_and_historical_heads_remain_candidates() {
     // spec: specs/ont/read.md#R2
     // spec: specs/ont/read.md#R32
-    let f = Fixture::new();
+    let f = Fixture::new(&schema(1));
     let mut rows: Vec<_> = (0..10001)
         .map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false))
         .collect();
@@ -274,9 +278,9 @@ fn heads_of_an_older_schema_version_do_not_defeat_a_selective_filter() {
             // No value: the filter cannot be judged on it, whatever its version.
             kept.push(row("b-missing", Knowledge::Missing, false, false));
         }
-        let small = Fixture::new();
+        let small = Fixture::new(&schema(1));
         small.append(kept.clone());
-        let large = Fixture::new();
+        let large = Fixture::new(&schema(1));
         kept.extend(
             (0..10_001).map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false)),
         );
@@ -326,7 +330,7 @@ fn a_value_of_a_changed_type_stays_a_candidate() {
             .insert("extra".into(), Knowledge::Value(json!(extra)));
         r
     };
-    let f = Fixture::new();
+    let f = Fixture::new(&schema(1));
     f.append(vec![
         with_extra("a", json!("ready"), "x"),
         with_extra("b", json!("superseded"), "y"),
@@ -397,7 +401,7 @@ fn aggregate_still_counts_an_old_value_outside_its_declaration() {
         s["object_types"]["record"]["properties"]["stage"] = json!({"type":{"value_type":"stage"}});
         s
     };
-    let f = Fixture::new();
+    let f = Fixture::new(&schema(1));
     f.install(&staged(2, json!(["open", "legacy", "closed"])));
     f.append(
         ["open", "legacy", "closed"]
@@ -437,7 +441,7 @@ fn aggregate_still_counts_an_old_value_outside_its_declaration() {
 fn all_preserves_other_unresolved_properties_and_unsupported_forms_stay_raw() {
     // spec: specs/ont/read.md#R31
     // spec: specs/ont/read.md#R44
-    let f = Fixture::new();
+    let f = Fixture::new(&schema(1));
     f.append(vec![
         row("a", status("superseded"), false, false),
         row("b", status("ready"), false, false),
@@ -485,11 +489,11 @@ fn all_preserves_other_unresolved_properties_and_unsupported_forms_stay_raw() {
 fn hidden_population_has_byte_equal_search_answers() {
     // spec: specs/ont/read.md#R3
     // spec: specs/ont/read.md#R19
-    let clean = Fixture::new();
+    let clean = Fixture::new(&schema(1));
     clean.append(vec![row("visible", status("ready"), false, false)]);
     let expected = clean.search(current(), Value::Null).to_string();
     for count in [512, 1024, 2048] {
-        let f = Fixture::new();
+        let f = Fixture::new(&schema(1));
         let mut rows = vec![row("visible", status("ready"), false, false)];
         rows.extend(
             (0..count).map(|i| row(&format!("hidden-{i:05}"), status("ready"), true, true)),
@@ -502,7 +506,7 @@ fn hidden_population_has_byte_equal_search_answers() {
 #[test]
 fn update_retraction_and_resurrection_maintain_candidates() {
     // spec: specs/ont/read.md#R34
-    let f = Fixture::new();
+    let f = Fixture::new(&schema(1));
     f.append(vec![row("mut", status("superseded"), false, false)]);
     assert_eq!(
         f.search(current(), Value::Null)["result"]["basis"]["matched"],
@@ -573,7 +577,7 @@ fn reader_text(f: &Fixture, command: &str, filtered: bool) -> String {
 }
 fn reader_parity(command: &str) {
     let large = {
-        let f = Fixture::new();
+        let f = Fixture::new(&schema(1));
         let mut rows: Vec<_> = (0..10001)
             .map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false))
             .collect();
@@ -584,7 +588,7 @@ fn reader_parity(command: &str) {
         f.append(rows);
         f
     };
-    let small = Fixture::new();
+    let small = Fixture::new(&schema(1));
     small.append(
         (0..201)
             .map(|i| row(&format!("a-{i:05}"), status("ready"), false, false))
@@ -643,66 +647,6 @@ fn render_candidates_match_small_store_and_keep_raw_bound() {
 
 // --- Narrow search tests (`specs/ont/read-sql.md` R5, R6, R32, R46) ---
 
-struct NarrowFixture(PathBuf);
-impl NarrowFixture {
-    fn new(v1: &Value) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "ont-narrow-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(dir.join("sql")).unwrap();
-        let f = Self(dir);
-        ont_sql::Store::open(&f.path())
-            .unwrap()
-            .install_schema(v1.to_string().as_bytes(), &ont_sql::Install::default())
-            .unwrap();
-        f
-    }
-    fn path(&self) -> PathBuf {
-        self.0.join("sql")
-    }
-    fn install(&self, schema: &Value) {
-        ont_sql::Store::open(&self.path())
-            .unwrap()
-            .install_schema(schema.to_string().as_bytes(), &ont_sql::Install::default())
-            .unwrap();
-    }
-    fn append(&self, edits: Vec<ont_sql::Edit>) {
-        let mut store = ont_sql::Store::open(&self.path()).unwrap();
-        store
-            .write("test", |w| {
-                for e in &edits {
-                    w.append(e)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-    fn ask(&self, command: &str, request: &Value) -> Value {
-        let out = ont::run(
-            &[
-                "--store".into(),
-                self.path().display().to_string(),
-                "--now".into(),
-                "10".into(),
-                command.into(),
-            ],
-            request.to_string().as_bytes(),
-            0,
-            0,
-        );
-        assert!(out.stderr.is_empty(), "{command}: {}", out.stderr);
-        serde_json::from_str(&out.stdout).unwrap()
-    }
-}
-impl Drop for NarrowFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn narrow_scope(tenant: &str) -> Scope {
     Scope::domain(
         ont_core::Namespace {
@@ -715,10 +659,22 @@ fn narrow_scope(tenant: &str) -> Scope {
     .unwrap()
 }
 
+fn narrow_src_scope() -> Scope {
+    Scope::domain(
+        ont_core::Namespace {
+            instance: "test".into(),
+            account: "root".into(),
+        },
+        "test",
+        BTreeMap::new(),
+    )
+    .unwrap()
+}
+
 fn narrow_edit(
     ty: &str,
     key: &str,
-    tenant: &str,
+    scope: Scope,
     coverage: Coverage,
     fresh_until: u64,
     fields: BTreeMap<String, Knowledge>,
@@ -726,7 +682,7 @@ fn narrow_edit(
     ont_sql::Edit {
         object_type: ty.into(),
         key: key.into(),
-        scope: narrow_scope(tenant),
+        scope,
         observation: Observation {
             revision: format!("r-{ty}-{key}"),
             source_revision: format!("s-{ty}-{key}"),
@@ -858,42 +814,6 @@ fn narrow_src_schema(version: u64, retyped_extra: &str) -> Value {
     })
 }
 
-fn narrow_src_edit(
-    key: &str,
-    coverage: Coverage,
-    fresh_until: u64,
-    fields: BTreeMap<String, Knowledge>,
-) -> ont_sql::Edit {
-    ont_sql::Edit {
-        object_type: "src_item".into(),
-        key: key.into(),
-        scope: Scope::domain(
-            ont_core::Namespace {
-                instance: "test".into(),
-                account: "root".into(),
-            },
-            "test",
-            BTreeMap::new(),
-        )
-        .unwrap(),
-        observation: Observation {
-            revision: format!("r-src_item-{key}"),
-            source_revision: format!("s-src_item-{key}"),
-            observed_at: 1,
-            fresh_until,
-            change: Change::Initial,
-            supersedes: None,
-            coverage,
-            fields,
-            lineage: Lineage {
-                artifact_sha256: "a".repeat(64),
-                pointer: "/0".into(),
-            },
-        },
-        ingested_at: 1,
-    }
-}
-
 fn target_ref(instance: &str, account: &str, key: &str) -> Value {
     json!({
         "object_type": "target",
@@ -906,12 +826,12 @@ fn target_ref(instance: &str, account: &str, key: &str) -> Value {
 fn narrow_search_only_dropped_heads_after_limit_type_and_interface() {
     // spec: specs/ont/read-sql.md#R5
     // spec: specs/ont/read-sql.md#R6
-    let f = NarrowFixture::new(&narrow_schema(1, "string"));
-    f.append(vec![
+    let f = Fixture::new(&narrow_schema(1, "string"));
+    f.append_edits(vec![
         narrow_edit(
             "item",
             "a1",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -926,7 +846,7 @@ fn narrow_search_only_dropped_heads_after_limit_type_and_interface() {
         narrow_edit(
             "item",
             "z2_dropped",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -938,7 +858,7 @@ fn narrow_search_only_dropped_heads_after_limit_type_and_interface() {
         narrow_edit(
             "other_item",
             "b1_dropped",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -970,16 +890,124 @@ fn narrow_search_only_dropped_heads_after_limit_type_and_interface() {
 }
 
 #[test]
-fn narrow_search_old_first_scan_over_budget_answers_directly_with_range_leaf() {
+fn narrow_search_first_scan_answers_with_range_leaf_and_continuation() {
     // spec: specs/ont/read-sql.md#R5
     // spec: specs/ont/read-sql.md#R6
     // spec: specs/ont/read-sql.md#R32
-    let f = NarrowFixture::new(&narrow_schema(1, "string"));
+    let f = Fixture::new(&narrow_schema(1, "string"));
+    let mut edits = Vec::with_capacity(10_003);
+    for i in 0..=10_000 {
+        edits.push(narrow_edit(
+            "item",
+            &format!("a-{i:05}"),
+            narrow_scope("public"),
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                (
+                    "intent".into(),
+                    Knowledge::Value(target_ref("test", "root", "t1")),
+                ),
+                ("route".into(), Knowledge::Value(json!("subject"))),
+                ("rank".into(), Knowledge::Value(json!(10))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ));
+    }
+    edits.push(narrow_edit(
+        "item",
+        "m0",
+        narrow_scope("public"),
+        Coverage::Complete,
+        100,
+        BTreeMap::from([
+            (
+                "intent".into(),
+                Knowledge::Value(target_ref("test", "root", "t1")),
+            ),
+            ("route".into(), Knowledge::Value(json!("intent"))),
+            ("rank".into(), Knowledge::Value(json!(1))),
+            ("req".into(), Knowledge::Value(json!("ok"))),
+        ]),
+    ));
+    edits.push(narrow_edit(
+        "item",
+        "m1",
+        narrow_scope("public"),
+        Coverage::Complete,
+        100,
+        BTreeMap::from([
+            (
+                "intent".into(),
+                Knowledge::Value(target_ref("test", "root", "t1")),
+            ),
+            ("route".into(), Knowledge::Value(json!("intent"))),
+            ("rank".into(), Knowledge::Value(json!(10))),
+            ("req".into(), Knowledge::Value(json!("ok"))),
+        ]),
+    ));
+    f.append_edits(edits);
+    let filter = json!({"all": [
+        {"eq": ["intent", target_ref("test", "root", "t1")]},
+        {"eq": ["route", "intent"]},
+        {"lt": ["rank", 5]}
+    ]});
+    // Without R6 narrowing, the first scan has 10,003 candidates (>10,000) and
+    // falls back to R32's second scan, which drops all a-* heads and m1 (rank=10),
+    // answering scanned=1 and continuation=null. With R6 narrowing, the 10,001 a-*
+    // heads are dropped in the first scan, leaving m0 and m1, so the first scan
+    // answers directly with scanned=2 and a continuation on limit=1 whose next
+    // page is empty (m1).
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 10}),
+    );
+    assert_eq!(ans["status"], "ok", "{ans}");
+    assert_eq!(
+        ans["result"]["objects"][0]["id"]["native_key"], "m0",
+        "{ans}"
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 2, "{ans}");
+    assert_eq!(ans["result"]["basis"]["qualified"], true, "{ans}");
+    assert!(ans["result"]["continuation"].is_null(), "{ans}");
+
+    let paged = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 1}),
+    );
+    assert_eq!(paged["status"], "ok", "{paged}");
+    assert_eq!(
+        paged["result"]["objects"][0]["id"]["native_key"], "m0",
+        "{paged}"
+    );
+    assert_eq!(paged["result"]["basis"]["matched"], 1, "{paged}");
+    assert_eq!(paged["result"]["basis"]["qualified"], true, "{paged}");
+    let tok = paged["result"]["continuation"]
+        .as_str()
+        .expect("m1 follows m0 as a first-scan candidate");
+    let tail = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 1, "continuation": tok}),
+    );
+    assert_eq!(tail["status"], "ok", "{tail}");
+    assert_eq!(tail["result"]["objects"], json!([]), "{tail}");
+    assert_eq!(tail["result"]["basis"]["matched"], 0, "{tail}");
+    assert_eq!(tail["result"]["basis"]["scanned"], 1, "{tail}");
+    assert!(tail["result"]["continuation"].is_null(), "{tail}");
+}
+
+#[test]
+fn narrow_search_explicit_missing_first_leaf_answers_with_range_leaf() {
+    // spec: specs/ont/read-sql.md#R5
+    // spec: specs/ont/read-sql.md#R6
+    // spec: specs/ont/read-sql.md#R32
+    let f = Fixture::new(&narrow_schema(1, "string"));
     let mut edits = vec![
         narrow_edit(
             "item",
             "a0_match",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -995,7 +1023,7 @@ fn narrow_search_old_first_scan_over_budget_answers_directly_with_range_leaf() {
         narrow_edit(
             "item",
             "a1_range_fail",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1013,7 +1041,7 @@ fn narrow_search_old_first_scan_over_budget_answers_directly_with_range_leaf() {
         edits.push(narrow_edit(
             "item",
             &format!("z-{i:05}"),
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1024,17 +1052,18 @@ fn narrow_search_old_first_scan_over_budget_answers_directly_with_range_leaf() {
             ]),
         ));
     }
-    f.append(edits);
+    f.append_edits(edits);
     let filter = json!({"all": [
         {"eq": ["intent", target_ref("test", "root", "t1")]},
         {"eq": ["route", "intent"]},
         {"lt": ["rank", 5]}
     ]});
-    // Without R6 narrowing, the first scan had 10,002 candidates (>10,000) and
-    // fell back to R32's second scan, which dropped a1_range_fail (rank=10).
-    // With R6 narrowing, the 10,000 z-* heads are dropped in the first scan,
-    // leaving 2 candidates (a0_match, a1_range_fail), so the first scan answers
-    // directly with scanned=2 and a continuation on limit=1.
+    // Without R6 narrowing, explicit missing `intent` keeps all 10,000 z-* heads
+    // in both the first scan and R32's second scan, so limit=10 refuses
+    // `result_too_large` (10,002 > 10,000); limit=1 already returned a
+    // continuation from the first scan at `a0_match`. With R6 narrowing,
+    // route="subject" drops the z-* heads in the first scan, leaving a0_match
+    // and a1_range_fail.
     let ans = f.ask(
         "search",
         &json!({"object_type": "item", "where": filter, "limit": 10}),
@@ -1065,12 +1094,12 @@ fn narrow_search_named_edge_cases() {
         "namespace": {"instance": "test", "account": "root"},
         "native_key": "t1"
     });
-    let f = NarrowFixture::new(&narrow_schema(1, "string"));
-    f.append(vec![
+    let f = Fixture::new(&narrow_schema(1, "string"));
+    f.append_edits(vec![
         narrow_edit(
             "item",
             "k1_match",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             10, // fresh_until == now (fresh!)
             BTreeMap::from([
@@ -1087,7 +1116,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k2_other_ns",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1099,7 +1128,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k3_other_type",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1111,7 +1140,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k4_ruled_out_by_p5",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1128,7 +1157,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k5_absent_opt",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1139,7 +1168,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k6_hidden",
-            "private",
+            narrow_scope("private"),
             Coverage::Complete,
             1, // stale, missing, private
             BTreeMap::from([
@@ -1150,7 +1179,7 @@ fn narrow_search_named_edge_cases() {
         narrow_edit(
             "item",
             "k7_u64_other",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1160,9 +1189,11 @@ fn narrow_search_named_edge_cases() {
             ]),
         ),
     ]);
-    let f_src = NarrowFixture::new(&narrow_src_schema(1, "string"));
-    f_src.append(vec![narrow_src_edit(
+    let f_src = Fixture::new(&narrow_src_schema(1, "string"));
+    f_src.append_edits(vec![narrow_edit(
+        "src_item",
         "s1_absent_source",
+        narrow_src_scope(),
         Coverage::Complete,
         100,
         BTreeMap::new(),
@@ -1199,7 +1230,7 @@ fn narrow_search_named_edge_cases() {
     assert_eq!(ans["result"]["basis"]["scanned"], 4, "{ans}");
 
     // Empty `in` drops every fresh complete head with declared type or R11 null,
-    // keeps explicit missing and source-owned absent.
+    // and keeps source-owned absent.
     let ans = f.ask(
         "search",
         &json!({"object_type": "item", "where": {"in": ["route", []]}}),
@@ -1257,18 +1288,39 @@ fn narrow_search_named_edge_cases() {
     );
     assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
     assert_eq!(ans["result"]["basis"]["scanned"], 1, "{ans}");
+
+    // Empty `in` keeps a head whose property is explicitly missing.
+    f.append_edits(vec![narrow_edit(
+        "item",
+        "k8_missing_route",
+        narrow_scope("public"),
+        Coverage::Complete,
+        100,
+        BTreeMap::from([
+            ("route".into(), Knowledge::Missing),
+            ("req".into(), Knowledge::Value(json!("ok"))),
+        ]),
+    )]);
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"in": ["route", []]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["unresolved_excluded"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["qualified"], false, "{ans}");
 }
 
 #[test]
 fn narrow_search_leaves_around_aggregate_render_unchanged() {
     // spec: specs/ont/read-sql.md#R6
     // spec: specs/ont/read.md#R32
-    let f = NarrowFixture::new(&narrow_schema(1, "string"));
-    f.append(vec![
+    let f = Fixture::new(&narrow_schema(1, "string"));
+    f.append_edits(vec![
         narrow_edit(
             "item",
             "m1",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1284,7 +1336,7 @@ fn narrow_search_leaves_around_aggregate_render_unchanged() {
         narrow_edit(
             "item",
             "m2_unknown_first_false_second",
-            "public",
+            narrow_scope("public"),
             Coverage::Complete,
             100,
             BTreeMap::from([
@@ -1315,13 +1367,13 @@ fn narrow_search_leaves_around_aggregate_render_unchanged() {
 
     // For render, 10,000 heads with status=Missing and route=subject still hit
     // result_too_large because render does not set narrow=true.
-    let f_render = NarrowFixture::new(&narrow_schema(1, "string"));
+    let f_render = Fixture::new(&narrow_schema(1, "string"));
     let edits: Vec<_> = (0..10_001)
         .map(|i| {
             narrow_edit(
                 "item",
                 &format!("r-{i:05}"),
-                "public",
+                narrow_scope("public"),
                 Coverage::Complete,
                 100,
                 BTreeMap::from([
@@ -1332,7 +1384,7 @@ fn narrow_search_leaves_around_aggregate_render_unchanged() {
             )
         })
         .collect();
-    f_render.append(edits);
+    f_render.append_edits(edits);
     let r = f_render.ask("render", &json!({"view": "narrowed_view"}));
     assert_eq!(r["code"], "result_too_large", "{r}");
     // Search on the exact same store answers with scanned=0.
@@ -1513,16 +1565,27 @@ fn oracle_necessary_leaves(f: &Value, out: &mut Vec<(String, Vec<Value>)>) {
     }
 }
 
-fn oracle_has_key_leaf(f: &Value) -> bool {
+fn oracle_key_values(f: &Value) -> Option<Vec<String>> {
     let obj = f.as_object().unwrap();
     if let Some(arr) = obj.get("all") {
-        arr.as_array().unwrap().iter().any(oracle_has_key_leaf)
-    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array) {
-        pair[0].as_str() == Some("$key")
-    } else if let Some(pair) = obj.get("in").and_then(Value::as_array) {
-        pair[0].as_str() == Some("$key")
+        arr.as_array().unwrap().iter().find_map(oracle_key_values)
+    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array)
+        && pair[0].as_str() == Some("$key")
+    {
+        Some(vec![pair[1].as_str().unwrap().to_string()])
+    } else if let Some(pair) = obj.get("in").and_then(Value::as_array)
+        && pair[0].as_str() == Some("$key")
+    {
+        Some(
+            pair[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect(),
+        )
     } else {
-        false
+        None
     }
 }
 
@@ -1639,7 +1702,7 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
     let mut rng = Rng(0x2026_1226_CAFE_BABE);
     // Install v1 with `extra` as integer, write some heads with wrong-type `extra`,
     // then upgrade to v2 with `extra` as string.
-    let f = NarrowFixture::new(&narrow_schema(1, "integer"));
+    let f = Fixture::new(&narrow_schema(1, "integer"));
     let mut v1_edits = Vec::new();
     type OracleHead = (String, Coverage, u64, BTreeMap<String, Knowledge>);
     let mut model: BTreeMap<(String, String), OracleHead> = BTreeMap::new();
@@ -1663,14 +1726,14 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
         v1_edits.push(narrow_edit(
             "item",
             &key,
-            tenant,
+            narrow_scope(tenant),
             cov.clone(),
             fresh,
             fields.clone(),
         ));
         model.insert(("item".into(), key), (tenant.into(), cov, fresh, fields));
     }
-    f.append(v1_edits);
+    f.append_edits(v1_edits);
     f.install(&narrow_schema(2, "string"));
 
     let mut v2_edits = Vec::new();
@@ -1698,16 +1761,16 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
         v2_edits.push(narrow_edit(
             "item",
             &key,
-            tenant,
+            narrow_scope(tenant),
             cov.clone(),
             fresh,
             fields.clone(),
         ));
         model.insert(("item".into(), key), (tenant.into(), cov, fresh, fields));
     }
-    f.append(v2_edits);
+    f.append_edits(v2_edits);
 
-    let f_src = NarrowFixture::new(&narrow_src_schema(1, "integer"));
+    let f_src = Fixture::new(&narrow_src_schema(1, "integer"));
     let mut src_v1 = Vec::new();
     for i in 0..4usize {
         let key = format!("h{i:02}");
@@ -1724,13 +1787,20 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
             ),
             ("extra".into(), Knowledge::Value(json!(i as i64))),
         ]);
-        src_v1.push(narrow_src_edit(&key, cov.clone(), fresh, fields.clone()));
+        src_v1.push(narrow_edit(
+            "src_item",
+            &key,
+            narrow_src_scope(),
+            cov.clone(),
+            fresh,
+            fields.clone(),
+        ));
         model.insert(
             ("src_item".into(), key),
             ("public".into(), cov, fresh, fields),
         );
     }
-    f_src.append(src_v1);
+    f_src.append_edits(src_v1);
     f_src.install(&narrow_src_schema(2, "string"));
     let mut src_v2 = Vec::new();
     for i in 4..24 {
@@ -1747,13 +1817,20 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
                 fields.insert((*p).to_string(), k);
             }
         }
-        src_v2.push(narrow_src_edit(&key, cov.clone(), fresh, fields.clone()));
+        src_v2.push(narrow_edit(
+            "src_item",
+            &key,
+            narrow_src_scope(),
+            cov.clone(),
+            fresh,
+            fields.clone(),
+        ));
         model.insert(
             ("src_item".into(), key),
             ("public".into(), cov, fresh, fields),
         );
     }
-    f_src.append(src_v2);
+    f_src.append_edits(src_v2);
 
     let item_opt = ["route", "intent", "status", "rank", "flag", "extra"];
     for _ in 0..80 {
@@ -1763,7 +1840,7 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
         let filter = random_filter(&mut rng, 3, ontology_owned);
         let mut necessary = Vec::new();
         oracle_necessary_leaves(&filter, &mut necessary);
-        let has_key = oracle_has_key_leaf(&filter);
+        let key_vals = oracle_key_values(&filter);
         let mut used_props = Vec::new();
         oracle_comparison_props(&filter, &mut used_props);
 
@@ -1778,40 +1855,8 @@ fn narrow_search_property_matches_oracle_on_sqlite() {
             if mty != ty || tenant != "public" {
                 continue;
             }
-            let is_cand = if has_key {
-                // Verify $key candidate match directly from oracle filter.
-                let mut key_vals = Vec::new();
-                fn find_k(f: &Value, out: &mut Vec<String>) -> bool {
-                    let obj = f.as_object().unwrap();
-                    if let Some(arr) = obj.get("all") {
-                        for c in arr.as_array().unwrap() {
-                            if find_k(c, out) {
-                                return true;
-                            }
-                        }
-                        false
-                    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array)
-                        && pair[0].as_str() == Some("$key")
-                    {
-                        out.push(pair[1].as_str().unwrap().to_string());
-                        true
-                    } else if let Some(pair) = obj.get("in").and_then(Value::as_array)
-                        && pair[0].as_str() == Some("$key")
-                    {
-                        out.extend(
-                            pair[1]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|v| v.as_str().unwrap().to_string()),
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                }
-                find_k(&filter, &mut key_vals);
-                key_vals.contains(key)
+            let is_cand = if let Some(ref kv) = key_vals {
+                kv.contains(key)
             } else if necessary.is_empty() || *fresh < 10 {
                 true
             } else if *cov == Coverage::Complete

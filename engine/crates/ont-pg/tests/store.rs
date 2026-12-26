@@ -2804,6 +2804,15 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         };
         let expected_nk = indexed_expr("idx_ont_request_intent_nk");
         let expected_status = indexed_expr("idx_ont_request_status");
+        let type_expr = |property: &str| {
+            if is_hot {
+                format!(
+                    "pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', '{property}')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))"
+                )
+            } else {
+                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
+            }
+        };
         assert!(
             q.sql.contains(&format!(
                 "= 'object' THEN ({expected_nk}) = ANY($5::text[]) END)"
@@ -2811,19 +2820,10 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
             "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
             q.sql
         );
+        let status_ty = type_expr("status");
         assert!(
             q.sql.contains(&format!(
-                " AND ({} IS DISTINCT FROM 'string' OR CASE WHEN {} = 'string' THEN ({expected_status}) = ANY($6::text[]) END)))",
-                if is_hot {
-                    "pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', 'status')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['status', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', 'status']) END))"
-                } else {
-                    "pg_catalog.jsonb_typeof((hd.fields #> '{status,value}'))"
-                },
-                if is_hot {
-                    "pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', 'status')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['status', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', 'status']) END))"
-                } else {
-                    "pg_catalog.jsonb_typeof((hd.fields #> '{status,value}'))"
-                },
+                " AND ({status_ty} IS DISTINCT FROM 'string' OR CASE WHEN {status_ty} = 'string' THEN ({expected_status}) = ANY($6::text[]) END)))"
             )),
             "expected second conjunction term ({is_hot}): {}",
             q.sql
@@ -2876,20 +2876,11 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
             let q = mock.find("(hd.fields -> $2)::text");
             let expr = indexed_expr(&format!("idx_ont_request_{property}"));
             // The comparison casts only a value of the declared JSON type.
+            let prop_ty = type_expr(property);
             assert!(
                 q.sql.contains(&format!(
-                    "OR (({} IS DISTINCT FROM '{}' OR CASE WHEN {} = '{}' THEN ({expr}) = ANY($4::text[]{cast}) END)))",
-                    if is_hot {
-                        format!("pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', '{property}')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))")
-                    } else {
-                        format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
-                    },
+                    "OR (({prop_ty} IS DISTINCT FROM '{}' OR CASE WHEN {prop_ty} = '{}' THEN ({expr}) = ANY($4::text[]{cast}) END)))",
                     json_type.as_str(),
-                    if is_hot {
-                        format!("pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', '{property}')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))")
-                    } else {
-                        format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
-                    },
                     json_type.as_str(),
                 )),
                 "expected the index expression ({is_hot}): {expr}\n  got: {}",

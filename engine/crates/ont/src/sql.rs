@@ -1337,10 +1337,15 @@ impl SqlRead<'_> {
             .map_err(store_refusal)
     }
 
-    /// Whether a live head is a candidate for `condition` (R6): it holds one
-    /// of the condition's values, or reading it can change more of the answer
-    /// than `scanned`. The schema version it was written under is not asked:
-    /// what that version could have changed shows in the values themselves.
+    /// Whether a live head is a candidate for `condition` (R6): `"$key"` matches
+    /// keys directly; a stale head is always kept; with `condition.narrow`
+    /// (`search` only), a fresh head of complete coverage on which any necessary
+    /// `eq`/`in` leaf is definitely false (declared JSON type not matching any
+    /// value, or R11 null) is dropped; otherwise it is kept if it holds one of
+    /// the chosen condition's values, or if reading it can change more of the
+    /// answer than `scanned` (including `condition.fit` in aggregate). The
+    /// schema version it was written under is not asked: what that version could
+    /// have changed shows in the values themselves.
     fn candidate(
         &self,
         schema: &Schema,
@@ -1588,20 +1593,24 @@ impl SqlRead<'_> {
             })
     }
     /// Build a [`ont_sql::CandidatePushdown`] ONLY for narrowed `search`
-    /// reads (`cond.narrow` true) when `where` contains no `unresolved` clause
-    /// and `fit` is false: keeps up to 4 necessary `eq`/`in` leaves (at most 4
-    /// distinct properties) in filter order, dropping any leaf without a
-    /// pushed form alone instead of the whole pushdown
-    /// (`specs/ont/read-sql.md` R46).
+    /// reads (`cond.narrow` true) when `where` contains no `unresolved` clause:
+    /// keeps up to 4 necessary `eq`/`in` leaves in filter order, dropping any
+    /// leaf without a pushed form alone instead of the whole pushdown
+    /// (`specs/ont/read-sql.md` R46). `fit` is aggregate-only and never set
+    /// alongside `narrow` (checked by `debug_assert!`).
     fn build_candidate_pushdown(
         schema: &Schema,
         ty_def: &ObjectType,
         cond: &CandidateCondition,
         now: u64,
     ) -> Option<ont_sql::CandidatePushdown> {
-        if !cond.narrow || cond.has_unresolved || cond.fit {
+        if !cond.narrow || cond.has_unresolved {
             return None;
         }
+        debug_assert!(
+            !cond.fit,
+            "fit is aggregate-only and never paired with narrow"
+        );
         let mut terms = Vec::new();
         for (property, raw_values) in &cond.necessary {
             if terms.len() == 4 {
@@ -1610,9 +1619,6 @@ impl SqlRead<'_> {
             let Some(def) = ty_def.properties.get(property) else {
                 continue;
             };
-            if !ont_core::schema::valid_name(property) {
-                continue;
-            }
             let Some(json_type) = schema.json_type(&def.ty) else {
                 continue;
             };
@@ -3709,7 +3715,7 @@ mod tests {
             (keys.iter().map(|k| k.to_string()).collect(), scanned, false)
         };
 
-        // Eligible: Eq on Ref, In on Ref, compound All with <= 4 declared props and no unresolved.
+        // Eligible: Eq on Ref, In on Ref, compound All with <= 4 pushed leaves and no unresolved.
         // Two matches, the partial, the stale and the missing head; not the
         // old version's other heads (k05, k11), whose `intent` is a value.
         assert_eq!(
@@ -4345,10 +4351,6 @@ mod tests {
                 fields,
             ));
         }
-        let gen_filter =
-            |next: &mut dyn FnMut() -> u64,
-             depth: usize,
-             f: &dyn Fn(&mut dyn FnMut() -> u64, usize) -> Filter| f(next, depth);
         fn build_f(next: &mut dyn FnMut() -> u64, depth: usize) -> Filter {
             let ref_id = |instance: &str, nk: &str| {
                 json!({
@@ -4399,7 +4401,7 @@ mod tests {
             }
         }
         for _ in 0..100 {
-            let filter = gen_filter(&mut next, 3, &build_f);
+            let filter = build_f(&mut next, 3);
             let limit = 1 + (next() % 10);
             let _ = run_pair(&rand_rows, filter, limit);
         }

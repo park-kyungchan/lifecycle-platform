@@ -518,7 +518,7 @@ pub(crate) fn read_around(
         basis: Basis::default(),
     };
     let mut current = BTreeMap::new();
-    let condition = search::candidate_condition(req.from.filter.as_ref(), &used);
+    let condition = search::candidate_condition(req.from.filter.as_ref(), &used, false);
     let mut start = Vec::new();
     for ty in &from_types {
         let scopes = search::read_scopes(principal, ty);

@@ -579,12 +579,16 @@ pub(crate) fn readable_implementers(
         .collect()
 }
 
-/// Select a necessary equality leaf (preferring `"$key"` for O(1) lookup,
-/// otherwise the first equality leaf); disjunction/negation cannot supply one.
-/// Tracks whether the root filter contains any `unresolved` clause.
+/// Build the candidate condition from `filter`: prefers a `"$key"` `eq`/`in`
+/// leaf reachable through `all` nodes, otherwise the first non-`"$key"` one;
+/// disjunction/negation cannot supply one. Collects all necessary non-`"$key"`
+/// `eq`/`in` leaves in filter order, tracks whether the root filter contains
+/// any `unresolved` clause, and enables `narrow` when requested and the chosen
+/// property is not `"$key"`.
 pub(crate) fn candidate_condition(
     filter: Option<&Filter>,
     used: &BTreeSet<String>,
+    narrow: bool,
 ) -> Option<CandidateCondition> {
     let root = filter?;
     let has_unresolved = filter_has_unresolved(root);
@@ -611,6 +615,7 @@ pub(crate) fn candidate_condition(
     let mut necessary = Vec::new();
     collect_necessary(root, &mut necessary);
     let (property, values) = find_key_leaf(root).or_else(|| necessary.first().cloned())?;
+    let narrow = narrow && property != "$key";
     Some(CandidateCondition {
         property,
         values,
@@ -618,7 +623,7 @@ pub(crate) fn candidate_condition(
         absent: true,
         has_unresolved,
         fit: false,
-        narrow: false,
+        narrow,
         necessary,
     })
 }
@@ -735,13 +740,7 @@ fn read_search_selected_inner(
             })
         }
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used).map(|c| {
-        if narrow && c.property != "$key" {
-            CandidateCondition { narrow: true, ..c }
-        } else {
-            c
-        }
-    });
+    let condition = candidate_condition(req.filter.as_ref(), &used, narrow);
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1316,13 +1315,7 @@ fn read_interface_search(
                 })?,
         ),
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used).map(|c| {
-        if narrow && c.property != "$key" {
-            CandidateCondition { narrow: true, ..c }
-        } else {
-            c
-        }
-    });
+    let condition = candidate_condition(req.filter.as_ref(), &used, narrow);
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1730,7 +1723,7 @@ mod tests {
         let admission = principal.authority().admit(principal.session()).unwrap();
         let filter = Filter::Eq("status".into(), json!("open"));
         let used = BTreeSet::from(["status".to_string()]);
-        let condition = candidate_condition(Some(&filter), &used);
+        let condition = candidate_condition(Some(&filter), &used, false);
         let ctx = probe_ctx();
         let mut page = Page {
             ctx: &ctx,
