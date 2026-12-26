@@ -90,53 +90,46 @@ if cmd == "gh":
 
 if cmd == "ont":
     log_call(body)
-    q = json.loads(body) if body else {}
-    if argv[:1] == ["search"]:
-        ot = q.get("object_type")
-        n = bump(f"search_{ot}")
-        if n in S.get(f"search_{ot}_fail_at", []):
-            print("ont down", file=sys.stderr)
-            sys.exit(1)
-        if ot == "merge" and S.get("merge_seq") is not None:
-            rows = S["merge_seq"][min(n, len(S["merge_seq"]) - 1)]
-        elif ot == "review" and S.get("review_seq") is not None:
-            rows = S["review_seq"][min(n, len(S["review_seq"]) - 1)]
-        else:
-            rows = S.get(f"{ot}s", [])
-        objs = []
-        where = q.get("where") or {}
-        clauses = where.get("all") if "all" in where else ([where] if where else [])
-        for r in rows:
-            ok = True
-            for c in clauses:
-                if "eq" in c and r.get(c["eq"][0]) != c["eq"][1]:
-                    ok = False
-            if ok:
-                objs.append({
-                    "id": {"object_type": ot, "native_key": r["key"]},
-                    "head": {"fields": {k: {"value": v} for k, v in r.items() if k != "key"}},
-                })
-        print(json.dumps({"result": {"objects": objs}}))
-        sys.exit(0)
-    if argv[:2] == ["get", "merge"]:
-        key = argv[2]
-        n = bump("get_merge")
-        if n in S.get("get_merge_fail_at", []):
-            print("ont get failed", file=sys.stderr)
-            sys.exit(1)
-        if S.get("get_merge_seq") is not None:
-            rows = S["get_merge_seq"][min(n, len(S["get_merge_seq"]) - 1)]
-        else:
-            rows = S.get("merges", [])
-        for r in rows:
-            if r["key"] == key:
-                print(json.dumps({"result": {"object": {
-                    "id": {"object_type": "merge", "native_key": r["key"]},
-                    "head": {"fields": {k: {"value": v} for k, v in r.items() if k != "key"}},
-                }}}))
-                sys.exit(0)
+    if argv != ["search"]:
+        print(json.dumps({"status": "refused", "code": "invalid_argument"}), file=sys.stderr)
+        sys.exit(2)
+    try:
+        q = json.loads(body) if body else None
+    except ValueError:
+        q = None
+    if not isinstance(q, dict):
+        print(json.dumps({"status": "refused", "code": "invalid_argument"}), file=sys.stderr)
+        sys.exit(2)
+    ot = q.get("object_type")
+    n = bump(f"search_{ot}")
+    if n in S.get(f"search_{ot}_fail_at", []):
+        print("ont down", file=sys.stderr)
         sys.exit(1)
-    sys.exit(1)
+    if ot == "merge" and S.get("merge_seq") is not None:
+        rows = S["merge_seq"][min(n, len(S["merge_seq"]) - 1)]
+    elif ot == "review" and S.get("review_seq") is not None:
+        rows = S["review_seq"][min(n, len(S["review_seq"]) - 1)]
+    else:
+        rows = S.get(f"{ot}s", [])
+    objs = []
+    where = q.get("where") or {}
+    clauses = where.get("all") if "all" in where else ([where] if where else [])
+    for r in rows:
+        ok = True
+        for c in clauses:
+            if "eq" in c and r.get(c["eq"][0]) != c["eq"][1]:
+                ok = False
+        if ok:
+            objs.append({
+                "id": {
+                    "namespace": {"account": "root", "instance": "vps://palantirkc"},
+                    "native_key": r["key"],
+                    "object_type": ot,
+                },
+                "head": {"fields": {k: {"value": v} for k, v in r.items() if k != "key"}},
+            })
+    print(json.dumps({"result": {"objects": objs}}))
+    sys.exit(0)
 
 if cmd == "ap":
     log_call(body)
@@ -328,10 +321,8 @@ class RoadTest(unittest.TestCase):
             [],  # merge step before request
             [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "queued", "outcome": "pending", "queued_at": "2026-12-26T16:02:00Z"}],
             [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "queued_at": "2026-12-26T16:02:00Z", "closed_at": "2026-12-26T16:03:00Z"}],
-        ]
-        self.cfg["get_merge_seq"] = [
-            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
-            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z", "installed_at": "2026-12-26T16:05:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "queued_at": "2026-12-26T16:02:00Z", "closed_at": "2026-12-26T16:03:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "queued_at": "2026-12-26T16:02:00Z", "closed_at": "2026-12-26T16:03:00Z", "installed_at": "2026-12-26T16:05:00Z"}],
         ]
         self._save()
         p, out = self._run()
@@ -340,6 +331,7 @@ class RoadTest(unittest.TestCase):
         self.assertEqual(out["installed_at"], "2026-12-26T16:05:00Z")
         self.assertEqual(len(self._calls("lead-review")), 1)
         self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 1)
+        self.assertTrue(all(c["argv"] == ["search"] for c in self._calls("ont")))
 
     # spec: specs/ap/road.md#R2
     def test_02_check_red_stops_without_review(self):
@@ -364,13 +356,11 @@ class RoadTest(unittest.TestCase):
             [job_entry(status="queued", conclusion=None)],
             [job_entry(status="completed", conclusion="success")],
         ]
-        self.cfg["get_merge_seq"] = [
-            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
-        ]
         self.cfg["merge_seq"] = [
             [],  # already-landed check
             [],  # merge step before request
             [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
         ]
         self._save()
         p, out = self._run()
@@ -482,9 +472,9 @@ class RoadTest(unittest.TestCase):
         self.assertEqual(out["code"], "timeout")
         # 4) Restart from landed merge without installed_at, then installed
         self.cfg = json.loads(self.state.read_text(encoding="utf-8"))
-        self.cfg["merge_seq"] = None
-        self.cfg["merges"] = [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}]
-        self.cfg["get_merge_seq"] = [
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = [
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
             [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:06:00Z"}],
         ]
         self._save()
@@ -498,12 +488,14 @@ class RoadTest(unittest.TestCase):
     def test_10_held_by_window_then_installed(self):
         self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "accept", "report": "", "closed_at": "2026-12-26T16:01:00Z"}]
         self.cfg["merges"] = [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}]
-        self.last_json.write_text(json.dumps({"end": "refused", "code": "held_by_window", "until_at": "2026-12-26T18:00:00Z", "tip": COMMIT}), encoding="utf-8")
+        self.last_json.write_text(json.dumps({"end": "refused", "code": "held_by_window", "detail": {"suppression": "sup-1", "until_at": "2026-12-26T18:00:00Z"}, "tip": COMMIT}), encoding="utf-8")
         self._save()
         p1, o1 = self._run()
         self.assertEqual(p1.returncode, 3, p1.stdout)
         self.assertEqual((o1["end"], o1["at_step"], o1["code"]), ("stopped", "install", "held_by_window"))
         self.assertIn("2026-12-26T18:00:00Z", o1["why"] + o1["next"])
+        sup_calls = [c for c in self._calls("ont") if json.loads(c["extra"]).get("object_type") == "suppression"]
+        self.assertEqual(sup_calls, [])
         self.last_json.write_text(json.dumps({"end": "installed", "code": None, "tip": COMMIT}), encoding="utf-8")
         self.cfg["merges"][0]["installed_at"] = "2026-12-26T18:05:00Z"
         self._save()
@@ -576,8 +568,11 @@ class RoadTest(unittest.TestCase):
         self.cfg["runs_fail_at"] = [0]
         self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "accept", "report": "", "closed_at": "2026-12-26T16:01:00Z"}]
         self.cfg["merges"] = []
-        self.cfg["merge_seq"] = [[], [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:10:00Z"}]]
-        self.cfg["get_merge_seq"] = [[{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:10:00Z"}]]
+        self.cfg["merge_seq"] = [
+            [],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:10:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:10:00Z"}],
+        ]
         self._save()
         p1, o1 = self._run()
         self.assertEqual(p1.returncode, 0, p1.stdout)
@@ -637,6 +632,188 @@ class RoadTest(unittest.TestCase):
         while time.monotonic() < deadline and not marker.exists():
             time.sleep(0.05)
         self.assertTrue(marker.exists(), "running lead-review should not have been killed")
+
+    # spec: specs/ap/road.md#R7
+    def test_19_install_uses_search_by_head_and_matches_key(self):
+        self.cfg["merge_seq"] = [
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+            [{"key": "m-other", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:06:00Z"}],
+        ]
+        self._save()
+        p, out = self._run()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(out["end"], "installed")
+        self.assertEqual(out["merge"]["key"], "m-1")
+        self.assertEqual(out["installed_at"], "2026-12-26T16:06:00Z")
+        self.assertTrue(all(c["argv"] == ["search"] for c in self._calls("ont")))
+
+    # spec: specs/ap/road.md#R11
+    def test_20_failed_read_near_deadline_is_unread_and_waits_60(self):
+        # Case 1: gh pr view fails once with timeout shorter than 60s wait -> unread, not timeout.
+        self.cfg["pr_view_fail_at"] = [0]
+        self._save()
+        p1, o1 = self._run(extra=("--timeout", "30"))
+        self.assertEqual(p1.returncode, 1, p1.stdout)
+        self.assertEqual((o1["end"], o1["code"]), ("stopped", "unread"))
+        self.assertIn("gh boom", o1["why"])
+
+        # Case 2: install read fails twice with timeout=90 -> waits 60s (not 120s), then stops unread at 60s.
+        self.log.unlink(missing_ok=True)
+        self._record_path().unlink(missing_ok=True)
+        self.cfg = {
+            "head": HEAD,
+            "repo": OWNER_REPO,
+            "branch": "feat/x",
+            "runs": [run_entry()],
+            "jobs": [job_entry()],
+            "reviews": [],
+            "merges": [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+            "search_merge_fail_at": [1, 2],
+        }
+        self._save()
+        p2, o2 = self._run(extra=("--timeout", "90"))
+        self.assertEqual(p2.returncode, 1, p2.stdout)
+        self.assertEqual((o2["end"], o2["at_step"], o2["code"]), ("stopped", "install", "unread"))
+        self.assertEqual(o2["seconds"]["install"], 60)
+        self.assertIn("ont down", o2["why"])
+
+    # spec: specs/ap/road.md#R7
+    def test_21_passing_delivery_refusals_keep_waiting(self):
+        passing = [
+            {"end": "refused", "code": "busy", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+            {"end": "refused", "code": "build_busy", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+            {"end": "refused", "code": "disk_low", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+            {"end": "refused", "code": "install_running", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+            {"end": "refused", "code": "store_refused", "detail": {"store": "install_running"}, "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+            {"end": "refused", "code": "deliver_ci_pending", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"},
+        ]
+        for rec in passing:
+            with self.subTest(rec=rec):
+                self.log.unlink(missing_ok=True)
+                self._record_path().unlink(missing_ok=True)
+                self.cfg["counts"] = {}
+                self.cfg["merge_seq"] = [
+                    [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+                    [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+                    [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:06:00Z"}],
+                ]
+                self.last_json.write_text(json.dumps(rec), encoding="utf-8")
+                self._save()
+                p, out = self._run()
+                self.assertEqual(p.returncode, 0, f"{rec}: {p.stdout} {p.stderr}")
+                self.assertEqual(out["end"], "installed")
+
+        # Non-passing refusals still stop immediately.
+        for rec, want_code in [
+            ({"end": "refused", "code": "store_refused", "detail": {"store": "other_rule"}, "tip": COMMIT, "at": "2026-12-26T16:04:00Z"}, "store_refused"),
+            ({"end": "refused", "code": "deliver_ci_failed", "tip": COMMIT, "at": "2026-12-26T16:04:00Z"}, "deliver_ci_failed"),
+        ]:
+            with self.subTest(stop=want_code):
+                self.log.unlink(missing_ok=True)
+                self._record_path().unlink(missing_ok=True)
+                self.cfg["counts"] = {}
+                self.cfg["merge_seq"] = [
+                    [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+                    [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}],
+                ]
+                self.last_json.write_text(json.dumps(rec), encoding="utf-8")
+                self._save()
+                p, out = self._run()
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertEqual((out["end"], out["at_step"], out["code"]), ("stopped", "install", want_code))
+
+    # spec: specs/ap/road.md#R8
+    def test_22_held_by_window_reads_detail_until_at_only(self):
+        self.cfg["merges"] = [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "closed_at": "2026-12-26T16:03:00Z"}]
+        self.cfg["suppressions"] = [{"key": "sup-9", "status": "active", "until_at": "2026-12-26T23:00:00Z"}]
+        self.last_json.write_text(json.dumps({"end": "refused", "code": "held_by_window", "until_at": "2026-12-26T22:00:00Z", "tip": COMMIT}), encoding="utf-8")
+        self._save()
+        p, out = self._run()
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertEqual((out["end"], out["at_step"], out["code"]), ("stopped", "install", "held_by_window"))
+        self.assertNotIn("22:00:00Z", out["why"] + out["next"])
+        self.assertNotIn("23:00:00Z", out["why"] + out["next"])
+        sup_calls = [c for c in self._calls("ont") if json.loads(c["extra"]).get("object_type") == "suppression"]
+        self.assertEqual(sup_calls, [])
+
+    # spec: specs/ap/road.md#R4
+    # spec: specs/ap/road.md#R10
+    def test_23_review_timeout_exit_3_no_refusal(self):
+        self.cfg["review_sleep"] = 1.0
+        self.cfg["review_action"] = "accept"
+        self._save()
+        p1, o1 = self._run(extra=("--timeout", "0.3"))
+        self.assertEqual(p1.returncode, 3, p1.stdout)
+        self.assertEqual((o1["end"], o1["at_step"], o1["code"]), ("stopped", "review", "timeout"))
+        rec = json.loads(self._record_path().read_text(encoding="utf-8"))
+        self.assertFalse(rec.get("refusal"))
+
+        # Second call without --retry does not replay refusal and tries review again.
+        self.cfg = json.loads(self.state.read_text(encoding="utf-8"))
+        self.cfg["review_sleep"] = 0
+        self.cfg["reviews"] = []
+        self.cfg["merge_seq"] = [
+            [],
+            [],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+            [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "installed_at": "2026-12-26T16:05:00Z"}],
+        ]
+        self._save()
+        p2, o2 = self._run()
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertFalse(o2.get("again", False))
+        self.assertEqual(o2["end"], "installed")
+        self.assertEqual(len(self._calls("lead-review")), 2)
+
+    # spec: specs/ap/road.md#R6
+    def test_24_retry_after_closed_non_landed_merge(self):
+        self.cfg["reviews"] = [{"key": "rev-1", "kind": "packet", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "verdict": "accept", "report": "", "closed_at": "2026-12-26T16:01:00Z"}]
+        self.cfg["merges"] = [{"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "base_moved", "closed_at": "2026-12-26T16:02:00Z"}]
+        self._save()
+
+        # Without --retry: stops as before, no request.
+        p1, o1 = self._run()
+        self.assertEqual(p1.returncode, 1, p1.stdout)
+        self.assertEqual((o1["end"], o1["at_step"], o1["code"]), ("stopped", "merge", "base_moved"))
+        self.assertEqual(len(self._calls("ap")), 0)
+
+        # With --retry: one new request; survives stale poll showing only m-1, lands on m-2.
+        m1 = {"key": "m-1", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "base_moved", "closed_at": "2026-12-26T16:02:00Z"}
+        m2q = {"key": "m-2", "repository": OWNER_REPO, "head": HEAD, "status": "queued", "outcome": "pending", "queued_at": "2026-12-26T16:03:00Z"}
+        m2l = {"key": "m-2", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "landed", "merged_commit": COMMIT, "queued_at": "2026-12-26T16:03:00Z", "closed_at": "2026-12-26T16:04:00Z", "installed_at": "2026-12-26T16:06:00Z"}
+        self.cfg["counts"] = {}
+        self.cfg["on_merge_req_add"] = False
+        self.cfg["queued_merge_key"] = "m-2"
+        self.cfg["merge_seq"] = [
+            [m1],       # already-landed check
+            [m1],       # merge step before request
+            [m1],       # stale poll after request (m-2 not yet visible)
+            [m1, m2q],  # m-2 queued
+            [m1, m2l],  # m-2 landed
+            [m1, m2l],  # install poll
+        ]
+        self._save()
+        p2, o2 = self._run(extra=("--retry",))
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(o2["end"], "installed")
+        self.assertEqual(o2["merge"]["key"], "m-2")
+        self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 1)
+
+        # With --retry, if the new request also closes without landing, stops with new outcome (no 2nd request).
+        self.log.unlink(missing_ok=True)
+        m2c = {"key": "m-2", "repository": OWNER_REPO, "head": HEAD, "status": "closed", "outcome": "conflict", "queued_at": "2026-12-26T16:03:00Z", "closed_at": "2026-12-26T16:04:00Z"}
+        self.cfg["counts"] = {}
+        self.cfg["merge_seq"] = [
+            [m1],
+            [m1],
+            [m1, m2c],
+        ]
+        self._save()
+        p3, o3 = self._run(extra=("--retry",))
+        self.assertEqual(p3.returncode, 1, p3.stdout)
+        self.assertEqual((o3["end"], o3["at_step"], o3["code"]), ("stopped", "merge", "conflict"))
+        self.assertEqual(len([c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]), 1)
 
 
 if __name__ == "__main__":
