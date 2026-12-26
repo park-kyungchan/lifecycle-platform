@@ -208,6 +208,7 @@ class ArchiveEnv:
         for d in (self.bin, self.home, self.proc, self.state, self.remote, self.work, self.root_a, self.private):
             os.makedirs(d, exist_ok=True)
         os.chmod(self.state, 0o700)
+        write_file(os.path.join(self.state, "held-paths.json"), json.dumps({"schema_version": 1, "held": []}), mode=0o600)
         write_file(self.build_lock, "")
         self.rcp = write_file(os.path.join(tmp, "recipient.pub"), "PUBKEY-ONE\n")
         with open(self.rcp, "rb") as f:

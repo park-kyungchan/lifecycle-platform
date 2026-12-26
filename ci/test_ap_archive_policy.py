@@ -215,6 +215,8 @@ class PolicyEnv:
                   self.agy, self.evals, self.units, self.corpus, self.reviews, self.private):
             os.makedirs(d, exist_ok=True)
         os.chmod(self.state, 0o700)
+        write_file(os.path.join(self.state, "held-paths.json"), json.dumps({"schema_version": 1, "held": []}))
+        os.chmod(os.path.join(self.state, "held-paths.json"), 0o600)
         self.rcp = write_file(os.path.join(tmp, "rcp.pub"), "PUB\n")
         self.cfg = write_file(os.path.join(tmp, "cfg.json"),
                               json.dumps({"remote": "r:x", "recipient": self.rcp}))

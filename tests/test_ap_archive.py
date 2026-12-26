@@ -315,6 +315,9 @@ class ProtectionRulesTest(unittest.TestCase):
     def test_kept_protected_counts_and_not_sent_to_store(self):
         state_dir = os.path.join(self.base, "state")
         os.makedirs(state_dir, mode=0o700)
+        with open(os.path.join(state_dir, "held-paths.json"), "w") as f:
+            json.dump({"schema_version": 1, "held": []}, f)
+        os.chmod(os.path.join(state_dir, "held-paths.json"), 0o600)
         proc_dir = os.path.join(self.base, "proc")
         os.makedirs(proc_dir)
         # Task dir with clean file, repo dir with 1 present + 1 absent file, and plain-named dir holding a phone file.
