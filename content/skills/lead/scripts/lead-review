@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run one fresh Opus 5.6 review of a pull request head and record its verdict in the store."""
-import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures as cf, fnmatch, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -405,7 +405,7 @@ goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.di
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
 prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"again": a.again} if a.again else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
 def read_dir_args(raw_dirs):
@@ -492,6 +492,19 @@ def ask_missing_gates(i, text, miss):
 def write_rep(v, body, weakened=()):
     findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
     Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+def show_after_repair(repository, pr_num, clone_dir):
+    script = Path(__file__).resolve().parent / "after-repair"
+    if not script.is_file(): return
+    proc = None
+    try:
+        proc = subprocess.Popen([str(script), repository, str(pr_num)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", env={**os.environ, "LEAD_CLONE": clone_dir}, start_new_session=True)
+        out, _ = proc.communicate(timeout=5)
+        if proc.returncode == 0 and out: print(out, end="" if out.endswith("\n") else "\n")
+    except Exception: pass
+    finally:
+        if proc is not None and proc.poll() is None:
+            try: os.killpg(proc.pid, signal.SIGKILL); proc.wait(timeout=1.0)
+            except Exception: pass
 def close_review(v, word=None, retry_unread=False, gate_notes=None):
     req = {**who, "report": rep, **({"owner_word": word} if word else {})}
     for attempt in range(2 if retry_unread else 1):
@@ -504,6 +517,7 @@ def close_review(v, word=None, retry_unread=False, gate_notes=None):
                 for kind in ("less", "new"):
                     for f in gate_notes.get(kind) or ():
                         print(f"gate {kind}: {f}")
+            if v == "repair": show_after_repair(repo, a.pr, a.clone)
             sys.exit(0 if v == "accept" else 1)
         ecode = (closed.get("error") or {}).get("code", "close_refused")
         if retry_unread and attempt == 0 and ecode == "gate_files_unread": time.sleep(gate_wait); continue
