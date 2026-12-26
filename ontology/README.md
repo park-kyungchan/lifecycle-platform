@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 62).
+`ontology/work.schema.json` (version 63).
 
-In `work@62`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@63`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -67,7 +67,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@62` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@63` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -926,3 +926,14 @@ Additive and not breaking.
 - `sql_policy_burnin_ready` drops the 72h wait for `v3_host_restore`: requires `>= min_passes` passes of `ap-disk-auto-prune.service` since `granted_at` with `outcome = 'ok'` and a member for the policy with `member_result = 'ok'` and `reason_code = 'dry_run_eligible'`, and the newest pass since `granted_at` is such a one.
 - `sql_policy_word_target` appends `:` and the sorted comma-joined native keys of `disregarded_holds` for `v3_host_restore`; `v1_ciphertext_proof` and `v2_pc_decrypt_attest` are byte for byte identical to 61. `answer_bytes` stays `300`, refusing longer targets without cutting.
 - `ontology/migrate` carries nothing for the pair `61 62`.
+
+## Version 63: wider `v3_host_restore` scope, host-local holds, and 600-byte owner word target
+
+Additive and not breaking.
+
+- No new `archive_class_kind` values (`14`, unchanged from 62).
+- `sql_policy_scope_valid` for `v3_host_restore`: admits the 8 classes (`session-records`, `agy-sessions`, `claude-homes`, `task-dirs`, `evals-gt7d`, `units-closed-gt7d`, `deliver-reviews-gt7d`, `corpus-releases-old`), refusing all other 6 (`archive-cold`, `pg-dumps-old`, `codex-homes`, `ont-v2-frozen`, `pg-hot-dumps-old`, `rebuildable`) with `class_not_allowed_for_v3`; allows `grace_days >= 0` (`grace_negative` below 0); raises bounds for `v3_host_restore` alone to `max_bytes_per_cycle <= 21474836480`, `max_bytes_per_day <= 68719476736`, and `max_files_per_cycle <= 300000`. For `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, every answer stays as in 62.
+- `sql_auto_prune_gate_ok`: returns `upload_only_class` for `codex-homes` always, and for `deliver-reviews-gt7d` only when the policy is not `v3_host_restore`. For `v3_host_restore`, an active hold blocks when it has no subject, or its subject is the host `local`, or this archive (excluding `disregarded_holds`); a hold on another host does not block. For `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, every answer stays as in 62.
+- `owner_word.target`, `grant_owner_word.parameters.target`, `use_owner_word.parameters.target` `max_bytes` and `sql_policy_word_target.answer_bytes` are raised from `300` to `600` (refusing longer targets without cutting; `answer_bytes` bounds compact JSON including its 2 quotes). The limit of 600 bytes holds for every profile, so a v1 or v2 policy with a long id may now be granted that 62 refused for its length; its scope, bounds and both words are checked as before.
+- Burn-in, expiry and revoke are unchanged.
+- `ontology/migrate` carries nothing for the pair `62 63`.
