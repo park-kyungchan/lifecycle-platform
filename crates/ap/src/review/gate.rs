@@ -22,6 +22,14 @@ pub(crate) struct GateAnswers {
     pub missing: Vec<String>,
     pub weakened: Vec<String>,
     pub less: Vec<String>,
+    pub new: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct AcceptGates {
+    pub less: Vec<String>,
+    pub new: Vec<String>,
+    pub list_not_refreshed: bool,
 }
 
 pub(super) fn hex40(s: &str) -> bool {
@@ -628,8 +636,9 @@ fn changed_gate_files(
 enum AnswerKind {
     No = 1,
     Less = 2,
-    Unreadable = 3,
-    Yes = 4,
+    New = 3,
+    Unreadable = 4,
+    Yes = 5,
 }
 
 fn strip_list_mark(s: &str) -> &str {
@@ -673,6 +682,23 @@ fn strip_path_prefix<'a>(s: &'a str, file: &str) -> Option<&'a str> {
     None
 }
 
+fn names_no_check(check: &str) -> bool {
+    let mut parts = check.split_whitespace();
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    match parts.next() {
+        None => ["none", "nothing", "nobody", "n/a", "na", "unknown"]
+            .iter()
+            .any(|w| first.eq_ignore_ascii_case(w)),
+        Some(second) if parts.next().is_none() => {
+            first.eq_ignore_ascii_case("no")
+                && (second.eq_ignore_ascii_case("check") || second.eq_ignore_ascii_case("one"))
+        }
+        Some(_) => false,
+    }
+}
+
 fn parse_verdict(raw: &str) -> Option<AnswerKind> {
     let trimmed = raw.trim();
     let unwrapped = strip_wrapped_pair(trimmed, "**")
@@ -697,6 +723,26 @@ fn parse_verdict(raw: &str) -> Option<AnswerKind> {
             .trim();
         if w.eq_ignore_ascii_case("less") && !rest.trim().is_empty() {
             return Some(AnswerKind::Less);
+        }
+        if w.eq_ignore_ascii_case("new") {
+            let lower = rest.to_ascii_lowercase();
+            let phrase = "still judged by";
+            if let Some(pos) = lower.rfind(phrase) {
+                let before_ok = rest[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let what = rest[..pos]
+                    .trim()
+                    .trim_end_matches([';', ',', '.', '—', '-'])
+                    .trim();
+                let after_phrase = &rest[pos + phrase.len()..];
+                let has_space = after_phrase.starts_with([' ', '\t']);
+                let check = after_phrase.trim_matches(|c: char| !c.is_alphanumeric());
+                if before_ok && has_space && !what.is_empty() && !names_no_check(check) {
+                    return Some(AnswerKind::New);
+                }
+            }
         }
     }
     None
@@ -774,9 +820,10 @@ pub(crate) fn parse_answers(files: &[String], report: &[u8]) -> GateAnswers {
     let mut out = GateAnswers::default();
     for (file, rank) in files.iter().zip(best) {
         match rank {
-            0 | 3 => out.missing.push(file.clone()),
+            0 | 4 => out.missing.push(file.clone()),
             2 => out.less.push(file.clone()),
-            4 => out.weakened.push(file.clone()),
+            3 => out.new.push(file.clone()),
+            5 => out.weakened.push(file.clone()),
             _ => {}
         }
     }
@@ -847,6 +894,7 @@ pub(super) fn execute(s: &mut impl System, r: &Value) -> Result<Value, Failure> 
             "missing": answers.missing,
             "weakened": answers.weakened,
             "less": answers.less,
+            "new": answers.new,
         })
     } else {
         json!({"files": gates.files})
@@ -860,32 +908,35 @@ pub(super) fn execute(s: &mut impl System, r: &Value) -> Result<Value, Failure> 
     Ok(out)
 }
 
-/// Enforces R17 and R18 on `ap review close` with `Verdict: accept`; returns `(less, list_not_refreshed)`.
+/// Enforces R17 and R18 on `ap review close` with `Verdict: accept`; returns `AcceptGates`.
 pub(super) fn check_accept(
     s: &mut impl System,
     r: &Value,
     review_fields: &Value,
     report_bytes: &[u8],
-) -> Result<(Vec<String>, bool), Failure> {
+) -> Result<AcceptGates, Failure> {
     if review_fields["kind"] != "packet" {
-        return Ok((vec![], false));
+        return Ok(AcceptGates::default());
     }
     let Some(repository) = review_fields["repository"]
         .as_str()
         .filter(|t| !t.is_empty())
     else {
-        return Ok((vec![], false));
+        return Ok(AcceptGates::default());
     };
     let head = review_fields["head"]
         .as_str()
         .filter(|h| hex40(h))
         .ok_or_else(|| unread("head", "review_head_unreadable", None))?;
     let Some(clone) = resolve_clone(s, repository)? else {
-        return Ok((vec![], false));
+        return Ok(AcceptGates::default());
     };
     let gates = changed_gate_files(s, &clone, head)?;
     if gates.files.is_empty() {
-        return Ok((vec![], gates.list_not_refreshed));
+        return Ok(AcceptGates {
+            list_not_refreshed: gates.list_not_refreshed,
+            ..AcceptGates::default()
+        });
     }
     let answers = parse_answers(&gates.files, report_bytes);
     if !answers.missing.is_empty() {
@@ -907,5 +958,9 @@ pub(super) fn check_accept(
         let store = r.get("store").and_then(Value::as_str);
         check_owner_word(s, store, word, |t| weakened_target(t, repository, pr, head))?;
     }
-    Ok((answers.less, gates.list_not_refreshed))
+    Ok(AcceptGates {
+        less: answers.less,
+        new: answers.new,
+        list_not_refreshed: gates.list_not_refreshed,
+    })
 }
