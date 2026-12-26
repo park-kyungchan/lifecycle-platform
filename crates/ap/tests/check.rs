@@ -6264,15 +6264,113 @@ fn r4_short_timeout_skips_stopped_cloud_host_and_says_so() {
             );
             let rec = w.records().pop().unwrap();
             assert_eq!(
-                (&rec["host"], &rec["reason"], &rec["exit"]),
+                (
+                    &rec["host"],
+                    &rec["reason"],
+                    &rec["cloud_reason"],
+                    &rec["exit"]
+                ),
                 (
                     &Value::from("not_run"),
                     &Value::from(pc_reason),
+                    &Value::from("cloud_short_timeout"),
                     &Value::from(75)
                 ),
                 "{pc_flag} {status}"
             );
         }
+    }
+
+    // RUNNING cloud VM whose engine differs on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_engine_differs"`.
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    write(
+        &w.p("cloud/bin/ont"),
+        &format!("#!/bin/sh\necho 'ont 0.1.0 {other}'\n"),
+        0o755,
+    );
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let _ = fs::remove_file(w.p("cloud/gcloud-calls"));
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} engine_differs: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} engine_differs: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} engine_differs"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_engine_differs"),
+                &Value::from(75)
+            ),
+            "{pc_flag} engine_differs"
+        );
+    }
+
+    // Failing `gcloud describe` on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_start_failed"`.
+    write(&w.p("bin/gcloud"), "#!/bin/sh\nexit 1\n", 0o755);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} describe_fail: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} describe_fail: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} describe_fail"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_start_failed"),
+                &Value::from(75)
+            ),
+            "{pc_flag} describe_fail"
+        );
     }
 }
 

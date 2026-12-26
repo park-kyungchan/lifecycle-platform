@@ -3910,7 +3910,7 @@ exit 2
         let mut r = f.request("implementer");
         r["env"] = json!({"AP_CHECK_CLOUD_ONLY": "1"});
         f.then(&format!(
-            "AP_POLICY_FILE={policy} ap check {repo} -- sh -c 'echo via-stage' > {out} 2> {err}\n",
+            "AP_POLICY_FILE={policy} ap check --cloud-only {repo} -- sh -c 'echo via-stage' > {out} 2> {err}\n",
             policy = f.s("policy.json"),
             out = f.s("stage.out"),
             err = f.s("stage.err"),
@@ -3932,7 +3932,18 @@ exit 2
             f.text("bin/then.rc"),
             f.text("bin/then.err"),
         );
-        assert!(stage_err.starts_with("check: on pc ("), "{stage_err}");
+        let stage_err_lines: Vec<&str> = stage_err.lines().collect();
+        assert_eq!(
+            stage_err_lines.first().copied(),
+            Some("check: --cloud-only is decided by the run, not by a stage"),
+            "{stage_err}"
+        );
+        assert!(
+            stage_err_lines
+                .get(1)
+                .is_some_and(|l| l.starts_with("check: on pc (")),
+            "{stage_err}"
+        );
         assert!(t.join("pc/calls").exists(), "PC must be probed");
         assert!(!t.join("cloud/calls").exists(), "cloud must not be probed");
         let rows = rows_of(&t);
@@ -3941,6 +3952,39 @@ exit 2
             assert_eq!(row["host"], "pc", "{row}");
             assert!(row.get("cloud_reason").is_none(), "{row}");
         }
+    }
+
+    // 2b. AP_CHECK_CLOUD_ONLY=0 in the request's env does not stop the door opening, and is
+    //     refused by the stage's own ap check.
+    {
+        let f = Fake::new().with_policy();
+        setup_dual(&f);
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let mut r = f.request("implementer");
+        r["env"] = json!({"AP_CHECK_CLOUD_ONLY": "0"});
+        f.then(&format!(
+            "AP_POLICY_FILE={policy} ap check {repo} -- sh -c 'echo never' > {out} 2> {err}; echo $? > {rc}\n",
+            policy = f.s("policy.json"),
+            out = f.s("stage.out"),
+            err = f.s("stage.err"),
+            rc = f.s("stage.rc"),
+        ));
+        let running = f.start(r, true);
+        wait_for("stage check", || t.join("bin/then.rc").exists());
+        let (_, err, closing) = ask(&door, &check_request(&repo, &["sh", "-c", "echo raw-ok"]));
+        assert_eq!(closing, Some(json!({"exit": 0})));
+        assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
+        let (f, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        assert_eq!(fs::read_to_string(t.join("stage.rc")).unwrap().trim(), "2");
+        let stage_err = fs::read_to_string(t.join("stage.err")).unwrap();
+        let e: Value = serde_json::from_str(stage_err.trim()).unwrap();
+        assert_eq!(
+            (e["error"]["code"].as_str(), e["error"]["field"].as_str()),
+            (Some("invalid_input"), Some("cloud_only")),
+            "{stage_err}"
+        );
+        drop(f);
     }
 
     // 3. AP_CHECK_CLOUD_ONLY=0 in the ap run process environment ends the opening of the door.
@@ -3955,8 +3999,67 @@ exit 2
         assert_eq!(status, 3, "{v}");
         assert_eq!(v["state"], "failed", "{v}");
         assert_eq!(v["unmet"], "launch", "{v}");
+        assert_eq!(
+            v["cause"],
+            json!({"code": "door_failed", "at": "launch"}),
+            "{v}"
+        );
         assert!(f.launches.is_empty(), "{:?}", f.launches);
         assert!(fs::symlink_metadata(&door).is_err(), "no door socket");
+    }
+
+    // 3b. AP_CHECK_CLOUD_ONLY=1 in the ap run process environment without hosts.cloud (no policy
+    //     file, policy without hosts, policy with hosts.pc and no hosts.cloud) refuses to open
+    //     the door with cause door_failed and launches nothing.
+    for case in ["no_policy", "no_hosts", "pc_only"] {
+        let mut f = Fake::new();
+        if case != "no_policy" {
+            f = f.with_policy();
+        }
+        setup_dual(&f);
+        match case {
+            "no_policy" => {
+                let _ = fs::remove_file(f.t.join("policy.json"));
+            }
+            "no_hosts" => {
+                write(
+                    &f.t.join("policy.json"),
+                    &json!({"models": {"allowed": ["sonnet"], "never": []}, "accounts": {"claude": [f.s("a1")]}}).to_string(),
+                    0o644,
+                );
+            }
+            "pc_only" => {
+                write(
+                    &f.t.join("policy.json"),
+                    &json!({
+                        "models": {"allowed": ["sonnet"], "never": []},
+                        "accounts": {"claude": [f.s("a1")]},
+                        "hosts": {"pc": {"ssh": "tester@fake-pc", "work": f.s("pc/work"), "busy_load": 1.0}}
+                    })
+                    .to_string(),
+                    0o644,
+                );
+            }
+            _ => unreachable!(),
+        }
+        f.env.push(("AP_CHECK_CLOUD_ONLY".into(), "1".into()));
+        let door = f.door();
+        let r = f.request("implementer");
+        let (f, result) = f.run(r);
+        let (v, status) = result.unwrap();
+        assert_eq!(status, 3, "{case}: {v}");
+        assert_eq!(v["state"], "failed", "{case}: {v}");
+        assert_eq!(v["unmet"], "launch", "{case}: {v}");
+        assert_eq!(
+            v["cause"],
+            json!({"code": "door_failed", "at": "launch"}),
+            "{case}: {v}"
+        );
+        assert!(f.launches.is_empty(), "{case}: {:?}", f.launches);
+        assert!(
+            fs::symlink_metadata(&door).is_err(),
+            "{case}: no door socket"
+        );
     }
 
     // 4. Cloud busy through the door when the PC is asked first: answers and records cloud_reason.
