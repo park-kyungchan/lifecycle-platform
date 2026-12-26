@@ -135,8 +135,8 @@ struct LateStop {
 
 /// Verifier disagreement & recall telemetry across both `merged` and `stopped` units in `[since, until]`.
 struct RecallTelemetry {
-    late_lead_rejected_rounds: usize,
-    verifier_accepted_rounds: usize,
+    late_lead_rejected_rounds: Value,
+    verifier_accepted_rounds: Value,
     late_lead_reject_rate: Value,
     recall: Value,
     tp: Value,
@@ -150,14 +150,15 @@ fn collect_recall(
     s: &mut impl System,
     st: Option<&str>,
     intent: &str,
+    all_units: &[(String, Value)],
     in_window: &dyn Fn(&str) -> bool,
     merged_keys: &BTreeSet<&str>,
+    extra_landed: usize,
 ) -> Result<RecallTelemetry, Failure> {
-    let all_units = store::search_every(s, st, "unit", store::STATUS_PAGE)?.0;
-    let mut stopped_units: BTreeMap<String, Value> = BTreeMap::new();
+    let mut stopped_units: BTreeMap<String, &Value> = BTreeMap::new();
     for (k, u) in all_units {
         if u["intent"]["native_key"] == intent && u["state"] == "stopped" {
-            stopped_units.insert(k, u);
+            stopped_units.insert(k.clone(), u);
         }
     }
 
@@ -351,6 +352,7 @@ fn collect_recall(
 
     let accepted_n = accepted_rounds.len();
     let late_n = late_rejected_rounds.len();
+    let no_unit_scope = scope_units.is_empty() && extra_landed > 0;
     let (recall, tp_v, fn_v, fp_v) = if labeled == 0 {
         (Value::Null, Value::Null, Value::Null, Value::Null)
     } else {
@@ -361,16 +363,21 @@ fn collect_recall(
             json!(fp),
         )
     };
+    let (late_v, accepted_v, recurring_v) = if no_unit_scope {
+        (Value::Null, Value::Null, Value::Null)
+    } else {
+        (json!(late_n), json!(accepted_n), recurring_defect_classes)
+    };
 
     Ok(RecallTelemetry {
-        late_lead_rejected_rounds: late_n,
-        verifier_accepted_rounds: accepted_n,
+        late_lead_rejected_rounds: late_v,
+        verifier_accepted_rounds: accepted_v,
         late_lead_reject_rate: ratio(late_n, accepted_n, 1000.0),
         recall,
         tp: tp_v,
         fn_count: fn_v,
         fp: fp_v,
-        recurring_defect_classes,
+        recurring_defect_classes: recurring_v,
         stop_log_cut,
     })
 }
@@ -446,7 +453,44 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 .is_some_and(in_window)
         })
         .collect();
-    let merged = rows.len();
+    let unit_merged = rows.len();
+    let mine: BTreeSet<&str> = rows.iter().filter_map(|r| r["unit"].as_str()).collect();
+    let all_units = store::search_every(s, st, "unit", store::STATUS_PAGE)?.0;
+    let unit_intent: BTreeMap<&str, &str> = all_units
+        .iter()
+        .filter_map(|(k, u)| Some((k.as_str(), u["intent"]["native_key"].as_str()?)))
+        .collect();
+    // Count landed merges of the intent in `[since, until]` (inclusive) that are not already counted via `rows`.
+    let until_next = day_start(&until)
+        .and_then(|t| t.checked_add(DAY))
+        .map(|t| crate::watch::utc(t)[..10].to_owned())
+        .unwrap_or_else(|| until.clone());
+    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", since]}, {"lt": ["closed_at", until_next]}]});
+    let msel = ["outcome", "closed_at", "intent", "unit"];
+    let merges = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
+    let extra_landed = merges
+        .iter()
+        .filter(|(_, m)| {
+            if m["outcome"] != "landed"
+                || !m["closed_at"]
+                    .as_str()
+                    .and_then(|t| t.get(..10))
+                    .is_some_and(in_window)
+            {
+                return false;
+            }
+            let unit_key = m["unit"]["native_key"].as_str();
+            if unit_key.is_some_and(|u| mine.contains(u)) {
+                return false;
+            }
+            let merge_intent = m["intent"]["native_key"]
+                .as_str()
+                .or_else(|| unit_key.and_then(|u| unit_intent.get(u).copied()));
+            merge_intent == Some(intent.as_str())
+        })
+        .count();
+    let merged = unit_merged + extra_landed;
+    let no_unit_merges = unit_merged == 0 && extra_landed > 0;
     let days = (day_start(&until).unwrap_or(0) - day_start(&since).unwrap_or(0)) / DAY + 1;
     let numbers = rows
         .iter()
@@ -468,9 +512,8 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
     }
     // The page looks of the merged units: their closed reviews of kind `page`, in the order of their closing.
-    let mine: BTreeSet<&str> = rows.iter().filter_map(|r| r["unit"].as_str()).collect();
     let mut looks: BTreeMap<String, Vec<Look>> = BTreeMap::new();
-    if merged > 0 {
+    if unit_merged > 0 {
         let filter = json!({"all": [{"eq": ["kind", "page"]}, {"eq": ["status", "closed"]}]});
         for (key, r) in
             store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
@@ -500,16 +543,21 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             after += l.len() - n - 1;
         }
     }
-    let recall = collect_recall(s, st, &intent, &in_window, &mine)?;
+    let recall = collect_recall(s, st, &intent, &all_units, &in_window, &mine, extra_landed)?;
     let log_cut = rows.iter().any(|r| r["log_cut"] == true) || recall.stop_log_cut;
+    let (units_stopped_v, stops_v) = if no_unit_merges {
+        (Value::Null, Value::Null)
+    } else {
+        (json!(stopped), json!(stops))
+    };
     let mut answer = json!({"intent": intent, "since": since, "until": until, "merged": merged,
         "merged_a_day": (merged as f64 / days as f64 * 100.0).round() / 100.0,
         "median_minutes": median(numbers),
         "packet_first_accept": ratio(accepted, verdicts.len(), 1000.0),
-        "units_stopped": stopped, "stops": stops,
-        "page_looks": ratio(total, merged, 100.0),
-        "looks_after_accept": ratio(after, merged, 100.0),
-        "first_accept": ratio(first, merged, 1000.0),
+        "units_stopped": units_stopped_v, "stops": stops_v,
+        "page_looks": ratio(total, unit_merged, 100.0),
+        "looks_after_accept": ratio(after, unit_merged, 100.0),
+        "first_accept": ratio(first, unit_merged, 1000.0),
         "log_cut": log_cut,
         "late_lead_rejected_rounds": recall.late_lead_rejected_rounds,
         "verifier_accepted_rounds": recall.verifier_accepted_rounds,

@@ -1141,6 +1141,78 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             broken = git("rev-parse", "HEAD")
             self.assertEqual(scope("push", change(broken, "docs/note.md"), trunk=broken), answer("true", "true", broken))
 
+    # spec: specs/ap/ci.md#R20
+    def test_scope_reads_job_inputs_from_base_not_from_the_change(self):
+        # Fails before: scope opened ci/job-inputs.json from the checked-out change, so a PR adding
+        # crates/** and ci/** to its own no_test skipped every Rust job.
+        script = extract_test_scope_script(self.text)
+        with tempfile.TemporaryDirectory(prefix="r20-scope-base-test.") as td:
+            root = Path(td)
+            repo, bin_dir = root / "repo", root / "bin"
+            repo.mkdir()
+            bin_dir.mkdir()
+            (bin_dir / "gh").write_text("#!/bin/sh\necho 'gh was called' >&2\nexit 1\n", encoding="utf-8")
+            (bin_dir / "gh").chmod(0o755)
+            git_env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "HOME": str(root),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+
+            def git(*args, cwd=repo):
+                return subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@e", *args],
+                    cwd=cwd, env=git_env, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            def scope(checked_out):
+                shutil.rmtree(root / "co", ignore_errors=True)
+                (root / "co").mkdir()
+                git("init", "-q", cwd=root / "co")
+                git("fetch", "-q", "--depth=2", f"file://{repo}", checked_out, cwd=root / "co")
+                git("checkout", "-q", "--detach", "FETCH_HEAD", cwd=root / "co")
+                out = root / "gh.out"
+                out.unlink(missing_ok=True)
+                env = dict(git_env, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge", GITHUB_OUTPUT=str(out))
+                r = subprocess.run(["bash", "-c", script], cwd=root / "co", env=env, capture_output=True, text=True)
+                self.assertEqual((r.returncode, "gh was called" in r.stderr), (0, False), (r.stdout, r.stderr))
+                return dict(line.split("=", 1) for line in r.stdout.splitlines())
+
+            git("init", "-q", "-b", "main")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            (repo / "ci").mkdir()
+            shutil.copy2(JOB_INPUTS_FILE, repo / "ci" / "job-inputs.json")
+            (repo / "crates").mkdir()
+            (repo / "crates" / "lib.rs").write_text("pub fn x() -> u32 { 1 }\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+
+            # Change widens its own ci/job-inputs.json to skip crates/** and ci/**.
+            git("checkout", "-q", "--detach", base)
+            tampered = json.loads(JOB_INPUTS_FILE.read_text(encoding="utf-8"))
+            tampered["no_test"] = [*tampered["no_test"], "crates/**", "ci/**"]
+            (repo / "ci" / "job-inputs.json").write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+            (repo / "crates" / "lib.rs").write_text("pub fn x() -> u32 { 2 }\n", encoding="utf-8")
+            git("commit", "-qam", "tamper")
+            head = git("rev-parse", "HEAD")
+            merge = git("commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "merge")
+            self.assertEqual(scope(merge), {"run_rust": "true", "engine_changed": "false", "base_sha": base})
+
+            # Unreadable (absent) base ci/job-inputs.json runs every job.
+            git("checkout", "-q", "--detach", base)
+            git("rm", "-q", "ci/job-inputs.json")
+            git("commit", "-qm", "no-list-base")
+            no_list_base = git("rev-parse", "HEAD")
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs" / "note.md").write_text("note\n", encoding="utf-8")
+            git("add", "docs/note.md")
+            git("commit", "-qm", "doc-only")
+            doc_head = git("rev-parse", "HEAD")
+            doc_merge = git("commit-tree", f"{doc_head}^{{tree}}", "-p", no_list_base, "-p", doc_head, "-m", "merge")
+            self.assertEqual(scope(doc_merge), {"run_rust": "true", "engine_changed": "true", "base_sha": no_list_base})
+
     # spec: specs/ap/ci.md#R4
     def test_r4_every_pushed_head_gets_one_run_whether_or_not_its_pull_request_is_a_draft(self):
         # The draft state is read nowhere, and the ready mark is no trigger, so it starts no second run.
