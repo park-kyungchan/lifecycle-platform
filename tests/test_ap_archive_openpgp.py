@@ -119,6 +119,8 @@ class ProveTests(unittest.TestCase):
         self.remote = self.tmp / "remote"
         self.state = self.tmp / "state"
         self.state.mkdir(mode=0o700)
+        (self.state / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(self.state / "held-paths.json", 0o600)
         self.calls = self.tmp / "calls.log"
         self.recipient, self.secret_key = self._generate_keypair("prove-a")
         self.cfg = self.tmp / "backup.json"
