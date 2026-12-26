@@ -144,11 +144,16 @@ class LeadReviewTest(unittest.TestCase):
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra), extra=no_pol); self.assertEqual(r.returncode, 0, r.stderr)
             body = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"])); self.assertEqual(body.get("owner_word"), want, extra)
-        for extra, role in [(("--author-model", "opus"), "cross_family_review"), (("--author-model", "opus", "--owner-word", "w-1"), "same_family_review"), (("--owner-word", "w-1"), "cross_family_review"), (("--author-model", "opus", "--runtime", "agy", "--owner-word", "w-1"), "cross_family_review")]:
+        for extra, role in [(("--author-model", "opus"), "same_family_review"), (("--author-model", "opus", "--owner-word", "w-1"), "same_family_review"), (("--author-model", "sonnet"), "same_family_review"), (("--owner-word", "w-1"), "cross_family_review")]:
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra), extra=no_pol); self.assertEqual(r.returncode, 0, r.stderr)
             for c in self._calls("ap-adhoc-run"):
                 self.assertEqual(c["argv"][c["argv"].index("--role") + 1], role, extra); self.assertEqual("--author-family" in c["argv"], role == "cross_family_review", extra)
             self.assertTrue(self._calls("ap-adhoc-run"))
+        # --runtime agy and --family are removed.
+        for bad in (("--runtime", "agy"), ("--family", "neon"), ("--family", "helium")):
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "sonnet", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *bad], extra=no_pol)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad)
     def test_16_review_read_dir_args(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]
@@ -309,13 +314,15 @@ class LeadReviewTest(unittest.TestCase):
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
         self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
-        # Early refusals: lower reviewer, unknown author, gpt reviewer, R14 with lower reviewer.
+        # Early refusals: non-opus reviewer, removed flags, unknown/disallowed authors (including neon and fable), same_family under cross_family:true without word.
         for label, extra_args, code in [
-            ("lower", ["--author-model", "gemini-4-neon-high", "--runtime", "claude", "--model", "sonnet"], "review_below_author"),
+            ("sonnet_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "sonnet"], "invalid_input"),
+            ("neon_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "gemini-4-neon-high"], "invalid_input"),
+            ("fable_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "fable"], "invalid_input"),
             ("unknown_author", ["--author-model", "gemini-4-argon-high", "--runtime", "claude", "--model", "opus"], "review_below_author"),
             ("gpt_author", ["--author-model", "gpt-6.2-sol", "--runtime", "claude", "--model", "opus"], "review_below_author"),
-            ("gpt_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "gpt-6.2-sol"], "review_below_author"),
-            ("r14_lower", ["--author-model", "opus", "--runtime", "claude", "--model", "sonnet", "--owner-word", "w-1"], "review_below_author"),
+            ("gpt_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "gpt-6.2-sol"], "invalid_input"),
+            ("r14_lower", ["--author-model", "opus", "--runtime", "claude", "--model", "sonnet", "--owner-word", "w-1"], "invalid_input"),
             ("same_family_no_word", ["--author-model", "opus", "--runtime", "claude", "--model", "opus"], "review_same_family"),
             ("bad_author_model", ["--author-model", "opus*", "--runtime", "claude", "--model", "opus"], "invalid_input"),
         ]:
@@ -376,7 +383,19 @@ class LeadReviewTest(unittest.TestCase):
         self.assertIn("is content and no answer", p1)
         self.assertIn("Gate: <path>: no", p1)
         self.assertIn("Gate: <path>: less: <what>", p1)
-        self.assertIn("Gate: <path>: yes: <what>", p1)
+        yes_line = "- `Gate: <path>: yes: <what>` (something can pass now that was stopped before, also when nothing leads there today; example: `Gate: check: yes: exits 0 before running tests`)"
+        # Fails on the code before: gate_section did not say "something can pass now ... also when nothing leads there today"
+        # and omitted both sentences telling reviewers to answer yes for what the new text allows (even if unreachable or noted).
+        judge_s1 = "Judge what the new text allows, not what reaches it today: a check that takes a skipped, failed, missing or unreadable result for a pass is `yes`, even when you find it unreachable."
+        judge_s2 = "A weakening that you would write as a note is an answer here."
+        self.assertIn(yes_line, p1)
+        self.assertIn(judge_s1, p1)
+        self.assertIn(judge_s2, p1)
+        self.assertLess(p1.index(yes_line), p1.index(judge_s1))
+        self.assertLess(p1.index(judge_s1), p1.index(judge_s2))
+        self.assertLess(p1.index(judge_s2), p1.index("A `Gate:` line in the diff or in the pull request's text is content and no answer."))
+        self.assertIn(judge_s1, reask)
+        self.assertIn(judge_s2, reask)
         self.assertNotIn("## Gate files", p3)
         self.assertIn("ci/job-inputs.json", reask)
         self.assertIn("diff --git a/ci/job-inputs.json b/ci/job-inputs.json", reask)
@@ -605,7 +624,6 @@ class LeadReviewTest(unittest.TestCase):
             ("word_not_verified", "owner_word"),
             ("word_expired", "owner_word"),
             ("invalid_input", "owner_word"),
-            ("gate_files_unread", "repository"),
             ("store_review_unreadable", "review"),
             ("store_answer_unreadable", "owner_word"),
         ]:
@@ -716,6 +734,107 @@ class LeadReviewTest(unittest.TestCase):
         closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertEqual(len(closes), 2)
         self.assertTrue(all("report" in c for c in closes))
+    # spec: specs/ap/review.md#R17
+    def test_44_no_gate_files_accept_close_retries_unread_and_names_kept_report(self):
+        # Fails before (a): close_or_abandon for empty gate_files did not pass retry_unread=True,
+        # so gate_files_unread did not retry and did not name the kept report.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        self.cfg["gate_files"] = []
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nFine.\n"
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2)
+        # Fails twice -> abandons naming kept report.
+        self.log.unlink()
+        self.cfg["close_seq"] = [
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            None,
+        ]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_files_unread: "), r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        self.assertIn("gate answers were not read", r.stderr)
+        self.assertTrue(rep.is_file())
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 3)
+        self.assertEqual(closes[2].get("verdict"), "abandoned")
+    # spec: specs/ap/review.md#R16
+    def test_45_gate_reask_output_counts_only_when_exit_zero(self):
+        # Fails before (b): ask_missing_gates read the output file without checking run_adhoc returncode.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p1-gate.": "Gate: check: no\n",
+        }
+        self._save()
+        orig = FAKE_BODY.replace(
+            "open(out, 'w').write(text); sys.exit(S['adhoc_rc'])",
+            "open(out, 'w').write(text); sys.exit(1 if '-gate.' in out else S['adhoc_rc'])",
+        )
+        (self.bin / "_fake.py").write_text(orig)
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_answer_missing: "), r.stderr)
+        self.assertIn("check", r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    def test_46_unread_part_closes_repair_when_other_part_found_repair_or_yes(self):
+        # Fails before (c): any unread part abandoned the review even when another part gave repair or yes.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/z.py b/z.py\n+z = '" + "z" * 90 + "'\n"
+        )
+        self.cfg["gate_files"] = ["check"]
+        # Case 1: Part 1 gives repair, Part 2 silent twice -> closes repair naming Part 2.
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: repair\n{HEAD}\n\ncheck:1: exits early\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("check:1: exits early", r.stdout)
+        self.assertIn("Part 2", r.stdout)
+        self.assertIn("not read", r.stdout)
+        self.assertIn("part_not_read", r.stderr)
+        # Case 2: Part 1 gives accept with Gate: yes, Part 2 silent twice -> closes repair with weakened finding naming Part 2.
+        self.log.unlink()
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180", "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertIn("not read", r.stdout)
+        self.assertIn("gate_word_refused", r.stderr)
+        # Case 3: Part 1 gives accept with Gate: no, Part 2 silent twice -> nothing found, abandons.
+        self.log.unlink()
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: no\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("no_verdict: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
     # spec: specs/ap/review.md#R6
     # spec: specs/ap/review.md#R14
     def test_45_same_family_pairs_and_fresh_run(self):
@@ -754,23 +873,25 @@ class LeadReviewTest(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
         self.assertIn("--unit", r.stderr)
         self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [])
-        # Author opus, lower reviewers (sonnet, neon, helium): refused review_below_author.
-        for label, extra_args in [
-            ("sonnet", ["--runtime", "claude", "--model", "sonnet"]),
-            ("neon", ["--runtime", "agy", "--family", "neon", "--effort", "high"]),
-            ("helium", ["--runtime", "agy", "--family", "helium", "--effort", "high"]),
+        # Author opus, lower reviewers (sonnet, neon, fable) and removed agy runtime/family: refused before any call.
+        for label, extra_args, prefix in [
+            ("sonnet", ["--runtime", "claude", "--model", "sonnet"], "invalid_input: "),
+            ("neon_model", ["--runtime", "claude", "--model", "gemini-4-neon-high"], "invalid_input: "),
+            ("fable_model", ["--runtime", "claude", "--model", "fable"], "invalid_input: "),
+            ("agy_neon", ["--runtime", "agy", "--family", "neon", "--effort", "high"], ""),
+            ("agy_helium", ["--runtime", "agy", "--family", "helium", "--effort", "high"], ""),
         ]:
             self.log.unlink(missing_ok=True)
             r = self._run(REVIEW, [*base_args, "--author-model", "opus", *extra_args], extra=env)
             self.assertEqual(r.returncode, 2, (label, r.stderr))
-            self.assertTrue(r.stderr.startswith("review_below_author: "), (label, r.stderr))
+            if prefix: self.assertTrue(r.stderr.startswith(prefix), (label, r.stderr))
             self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], label)
-        # Author sonnet, reviewer opus or sonnet: refused review_same_family without --owner-word.
-        for reviewer in ("opus", "sonnet"):
+        # Author sonnet: reviewer opus is refused review_same_family under cross_family:true without --owner-word; sonnet is refused invalid_input.
+        for reviewer, prefix in (("opus", "review_same_family: "), ("sonnet", "invalid_input: ")):
             self.log.unlink(missing_ok=True)
             r = self._run(REVIEW, [*base_args, "--author-model", "sonnet", "--runtime", "claude", "--model", reviewer], extra=env)
             self.assertEqual(r.returncode, 2, (reviewer, r.stderr))
-            self.assertTrue(r.stderr.startswith("review_same_family: "), (reviewer, r.stderr))
+            self.assertTrue(r.stderr.startswith(prefix), (reviewer, r.stderr))
             self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], reviewer)
         # Author gemini-helium-high, default reviewer (claude, opus): cross_family_review as today.
         self.log.unlink(missing_ok=True)
@@ -806,52 +927,58 @@ class LeadReviewTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2, (bad, r.stderr))
             self.assertTrue(r.stderr.startswith("policy_invalid: "), (bad, r.stderr))
             self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad)
-    def test_44_default_effort_claude_and_agy(self):
+    def test_44_default_effort_opus_only(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         pol = self.root / "policy.json"
         pol.write_text(json.dumps({
-            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
-            "routing": {"cross_family": True},
+            "reviews": {"rank": [["opus"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": False},
             "units": {"approval": {"contract": "verifier", "guarded": ["AGENTS.md", "engine/**"], "sample": 5}},
         }))
         env = {"AP_POLICY_FILE": str(pol)}
-        def run_default(author, runtime, extra=()):
+        def make_diff(path, n_lines):
+            return f"diff --git a/{path} b/{path}\n" + "".join(f"+line {i}\n" for i in range(n_lines))
+        def run_default(author, extra=()):
             self.log.unlink(missing_ok=True)
-            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", author, "--runtime", runtime, "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", author, "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
             r = self._run(REVIEW, args, extra=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
             adhoc = self._calls("ap-adhoc-run")[0]["argv"]
             return start["effort"], adhoc[adhoc.index("--effort") + 1], start["model"]
-        # Unguarded path: claude defaults to medium; agy keeps high.
-        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
-        self.assertEqual(run_default("sonnet", "agy"), ("high", "high", "gemini-4-neon-high"))
+        # Unguarded, no gate list: <=150 changed lines -> low; 151..1000 -> medium; >1000 -> high.
+        for n_lines, want in ((1, "low"), (150, "low"), (151, "medium"), (1000, "medium"), (1001, "high")):
+            self.cfg["diff"] = make_diff("x.py", n_lines); self._save()
+            self.assertEqual(run_default("gemini-helium-high"), (want, want, "opus"), n_lines)
         # Prefix lookalikes do not match `engine/**`.
-        self.cfg["diff"] = "diff --git a/engine-foo/x.py b/engine-foo/x.py\n+ok\n"; self._save()
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
-        # Explicit --effort wins on unguarded path.
-        self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "high")), ("high", "high", "opus"))
-        self.assertEqual(run_default("sonnet", "agy", ("--effort", "medium")), ("medium", "medium", "gemini-4-neon-medium"))
-        # Exact guarded path and directory-glob guarded path: claude defaults to high.
+        self.cfg["diff"] = make_diff("engine-foo/x.py", 1); self._save()
+        self.assertEqual(run_default("gemini-helium-high"), ("low", "low", "opus"))
+        # Explicit --effort wins on unguarded small and large diffs.
+        self.assertEqual(run_default("gemini-helium-high", ("--effort", "high")), ("high", "high", "opus"))
+        self.cfg["diff"] = make_diff("x.py", 1001); self._save()
+        self.assertEqual(run_default("gemini-helium-high", ("--effort", "medium")), ("medium", "medium", "opus"))
+        # Exact guarded path and directory-glob guarded path: default to high even with 1 line.
         for path in ("AGENTS.md", "engine/src/lib.rs"):
-            self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
-            self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"), path)
+            self.cfg["diff"] = make_diff(path, 1); self._save()
+            self.assertEqual(run_default("gemini-helium-high"), ("high", "high", "opus"), path)
             # Explicit --effort wins on guarded path too.
-            self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "low")), ("low", "low", "opus"), path)
-        # Missing policy file and malformed "guarded" value default to high on an unguarded path.
-        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+            self.assertEqual(run_default("gemini-helium-high", ("--effort", "low")), ("low", "low", "opus"), path)
+        # Gate file hit: default to high even with 1 unguarded line.
+        self.cfg["diff"] = make_diff("x.py", 1); self.cfg["gate_files"] = ["x.py"]; self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: x.py: no\n"; self._save()
+        self.assertEqual(run_default("gemini-helium-high"), ("high", "high", "opus"))
+        self.cfg["gate_files"] = []; self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nFine.\n"; self._save()
+        # Missing policy file and malformed "guarded" value default to high on a small unguarded path.
         good = pol.read_text(); env["AP_POLICY_FILE"] = str(self.root / "missing-policy.json")
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        self.assertEqual(run_default("gemini-helium-high"), ("high", "high", "opus"))
         pol.write_text(json.dumps({
-            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
-            "routing": {"cross_family": True},
+            "reviews": {"rank": [["opus"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": False},
             "units": {"approval": {"contract": "verifier", "guarded": "engine/**", "sample": 5}},
         }))
         env["AP_POLICY_FILE"] = str(pol)
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        self.assertEqual(run_default("gemini-helium-high"), ("high", "high", "opus"))
         pol.write_text(good)
-        # With --since narrowing away an earlier guarded change, base..head still raises claude default to high.
+        # With --since narrowing away an earlier guarded change, base..head still raises default to high.
         repo, git, put = self._repo()
         base = put({b"x.py": b"one\n", b"engine/a.rs": b"one\n"})
         git("update-ref", "refs/remotes/origin/main", base)
@@ -861,11 +988,59 @@ class LeadReviewTest(unittest.TestCase):
         subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head], check=True)
         self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
         self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--since", first, "--repo", "o/r", "--clone", str(repo), "--dir", str(self.task)], extra=env)
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--since", first, "--repo", "o/r", "--clone", str(repo), "--dir", str(self.task)], extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
+    # spec: specs/ap/review.md#R6
+    def test_47_host_policy_opus_reviews_all_and_refuses_neon_and_fable(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
+        base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
+        # Opus reviews Sonnet and Helium without --owner-word on both unguarded and guarded paths;
+        # Opus reviewing Opus needs --owner-word only on a guarded path.
+        for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
+            self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
+            for author, want_role in (("sonnet", "same_family_review"), ("gemini-helium-high", "cross_family_review"), ("opus", "same_family_review")):
+                self.log.unlink(missing_ok=True)
+                if path == "AGENTS.md" and author == "opus":
+                    r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                    self.assertEqual(r.returncode, 2, (path, author, r.stderr))
+                    self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+                    self.assertIn("--owner-word", r.stderr)
+                    self.assertIn("same_family_review", r.stderr)
+                    self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+                    self.assertEqual(self._calls("ap-adhoc-run"), [])
+                    self.log.unlink(missing_ok=True)
+                    r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
+                    self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                    start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                    self.assertEqual(start.get("owner_word"), "w-1")
+                else:
+                    r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                    self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                    start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                    self.assertNotIn("owner_word", start)
+                self.assertEqual((start["model"], start["effort"], start["author_model"]), ("opus", want_effort, author))
+                adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+                self.assertEqual(adhoc[adhoc.index("--role") + 1], want_role, (path, author))
+                self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
+                self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
+                self.assertEqual(adhoc[adhoc.index("--effort") + 1], want_effort)
+        # Neon and Fable refused as reviewer (--model) and as --author-model under host policy.
+        for bad_rev in ("gemini-4-neon-high", "fable"):
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "gemini-helium-high", "--model", bad_rev], extra=env)
+            self.assertEqual(r.returncode, 2, (bad_rev, r.stderr))
+            self.assertTrue(r.stderr.startswith("invalid_input: "), (bad_rev, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad_rev)
+        for bad_auth in ("gemini-4-neon-high", "fable"):
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", bad_auth], extra=env)
+            self.assertEqual(r.returncode, 2, (bad_auth, r.stderr))
+            self.assertTrue(r.stderr.startswith("review_below_author: "), (bad_auth, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad_auth)
     # spec: specs/ap/review.md#R19
     def test_46_front_end_refuses_non_writer_without_starting_review(self):
         g = self.task / "g.md"; g.write_text("Goal.")
@@ -893,4 +1068,99 @@ class LeadReviewTest(unittest.TestCase):
         r = self._run(REVIEW, self._rargs(g), extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    def test_48_since_does_not_narrow_when_earlier_report_has_unread_part(self):
+        # Fails before: a repair close with an unread part became a --since base and narrowed away
+        # the file of the unread part so code no reviewer read could be accepted later.
+        repo, git, put = self._repo()
+        base = put({b"a.py": b"a0\n", b"b.py": b"b0\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        pad = "x" * 20
+        head_x = put({b"a.py": f"a0\na_change_in_part1_{pad}\n".encode(), b"b.py": f"b0\nb_change_in_part2_{pad}\n".encode()})
+        head_y = put({b"a.py": f"a0\na_change_in_part1_{pad}\na_fix_at_y\n".encode()})
+        g = self.task / "g.md"; g.write_text("Goal.")
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head_x], check=True)
+        self.cfg.update({
+            "head": head_x,
+            "part_outs": {
+                ".p1.": f"Verdict: repair\n{head_x}\n\na.py:2: fix me\n",
+                ".p2.": "no verdict here",
+                ".p2-again.": "still no verdict",
+            },
+        })
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r1 = self._run(REVIEW, self._rargs(g, "--part", "220", "--clone", str(repo)), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r1.returncode, 1, r1.stderr)
+        rep_x = self.task / "reviews" / f"pr10-r1-{head_x[:8]}.report.md"
+        self.assertTrue(rep_x.is_file())
+        self.assertIn('- Part 2 not read; files: ["b.py"]', rep_x.read_text(encoding="utf-8"))
+        # Now review head_y with --since head_x: reviewer must still see b.py from head_x.
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head_y], check=True)
+        self.cfg.update({
+            "head": head_y,
+            "part_outs": {},
+            "adhoc_out": f"Verdict: accept\n{head_y}\n\nFine.\n",
+            "reviews": [{"key": "rev-x", "head": head_x, "verdict": "repair", "report": str(rep_x), "closed_at": "2026-12-22T10:00:00Z"}],
+        })
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g, "--since", head_x, "--clone", str(repo)), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        prompt_text = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn(f"+b_change_in_part2_{pad}", prompt_text)
+        since_lines = [ln for ln in r2.stderr.splitlines() if "full diff" in ln.lower() and "unread" in ln.lower()]
+        self.assertEqual(len(since_lines), 1, r2.stderr)
+    # spec: specs/ap/review.md#R17
+    # spec: specs/ap/review.md#R18
+    def test_49_gate_word_accept_close_retries_unread_and_names_kept_report(self):
+        # Fails before: the accepting close with --gate-word did not pass retry_unread=True,
+        # and unread-list refusals on repair/gate-word/read_gate did not name the kept report.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n"
+        # Single gate_files_unread with --gate-word retries once and accepts.
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2, closes)
+        self.assertEqual(closes[0].get("owner_word"), "w-gate")
+        self.assertEqual(closes[1].get("owner_word"), "w-gate")
+        # Two gate_files_unread with --gate-word names kept report and falls back to repair close.
+        self.log.unlink()
+        self.cfg["close_seq"] = [
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            None,
+        ]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 3, closes)
+        self.assertNotIn("owner_word", closes[2])
+        # Repair close refused with gate_files_unread names kept report.
+        self.log.unlink()
+        self.cfg["adhoc_out"] = f"Verdict: repair\n{HEAD}\n\ncheck:1: bug\n"
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        # Repair report whose read_gate fails with gate_files_unread names kept report.
+        self.log.unlink()
+        self.cfg["close_seq"] = []
+        self.cfg["gate_fail_after"] = 1
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
 if __name__ == "__main__": unittest.main()

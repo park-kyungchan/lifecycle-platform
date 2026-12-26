@@ -231,7 +231,7 @@ printf '{"recipient":"%s"}\n' "$rcp" > "$t/c-noremote.json"
 printf '{"remote":"r:vps-store-backup-enc"}\n' > "$t/c-norecipient.json"
 export AP_BACKUP_CONFIG=$t/c.json AP_ARCHIVE_STATE=$state AP_ARCHIVE_ROOTS="$t/tree/a:$t/tree/b" AP_ARCHIVE_NOW=2026-12-11T14:00:00Z
 ep() { date -u -d "$1" +%s; }
-old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-04T14:00:00Z)
+old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-09T14:00:00Z)
 mk() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; touch -d "@$3" "$1"; }
 
 # The scratch tree: two roots, sessions with and without a directory, old and new files, links, and FIFOs where a
@@ -305,8 +305,8 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R10
 rm -rf -- "$state"; reset
 run plan session-records
-plan_want='{"class":"session-records","cutoff":"2026-12-04T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
-{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 7 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
+plan_want='{"class":"session-records","cutoff":"2026-12-09T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1,"left_sessions":0,"left_bytes":0}'
+{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 2 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
 { [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state: no state directory, no process" || bad "plan touched $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
@@ -359,9 +359,9 @@ python3 -I -c '
 import gzip, sys
 sys.stdout.buffer.write(gzip.decompress(open(sys.argv[1], "rb").read()))' "$state/$id.manifest.gz" > "$t/manifest" 2> /dev/null
 msha=$(sha256sum < "$t/manifest" | cut -d' ' -f1)
-{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-7d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
+{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-2d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
   && [ "$(js "$rec" 'r["state"]')" = verified ] && [ "$(js "$rec" 'r["sha256"]')" = "$msha" ]; } \
-  && ok "upload: exit 0, the id <class>-older-7d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
+  && ok "upload: exit 0, the id <class>-older-2d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
 want_manifest=$(python3 -I -c '
 import hashlib, json, os, sys
 rows = []
@@ -372,7 +372,7 @@ rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
 [ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, st_ino, ctime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
 { [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256']" ] \
-  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-04T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
+  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-09T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
   && [ "$(js "$rec" 'r["md5"]')" = "$(md5sum < "$remote/$id.tar.zst.gpg" | cut -d' ' -f1)" ] && [ "$(js "$rec" 'r["remote_bytes"]')" = "$(stat -c %s "$remote/$id.tar.zst.gpg")" ]; } \
@@ -516,7 +516,8 @@ pr() { run prune "$rid" --owner-word "$1" --client lead-cli --agent lead-agent -
 snap() { (cd "$1" && find . -exec stat -c '%n %F %s %Y' {} + | sort; find . -type f -exec sha256sum {} + | sort); }
 states_of() { python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]))' "$state/log.jsonl" "$1"; }
 counts() { js "$1" '" ".join(str(r[k]) for k in ("deleted", "kept_changed", "kept_open", "kept_with_session", "already_absent", "bytes_freed"))'; }
-two_files() { mk "$P/s1.jsonl" '{"s":1}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2}' "$old"; }
+plain_cwd=$t/plain-cwd; mkdir -p "$plain_cwd"
+two_files() { mk "$P/s1.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2,"cwd":"'"$plain_cwd"'"}' "$old"; }
 
 # spec: specs/ap/archive.md#R25
 test_prune_refuses_a_record_that_is_not_restorable() {
@@ -575,11 +576,11 @@ test_prune_refuses_a_word_the_store_would_refuse() {
 # spec: specs/ap/archive.md#R37
 test_prune_keeps_a_changed_file_and_an_open_file() {
   mkone() {
-    mk "$P/sa.jsonl" '{"s":"a"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
-    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
-    mk "$P/sb.jsonl" '{"s":"b"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
-    mk "$P/sc.jsonl" '{"s":"c"}' "$old"
-    mk "$P/sd.jsonl" '{"s":"d"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
+    mk "$P/sa.jsonl" '{"s":"a","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
+    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
+    mk "$P/sb.jsonl" '{"s":"b","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
+    mk "$P/sc.jsonl" '{"s":"c","cwd":"'"$plain_cwd"'"}' "$old"
+    mk "$P/sd.jsonl" '{"s":"d","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
   }
   record mixed mkone
   word w-mixed granted deletion "ap-archive:session-records:$rid"
@@ -620,7 +621,7 @@ test_prune_keeps_a_changed_file_and_an_open_file() {
 
 # spec: specs/ap/archive.md#R26
 test_prune_keeps_a_session_whole_when_one_file_changed() {
-  mkwhole() { mk "$P/w.jsonl" '{"w":1}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
+  mkwhole() { mk "$P/w.jsonl" '{"w":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
   record whole mkwhole
   word w-whole granted deletion "ap-archive:session-records:$rid"
   printf 'more\n' >> "$P/w/b.txt"; touch -d "@$old" "$P/w/b.txt"   # the same mtime, another size
@@ -632,7 +633,7 @@ test_prune_keeps_a_session_whole_when_one_file_changed() {
 
 # spec: specs/ap/archive.md#R26
 test_a_session_changed_during_its_deletes_stops_and_counts() {
-  mkduring() { mk "$P/s.jsonl" '{"s":1}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
+  mkduring() { mk "$P/s.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
   record during mkduring
   word w-during granted deletion "ap-archive:session-records:$rid"
   # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
@@ -816,7 +817,7 @@ test_task_dirs_plan_upload_verify_and_prune() {
   find "$work/eligible-git" -exec touch -h -d "@$old8" {} +
   # 3. Protected edu-lessons
   mk "$work/edu-lessons/keep.txt" 'lesson' "$old8"
-  # 4. Recent dir (< 7 days)
+  # 4. Recent dir (< 3 days)
   mk "$work/recent-dir/now.txt" 'fresh' "$new2"
   # 5. Open intent dir
   mk "$work/open-intent-dir/a.txt" 'open' "$old8"
@@ -1052,9 +1053,10 @@ json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_
   word w-td-re granted deletion "ap-archive:task-dirs:$re_id"
   reset
   AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run prune "$re_id" --owner-word w-td-re --client lead-cli --agent lead-agent --session sess-re
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" -gt 0 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 2 ] \
+    && [ "$(js "$(out)" 'r["kept_protected"]')" -gt 0 ] \
     && [ -f "$work_re/recheck-intent/a.txt" ] && [ -f "$work_re/recheck-cwd/a.txt" ] && [ -f "$work_re/recheck-git/wt/a.txt" ]; } \
-    && ok "task-dirs prune: re-checks open intent, /proc cwd and dirty git worktree; preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: re-checks open intent, /proc cwd (kept_with_session=2) and repo rule G (kept_protected>0); preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
   cp "$t/store.saved" "$t/store.json"
   # P2 regression: another class's uploading record is NOT abandoned when upload task-dirs runs
   python3 -I -c '
@@ -1065,14 +1067,14 @@ open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/lo
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
-    && [ "$(js "$(out)" 'r["deleted"]')" = 30 ] \
-    && [ ! -e "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
-    && [ -z "$(find "$work/eligible-git" "$work/eligible-old" -type f)" ] \
+    && [ "$(js "$(out)" 'r["deleted"]')" = 1 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 29 ] \
+    && [ -f "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
+    && [ -z "$(find "$work/eligible-old" -type f)" ] \
     && [ -d "$work/edu-lessons" ] && [ -d "$work/recent-dir" ] && [ -d "$work/open-intent-dir" ] \
     && [ -d "$work/held-unit-dir" ] && [ -d "$work/effect-protected" ] && [ -L "$work/symlink-dir" ] \
     && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
     && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
-    && ok "task-dirs prune: all 30 manifest files removed, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: eligible-old removed (1 file), eligible-git kept whole by rule G (29 kept_protected), eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state AP_ARCHIVE_NOW=2026-12-11T14:25:00Z run upload task-dirs
   local other_state
@@ -1208,9 +1210,9 @@ WRAP
   { [ "$rc" -eq 0 ] && [ "$(js "$pg_out" 'r["state"]')" = closed ] \
     && [ "$(js "$pg_out" 'r["deleted"]')" = 0 ] \
     && [ "$(js "$pg_out" 'r["already_absent"]')" = 2 ] \
-    && [ "$(js "$pg_out" 'r["kept_with_session"]')" = "$want_kept" ] \
+    && [ "$(js "$pg_out" 'r["kept_protected"]')" = "$want_kept" ] \
     && [ -f "$work_pg/partial-git/wt/b.txt" ] && [ -d "$work_pg/partial-git/wt/.git" ]; } \
-    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_with_session; closed" \
+    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_protected; closed" \
     || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
   # P2 regression (r3): rmdir of an empty dir-a (0 files deleted) still counts as an effect, so dir-b guard failure exits 3
   local work_rm=$t/work-mid-rmdir td_state_rm=$t/state-td-rm proc_rm=$t/proc-td-rm
@@ -1281,13 +1283,30 @@ test_rebuildable_plan_and_prune() {
     || bad "rebuildable empty plan rc=$rc $(out) $(cat "$t/err")"
 
   # 2. Build fixture tree covering every R41 inclusion and exclusion.
-  # Eligible: outside-git target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  mk_ign_repo() {
+    local rdir=$1 ign=$2 mtime=$3
+    mkdir -p "$rdir"
+    git init -q -b main "$rdir"
+    git -C "$rdir" config user.email t@example.com
+    git -C "$rdir" config user.name t
+    printf '%s\n' "$ign" > "$rdir/.gitignore"
+    git -C "$rdir" add .gitignore
+    git -C "$rdir" commit -q -m init
+    find "$rdir" -exec touch -h -d "@$mtime" {} +
+  }
+  # Eligible: git-ignored target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  mk_ign_repo "$work_rb/ws-outside/wt/app" 'target/' "$old4"
+  mk_ign_repo "$work_rb/ws-outside/web" 'node_modules/' "$old4"
+  mk_ign_repo "$work_rb/ws-outside/py" '.venv/' "$old4"
   mk "$work_rb/ws-outside/wt/app/target/debug/bin.o" 'obj' "$old4"
   mk "$work_rb/ws-outside/wt/app/target/sub/node_modules/pkg/index.js" 'js' "$old4"
   ln -s /etc/hostname "$work_rb/ws-outside/wt/app/target/ext-link"
   mk "$work_rb/ws-outside/web/node_modules/a/index.js" 'nm' "$old4"
   mk "$work_rb/ws-outside/py/.venv/lib/mod.py" 'py' "$old4"
   find "$work_rb/ws-outside" -exec touch -h -d "@$old4" {} +
+  # Excluded by rule 3: build output outside any Git repository
+  mk "$work_rb/ws-no-git/wt/app/target/debug/outside.o" 'out' "$old4"
+  find "$work_rb/ws-no-git" -exec touch -h -d "@$old4" {} +
 
   # Eligible: git-ignored target/ with zero tracked files
   mkdir -p "$work_rb/ws-git-ok/wt/repo"
@@ -1327,6 +1346,7 @@ test_rebuildable_plan_and_prune() {
   # Excluded: target/ containing .git itself, nested .git (e.g. .venv/src/pkg/.git), and orphaned worktree (.git file -> missing gitdir)
   mkdir -p "$work_rb/ws-git-inside/target/.git"
   mk "$work_rb/ws-git-inside/target/a.txt" 'x' "$old4"
+  mk_ign_repo "$work_rb/ws-nested-git/py" '.venv/' "$old4"
   mkdir -p "$work_rb/ws-nested-git/py/.venv/src/pkg/.git"
   mk "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" 'nested' "$old4"
   mkdir -p "$work_rb/ws-orphan-wt/wt/repo/target/debug"
@@ -1335,6 +1355,9 @@ test_rebuildable_plan_and_prune() {
   find "$work_rb/ws-git-inside" "$work_rb/ws-nested-git" "$work_rb/ws-orphan-wt" -exec touch -h -d "@$old4" {} +
 
   # Excluded: edu-lessons, recent (<=3d), symlink target dir, open intent, active hold (unit subject + effect text), cwd busy, open fd
+  for d in edu-lessons ws-recent ws-open-intent ws-held-unit ws-effect ws-cwd ws-open-fd; do
+    mk_ign_repo "$work_rb/$d/wt" 'target/' "$old4"
+  done
   mk "$work_rb/edu-lessons/wt/target/a.o" 'edu' "$old4"
   mk "$work_rb/ws-recent/wt/target/old.o" 'old' "$old4"
   mk "$work_rb/ws-recent/wt/target/new.o" 'new' "$new1"
@@ -1488,6 +1511,7 @@ time.sleep(10)' "$block" "$t/lock-ready" &
     && [ ! -e "$work_rb/ws-outside/py/.venv" ] \
     && [ ! -e "$work_rb/ws-git-ok/wt/repo/target" ] \
     && [ -f "$work_rb/ws-git-noign/wt/repo/target/debug/app" ] \
+    && [ -f "$work_rb/ws-no-git/wt/app/target/debug/outside.o" ] \
     && [ -f "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" ] \
     && [ -f "$work_rb/ws-git-inside/target/a.txt" ] \
     && [ -f "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" ] \
@@ -1506,6 +1530,8 @@ time.sleep(10)' "$block" "$t/lock-ready" &
   # Mid-prune store failure (after dir-a deleted) exits 3, leaves state=planned and word granted; retry completes and closes
   local work_rbm=$t/work-rb-mid rb_state_m=$t/state-rb-mid proc_rbm=$t/proc-rb-mid
   mkdir -p "$work_rbm" "$proc_rbm" "$t/bin-rb-mid"
+  mk_ign_repo "$work_rbm/ws-a" 'target/' "$old4"
+  mk_ign_repo "$work_rbm/ws-b" 'target/' "$old4"
   mk "$work_rbm/ws-a/target/a.o" 'aaa' "$old4"
   mk "$work_rbm/ws-b/target/b.o" 'bbb' "$old4"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1547,6 +1573,7 @@ WRAP
   # Nested .git added between plan-rebuildable and prune-rebuildable protects the whole dir
   local work_rbn=$t/work-rb-nested rb_state_n=$t/state-rb-nested proc_rbn=$t/proc-rb-nested
   mkdir -p "$work_rbn" "$proc_rbn"
+  mk_ign_repo "$work_rbn/ws-n/py" '.venv/' "$old4"
   mk "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" 'mod' "$old4"
   find "$work_rbn" -exec touch -h -d "@$old4" {} +
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1559,7 +1586,7 @@ WRAP
   reset
   AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
     run prune-rebuildable "$rbn_id" --owner-word w-rbn --client lead-cli --agent lead-agent --session sess-rbn
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 1 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 1 ] \
     && [ -f "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" ]; } \
     && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted)" \
     || bad "rb nested-git recheck rc=$rc $(out) $(cat "$t/err")"
@@ -1679,6 +1706,12 @@ test_rebuildable_proc_scan_is_batched_and_lock_released() {
   : > "$block"
   local wt_dir=$t/work-rb-batch st_dir=$t/state-rb-batch pr_dir=$t/proc-rb-batch
   mkdir -p "$wt_dir/ws-big/wt/node_modules" "$pr_dir"
+  git init -q -b main "$wt_dir/ws-big/wt"
+  git -C "$wt_dir/ws-big/wt" config user.email t@example.com
+  git -C "$wt_dir/ws-big/wt" config user.name t
+  printf 'node_modules/\n' > "$wt_dir/ws-big/wt/.gitignore"
+  git -C "$wt_dir/ws-big/wt" add .gitignore
+  git -C "$wt_dir/ws-big/wt" commit -q -m init
   local i
   for i in $(seq 1 40); do
     printf 'x' > "$wt_dir/ws-big/wt/node_modules/f${i}.js"
@@ -1817,10 +1850,14 @@ for p in [
     "evals/intake/new-run/a.json", "evals/intake/new-run",
     "units/u-merged-new/a.txt", "units/u-merged-new",
     "arch/work-20261210/f", "arch/work-20261210",
+]:
+    os.utime(os.path.join(w5, p), (new_ts, new_ts))
+agy_new_ts = new_ts + 4 * 86400  # 2026-12-14T00:00:00Z (< 2d before 2026-12-15)
+for p in [
     "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333",
 ]:
-    os.utime(os.path.join(w5, p), (new_ts, new_ts))
+    os.utime(os.path.join(w5, p), (agy_new_ts, agy_new_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261201T034000Z.dump"), (d1_ts, d1_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261202T034000Z.dump"), (d2_ts, d2_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261203T034000Z.dump"), (d3_ts, d3_ts))

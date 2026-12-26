@@ -44,13 +44,13 @@
   {
     "source": "/etc/systemd/system/agents.slice.d/10-ceiling.conf",
     "destination": "deployments/cpu-ceiling/agents.slice.d/10-ceiling.conf",
-    "sha256": "c007aad63177da98a4deeda979514da3999640d4fcdaec36c5639e2a4fcb8958",
+    "sha256": "f174bf8479bda3ec6cccc769f0b461585197a8ecaf6577f2f29f942b183c79fa",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   },
   {
     "source": "/etc/systemd/system/lanes.slice.d/10-ceiling.conf",
     "destination": "deployments/cpu-ceiling/lanes.slice.d/10-ceiling.conf",
-    "sha256": "9419d8c7c3585b16c7392d093c44c38fbf28c2021614b6661664c41c67175351",
+    "sha256": "e5e32d539e454d9edfdd1d24bf83080b16f6d2912109f86fe5d0962f463533c2",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   },
   {
@@ -81,6 +81,12 @@
     "source": "/etc/systemd/system/line-gateway.service.d/narrow.conf",
     "destination": "deployments/line-gateway/narrow.conf",
     "sha256": "f7e814c3a74b9d293a00c3c310846540e822f2c637e6e290b90b0bc289018308",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/etc/systemd/system/apt-daily-upgrade.timer.d/10-night.conf",
+    "destination": "deployments/update-hour/apt-daily-upgrade.timer.d/10-night.conf",
+    "sha256": "c32110fc87a1561f351970bbb73841d82782ea898216d16b5bbf0fef86f767e0",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]

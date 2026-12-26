@@ -891,8 +891,8 @@ class LiveCopyTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(list(self.state.glob(".work.*")), "never entered walk")
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
-        self.assertEqual(proc.returncode, 143)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 143, f"stdout={out!r} stderr={err!r}")
         self.assertEqual(list(self.state.glob(".work.*")), [])
 
         pid_file = self.tmp / "fake-git.pid"

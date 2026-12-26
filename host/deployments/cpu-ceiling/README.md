@@ -8,8 +8,8 @@ of its row's `sha256` in one pull request, installed again from its merge.
 
 | Copy | Host path | Value |
 | --- | --- | --- |
-| `agents.slice.d/10-ceiling.conf` | `/etc/systemd/system/agents.slice.d/10-ceiling.conf` | `CPUQuota=55%` |
-| `lanes.slice.d/10-ceiling.conf` | `/etc/systemd/system/lanes.slice.d/10-ceiling.conf` | `CPUQuota=25%`, `CPUWeight=20` |
+| `agents.slice.d/10-ceiling.conf` | `/etc/systemd/system/agents.slice.d/10-ceiling.conf` | `CPUQuota=25%` |
+| `lanes.slice.d/10-ceiling.conf` | `/etc/systemd/system/lanes.slice.d/10-ceiling.conf` | `CPUQuota=55%`, `CPUWeight=20` |
 | `user-0.slice.d/10-ceiling.conf` | `/etc/systemd/system/user-0.slice.d/10-ceiling.conf` | `CPUQuota=80%` |
 | `system.slice.d/10-ceiling.conf` | `/etc/systemd/system/system.slice.d/10-ceiling.conf` | `CPUQuota=100%` |
 | `night.slice.d/10-ceiling.conf` | `/etc/systemd/system/night.slice.d/10-ceiling.conf` | `CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G` |
@@ -21,12 +21,16 @@ Each file is the line `[Slice]` and its setting lines, nothing else: a changed b
 Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %. The policy's `quota.busy_limit` is
 90, i.e. 180 % of one CPU:
 
-- `user-0.slice` 80 % (root's logins and the Lead's sessions) + `agents.slice` 55 % (the timers and the stages of
-  `ap run`) + `lanes.slice` 25 % (the workers a Lead starts) = 160 %. That leaves 20 % for `system.slice`, whose mean
+- `user-0.slice` 80 % (root's logins and the Lead's sessions) + `lanes.slice` 55 % (the workers a Lead starts) +
+  `agents.slice` 25 % (the timers and the stages of `ap run`) = 160 %. That leaves 20 % for `system.slice`, whose mean
   use was 11 % over the 13 hours before 2026-12-24T17:00Z (5,600 of 49,800 seconds), so that the usual sum stays under
-  180 %. Why: the host's provider throttles the host when its processors stay busy (steal was 16 % that day). The two
-  shares were swapped from 25 % / 55 % because `agents.slice` was throttled in 70 % of its periods (`nr_throttled`
-  674,990 of `nr_periods` 967,093, read 2026-12-26T05:12Z) while `lanes.slice` was almost unused.
+  180 %. Why: the host's provider throttles the host when its processors stay busy (steal was 16 % that day). On
+  2026-12-26 at 06:02Z the two shares were swapped to `agents.slice` 55 % and `lanes.slice` 25 % (merged as #1142)
+  because `agents.slice` was throttled in 70 % of its periods (`nr_throttled` 674,990 of `nr_periods` 967,093, read
+  2026-12-26T05:12Z) while `lanes.slice` was almost unused. That left no idle processor on the host and was taken back
+  on the host at 06:05:17Z: over 30 s `user.slice` used 72 % of one CPU, `system.slice` 66 %, `agents.slice` 54 %, and
+  host idle was 0 %; after the way back idle was 14 %. The share that `lanes.slice` does not use is the reserve that
+  keeps the host under the owner's limit.
 - `system.slice` keeps 100 %: PostgreSQL (`ap-pg`) and `ssh.service` run there and are not to wait for the others.
   The three ceilings and that one add to 260 %, so the sum is a budget and not a bound: a database trial in
   `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
@@ -44,7 +48,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 - In `system.slice`, under its 100 % (no `Slice=` in `deploy/`): `ap-pg.service` (PostgreSQL),
   `ap-dashboard-feed.service`, `ap-door.service`, `ap-quota-feed.service`, `ap-record-triage.service`,
   `ap-watch-settings.service`, `ap-watch.service` (`deploy/ap-watch.service:13`: no `Slice=`), and `ont-serve.service`.
-- `quota.ceiling` 55 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
+- `quota.ceiling` 25 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
   turn of `ap quota` (with `ap-quota.service` and `ap-quota.timer`) is retired, so these drop-ins are the only
   setting of both slices' `CPUQuota`.
 
@@ -52,7 +56,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 
 The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any clone holding it):
 
-1. The policy (`busy_limit` 90, `ceiling` 55) arrives by delivery, or by
+1. The policy (`busy_limit` 90, `ceiling` 25) arrives by delivery, or by
    `host/scripts/install-etc.sh install <merge>`.
 2. Each drop-in, for `<s>` of `agents`, `lanes`, `user-0`, `system` and `night`:
 
@@ -65,7 +69,7 @@ The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any 
 3. `systemctl daemon-reload`, then read back:
 
    ```sh
-   systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice     # 550ms, 250ms, 800ms
+   systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice     # 250ms, 550ms, 800ms
    systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=1s
    systemctl show -p CPUQuotaPerSecUSec,CPUWeight,MemoryHigh,MemoryMax night.slice     # 500ms, idle (1), 2147483648, 3221225472
    ```

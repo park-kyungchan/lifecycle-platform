@@ -1187,6 +1187,48 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     }
     Ok(bytes)
 }
+/// Why `pc::stage` could not build the payload for a PC launch (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageErr {
+    Nonce,
+    Dir,
+    OriginNotGithub,
+    NotAWorktree,
+    Worktree,
+    PayloadStage,
+    PayloadBundle,
+    PayloadGit,
+    PayloadTar,
+    Payload,
+    ExtraDir,
+    ReadOnlyCopy,
+    ExtraTar,
+    Frame,
+    Prompt,
+    InputClone,
+}
+impl StageErr {
+    #[cfg(test)]
+    pub(super) const ALL: &'static [Self] = &[
+        Self::Nonce,
+        Self::Dir,
+        Self::OriginNotGithub,
+        Self::NotAWorktree,
+        Self::Worktree,
+        Self::PayloadStage,
+        Self::PayloadBundle,
+        Self::PayloadGit,
+        Self::PayloadTar,
+        Self::Payload,
+        Self::ExtraDir,
+        Self::ReadOnlyCopy,
+        Self::ExtraTar,
+        Self::Frame,
+        Self::Prompt,
+        Self::InputClone,
+    ];
+}
+
 /// The launch on the PC (R59): the payload, a fresh nonce, and the words after `systemd-run … --` up
 /// to the CLI's. `cli` are the CLI's words as R11 and R12 build them, `resume` whether it resumes.
 pub(super) fn stage(
@@ -1196,29 +1238,38 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, &'static str> {
-    let nonce = new_session_id(s).map_err(|_| "nonce")?;
+) -> Result<Staged, StageErr> {
     let ctx = Ctx::own();
+    let temp = ctx.temp_dir();
+    check::sweep_left_stages(&ctx, &temp);
+    let nonce = new_session_id(s).map_err(|_| StageErr::Nonce)?;
     let limits = &q.limits;
-    let dir = ctx.temp_dir().join(format!("ap-stage.{nonce}"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|_| "stage")?;
-    let guard = Stage::unlocked(dir.clone());
-    let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
-    let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
+    let dir = temp.join(format!("ap-stage.{nonce}"));
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| StageErr::Dir)?;
+    let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
+        "origin_not_github" => StageErr::OriginNotGithub,
+        "not_a_worktree" => StageErr::NotAWorktree,
+        _ => StageErr::Worktree,
+    })?;
+    let first =
+        check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
+            "stage" => StageErr::PayloadStage,
+            "bundle" => StageErr::PayloadBundle,
+            "git" => StageErr::PayloadGit,
+            "tar" => StageErr::PayloadTar,
+            _ => StageErr::Payload,
+        })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
     let x = dir.join("x");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&x)
-        .map_err(|_| "stage")?;
+        .map_err(|_| StageErr::ExtraDir)?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
     let mut members = vec!["egress.py", "patch.sh", "build-limits"];
-    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| "stage")?;
-    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| "stage")?;
+    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| StageErr::ExtraDir)?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| StageErr::ExtraDir)?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -1226,8 +1277,9 @@ pub(super) fn stage(
             p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
         ),
     )
-    .map_err(|_| "stage")?;
+    .map_err(|_| StageErr::ExtraDir)?;
     let main = git(&[
+        "--no-optional-locks",
         "rev-parse",
         "-q",
         "--verify",
@@ -1236,16 +1288,25 @@ pub(super) fn stage(
     .and_then(check::line)
     .filter(|m| check::is_hex(m));
     if let Some(main) = &main {
-        fs::write(x.join("main"), main).map_err(|_| "stage")?;
+        fs::write(x.join("main"), main).map_err(|_| StageErr::ExtraDir)?;
         members.push("main");
         let known = p
             .head
             .as_deref()
-            .filter(|h| git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some())
+            .filter(|h| {
+                git(&[
+                    "--no-optional-locks",
+                    "cat-file",
+                    "-e",
+                    &format!("{h}^{{commit}}"),
+                ])
+                .is_some()
+            })
             .map(|h| format!("^{h}"));
         let file = x.join("main.bundle");
-        let file_text = file.to_str().ok_or("stage")?;
+        let file_text = file.to_str().ok_or(StageErr::ExtraDir)?;
         let mut words = vec![
+            "--no-optional-locks",
             "bundle",
             "create",
             "-q",
@@ -1260,33 +1321,40 @@ pub(super) fn stage(
         }
     }
     if !limits.read_only.is_empty() {
-        fs::create_dir(x.join("ro")).map_err(|_| "stage")?;
+        fs::create_dir(x.join("ro")).map_err(|_| StageErr::ExtraDir)?;
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
-            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| "read_only")?;
+            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| StageErr::ReadOnlyCopy)?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
-        fs::write(x.join("ro-paths"), names).map_err(|_| "stage")?;
+        fs::write(x.join("ro-paths"), names).map_err(|_| StageErr::ExtraDir)?;
         members.extend(["ro", "ro-paths"]);
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err("tar");
+        return Err(StageErr::ExtraTar);
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
-    let mut out = File::create(&frame).map_err(|_| "stage")?;
+    let mut out = File::create(&frame).map_err(|_| StageErr::Frame)?;
     for (name, file) in [("tar", &first), ("extra", &second)] {
-        let mut part = File::open(file).map_err(|_| "stage")?;
-        let size = part.metadata().map_err(|_| "stage")?.len();
-        writeln!(out, "{name} {size}").map_err(|_| "stage")?;
-        std::io::copy(&mut part, &mut out).map_err(|_| "stage")?;
+        let mut part = File::open(file).map_err(|_| StageErr::Frame)?;
+        let size = part.metadata().map_err(|_| StageErr::Frame)?.len();
+        writeln!(out, "{name} {size}").map_err(|_| StageErr::Frame)?;
+        std::io::copy(&mut part, &mut out).map_err(|_| StageErr::Frame)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| "stage")?)
-        .map_err(|_| "stage")?;
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| StageErr::Prompt)?)
+        .map_err(|_| StageErr::Frame)?;
     drop(out);
-    let input = File::open(&frame).map_err(|_| "stage")?;
+    let input = File::open(&frame).map_err(|_| StageErr::Frame)?;
+    // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
+    // drops the payload bytes once the last descriptor closes.
+    for path in [&first, &second, &frame, &dir.join("names")] {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_dir_all(dir.join("p"));
+    let _ = fs::remove_dir_all(&x);
     // The words of the PC's shell: each one quoted, since `tailscale ssh` joins them with spaces.
     let outside = proxy::outside(q.runtime, &q.role, Path::new(SOCKET), &nonce);
     let mut words = vec![
@@ -1665,6 +1733,59 @@ fn write_debt(
     }
     Ok(f)
 }
+/// Creates `dir` (and any missing ancestors) with mode `0o700`, syncing each created directory's
+/// parent entry so every directory entry that was created is durable (`specs/ap/run.md` R88 (d)).
+fn create_dir_synced_with(
+    dir: &Path,
+    mut mkdir: impl FnMut(&Path) -> std::io::Result<()>,
+    mut sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.reverse();
+    for path in &missing {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        match mkdir(path) {
+            Ok(()) => {
+                if let Err(e) = sync_dir(parent) {
+                    let _ = fs::remove_dir(path);
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+                sync_dir(parent)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
+    create_dir_synced_with(
+        dir,
+        |p| fs::DirBuilder::new().mode(0o700).create(p),
+        |p| File::open(p).and_then(|d| d.sync_all()),
+    )
+}
 /// Writes the debt file for an author's launch about to start (R88 (d)). On failure, returns a
 /// sanitized detail naming the file and error so the caller refuses the launch as `pc_patch_owed`
 /// without starting it.
@@ -1679,17 +1800,13 @@ pub(super) fn owe(
     let path = dir.join(format!("{nonce}.json"));
     let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
         "ssh": p.stages.ssh, "work": p.stages.work});
-    let made = fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .and_then(|()| {
-            write_debt(
-                &path,
-                text.to_string().as_bytes(),
-                <File as Write>::write_all,
-            )
-        });
+    let made = create_dir_synced(&dir).and_then(|()| {
+        write_debt(
+            &path,
+            text.to_string().as_bytes(),
+            <File as Write>::write_all,
+        )
+    });
     match made {
         Ok(f) => Ok(Owed(path, f)),
         Err(e) => {
@@ -1762,7 +1879,20 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 continue;
             }
         };
+        struct HeldLock(Option<File>, bool);
+        impl Drop for HeldLock {
+            fn drop(&mut self) {
+                if self.1
+                    && let Some(f) = &self.0
+                {
+                    let _ = f.unlock();
+                }
+            }
+        }
         let locked = file.try_lock().is_err();
+        // Unlock explicitly on drop so a child forked by another thread during this call cannot
+        // keep the flock alive after `file` closes.
+        let mut held_lock = HeldLock(Some(file), !locked);
         if !path.exists() {
             continue;
         }
@@ -1824,7 +1954,11 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                     drop_patch(s, stages, key, nonce);
                 }
                 if disp.settle {
-                    Owed(path, file).settle();
+                    held_lock.1 = false;
+                    if let Some(f) = held_lock.0.take() {
+                        let _ = f.unlock();
+                        Owed(path, f).settle();
+                    }
                 } else {
                     owed_for_key |= key == target_key;
                 }
@@ -1928,6 +2062,32 @@ impl PatchErr {
     }
 }
 const PATCH_DETAIL_MAX: usize = 300;
+fn mask_control(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
+}
+fn prefix_within(text: &str, max: usize) -> &str {
+    let mut end = 0;
+    for (i, ch) in text.char_indices() {
+        let next = i + ch.len_utf8();
+        if next > max {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+fn tail_within(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let start = text
+        .char_indices()
+        .find(|(i, _)| text.len() - *i <= max)
+        .map_or(text.len(), |(i, _)| i);
+    &text[start..]
+}
 /// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
 pub(super) fn sanitize_detail(path: &str) -> String {
     let mut out = String::new();
@@ -1939,6 +2099,34 @@ pub(super) fn sanitize_detail(path: &str) -> String {
         out.push(c);
     }
     out
+}
+/// Formats `patch_detail` for a held copy of an applied patch whose sync failed (R63, R88 (g)):
+/// masks control characters with `?`, keeps the bound of `PATCH_DETAIL_MAX` bytes, and preserves
+/// the end of `held` so the held file name stays whole.
+pub(super) fn sanitize_held_detail(err: &str, held: &str) -> String {
+    const HEAD: &str = "applied patch could not be synced: ";
+    const SEP: &str = "; patch held at ";
+    const SHORT_HEAD: &str = "patch held at ";
+    const SHORT_HEAD_ELLIPSIS: &str = "patch held at ...";
+    let err_clean = mask_control(err);
+    let held_clean = mask_control(held);
+    let full = format!("{HEAD}{err_clean}{SEP}{held_clean}");
+    if full.len() <= PATCH_DETAIL_MAX {
+        return full;
+    }
+    let fixed = HEAD.len() + 3 + SEP.len() + held_clean.len();
+    if fixed <= PATCH_DETAIL_MAX {
+        let err_room = PATCH_DETAIL_MAX - fixed;
+        return format!(
+            "{HEAD}{}...{SEP}{held_clean}",
+            prefix_within(&err_clean, err_room)
+        );
+    }
+    if SHORT_HEAD.len() + held_clean.len() <= PATCH_DETAIL_MAX {
+        return format!("{SHORT_HEAD}{held_clean}");
+    }
+    let room = PATCH_DETAIL_MAX - SHORT_HEAD_ELLIPSIS.len();
+    format!("{SHORT_HEAD_ELLIPSIS}{}", tail_within(&held_clean, room))
 }
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84). Returns `None` when
@@ -2418,11 +2606,17 @@ pub(super) fn apply<I: System>(
     if git(s, &words(true)).is_none() {
         return Err(REFUSED);
     }
-    if git(s, &words(false)).is_none() {
+    let git_rw = |s: &mut I, words: &[&str]| {
+        super::git_rw(s, &clean, &q.cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+    };
+    if git_rw(s, &words(false)).is_none() {
         // Back to `HEAD` and the clean state read above: a file the patch made is untracked, a
         // file it changed or removed is tracked.
-        let _ = git(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
-        let _ = git(s, &["clean", "-q", "-f", "-d"]);
+        let _ = git_rw(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
+        let _ = git_rw(s, &["clean", "-q", "-f", "-d"]);
         return Err(REFUSED);
     }
     Ok(member)
@@ -2471,5 +2665,165 @@ mod tests {
             key_from_debt(Some(b"{\"key\":\"0123456789abcdef\",\"out\":"), None),
             Some("0123456789abcdef".to_owned())
         );
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_create_dir_synced_syncs_every_created_dir_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-mkdir-sync-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let sub = root.join("sub");
+        let target = sub.join("pc-patches");
+        let calls = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &target,
+            |p| {
+                calls.borrow_mut().push(format!("mkdir:{}", p.display()));
+                fs::DirBuilder::new().mode(0o700).create(p)
+            },
+            |p| {
+                calls.borrow_mut().push(format!("sync_dir:{}", p.display()));
+                File::open(p).and_then(|d| d.sync_all())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                format!("mkdir:{}", sub.display()),
+                format!("sync_dir:{}", root.display()),
+                format!("mkdir:{}", target.display()),
+                format!("sync_dir:{}", sub.display()),
+            ]
+        );
+
+        // Existing directory: no mkdir or sync.
+        calls.borrow_mut().clear();
+        create_dir_synced_with(
+            &target,
+            |p| {
+                calls.borrow_mut().push(format!("mkdir:{}", p.display()));
+                Ok(())
+            },
+            |p| {
+                calls.borrow_mut().push(format!("sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            calls.borrow().is_empty(),
+            "unexpected calls: {:?}",
+            calls.borrow()
+        );
+
+        // Parent sync failure is propagated.
+        let fail_target = root.join("fail-dir");
+        let err = create_dir_synced_with(
+            &fail_target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |_| Err(std::io::Error::other("injected sync failure")),
+        );
+        assert!(err.is_err());
+
+        // Race (AlreadyExists with existing dir) still syncs its parent entry.
+        let race_new = root.join("race-new");
+        let race_calls = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &race_new,
+            |p| {
+                race_calls
+                    .borrow_mut()
+                    .push(format!("mkdir:{}", p.display()));
+                fs::create_dir(p)?;
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            },
+            |p| {
+                race_calls
+                    .borrow_mut()
+                    .push(format!("sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *race_calls.borrow(),
+            vec![
+                format!("mkdir:{}", race_new.display()),
+                format!("sync_dir:{}", root.display()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_create_dir_synced_retry_syncs_parent_after_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-mkdir-retry-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("pc-patches");
+        let err = create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |_| Err(std::io::Error::other("injected parent sync failure")),
+        );
+        assert!(err.is_err());
+        assert!(
+            !target.exists(),
+            "empty directory created before parent sync failure must be removed"
+        );
+
+        let synced = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |p| {
+                synced.borrow_mut().push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![root.clone()],
+            "retry must sync the parent entry"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/run.md#R63
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r63_sanitize_held_detail_keeps_name_masked_and_bounded() {
+        let short = sanitize_held_detail("EIO", "/tmp/x.patch");
+        assert_eq!(
+            short,
+            "applied patch could not be synced: EIO; patch held at /tmp/x.patch"
+        );
+        let long_err = "e".repeat(200);
+        let mid_held = format!("/{}/x.md.nonce.patch", "d".repeat(120));
+        let d_err = sanitize_held_detail(&long_err, &mid_held);
+        assert!(d_err.len() <= PATCH_DETAIL_MAX);
+        assert!(d_err.ends_with(&mid_held));
+        assert!(d_err.contains("...; patch held at "));
+
+        let long_260 = format!("/{}/x.md.nonce.patch", "d".repeat(242));
+        let d_260 = sanitize_held_detail("EIO", &long_260);
+        assert!(d_260.len() <= PATCH_DETAIL_MAX);
+        assert_eq!(d_260, format!("patch held at {long_260}"));
+
+        let very_long = format!("/{}/éé/out\t.md.nonce.patch", "d".repeat(320));
+        let d_long = sanitize_held_detail("E\nIO", &very_long);
+        assert!(d_long.len() <= PATCH_DETAIL_MAX);
+        assert!(!d_long.chars().any(char::is_control));
+        assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
+        assert!(d_long.starts_with("patch held at ..."));
     }
 }
