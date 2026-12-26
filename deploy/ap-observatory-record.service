@@ -1,0 +1,32 @@
+[Unit]
+Description=Write the observatory record every five minutes
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/observatory.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record run --state /var/lib/agent-platform/observatory --out /var/lib/agent-platform/observatory/record.json
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=30%
+MemoryMax=256M
+TimeoutStartSec=240
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=verifier
+StateDirectory=agent-platform/observatory
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/agent-platform/observatory
