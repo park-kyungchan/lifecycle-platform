@@ -49,7 +49,7 @@ class Parser(argparse.ArgumentParser):
 def parse_args():
     p = Parser(add_help=False); p.add_argument("pr", type=int)
     for f in ("--repo", "--intent", "--goal-file", "--author-model", "--session", "--agent"): p.add_argument(f, required=True)
-    for f in ("--unit", "--owner-word", "--gate-word", "--since", "--clone"): p.add_argument(f, default=None)
+    for f in ("--unit", "--owner-word", "--since", "--clone"): p.add_argument(f, default=None)
     p.add_argument("--dir", default=os.getcwd()); p.add_argument("--round", type=int, default=1)
     p.add_argument("--effort", choices=("low", "medium", "high"), default=None); p.add_argument("--timeout", type=float, default=7200.0)
     p.add_argument("--stop-before", choices=("review", "merge"), default=None); p.add_argument("--retry", action="store_true")
@@ -138,7 +138,7 @@ def classify_review_err(a, head, code, detail, stderr):
     if code in NO_ROOM_CODES:
         return "no_room", 3, False, (detail or stderr.strip() or "quota or room unavailable"), "Wait for quota or a free slot, then rerun road."
     if code in WORD_CODES:
-        target = f"{a.repo}#{a.pr}@{head}:weakened_gate" if (code == "gate_weakened" or "weakened_gate" in text or "gate_word_refused" in stderr) else f"{a.repo}#{a.pr}:same_family_review"
+        target = f"{a.repo}#{a.pr}@{head}:weakened_gate" if (code == "gate_weakened" or "weakened_gate" in text) else f"{a.repo}#{a.pr}:same_family_review"
         return code, 3, True, f"{code}: owner word required for target {target} (class bypass_merge)", f"Obtain an owner word for target {target} and rerun road with that word."
     if code:
         return code, 1, True, (detail or stderr.strip() or "lead-review failed"), "Inspect the review failure and rerun road."
@@ -183,7 +183,7 @@ def run_install(a, st, mkey, commit, closed_at, deadline):
                     finish(st, "stopped", "install", code, f"delivery {rec['end']}: {code}", f"Inspect {LAST_JSON} and repair delivery before rerunning road.", 1)
         wait_or_timeout(st, INSTALL_WAIT, deadline)
 def main():
-    a = parse_args(); arg_fp = {k: getattr(a, k) for k in ("pr", "repo", "intent", "goal_file", "author_model", "session", "agent", "unit", "owner_word", "gate_word", "since", "round", "effort", "clone", "stop_before")}
+    a = parse_args(); arg_fp = {k: getattr(a, k) for k in ("pr", "repo", "intent", "goal_file", "author_model", "session", "agent", "unit", "owner_word", "since", "round", "effort", "clone", "stop_before")}
     st = {"pr": a.pr, "repo": a.repo, "head": "", "review": None, "merge": None, "installed_at": None, "seconds": {"check": 0.0, "review": 0.0, "merge": 0.0, "install": 0.0}, "step": "check", "step_t0": now(), "record": None, "args_fp": arg_fp, "timeout": a.timeout}
     for sig in (signal.SIGTERM, signal.SIGINT): signal.signal(sig, lambda s, _: finish(st, "stopped", st["step"], "interrupted", f"signal {s}", "Rerun road to resume from current state.", 128 + s, hard_exit=True))
     deadline, repo_name, pr_info, errs = now() + a.timeout, a.repo.split("/")[-1], None, 0
@@ -208,25 +208,23 @@ def main():
         if res == "fail": finish(st, "stopped", "check", "check_failed", f"failed jobs: {info}", f"Run gh run view {rid} --log-failed and push a fix.", 1)
         wait_or_timeout(st, CHECK_WAIT, deadline)
     if a.stop_before == "review": finish(st, "stopped", "review", "stopped_before_review", "check passed", "Rerun road without --stop-before review to continue.", 0)
-    step_enter(st, "review"); errs, ran_review, gwr = 0, False, ""
+    step_enter(st, "review"); errs, ran_review = 0, False
     while True:
         rows, err = ont_search("review", {"eq": ["head", head]})
         if err: errs += 1; check_unread(st, errs, "ont search review", err, deadline); continue
         errs = 0; revs = [r for r in rows if same_repo(r, a.repo) and r.get("kind", "packet") == "packet" and r.get("status") != "revoked" and r.get("verdict") != "abandoned"]
+        if any(r.get("status") == "running" for r in revs): wait_or_timeout(st, CHECK_WAIT, deadline); continue
         closed = sorted([r for r in revs if r.get("status") == "closed"], key=lambda r: (r.get("closed_at") or r.get("started_at") or "", r.get("key") or ""))
         if closed:
             rv = closed[-1]; st["review"] = {"key": rv.get("key"), "verdict": rv.get("verdict"), "file": rv.get("report") or ""}
             if rv.get("verdict") == "accept": break
             if rv.get("verdict") == "repair":
                 if has_weakened_gate(rv.get("report")):
-                    if not (a.gate_word and not ran_review):
-                        target = f"{a.repo}#{a.pr}@{head}:weakened_gate"
-                        why = f"{gwr}; target {target} (class bypass_merge)" if gwr else f"weakened gate on target {target} (class bypass_merge)"
-                        nxt = f"Read {rv.get('report') or 'the review report'}; if it also has other blocking findings, repair them and push; else get the owner word for target {target} and rerun road with --gate-word."
-                        finish(st, "stopped", "review", "gate_weakened", why, nxt, 3, refusal=False)
-                else:
-                    finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
-        if any(r.get("status") == "running" for r in revs): wait_or_timeout(st, CHECK_WAIT, deadline); continue
+                    rv_r = rv.get("round"); nr = (rv_r if type(rv_r) is int and rv_r >= 1 else a.round) + 1
+                    target = f"{a.repo}#{a.pr}@{head}:weakened_gate"
+                    nxt = f"Read {rv.get('report') or 'the review report'}; if it also has other blocking findings, repair them and push; else get the owner word for target {target}, run lead-review {a.pr} ... --round {nr} --gate-word <key> by hand, then rerun road."
+                    finish(st, "stopped", "review", "gate_weakened", f"weakened gate on target {target} (class bypass_merge)", nxt, 3, refusal=False)
+                finish(st, "stopped", "review", "repair", first_blocking(rv.get("report")), "Repair the blocking findings and push a new commit.", 1)
         if ran_review:
             cur, _ = gh_pr_head(a.repo, a.pr)
             if cur and cur[0] != head: finish(st, "stopped", "review", "head_moved", f"head moved from {head[:8]} to {cur[0][:8]}", "Rerun road for the new pull request head.", 1)
@@ -238,17 +236,17 @@ def main():
         if rem <= 0: finish(st, "stopped", "review", "timeout", f"exceeded {int(st['timeout'])}s while waiting at review", "Rerun road to resume from current state.", 3)
         with tempfile.NamedTemporaryFile(dir=a.dir, prefix="road-rv-", suffix=".json", delete=False) as tf: sf = tf.name
         cmd = [LEAD_REVIEW, str(a.pr), "--repo", a.repo, "--intent", a.intent, "--goal-file", a.goal_file, "--author-model", a.author_model, "--session", a.session, "--dir", a.dir, "--round", str(a.round), "--status-file", sf]
-        for flag, val in [("--unit", a.unit), ("--owner-word", a.owner_word), ("--gate-word", a.gate_word), ("--since", a.since), ("--effort", a.effort), ("--clone", a.clone)]:
+        for flag, val in [("--unit", a.unit), ("--owner-word", a.owner_word), ("--since", a.since), ("--effort", a.effort), ("--clone", a.clone)]:
             if val is not None: cmd += [flag, str(val)]
         rr, timed_out = run_review(cmd, timeout=rem); ran_review = True
-        gwr = next((ln for ln in rr.stderr.splitlines() if ln.startswith("gate_word_refused")), "")
         sd = jdict(Path(sf).read_text(encoding="utf-8", errors="replace")) if os.path.isfile(sf) else None; Path(sf).unlink(missing_ok=True)
         if timed_out: finish(st, "stopped", "review", "timeout", f"lead-review exceeded {int(st['timeout'])}s", "Rerun road to resume from current state.", 3, refusal=False)
         if rr.returncode not in (0, 1):
             code = (sd or {}).get("code") or (rr.stderr.strip().split(":", 1)[0].strip() if ":" in rr.stderr else "")
-            if code == "duplicate_running_review":
+            det = (sd or {}).get("detail") or ""
+            if code == "duplicate_running_review" or (code == "store_refused" and "duplicate_running_review" in f"{det} {rr.stderr}"):
                 wait_or_timeout(st, CHECK_WAIT, deadline); continue
-            c, rc, refusal, why, nxt = classify_review_err(a, head, code, (sd or {}).get("detail") or "", rr.stderr)
+            c, rc, refusal, why, nxt = classify_review_err(a, head, code, det, rr.stderr)
             finish(st, "stopped", "review", c, why, nxt, rc, refusal=refusal)
     if a.stop_before == "merge": finish(st, "stopped", "merge", "stopped_before_merge", "review accepted", "Rerun road without --stop-before merge to continue.", 0)
     step_enter(st, "merge"); errs, requested, prior_keys = 0, False, set()
