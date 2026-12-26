@@ -130,8 +130,10 @@ REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
 FILE_URI_PREFIX = b"file://"
 FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
 BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
-PCT_HEX_UPPER_RE = re.compile(r"%[0-9A-F]{2}")
-CWD_JSON_RE = re.compile(rb'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")')
+CWD_KEY_RE = re.compile(rb'"cwd"\s*:\s*')
+JSON_STR_RE = re.compile(rb'"(?:[^"\\\r\n]|\\[^\r\n])*"')
+JSON_NUM_RE = re.compile(rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+JSON_DELIM_BYTES = frozenset(b",}] \t\r\n")
 HELD_PATHS_FILE = "held-paths.json"
 HELD_PATHS_MAX_BYTES = 65536
 HELD_PATHS_MAX_ENTRIES = 200
@@ -1801,19 +1803,28 @@ def _open_regular_nofollow(rpath):
         return "error", None
 
 
-def _held_raw_needles(held):
-    needles = []
-    for h, h_real, _ in held:
-        for p in (h, h_real):
-            raw_b = os.fsencode(p)
-            if raw_b and raw_b not in needles:
-                needles.append(raw_b)
-            quoted = urllib.parse.quote(p, safe="/")
-            for q in (quoted, PCT_HEX_UPPER_RE.sub(lambda m: m.group(0).lower(), quoted)):
-                qb = q.encode("ascii")
-                if qb and qb not in needles:
-                    needles.append(qb)
-    return tuple(needles)
+def _open_dir_nofollow_rel(rpath):
+    """Open directory `rpath` from `/` with `O_DIRECTORY | O_NOFOLLOW`.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", dir_fd)`."""
+    if unsafe_name(rpath):
+        return "error", None
+    parts = rpath.split("/")
+    try:
+        fd = os.open("/", DIR_FLAGS)
+    except OSError:
+        return "error", None
+    for comp in parts:
+        try:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return "absent", None
+        except OSError:
+            os.close(fd)
+            return "error", None
+        os.close(fd)
+        fd = nfd
+    return "ok", fd
 
 
 def _init_held_cache(cache, held):
@@ -1823,26 +1834,81 @@ def _init_held_cache(cache, held):
         cache["held"] = held
         cache["parents"] = {}
         cache["cwd_held"] = {}
-        held_bytes = []
-        for h, h_real, _ in held:
-            for p in (h, h_real):
-                hb = os.fsencode(p)
-                if hb and hb not in held_bytes:
-                    held_bytes.append(hb)
-        cache["held_bytes"] = tuple(held_bytes)
-        cache["held_raw_needles"] = _held_raw_needles(held)
     return cache
 
 
+def _scan_cwd_bytes(data, held, cache):
+    """Scan raw `.jsonl` bytes for unescaped `"cwd":` keys (R60).
+    Returns `(held_or_bad, found_cwd)`."""
+    found_cwd = False
+    seen_cwds = cache["cwd_held"]
+    data_len = len(data)
+    for m in CWD_KEY_RE.finditer(data):
+        bs = 0
+        j = m.start() - 1
+        while j >= 0 and data[j] == 0x5C:
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            continue
+        pos = m.end()
+        if pos >= data_len:
+            return True, found_cwd
+        b0 = data[pos]
+        if b0 == 0x22:  # '"'
+            sm = JSON_STR_RE.match(data, pos)
+            if sm is None:
+                return True, found_cwd
+            raw_val = sm.group(0)
+            cached = seen_cwds.get(raw_val)
+            if cached is None:
+                try:
+                    val = json.loads(raw_val)
+                except (ValueError, UnicodeError, RecursionError):
+                    return True, found_cwd
+                if not isinstance(val, str) or "\x00" in val:
+                    return True, found_cwd
+                try:
+                    os.fsencode(val)
+                except (OSError, ValueError, UnicodeError):
+                    return True, found_cwd
+                is_abs = os.path.isabs(val)
+                matched = is_abs and _path_matches_held(val, held, cache)
+                cached = (matched, is_abs)
+                seen_cwds[raw_val] = cached
+            matched, is_abs = cached
+            if matched:
+                return True, found_cwd
+            if is_abs:
+                found_cwd = True
+        elif b0 == 0x6E:  # 'n' -> null
+            end = pos + 4
+            if not data.startswith(b"null", pos) or (end < data_len and data[end] not in JSON_DELIM_BYTES):
+                return True, found_cwd
+        elif b0 == 0x7B or b0 == 0x5B:  # '{' or '['
+            continue
+        elif b0 == 0x2D or 0x30 <= b0 <= 0x39:  # '-' or '0'-'9' -> number
+            nm = JSON_NUM_RE.match(data, pos)
+            if nm is None:
+                return True, found_cwd
+            end = nm.end()
+            if end < data_len and data[end] not in JSON_DELIM_BYTES:
+                return True, found_cwd
+        else:
+            return True, found_cwd
+    return False, found_cwd
+
+
 def _session_cwds_held(rows, held, cache, key=None, allow_absent=False):
-    """True when any `.jsonl` of the session holds a matching `cwd` (raw byte regex, no JSON parsing)
-    or cannot be opened/read or is not a regular file (R60)."""
+    """True unless every `.jsonl` is a readable regular file, every unescaped `"cwd":` has a complete
+    value (string, null, number, object or list), at least one absolute string `cwd` is found, and none
+    matches `held` (R60)."""
     jsonl_paths = _session_disk_jsonls(key, rows)
     if jsonl_paths is None:
         return True
     manifest_jsonls = {r["path"] for r in rows if r["path"].endswith(".jsonl")}
-    seen_cwds = cache["cwd_held"]
-    held_bytes = cache["held_bytes"]
+    found_cwd = False
+    read_any = False
     for rpath in jsonl_paths:
         can_skip = allow_absent and rpath in manifest_jsonls
         state, info = _open_regular_nofollow(rpath)
@@ -1859,20 +1925,15 @@ def _session_cwds_held(rows, held, cache, key=None, allow_absent=False):
             return True
         finally:
             os.close(fd)
-        for m in CWD_JSON_RE.finditer(data):
-            raw_val = m.group(1)
-            matched = seen_cwds.get(raw_val)
-            if matched is None:
-                try:
-                    val = json.loads(raw_val)
-                except (ValueError, UnicodeError, RecursionError):
-                    matched = any(hb in raw_val for hb in held_bytes)
-                else:
-                    matched = isinstance(val, str) and os.path.isabs(val) and _path_matches_held(val, held, cache)
-                seen_cwds[raw_val] = matched
-            if matched:
-                return True
-    return False
+        read_any = True
+        bad_or_held, file_found_cwd = _scan_cwd_bytes(data, held, cache)
+        if bad_or_held:
+            return True
+        if file_found_cwd:
+            found_cwd = True
+    if not read_any and allow_absent and all(file_absent(r) for r in rows):
+        return False
+    return not found_cwd
 
 
 def _extract_proto_file_uris(raw):
@@ -1933,8 +1994,7 @@ def _decode_file_uri(raw_uri):
 
 
 def _agy_db_uris(db_abs):
-    """Return `(paths, need_raw_scan)` for `file://` URIs in `trajectory_metadata_blob.data` (opened immutable=1).
-    Malformed addresses are skipped without dropping others and set `need_raw_scan=True`."""
+    """Return `(paths, had_error)` for `file://` URIs in `trajectory_metadata_blob.data` (opened immutable=1)."""
     uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
     conn = None
     try:
@@ -1949,70 +2009,98 @@ def _agy_db_uris(db_abs):
             except sqlite3.Error:
                 pass
     paths = []
-    need_raw = False
+    had_error = False
     for (data,) in rows:
         if not isinstance(data, (bytes, bytearray, memoryview)):
-            need_raw = True
-            continue
+            return [], True
         raw_bytes, malformed = _extract_proto_file_uris(bytes(data))
         if malformed:
-            need_raw = True
+            return [], True
         for b in raw_bytes:
             try:
                 u = b.decode("utf-8")
             except UnicodeError:
-                need_raw = True
-                continue
+                return [], True
             p = _decode_file_uri(u)
             if p is None:
-                need_raw = True
-                continue
+                return [], True
             paths.append(p)
-    return paths, need_raw
+    return paths, had_error
 
 
-def _agy_session_held(db_rel, held, cache, allow_absent=False):
-    """True when an `agy-sessions` database or its `-wal` matches `held` or cannot be read (R60)."""
-    db_abs = db_rel if db_rel.startswith("/") else "/" + db_rel
-    wal_rel = db_rel + "-wal"
-    db_state, db_info = _open_regular_nofollow(db_rel)
-    wal_state, wal_info = _open_regular_nofollow(wal_rel)
-    db_fd = db_info[0] if db_state == "ok" else None
-    wal_fd = wal_info[0] if wal_state == "ok" else None
+def _agy_session_held(key, rows, db_rel, held, cache, allow_absent=False):
+    """True unless an `agy-sessions` unit proves its `.db` is a SQLite-readable regular file with no
+    non-empty `-wal`, at least one well-formed absolute `file://` address, none matching `held`, and no
+    `conversations/<sid>.*` file other than `.db`, empty `-wal` and `-shm` (R60)."""
+    if not key or "/" not in key:
+        return True
+    cli_root, sid = key.rsplit("/", 1)
+    if not UUID_RE.fullmatch(sid):
+        return True
+    sid_low = sid.lower()
+    conv_rel = f"{cli_root}/conversations"
+    db_check_rel = db_rel or f"{conv_rel}/{sid_low}.db"
+    db_base = os.path.basename(db_check_rel)
+    allowed_conv_names = {db_base, db_base + "-wal", db_base + "-shm"}
+    all_rows_absent = allow_absent and all(file_absent(r) for r in rows)
+
+    conv_state, conv_fd = _open_dir_nofollow_rel(conv_rel)
+    if conv_state == "error":
+        return True
+    if conv_state == "absent":
+        return not (allow_absent and all_rows_absent)
     try:
-        if db_state == "error" or wal_state == "error":
+        try:
+            names = os.listdir(conv_fd)
+        except OSError:
             return True
-        if db_state == "absent" and not allow_absent:
+        disk_entries = [n for n in names if n.split(".", 1)[0].lower() == sid_low]
+        if not disk_entries:
+            return not (allow_absent and all_rows_absent)
+        if any(n not in allowed_conv_names for n in disk_entries):
             return True
-        need_raw = wal_state == "ok" and wal_info[1] > 0
-        if db_state == "ok":
-            paths, db_need_raw = _agy_db_uris(db_abs)
-            if any(_path_matches_held(p, held, cache) for p in paths):
+        for n in disk_entries:
+            try:
+                est = os.lstat(n, dir_fd=conv_fd)
+            except OSError:
                 return True
-            if db_need_raw:
-                need_raw = True
-        if need_raw:
-            needles = cache["held_raw_needles"]
-            for fd, size in ((db_fd, db_info[1] if db_info else 0), (wal_fd, wal_info[1] if wal_info else 0)):
-                if fd is None or size == 0:
-                    continue
-                try:
-                    data = _read_fd_all(fd)
-                except OSError:
+            if not stat.S_ISREG(est.st_mode):
+                return True
+            if n == db_base + "-wal" and est.st_size != 0:
+                return True
+        if db_base not in disk_entries:
+            return True
+        conv_prefix = conv_rel + "/"
+        for r in rows:
+            rp = r["path"]
+            if rp.startswith(conv_prefix):
+                rest = rp[len(conv_prefix):]
+                if "/" in rest:
                     return True
-                if any(n in data for n in needles):
+                if rest.split(".", 1)[0].lower() == sid_low and rest not in allowed_conv_names:
                     return True
-        return False
-    finally:
-        if db_fd is not None:
+        try:
+            db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+        except OSError:
+            return True
+        try:
+            if not stat.S_ISREG(os.fstat(db_fd).st_mode):
+                return True
+        finally:
             os.close(db_fd)
-        if wal_fd is not None:
-            os.close(wal_fd)
+    finally:
+        os.close(conv_fd)
+
+    db_abs = db_check_rel if db_check_rel.startswith("/") else "/" + db_check_rel
+    paths, had_error = _agy_db_uris(db_abs)
+    if had_error or not paths:
+        return True
+    return any(_path_matches_held(p, held, cache) for p in paths)
 
 
 def load_held_paths(state):
     """Read and validate `<state>/held-paths.json` once (R60). Refuses `held_paths_unreadable` (exit 2) on any error.
-    Returns a tuple of `(raw_path, real_path, coded_name)` entries (empty tuple when `held` is `[]`)."""
+    Returns a tuple of `(raw_path, real_path, coded_names)` entries (empty tuple when `held` is `[]`)."""
     path = os.path.join(state.dir, HELD_PATHS_FILE)
     try:
         fd, pfd = _open_abs_nofollow(path)
@@ -2060,10 +2148,21 @@ def load_held_paths(state):
         if not _valid_held_path(p):
             raise refuse("held_paths_unreadable")
         try:
+            os.fsencode(p)
+        except (OSError, ValueError, UnicodeError):
+            raise refuse("held_paths_unreadable")
+        try:
             real_p = _resolve_real_for_name(p, cache)
         except (OSError, ValueError, UnicodeError):
             real_p = p
-        out.append((p, real_p, _claude_project_slug(p)))
+        try:
+            os.fsencode(real_p)
+        except (OSError, ValueError, UnicodeError):
+            raise refuse("held_paths_unreadable")
+        s_raw = _claude_project_slug(p)
+        s_real = _claude_project_slug(real_p)
+        slugs = (s_raw,) if s_raw == s_real else (s_raw, s_real)
+        out.append((p, real_p, slugs))
     return tuple(out)
 
 
@@ -2081,9 +2180,10 @@ def unit_held(cls, key, rows, held, db_rel=None, cache=None, allow_absent=False)
         parts = key.split("/")
         proj = parts[-2] if len(parts) >= 3 and parts[-3] == "projects" else None
         if proj is not None:
-            for _, _, slug in held:
-                if proj == slug or proj.startswith(slug + "-"):
-                    return True
+            for _, _, slugs in held:
+                for slug in slugs:
+                    if proj == slug or proj.startswith(slug + "-"):
+                        return True
     if cls == "task-dirs" and key:
         abs_dir = key if key.startswith("/") else "/" + key
         norm_dir = os.path.normpath(abs_dir)
@@ -2099,8 +2199,8 @@ def unit_held(cls, key, rows, held, db_rel=None, cache=None, allow_absent=False)
     if cls == "session-records":
         if _session_cwds_held(rows, held, cache, key=key, allow_absent=allow_absent):
             return True
-    elif cls == "agy-sessions" and db_rel:
-        if _agy_session_held(db_rel, held, cache, allow_absent=allow_absent):
+    elif cls == "agy-sessions":
+        if _agy_session_held(key, rows, db_rel, held, cache, allow_absent=allow_absent):
             return True
     return False
 
@@ -2115,9 +2215,9 @@ def _candidate_held(cls, files, held, cache=None):
         return any(unit_held(cls, key, rs, held, cache=cache) for key, rs in sessions_of(rows))
     if cls == "agy-sessions":
         agy_units, bad = agy_sessions_of(rows)
-        if any(unit_held(cls, key, rs, held, db_rel=db_rel, cache=cache) for key, _, db_rel, _, rs in agy_units):
+        if bad or not agy_units:
             return True
-        return bool(bad and unit_held(cls, None, bad, held, cache=cache))
+        return any(unit_held(cls, key, rs, held, db_rel=db_rel, cache=cache) for key, _, db_rel, _, rs in agy_units)
     if cls == "task-dirs":
         wroot_rel = rel(os.path.abspath(work_root()))
         return any(unit_held(cls, key, rs, held, cache=cache) for key, rs in task_dirs_of(rows, wroot_rel))

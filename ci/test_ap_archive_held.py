@@ -356,14 +356,14 @@ class HeldPathsTest(unittest.TestCase):
                    json.dumps({"cwd": os.path.join(held_dir, "sub")}).encode() + b"\n")
         _write_old(os.path.join(self.roots, "projects", "-other-proj", "s-ok.jsonl"),
                    json.dumps({"cwd": neighbour}).encode() + b"\n")
-        # Broken JSON .jsonl in a non-matching project dir -> fallback to 1 and 2 alone (sent at plan).
+        # Broken JSON .jsonl without any cwd in a non-matching project dir -> held (cannot establish cwd).
         _write_old(os.path.join(self.roots, "projects", "-other-proj", "s-bad.jsonl"), b"{broken\n")
         _set_held(self.state, {"schema_version": 1, "held": [held_dir]})
         rc, out, err = self._cli("plan", "session-records")
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
-        self.assertEqual(plan["sessions"], 2)
-        self.assertEqual(plan["kept_held"], 1)
+        self.assertEqual(plan["sessions"], 1)
+        self.assertEqual(plan["kept_held"], 2)
         # Point 3 cost guard: empty list never calls _session_cwds_held.
         _set_held(self.state, {"schema_version": 1, "held": []})
         with mock.patch.dict(os.environ, self._env(), clear=True), \
@@ -799,6 +799,138 @@ class HeldPathsTest(unittest.TestCase):
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 0)
         self.assertEqual(plan["kept_held"], 2)
+
+    # spec: specs/ap/archive.md#R60
+    def test_default_hold_cases_and_empty_list_sends_all(self):
+        uuid_pb = "33333333-3333-4333-8333-333333333333"
+        uuid_wal = "44444444-4444-4444-8444-444444444444"
+        uuid_sym = "55555555-5555-4555-8555-555555555555"
+        uuid_wal_link = "66666666-6666-4666-8666-666666666666"
+        uuid_corrupt = "77777777-7777-4777-8777-777777777777"
+        uuid_bad_row = "88888888-8888-4888-8888-888888888888"
+
+        real_held = os.path.join(self.tmp, "real", "studio-x")
+        other_dir = os.path.join(self.tmp, "real", "studio-ok")
+        link_to_held = os.path.join(self.tmp, "alias-held")
+        os.makedirs(os.path.join(real_held, "sub"))
+        os.makedirs(other_dir)
+        os.symlink(real_held, link_to_held)
+
+        # Build the 5 agy-sessions units under acct1.
+        cli = os.path.join(self.agy, "acct1", ".gemini", "antigravity-cli")
+        conv = os.path.join(cli, "conversations")
+        brain = os.path.join(cli, "brain")
+        os.makedirs(conv, exist_ok=True)
+        os.makedirs(brain, exist_ok=True)
+
+        # 1. .pb + brain directory (no .db).
+        _write_old(os.path.join(conv, f"{uuid_pb}.pb"), b"pb-bytes")
+        _write_old(os.path.join(brain, uuid_pb, "note.txt"), b"brain-pb")
+        os.utime(os.path.join(brain, uuid_pb), (OLD_TS, OLD_TS))
+
+        # 2. Lone -wal (no .db).
+        _write_old(os.path.join(conv, f"{uuid_wal}.db-wal"), b"wal-only-bytes")
+
+        # 3. .db is a symlink + brain directory.
+        sym_target = os.path.join(self.tmp, "outside-db.db")
+        _make_agy_db(sym_target, f"file://{other_dir}")
+        os.symlink(sym_target, os.path.join(conv, f"{uuid_sym}.db"))
+        _write_old(os.path.join(brain, uuid_sym, "note.txt"), b"brain-sym")
+        os.utime(os.path.join(brain, uuid_sym), (OLD_TS, OLD_TS))
+
+        # 4. Valid .db whose -wal holds an address through a symlink to held_dir.
+        _make_agy_db(os.path.join(conv, f"{uuid_wal_link}.db"), f"file://{other_dir}")
+        _write_old(
+            os.path.join(conv, f"{uuid_wal_link}.db-wal"),
+            f"wal file://{urllib.parse.quote(link_to_held, safe='/')}/sub\n".encode("utf-8"),
+        )
+
+        # 5. Corrupt .db that SQLite cannot read.
+        _write_old(os.path.join(conv, f"{uuid_corrupt}.db"), b"not a sqlite database")
+
+        # Build the 3 session-records units under projects/.
+        # 6. cwd cut off before its closing quote.
+        _write_old(
+            os.path.join(self.roots, "projects", "-p-cut", "cut.jsonl"),
+            f'{{"cwd":"{real_held}/su'.encode("utf-8"),
+        )
+        # 7. session without any cwd (including an escaped \"cwd\": mention that must not count).
+        _write_old(
+            os.path.join(self.roots, "projects", "-p-nocwd", "nocwd.jsonl"),
+            b'{"msg":"mention \\"cwd\\":\\"/tmp/ok\\" here"}\n',
+        )
+        # 8. coded name of the real path (held entry is link_to_held, dir is slug of real_held).
+        real_slug = ap._claude_project_slug(real_held)
+        _write_old(
+            os.path.join(self.roots, "projects", real_slug, "byreal.jsonl"),
+            json.dumps({"cwd": other_dir}).encode("utf-8") + b"\n",
+        )
+        # Escaped \"cwd\": alongside a valid real cwd IS allowed (not counted as a cwd key).
+        _write_old(
+            os.path.join(self.roots, "projects", "-p-esc-ok", "esc-ok.jsonl"),
+            json.dumps({"msg": f'mention "cwd":"{real_held}/sub" here', "cwd": other_dir}).encode("utf-8") + b"\n",
+        )
+
+        # Hold via the symlink alias so rule 2 tests coded name of real path AND agy tests link in -wal.
+        _set_held(self.state, {"schema_version": 1, "held": [link_to_held]})
+
+        # Non-empty held list: all 5 agy units held.
+        rc, out, err = self._cli("plan", "agy-sessions")
+        self.assertEqual(rc, 0, err)
+        agy_held = json.loads(out)
+        self.assertEqual((agy_held["sessions"], agy_held["kept_held"]), (0, 5), agy_held)
+
+        # Non-empty held list: bad rows in agy-sessions are held too.
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            held = ap.load_held_paths(ap.State())
+            self.assertTrue(ap._candidate_held(
+                "agy-sessions", [(os.path.join(conv, "not-a-uuid.db"), 10)], held))
+            # Prune rule: all files gone -> already absent (False); .db gone with other file left -> held (True).
+            gone_rows = [
+                {"path": ap.rel(os.path.join(conv, f"{uuid_bad_row}.db"))},
+                {"path": ap.rel(os.path.join(brain, uuid_bad_row, "gone.txt"))},
+            ]
+            self.assertFalse(ap.unit_held(
+                "agy-sessions", ap.rel(os.path.join(cli, uuid_bad_row)), gone_rows, held,
+                db_rel=gone_rows[0]["path"], allow_absent=True))
+            left_rows = [
+                {"path": ap.rel(os.path.join(conv, f"{uuid_pb}.db"))},
+                {"path": ap.rel(os.path.join(brain, uuid_pb, "note.txt"))},
+            ]
+            self.assertTrue(ap.unit_held(
+                "agy-sessions", ap.rel(os.path.join(cli, uuid_pb)), left_rows, held,
+                db_rel=left_rows[0]["path"], allow_absent=True))
+
+        # Non-empty held list: cut cwd, no cwd (only escaped), and real-path slug are all held; esc-ok is sent.
+        rc, out, err = self._cli("plan", "session-records")
+        self.assertEqual(rc, 0, err)
+        sess_held = json.loads(out)
+        self.assertEqual((sess_held["sessions"], sess_held["kept_held"]), (1, 3), sess_held)
+
+        # Non-empty held list with lone surrogate -> held_paths_unreadable (exit 2), no traceback.
+        raw_surrogate = b'{"schema_version":1,"held":["/tmp/\\ud800x"]}'
+        _set_held(self.state, raw_surrogate)
+        rc, out, err = self._cli("plan", "session-records")
+        self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'))
+        self.assertNotIn("Traceback", err)
+
+        # Empty list: every one of these units is sent as before (no kept_held).
+        _set_held(self.state, {"schema_version": 1, "held": []})
+        rc, out, err = self._cli("plan", "agy-sessions")
+        self.assertEqual(rc, 0, err)
+        agy_empty = json.loads(out)
+        self.assertEqual(agy_empty["sessions"], 5, agy_empty)
+        self.assertNotIn("kept_held", agy_empty)
+
+        rc, out, err = self._cli("plan", "session-records")
+        self.assertEqual(rc, 0, err)
+        sess_empty = json.loads(out)
+        self.assertEqual(sess_empty["sessions"], 4, sess_empty)
+        self.assertNotIn("kept_held", sess_empty)
+
+        # Confirm _held_raw_needles and held_raw_needles were removed.
+        self.assertFalse(hasattr(ap, "_held_raw_needles"))
+        self.assertFalse(hasattr(ap, "held_raw_needles"))
 
 
 if __name__ == "__main__":
