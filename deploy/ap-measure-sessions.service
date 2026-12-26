@@ -5,12 +5,12 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/ap measure sessions
-# The pass takes its default --since (specs/ap/measure.md R2); a run that ended after the last pass waits at most four hours.
-TimeoutStartSec=1800
-Slice=agents.slice
+# A pass needs 70 to 140 s of processor time, yet on 2026-12-26 it was killed at 1800 s in throttled agents.slice (70 s used); 5400 s leaves room under night.slice's idle weight and 50 % cap.
+TimeoutStartSec=5400
+Slice=night.slice
 Nice=10
-# The host has two processors: a pass uses 66 to 122 s of one, so 60 % finishes in a few minutes within TimeoutStartSec.
-CPUQuota=60%
+# Peaks of 1.0 to 2.3 GB were measured, so cap this unit below night.slice's 3G MemoryMax.
+MemoryMax=2600M
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 Environment=ONT_ROLE=measure

@@ -36,12 +36,14 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
   2 % of its periods.
 - `night.slice` keeps `CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G`: it holds the four nightly
-  heavy jobs (`ap-disk-series.service`, `ap-pg-dump.service`, `ap-storage-check.service`, `ap-live-copy.service`) and
-  runs from 15Z to 21Z, midnight to six in Korea. Its weight gives way to every other slice. `user-0.slice`,
-  `lanes.slice`, `agents.slice` and the usual use of `system.slice` stay at 180 per cent; the sum with `night.slice`
-  (310 % with `system.slice` at 100 %) is over that and is kept down by the hour, not by the numbers.
+  heavy jobs (`ap-disk-series.service`, `ap-pg-dump.service`, `ap-storage-check.service`, `ap-live-copy.service`), which
+  run from 15Z to 21Z (midnight to six in Korea), and `ap-measure-sessions.service`, the one job that runs every four
+  hours, day and night (`MemoryMax=2600M` so it alone cannot fill the slice's 3G, `TimeoutStartSec=5400`, no
+  `CPUQuota=` of its own). Its weight gives way to every other slice. `user-0.slice`, `lanes.slice`, `agents.slice`
+  and the usual use of `system.slice` stay at 180 per cent; the sum with `night.slice` (310 % with `system.slice` at
+  100 %) is over that, kept down by the hour for the four nightly jobs and by `CPUWeight=idle` for the sessions pass.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-bypass-audit.service`, `ap-credit-feed.service`,
-  `ap-deliver.service`, `ap-load-series.service`, `ap-measure-sessions.service`, `ap-merge.service`,
+  `ap-deliver.service`, `ap-load-series.service`, `ap-merge.service`,
   `ap-merge@.service`, `ap-pc-memory.service`, `ap-pg-dump-hot.service`, `ap-pupil-terms.service`,
   `ap-restore-drill.service`, `ap-restore-drill-academy.service`, `ont-backup.service`, `ont-backup-academy.service`,
   and transient stage units placed under the policy's `work.slice`.

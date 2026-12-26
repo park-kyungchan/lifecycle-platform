@@ -4635,10 +4635,10 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     assert_eq!(steps, ["ExecStart=/usr/local/bin/ap measure sessions"]);
     for l in [
         "Type=oneshot",
-        "TimeoutStartSec=1800",
-        "Slice=agents.slice",
+        "TimeoutStartSec=5400",
+        "Slice=night.slice",
         "Nice=10",
-        "CPUQuota=60%",
+        "MemoryMax=2600M",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=measure",
@@ -4656,6 +4656,10 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     ] {
         assert_eq!(lines.iter().filter(|x| **x == l).count(), 1, "{l}");
     }
+    assert!(
+        !lines.iter().any(|l| l.starts_with("CPUQuota=")),
+        "night.slice service must not carry CPUQuota="
+    );
     let timer: Vec<&str> = timer.lines().collect();
     assert_eq!(
         timer

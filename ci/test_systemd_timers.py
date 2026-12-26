@@ -270,8 +270,16 @@ def validate_systemd_timers(
         )
 
 
-def validate_night_slice_units(deploy_dir: Path) -> list[str]:
-    """Every service in night.slice carries no CPUQuota= of its own and its timer starts in [15:00Z, 21:00Z]."""
+# Services allowed to run in night.slice outside the [15:00Z, 21:00Z] nightly window:
+# ap-measure-sessions runs every four hours, day and night, under night.slice's idle weight and 50 % cap.
+NIGHT_SLICE_ALL_DAY = frozenset(("ap-measure-sessions",))
+
+
+def validate_night_slice_units(
+    deploy_dir: Path,
+    all_day: frozenset[str] = NIGHT_SLICE_ALL_DAY,
+) -> list[str]:
+    """Every service in night.slice carries no CPUQuota= of its own and (unless in all_day) starts in [15:00Z, 21:00Z]."""
     night_services: list[str] = []
     window_start = 15 * 3600
     window_end = 21 * 3600
@@ -294,6 +302,8 @@ def validate_night_slice_units(deploy_dir: Path) -> list[str]:
         cals = [v for k, v in t_sections.get("Timer", []) if k == "OnCalendar"]
         if not cals:
             raise AssertionError(f"{tf.name}: service in night.slice requires an OnCalendar= trigger")
+        if sf.stem in all_day:
+            continue
         for cal in cals:
             m = re.fullmatch(r"\*-\*-\*\s+(\d{2}):(\d{2}):(\d{2})\s+UTC", cal)
             if not m:
@@ -389,7 +399,13 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         night_services = validate_night_slice_units(DEPLOY_DIR)
         self.assertEqual(
             night_services,
-            ["ap-disk-series", "ap-live-copy", "ap-pg-dump", "ap-storage-check"],
+            [
+                "ap-disk-series",
+                "ap-live-copy",
+                "ap-measure-sessions",
+                "ap-pg-dump",
+                "ap-storage-check",
+            ],
         )
 
     def test_rejects_night_slice_with_cpu_quota_or_outside_window(self) -> None:
