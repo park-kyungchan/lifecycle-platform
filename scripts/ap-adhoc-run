@@ -2763,6 +2763,7 @@ def main(argv: list[str] | None = None) -> int:
     repeat_admitted = bool(
         repeat_base is not None
         and any((d / f"{repeat_base}.run.json").is_file() for d in runs_dirs)
+        and not any(os.path.lexists(d / f"{args.trace_id}.run.json") for d in runs_dirs)
     )
     want_series = (
         series_of(args.trace_id)

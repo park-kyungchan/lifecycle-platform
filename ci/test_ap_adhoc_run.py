@@ -3046,6 +3046,21 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             )
             self.assertEqual(r_no.returncode, 2, (tag, r_no.stdout))
             self.assertEqual(json.loads(r_no.stderr)["code"], "series_limit")
+        # A second start of the same repeat is refused series_limit.
+        r_dup = self._run(
+            "--trace-id", "pr77-r1-p1-again-abcdef12", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+        )
+        self.assertEqual(r_dup.returncode, 2, r_dup.stdout)
+        self.assertEqual(json.loads(r_dup.stderr)["code"], "series_limit")
+        # An unreadable record of the repeat's own trace id also stands there.
+        (rep_dir / "pr77-r1-p2-again-abcdef12.run.json").write_text("{", encoding="utf-8")
+        r_bad = self._run(
+            "--trace-id", "pr77-r1-p2-again-abcdef12", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+        )
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout)
+        self.assertEqual(json.loads(r_bad.stderr)["code"], "series_limit")
 
 
 if __name__ == "__main__":
