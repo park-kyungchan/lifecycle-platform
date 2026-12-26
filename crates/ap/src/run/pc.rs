@@ -1697,7 +1697,12 @@ fn create_dir_synced_with(
             _ => Path::new("."),
         };
         match mkdir(path) {
-            Ok(()) => sync_dir(parent)?,
+            Ok(()) => {
+                if let Err(e) = sync_dir(parent) {
+                    let _ = fs::remove_dir(path);
+                    return Err(e);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
                 sync_dir(parent)?;
             }
@@ -1806,7 +1811,20 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 continue;
             }
         };
+        struct HeldLock(Option<File>, bool);
+        impl Drop for HeldLock {
+            fn drop(&mut self) {
+                if self.1
+                    && let Some(f) = &self.0
+                {
+                    let _ = f.unlock();
+                }
+            }
+        }
         let locked = file.try_lock().is_err();
+        // Unlock explicitly on drop so a child forked by another thread during this call cannot
+        // keep the flock alive after `file` closes.
+        let mut held_lock = HeldLock(Some(file), !locked);
         if !path.exists() {
             continue;
         }
@@ -1868,7 +1886,11 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                     drop_patch(s, stages, key, nonce);
                 }
                 if disp.settle {
-                    Owed(path, file).settle();
+                    held_lock.1 = false;
+                    if let Some(f) = held_lock.0.take() {
+                        let _ = f.unlock();
+                        Owed(path, f).settle();
+                    }
                 } else {
                     owed_for_key |= key == target_key;
                 }
@@ -2661,6 +2683,44 @@ mod tests {
             ]
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_create_dir_synced_retry_syncs_parent_after_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-mkdir-retry-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("pc-patches");
+        let err = create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |_| Err(std::io::Error::other("injected parent sync failure")),
+        );
+        assert!(err.is_err());
+        assert!(
+            !target.exists(),
+            "empty directory created before parent sync failure must be removed"
+        );
+
+        let synced = std::cell::RefCell::new(Vec::new());
+        create_dir_synced_with(
+            &target,
+            |p| fs::DirBuilder::new().mode(0o700).create(p),
+            |p| {
+                synced.borrow_mut().push(p.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![root.clone()],
+            "retry must sync the parent entry"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
