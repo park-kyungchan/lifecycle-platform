@@ -14,6 +14,8 @@ use ap::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod roles_file;
+
 fn oid(kind: &str, key: &str) -> Value {
     json!({"object_type":kind,"namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":key})
 }
@@ -3858,6 +3860,13 @@ fn r18_read_list_bad_falls_back_to_old_calls_and_errors() {
             ReadOverride::json(true, json!({"status": "ok", "answers": a})),
         ));
     }
+    let mut exit_ok = good.clone();
+    exit_ok[1]["exit"] = json!(1);
+    cases.push((
+        "item_exit_nonzero_with_ok",
+        ReadOverride::json(true, json!({"status": "ok", "answers": exit_ok})),
+    ));
+
     let mut not_qual = good.clone();
     not_qual[2]["answer"]["result"]["basis"]["qualified"] = json!(false);
     cases.push((
@@ -3959,98 +3968,6 @@ fn r18_read_list_ignores_refused_log_with_zero_or_one_criterion() {
 
 // spec: specs/ap/intent.md#R18
 #[test]
-fn r18_read_list_skipped_when_door_socket_set() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::process::{Command, Stdio};
-    let root = std::env::temp_dir().join(format!("ap-door-noread-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let sock = root.join("door.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let is_root = rustix::process::geteuid().as_raw() == 0;
-    let bin = if is_root {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let copy = root.join("ap");
-        std::fs::copy(env!("CARGO_BIN_EXE_ap"), &copy).unwrap();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        copy
-    } else {
-        std::path::PathBuf::from(env!("CARGO_BIN_EXE_ap"))
-    };
-    let handle = std::thread::spawn(move || {
-        let mut ops = vec![];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let send_frame = |w: &mut &std::os::unix::net::UnixStream, tag: u8, payload: &[u8]| {
-            let mut head = [0u8; 5];
-            head[0] = tag;
-            head[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-            let _ = w.write_all(&head);
-            let _ = w.write_all(payload);
-        };
-        while std::time::Instant::now() < deadline {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut line = String::new();
-                    let _ = BufReader::new(&stream).read_line(&mut line);
-                    if let Ok(req) = serde_json::from_str::<Value>(&line) {
-                        ops.push(req["op"].as_str().unwrap_or("").to_owned());
-                        let mut w = &stream;
-                        send_frame(&mut w, 1, br#"{"status":"refused","code":"unavailable"}"#);
-                        send_frame(&mut w, 3, br#"{"exit":2}"#);
-                        let _ = w.flush();
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-        ops
-    });
-    let mut cmd = if is_root {
-        let mut c = Command::new("setpriv");
-        c.args(["--reuid=65534", "--regid=65534", "--clear-groups"]);
-        c.arg(&bin);
-        c
-    } else {
-        Command::new(&bin)
-    };
-    let mut child = cmd
-        .arg("intent")
-        .env("AP_DOOR_SERVICE", &sock)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(br#"{"op":"show","intent":"widget-report"}"#)
-        .unwrap();
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    let ops = handle.join().unwrap();
-    let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        ops,
-        ["get"],
-        "door socket must send get directly, never read"
-    );
-}
-
-// spec: specs/ap/intent.md#R18
-#[test]
 #[ignore = "needs the real ont engine (ONT_BIN or PATH)"]
 fn r18_read_list_real_engine_matches_old_way() {
     use std::process::{Command, Stdio};
@@ -4091,6 +4008,10 @@ fn r18_read_list_real_engine_matches_old_way() {
     };
     let install = ont_call(&["schema", "install", schema], "");
     assert_eq!(install["status"], "ok");
+    roles_file::put(
+        &store,
+        &serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap(),
+    );
     let apply = |action: &str, rid: &str, p: Value| {
         let body = json!({"action_type": action, "request_id": rid, "agent": "lead", "session": "s1", "role": "lead", "parameters": p});
         ont_call(&["action", "apply", "--client", "ap"], &body.to_string())

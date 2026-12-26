@@ -116,6 +116,22 @@ pub(crate) fn service_socket(s: &impl System) -> Option<String> {
         .ok()
         .map(|_| crate::door::DEFAULT_SERVICE_SOCKET.to_owned())
 }
+fn door_request(command: &[&str], body: &Value) -> Result<Value, Failure> {
+    match command {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
+            Ok(json!({ "door": 1, "verb": "read", "op": op, "input": body }))
+        }
+        ["action", op @ ("validate" | "apply"), ..] => {
+            Ok(json!({ "door": 1, "verb": "action", "op": op, "input": body }))
+        }
+        ["fn", name] => Ok(json!({ "door": 1, "verb": "fn", "name": name, "input": body })),
+        _ => Err(fail(
+            "not_admitted",
+            "verb",
+            json!(command.first().copied().unwrap_or("")),
+        )),
+    }
+}
 fn call_store(
     s: &mut impl System,
     store: Option<&str>,
@@ -137,24 +153,7 @@ fn call_store(
             None => ont_within(s, &ctx, command, body, ms),
         };
     };
-    let mut req = match command {
-        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
-            json!({ "door": 1, "verb": "read", "op": op, "input": body })
-        }
-        ["action", op @ ("validate" | "apply"), ..] => {
-            json!({ "door": 1, "verb": "action", "op": op, "input": body })
-        }
-        ["fn", name] => {
-            json!({ "door": 1, "verb": "fn", "name": name, "input": body })
-        }
-        _ => {
-            return Err(fail(
-                "not_admitted",
-                "verb",
-                json!(command.first().copied().unwrap_or("")),
-            ));
-        }
-    };
+    let mut req = door_request(command, body)?;
     let env = s.environment();
     let role = role_override.map(str::to_owned).or_else(|| {
         env.iter()
@@ -1372,37 +1371,20 @@ pub(crate) fn read_intent_parts(
     key: &str,
     with_intent: bool,
 ) -> Option<IntentParts> {
-    if service_socket(s).is_some() {
-        return None;
-    }
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let intent_id = id("intent", key);
-    let req_search = |field: &str| {
-        let where_all = vec![
-            eq(field, intent_id.clone()),
-            eq("status", json!("current")),
-            eq("route", json!(field)),
-        ];
-        let sel = [field, "topic", "kind", "said_at", "words_verified"];
-        json!({"op": "search", "request": {"object_type": "request", "where": {"all": where_all}, "select": sel, "limit": BULK_PAGE}})
-    };
+    let req_s = |field: &str| json!({"op": "search", "request": {"object_type": "request", "where": {"all": [eq(field, intent_id.clone()), eq("status", json!("current")), eq("route", json!(field))]}, "select": [field, "topic", "kind", "said_at", "words_verified"], "limit": BULK_PAGE}});
     let mut reads = vec![
         json!({"op": "search", "request": {"object_type": "criterion", "where": {"all": [eq("intent", intent_id.clone())]}, "limit": STATUS_PAGE}}),
-        req_search("intent"),
-        req_search("subject"),
+        req_s("intent"),
+        req_s("subject"),
     ];
     if with_intent {
         reads.insert(0, json!({"op": "get", "request": {"id": intent_id}}));
         reads.push(json!({"op": "log", "request": {"action_type": "add_criterion", "outcome": "applied", "parameters": true, "param_intent_key": key, "limit": 1000}}));
     }
-    let v = answer_in(
-        s,
-        store,
-        &["read"],
-        &json!({"domain": "work", "reads": reads}),
-        (0, 10_000),
-    )
-    .ok()?;
+    let body = json!({"domain": "work", "reads": reads});
+    let v = answer_in(s, store, &["read"], &body, (0, 10_000)).ok()?;
     let answers = v["answers"].as_array().filter(|a| a.len() == reads.len())?;
     fn ok_res(e: &Value) -> Option<&Value> {
         (e["exit"].as_u64() == Some(0)
@@ -1420,10 +1402,11 @@ pub(crate) fn read_intent_parts(
             .iter()
             .map(|o| {
                 let oid = o["id"].as_object()?;
+                let ot = oid.get("object_type").and_then(Value::as_str);
                 let k = oid
-                    .get("native_key")
-                    .and_then(Value::as_str)
-                    .filter(|_| oid.get("object_type").and_then(Value::as_str) == Some(kind))?;
+                    .get("native_key")?
+                    .as_str()
+                    .filter(|_| ot == Some(kind))?;
                 Some((k.to_owned(), values(o["head"]["fields"].as_object()?)))
             })
             .collect()
@@ -1442,41 +1425,31 @@ pub(crate) fn read_intent_parts(
     } else {
         None
     };
-    let (criteria, requests, routed) = (
-        read_search(&answers[off], "criterion")?,
-        read_search(&answers[off + 1], "request")?,
-        read_search(&answers[off + 2], "request")?,
-    );
-    if criteria.iter().any(|(_, f)| f["intent"] != intent_id) {
-        return None;
-    }
+    let criteria = read_search(&answers[off], "criterion")?;
+    let requests = read_search(&answers[off + 1], "request")?;
+    let routed = read_search(&answers[off + 2], "request")?;
     let mut logged = vec![];
     if with_intent && criteria.len() >= 2 {
-        let needed: std::collections::HashSet<&str> =
-            criteria.iter().map(|(k, _)| k.as_str()).collect();
-        let mut seen = std::collections::HashSet::with_capacity(needed.len());
-        for row in ok_res(&answers[4])?["rows"].as_array()? {
-            if row["parameters"]["intent"]["native_key"] != key {
-                continue;
-            }
+        let rows = ok_res(&answers[4])?["rows"].as_array()?;
+        'rows: for row in rows
+            .iter()
+            .filter(|r| r["parameters"]["intent"]["native_key"] == key)
+        {
             for e in row["edits"].as_array().into_iter().flatten() {
                 if e["change"] == "initial"
                     && e["id"]["object_type"] == "criterion"
                     && let Some(k) = e["id"]["native_key"].as_str()
-                    && needed.contains(k)
-                    && seen.insert(k.to_owned())
+                    && criteria.iter().any(|(ck, _)| ck == k)
+                    && !logged.iter().any(|lk| lk == k)
                 {
                     logged.push(k.to_owned());
-                    if seen.len() == needed.len() {
-                        break;
+                    if logged.len() == criteria.len() {
+                        break 'rows;
                     }
                 }
             }
-            if seen.len() == needed.len() {
-                break;
-            }
         }
-        if seen.len() != needed.len() {
+        if logged.len() != criteria.len() {
             return None;
         }
         logged.reverse();
@@ -1529,13 +1502,9 @@ pub fn intent_shown(
     key: &str,
     v: Value,
 ) -> Result<Value, Failure> {
-    if let Some(parts) = read_intent_parts(s, store, key, false) {
+    if let Some(p) = read_intent_parts(s, store, key, false) {
         return Ok(assemble_intent_shown(
-            key,
-            v,
-            parts.criteria,
-            parts.requests,
-            parts.routed,
+            key, v, p.criteria, p.requests, p.routed,
         ));
     }
     intent_shown_single(s, store, key, v)
@@ -1749,5 +1718,14 @@ mod tests {
         assert_eq!(Some(work::VERSION), schema["version"].as_u64());
         assert_eq!(work::SHA256, format!("{:x}", Sha256::digest(&bytes)));
         assert_eq!(work::DOMAIN, "work");
+    }
+
+    #[test]
+    fn door_client_refuses_unadmitted_read_without_connecting() {
+        let e = super::door_request(&["read"], &serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            ("not_admitted", "verb", serde_json::json!("read"))
+        );
     }
 }
