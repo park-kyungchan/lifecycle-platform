@@ -259,6 +259,60 @@ class TestRebuildableAndTaskDirAttacks(AttackBase):
         self.assertEqual(rec.get("deleted"), 1, rec)
         self.assertEqual(rec.get("kept_protected"), 0, rec)
 
+    def test_cut_quarantine_with_cwd_process_is_kept_and_neighbor_finished(self):
+        """A process whose cwd is the quarantine dir before rename-back is seen under the original name after."""
+        import subprocess
+        repo_busy = self.e.init_repo(os.path.join(self.e.work, "ws-qbusy"))
+        repo_ok = self.e.init_repo(os.path.join(self.e.work, "ws-qok"))
+        for r in (repo_busy, repo_ok):
+            keeps.write_file(os.path.join(r, ".gitignore"), "target/\n")
+            self.e.git(["add", ".gitignore"], cwd=r)
+            self.e.git(["commit", "-m", "ignore"], cwd=r)
+        t_busy = os.path.join(repo_busy, "target")
+        ba = keeps.write_file(os.path.join(t_busy, "a.o"), "aaa\n")
+        bb = keeps.write_file(os.path.join(t_busy, "b.o"), "bbb\n")
+        t_ok = os.path.join(repo_ok, "target")
+        oa = keeps.write_file(os.path.join(t_ok, "a.o"), "aaa\n")
+        ob = keeps.write_file(os.path.join(t_ok, "b.o"), "bbb\n")
+        keeps.set_dir_old(repo_busy)
+        keeps.set_dir_old(repo_ok)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(plan.get("dirs", [])), sorted([t_busy.lstrip("/"), t_ok.lstrip("/")]), plan)
+
+        q_busy = os.path.join(repo_busy, ".ap-archive-reclaim-99999-0")
+        q_ok = os.path.join(repo_ok, ".ap-archive-reclaim-99999-0")
+        os.rename(t_busy, q_busy)
+        os.rename(t_ok, q_ok)
+        os.unlink(os.path.join(q_ok, "a.o"))
+
+        child = subprocess.Popen(
+            ["sleep", "60"], cwd=q_busy,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        try:
+            os.symlink(f"/proc/{child.pid}", os.path.join(self.e.proc, str(child.pid)))
+            self.assertEqual(os.readlink(os.path.join(self.e.proc, str(child.pid), "cwd")), q_busy)
+            rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(os.readlink(os.path.join(self.e.proc, str(child.pid), "cwd")), t_busy)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+
+        self.assertFalse(os.path.exists(q_busy))
+        self.assertTrue(os.path.exists(ba), f"deleted file in busy restored quarantine: {rec}")
+        self.assertTrue(os.path.exists(bb), f"deleted file in busy restored quarantine: {rec}")
+        self.assertFalse(os.path.exists(q_ok))
+        self.assertFalse(os.path.exists(t_ok))
+        self.assertFalse(os.path.exists(oa))
+        self.assertFalse(os.path.exists(ob))
+        self.assertEqual(rec.get("deleted"), 1, rec)
+        self.assertEqual(rec.get("already_absent"), 1, rec)
+        self.assertEqual(rec.get("kept_with_session"), 2, rec)
+
 
 if __name__ == "__main__":
     unittest.main()
