@@ -2793,17 +2793,7 @@ fn deliver_pair(
         .as_str()
         .filter(|k| !k.is_empty())
         .map_or_else(|| format!("ap.{tip}.{attempt}"), str::to_owned);
-    if probe_ap(s, c, &tip) {
-        let p = json!({
-            "install": install_id,
-            "outcome": "not_started",
-            "to": from,
-            "code": "behaviour_differs",
-        });
-        close(s, c, &request, p, (None, None));
-        c.rec["index"]["after"] = json!(index(s, c));
-        return Ok(());
-    }
+    probe_ap(s, c, &tip);
     // 9. 4-stage atomic rollout:
     //    (a) Backup BEFORE any mutation: install-ap.sh backup (fsync + SHA-256 readback) and
     //        install-content.sh backup (full bundle + fsync + SHA-256 + rollback-check).
@@ -3457,17 +3447,7 @@ fn engine_attempt(
         "head": head, "review": review, "reviews": reviews});
     let request = format!("ont.{pin}.{attempt}");
     let install_id = start(s, c, id("host", "local"), request.clone(), p, attempt)?;
-    if probe_ont(s, c, &install_id, from) {
-        let p = json!({
-            "install": install_id,
-            "outcome": "not_started",
-            "to": from,
-            "code": "behaviour_differs",
-        });
-        close(s, c, &request, p, (None, None));
-        c.rec["index"]["after"] = json!(index(s, c));
-        return Ok(());
-    }
+    probe_ont(s, c, &install_id, from);
     let t_build = s.now();
     let mut ran = vec![installer(s, c, "ont", words)];
     c.build_seconds = elapsed_secs(s.now(), t_build);
@@ -6858,6 +6838,7 @@ pub fn run_probe_command(
     let pid = child.id();
     let kill_and_wait = |child: &mut std::process::Child| {
         kill_probe_group(pid);
+        let _ = child.kill();
         let _ = child.wait();
     };
     let Some(mut stdin) = child.stdin.take() else {
@@ -7002,6 +6983,7 @@ fn run_scratch_git(
             }
             _ => {
                 kill_probe_group(pid);
+                let _ = child.kill();
                 let _ = child.wait();
                 return Err("scratch_git_timeout");
             }
@@ -7132,6 +7114,7 @@ struct ProbeSpec<'a> {
     argv: Vec<String>,
     input: Value,
     want_word: Option<&'static str>,
+    want_valid: Option<bool>,
     timeout_ms: u64,
     is_check_here: bool,
     installed_env: Vec<(&'a str, &'a str)>,
@@ -7144,28 +7127,19 @@ enum ProbeOutcome {
     NoAnswer(Option<i32>, &'static str),
 }
 
-fn probes_mode(s: &impl System) -> &'static str {
-    let policy = policy_of(s);
-    crate::policy::deliver_probes(&policy).unwrap_or("record")
-}
-
-fn record_not_probed(s: &impl System, c: &mut Call, why: &str) {
+fn record_not_probed(c: &mut Call, why: &str) {
     c.rec["probes"] = json!({
-        "mode": probes_mode(s),
         "result": "not_probed",
         "why": why,
-        "bypassed": false,
         "difference": null,
         "probes": [],
     });
 }
 
-fn record_probe_no_answer(s: &impl System, c: &mut Call, why: &str) {
+fn record_probe_no_answer(c: &mut Call, why: &str) {
     c.rec["probes"] = json!({
-        "mode": probes_mode(s),
         "result": "no_answer",
         "why": why,
-        "bypassed": false,
         "difference": null,
         "probes": [],
     });
@@ -7195,18 +7169,27 @@ fn run_one_probe(
             ProbeOutcome::NoAnswer(Some(124), "timeout")
         }
         Ok(r) if !r.success || r.exit != Some(0) => ProbeOutcome::Fail(r.exit, "exit_nonzero"),
-        Ok(r) => match spec.want_word {
-            Some(word) if !String::from_utf8_lossy(&r.stdout).contains(word) => {
-                ProbeOutcome::Fail(r.exit, "missing_word")
+        Ok(r) => {
+            if let Some(word) = spec.want_word
+                && !String::from_utf8_lossy(&r.stdout).contains(word)
+            {
+                return ProbeOutcome::Fail(r.exit, "missing_word");
             }
-            _ => ProbeOutcome::Pass(r.exit),
-        },
+            if let Some(expected) = spec.want_valid {
+                let actual = serde_json::from_slice::<Value>(&r.stdout)
+                    .ok()
+                    .and_then(|v| v.get("result")?.get("valid")?.as_bool());
+                if actual != Some(expected) {
+                    return ProbeOutcome::Fail(r.exit, "unexpected_valid");
+                }
+            }
+            ProbeOutcome::Pass(r.exit)
+        }
     }
 }
 
 /// Runs `specs` comparing `installed` and `staged` under the shared monotonic `deadline` (R90, R91).
-/// Returns `true` when policy `deliver.probes` is `"stop"`, the request is not a Lead's, and a
-/// difference was confirmed twice.
+/// Only records; never stops or skips an install.
 fn run_probes(
     s: &mut impl System,
     c: &mut Call,
@@ -7214,7 +7197,7 @@ fn run_probes(
     staged: &str,
     specs: &[ProbeSpec<'_>],
     deadline: Instant,
-) -> bool {
+) {
     let real_probes = c.real_probes;
     let mut rows = Vec::with_capacity(specs.len());
     let mut first_diff: Option<Value> = None;
@@ -7355,36 +7338,29 @@ fn run_probes(
     } else {
         "ok"
     };
-    let mode = probes_mode(s);
-    let is_lead = c.r.get("by").is_some() && c.r.get("reason").is_some();
-    let should_stop = first_diff.is_some() && mode == "stop" && !is_lead;
-    let bypassed = first_diff.is_some() && mode == "stop" && is_lead;
     c.rec["probes"] = json!({
-        "mode": mode,
         "result": overall,
         "why": null,
-        "bypassed": bypassed,
         "difference": first_diff,
         "probes": rows,
     });
-    should_stop
 }
 
-fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
+fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) {
     let Some((staged, _)) = c
         .release
         .as_ref()
         .and_then(|r| r.file("ap").map(|(p, sh)| (p, sh.to_owned())))
     else {
-        record_not_probed(s, c, "source_build");
-        return false;
+        record_not_probed(c, "source_build");
+        return;
     };
     let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
     let installed = format!("{}/ap", c.dir);
     let rem = probe_remaining_ms(deadline, s.now());
     if rem == 0 {
-        record_probe_no_answer(s, c, "budget_exhausted");
-        return false;
+        record_probe_no_answer(c, "budget_exhausted");
+        return;
     }
     let policy_spec = format!("{tip}:{}", crate::policy::POLICY_SOURCE);
     let tip_policy_text = match s.call(
@@ -7395,20 +7371,20 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
     ) {
         Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
         Err(f) if f.detail["cause"] == "timeout" => {
-            record_probe_no_answer(s, c, "policy_timeout");
-            return false;
+            record_probe_no_answer(c, "policy_timeout");
+            return;
         }
         Err(_) | Ok(_) => {
-            record_probe_no_answer(s, c, "policy_read_failed");
-            return false;
+            record_probe_no_answer(c, "policy_read_failed");
+            return;
         }
     };
     let rem = probe_remaining_ms(deadline, s.now());
     let scratch = match ProbeScratch::new(Some(&tip_policy_text), rem) {
         Ok(sc) => sc,
         Err(why) => {
-            record_probe_no_answer(s, c, why);
-            return false;
+            record_probe_no_answer(c, why);
+            return;
         }
     };
     let repo = scratch.repo.to_string_lossy().into_owned();
@@ -7433,6 +7409,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             argv: args(&["status", "--brief"]),
             input: Value::Null,
             want_word: Some(PROBE_STATUS_WORD),
+            want_valid: None,
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
             installed_env: installed_base_env.clone(),
@@ -7443,6 +7420,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             argv: args(&["deliver", "check"]),
             input: c.r.clone(),
             want_word: None,
+            want_valid: None,
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
             installed_env: installed_base_env,
@@ -7453,6 +7431,7 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
             argv: args(&["check", &repo, "--timeout", "20", "--here", "--", "true"]),
             input: Value::Null,
             want_word: None,
+            want_valid: None,
             timeout_ms: PROBE_CHECK_MS,
             is_check_here: true,
             installed_env: installed_check_env,
@@ -7462,21 +7441,21 @@ fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
     run_probes(s, c, &installed, &staged, &specs, deadline)
 }
 
-fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) -> bool {
+fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) {
     let Some((staged, _)) = c
         .release
         .as_ref()
         .and_then(|r| r.file("ont").map(|(p, sh)| (p, sh.to_owned())))
     else {
-        record_not_probed(s, c, "source_build");
-        return false;
+        record_not_probed(c, "source_build");
+        return;
     };
     let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
     let scratch = match ProbeScratch::dir_only() {
         Ok(sc) => sc,
         Err(why) => {
-            record_probe_no_answer(s, c, why);
-            return false;
+            record_probe_no_answer(c, why);
+            return;
         }
     };
     let installed = format!("{}/ont", c.ont_dir);
@@ -7496,6 +7475,7 @@ fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) 
             argv: args(&["search"]),
             input: json!({"object_type": "install", "limit": 1}),
             want_word: None,
+            want_valid: None,
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
             installed_env: ro_env.clone(),
@@ -7514,6 +7494,7 @@ fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) 
                 }
             }),
             want_word: None,
+            want_valid: Some(true),
             timeout_ms: PROBE_DEFAULT_MS,
             is_check_here: false,
             installed_env: val_env.clone(),

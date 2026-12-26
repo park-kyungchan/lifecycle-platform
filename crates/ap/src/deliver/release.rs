@@ -92,16 +92,11 @@ pub(super) fn take(s: &mut impl System, c: &mut Call, tip: &str, engine: &str) -
     result
 }
 
-/// The raw text of the host's policy as `tip` has it, or `None` when absent or unreadable.
-pub(super) fn policy_text(s: &mut impl System, c: &Call, tip: &str) -> Option<String> {
-    let source = crate::policy::POLICY_SOURCE;
-    git(s, c, &["show", &format!("{tip}:{source}")])
-}
-
 /// The host's policy as `tip` has it; null when it has none that can be read.
 fn policy_at(s: &mut impl System, c: &Call, tip: &str) -> Value {
-    policy_text(s, c, tip)
-        .and_then(|t| serde_json::from_str(&t).ok())
+    let source = crate::policy::POLICY_SOURCE;
+    let text = git(s, c, &["show", &format!("{tip}:{source}")]);
+    text.and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
