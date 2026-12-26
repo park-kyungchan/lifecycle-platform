@@ -6,7 +6,6 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -176,7 +175,6 @@ class AttackTest(unittest.TestCase):
 
     # 3. Non-JSON constants (NaN, Infinity, -Infinity) accepted by json.loads -> session deleted.
     def test_non_json_constants_kept(self):
-        cwd = self.neutral_cwd()
         for tok in ("NaN", "Infinity", "-Infinity"):
             with self.subTest(token=tok):
                 td = tempfile.TemporaryDirectory(prefix="ap-attack-nan-")
@@ -447,7 +445,44 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rec.get("already_absent"), 1, rec)
         self.assertEqual(rec.get("kept_protected"), 2, rec)
 
-    def test_unwritable_started_marker_leaves_session_untouched(self):
+    def test_inplace_append_to_judged_unmanifested_jsonl_kept(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        cwd = self.neutral_cwd()
+        prot = os.path.join(self.e.tmp, "edu-late")
+        os.makedirs(prot)
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                extra_files={"subagents/old.txt": "x\n"})
+        rid = self.e.upload_and_verify("session-records")
+        extra = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                             "s1", "subagents", "extra.jsonl")
+        write_file(extra, json.dumps({"cwd": cwd}) + "\n")
+        ino_before = os.lstat(extra).st_ino
+        calls = {"open": 0}
+        orig_open_inodes = ap.open_inodes
+
+        def hook_open_inodes():
+            calls["open"] += 1
+            if calls["open"] == 2:
+                with open(extra, "ab") as f:
+                    f.write((json.dumps({"cwd": prot}) + "\n").encode("utf-8"))
+            return orig_open_inodes()
+
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                   "native_key": "w-append"}
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(ap, "open_inodes", side_effect=hook_open_inodes), \
+             mock.patch.object(ap, "find_word", return_value=(word_id, {
+                 "status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}",
+             }, 55)), \
+             mock.patch.object(ap, "ont_read", return_value={"valid": True}), \
+             mock.patch.object(ap, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
+            rec = ap.do_prune(rid, {"--owner-word": "w-append", "--client": "c", "--agent": "a", "--session": "s"})
+        self.assertEqual(os.lstat(extra).st_ino, ino_before)
+        self.assertTrue(os.path.exists(j), rec)
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+
+    def test_unwritable_started_marker_refuses_or_fails_keeping_restorable(self):
         cwd = self.neutral_cwd()
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
                                 extra_files={"subagents/other.txt": "x\n"})
@@ -455,13 +490,58 @@ class AttackTest(unittest.TestCase):
         target = os.path.join(self.e.tmp, "real-marker")
         write_file(target, "")
         os.symlink(target, os.path.join(self.e.state, f"{rid}.started.jsonl"))
-        rc, rec, err = self.e.prune_record(rid)
-        self.assertEqual(rc, 0, err)
+        rc, out, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 2, (out, err))
+        self.assertEqual(err, '{"error":{"code":"state_write_failed"}}')
+        self.assertEqual(out, "")
         self.assertTrue(os.path.exists(j))
         self.assertTrue(os.path.exists(os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
                                                     "s1", "subagents", "other.txt")))
-        self.assertEqual(rec.get("deleted"), 0, rec)
-        self.assertEqual(rec.get("kept_protected"), 2, rec)
+        with open(os.path.join(self.e.state, "log.jsonl"), encoding="utf-8") as f:
+            last = json.loads(f.read().strip().splitlines()[-1])
+        self.assertEqual(last["state"], "restorable")
+        with open(self.e.words_path, encoding="utf-8") as f:
+            words = json.load(f)
+        self.assertEqual(words[-1]["status"], "granted")
+
+        # When something was already deleted in an earlier session, exit 3 with record kept restorable.
+        ap = _load_mod("ap_archive_mod", TOOL)
+        td2 = tempfile.TemporaryDirectory(prefix="ap-attack-mk-")
+        try:
+            e2 = ArchiveEnv(td2.name)
+            cwd2 = os.path.join(td2.name, "neutral-cwd")
+            os.makedirs(cwd2, exist_ok=True)
+            j1 = e2.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd2}])
+            j2 = e2.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd2}])
+            rid2 = e2.upload_and_verify("session-records")
+            wkey2 = f"w-{rid2[-12:]}"
+            e2.add_word(wkey2, f"ap-archive:session-records:{rid2}")
+            orig_append = ap.State.append_started
+            calls = {"n": 0}
+
+            def fail_second(self_state, r, k):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError(13, "Permission denied")
+                return orig_append(self_state, r, k)
+
+            with mock.patch.dict(os.environ, e2.base_env(), clear=True), \
+                 mock.patch.object(ap.State, "append_started", fail_second):
+                with self.assertRaises(ap.Stop) as ctx:
+                    ap.do_prune(rid2, {"--owner-word": wkey2, "--client": "cli", "--agent": "ag", "--session": "s1"})
+            self.assertEqual(ctx.exception.exit_code, 3)
+            self.assertEqual(ctx.exception.code, "state_write_failed")
+            self.assertEqual(ctx.exception.line.get("state"), "restorable")
+            self.assertFalse(os.path.exists(j1))
+            self.assertTrue(os.path.exists(j2))
+            with open(os.path.join(e2.state, "log.jsonl"), encoding="utf-8") as f:
+                last2 = json.loads(f.read().strip().splitlines()[-1])
+            self.assertEqual(last2["state"], "restorable")
+            with open(e2.words_path, encoding="utf-8") as f:
+                words2 = json.load(f)
+            self.assertEqual(words2[-1]["status"], "granted")
+        finally:
+            td2.cleanup()
 
     # 11. repo_protected judges only location-bearing config entries (remote/submodule URLs, insteadof/pushinsteadof
     #     with base, core.worktree, include/includeif paths), not branch or remote names.

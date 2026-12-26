@@ -803,14 +803,6 @@ class State:
             f.flush()
             os.fsync(f.fileno())
 
-    def read_manifest(self, rid):
-        """The manifest's bytes of a record, or None when they cannot be read."""
-        try:
-            with open(self.manifest_path(rid), "rb") as f:
-                return gzip.decompress(f.read())
-        except (OSError, EOFError, gzip.BadGzipFile):
-            return None
-
     def started_path(self, rid):
         return os.path.join(self.dir, f"{rid}.started.jsonl")
 
@@ -2858,16 +2850,12 @@ def archive_params_from_rec(rec, include_post_prune=False):
     }
     for k in ("cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
               "md5", "remote_bytes", "sha256", "recipient_sha256", "ciphertext_sha256",
-              "work_root", "count", "client", "agent"):
+              "work_root", "client", "agent"):
         v = rec.get(k)
         if v is not None and v != "":
             p[k] = v
     if rec.get("remote_object"):
         p["remote_name"] = rec["remote_object"]
-    if isinstance(rec.get("dirs"), list):
-        p["dir_count"] = len(rec["dirs"])
-    elif isinstance(rec.get("dir_count"), int):
-        p["dir_count"] = rec["dir_count"]
     if isinstance(rec.get("unresolved_holds"), list):
         p["unresolved_hold_count"] = len(rec["unresolved_holds"])
     elif isinstance(rec.get("unresolved_hold_count"), int):
@@ -3332,7 +3320,7 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, s
                 if disk is None or any(
                     p not in jsonl_stamps and not (p in skipped_jsonls and file_absent({"path": p}))
                     for p in disk
-                ):
+                ) or _dir_has_repo_if_present("/" + key):
                     for rem in todo[n:]:
                         counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
                     return 0
@@ -3410,25 +3398,41 @@ def _git_env():
 
 
 def name_protected(path):
-    """Rule N: True when any component holds a protected ASCII word or path is at/below AP_ARCHIVE_PRIVATE."""
+    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private or AP_ARCHIVE_PRIVATE."""
     if not isinstance(path, str) or not path:
         return True
     abs_p = path if path.startswith("/") else "/" + path
     try:
         real_p = os.path.realpath(abs_p)
-        priv = os.path.abspath(os.environ.get("AP_ARCHIVE_PRIVATE") or DEFAULT_PRIVATE)
-        priv_real = os.path.realpath(priv)
+        priv_roots = [DEFAULT_PRIVATE]
+        env_priv = os.environ.get("AP_ARCHIVE_PRIVATE")
+        if env_priv:
+            priv_roots.append(os.path.abspath(env_priv))
+        checked = []
+        for pr in priv_roots:
+            checked.append(pr)
+            checked.append(os.path.realpath(pr))
     except (OSError, ValueError, UnicodeError):
         return True
     for cand in (abs_p, real_p):
         if any(_has_protected_word(c) for c in cand.split("/")):
             return True
-    for p in (priv, priv_real):
+    for p in checked:
         prefix = p if p.endswith("/") else p + "/"
         for cand in (os.path.normpath(abs_p), real_p):
             if cand == p or cand.startswith(prefix):
                 return True
     return False
+
+
+def _dir_has_repo_if_present(abs_dir):
+    try:
+        os.lstat(abs_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return dir_has_repo(abs_dir)
 
 
 def dir_has_repo(path):
@@ -3450,8 +3454,19 @@ def dir_has_repo(path):
     return False
 
 
+def _config_val_protected(val):
+    if _has_protected_word(val):
+        return True
+    if val.startswith("/"):
+        return name_protected(val)
+    if val.lower().startswith("file://"):
+        p = _decode_file_uri(val)
+        return p is None or name_protected(p)
+    return False
+
+
 def _config_protected(raw):
-    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word."""
+    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word or protected path."""
     for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
         if not entry:
             continue
@@ -3459,7 +3474,7 @@ def _config_protected(raw):
         low = key.lower()
         for suf in (".insteadof", ".pushinsteadof"):
             if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
-                if _has_protected_word(key[4:-len(suf)]) or _has_protected_word(val):
+                if _config_val_protected(key[4:-len(suf)]) or _config_val_protected(val):
                     return True
                 break
         else:
@@ -3467,12 +3482,12 @@ def _config_protected(raw):
                    for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
                                     ("submodule.", ".url"), ("includeif.", ".path"))) \
                     or low in ("core.worktree", "include.path"):
-                if _has_protected_word(val):
+                if _config_val_protected(val):
                     return True
     return False
 
 
-def _single_repo_protected(path, git_env):
+def _single_repo_protected(path, git_env, commons=None):
     """Rule P for one directory: True when its Git repo has a protected common dir (N) or protected
     location-bearing local/worktree config entry, or on any failure except a confirmed non-repository
     with no `.git` entry from `path` up to `/`."""
@@ -3491,6 +3506,8 @@ def _single_repo_protected(path, git_env):
     common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
     if not common or not os.path.isabs(common) or name_protected(common):
         return True
+    if commons is not None:
+        commons.append(common)
     cfg = git("config", "--list", "--local", "--includes", "-z")
     if cfg.returncode != 0 or _config_protected(cfg.stdout):
         return True
@@ -3523,46 +3540,56 @@ def _single_repo_protected(path, git_env):
 
 
 def repo_protected(path):
-    """Rule P: from both the normalized absolute path as written and the real path of `path` up to `/`, judge
-    every directory holding a `.git` entry or bare repository entries (`HEAD`, `objects`, `refs`) (and the real
-    directory itself for bare repos / non-repo confirmation); True when any is protected or cannot be judged."""
+    """Rule P: from the normalized absolute path as written, the real path, and each repository's common
+    directory up to `/`, judge every directory holding a `.git` entry or bare repository entries (`HEAD`,
+    `objects`, `refs`) (and the real directory itself for bare repos / non-repo confirmation); True when any
+    is protected or cannot be judged."""
     if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
         return True
     git_env = _git_env()
     try:
         written = os.path.normpath(path)
         real = os.path.realpath(path)
-        if _single_repo_protected(real, git_env):
+        commons = []
+        if _single_repo_protected(real, git_env, commons):
             return True
         seen = set()
-        for start in (written, real):
-            cur = os.path.dirname(start)
-            while cur not in seen:
-                seen.add(cur)
-                try:
-                    is_repo = False
+        queue = [written, real] + commons
+        qi = 0
+        while qi < len(queue):
+            start = queue[qi]
+            qi += 1
+            for s in (os.path.normpath(start), os.path.realpath(start)):
+                cur = os.path.dirname(s)
+                while cur not in seen:
+                    seen.add(cur)
                     try:
-                        os.lstat(os.path.join(cur, ".git"))
-                        is_repo = True
-                    except (FileNotFoundError, NotADirectoryError):
-                        pass
-                    if not is_repo:
-                        found = 0
-                        for name in ("HEAD", "objects", "refs"):
-                            try:
-                                os.lstat(os.path.join(cur, name))
-                                found += 1
-                            except (FileNotFoundError, NotADirectoryError):
-                                break
-                        is_repo = found == 3
-                    if is_repo and _single_repo_protected(cur, git_env):
+                        is_repo = False
+                        try:
+                            os.lstat(os.path.join(cur, ".git"))
+                            is_repo = True
+                        except (FileNotFoundError, NotADirectoryError):
+                            pass
+                        if not is_repo:
+                            found = 0
+                            for name in ("HEAD", "objects", "refs"):
+                                try:
+                                    os.lstat(os.path.join(cur, name))
+                                    found += 1
+                                except (FileNotFoundError, NotADirectoryError):
+                                    break
+                            is_repo = found == 3
+                        if is_repo:
+                            found_commons = []
+                            if _single_repo_protected(cur, git_env, found_commons):
+                                return True
+                            queue.extend(found_commons)
+                    except OSError:
                         return True
-                except OSError:
-                    return True
-                parent = os.path.dirname(cur)
-                if parent == cur:
-                    break
-                cur = parent
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return True
@@ -3664,11 +3691,6 @@ def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
         return None
 
 
-def session_protected(rows, key=None):
-    """Rule 2: True when any row path is protected (N) or the session's `.jsonl` `cwd` values don't clear N and P."""
-    return _judge_session(rows, key=key) is None
-
-
 def do_prune(rid, opts):
     state = State()
     held = load_held_paths(state)
@@ -3738,6 +3760,7 @@ def do_prune(rid, opts):
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
         started_keys = state.read_started(rid)
+        effect_occurred = False
 
         def _mark_started(k):
             if started_keys is not None and k in started_keys:
@@ -3745,7 +3768,9 @@ def do_prune(rid, opts):
             try:
                 state.append_started(rid, k)
             except OSError:
-                return False
+                if effect_occurred:
+                    raise fail("state_write_failed", rec)
+                raise refuse("state_write_failed")
             if started_keys is not None:
                 started_keys.add(k)
             return True
@@ -3758,6 +3783,14 @@ def do_prune(rid, opts):
                     else:
                         counts["kept_with_session"] += 1
                         kept_held += 1
+                continue
+            try:
+                has_repo = _dir_has_repo_if_present("/" + key)
+            except Exception:
+                has_repo = True
+            if has_repo:
+                for r in rs:
+                    counts["already_absent" if file_absent(r) else "kept_protected"] += 1
                 continue
             skipped = set()
             try:
@@ -3773,11 +3806,13 @@ def do_prune(rid, opts):
                         counts["kept_protected"] += 1
                         all_absent = False
                 if all_absent and not any(name_protected(r["path"]) for r in rs):
-                    remove_dirs(key, rs)
+                    dirs_removed = remove_dirs(key, rs)
+                    effect_occurred = effect_occurred or dirs_removed > 0
                 continue
-            prune_session(key, rs, counts, jsonl_stamps=stamps,
-                          on_before_unlink=lambda k=key: _mark_started(k),
-                          skipped_jsonls=skipped)
+            dirs_removed = prune_session(key, rs, counts, jsonl_stamps=stamps,
+                                         on_before_unlink=lambda k=key: _mark_started(k),
+                                         skipped_jsonls=skipped)
+            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     if kept_held:
         new["kept_held"] = kept_held

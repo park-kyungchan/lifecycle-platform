@@ -138,7 +138,8 @@ class ProtectionRulesTest(unittest.TestCase):
         link = os.path.join(self.base, "link-to-priv")
         os.symlink(self.priv, link)
         self.assertTrue(ap_archive.name_protected(os.path.join(link, "x")))
-        # Relative manifest path under default private root (with AP_ARCHIVE_PRIVATE unset).
+        # Relative manifest path under default private root (with AP_ARCHIVE_PRIVATE unset or set to another dir).
+        self.assertTrue(ap_archive.name_protected("/root/workspace/private/secret"))
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_PRIVATE": ""}, clear=False):
             self.assertTrue(ap_archive.name_protected("root/workspace/private/secret"))
 
@@ -233,13 +234,15 @@ class ProtectionRulesTest(unittest.TestCase):
         _init_repo(edu_common, ignore="build/")
         _git(edu_common, "worktree", "add", "-q", "-b", "side", plain_wt)
         self.assertTrue(ap_archive.repo_protected(plain_wt))
-        # Non-repo git failure and timeout fail closed.
+        # Non-repo git failure and timeout fail closed (and assert timeout was given).
         with mock.patch.object(ap_archive.subprocess, "run", return_value=mock.Mock(returncode=128, stdout=b"", stderr=b"fatal: dubious ownership")):
             self.assertTrue(ap_archive.repo_protected(ok_repo))
-        with mock.patch.object(ap_archive.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)):
+        with mock.patch.object(ap_archive.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)) as m_run:
             self.assertTrue(ap_archive.repo_protected(ok_repo))
+        self.assertTrue(m_run.call_args_list)
+        self.assertTrue(all(call.kwargs.get("timeout") == 30 for call in m_run.call_args_list))
 
-    def test_rule_2_session_protected(self):
+    def test_rule_2_judge_session(self):
         repo_bad = os.path.join(self.base, "s-repo-bad")
         _init_repo(repo_bad, remote_url="https://example.com/edu.git")
         repo_ok = os.path.join(self.base, "s-repo-ok")
@@ -254,17 +257,24 @@ class ProtectionRulesTest(unittest.TestCase):
                 rows.append(_write_old(njl, (nested_jsonl + "\n").encode()))
             for relp in extra_rows:
                 rows.append(_write_old(os.path.join(self.base, name, "s", relp), b"x"))
-            return rows
+            return ap_archive.rel(os.path.join(self.base, name, "s")), rows
 
         # Valid session (plain dir and non-protected repo).
-        self.assertFalse(ap_archive.session_protected(make_sess("ok1", [json.dumps({"cwd": self.plain})])))
-        self.assertFalse(ap_archive.session_protected(make_sess("ok2", [json.dumps({"meta": {"cwd": repo_ok}})])))
+        k, rs = make_sess("ok1", [json.dumps({"cwd": self.plain})])
+        self.assertIsNotNone(ap_archive._judge_session(rs, key=k))
+        k, rs = make_sess("ok2", [json.dumps({"meta": {"cwd": repo_ok}})])
+        self.assertIsNotNone(ap_archive._judge_session(rs, key=k))
         # Row path protected by N.
-        self.assertTrue(ap_archive.session_protected(make_sess("n1", [json.dumps({"cwd": self.plain})], extra_rows=["phone.txt"])))
+        k, rs = make_sess("n1", [json.dumps({"cwd": self.plain})], extra_rows=["phone.txt"])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
         # Missing cwd, invalid JSON, non-absolute (existing dir from cwd), non-string, missing dir, file instead of dir.
-        self.assertTrue(ap_archive.session_protected(make_sess("nocwd", [json.dumps({"a": 1})])))
-        self.assertTrue(ap_archive.session_protected(make_sess("empty", [])))
-        self.assertTrue(ap_archive.session_protected(make_sess("badjson", ["{not json"])))
+        for tag, lines in (
+            ("nocwd", [json.dumps({"a": 1})]),
+            ("empty", []),
+            ("badjson", ["{not json"]),
+        ):
+            k, rs = make_sess(tag, lines)
+            self.assertIsNone(ap_archive._judge_session(rs, key=k), tag)
         rel_dir = os.path.join(self.plain, "existing-rel")
         os.makedirs(rel_dir, exist_ok=True)
         old_cwd = os.getcwd()
@@ -272,25 +282,35 @@ class ProtectionRulesTest(unittest.TestCase):
         try:
             self.assertTrue(os.path.isdir("existing-rel"))
             self.assertFalse(ap_archive.name_protected("existing-rel"))
-            self.assertTrue(ap_archive.session_protected(make_sess("rel", [json.dumps({"cwd": "existing-rel"})])))
+            k, rs = make_sess("rel", [json.dumps({"cwd": "existing-rel"})])
+            self.assertIsNone(ap_archive._judge_session(rs, key=k))
         finally:
             os.chdir(old_cwd)
-        self.assertTrue(ap_archive.session_protected(make_sess("num", [json.dumps({"cwd": 123})])))
-        self.assertTrue(ap_archive.session_protected(make_sess("obj", [json.dumps({"cwd": {"cwd": self.plain}})])))
-        self.assertTrue(ap_archive.session_protected(make_sess("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})])))
+        for tag, lines in (
+            ("num", [json.dumps({"cwd": 123})]),
+            ("obj", [json.dumps({"cwd": {"cwd": self.plain}})]),
+            ("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})]),
+        ):
+            k, rs = make_sess(tag, lines)
+            self.assertIsNone(ap_archive._judge_session(rs, key=k), tag)
         reg = os.path.join(self.base, "afile")
         with open(reg, "w") as f:
             f.write("f")
-        self.assertTrue(ap_archive.session_protected(make_sess("filecwd", [json.dumps({"cwd": reg})])))
+        k, rs = make_sess("filecwd", [json.dumps({"cwd": reg})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
         # Nested dict/list cwd, duplicate cwd key, nested .jsonl, protected repo cwd, missing .jsonl.
-        self.assertTrue(ap_archive.session_protected(make_sess("deep", [json.dumps({"a": [{"cwd": self.priv}]})])))
+        k, rs = make_sess("deep", [json.dumps({"a": [{"cwd": self.priv}]})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
         dup_line = f'{{"cwd":"{self.plain}","cwd":"{self.priv}"}}'
-        self.assertTrue(ap_archive.session_protected(make_sess("dup", [dup_line])))
-        self.assertTrue(ap_archive.session_protected(make_sess("njson", [json.dumps({"cwd": self.plain})], nested_jsonl=json.dumps({"cwd": repo_bad}))))
-        self.assertTrue(ap_archive.session_protected(make_sess("brepo", [json.dumps({"cwd": repo_bad})])))
-        gone_rows = make_sess("gonejl", [json.dumps({"cwd": self.plain})])
+        k, rs = make_sess("dup", [dup_line])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
+        k, rs = make_sess("njson", [json.dumps({"cwd": self.plain})], nested_jsonl=json.dumps({"cwd": repo_bad}))
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
+        k, rs = make_sess("brepo", [json.dumps({"cwd": repo_bad})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k))
+        k, gone_rows = make_sess("gonejl", [json.dumps({"cwd": self.plain})])
         os.remove("/" + gone_rows[0]["path"])
-        self.assertTrue(ap_archive.session_protected(gone_rows))
+        self.assertIsNone(ap_archive._judge_session(gone_rows, key=k))
 
     def test_kept_protected_counts_and_not_sent_to_store(self):
         state_dir = os.path.join(self.base, "state")

@@ -266,14 +266,13 @@ class HeldPathsTest(unittest.TestCase):
         ):
             rc, out, err = self._cli(*args)
             self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'), args)
-        # prove, upload --verify, check-restore, close, prune-rebuildable do not read held-paths.json.
+        # prove, upload --verify, check-restore, close do not read held-paths.json.
         key = _write_old(os.path.join(self.tmp, "key.asc"), b"KEY\n")
         for args in (
             ("prove", "no-such-id"),
             ("upload", "--verify", "no-such-id"),
             ("check-restore", "no-such-id", "--key-file", key),
             ("close", "no-such-id", "--client", "c", "--agent", "a", "--session", "s"),
-            ("prune-rebuildable", "no-such-id", "--owner-word", "w", "--client", "c", "--agent", "a", "--session", "s"),
         ):
             rc, _, err = self._cli(*args)
             self.assertNotEqual(err, '{"error":{"code":"held_paths_unreadable"}}', args)

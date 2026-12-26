@@ -71,7 +71,7 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 ## Retention
 
 - **VPS `/` free-space floor:** target `>= 23 GiB` free on `/`, hard floor `>= 10 GiB` free. `ap-disk-series.service` runs `scripts/ap-disk-archive-hook` to perform non-destructive ciphertext offload (`upload --verify`, `plan`, `upload`) to `gdrive-lifecycle:` whenever `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB` (never `prune`; skips any class with an `uploaded`, `verified`, or `restorable` record).
-- Session records: archived after 14 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
+- Session records: archived after 7 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
 - Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 7 days, then pruned on the owner's word.
 - Rebuildable build output (`target`, `node_modules`, `.venv`): nowhere; rebuilt by a build; whoever ended the work removes the worktree (`plan-rebuildable` and `prune-rebuildable` were retired, `specs/ap/archive.md` R41).
 - `[draft]` Store backups (`ont/v2/backup/`): target keeping newest 3 local hourly snapshots plus `work-install.sqlite` after Drive verification; remote keeps 24 hourly and 30 daily.
