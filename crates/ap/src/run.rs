@@ -3075,9 +3075,7 @@ fn settle_applied_patch(
         ),
         Err(e) => match hold_patch(out, nonce, aside, bytes) {
             Some(held) => {
-                let detail = pc::sanitize_detail(&format!(
-                    "applied patch could not be synced: {e}; patch held at {held}"
-                ));
+                let detail = pc::sanitize_held_detail(&e.to_string(), &held);
                 eprintln!("ap run: {detail}");
                 (
                     patch_disposition(PatchOutcome {
@@ -3276,7 +3274,8 @@ fn late_patch(
         entry["patch_reason"] = json!(reason);
         entry["patch_detail"] = json!(detail);
     }
-    let said = if persist(out, &record) {
+    let saved = persist(out, &record);
+    let said = if saved {
         ""
     } else {
         " (the record could not be written)"
@@ -3288,7 +3287,14 @@ fn late_patch(
         "ap run: {}: patch_reason {reason}{more}{said}",
         record_path(out)
     );
-    disp
+    if saved {
+        disp
+    } else {
+        PatchDisposition {
+            drop_pc: false,
+            settle: false,
+        }
+    }
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
@@ -5549,14 +5555,15 @@ fn attempt(
             eprintln!("ap run: {}: patch_reason {r} ({d})", record_path(&q.out));
         }
     }
-    if disp.drop_pc
+    mirror(&mut record, seen.worked);
+    let saved = persist(&q.out, &record);
+    if saved
+        && disp.drop_pc
         && let (Some(p), Some(made)) = (pc, &staged)
     {
         pc::drop_patch(s, &p.stages, &p.key, &made.nonce);
     }
-    mirror(&mut record, seen.worked);
-    let saved = persist(&q.out, &record);
-    if let Some(owed) = owed.filter(|_| disp.settle) {
+    if saved && let Some(owed) = owed.filter(|_| disp.settle) {
         owed.settle();
     }
     (record, seen.worked, saved && kept && !write_failed)
@@ -7874,5 +7881,416 @@ mod tests {
         );
         assert_eq!(git_error_first_line(&reply(b"")), None);
         assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
+    }
+
+    // spec: specs/ap/run.md#R63
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_held_patch_detail_keeps_filename_whole() {
+        use super::{APPLY_SYNC_HOOK, pc, settle_applied_patch};
+        use std::path::Path;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "ap-held-detail-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        let long_dir = base
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("c".repeat(120));
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let top = base.join("cwd");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join("f.txt"), b"hi\n").unwrap();
+        let out = long_dir.join("out\tfile.md");
+        let out_str = out.to_string_lossy().into_owned();
+        let nonce = "12345678-1234-1234-1234-123456789abc";
+        let masked_filename = format!("out?file.md.{nonce}.patch");
+        let aside = base.join("pc-patches").join(format!("{nonce}.patch"));
+        let entries = [pc::PatchPath {
+            path: "f.txt".to_owned(),
+            kind: pc::PatchKind::Modified,
+        }];
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
+                if kind == "apply_sync_dir" {
+                    Err(std::io::Error::other("injected dir sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        let _g = HookGuard;
+        let (disp, detail) = settle_applied_patch(
+            &out_str,
+            nonce,
+            &aside,
+            b"diff --git a/f.txt b/f.txt\n",
+            (&top, &entries),
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(disp.drop_pc && disp.settle);
+        let detail = detail.expect("patch_detail must be set when held");
+        assert!(
+            detail.len() <= 300,
+            "detail too long ({}): {detail:?}",
+            detail.len()
+        );
+        assert!(
+            !detail.chars().any(char::is_control),
+            "control chars must be masked: {detail:?}"
+        );
+        assert!(
+            detail.ends_with(&masked_filename),
+            "held file name {masked_filename:?} must be whole at end of {detail:?}"
+        );
+        assert!(
+            detail.contains('?'),
+            "tab in path must be masked as '?': {detail:?}"
+        );
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_record_saved_before_drop_and_no_drop_when_unsavable() {
+        use super::{
+            Launch, Limits, Object, Renewed, Request, Runtime, Tally, attempt, pc, record_path,
+        };
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct FakeSys {
+            egress_log: PathBuf,
+            owed_dir: PathBuf,
+            home: PathBuf,
+            record_file: PathBuf,
+            block_record_at_fetch: bool,
+            patch: Vec<u8>,
+            events: Rc<RefCell<Vec<String>>>,
+            nonce: Rc<RefCell<Option<String>>>,
+            record_at_drop: Rc<RefCell<Option<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" {
+                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
+                        let rec = std::fs::read_to_string(&self.record_file).ok();
+                        *self.record_at_drop.borrow_mut() = rec;
+                        self.events.borrow_mut().push("drop".to_owned());
+                        return Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
+                        let found = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                        *self.nonce.borrow_mut() = found;
+                    }
+                    self.events.borrow_mut().push("fetch".to_owned());
+                    if self.block_record_at_fetch {
+                        let _ = std::fs::remove_file(&self.record_file);
+                        let _ = std::fs::create_dir_all(&self.record_file);
+                    }
+                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
+                    out.extend_from_slice(&self.patch);
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: out,
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                cwd: &str,
+                files: [std::fs::File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                let [stdin, stdout, stderr] = files;
+                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .current_dir(cwd)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env.push(("USER".to_owned(), "u".to_owned()));
+                env.push(("LOGNAME".to_owned(), "u".to_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+
+        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            out.stdout
+        };
+        let make_repo = |dir: &Path| {
+            let top = dir.join("cwd");
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
+            git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            git_in(&top, &["config", "user.email", "t@example.invalid"]);
+            git_in(&top, &["config", "user.name", "Test"]);
+            git_in(&top, &["add", "."]);
+            git_in(&top, &["commit", "-q", "-m", "init"]);
+            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            (top, head)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ap-save-before-drop-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
+        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
+        git_in(&patch_top, &["add", "-A"]);
+        let patch = git_in(
+            &patch_top,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+            ],
+        );
+
+        let run_case = |name: &str, block_record: bool| {
+            let dir = base.join(name);
+            let (top, head) = make_repo(&dir);
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let prompt = dir.join("prompt.md");
+            std::fs::write(&prompt, b"do it\n").unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let rec_file = PathBuf::from(record_path(&out_str));
+            let owed_dir = dir.join("pc-patches");
+            let stages = Stages {
+                ssh: "u@pc".to_owned(),
+                work: "/pc/work".to_owned(),
+            };
+            let placed = pc::Placed::test_placed(stages, "0123456789abcdef".to_owned(), Some(head));
+            let q = Request {
+                role: "implementer".to_owned(),
+                accounts: vec![],
+                model: "sonnet".to_owned(),
+                effort: "low".to_owned(),
+                cwd: top.to_string_lossy().into_owned(),
+                prompt: prompt.to_string_lossy().into_owned(),
+                prompt_sha256: "0".repeat(64),
+                out: out_str.clone(),
+                timeout: 30,
+                expect_line: None,
+                must_read: false,
+                resume: None,
+                moved: None,
+                base_env: vec![],
+                runtime: Runtime::Claude,
+                spent: None,
+                token_ceiling: None,
+                token_before: 0,
+                argument: String::new(),
+                home: None,
+                policy: None,
+                key_accounts: vec![],
+                batch_key_file: None,
+                intent: None,
+                store: None,
+                limits: Limits {
+                    scratch: scratch.to_string_lossy().into_owned(),
+                    home: dir.to_string_lossy().into_owned(),
+                    write: vec![],
+                    over: vec![],
+                    read_only: vec![],
+                    show: false,
+                    given: serde_json::Map::new(),
+                },
+                host: true,
+                instruction_files: vec![],
+                pc: None,
+                pc_env: vec![],
+                place_wait_seconds: 0,
+                initial_head: None,
+                front_end_note: None,
+                front_end_writers: Vec::new(),
+                front_end_list: None,
+                front_end_trees: Vec::new(),
+            };
+            let tally = Tally::default();
+            let launch = Launch {
+                earlier: &[],
+                lead: None,
+                resume: None,
+                ask: false,
+                ready: true,
+                proxy: None,
+                hooks: None,
+                tally: &tally,
+                bound: Duration::from_secs(30),
+                pc: Some(&placed),
+                reason: None,
+                agy_resume: None,
+                reading: None,
+                host_bound: None,
+                host_wait_seconds: 0,
+                pc_windows_available_mb: None,
+                pc_windows_unknown: None,
+            };
+            let open_rw = |p: &Path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(p)
+                    .unwrap()
+            };
+            let files = (
+                open_rw(&dir.join("x.md.stream.jsonl")),
+                open_rw(&dir.join("x.md.err")),
+            );
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let nonce = Rc::new(RefCell::new(None));
+            let record_at_drop = Rc::new(RefCell::new(None));
+            let mut sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                owed_dir: owed_dir.clone(),
+                home: dir.clone(),
+                record_file: rec_file,
+                block_record_at_fetch: block_record,
+                patch: patch.clone(),
+                events: Rc::clone(&events),
+                nonce: Rc::clone(&nonce),
+                record_at_drop: Rc::clone(&record_at_drop),
+            };
+            let mut renewed = Renewed::default();
+            let (_, _, ok) = attempt(
+                &mut sys,
+                &q,
+                "pc-u",
+                &files,
+                &launch,
+                &Object::default(),
+                &mut renewed,
+            );
+            let nonce = nonce.borrow().clone().expect("debt nonce captured");
+            let debt = owed_dir.join(format!("{nonce}.json"));
+            (
+                ok,
+                debt,
+                events.borrow().clone(),
+                record_at_drop.borrow().clone(),
+            )
+        };
+
+        // (a) When the record can be saved, it already holds `patch` on disk before `PATCH_DROP`.
+        let (ok_a, debt_a, ev_a, rec_at_drop_a) = run_case("a", false);
+        assert!(ok_a);
+        assert!(!debt_a.exists());
+        assert!(
+            ev_a.iter().any(|e| e == "drop"),
+            "expected drop in {ev_a:?}"
+        );
+        let raw_a = rec_at_drop_a.expect("record must already be saved when PATCH_DROP runs");
+        let v_a: Value = serde_json::from_str(&raw_a).expect("record JSON");
+        assert!(
+            !v_a["patch"].is_null(),
+            "saved record must contain patch: {v_a}"
+        );
+
+        // (b) When the record cannot be saved, no `PATCH_DROP` is sent and the debt stays.
+        let (ok_b, debt_b, ev_b, _) = run_case("b", true);
+        assert!(!ok_b);
+        assert!(
+            debt_b.exists(),
+            "debt must stay when record cannot be saved"
+        );
+        assert!(
+            !ev_b.iter().any(|e| e == "drop"),
+            "no PATCH_DROP may be sent when record cannot be saved: {ev_b:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
