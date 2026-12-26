@@ -69,6 +69,7 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "record_not_uploaded",
     "record_not_verified",
     "restore_mismatch",
+    "state_write_failed",
     "unknown_record",
     "upload_only_class",
     "usage",
@@ -78,6 +79,17 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "word_other_target",
     "word_use_refused",
     "work_root_differs",
+    "archive_bytes_missing",
+    "path_unknown",
+    "policy_apply_refused",
+    "policy_class_not_allowed",
+    "policy_mismatch",
+    "policy_missing",
+    "policy_not_active",
+    "policy_not_enforced",
+    "policy_profile_invalid",
+    "policy_unreadable",
+    "stopped",
 })
 
 HEALTHY_MOUNTINFO = (

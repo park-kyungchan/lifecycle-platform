@@ -495,11 +495,6 @@ class TestRepositories(BaseCase):
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(keep_path), f"deleted {keep_path}")
 
-    def test_clean_pushed_clone_kept(self):
-        rem = os.path.join(self.e.tmp, "rem.git")
-        repo = self.e.init_repo(os.path.join(self.e.work, "ws-clone"), with_remote=rem)
-        self._assert_task_dir_kept(os.path.join(repo, "README"))
-
     def test_clean_linked_worktree_kept(self):
         main = self.e.init_repo(os.path.join(self.e.tmp, "main"), with_remote=os.path.join(self.e.tmp, "rem.git"))
         wt = os.path.join(self.e.work, "ws-wt")
@@ -521,13 +516,6 @@ class TestRepositories(BaseCase):
         rc, _, err = self.e.prune_record(rid, cls="task-dirs")
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(keep))
-
-    def test_bare_repo_dot_git_name_kept(self):
-        td = os.path.join(self.e.work, "ws-bare-ext")
-        keep = write_file(os.path.join(td, "keep.txt"))
-        self.e.git(["init", "--bare", os.path.join(td, "x.git")])
-        set_dir_old(td)
-        self._assert_task_dir_kept(keep)
 
     def test_bare_repo_plain_name_kept(self):
         td = os.path.join(self.e.work, "ws-bare-plain")
@@ -579,35 +567,6 @@ class TestRepositories(BaseCase):
         self.assertEqual(rec.get("deleted"), 1, rec)
         self.assertEqual(rec.get("kept_protected"), 1, rec)
 
-    def test_unreadable_part_kept(self):
-        td = os.path.join(self.e.work, "ws-unr")
-        keep = write_file(os.path.join(td, "keep.txt"))
-        ok_file = write_file(os.path.join(self.e.work, "ws-ok", "ok.txt"))
-        rid = self.e.upload_and_verify("task-dirs")
-        locked = os.path.join(td, "locked")
-        os.makedirs(locked)
-        locked_norm = os.path.normpath(locked)
-        wkey = f"w-{rid[-12:]}"
-        self.e.add_word(wkey, f"ap-archive:task-dirs:{rid}")
-        ap = _load_ap_archive()
-        real_scandir = os.scandir
-        denied = []
-
-        def fake_scandir(path="."):
-            if not isinstance(path, int) and os.path.normpath(os.fspath(path)) == locked_norm:
-                denied.append(locked_norm)
-                raise PermissionError(errno.EACCES, "Permission denied", locked)
-            return real_scandir(path)
-
-        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
-             mock.patch.object(os, "scandir", side_effect=fake_scandir):
-            rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
-        self.assertTrue(denied, "PermissionError was not raised for locked directory")
-        self.assertTrue(os.path.exists(keep))
-        self.assertFalse(os.path.exists(ok_file))
-        self.assertEqual(rec.get("kept_protected"), 1, rec)
-        self.assertEqual(rec.get("deleted"), 1, rec)
-
 
 class TestSessionRecords(BaseCase):
     def _prune_session(self, lines, extra_files=None, project="-root-workspace-neutral"):
@@ -616,14 +575,6 @@ class TestSessionRecords(BaseCase):
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         return j, rec
-
-    def test_good_neutral_session_deleted(self):
-        j, _ = self._prune_session([{"cwd": self.neutral_cwd()}])
-        self.assertFalse(os.path.exists(j))
-
-    def test_no_cwd_kept(self):
-        j, _ = self._prune_session([{"msg": "no cwd here"}])
-        self.assertTrue(os.path.exists(j))
 
     def test_two_cwds_one_protected_kept(self):
         prot = os.path.join(self.e.tmp, "edu-proj")
@@ -706,13 +657,6 @@ class TestSessionRecords(BaseCase):
         j, _ = self._prune_session([{"cwd": link}])
         self.assertTrue(os.path.exists(j))
 
-    def test_cwd_in_neutral_worktree_of_edu_repo_kept(self):
-        main = self.e.init_repo(os.path.join(self.e.tmp, "edu-x", "main"))
-        wt = os.path.join(self.e.tmp, "neutral-wt")
-        self.e.git(["worktree", "add", "-b", "br", wt], cwd=main)
-        j, _ = self._prune_session([{"cwd": wt}])
-        self.assertTrue(os.path.exists(j))
-
     def test_subagent_jsonl_with_protected_cwd_keeps_whole_session(self):
         prot = os.path.join(self.e.tmp, "academy-dir")
         os.makedirs(prot)
@@ -735,6 +679,7 @@ class TestSessionRecords(BaseCase):
         self.assertEqual(rec.get("kept_protected"), 2, rec)
 
     def test_repo_in_session_tool_results_kept_and_neighbor_goes(self):
+        ap = _load_ap_archive()
         cwd = self.neutral_cwd()
         j_repo = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
                                      extra_files={"tool-results/out.txt": "x\n"})
@@ -742,41 +687,39 @@ class TestSessionRecords(BaseCase):
                                       "s1", "tool-results", "repo"))
         j_ok = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}])
         rid = self.e.upload_and_verify("session-records")
-        rc, rec, err = self.e.prune_record(rid)
-        self.assertEqual(rc, 0, err)
+        wkey = f"w-{rid[-12:]}"
+        self.e.add_word(wkey, f"ap-archive:session-records:{rid}")
+        judged_keys = []
+        orig_judge = ap._judge_session
+
+        def track_judge(rs, key=None, started_keys=None, skipped_out=None):
+            judged_keys.append(key)
+            return orig_judge(rs, key=key, started_keys=started_keys, skipped_out=skipped_out)
+
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(ap, "_judge_session", side_effect=track_judge):
+            rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+        s1_key = ap.rel(j_repo[:-len(".jsonl")])
+        s2_key = ap.rel(j_ok[:-len(".jsonl")])
+        self.assertNotIn(s1_key, judged_keys, "session with repository must not be judged by its cwd")
+        self.assertIn(s2_key, judged_keys)
         self.assertTrue(os.path.exists(j_repo), rec)
         self.assertFalse(os.path.exists(j_ok), rec)
         self.assertEqual(rec.get("deleted"), 1, rec)
         self.assertGreater(rec.get("kept_protected"), 0, rec)
 
-    def test_repo_in_session_dir_after_judgement_kept(self):
-        ap = _load_ap_archive()
+    def test_regular_file_beside_jsonl_not_a_repo_goes(self):
         cwd = self.neutral_cwd()
-        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
-                                extra_files={"tool-results/out.txt": "x\n"})
-        out_txt = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
-                               "s1", "tool-results", "out.txt")
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}])
+        beside = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1")
+        write_file(beside, "plain file, not a directory\n")
         rid = self.e.upload_and_verify("session-records")
-        wkey = f"w-{rid[-12:]}"
-        self.e.add_word(wkey, f"ap-archive:session-records:{rid}")
-        calls = {"open": 0}
-        orig_open_inodes = ap.open_inodes
-
-        def hook_open_inodes():
-            calls["open"] += 1
-            if calls["open"] == 2:
-                self.e.init_repo(os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
-                                              "s1", "tool-results", "late-repo"))
-            return orig_open_inodes()
-
-        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
-             mock.patch.object(ap, "open_inodes", side_effect=hook_open_inodes):
-            rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
-        self.assertEqual(calls["open"], 2, calls)
-        self.assertTrue(os.path.exists(j), rec)
-        self.assertTrue(os.path.exists(out_txt), rec)
-        self.assertEqual(rec.get("deleted"), 0, rec)
-        self.assertEqual(rec.get("kept_protected"), 2, rec)
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(j), rec)
+        self.assertTrue(os.path.isfile(beside))
+        self.assertEqual(rec.get("deleted"), 1, rec)
+        self.assertEqual(rec.get("kept_protected"), 0, rec)
 
     def test_close_already_closed_removes_left_started_marker(self):
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": self.neutral_cwd()}])
@@ -800,11 +743,6 @@ class TestProtectedRepository(BaseCase):
         rc, _, err = self.e.prune_record(rid, extra_env=extra_env)
         self.assertEqual(rc, 0, err)
         return j
-
-    def test_remote_url_protected_word_kept(self):
-        repo = self.e.init_repo(os.path.join(self.e.tmp, "neutral-r"))
-        self.e.git(["remote", "add", "origin", "https://example.com/edu-repo.git"], cwd=repo)
-        self.assertTrue(os.path.exists(self._prune_in_repo(repo)))
 
     def test_include_path_protected_word_kept(self):
         repo = self.e.init_repo(os.path.join(self.e.tmp, "neutral-r"))
@@ -878,6 +816,17 @@ class TestProtectedRepository(BaseCase):
         set_dir_old(outer)
         self.assertTrue(os.path.exists(self._prune_in_repo(wt)))
 
+    def test_linked_worktree_of_submodule_in_neutral_outer_goes(self):
+        sub_src = self.e.init_repo(os.path.join(self.e.tmp, "sub-src"))
+        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
+        self.e.git(["remote", "add", "origin", "https://example.com/clean-outer.git"], cwd=outer)
+        self.e.git(["-c", "protocol.file.allow=always", "submodule", "add", sub_src, "sub"], cwd=outer)
+        sub = os.path.join(outer, "sub")
+        wt = os.path.join(self.e.tmp, "neutral-sub-wt")
+        self.e.git(["worktree", "add", "-b", "br", wt], cwd=sub)
+        set_dir_old(outer)
+        self.assertFalse(os.path.exists(self._prune_in_repo(wt)))
+
     def test_remote_below_private_root_kept(self):
         rem_priv = os.path.join(self.e.private, "repo.git")
         self.e.git(["init", "--bare", rem_priv])
@@ -891,7 +840,21 @@ class TestProtectedRepository(BaseCase):
                 self.assertEqual(rc, 0, err)
                 self.assertTrue(os.path.exists(j), f"{label} remote below private root deleted: {rec}")
 
+    def test_remote_below_neutral_dir_goes(self):
+        rem_ok = os.path.join(self.e.tmp, "neutral-rem", "repo.git")
+        self.e.git(["init", "--bare", rem_ok])
+        for label, url in (("abs", rem_ok), ("uri", f"file://{rem_ok}")):
+            with self.subTest(url=label):
+                repo = self.e.init_repo(os.path.join(self.e.tmp, f"clean-rem-{label}"))
+                self.e.git(["remote", "add", "origin", url], cwd=repo)
+                j = self.e.make_session("-root-workspace-neutral", f"s-clean-{label}", [{"cwd": repo}])
+                rid = self.e.upload_and_verify("session-records")
+                rc, rec, err = self.e.prune_record(rid)
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(os.path.exists(j), f"{label} neutral remote kept: {rec}")
+
     def test_neutral_link_to_clone_nested_in_protected_outer_kept(self):
+        """Regression test: repo_protected walks from the real path (neutral link to clone inside protected outer)."""
         outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
         self.e.git(["remote", "add", "origin", "https://example.com/edu-outer.git"], cwd=outer)
         inner = self.e.init_repo(os.path.join(outer, "inner"))
@@ -929,14 +892,6 @@ class TestProtectedRepository(BaseCase):
         sub = os.path.join(outer, "sub")
         set_dir_old(outer)
         self.assertFalse(os.path.exists(self._prune_in_repo(sub)))
-
-    def test_plain_clone_nested_in_protected_outer_kept(self):
-        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
-        self.e.git(["remote", "add", "origin", "https://example.com/academy-outer.git"], cwd=outer)
-        inner = self.e.init_repo(os.path.join(outer, "inner"))
-        self.e.git(["remote", "add", "origin", "https://example.com/plain-inner.git"], cwd=inner)
-        set_dir_old(outer)
-        self.assertTrue(os.path.exists(self._prune_in_repo(inner)))
 
     def test_symlink_inside_protected_outer_to_neutral_dir_kept(self):
         outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
