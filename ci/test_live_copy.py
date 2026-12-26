@@ -1,5 +1,5 @@
 """Tests of scripts/ap-live-copy and deploy/ap-live-copy.{service,timer}."""
-import errno, hashlib, importlib.machinery, importlib.util, json, os, re, resource, shutil, signal, socket, sqlite3, stat, subprocess, tarfile, tempfile, time, unittest
+import errno, hashlib, importlib.machinery, importlib.util, json, os, re, resource, shutil, signal, socket, sqlite3, stat, struct, subprocess, tarfile, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -50,6 +50,63 @@ def make_student_db(path: Path, name: str = "가상학생갑", slug: str = "synt
     con.commit(); con.close()
     return path
 
+def _pg_msg(tag: bytes, body: bytes) -> bytes:
+    return tag + struct.pack("!i", len(body) + 4) + body
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk: raise EOFError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+class FakePgUnixServer:
+    def __init__(self, sock_dir: Path, port: int, *, rows=(), error_code: str | None = None, cut_after_rows: int | None = None, on_query=None):
+        self.sock_path = sock_dir / f".s.PGSQL.{port}"
+        self.rows, self.error_code, self.cut_after_rows, self.on_query = list(rows), error_code, cut_after_rows, on_query
+        self.queries: list[str] = []
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(self.sock_path)); self._srv.listen(4); self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+    def __enter__(self): self._thread.start(); return self
+    def __exit__(self, *_):
+        self._stop.set(); self._thread.join(timeout=2.0); self._srv.close(); self.sock_path.unlink(missing_ok=True)
+    def _serve(self):
+        while not self._stop.is_set():
+            try: conn, _ = self._srv.accept()
+            except socket.timeout: continue
+            except OSError: return
+            with conn:
+                conn.settimeout(2.0)
+                try: self._handle(conn)
+                except (OSError, EOFError, struct.error): pass
+    def _handle(self, conn: socket.socket):
+        (length,) = struct.unpack("!i", _recv_exact(conn, 4)); _recv_exact(conn, length - 4)
+        conn.sendall(_pg_msg(b"R", struct.pack("!i", 0))); conn.sendall(_pg_msg(b"Z", b"I"))
+        while True:
+            tag = _recv_exact(conn, 1); (qlen,) = struct.unpack("!i", _recv_exact(conn, 4)); body = _recv_exact(conn, qlen - 4)
+            if tag == b"X": return
+            if tag == b"Q":
+                sql = body.rstrip(b"\0").decode("utf-8", "replace"); self.queries.append(sql)
+                if self.on_query is not None: self.on_query(sql)
+                if self.error_code is not None:
+                    conn.sendall(_pg_msg(b"E", b"SERROR\0C" + self.error_code.encode("ascii") + b"\0Msecret-must-not-leak\0\0"))
+                    conn.sendall(_pg_msg(b"Z", b"I")); continue
+                for idx, row in enumerate(self.rows):
+                    if self.cut_after_rows is not None and idx >= self.cut_after_rows: return
+                    payload = bytearray(struct.pack("!h", len(row)))
+                    for val in row:
+                        if val is None: payload.extend(struct.pack("!i", -1))
+                        else: enc = val.encode("utf-8"); payload.extend(struct.pack("!i", len(enc))); payload.extend(enc)
+                    conn.sendall(_pg_msg(b"D", bytes(payload)))
+                if self.cut_after_rows is not None and len(self.rows) >= self.cut_after_rows: return
+                conn.sendall(_pg_msg(b"C", b"SELECT 1\0")); conn.sendall(_pg_msg(b"Z", b"I"))
+
+def make_pg_marker(sock_dir: Path, port: int = 5432, *, domains=None) -> bytes:
+    return json.dumps({"backend": "postgresql", "socket_dir": str(sock_dir), "port": port, "database": "academy", "user": "academy_engine", "domains": [{"name": "academy_memory", "pg_schema": "academy_memory"}] if domains is None else domains}).encode("utf-8")
+
 class LiveCopyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -68,10 +125,11 @@ class LiveCopyTest(unittest.TestCase):
         for d in (self.work, self.repos, self.state, self.remote, self.bin_dir): d.mkdir()
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
+        self.default_db = make_student_db(self.tmp / "default-academy_memory.sqlite", name="가상기본학생", slug="synth-default-00", sid="99990001")
 
     def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None, roster_dir=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
-        adb = str(self.tmp / "absent-academy.sqlite") if academy_db is None else str(academy_db)
+        adb = str(self.default_db) if academy_db is None else str(academy_db)
         st = str(self.state) if state is None else str(state)
         rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
         return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
@@ -821,7 +879,7 @@ class LiveCopyTest(unittest.TestCase):
             (task / f"f{i:04d}.txt").write_text(f"{i}\n{payload}", encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg)}
         proc = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.tmp / "absent.sqlite")],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -842,7 +900,7 @@ class LiveCopyTest(unittest.TestCase):
         fake_git.chmod(0o755)
         (self.repos / "lifecycle-platform" / ".git").mkdir(parents=True)
         proc2 = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.tmp / "absent.sqlite")],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -992,5 +1050,264 @@ class LiveCopyTest(unittest.TestCase):
         with self.assertRaises(OSError) as fstat_ctx:
             os.fstat(noted[0])
         self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
+
+    def test_pg_store_filtering_and_refusals(self) -> None:
+        pg_dir = self.tmp / "pg-store"; pg_dir.mkdir()
+        db = make_student_db(pg_dir / "academy_memory.sqlite", name="가상구식학생", slug="stale-lite-01", sid="7001111")
+        sock_dir = Path(tempfile.mkdtemp(prefix="lcp."))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        marker = pg_dir / "backend.json"
+        marker.write_bytes(make_pg_marker(sock_dir, 5432))
+        pg_rows = [("pg-only-01", json.dumps({"name": {"kind": "text", "value": "가상피지학생"}, "slug": "pg-only-01", "student_id": "8002222"}))]
+        self.write_work("ws-task-a/clean.md", "plain\n")
+        self.write_work("ws-task-a/pg-hit.txt", "note for 가상피지학생\n")
+        self.write_work("ws-task-a/sqlite-only.txt", "note for 가상구식학생\n")
+
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows) as srv:
+            res = self.run_copy(academy_db=db)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(srv.queries), 1)
+        self.assertIn("skipped=1", res.stdout)
+        self.assertNotIn("가상피지학생", res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, {"ws-task-a/clean.md", "ws-task-a/sqlite-only.txt"})
+
+        # Clear remote so subsequent refusal checks prove nothing is packed or sent.
+        shutil.rmtree(self.remote); self.remote.mkdir()
+
+        def assert_refused(code: str) -> None:
+            self.assertEqual(list(self.remote.rglob("*")), [])
+            self.assertEqual(list(self.state.glob(".work.*")), [])
+
+        # No server.
+        r = self.run_copy(academy_db=db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_unreadable", r.stderr); assert_refused("no_server")
+
+        # Server error.
+        with FakePgUnixServer(sock_dir, 5432, error_code="42P01"):
+            r = self.run_copy(academy_db=db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_unreadable", r.stderr); self.assertNotIn("secret-must-not-leak", r.stdout + r.stderr); assert_refused("server_error")
+
+        # Cut connection mid-rows.
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows, cut_after_rows=1):
+            r = self.run_copy(academy_db=db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_unreadable", r.stderr); assert_refused("cut")
+
+        # Marker missing domain.
+        marker.write_bytes(make_pg_marker(sock_dir, 5432, domains=[{"name": "other_domain", "pg_schema": "other_domain"}]))
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows):
+            r = self.run_copy(academy_db=db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_unreadable", r.stderr); assert_refused("no_domain")
+
+        # Marker changed during query -> store_moved.
+        marker.write_bytes(make_pg_marker(sock_dir, 5432))
+        def flip_marker(_sql: str) -> None:
+            marker.write_text('{"backend":"sqlite"}', encoding="utf-8")
+        with FakePgUnixServer(sock_dir, 5432, rows=pg_rows, on_query=flip_marker):
+            r = self.run_copy(academy_db=db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_moved", r.stderr); assert_refused("flip")
+
+        # Missing store, empty store, invalid marker.
+        missing_db = self.tmp / "missing-store" / "academy_memory.sqlite"
+        r = self.run_copy(academy_db=missing_db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_unreadable", r.stderr); assert_refused("missing")
+
+        empty_dir = self.tmp / "empty-store"; empty_dir.mkdir()
+        empty_db = empty_dir / "academy_memory.sqlite"
+        con = sqlite3.connect(empty_db); con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)"); con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)"); con.commit(); con.close()
+        r = self.run_copy(academy_db=empty_db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_empty", r.stderr); assert_refused("empty")
+
+        (empty_dir / "backend.json").write_text("{bad", encoding="utf-8")
+        r = self.run_copy(academy_db=empty_db)
+        self.assertEqual(r.returncode, 3); self.assertIn("student_terms_failed", r.stderr); self.assertIn("store_moved", r.stderr); assert_refused("invalid")
+
+    def test_check_store_without_config_and_help(self) -> None:
+        help_res = subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(help_res.returncode, 0); self.assertIn("--check-store", help_res.stdout)
+
+        absent_state = self.tmp / "no-state"
+        env = {**os.environ, "AP_BACKUP_CONFIG": str(self.tmp / "no-backup-config.json")}
+        def run_check(adb: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(adb), "--state", str(absent_state)], capture_output=True, text=True, env=env)
+
+        r_lite = run_check(self.default_db)
+        self.assertEqual(r_lite.returncode, 0, r_lite.stderr); self.assertEqual(len(r_lite.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r_lite.stdout), {"ok": True, "store": "sqlite", "pupils": 1})
+        self.assertFalse(absent_state.exists())
+        for leak in ("가상기본학생", "synth-default-00", "99990001"):
+            self.assertNotIn(leak, r_lite.stdout + r_lite.stderr)
+
+        pg_dir = self.tmp / "pg-check"; pg_dir.mkdir()
+        pg_db = pg_dir / "academy_memory.sqlite"
+        sock_dir = Path(tempfile.mkdtemp(prefix="lcc."))
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        marker = pg_dir / "backend.json"; marker.write_bytes(make_pg_marker(sock_dir, 5432))
+        rows = [("k-1", json.dumps({"name": "Pg Secret One"})), ("k-1", json.dumps({"name": "Pg Secret Old"})), ("k-2", json.dumps({"name": "Pg Secret Two"}))]
+        with FakePgUnixServer(sock_dir, 5432, rows=rows):
+            r_pg = run_check(pg_db)
+        self.assertEqual(r_pg.returncode, 0, r_pg.stderr); self.assertEqual(len(r_pg.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r_pg.stdout), {"ok": True, "store": "postgresql", "pupils": 2})
+        self.assertFalse(absent_state.exists())
+        for leak in ("Pg Secret One", "Pg Secret Two", "k-1", "k-2"):
+            self.assertNotIn(leak, r_pg.stdout + r_pg.stderr)
+
+        r_unavail = run_check(pg_db)
+        self.assertEqual(r_unavail.returncode, 1); self.assertEqual(len(r_unavail.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r_unavail.stdout), {"ok": False, "error": {"code": "store_unreadable"}})
+
+        with FakePgUnixServer(sock_dir, 5432, rows=[]):
+            r_empty = run_check(pg_db)
+        self.assertEqual(r_empty.returncode, 1); self.assertEqual(len(r_empty.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r_empty.stdout), {"ok": False, "error": {"code": "store_empty"}})
+
+        marker.write_text("{bad", encoding="utf-8")
+        r_moved = run_check(pg_db)
+        self.assertEqual(r_moved.returncode, 1); self.assertEqual(len(r_moved.stdout.splitlines()), 1)
+        self.assertEqual(json.loads(r_moved.stdout), {"ok": False, "error": {"code": "store_moved"}})
+        self.assertFalse(absent_state.exists())
+
+    def test_wal_store_read_without_sidecars_and_with_uncheckpointed_wal(self) -> None:
+        wal_dir = self.tmp / "wal-store"
+        wal_dir.mkdir()
+        wal_db = wal_dir / "academy_memory.sqlite"
+        con = sqlite3.connect(wal_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+        con.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            ("student", "wal-alpha-01", json.dumps({"name": "가상월알파", "slug": "wal-alpha-01", "student_id": "9100001"})),
+        )
+        con.commit()
+        con.close()
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        before_bytes = wal_db.read_bytes()
+
+        absent_state = self.tmp / "wal-no-state"
+        check_env = {**os.environ, "AP_BACKUP_CONFIG": str(self.tmp / "no-backup-config.json")}
+        r_check = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(wal_db), "--state", str(absent_state)],
+            capture_output=True, text=True, env=check_env,
+        )
+        self.assertEqual(r_check.returncode, 0, r_check.stderr)
+        self.assertEqual(json.loads(r_check.stdout), {"ok": True, "store": "sqlite", "pupils": 1})
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        self.assertEqual(wal_db.read_bytes(), before_bytes)
+
+        self.write_work("ws-task-a/clean.md", "plain\n")
+        self.write_work("ws-task-a/alpha.txt", "note for 가상월알파\n")
+        r_run = self.run_copy(academy_db=wal_db)
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertIn("skipped=1", r_run.stdout)
+        self.assertEqual(sorted(p.name for p in wal_dir.iterdir()), ["academy_memory.sqlite"])
+        self.assertEqual(wal_db.read_bytes(), before_bytes)
+
+        # Pupil only in uncheckpointed -wal file is read by --check-store and normal run.
+        writer = sqlite3.connect(wal_db, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            ("student", "wal-beta-02", json.dumps({"name": "가상월베타", "slug": "wal-beta-02", "student_id": "9100002"})),
+        )
+        writer.execute("COMMIT")
+        wal_sidecar = wal_dir / "academy_memory.sqlite-wal"
+        self.assertTrue(wal_sidecar.is_file() and wal_sidecar.stat().st_size > 0)
+        with sqlite3.connect(f"{wal_db.resolve().as_uri()}?mode=ro&immutable=1", uri=True) as imm:
+            self.assertEqual(imm.execute("SELECT count(*) FROM heads").fetchone()[0], 1)
+
+        r_wal_check = subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--check-store", "--academy-db", str(wal_db), "--state", str(absent_state)],
+            capture_output=True, text=True, env=check_env,
+        )
+        self.assertEqual(r_wal_check.returncode, 0, r_wal_check.stderr)
+        self.assertEqual(json.loads(r_wal_check.stdout), {"ok": True, "store": "sqlite", "pupils": 2})
+
+        self.write_work("ws-task-a/beta.txt", "note for 가상월베타\n")
+        r_wal_run = self.run_copy(academy_db=wal_db)
+        self.assertEqual(r_wal_run.returncode, 0, r_wal_run.stderr)
+        self.assertIn("skipped=2", r_wal_run.stdout)
+
+    def test_wal_store_retries_on_concurrent_change_and_fails_after_three(self) -> None:
+        wal_dir = self.tmp / "wal-retry"
+        wal_dir.mkdir()
+        wal_db = wal_dir / "academy_memory.sqlite"
+        con = sqlite3.connect(wal_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+        con.execute(
+            "INSERT INTO heads VALUES (?, ?, ?)",
+            ("student", "lc-retry-1", json.dumps({"name": "가상재시도일", "student_id": "9200001"})),
+        )
+        con.commit()
+        con.close()
+
+        driver = f"""
+import importlib.machinery, importlib.util, io, json, os, pathlib, sqlite3, sys
+loader = importlib.machinery.SourceFileLoader("ap_live_copy", {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+db = pathlib.Path({str(wal_db)!r})
+mode = sys.argv[1]
+real_connect = sqlite3.connect
+state = {{"calls": 0}}
+
+def mutate(seq):
+    c = real_connect(db)
+    c.execute(
+        "INSERT INTO heads VALUES (?, ?, ?)",
+        ("student", f"lc-retry-new-{{seq}}", json.dumps({{"name": f"가상신규{{seq}}", "student_id": f"920001{{seq}}"}})),
+    )
+    c.commit()
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.close()
+    st = os.lstat(db)
+    os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+class CursorProxy:
+    def __init__(self, cur):
+        self._cur = cur
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        state["calls"] += 1
+        if mode == "always" or state["calls"] == 1:
+            mutate(state["calls"])
+        return rows
+
+class ConnProxy:
+    def __init__(self, conn):
+        self._conn = conn
+    def execute(self, *a, **kw):
+        return CursorProxy(self._conn.execute(*a, **kw))
+    def close(self):
+        self._conn.close()
+
+sqlite3.connect = lambda *a, **kw: ConnProxy(real_connect(*a, **kw))
+err = io.StringIO()
+orig_stderr = sys.stderr
+try:
+    sys.stderr = err
+    terms = mod.load_student_terms(db, pathlib.Path({str(self.work)!r}))
+    print(json.dumps({{"ok": True, "calls": state["calls"], "has_new": mod.has_term("가상신규1".encode("utf-8"), terms)}}))
+except SystemExit as exc:
+    print(json.dumps({{"ok": False, "rc": exc.code, "err": err.getvalue().strip(), "calls": state["calls"]}}))
+finally:
+    sys.stderr = orig_stderr
+"""
+        r_once = subprocess.run(["python3", "-I", "-B", "-c", driver, "once"], capture_output=True, text=True)
+        self.assertEqual(r_once.returncode, 0, r_once.stderr)
+        self.assertEqual(json.loads(r_once.stdout), {"ok": True, "calls": 2, "has_new": True})
+
+        r_always = subprocess.run(["python3", "-I", "-B", "-c", driver, "always"], capture_output=True, text=True)
+        self.assertEqual(r_always.returncode, 0, r_always.stderr)
+        self.assertEqual(
+            json.loads(r_always.stdout),
+            {"ok": False, "rc": 3, "err": "live-copy: student_terms_failed: store_unreadable", "calls": 3},
+        )
 
 if __name__ == "__main__": unittest.main()
