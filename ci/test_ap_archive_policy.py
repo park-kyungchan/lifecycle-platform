@@ -326,7 +326,7 @@ class PolicyEnv:
         return db, brain, paths
 
 
-# spec: specs/ap/archive.md#R52
+# spec: specs/ap/archive.md#R57
 class PolicyPruneTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory(prefix="ap-policy-")
@@ -459,12 +459,50 @@ class PolicyPruneTest(unittest.TestCase):
         j1, p1 = self.e.make_session("-tmp-p", "s1", [{"cwd": self.e.neutral}])
         j2, p2 = self.e.make_session("-tmp-p", "s2", [{"cwd": self.e.neutral}])
         rec = self.e.make_record("session-records", p1 + p2)
-        # get #1: initial check; get #2: unit 1 check; get #3: unit 2 check (revokes on get #3).
-        self.e.set_store({"policies": {"pol-1": self.e.default_policy(revoke_after_gets=3)}, "archives": {}})
-        rc, out, err = self.e.prune(rec["id"])
-        self.assertEqual(rc, 3)
-        self.assertEqual(err, '{"error":{"code":"stopped"}}')
-        self.assertEqual(out["state"], "restorable")
+        # Within 5s, policy is read once (initial check) and NOT re-read per unit.
+        j3, p3 = self.e.make_session("-tmp-p", "s3", [{"cwd": self.e.neutral}])
+        rec_fast = self.e.make_record("session-records", p3,
+                                      rid="session-records-older-2d-20261226T080001Z-cccccccc")
+        self.e.set_store({"policies": {"pol-1": self.e.default_policy()}, "archives": {}})
+        rc, out, err = self.e.prune(rec_fast["id"])
+        self.assertEqual(rc, 0, err)
+        pol_gets = [c for c in self.e.calls() if c["args"] == ["get"]
+                    and (c["body"].get("id") or {}).get("object_type") == "standing_prune_policy"]
+        self.assertEqual(len(pol_gets), 1)
+        self.assertFalse(os.path.exists(j3))
+
+        # Advancing monotonic clock > 5s before unit 2 re-reads policy and stops cleanly when revoked.
+        # get #1: initial check; unit 1 within 5s (no get); unit 2 after +6s -> get #2 (revokes).
+        self.e.set_store({"policies": {"pol-1": self.e.default_policy(revoke_after_gets=2)}, "archives": {}})
+        ap = _load_ap()
+        clock = {"t": 100.0}
+        orig_prune_session = ap.prune_session
+
+        def advance_after_first(*a, **kw):
+            r = orig_prune_session(*a, **kw)
+            clock["t"] += 6.0
+            return r
+
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap.time, "monotonic", side_effect=lambda: clock["t"]), \
+                 mock.patch.object(ap, "prune_session", side_effect=advance_after_first):
+                with self.assertRaises(ap.Stop) as ctx:
+                    ap.do_prune(rec["id"], {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertEqual((ctx.exception.exit_code, ctx.exception.code), (3, "stopped"))
+        self.assertEqual(self.e.last_record(rec["id"])["state"], "restorable")
         self.assertFalse(os.path.exists(j1))
         self.assertTrue(os.path.exists(j2))
 
@@ -475,6 +513,39 @@ class PolicyPruneTest(unittest.TestCase):
         self.assertEqual(out["already_absent"], 1)
         self.assertEqual(out["deleted"], 1)
         self.assertFalse(os.path.exists(j2))
+
+    def test_repo_protected_cached_per_run(self):
+        shared_cwd = os.path.join(self.e.tmp, "shared-repo-cwd")
+        os.makedirs(shared_cwd)
+        _, p1 = self.e.make_session("-tmp-p", "sc1", [{"cwd": shared_cwd}])
+        _, p2 = self.e.make_session("-tmp-p", "sc2", [{"cwd": shared_cwd}])
+        rec = self.e.make_record("session-records", p1 + p2)
+        ap = _load_ap()
+        calls = {"n": 0}
+        orig = ap._repo_protected_uncached
+
+        def count_uncached(path):
+            calls["n"] += 1
+            return orig(path)
+
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "_repo_protected_uncached", side_effect=count_uncached):
+                out = ap.do_judge(rec["id"])
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertEqual(out["units"], 2)
+        self.assertEqual(calls["n"], 1)
 
     def test_cut_before_store_finished_by_next_run(self):
         j1, p1 = self.e.make_session("-tmp-p", "s1", [{"cwd": self.e.neutral}])
@@ -681,6 +752,251 @@ class PolicyPruneTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out["deleted"], 1)
         self.assertFalse(os.path.exists(tf))
+
+
+# spec: specs/ap/archive.md#R58
+class ClosedKeptBeforeTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="ap-closed-")
+        self.e = PolicyEnv(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _upload_and_prune_pass(self, ap, now_dt, cls="session-records", remote_store=None):
+        import io
+        import tarfile
+
+        if remote_store is None:
+            remote_store = {}
+
+        def fake_stream(manifest, rows, mtime, recipient, dest, **_kw):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+                ti = tarfile.TarInfo(ap.MANIFEST_MEMBER)
+                ti.size = len(manifest)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(manifest))
+                for r in rows:
+                    with open("/" + r["path"], "rb") as f:
+                        data = f.read()
+                    ti = tarfile.TarInfo(r["path"])
+                    ti.size = len(data)
+                    ti.mode = 0o600
+                    ti.mtime = r["mtime_ns"] / 1e9
+                    tf.addfile(ti, io.BytesIO(data))
+            blob = buf.getvalue()
+            remote_store[dest] = blob
+            return True, hashlib.md5(blob).hexdigest(), len(blob), None
+
+        def fake_list(remote, directory):
+            prefix = f"{remote}:{directory}/"
+            out = []
+            for dest, blob in sorted(remote_store.items()):
+                if dest.startswith(prefix):
+                    name = dest[len(prefix):]
+                    out.append({"Name": name, "Size": len(blob), "ID": "id-" + name,
+                                "Hashes": {"md5": hashlib.md5(blob).hexdigest()}})
+            return out
+
+        def fake_read_back(rec, remote, key_file, consume, **_kw):
+            return consume(io.BytesIO(remote_store[rec["remote"]]))
+
+        env = self.e.env({"AP_ARCHIVE_NOW": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "AP_ARCHIVE_RECORD": "0"})
+        held_states = []
+        orig_state = ap.State
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        def unlock_all():
+            for s in held_states:
+                s.unlock()
+            held_states.clear()
+
+        try:
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "stream", side_effect=fake_stream), \
+                 mock.patch.object(ap, "list_remote", side_effect=fake_list), \
+                 mock.patch.object(ap, "read_back", side_effect=fake_read_back):
+                try:
+                    up = ap.do_upload(cls, now_dt)
+                except ap.Stop as s:
+                    if s.exit_code == 0:
+                        return s.line, None
+                    raise
+                finally:
+                    unlock_all()
+                rid = up["id"]
+                try:
+                    ap.do_check_restore(rid, self.e.rcp)
+                finally:
+                    unlock_all()
+                pr = ap.do_prune(rid, {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+                return up, pr
+        finally:
+            unlock_all()
+
+    def test_protected_and_neutral_then_live_after_24h(self):
+        ap = _load_ap()
+        edu_dir = os.path.join(self.e.tmp, "edu-keep")
+        os.makedirs(edu_dir)
+        j_prot, _ = self.e.make_session("-tmp-p", "s-prot", [{"cwd": edu_dir}])
+        j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+        j_live, _ = self.e.make_session("-tmp-p", "s-live-proc", [{"cwd": self.e.neutral}])
+        os.makedirs(os.path.join(self.e.proc, "777"), exist_ok=True)
+        cmd_p = write_file(os.path.join(self.e.proc, "777", "cmdline"), "claude\0s-live-proc\0")
+        t0 = datetime.datetime(2026, 12, 20, 8, 0, 0, tzinfo=datetime.timezone.utc)
+        remote_store = {}
+
+        # Pass 1: neutral removed; protected and live kept; archive closed.
+        up1, pr1 = self._upload_and_prune_pass(ap, t0, remote_store=remote_store)
+        self.assertEqual(up1["sessions"], 3)
+        self.assertEqual(pr1["state"], "closed")
+        self.assertEqual(pr1["deleted"], 1)
+        self.assertEqual(pr1["kept_protected"], 2)
+        self.assertFalse(os.path.exists(j_ok))
+        self.assertTrue(os.path.exists(j_prot))
+        self.assertTrue(os.path.exists(j_live))
+
+        # Passes 2 & 3 (1h and 2h later, even after live process exits): nothing uploaded; plan reports 0 files.
+        os.unlink(cmd_p)
+        for dt_h in (1, 2):
+            t = t0 + datetime.timedelta(hours=dt_h)
+            with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+                plan = ap.do_plan("session-records", t)
+            self.assertEqual(plan["files"], 0)
+            self.assertEqual(plan["kept_before"], 2)
+            up_n, pr_n = self._upload_and_prune_pass(ap, t, remote_store=remote_store)
+            self.assertIsNone(pr_n)
+            self.assertEqual(up_n["state"], "nothing_selected")
+            self.assertEqual(up_n["kept_before"], 2)
+
+        # Pass 4 (24h + 1s later, process has ended): only s-live-proc goes; s-prot stays kept_before.
+        t4 = t0 + datetime.timedelta(seconds=86401)
+        with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t4.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+            plan4 = ap.do_plan("session-records", t4)
+        self.assertEqual((plan4["sessions"], plan4["files"], plan4["kept_before"]), (1, 1, 1))
+        up4, pr4 = self._upload_and_prune_pass(ap, t4, remote_store=remote_store)
+        self.assertEqual(up4["sessions"], 1)
+        self.assertEqual(up4["kept_before"], 1)
+        self.assertEqual(pr4["state"], "closed")
+        self.assertEqual(pr4["deleted"], 1)
+        self.assertFalse(os.path.exists(j_live))
+        self.assertTrue(os.path.exists(j_prot))
+
+        # After pass 4, only s-prot remains: plan says files 0 and kept_before 1.
+        t5 = t4 + datetime.timedelta(days=2)
+        with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t5.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+            plan5 = ap.do_plan("session-records", t5)
+        self.assertEqual((plan5["files"], plan5["kept_before"]), (0, 1))
+
+
+# spec: specs/ap/archive.md#R59
+class JudgeVerbTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="ap-judge-")
+        self.e = PolicyEnv(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_judge_refusals_and_read_only_output(self):
+        rc, out, err = self.e.run("judge", "missing-id")
+        self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"unknown_record"}}'))
+
+        f_cold = write_file(os.path.join(self.e.tmp, "work-old", "a.txt"))
+        r_cold = self.e.make_record("archive-cold", [f_cold])
+        rc, out, err = self.e.run("judge", r_cold["id"])
+        self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"upload_only_class"}}'))
+
+        _, p_sr = self.e.make_session("-tmp-p", "sr-v", [{"cwd": self.e.neutral}])
+        r_ver = self.e.make_record("session-records", p_sr, state="verified")
+        rc, out, err = self.e.run("judge", r_ver["id"])
+        self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"record_not_restorable"}}'))
+
+        # No policy, no Drive, no backup config: judge still succeeds and changes nothing.
+        self.e.set_store({"policies": {}, "archives": {}})
+        os.unlink(self.e.cfg)
+        j_ok, p_ok = self.e.make_session("-tmp-p", "sr-ok", [{"cwd": self.e.neutral}])
+        j_edu, p_edu = self.e.make_session("-tmp-p", "sr-bad", [{"cwd": os.path.join(self.e.tmp, "edu-dir")}])
+        os.makedirs(os.path.join(self.e.tmp, "edu-dir"), exist_ok=True)
+        rec = self.e.make_record("session-records", p_ok + p_edu)
+        with open(os.path.join(self.e.state, "log.jsonl"), "rb") as f:
+            log_before = f.read()
+        rc, out, err = self.e.run("judge", rec["id"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(j_ok))
+        self.assertTrue(os.path.exists(j_edu))
+        with open(os.path.join(self.e.state, "log.jsonl"), "rb") as f:
+            self.assertEqual(f.read(), log_before)
+        self.assertEqual(self.e.calls(), [])
+        judged_path = os.path.join(self.e.state, f"{rec['id']}.judged.jsonl")
+        self.assertEqual(out["path"], judged_path)
+        self.assertEqual(os.stat(judged_path).st_mode & 0o777, 0o600)
+        with open(judged_path, encoding="utf-8") as f:
+            lines = [json.loads(ln) for ln in f if ln.strip()]
+        by_dec = {ln["decision"]: ln for ln in lines}
+        self.assertEqual(by_dec["go"]["reason"], "ok")
+        self.assertEqual(by_dec["kept_protected"]["reason"], "cwd")
+        self.assertEqual(out["decisions"]["go"]["files"], len(p_ok))
+        self.assertEqual(out["decisions"]["kept_protected"]["files"], len(p_edu))
+
+    def test_judge_matches_prune_for_every_policy_class(self):
+        # 1. session-records
+        _, sr_ok = self.e.make_session("-tmp-p", "s-go", [{"cwd": self.e.neutral}])
+        _, sr_edu = self.e.make_session("-tmp-p", "s-edu", [{"cwd": self.e.neutral}], extra={"edu.txt": "x"})
+        r_sr = self.e.make_record("session-records", sr_ok + sr_edu)
+
+        # 2. agy-sessions
+        _, _, ag_ok = self.e.make_agy("acct", UUID_A, [f"file://{self.e.neutral}".encode()], extra={"n.txt": "1"})
+        _, _, ag_bad = self.e.make_agy("acct", UUID_B, [b"no uri"], extra={"n.txt": "2"})
+        r_ag = self.e.make_record("agy-sessions", ag_ok + ag_bad)
+
+        # 3. task-dirs
+        td_ok = write_file(os.path.join(self.e.work, "ws-go", "a.txt"), "1")
+        td_edu = write_file(os.path.join(self.e.work, "edu-keep", "b.txt"), "2")
+        r_td = self.e.make_record("task-dirs", [td_ok, td_edu])
+
+        # 4. evals-gt7d
+        ev_ok = write_file(os.path.join(self.e.evals, "suite", "run-1", "a.txt"), "1")
+        ev_gm = write_file(os.path.join(self.e.evals, "suite", "gate-mol-x", "b.txt"), "2")
+        r_ev = self.e.make_record("evals-gt7d", [ev_ok, ev_gm])
+
+        # 5. units-closed-gt7d
+        un_ok = write_file(os.path.join(self.e.units, "u-go", "a.txt"), "1")
+        un_base = write_file(os.path.join(self.e.units, "_base", "b.txt"), "2")
+        r_un = self.e.make_record("units-closed-gt7d", [un_ok, un_base])
+
+        # 6. deliver-reviews-gt7d
+        rv_ok = write_file(os.path.join(self.e.reviews, f"{RQ_A}.md"), "1")
+        rv_kept = write_file(os.path.join(self.e.reviews, "kept", f"{RQ_B}.md"), "2")
+        r_rv = self.e.make_record("deliver-reviews-gt7d", [rv_ok, rv_kept])
+
+        # 7. corpus-releases-old
+        write_file(os.path.join(self.e.corpus, "current.json"),
+                   json.dumps({"release_id": "rel-cur", "previous": "rel-prev"}))
+        cp_ok = write_file(os.path.join(self.e.corpus, "rel-old", "db"), "1")
+        cp_cur = write_file(os.path.join(self.e.corpus, "rel-cur", "db"), "2")
+        r_cp = self.e.make_record("corpus-releases-old", [cp_ok, cp_cur])
+
+        for rec in (r_sr, r_ag, r_td, r_ev, r_un, r_rv, r_cp):
+            with self.subTest(cls=rec["class"]):
+                rc_j, out_j, err_j = self.e.run("judge", rec["id"])
+                self.assertEqual(rc_j, 0, err_j)
+                rc_p, out_p, err_p = self.e.prune(rec["id"])
+                self.assertEqual(rc_p, 0, err_p)
+                d = out_j["decisions"]
+                self.assertEqual(d["go"]["files"], out_p["deleted"])
+                self.assertEqual(d["go"]["bytes"], out_p["bytes_freed"])
+                self.assertEqual(d["absent"]["files"], out_p["already_absent"])
+                self.assertEqual(d["kept_protected"]["files"], out_p["kept_protected"])
+                self.assertEqual(d["kept_changed"]["files"], out_p["kept_changed"])
+                self.assertEqual(d["kept_open"]["files"], out_p["kept_open"])
+                self.assertEqual(d["kept_with_session"]["files"], out_p["kept_with_session"])
 
 
 if __name__ == "__main__":
