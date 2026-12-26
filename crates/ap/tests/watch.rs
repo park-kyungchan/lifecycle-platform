@@ -12393,16 +12393,17 @@ fn r61_held_by_window_keeps_end_failed_urgent_and_stale_works() {
     assert_eq!(f.finding(&kf)["severity"], "urgent");
     assert_eq!(v["detectors"]["delivery"]["signals"], 1);
 
-    // Held over 24h while `end failed` is kept: `held_by_window` is in AFTER_FAILED, urgent stays.
+    // Held over 24h while `end failed` is kept: the window shows beside it, urgent stays.
     let until_long = ap::watch::utc(f.wall.get() + 25 * 3600);
     f.deliver.as_mut().unwrap()["detail"] =
         json!({"suppression": "sup-kept-long", "until_at": until_long});
     f.reset();
     f.at(10);
     let v = f.pass();
-    assert!(f.actions().is_empty(), "{v}");
+    let far = k("delivery", "end refused held_by_window");
+    assert_eq!(v["opened"], json!([far]), "{v}");
     assert_eq!(f.finding(&kf)["state"], "open");
-    assert_eq!(v["detectors"]["delivery"]["signals"], 1);
+    assert_eq!(v["detectors"]["delivery"]["signals"], 2);
 
     // `stale` still fires when a held `last.json` is older than 30 minutes.
     f.deliver_age = 31 * 60;
@@ -12452,4 +12453,37 @@ fn r61_held_by_window_keeps_open_release_differs_until_current() {
     let v = f.pass();
     assert_eq!(v["closed"], json!([key]), "{v}");
     assert_eq!(f.finding(&key)["state"], "closed");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_closes_no_finding_beside_a_kept_end_failed() {
+    for hours in [5, 25] {
+        let mut f = F::quiet();
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"]) = (json!("failed"), json!("migrate_failed"));
+        let kf = k("delivery", "end failed migrate_failed");
+        assert_eq!(f.pass()["opened"], json!([kf]));
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"]) = (json!("refused"), json!("release_differs"));
+        let kr = k("delivery", "end refused release_differs");
+        f.reset();
+        f.at(5);
+        assert_eq!(f.pass()["opened"], json!([kr]));
+        for step in [10, 15, 20] {
+            let until = ap::watch::utc(f.wall.get() + hours * 3600);
+            let d = f.deliver.as_mut().unwrap();
+            (d["end"], d["code"], d["detail"]) = (
+                json!("refused"),
+                json!("held_by_window"),
+                json!({"suppression": "sup-both", "until_at": until}),
+            );
+            f.reset();
+            f.at(step);
+            let v = f.pass();
+            assert_eq!(v["closed"], json!([]), "{hours}h, pass at +{step}m: {v}");
+            assert_eq!(f.finding(&kf)["state"], "open");
+            assert_eq!(f.finding(&kr)["state"], "open");
+        }
+    }
 }
