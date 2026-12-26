@@ -18,7 +18,7 @@ is `gdrive-lifecycle`. Operates strictly over the 10 `work@58` cold-offload clas
   exhaustion is recorded as `degraded`.
 - Atomically publishes durable status exclusively to `AP_ARCHIVE_STATE/hook-last.json` (mode 0644,
   schema_version 1) under `hook.lock` with strict error-code and archive-ID allowlists (zero raw stderr/secrets).
-- Never calls `prune`, `prune-rebuildable`, or `close`.
+- Never calls `prune` or `close`.
 """
 import argparse
 import datetime as dt
@@ -88,6 +88,7 @@ ALLOWED_ERROR_CODES = frozenset({
     "store_unqualified",
     "store_unreadable",
     "store_record_failed",
+    "state_write_failed",
     "holds_unresolved",
     "held_paths_unreadable",
     "source_changed",
@@ -109,12 +110,9 @@ ALLOWED_ERROR_CODES = frozenset({
     "wal_nonzero_refused",
     "frozen_preconditions_unmet",
     "source_in_use",
-    "build_busy",
-    "build_lock_unavailable",
     "close_other_actor",
     "delete_failed",
     "into_not_empty",
-    "record_not_planned",
     "record_not_pruned",
     "record_not_restorable",
     "record_not_uploaded",
