@@ -7295,3 +7295,87 @@ fn dead_pc_record_closes_at_once_leaving_patch_and_debt() {
         (pb.as_slice(), db)
     );
 }
+
+#[test]
+fn dead_driverless_refused_close_retries_next_pass() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let u = uid_s(88);
+    f.units.insert(u.clone(), Some("inactive\n".into()));
+    let p = wrec(
+        &bed,
+        "dless",
+        json!({"state":"running","unit":u,"run_object":{"key":"r-dless"}}),
+        25 * 3600,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-dless", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-18T10:00:00Z","record":p.to_str().unwrap()}));
+    f.refuse = true;
+    let (l1, s1) = f.run(&bed);
+    assert_eq!(
+        (s1, &l1["records"]["closed"], &l1["failed"]["close_run"]),
+        (3, &json!(1), &json!(1))
+    );
+    assert_eq!(rj(&p)["cause"]["code"], "driver_gone");
+    f.refuse = false;
+    f.closes.clear();
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 1));
+    let obj = &f.inner.objects[&("run".into(), "r-dless".into())];
+    assert_eq!(
+        (&obj["status"], &obj["state"]),
+        (&json!("closed"), &json!("killed"))
+    );
+}
+
+#[test]
+fn dead_request_search_failure_precedes_closes() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    agy_policy(&bed, &mut f.inner);
+    f.inner
+        .fail
+        .push(("request", false, ap::store::BULK_PAGE, "boom"));
+    let d = drv(99, 1, "b1", "m1", "p1");
+    let rp = wrec(
+        &bed,
+        "rec",
+        json!({"state":"running","unit":null,"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    let op = wrec(
+        &bed,
+        "obj",
+        json!({"state":"killed","run_object":{"key":"r-obj"},"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-obj", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":op.to_str().unwrap()}));
+    assert!(measure::run(&mut f, &bed.args("2026-11-18")).is_err());
+    assert_eq!(
+        (rj(&rp)["state"].as_str(), f.closes.len()),
+        (Some("running"), 0)
+    );
+}
+
+#[test]
+fn dead_objects_skip_academy_unless_included() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let d = drv(99, 1, "b1", "m1", "p1");
+    for (k, sub) in [("r-edu", "edu-math/a"), ("r-acad", "academy-ops/b")] {
+        let p = wrec(
+            &bed,
+            sub,
+            json!({"state":"killed","run_object":{"key":k},"driver":d}),
+            120,
+            f.inner.wall,
+        );
+        f.inner.put("run", k, json!({"role":"lesson","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":p.to_str().unwrap()}));
+    }
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 0));
+    f.inner
+        .env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 2));
+}

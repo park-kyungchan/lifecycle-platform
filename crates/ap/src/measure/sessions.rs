@@ -2922,15 +2922,13 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
 }
 
 const MAX_OBJECT_CLOSES: usize = 50;
-const SETTLED_AGE: std::time::Duration = std::time::Duration::from_secs(60);
-const OLD_AGE: std::time::Duration = std::time::Duration::from_secs(86_400);
 
 /// Close dead `"running"` stage records (`specs/ap/run.md` R25): one 10 s pause for all candidates.
 fn close_dead_records(
     s: &mut impl System,
     stages: &mut [Stage],
     failed: &mut BTreeMap<String, u64>,
-) -> (u64, u64, BTreeSet<String>) {
+) -> (u64, u64) {
     let mut running_total = 0u64;
     let mut candidates = Vec::new();
     for (i, st) in stages.iter().enumerate() {
@@ -2945,7 +2943,6 @@ fn close_dead_records(
         s.pause(std::time::Duration::from_secs(10));
     }
     let mut closed = 0u64;
-    let mut closed_paths = BTreeSet::new();
     for (i, first_stamp) in candidates {
         let Some((second_stamp, rec2)) = crate::run::dead(s, &stages[i].path) else {
             continue;
@@ -2957,7 +2954,6 @@ fn close_dead_records(
             Ok(updated) => {
                 stages[i].state = "killed".to_owned();
                 stages[i].end = updated["end"].as_str().unwrap_or_default().to_owned();
-                closed_paths.insert(stages[i].path.clone());
                 closed += 1;
             }
             Err(crate::run::CloseErr::Skipped) => {}
@@ -2966,7 +2962,7 @@ fn close_dead_records(
             }
         }
     }
-    (closed, running_total - closed, closed_paths)
+    (closed, running_total - closed)
 }
 
 /// Close orphan `running` run objects from their record files (`specs/ap/run.md` R25).
@@ -2974,7 +2970,7 @@ fn close_dead_objects(
     s: &mut impl System,
     store: Option<&str>,
     found: &mut [(String, Value)],
-    closed_records: &BTreeSet<String>,
+    include_academy: bool,
     changed: &mut BTreeSet<String>,
     failed: &mut BTreeMap<String, u64>,
 ) {
@@ -2989,6 +2985,13 @@ fn close_dead_objects(
         let Some(rec_path) = obj["record"].as_str().filter(|p| !p.is_empty()) else {
             continue;
         };
+        if !include_academy
+            && Path::new(rec_path)
+                .components()
+                .any(|c| academy(&c.as_os_str().to_string_lossy(), false))
+        {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(rec_path) else {
             continue;
         };
@@ -2998,16 +3001,14 @@ fn close_dead_objects(
         let (Ok(mtime), Ok(bytes)) = (meta.modified(), std::fs::read(rec_path)) else {
             continue;
         };
-        let Ok(age) = s.wall().duration_since(mtime) else {
-            continue;
-        };
+        let age = s.wall().duration_since(mtime).ok();
         let parsed = (!bytes.is_empty())
             .then(|| serde_json::from_slice::<Value>(&bytes).ok())
             .flatten()
             .filter(Value::is_object);
         let rec = match parsed {
             None => {
-                if age < OLD_AGE {
+                if age.is_none_or(|a| a < crate::run::OLD_AGE) {
                     continue;
                 }
                 json!({"state": "failed"})
@@ -3022,9 +3023,9 @@ fn close_dead_objects(
                     rec["run_object"]["close"].as_str(),
                     Some("applied" | "already_applied")
                 );
-                let settled = closed_records.contains(rec_path)
-                    || (age >= SETTLED_AGE
-                        && crate::run::gone(s, &rec, age) == crate::run::Gone::Yes);
+                let settled = rec["cause"]["code"] == "driver_gone"
+                    || age
+                        .is_some_and(|a| a >= crate::run::SETTLED && crate::run::gone(s, &rec, a));
                 if !(key_ok && close_ok && settled) {
                     continue;
                 }
@@ -3099,20 +3100,25 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     }
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
+    let requests = if !agy_accounts.is_empty() {
+        store::search_every(s, st, "request", store::BULK_PAGE)?.0
+    } else {
+        vec![]
+    };
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped + adhoc_skipped;
     let mut stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
-    let mut early_failed: BTreeMap<String, u64> = BTreeMap::new();
-    let mut early_changed: BTreeSet<String> = BTreeSet::new();
-    let (records_closed, records_left, closed_records) =
-        close_dead_records(s, &mut stages, &mut early_failed);
+    let mut t = Tally::default();
+    // The runs found that an action changed; every other one is `unchanged`.
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let (records_closed, records_left) = close_dead_records(s, &mut stages, &mut t.failed);
     close_dead_objects(
         s,
         st,
         &mut found,
-        &closed_records,
-        &mut early_changed,
-        &mut early_failed,
+        include_academy,
+        &mut changed,
+        &mut t.failed,
     );
     // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
     let mut leads: BTreeMap<String, String> = BTreeMap::new();
@@ -3141,21 +3147,19 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     // The `agy` sessions that requests name, and every session a request's topic bars (R3); a request's words are
     // never looked at.
     let (mut asked, mut barred) = (BTreeSet::new(), BTreeSet::new());
-    if !agy_accounts.is_empty() {
-        for (_, f) in store::search_every(s, st, "request", store::BULK_PAGE)?.0 {
-            let Some(session) = f["session"].as_str().filter(|v| !v.is_empty()) else {
-                continue;
-            };
-            if barred_topic(f["topic"].as_str().unwrap_or_default()) {
-                barred.insert(session.to_owned());
-            }
-            // The work root's own name says nothing of the work, and lessons are started there too.
-            if f["runtime"].as_str() == Some(RUNTIME_AGY)
-                && f["topic"].as_str() != Some("work")
-                && !adhoc_agy.contains_key(session)
-            {
-                asked.insert(session.to_owned());
-            }
+    for (_, f) in requests {
+        let Some(session) = f["session"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if barred_topic(f["topic"].as_str().unwrap_or_default()) {
+            barred.insert(session.to_owned());
+        }
+        // The work root's own name says nothing of the work, and lessons are started there too.
+        if f["runtime"].as_str() == Some(RUNTIME_AGY)
+            && f["topic"].as_str() != Some("work")
+            && !adhoc_agy.contains_key(session)
+        {
+            asked.insert(session.to_owned());
         }
     }
     // Also retain previously recorded AGY sessions across the `--since` boundary so multi-day
@@ -3244,12 +3248,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         session: &actor_session,
         role: "measure",
     };
-    let mut t = Tally {
-        failed: early_failed,
-        ..Tally::default()
-    };
-    // The runs found that an action changed; every other one is `unchanged`.
-    let mut changed: BTreeSet<String> = early_changed;
     let mut keys: BTreeSet<Key> = p.runs.keys().cloned().collect();
     keys.extend(doors.keys().map(|r| Key::Record(r.clone())));
     keys.extend(by_key.keys().cloned());
