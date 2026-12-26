@@ -135,8 +135,15 @@ impl F {
     }
     fn fields(o: &Value) -> Value {
         let mine = o.as_object().unwrap().iter();
-        mine.map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
-            .collect()
+        mine.map(|(k, v)| {
+            let fv = if *v == json!({"kind": "missing"}) {
+                v.clone()
+            } else {
+                json!({"kind": "value", "value": v})
+            };
+            (k.clone(), fv)
+        })
+        .collect()
     }
     fn search(&self, b: &Value) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
@@ -144,29 +151,57 @@ impl F {
         let props = &self.schema["object_types"][kind]["properties"];
         let owner_ontology = self.schema["object_types"][kind]["owner"] == "ontology";
         let mut qualified = self.unqualified != Some(kind);
-        let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
-        for c in all {
-            // Under `engine/specs/ont/read-sql.md` R11, absent optional properties of an
-            // Ontology-owned type are null (not unknown) and stay qualified.
-            let name = prop(c).as_str().unwrap().to_owned();
-            if props[&name]["required"] != true && !owner_ontology {
+        // Under `engine/specs/ont/read-sql.md` R11: absent optional properties of an
+        // Ontology-owned type are null (not unknown) and stay qualified; an explicit
+        // `{"kind": "missing"}` or an absent required/source-owned property stays unknown and
+        // makes the answer unqualified only when the filter's three-valued verdict is not false.
+        let eval_clause = |o: &Value, c: &Value| -> (Option<bool>, bool) {
+            let (name, is_in, rhs) = match (c.get("eq"), c.get("in")) {
+                (Some(e), _) => (e[0].as_str().unwrap(), false, &e[1]),
+                (_, Some(i)) => (i[0].as_str().unwrap(), true, &i[1]),
+                _ => panic!("filter {c}"),
+            };
+            let is_optional_ontology = props[name]["required"] != true && owner_ontology;
+            match o.get(name) {
+                Some(v) if *v == json!({"kind": "missing"}) => (None, true),
+                None if !is_optional_ontology => (None, true),
+                opt => {
+                    let val = opt.unwrap_or(&Value::Null);
+                    let matched = if is_in {
+                        rhs.as_array().unwrap().contains(val)
+                    } else {
+                        val == rhs
+                    };
+                    (Some(matched), false)
+                }
+            }
+        };
+        let mut found: Vec<Value> = Vec::new();
+        for ((k, key), o) in &self.objects {
+            if k != kind {
+                continue;
+            }
+            let mut any_false = false;
+            let mut any_unknown = false;
+            let mut used_unresolved = false;
+            for c in all {
+                let (v, unres) = eval_clause(o, c);
+                if unres {
+                    used_unresolved = true;
+                }
+                match v {
+                    Some(false) => any_false = true,
+                    None => any_unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if !any_false && used_unresolved {
                 qualified = false;
             }
+            if !any_false && !any_unknown {
+                found.push(json!({"id": oid(k, key), "head": {"fields": Self::fields(o)}}));
+            }
         }
-        let holds = |o: &Value| {
-            all.iter().all(|c| match (c.get("eq"), c.get("in")) {
-                (Some(e), _) => o[e[0].as_str().unwrap()] == e[1],
-                (_, Some(i)) => i[1]
-                    .as_array()
-                    .unwrap()
-                    .contains(&o[i[0].as_str().unwrap()]),
-                _ => panic!("filter {c}"),
-            })
-        };
-        let found: Vec<Value> = (self.objects.iter())
-            .filter(|((k, _), o)| k == kind && holds(o))
-            .map(|((k, key), o)| json!({"id": oid(k, key), "head": {"fields": Self::fields(o)}}))
-            .collect();
         let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
         let page = b["limit"].as_u64().unwrap() as usize;
         assert!((1..=1000).contains(&page), "a page of {page}");
@@ -7113,5 +7148,51 @@ fn r18_intent_shown_read_list_timeout_reasks_timed_out_searches() {
             .map(|c| c.0[0].as_str())
             .collect::<Vec<&str>>(),
         ["read", "search", "search"]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_intent_shown_explicit_missing_ref_qualified_when_filter_false() {
+    let mut f = F::empty();
+    let fields = json!({"status": "draft", "outcome": "O", "first_user": "U"});
+    intent(
+        &mut f,
+        "widget-report",
+        "draft",
+        json!({"outcome": "O", "first_user": "U"}),
+    );
+    f.objects.insert(
+        ("request".into(), "q-1".into()),
+        json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
+            "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
+    );
+    // Explicitly missing `intent` and `subject` on an aside request: filter verdict is false.
+    f.objects.insert(
+        ("request".into(), "q-aside".into()),
+        json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
+            "status": "current", "route": "aside",
+            "topic": "aside", "kind": "order", "said_at": "2026-11-17T12:01:00Z", "words_verified": true}),
+    );
+    let shown = ap::store::intent_shown(&mut f, None, "widget-report", fields.clone()).unwrap();
+    let reqs: Vec<&str> = shown["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request"].as_str().unwrap())
+        .collect();
+    assert_eq!(reqs, ["q-1"]);
+
+    // Explicitly missing `subject` on a current `route: "subject"` request: verdict is unknown.
+    f.objects.insert(
+        ("request".into(), "q-subj-missing".into()),
+        json!({"intent": {"kind": "missing"}, "subject": {"kind": "missing"},
+            "status": "current", "route": "subject",
+            "topic": "missing", "kind": "order", "said_at": "2026-11-17T12:02:00Z", "words_verified": true}),
+    );
+    let err = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap_err();
+    assert_eq!(
+        (ap::store::code(&err).as_str(), err.field.as_str()),
+        ("store_answer_unqualified", "requests")
     );
 }

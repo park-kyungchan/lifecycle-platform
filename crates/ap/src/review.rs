@@ -100,10 +100,12 @@ pub fn report_matches(s: &impl System, review: &Value) -> Result<(), &'static st
 pub(crate) fn field<'a>(o: &'a Value, k: &str) -> &'a Value {
     &o["head"]["fields"][k]["value"]
 }
-/// Every object of one search, over its pages; the answer must be `ok` and qualified. On the
-/// engine a filter on an optional property answers `qualified: false` as soon as one scanned
-/// object lacks it, so `all` names only properties every object of the type has. The second value
-/// is the last answer, whose `schema` names the installed schema's version.
+/// Every object of one search, over its pages; the answer must be `ok` and qualified. Under
+/// `engine/specs/ont/read-sql.md` R11, an absent optional property of an Ontology-owned type is
+/// null (not unknown); an explicit non-value kind (e.g. `missing`) or an absent required or
+/// source-owned property makes the answer unqualified only when the filter's three-valued verdict
+/// for that object is not false. `all` names only properties every object of the type has. The
+/// second value is the last answer, whose `schema` names the installed schema's version.
 pub(crate) fn objects(
     s: &mut impl System,
     r: &Value,

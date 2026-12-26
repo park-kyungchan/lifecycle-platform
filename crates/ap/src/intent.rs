@@ -742,7 +742,9 @@ fn first_use(r: &Value, key: &str, given: &[Value]) -> Option<Value> {
 /// `findings_left` when a finding `open` or `planned` has the intent `key` as its `intent` (R31). An intent
 /// that has ended already is the store's to answer.
 fn findings_settled(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(), Failure> {
-    // `intent` is optional on a finding, so a filter on it is not qualified: the rows are kept here.
+    // `intent` is optional on `finding`: an absent `intent` is null under `read-sql.md` R11,
+    // while an explicit non-value `intent` (e.g. `missing`) leaves an `open`/`planned` finding
+    // unqualified. Filter only `state` here and check `intent` on the returned rows.
     let live = vec![json!({"in": ["state", ["open", "planned"]]})];
     let live = store::search_selected(s, store, "finding", live, &["intent"], store::BULK_PAGE);
     let mut left: Vec<String> = at(live, "findings")?

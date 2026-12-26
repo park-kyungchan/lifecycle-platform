@@ -1,7 +1,7 @@
 //! The function `cost` (`specs/ap/measure.md` R9, R10): what a window of UTC days cost, from the runs' `days`, the
 //! merged units' `merge_unit` log and the API credit's runs. It reads the store only.
 use super::sessions::day_start;
-use crate::host::{Failure, System, error, fail, id};
+use crate::host::{Failure, System, error, fail};
 use crate::store;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,9 +95,7 @@ fn take_log_page(
     }
 }
 
-/// One independent read stream batched by `cost` via `ont read` (`engine/specs/ont/read-sql.md` R48).
-/// Future consolidation candidate with `lifecycle/intent-show-read`: move `read_list`
-/// (plus `call_store` `"read"` arm for door service) into `crates/ap/src/store.rs`.
+/// One independent read stream batched by `cost` via `store::read_batch` (`engine/specs/ont/read-sql.md` R48).
 enum ReadJob {
     IntentGet {
         key: String,
@@ -121,11 +119,12 @@ enum ReadJob {
 }
 
 impl ReadJob {
-    fn to_item(&self) -> Value {
+    fn to_item(&self) -> store::ReadItem<'_> {
         match self {
-            ReadJob::IntentGet { key } => {
-                json!({"op": "get", "request": {"id": id("intent", key)}})
-            }
+            ReadJob::IntentGet { key } => store::ReadItem::Get {
+                kind: "intent",
+                key,
+            },
             ReadJob::Search {
                 kind,
                 filter,
@@ -134,14 +133,14 @@ impl ReadJob {
                 continuation,
                 ..
             } => {
-                let mut req = json!({"object_type": kind, "limit": limit, "select": select});
+                let mut request = json!({"object_type": kind, "limit": limit, "select": select});
                 if let Some(f) = filter {
-                    req["where"] = f.clone();
+                    request["where"] = f.clone();
                 }
                 if let Some(c) = continuation {
-                    req["continuation"] = c.clone();
+                    request["continuation"] = c.clone();
                 }
-                json!({"op": "search", "request": req})
+                store::ReadItem::Search { request }
             }
             ReadJob::Log {
                 action,
@@ -151,7 +150,7 @@ impl ReadJob {
                 limit,
                 continuation,
             } => {
-                let mut req = json!({
+                let mut request = json!({
                     "action_type": action,
                     "outcome": "applied",
                     "parameters": true,
@@ -161,9 +160,9 @@ impl ReadJob {
                     "limit": limit,
                 });
                 if let Some(c) = continuation {
-                    req["continuation"] = c.clone();
+                    request["continuation"] = c.clone();
                 }
-                json!({"op": "log", "request": req})
+                store::ReadItem::Log { request }
             }
         }
     }
@@ -181,13 +180,6 @@ struct CostReads {
     /// Slots: 0 = running runs, 1 = ended_at >= floor runs, 2 = units, 3 = merges.
     searches: [Vec<store::Found>; 4],
     merge_log: store::Logged,
-}
-
-/// Issue one `ont read` batch (`engine/specs/ont/read-sql.md` R48) through `store::answer_in`
-/// (0 retries, 5 s bound). Named `read_list` to match consolidation into `crates/ap/src/store.rs`
-/// alongside `lifecycle/intent-show-read`.
-fn read_list(s: &mut impl System, st: Option<&str>, body: &Value) -> Result<Value, Failure> {
-    store::answer_in(s, st, &["read"], body, (0, 5_000))
 }
 
 /// True when a whole-`ont read` failure should fall back to single `store.rs` calls:
@@ -304,9 +296,8 @@ fn execute_cost_reads(
         }
         let batch_len = jobs.len().min(READ_BATCH_MAX);
         let batch: Vec<ReadJob> = jobs.drain(..batch_len).collect();
-        let items: Vec<Value> = batch.iter().map(ReadJob::to_item).collect();
-        let body = json!({"domain": READ_DOMAIN, "reads": items});
-        let v: Value = match read_list(s, st, &body) {
+        let items: Vec<store::ReadItem<'_>> = batch.iter().map(ReadJob::to_item).collect();
+        let answers = match store::read_batch(s, st, READ_DOMAIN, &items, (0, 5_000)) {
             Err(f) if read_list_fallback(&f) => {
                 let halve = store::halves(&f, true);
                 if f.code == store::REFUSED && f.detail["code"] == "invalid_argument" {
@@ -335,16 +326,12 @@ fn execute_cost_reads(
                 }
                 continue;
             }
-            Err(f) => return Err(f),
+            Err(f) => return store::at(Err(f), batch[0].field()),
             Ok(v) => v,
         };
-        let answers = v["answers"]
-            .as_array()
-            .filter(|a| a.len() == batch.len())
-            .ok_or_else(|| error("store_answer_unreadable", "read"))?;
         let mut next_jobs = Vec::new();
-        for (job, entry) in batch.into_iter().zip(answers) {
-            let answer = &entry["answer"];
+        for (job, entry) in batch.into_iter().zip(&answers) {
+            let answer = &entry.answer;
             if answer["status"] == "refused" {
                 let code = answer["code"].as_str().unwrap_or_default();
                 if matches!(code, "read_list_timeout" | "store_busy") {
@@ -356,7 +343,7 @@ fn execute_cost_reads(
                 }
                 return Err(fail(store::REFUSED, job.field(), answer.clone()));
             }
-            if entry["exit"].as_u64() != Some(0) || answer["status"] != "ok" {
+            if entry.exit != 0 || answer["status"] != "ok" {
                 return Err(error("store_answer_unreadable", job.field()));
             }
             match job {

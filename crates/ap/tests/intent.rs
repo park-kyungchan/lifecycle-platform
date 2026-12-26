@@ -7,6 +7,7 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
+mod roles_file;
 use ap::{
     host::{Answer, Failure, Reply, System},
     intent::{execute, text_of},
@@ -163,8 +164,25 @@ impl F {
         );
     }
     /// Schema 24: a request routed to the subject `to` (`route_request`).
+    /// Clears `intent` to `{"kind": "missing"}` as `ontology/work.schema.json` does.
     fn route_subject(&mut self, request: &str, to: Value) {
-        self.modify(request, json!({"route": "subject", "subject": to}));
+        self.modify(
+            request,
+            json!({"route": "subject", "subject": to, "intent": {"kind": "missing"}}),
+        );
+    }
+    /// Sets a request aside (`set_request_aside`), clearing `intent` and `subject` to
+    /// `{"kind": "missing"}` as `ontology/work.schema.json` does.
+    fn set_aside(&mut self, request: &str, reason: &str) {
+        self.modify(
+            request,
+            json!({
+                "route": "aside",
+                "route_reason": reason,
+                "intent": {"kind": "missing"},
+                "subject": {"kind": "missing"},
+            }),
+        );
     }
     fn o(&self, key: &str) -> &Value {
         &self.objects[key]
@@ -530,7 +548,14 @@ impl F {
         let mine = o.as_object().unwrap().iter();
         let fields = mine.filter(|(k, _)| *k != "object_type");
         fields
-            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+            .map(|(k, v)| {
+                let fv = if *v == json!({"kind": "missing"}) {
+                    v.clone()
+                } else {
+                    json!({"kind": "value", "value": v})
+                };
+                (k.clone(), fv)
+            })
             .collect()
     }
     fn get(&mut self, body: &Value) -> Answer {
@@ -559,18 +584,25 @@ impl F {
             let field = c["eq"][0].as_str().or(c["in"][0].as_str());
             field.unwrap().to_owned()
         };
+        let eval_clause = |o: &Value, c: &Value| -> (Option<bool>, bool) {
+            let p = on(c);
+            let is_missing = o.get(&p) == Some(&json!({"kind": "missing"}));
+            if is_missing {
+                return (None, true);
+            }
+            let val = o.get(&p).unwrap_or(&Value::Null);
+            let matched = match c["in"][1].as_array() {
+                Some(any) => any.contains(val),
+                None => *val == c["eq"][1],
+            };
+            (Some(matched), false)
+        };
         // Match `engine/specs/ont/read-sql.md` R11: absent optional refs on an Ontology-owned type
-        // are null (not unknown) and stay qualified; only an explicit non-value `{"kind": "missing"}`
-        // stays unknown and makes the answer unqualified.
-        let has_explicit_missing = ["request", "finding"].contains(&kind)
-            && all.iter().any(|c| {
-                let p = on(c);
-                matches!(p.as_str(), "intent" | "subject")
-                    && self.objects.values().any(|o| {
-                        o["object_type"] == kind && o[p.as_str()] == json!({"kind": "missing"})
-                    })
-            });
-        let qualified = !(self.unqualified || has_explicit_missing);
+        // are null (not unknown) and stay qualified; an explicit non-value `{"kind": "missing"}`
+        // stays unknown, and sets `qualified: false` only when the filter's three-valued verdict
+        // for that object is not false.
+        let mut qualified = !self.unqualified;
+        let mut found = Vec::new();
         let select: Option<Vec<&str>> = body
             .get("select")
             .and_then(Value::as_array)
@@ -582,15 +614,31 @@ impl F {
             }
             fields
         };
-        let holds = |o: &Value, c: &Value| match c["in"][1].as_array() {
-            Some(any) => any.contains(&o[on(c)]),
-            None => o[on(c)] == c["eq"][1],
-        };
-        let matches = |o: &Value| o["object_type"] == kind && all.iter().all(|c| holds(o, c));
-        let found: Vec<_> = (self.objects.iter())
-            .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}))
-            .collect();
+        for (k, o) in &self.objects {
+            if o["object_type"] != kind {
+                continue;
+            }
+            let mut any_false = false;
+            let mut any_unknown = false;
+            let mut used_unresolved = false;
+            for c in all {
+                let (v, unres) = eval_clause(o, c);
+                if unres {
+                    used_unresolved = true;
+                }
+                match v {
+                    Some(false) => any_false = true,
+                    None => any_unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if !any_false && used_unresolved {
+                qualified = false;
+            }
+            if !any_false && !any_unknown {
+                found.push(json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}));
+            }
+        }
         let from: usize = body["continuation"]
             .as_str()
             .map_or(0, |c| c.parse().unwrap());
@@ -3750,6 +3798,13 @@ fn r18_show_request_filters_match_client_filter_for_older_schema_heads() {
     f.route_subject("q-stop", oid("unit", "widget-report"));
     // Simulate a v24+ head routed to this intent via `subject`.
     f.route_subject("q-free", oid("intent", "widget-report"));
+    // Simulate a request set aside (`intent` and `subject` both explicitly `{"kind": "missing"}`).
+    f.put(
+        "q-aside",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:21:30Z",
+            "status": "current", "route": "unrouted", "topic": "aside-topic", "words_verified": true}),
+    );
+    f.set_aside("q-aside", "answered directly");
 
     let v = show(&mut f);
     let reqs: Vec<&str> = v["requests"]
@@ -3760,10 +3815,22 @@ fn r18_show_request_filters_match_client_filter_for_older_schema_heads() {
         .collect();
     assert_eq!(reqs, ["q-start", "q-pre-v24", "q-name", "q-free"]);
 
-    // Explicit `{"kind": "missing"}` on optional `subject` stays unknown and refuses unqualified.
+    // Explicit `{"kind": "missing"}` on optional `subject` with `route: "aside"` gives verdict
+    // false for both request filters, so it stays qualified (no refusal).
+    f.put(
+        "q-subj-missing-aside",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:22:00Z",
+            "status": "current", "route": "aside", "subject": {"kind": "missing"},
+            "topic": "missing-subj-aside", "words_verified": true}),
+    );
+    let v2 = show(&mut f);
+    assert_eq!(v2["requests"], v["requests"]);
+
+    // Explicit `{"kind": "missing"}` on optional `subject` with `route: "subject"` and
+    // `status: "current"` has verdict unknown (not false) and stays unqualified.
     f.put(
         "q-subj-missing",
-        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:22:00Z",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T11:22:30Z",
             "status": "current", "route": "subject", "subject": {"kind": "missing"},
             "topic": "missing-subj", "words_verified": true}),
     );
@@ -4094,4 +4161,271 @@ fn r18_show_output_too_large_and_door_bound_fall_back_once() {
     .unwrap();
     assert_eq!(serde_json::to_vec(&v2_next).unwrap(), full_bytes);
     assert_eq!(s1.inner.names(), ["read"]);
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_read_list_timeout_search_halves_on_output_too_large() {
+    struct HalveOnBig {
+        inner: F,
+        limits: Vec<u64>,
+        fail_above: u64,
+    }
+    impl System for HalveOnBig {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("search") && i["object_type"] == "request" {
+                let limit = i["limit"].as_u64().unwrap();
+                self.limits.push(limit);
+                if limit > self.fail_above {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: json!({"cause": "output_too_large", "stream": "stdout", "ms": 1, "bound_ms": ms}),
+                    });
+                }
+            }
+            self.inner.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let mut f = led();
+    f.route("q-yes", "widget-report");
+    let full = show(&mut f);
+    let full_bytes = serde_json::to_vec(&full).unwrap();
+
+    f.search_page_cap = Some(1);
+    f.refuse_item = Some((
+        2,
+        2,
+        json!({"status": "refused", "code": "read_list_timeout"}),
+    ));
+    f.calls.clear();
+    let mut g = HalveOnBig {
+        inner: f,
+        limits: vec![],
+        fail_above: 500,
+    };
+    let got = execute(
+        &mut g,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&got).unwrap(), full_bytes);
+    assert_eq!(g.limits[0], 1000);
+    assert_eq!(g.limits[1], 500);
+    assert!(
+        g.limits.iter().skip(1).all(|&l| l == 500),
+        "continuation keeps the halved limit: {:?}",
+        g.limits
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_whole_list_refusal_names_single_call_field() {
+    let mut f = led();
+    f.refuse_read = Some(json!({"code": "not_granted"}));
+    let err_show = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
+    assert_eq!(
+        (err_show.code.as_str(), err_show.field.as_str()),
+        ("not_granted", "intent")
+    );
+
+    let intent_fields = f.o("widget-report").clone();
+    f.refuse_read = Some(json!({"code": "not_granted"}));
+    let err_shown =
+        ap::store::intent_shown(&mut f, None, "widget-report", intent_fields).unwrap_err();
+    assert_eq!(
+        (
+            ap::store::code(&err_shown).as_str(),
+            err_shown.field.as_str()
+        ),
+        ("not_granted", "criteria")
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+fn engine_r18_show_with_routed_other_subject_and_aside_request() {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    let ont = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
+    let dir = std::env::temp_dir().join(format!("ap-intent-r18-engine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = dir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let schema_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ontology/work.schema.json");
+    let schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let ont_call = |args: &[&str], now: Option<&str>, input: &str| -> Value {
+        let mut cmd = Command::new(&ont);
+        cmd.arg("--store").arg(&store);
+        if let Some(n) = now {
+            cmd.args(["--now", n]);
+        }
+        let mut child = cmd
+            .args(args)
+            .env_remove("ONT_ROLE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "ont {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let installed = ont_call(
+        &["schema", "install", schema_path.to_str().unwrap()],
+        None,
+        "",
+    );
+    assert_eq!(installed["status"], "ok", "{installed}");
+    roles_file::put(&store, &schema);
+
+    let now = "1794917400"; // 2026-11-17T12:10:00Z
+    let apply = |action: &str, rid: &str, parameters: Value| -> Value {
+        let body = json!({
+            "action_type": action,
+            "request_id": rid,
+            "agent": "r18-test",
+            "role": "lead",
+            "parameters": parameters,
+        });
+        let v = ont_call(
+            &["action", "apply", "--client", "ap"],
+            Some(now),
+            &body.to_string(),
+        );
+        assert_eq!(v["result"]["outcome"], "applied", "{v}");
+        v
+    };
+    let created = |v: &Value, kind: &str| -> Value {
+        v["result"]["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"]["object_type"] == kind && e["change"] == "initial")
+            .unwrap()["id"]
+            .clone()
+    };
+
+    let q1 = created(
+        &apply(
+            "record_request",
+            "r18-req-intent",
+            json!({"words": "Build widget report", "words_verified": true, "reading": "build widget",
+                "kind": "order", "topic": "widget", "said_at": "2026-11-17T12:00:00Z"}),
+        ),
+        "request",
+    );
+    apply(
+        "draft_intent",
+        "r18-draft-widget",
+        json!({"intent": oid("intent", "widget-report"), "outcome": "Widget report works",
+            "first_user": "Lead", "origin": q1}),
+    );
+    let q2 = created(
+        &apply(
+            "record_request",
+            "r18-req-other",
+            json!({"words": "Build other thing", "words_verified": true, "reading": "build other",
+                "kind": "order", "topic": "other", "said_at": "2026-11-17T12:01:00Z"}),
+        ),
+        "request",
+    );
+    apply(
+        "draft_intent",
+        "r18-draft-other",
+        json!({"intent": oid("intent", "other-intent"), "outcome": "Other works",
+            "first_user": "Lead", "origin": q2}),
+    );
+    let q3 = created(
+        &apply(
+            "record_request",
+            "r18-req-routed-other",
+            json!({"words": "For other subject", "words_verified": true, "reading": "other subject",
+                "kind": "order", "topic": "other", "said_at": "2026-11-17T12:02:00Z"}),
+        ),
+        "request",
+    );
+    apply(
+        "route_request",
+        "r18-route-other",
+        json!({"request": q3, "subject": oid("intent", "other-intent")}),
+    );
+    let q4 = created(
+        &apply(
+            "record_request",
+            "r18-req-aside",
+            json!({"words": "Just a remark", "words_verified": true, "reading": "remark",
+                "kind": "order", "topic": "misc", "said_at": "2026-11-17T12:03:00Z"}),
+        ),
+        "request",
+    );
+    apply(
+        "set_request_aside",
+        "r18-set-aside",
+        json!({"request": q4, "reason": "noted"}),
+    );
+
+    let path = format!(
+        "{}:{}",
+        ont.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["intent", "--store", store.to_str().unwrap()])
+        .env("PATH", &path)
+        .env_remove("AP_DOOR_SERVICE")
+        .env_remove("ONT_ROLE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"op":"show","intent":"widget-report"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "ap intent show failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let want = concat!(
+        r#"{"amended_at":"2026-11-17T12:10:00Z","confirmed":"no","criteria":[],"first_user":"Lead","intent":"widget-report","origin":{"namespace":{"account":"root","instance":"vps://palantirkc"},"native_key":"act-rq-e850457a3ba9eaac193bce53ca550e79","object_type":"request"},"outcome":"Widget report works","requests":[{"kind":"order","request":"act-rq-e850457a3ba9eaac193bce53ca550e79","said_at":"2026-11-17T12:00:00Z","topic":"widget","words_verified":true}],"status":"draft"}"#,
+        "\n"
+    );
+    assert_eq!(out.stdout, want.as_bytes());
 }
