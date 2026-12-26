@@ -118,7 +118,6 @@ enum CauseLevel {
     Launch,
     Model,
     Patch,
-    Ours,
 }
 impl CauseLevel {
     const fn word(self) -> &'static str {
@@ -129,7 +128,6 @@ impl CauseLevel {
             Self::Launch => "launch",
             Self::Model => "model",
             Self::Patch => "patch",
-            Self::Ours => "ours",
         }
     }
 }
@@ -219,8 +217,6 @@ enum CauseCode {
     PcPatchWaiting,
     FrontEndNotYours,
     FrontEndUnread,
-    // ours
-    DriverGone,
 }
 impl CauseCode {
     const fn word(self) -> &'static str {
@@ -302,7 +298,6 @@ impl CauseCode {
             Self::PcPatchWaiting => "pc_patch_waiting",
             Self::FrontEndNotYours => "front_end_not_yours",
             Self::FrontEndUnread => "front_end_unread",
-            Self::DriverGone => "driver_gone",
         }
     }
     const fn level(self) -> CauseLevel {
@@ -384,7 +379,6 @@ impl CauseCode {
             | Self::PcPatchWaiting
             | Self::FrontEndNotYours
             | Self::FrontEndUnread => CauseLevel::Patch,
-            Self::DriverGone => CauseLevel::Ours,
         }
     }
     fn to_value(self) -> Value {
@@ -3307,7 +3301,7 @@ pub(crate) fn glob(pattern: &str, line: &str) -> bool {
 /// The temporary name is unique per write and created exclusively, so it is never a file of
 /// another run (whose `out` may be any name).
 pub(crate) fn write(path: &str, bytes: &[u8]) -> Result<(), Failure> {
-    write_with(path, bytes, None, false)
+    write_with(path, bytes, None)
 }
 #[cfg(test)]
 type RecordHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
@@ -3344,87 +3338,9 @@ fn record_sync_dir(path: &Path) -> std::io::Result<()> {
 fn record_sync_dir(path: &Path) -> std::io::Result<()> {
     sync_parent(path)
 }
-/// Snapshot of a regular file's timestamps, size and inode for dead-record checks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    pub(crate) mtime_sec: i64,
-    pub(crate) mtime_nsec: i64,
-    pub(crate) size: u64,
-    pub(crate) ino: u64,
-}
-impl FileStamp {
-    pub(crate) fn from_meta(m: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            size: m.len(),
-            ino: m.ino(),
-        }
-    }
-    fn same_time_and_size(self, other: Self) -> bool {
-        self.mtime_sec == other.mtime_sec
-            && self.mtime_nsec == other.mtime_nsec
-            && self.size == other.size
-    }
-    fn mtime(self) -> SystemTime {
-        let nsec = self.mtime_nsec.clamp(0, 999_999_999) as u32;
-        if self.mtime_sec >= 0 {
-            UNIX_EPOCH + Duration::new(self.mtime_sec as u64, nsec)
-        } else {
-            let secs = self.mtime_sec.unsigned_abs();
-            if nsec == 0 {
-                UNIX_EPOCH - Duration::from_secs(secs)
-            } else {
-                UNIX_EPOCH - Duration::new(secs - 1, 1_000_000_000 - nsec)
-            }
-        }
-    }
-}
-/// Outcome error when closing a dead `"running"` record file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CloseFileErr {
-    /// The file changed or is no longer dead; leave it untouched and do not record a failure.
-    Skipped,
-    /// The parent directory cannot be written (permission denied or read-only filesystem).
-    DirUnwritable,
-    /// Any other I/O or serialization failure.
-    Io,
-}
-fn is_dir_unwritable(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-    )
-}
-/// `write` with the mode every temporary name is created with (the default options' when none),
-/// optionally preserving the existing file's uid/gid across the atomic rename.
-fn write_with(
-    path: &str,
-    bytes: &[u8],
-    mode: Option<u32>,
-    keep_owner: bool,
-) -> Result<(), Failure> {
-    write_with_checked(path, bytes, mode, keep_owner, None).map_err(|_| error("io_error", "out"))
-}
-/// Like `write_with`, optionally re-checking `path` (mtime in nanoseconds, size, inode) directly
-/// before the atomic rename and classifying unwritable directories.
-fn write_with_checked(
-    path: &str,
-    bytes: &[u8],
-    mode: Option<u32>,
-    keep_owner: bool,
-    before_rename: Option<FileStamp>,
-) -> Result<(), CloseFileErr> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let existing_owner = if keep_owner {
-        std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .map(|m| (m.uid(), m.gid()))
-    } else {
-        None
-    };
+/// `write` with the mode every temporary name is created with (the default options' when none).
+fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -3437,45 +3353,21 @@ fn write_with_checked(
         }
         match options.open(&tmp) {
             Ok(mut f) => {
-                let done = (|| -> Result<(), CloseFileErr> {
-                    if let Some((uid, gid)) = existing_owner
-                        && let Ok(tm) = f.metadata()
-                        && (tm.uid() != uid || tm.gid() != gid)
-                    {
-                        std::os::unix::fs::fchown(&f, Some(uid), Some(gid))
-                            .map_err(|_| CloseFileErr::Io)?;
-                    }
-                    f.write_all(bytes).map_err(|_| CloseFileErr::Io)?;
-                    record_sync_file(Path::new(&tmp), &f).map_err(|_| CloseFileErr::Io)?;
-                    if let Some(expected) = before_rename {
-                        let unchanged = std::fs::symlink_metadata(path)
-                            .ok()
-                            .filter(|m| m.file_type().is_file())
-                            .is_some_and(|m| FileStamp::from_meta(&m) == expected);
-                        if !unchanged {
-                            return Err(CloseFileErr::Skipped);
-                        }
-                    }
-                    std::fs::rename(&tmp, path).map_err(|e| {
-                        if is_dir_unwritable(&e) {
-                            CloseFileErr::DirUnwritable
-                        } else {
-                            CloseFileErr::Io
-                        }
-                    })
-                })();
-                if let Err(err) = done {
+                let done = f
+                    .write_all(bytes)
+                    .and_then(|()| record_sync_file(Path::new(&tmp), &f));
+                let done = done.and_then(|()| std::fs::rename(&tmp, path));
+                if done.is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(err);
+                    return Err(error("io_error", "out"));
                 }
-                return record_sync_dir(Path::new(path)).map_err(|_| CloseFileErr::Io);
+                return record_sync_dir(Path::new(path)).map_err(|_| error("io_error", "out"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) if is_dir_unwritable(&e) => return Err(CloseFileErr::DirUnwritable),
             Err(_) => break,
         }
     }
-    Err(CloseFileErr::Io)
+    Err(error("io_error", "out"))
 }
 /// The mode of the record, the stream and the error file: readable by their owner alone, asked
 /// for at the creation (`specs/ap/run.md` R11).
@@ -3976,7 +3868,7 @@ fn late_patch(
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
-    write_with(&record_path(out), &bytes, Some(OWNER_ONLY), true)
+    write_with(&record_path(out), &bytes, Some(OWNER_ONLY))
 }
 /// After an effect: the record through the rename, else written in place. False when neither
 /// write succeeded.
@@ -5466,7 +5358,6 @@ fn attempt(
         "policy": policy_member(q),
         "run_object": object.member(),
         "lineage": object.lineage_member(),
-        "driver": current_driver(s),
     });
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
@@ -7453,7 +7344,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
                 "lineage": object.lineage_member(),
-                "driver": current_driver(s),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
@@ -7754,7 +7644,7 @@ const CLOSING: [&str; 2] = ["close", "store"];
 /// The youngest record of a stage that an orphan's close takes, and the pause between its two
 /// readings: a stage's record is younger, or changes, while its stage lives (R14).
 const SETTLED: Duration = Duration::from_secs(60);
-pub(crate) const SECOND_READING: Duration = Duration::from_secs(10);
+const SECOND_READING: Duration = Duration::from_secs(10);
 /// `ap run` with the member `close`: a `run` object left `running` by a stage whose process is gone
 /// closed with its record's state (R14). A store call that fails ends the call with exit 3.
 pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
@@ -7814,19 +7704,6 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     if settled(s, record, scope)? != first {
         return Err(still("the record changed").into());
     }
-    let role = run["role"].as_str().unwrap_or_default();
-    close_run_object(s, store.as_deref(), key, role, record, &rec).map_err(failed)?;
-    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
-}
-/// Close a `run` object from its record using R14's exact request id and parameters.
-pub(crate) fn close_run_object(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    role: &str,
-    record: &str,
-    rec: &Value,
-) -> Result<store::Applied, Failure> {
     let state = match rec["state"].as_str() {
         Some("running") => "killed",
         other => other.unwrap_or("failed"),
@@ -7838,253 +7715,15 @@ pub(crate) fn close_run_object(
     {
         p["session"] = json!(t);
     }
-    if let Some(d) = duration_seconds(rec, Some(s.wall())) {
+    if let Some(d) = duration_seconds(&rec, Some(s.wall())) {
         p["duration_seconds"] = json!(d);
     }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
     // The stage's own request id: the close its `ap run` would have applied (`specs/ap/run-object.md` R14).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
-    store::close_run(s, store, (&rid, role, &p))
-}
-/// Parse field 22 (`starttime` in clock ticks) of a Linux `/proc/<pid>/stat` line.
-pub(crate) fn parse_proc_stat_start_ticks(text: &str) -> Option<u64> {
-    // Field 2 is `(comm)`, which may hold spaces and parentheses; take everything after the last `)`.
-    let after_comm = text.rsplit_once(')')?.1;
-    // After `)`, field 3 is index 0, so field 22 is index 19.
-    after_comm.split_ascii_whitespace().nth(19)?.parse().ok()
-}
-/// The driver identity recorded when `ap run` creates a run record (`specs/ap/run.md` R25).
-pub(crate) fn current_driver(s: &impl System) -> Value {
-    let pid = std::process::id();
-    let start_ticks = s.proc_start_ticks(u64::from(pid)).ok().flatten();
-    let boot_id = s.boot_id();
-    let machine_id = s.machine_id();
-    let pid_ns = s.pid_ns();
-    json!({
-        "pid": pid,
-        "start_ticks": start_ticks,
-        "boot_id": boot_id,
-        "machine_id": machine_id,
-        "pid_ns": pid_ns,
-    })
-}
-/// Cause recorded when a dead `"running"` record is closed (`specs/ap/run.md` R25, R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeadCause {
-    DriverGone,
-    PcPatchWaiting,
-}
-impl DeadCause {
-    pub(crate) fn to_value(self) -> Value {
-        match self {
-            Self::DriverGone => CauseCode::DriverGone.to_value(),
-            Self::PcPatchWaiting => CauseCode::PcPatchWaiting.to_value(),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DriverState {
-    Gone,
-    Alive,
-    Unknown { has_driver: bool },
-}
-const DEAD_OLD_AGE: Duration = Duration::from_secs(86_400);
-fn driver_state(s: &impl System, rec: &Value) -> DriverState {
-    let Some(driver) = rec.get("driver").filter(|v| !v.is_null()) else {
-        return DriverState::Unknown { has_driver: false };
-    };
-    let Some(_) = driver.as_object() else {
-        return DriverState::Unknown { has_driver: true };
-    };
-    let (Some(d_machine), Some(d_pid_ns)) = (
-        driver["machine_id"].as_str().filter(|m| !m.is_empty()),
-        driver["pid_ns"].as_str().filter(|p| !p.is_empty()),
-    ) else {
-        return DriverState::Unknown { has_driver: true };
-    };
-    let (Some(cur_machine), Some(cur_pid_ns)) = (s.machine_id(), s.pid_ns()) else {
-        return DriverState::Unknown { has_driver: true };
-    };
-    if d_machine != cur_machine || d_pid_ns != cur_pid_ns {
-        return DriverState::Unknown { has_driver: true };
-    }
-    let (Some(d_pid), Some(d_ticks), Some(d_boot)) = (
-        driver["pid"].as_u64(),
-        driver["start_ticks"].as_u64(),
-        driver["boot_id"].as_str().filter(|b| !b.is_empty()),
-    ) else {
-        return DriverState::Unknown { has_driver: true };
-    };
-    let Some(cur_boot) = s.boot_id() else {
-        return DriverState::Unknown { has_driver: true };
-    };
-    if d_boot != cur_boot {
-        return DriverState::Gone;
-    }
-    match s.proc_start_ticks(d_pid) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DriverState::Gone,
-        Ok(Some(cur_ticks)) if cur_ticks != d_ticks => DriverState::Gone,
-        Ok(Some(_)) => DriverState::Alive,
-        Ok(None) | Err(_) => DriverState::Unknown { has_driver: true },
-    }
-}
-fn unapplied_pc_patch(s: &impl System, record_path: &str, rec: &Value, unit: &str) -> bool {
-    if rec["host"].as_str() != Some("pc") {
-        return false;
-    }
-    let out = record_path.strip_suffix(".run.json").unwrap_or(record_path);
-    let patch_path = format!("{out}.patch");
-    let applied = rec["patch"].is_object() && rec["patch"]["applied"].as_bool().unwrap_or(true);
-    if !applied
-        && !matches!(
-            std::fs::symlink_metadata(&patch_path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        )
-    {
-        return true;
-    }
-    pc::debt_owed_for_unit(s, unit)
-}
-/// Latest modification time among `<out>.run.json`, `<out>.stream.jsonl`, and `<out>.err`.
-fn latest_run_mtime(record_path: &str) -> Option<SystemTime> {
-    let out = record_path.strip_suffix(".run.json").unwrap_or(record_path);
-    let paths = [
-        record_path.to_owned(),
-        format!("{out}.stream.jsonl"),
-        format!("{out}.err"),
-    ];
-    paths
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
-        .max()
-}
-/// A candidate dead `"running"` record from phase (a), waiting for the single shared pause (b).
-pub(crate) struct DeadCandidate {
-    pub(crate) path: String,
-    pub(crate) unit: String,
-    driver: Option<Value>,
-    driver_state: DriverState,
-    first_stamp: FileStamp,
-    needs_day_for_driver: bool,
-}
-/// Phase (a) of the dead-record check (`specs/ap/run.md` R25): decide from the first reading
-/// whether `rec` (read with `first_stamp`) is a candidate to wait through the shared 10 s pause.
-/// Never signals, stops or starts anything.
-pub(crate) fn dead_candidate(
-    s: &mut impl System,
-    record_path: &str,
-    rec: &Value,
-    first_stamp: FileStamp,
-) -> Option<DeadCandidate> {
-    if rec["state"].as_str() != Some("running") {
-        return None;
-    }
-    let scope = rec["unit"].as_str().filter(|n| scope_name(n))?;
-    let age = s
-        .wall()
-        .duration_since(first_stamp.mtime())
-        .unwrap_or_default();
-    if age < SETTLED {
-        return None;
-    }
-    let dstate = driver_state(s, rec);
-    let needs_day_for_driver = match dstate {
-        DriverState::Gone => false,
-        DriverState::Alive => return None,
-        DriverState::Unknown { has_driver: true } => return None,
-        DriverState::Unknown { has_driver: false } => true,
-    };
-    if needs_day_for_driver && age < DEAD_OLD_AGE {
-        return None;
-    }
-    if unapplied_pc_patch(s, record_path, rec, scope) && age < DEAD_OLD_AGE {
-        return None;
-    }
-    if !ended(s, scope) {
-        return None;
-    }
-    Some(DeadCandidate {
-        path: record_path.to_owned(),
-        unit: scope.to_owned(),
-        driver: rec.get("driver").cloned(),
-        driver_state: dstate,
-        first_stamp,
-        needs_day_for_driver,
-    })
-}
-/// Phases (c)–(e) of the dead-record check (`specs/ap/run.md` R25): re-read the file, verify it is
-/// still the same dead `"running"` record, build the closed record from that second reading, and
-/// stat the file once more (mtime in nanoseconds, size, inode) directly before the atomic rename.
-pub(crate) fn close_dead_candidate(
-    s: &mut impl System,
-    cand: &DeadCandidate,
-) -> Result<Value, CloseFileErr> {
-    let meta_l = std::fs::symlink_metadata(&cand.path).map_err(|_| CloseFileErr::Skipped)?;
-    if !meta_l.file_type().is_file() {
-        return Err(CloseFileErr::Skipped);
-    }
-    let mut file = std::fs::File::open(&cand.path).map_err(|_| CloseFileErr::Skipped)?;
-    let meta_c = file.metadata().map_err(|_| CloseFileErr::Skipped)?;
-    if !meta_c.file_type().is_file() {
-        return Err(CloseFileErr::Skipped);
-    }
-    let stamp_l = FileStamp::from_meta(&meta_l);
-    let stamp_c = FileStamp::from_meta(&meta_c);
-    if stamp_l != stamp_c || !stamp_c.same_time_and_size(cand.first_stamp) {
-        return Err(CloseFileErr::Skipped);
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|_| CloseFileErr::Skipped)?;
-    let rec2: Value = serde_json::from_slice(&bytes).map_err(|_| CloseFileErr::Skipped)?;
-    if !rec2.is_object() {
-        return Err(CloseFileErr::Skipped);
-    }
-    if rec2["state"].as_str() != Some("running")
-        || rec2["unit"].as_str() != Some(cand.unit.as_str())
-        || rec2.get("driver") != cand.driver.as_ref()
-    {
-        return Err(CloseFileErr::Skipped);
-    }
-    if driver_state(s, &rec2) != cand.driver_state || !ended(s, &cand.unit) {
-        return Err(CloseFileErr::Skipped);
-    }
-    let age = s.wall().duration_since(stamp_c.mtime()).unwrap_or_default();
-    let owed = unapplied_pc_patch(s, &cand.path, &rec2, &cand.unit);
-    if age < SETTLED || ((cand.needs_day_for_driver || owed) && age < DEAD_OLD_AGE) {
-        return Err(CloseFileErr::Skipped);
-    }
-    let cause = if owed {
-        DeadCause::PcPatchWaiting
-    } else {
-        DeadCause::DriverGone
-    };
-    let end_time = latest_run_mtime(&cand.path).ok_or(CloseFileErr::Io)?;
-    let end_stamp = stamp(end_time);
-    let cause_val = cause.to_value();
-    let mut updated = rec2;
-    updated["state"] = json!("killed");
-    updated["end"] = json!(end_stamp);
-    updated["cause"] = cause_val.clone();
-    if let Some(last_attempt) = updated["attempts"]
-        .as_array_mut()
-        .and_then(|a| a.last_mut())
-        && last_attempt["state"].as_str() == Some("running")
-    {
-        last_attempt["state"] = json!("killed");
-        last_attempt["end"] = json!(end_stamp);
-        last_attempt["cause"] = cause_val;
-    }
-    let mut out_bytes = serde_json::to_vec_pretty(&updated).map_err(|_| CloseFileErr::Io)?;
-    out_bytes.push(b'\n');
-    write_with_checked(
-        &cand.path,
-        &out_bytes,
-        Some(OWNER_ONLY),
-        true,
-        Some(stamp_c),
-    )?;
-    Ok(updated)
+    let role = run["role"].as_str().unwrap_or_default();
+    store::close_run(s, store.as_deref(), (&rid, role, &p)).map_err(failed)?;
+    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
 }
 /// One reading of an orphan: the record's modification time and size, when the scope reads ended.
 fn settled(s: &mut impl System, record: &str, scope: &str) -> Result<(SystemTime, u64), Failure> {
@@ -10090,7 +9729,7 @@ mod tests {
                 }
             }));
         });
-        assert!(write_with(&rec, b"{}\n", Some(0o600), false).is_err());
+        assert!(write_with(&rec, b"{}\n", Some(0o600)).is_err());
         assert!(!persist(&out_str, &serde_json::json!({"ok": true})));
         assert_eq!(*dir_syncs.borrow(), 3);
 
@@ -10616,68 +10255,5 @@ mod tests {
         ] {
             assert!(!valid_branch_name(bad), "expected invalid: {bad:?}");
         }
-    }
-    #[test]
-    fn parse_proc_stat_handles_comm_with_spaces_and_parens() {
-        let mut fields = vec!["0"; 25];
-        fields[0] = "S"; // field 3
-        fields[19] = "987654"; // field 22
-        let line = format!("1234 (ap run (test) 1) {}\n", fields.join(" "));
-        assert_eq!(super::parse_proc_stat_start_ticks(&line), Some(987_654));
-        assert_eq!(super::parse_proc_stat_start_ticks("1234 (no close"), None);
-        assert_eq!(super::parse_proc_stat_start_ticks("1234 (x) S 1 2"), None);
-        assert_eq!(
-            super::parse_proc_stat_start_ticks(&format!(
-                "1234 (x) {}",
-                (0..20)
-                    .map(|i| if i == 19 { "notnum" } else { "0" })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )),
-            None
-        );
-    }
-    #[test]
-    fn write_with_checked_skips_when_file_changes_before_rename() {
-        use super::{CloseFileErr, FileStamp, RECORD_HOOK, write_with_checked};
-        let dir = std::env::temp_dir().join(format!(
-            "ap-dead-stat-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("rec.run.json");
-        let original = b"{\"state\":\"running\"}\n";
-        std::fs::write(&target, original).unwrap();
-        let expected = FileStamp::from_meta(&std::fs::symlink_metadata(&target).unwrap());
-        let target_s = target.to_str().unwrap().to_owned();
-        let target_hook = target.clone();
-        RECORD_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move |kind, _| {
-                if kind == "sync_file" {
-                    // Replace inode and content right before rename.
-                    let alt = target_hook.with_file_name("alt");
-                    std::fs::write(&alt, b"{\"state\":\"ok\"}\n").unwrap();
-                    std::fs::rename(&alt, &target_hook).unwrap();
-                }
-                Ok(())
-            }));
-        });
-        let res = write_with_checked(
-            &target_s,
-            b"{\"state\":\"killed\"}\n",
-            Some(0o600),
-            true,
-            Some(expected),
-        );
-        RECORD_HOOK.with(|h| {
-            *h.borrow_mut() = None;
-        });
-        assert_eq!(res, Err(CloseFileErr::Skipped));
-        assert_eq!(std::fs::read(&target).unwrap(), b"{\"state\":\"ok\"}\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1706,39 +1706,8 @@ pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
     owed_dir(s).join(format!("{nonce}.patch"))
 }
 /// The directory of those files, beside the egress log.
-pub(super) fn owed_dir(s: &impl System) -> PathBuf {
+fn owed_dir(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
-}
-/// True when a debt file in `pc-patches` names `unit`, or when the debt directory (or a debt file
-/// inside it) cannot be read (`specs/ap/run.md` R25, R88 (d)). A missing directory holds no debts.
-pub(super) fn debt_owed_for_unit(s: &impl System, unit: &str) -> bool {
-    let dir = owed_dir(s);
-    let entries = match fs::read_dir(&dir) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return true;
-        };
-        let path = entry.path();
-        if path.extension().is_none_or(|x| x != "json") {
-            continue;
-        }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return true,
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            return true;
-        };
-        if val["unit"].as_str() == Some(unit) {
-            return true;
-        }
-    }
-    false
 }
 /// Creates, locks, writes and syncs one debt file and its directory; removes the file it created
 /// if any step fails.

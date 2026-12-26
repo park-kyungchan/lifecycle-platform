@@ -31,5 +31,5 @@ The role is a claim, not a proof: an account's settings file or an MCP server's 
 
 ## Not included
 
-- No background orphan sweep other than `ap measure sessions` closing dead `running` records and their open `run` objects (only when the object's `record` property names that file, as R14 checks) by R14's close code (`specs/ap/run.md` R25, `specs/ap/measure.md` R8), no indicator read from the objects, no change to the schema.
+- No background orphan sweep, no indicator read from the objects, no change to the schema.
 - No check that `intent` and `store` belong together: the store answers.

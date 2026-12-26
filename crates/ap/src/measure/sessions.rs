@@ -332,9 +332,6 @@ fn session_files(accounts: &[PathBuf], include_academy: bool) -> Walked {
     w
 }
 
-/// Cap on dead `"running"` records (and object close retries) handled in one pass.
-const MAX_DEAD_CLOSES: usize = 50;
-
 struct Stage {
     path: String,
     runtime: String,
@@ -351,9 +348,6 @@ struct Stage {
     nullable_tokens: NullableTokens,
     has_tokens: bool,
     from_store: bool,
-    run_object_key: Option<String>,
-    raw: Option<Value>,
-    first_stamp: Option<crate::run::FileStamp>,
 }
 fn stage_walk(
     dir: &Path,
@@ -429,116 +423,61 @@ fn read_stages(
     records.sort();
     let mut stages = vec![];
     for (f, from_store) in records {
-        let Ok(meta_l) = std::fs::symlink_metadata(&f) else {
+        let Ok(bytes) = std::fs::read(&f) else {
             continue;
         };
-        if !meta_l.file_type().is_file() {
-            continue;
-        }
-        let Ok(mut file) = std::fs::File::open(&f) else {
+        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
+        else {
             continue;
         };
-        let Ok(meta) = file.metadata() else {
-            continue;
+        let text = |k: &str, default: &str| match o.get(k) {
+            Some(Value::String(v)) if !v.is_empty() => v.clone(),
+            _ => default.to_owned(),
         };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let stamp_l = crate::run::FileStamp::from_meta(&meta_l);
-        let stamp_open = crate::run::FileStamp::from_meta(&meta);
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
-            continue;
-        }
-        let stamp_after = file
-            .metadata()
-            .ok()
-            .map(|m| crate::run::FileStamp::from_meta(&m));
-        let stable = stamp_l == stamp_open && stamp_after == Some(stamp_open);
-        if let Some(stage) = stage_from_bytes(&f, from_store, stamp_open, stable, &bytes) {
-            stages.push(stage);
-        }
+        let account = o
+            .get("account")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let tok_obj = o.get("tokens").and_then(Value::as_object);
+        let tok_of = |k: &str| tok_obj.and_then(|t| t.get(k)).and_then(Value::as_u64);
+        let (ti, to, tcr, tcc) = (
+            tok_of("input"),
+            tok_of("output"),
+            tok_of("cache_read"),
+            tok_of("cache_creation"),
+        );
+        let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
+        let nullable_tokens: NullableTokens = [ti, to, tcr, tcc];
+        let tokens = [
+            ti.unwrap_or(0),
+            to.unwrap_or(0),
+            tcr.unwrap_or(0),
+            tcc.unwrap_or(0),
+            0,
+        ];
+        stages.push(Stage {
+            path: f.to_string_lossy().into_owned(),
+            runtime: text("runtime", RUNTIME),
+            model: text("model", "unknown"),
+            session: text("session", ""),
+            role: text("role", "unknown"),
+            account,
+            cwd: text("cwd", ""),
+            start: text("start", ""),
+            end: text("end", ""),
+            state: text("state", ""),
+            turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
+            tokens,
+            nullable_tokens,
+            has_tokens,
+            from_store,
+        });
     }
     stages
-}
-fn stage_from_bytes(
-    f: &Path,
-    from_store: bool,
-    stamp_open: crate::run::FileStamp,
-    stable: bool,
-    bytes: &[u8],
-) -> Option<Stage> {
-    let Value::Object(o) = serde_json::from_str::<Value>(&String::from_utf8_lossy(bytes)).ok()?
-    else {
-        return None;
-    };
-    let text = |k: &str, default: &str| match o.get(k) {
-        Some(Value::String(v)) if !v.is_empty() => v.clone(),
-        _ => default.to_owned(),
-    };
-    let account = o
-        .get("account")
-        .and_then(Value::as_str)
-        .filter(|a| !a.is_empty())
-        .and_then(|a| Path::new(a).file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let tok_obj = o.get("tokens").and_then(Value::as_object);
-    let tok_of = |k: &str| tok_obj.and_then(|t| t.get(k)).and_then(Value::as_u64);
-    let (ti, to, tcr, tcc) = (
-        tok_of("input"),
-        tok_of("output"),
-        tok_of("cache_read"),
-        tok_of("cache_creation"),
-    );
-    let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
-    let nullable_tokens: NullableTokens = [ti, to, tcr, tcc];
-    let tokens = [
-        ti.unwrap_or(0),
-        to.unwrap_or(0),
-        tcr.unwrap_or(0),
-        tcc.unwrap_or(0),
-        0,
-    ];
-    let state = text("state", "");
-    let run_object_key = o
-        .get("run_object")
-        .and_then(|ro| ro.get("key"))
-        .and_then(Value::as_str)
-        .filter(|k| !k.is_empty())
-        .map(str::to_owned);
-    let dead_closed = state == "killed"
-        && o.get("cause")
-            .and_then(|c| c.get("code"))
-            .and_then(Value::as_str)
-            .is_some_and(|c| c == "driver_gone" || c == "pc_patch_waiting");
-    let raw = if (state == "running" && stable) || dead_closed {
-        Some(Value::Object(o.clone()))
-    } else {
-        None
-    };
-    let first_stamp = (state == "running" && stable).then_some(stamp_open);
-    Some(Stage {
-        path: f.to_string_lossy().into_owned(),
-        runtime: text("runtime", RUNTIME),
-        model: text("model", "unknown"),
-        session: text("session", ""),
-        role: text("role", "unknown"),
-        account,
-        cwd: text("cwd", ""),
-        start: text("start", ""),
-        end: text("end", ""),
-        state,
-        turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
-        tokens,
-        nullable_tokens,
-        has_tokens,
-        from_store,
-        run_object_key,
-        raw,
-        first_stamp,
-    })
 }
 
 // The session records (R4, R7).
@@ -2982,159 +2921,6 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
     }
 }
 
-/// Close dead `"running"` stage records and their open `run` objects (via R14's close code), and
-/// retry closing still-`running` run objects for records previously closed by this rule.
-/// Order (`specs/ap/run.md` R25): (a) take up to 50 dead candidates from the first reading;
-/// (b) one 10 s pause for all candidates together; (c)–(e) re-read each candidate, build the
-/// closed record from the second reading, and re-stat directly before the rename.
-/// Never touches a record whose state is not `"running"`; never stops the pass on one failure.
-fn close_dead_records(
-    s: &mut impl System,
-    store: Option<&str>,
-    stages: &mut [Stage],
-    found: &mut [(String, Value)],
-    failed: &mut BTreeMap<String, u64>,
-    changed: &mut BTreeSet<String>,
-) -> (u64, u64) {
-    let mut found_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut found_by_record: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, (k, v)) in found.iter().enumerate() {
-        found_idx.insert(k.clone(), i);
-        if v["status"] == "running"
-            && let Some(rec) = v["record"].as_str().filter(|r| !r.is_empty())
-        {
-            found_by_record.entry(rec.to_owned()).or_insert(i);
-        }
-    }
-    let matching_running_run =
-        |found: &[(String, Value)], ro_key: Option<&str>, record_path: &str| -> Option<usize> {
-            let idx = match ro_key {
-                Some(key) => found_idx.get(key).copied(),
-                None => found_by_record.get(record_path).copied(),
-            }?;
-            (found[idx].1["status"] == "running"
-                && found[idx].1["record"].as_str() == Some(record_path))
-            .then_some(idx)
-        };
-    let mut closed: u64 = 0;
-    let mut left: u64 = 0;
-    let mut candidates: Vec<(usize, crate::run::DeadCandidate)> = Vec::new();
-    let mut retries: Vec<(usize, Value)> = Vec::new();
-
-    // (a) From the first reading, collect up to MAX_DEAD_CLOSES dead `"running"` candidates.
-    for (stage_idx, stage) in stages.iter_mut().enumerate() {
-        if stage.state == "running" {
-            if candidates.len() >= MAX_DEAD_CLOSES {
-                left += 1;
-                stage.raw = None;
-                continue;
-            }
-            let (Some(rec), Some(first_stamp)) = (stage.raw.take(), stage.first_stamp) else {
-                left += 1;
-                continue;
-            };
-            match crate::run::dead_candidate(s, &stage.path, &rec, first_stamp) {
-                Some(cand) => candidates.push((stage_idx, cand)),
-                None => left += 1,
-            }
-        } else if let Some(rec) = stage.raw.take()
-            && matching_running_run(found, stage.run_object_key.as_deref(), &stage.path).is_some()
-        {
-            retries.push((stage_idx, rec));
-        }
-    }
-
-    // (b) One pause of 10 s for all candidates together.
-    if !candidates.is_empty() {
-        s.pause(crate::run::SECOND_READING);
-    }
-
-    let tried = candidates.len();
-    let mut unwritable_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-
-    // (c)–(e) Re-read, build from the second reading, re-stat before rename, and close run object.
-    for (stage_idx, cand) in candidates {
-        let parent = Path::new(&cand.path).parent().map(Path::to_path_buf);
-        if parent.as_ref().is_some_and(|p| unwritable_dirs.contains(p)) {
-            left += 1;
-            continue;
-        }
-        let updated = match crate::run::close_dead_candidate(s, &cand) {
-            Ok(u) => u,
-            Err(crate::run::CloseFileErr::Skipped) => {
-                left += 1;
-                continue;
-            }
-            Err(crate::run::CloseFileErr::DirUnwritable) => {
-                if parent.is_none_or(|p| unwritable_dirs.insert(p)) {
-                    *failed.entry("close_record_unwritable".into()).or_default() += 1;
-                }
-                left += 1;
-                continue;
-            }
-            Err(crate::run::CloseFileErr::Io) => {
-                *failed.entry("close_record".into()).or_default() += 1;
-                left += 1;
-                continue;
-            }
-        };
-        closed += 1;
-        let stage = &mut stages[stage_idx];
-        stage.state = "killed".to_owned();
-        if let Some(end) = updated["end"].as_str() {
-            stage.end = end.to_owned();
-        }
-        let ro_key = updated
-            .get("run_object")
-            .and_then(|ro| ro.get("key"))
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned);
-        stage.run_object_key = ro_key.clone();
-        if let Some(idx) = matching_running_run(found, ro_key.as_deref(), &stage.path) {
-            let key = found[idx].0.clone();
-            let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-            match crate::run::close_run_object(s, store, &key, &role, &stage.path, &updated) {
-                Ok(_) => {
-                    found[idx].1["status"] = json!("closed");
-                    found[idx].1["state"] = json!("killed");
-                    changed.insert(key);
-                }
-                Err(_) => {
-                    *failed.entry("close_run".into()).or_default() += 1;
-                }
-            }
-        }
-    }
-
-    // Retry closing still-`running` run objects for records previously closed by this rule.
-    let mut retried: usize = 0;
-    for (stage_idx, rec) in retries {
-        if tried + retried >= MAX_DEAD_CLOSES {
-            break;
-        }
-        let stage = &stages[stage_idx];
-        let Some(idx) = matching_running_run(found, stage.run_object_key.as_deref(), &stage.path)
-        else {
-            continue;
-        };
-        retried += 1;
-        let key = found[idx].0.clone();
-        let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-        match crate::run::close_run_object(s, store, &key, &role, &stage.path, &rec) {
-            Ok(_) => {
-                found[idx].1["status"] = json!("closed");
-                found[idx].1["state"] = json!("killed");
-                changed.insert(key);
-            }
-            Err(_) => {
-                *failed.entry("close_run".into()).or_default() += 1;
-            }
-        }
-    }
-    (closed, left)
-}
-
 /// The pass (R2 to R8): the answer line and its exit status.
 pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failure> {
     let o = options(s, argv)?;
@@ -3190,17 +2976,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped + adhoc_skipped;
-    let mut stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
-    let mut close_failed: BTreeMap<String, u64> = BTreeMap::new();
-    let mut close_changed: BTreeSet<String> = BTreeSet::new();
-    let (records_closed, records_left) = close_dead_records(
-        s,
-        st,
-        &mut stages,
-        &mut found,
-        &mut close_failed,
-        &mut close_changed,
-    );
+    let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
     // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
     let mut leads: BTreeMap<String, String> = BTreeMap::new();
     for (k, f) in &intents {
@@ -3331,12 +3107,9 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         session: &actor_session,
         role: "measure",
     };
-    let mut t = Tally {
-        failed: close_failed,
-        ..Tally::default()
-    };
+    let mut t = Tally::default();
     // The runs found that an action changed; every other one is `unchanged`.
-    let mut changed: BTreeSet<String> = close_changed;
+    let mut changed: BTreeSet<String> = BTreeSet::new();
     let mut keys: BTreeSet<Key> = p.runs.keys().cloned().collect();
     keys.extend(doors.keys().map(|r| Key::Record(r.clone())));
     keys.extend(by_key.keys().cloned());
@@ -3765,7 +3538,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "skipped_route": p.skipped_route.len(),
         "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
-        "records": {"closed": records_closed, "left": records_left},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))
@@ -4030,31 +3802,5 @@ mod tests {
         assert_eq!(r_warm.shown.len(), r_none.shown.len());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stage_changed_between_stat_and_read_is_kept_without_close_candidate() {
-        let stamp_open = crate::run::FileStamp {
-            mtime_sec: 1_700_000_000,
-            mtime_nsec: 100,
-            size: 120,
-            ino: 42,
-        };
-        let bytes = br#"{"runtime":"codex","model":"gpt-5","session":"s-race","role":"implementer","state":"running","start":"2026-11-20T10:00:00Z","tokens":{"input":11,"output":7}}"#;
-        let path = Path::new("/tmp/race.md.run.json");
-
-        let unstable = stage_from_bytes(path, true, stamp_open, false, bytes)
-            .expect("stage read with mismatched stamp must be kept");
-        assert_eq!(unstable.session, "s-race");
-        assert_eq!(unstable.runtime, "codex");
-        assert_eq!(unstable.state, "running");
-        assert_eq!(unstable.tokens, [11, 7, 0, 0, 0]);
-        assert!(unstable.raw.is_none());
-        assert!(unstable.first_stamp.is_none());
-
-        let stable = stage_from_bytes(path, true, stamp_open, true, bytes)
-            .expect("stage read with matching stamp must be kept");
-        assert!(stable.raw.is_some());
-        assert_eq!(stable.first_stamp, Some(stamp_open));
     }
 }

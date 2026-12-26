@@ -253,30 +253,6 @@ pub trait System {
     fn wall(&self) -> std::time::SystemTime {
         std::time::SystemTime::now()
     }
-    /// This host's boot id (`/proc/sys/kernel/random/boot_id`), trimmed. A test replaces it.
-    fn boot_id(&self) -> Option<String> {
-        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        let id = id.trim();
-        (!id.is_empty()).then(|| id.to_owned())
-    }
-    /// This host's machine id (`/etc/machine-id`), trimmed. A test replaces it.
-    fn machine_id(&self) -> Option<String> {
-        let id = std::fs::read_to_string("/etc/machine-id").ok()?;
-        let id = id.trim();
-        (!id.is_empty()).then(|| id.to_owned())
-    }
-    /// This process's PID namespace link target (`/proc/self/ns/pid`). A test replaces it.
-    fn pid_ns(&self) -> Option<String> {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let target = target.to_string_lossy();
-        (!target.is_empty()).then(|| target.into_owned())
-    }
-    /// Field 22 (`start_ticks`) of `/proc/<pid>/stat`, or `Err(NotFound)` when no such pid
-    /// exists. A test replaces it.
-    fn proc_start_ticks(&self, pid: u64) -> std::io::Result<Option<u64>> {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-        Ok(crate::run::parse_proc_stat_start_ticks(&text))
-    }
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
