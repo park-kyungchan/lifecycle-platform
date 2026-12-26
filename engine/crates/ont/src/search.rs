@@ -596,15 +596,21 @@ pub(crate) fn candidate_condition(
             _ => None,
         }
     }
-    fn find_first_leaf(f: &Filter) -> Option<(String, Vec<Value>)> {
+    fn collect_necessary(f: &Filter, out: &mut Vec<(String, Vec<Value>)>) {
         match f {
-            Filter::Eq(p, v) => Some((p.clone(), vec![v.clone()])),
-            Filter::In(p, vs) => Some((p.clone(), vs.clone())),
-            Filter::All(fs) => fs.iter().find_map(find_first_leaf),
-            _ => None,
+            Filter::Eq(p, v) if p != "$key" => out.push((p.clone(), vec![v.clone()])),
+            Filter::In(p, vs) if p != "$key" => out.push((p.clone(), vs.clone())),
+            Filter::All(fs) => {
+                for child in fs {
+                    collect_necessary(child, out);
+                }
+            }
+            _ => {}
         }
     }
-    let (property, values) = find_key_leaf(root).or_else(|| find_first_leaf(root))?;
+    let mut necessary = Vec::new();
+    collect_necessary(root, &mut necessary);
+    let (property, values) = find_key_leaf(root).or_else(|| necessary.first().cloned())?;
     Some(CandidateCondition {
         property,
         values,
@@ -612,6 +618,8 @@ pub(crate) fn candidate_condition(
         absent: true,
         has_unresolved,
         fit: false,
+        narrow: false,
+        necessary,
     })
 }
 
@@ -650,12 +658,13 @@ pub(crate) fn read_search(
     tx: &dyn AroundSource,
     principal: &Principal,
 ) -> Result<Answer, Failure> {
-    read_search_selected(ctx, req, None, limit, scan_limit, tx, principal)
+    read_search_selected_inner(ctx, req, None, limit, scan_limit, tx, principal, false)
 }
 
 /// `read_search` with the `select` of the second store core
-/// (`specs/ont/read-sql.md` R9): its names are checked after the type is
-/// admitted and the filter checked, before the continuation is decoded.
+/// (`specs/ont/read-sql.md` R9) and `narrow` candidate filtering (R6): its
+/// names are checked after the type is admitted and the filter checked, before
+/// the continuation is decoded.
 pub(crate) fn read_search_selected(
     ctx: &Context,
     req: &SearchRequest,
@@ -665,12 +674,28 @@ pub(crate) fn read_search_selected(
     tx: &dyn AroundSource,
     principal: &Principal,
 ) -> Result<Answer, Failure> {
+    read_search_selected_inner(ctx, req, select, limit, scan_limit, tx, principal, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_search_selected_inner(
+    ctx: &Context,
+    req: &SearchRequest,
+    select: Option<&[String]>,
+    limit: usize,
+    scan_limit: usize,
+    tx: &dyn AroundSource,
+    principal: &Principal,
+    narrow: bool,
+) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let revision = principal.revision()?;
     if set.schema_of(&req.object_type).is_none()
         && let Some(schema) = set.schema_of_interface(&req.object_type)
     {
-        return read_interface_search(ctx, req, select, limit, scan_limit, tx, principal, schema);
+        return read_interface_search(
+            ctx, req, select, limit, scan_limit, tx, principal, schema, narrow,
+        );
     }
     // A type that does not exist and one the principal may not read look the
     // same, before anything else about the request is judged.
@@ -710,7 +735,13 @@ pub(crate) fn read_search_selected(
             })
         }
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used);
+    let condition = candidate_condition(req.filter.as_ref(), &used).map(|c| {
+        if narrow && c.property != "$key" {
+            CandidateCondition { narrow: true, ..c }
+        } else {
+            c
+        }
+    });
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1246,6 +1277,7 @@ fn read_interface_search(
     tx: &dyn AroundSource,
     principal: &Principal,
     schema: &Schema,
+    narrow: bool,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let revision = principal.revision()?;
@@ -1284,7 +1316,13 @@ fn read_interface_search(
                 })?,
         ),
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used);
+    let condition = candidate_condition(req.filter.as_ref(), &used).map(|c| {
+        if narrow && c.property != "$key" {
+            CandidateCondition { narrow: true, ..c }
+        } else {
+            c
+        }
+    });
     let admission = principal
         .authority()
         .admit(principal.session())

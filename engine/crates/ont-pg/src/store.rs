@@ -1805,7 +1805,8 @@ impl Reader<'_> {
         }
         let s = self.s;
         let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
-        let mut params = Vec::with_capacity(props.len() + 6);
+        let mut params =
+            Vec::with_capacity(props.len() + 4 + pushdown.map_or(0, |pd| pd.terms.len()));
         params.push(PgParam::text(object_type));
         let mut projections = String::new();
         for p in props {
@@ -1820,42 +1821,39 @@ impl Reader<'_> {
              WHERE hd.type=$1 AND NOT hd.retracted"
         );
         if let Some(pd) = pushdown {
-            // Without the property's own type arm a head without a value of it
-            // would be left out of the superset (read-sql.md R46).
-            let compared = pd.used.iter().find(|(p, _)| *p == pd.property);
-            let Some(&(_, compared_type)) = compared.filter(|_| pd.used.len() <= 4) else {
+            let distinct: BTreeSet<&str> = pd.terms.iter().map(|t| t.property.as_str()).collect();
+            if pd.terms.is_empty() || pd.terms.len() > 4 || distinct.len() > 4 {
                 return Err(failure());
-            };
+            }
             let is_hot = self.is_hot_fields_active()?;
-            let expr = pushdown_expr("hd.", &pd.property, pd.form, is_hot)?;
-            params.push(PgParam::text_array(&pd.values));
-            let values_idx = params.len();
             params.push(PgParam::int8(to_i64(pd.now_unix)?));
             let now_idx = params.len();
             head.push_str(&format!(
-                " AND (hi.coverage <> 'complete' OR hi.fresh_until <= ${now_idx}"
+                " AND (hi.coverage <> 'complete' OR hi.fresh_until <= ${now_idx} OR ("
             ));
-            for (property, json_type) in &pd.used {
+            for (i, term) in pd.terms.iter().enumerate() {
+                if i > 0 {
+                    head.push_str(" AND ");
+                }
+                let expr = pushdown_expr("hd.", &term.property, term.form, is_hot)?;
+                let ty_expr = value_type_expr("hd.", &term.property, is_hot)?;
+                params.push(PgParam::text_array(&term.values));
+                let values_idx = params.len();
+                let cast = match term.form {
+                    PushdownForm::Ref | PushdownForm::Text => "",
+                    PushdownForm::Integer => "::bigint[]",
+                    PushdownForm::Boolean => "::integer[]",
+                };
+                // A head of an earlier schema version can hold another type, and
+                // PostgreSQL does not evaluate OR arms in a fixed order: only the
+                // CASE keeps the cast away from such a value.
                 head.push_str(&format!(
-                    " OR {} IS DISTINCT FROM '{}'",
-                    value_type_expr("hd.", property, is_hot)?,
-                    json_type.as_str()
+                    "({ty_expr} IS DISTINCT FROM '{}' OR CASE WHEN {ty_expr} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
+                    term.json_type.as_str(),
+                    term.json_type.as_str(),
                 ));
             }
-            let cast = match pd.form {
-                PushdownForm::Ref | PushdownForm::Text => "",
-                PushdownForm::Integer => "::bigint[]",
-                PushdownForm::Boolean => "::integer[]",
-            };
-            // A head of an earlier schema version can hold another type, and
-            // PostgreSQL does not evaluate OR arms in a fixed order: only the
-            // CASE keeps the cast away from such a value. No index serves this
-            // OR anyway, because its first arms read `history`.
-            head.push_str(&format!(
-                " OR CASE WHEN {} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
-                value_type_expr("hd.", &pd.property, is_hot)?,
-                compared_type.as_str()
-            ));
+            head.push_str("))");
         }
         let sql = match after_key {
             Some(after) => {

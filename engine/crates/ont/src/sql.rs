@@ -31,7 +31,9 @@ use ont_core::schema::{
     codes,
 };
 use ont_core::{Change, Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, StoreBackend};
+use ont_sql::{
+    DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, PushdownTerm, StoreBackend,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1356,6 +1358,30 @@ impl SqlRead<'_> {
         if row.fresh_until < now {
             return true;
         }
+        let nulls = if self.null_rule {
+            search::null_properties(Some(ty), &row.fields)
+        } else {
+            BTreeSet::new()
+        };
+        if condition.narrow
+            && row.coverage == Coverage::Complete
+            && condition.necessary.iter().any(|(prop, values)| {
+                let Some(def) = ty.properties.get(prop) else {
+                    return false;
+                };
+                if nulls.contains(prop) {
+                    return true;
+                }
+                match row.fields.get(prop) {
+                    Some(Knowledge::Value(v)) => {
+                        has_declared_type(schema, def, v) && !values.contains(v)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return false;
+        }
         // The equality search judges by, so a head it would match is listed.
         if ty.properties.contains_key(&condition.property)
             && let Some(Knowledge::Value(v)) = row.fields.get(&condition.property)
@@ -1363,11 +1389,6 @@ impl SqlRead<'_> {
         {
             return true;
         }
-        let nulls = if self.null_rule {
-            search::null_properties(Some(ty), &row.fields)
-        } else {
-            BTreeSet::new()
-        };
         condition
             .used
             .iter()
@@ -1566,10 +1587,11 @@ impl SqlRead<'_> {
                     == search::Tri::False
             })
     }
-    /// Build a [`ont_sql::CandidatePushdown`] ONLY when `cond` is an `Eq`/`In`
-    /// condition on a property the PostgreSQL DDL indexes, the filter uses at
-    /// most 4 declared properties and contains no `unresolved` clause, and the
-    /// condition does not ask for whole declarations, which SQL does not judge
+    /// Build a [`ont_sql::CandidatePushdown`] ONLY for narrowed `search`
+    /// reads (`cond.narrow` true) when `where` contains no `unresolved` clause
+    /// and `fit` is false: keeps up to 4 necessary `eq`/`in` leaves (at most 4
+    /// distinct properties) in filter order, dropping any leaf without a
+    /// pushed form alone instead of the whole pushdown
     /// (`specs/ont/read-sql.md` R46).
     fn build_candidate_pushdown(
         schema: &Schema,
@@ -1577,27 +1599,36 @@ impl SqlRead<'_> {
         cond: &CandidateCondition,
         now: u64,
     ) -> Option<ont_sql::CandidatePushdown> {
-        if cond.has_unresolved || cond.fit {
+        if !cond.narrow || cond.has_unresolved || cond.fit {
             return None;
         }
-        let def = ty_def.properties.get(&cond.property)?;
-        let (form, values) = pushed_values(schema, &cond.property, &def.ty, &cond.values)?;
-        let mut names = cond.used.clone();
-        names.insert(cond.property.clone());
-        let used = names
-            .iter()
-            .filter_map(|p| ty_def.properties.get_key_value(p))
-            .map(|(p, def)| {
-                let json_type = schema.json_type(&def.ty)?;
-                ont_core::schema::valid_name(p).then(|| (p.clone(), json_type))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (used.len() <= 4).then(|| ont_sql::CandidatePushdown {
-            property: cond.property.clone(),
-            form,
-            values,
+        let mut terms = Vec::new();
+        for (property, raw_values) in &cond.necessary {
+            if terms.len() == 4 {
+                break;
+            }
+            let Some(def) = ty_def.properties.get(property) else {
+                continue;
+            };
+            if !ont_core::schema::valid_name(property) {
+                continue;
+            }
+            let Some(json_type) = schema.json_type(&def.ty) else {
+                continue;
+            };
+            let Some((form, values)) = pushed_values(schema, property, &def.ty, raw_values) else {
+                continue;
+            };
+            terms.push(PushdownTerm {
+                property: property.clone(),
+                json_type,
+                form,
+                values,
+            });
+        }
+        (!terms.is_empty()).then_some(ont_sql::CandidatePushdown {
             now_unix: now,
-            used,
+            terms,
         })
     }
 }
@@ -2142,6 +2173,8 @@ fn file_linked(
         absent: false,
         has_unresolved: false,
         fit: false,
+        narrow: false,
+        necessary: Vec::new(),
     };
     read.candidate_access(ty, Some(&condition), now, limit, after, scopes)
         .map_err(store_err)
@@ -3100,19 +3133,26 @@ mod tests {
                 Some(Knowledge::Value(v)) => Some(v),
                 _ => None,
             };
-            let compared = value(&pd.property).and_then(|v| match pd.form {
-                PushdownForm::Ref => v.get("native_key")?.as_str().map(str::to_string),
-                PushdownForm::Text => v.as_str().map(str::to_string),
-                PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
-                PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
-            });
             row.coverage != Coverage::Complete
                 || row.fresh_until <= pd.now_unix
-                || pd
-                    .used
-                    .iter()
-                    .any(|(p, json_type)| value(p).map(JsonType::of) != Some(*json_type))
-                || compared.is_some_and(|v| pd.values.contains(&v))
+                || pd.terms.iter().all(|term| {
+                    let Some(v) = value(&term.property) else {
+                        return true;
+                    };
+                    if JsonType::of(v) != term.json_type {
+                        return true;
+                    }
+                    let compared = match term.form {
+                        PushdownForm::Ref => v
+                            .get("native_key")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        PushdownForm::Text => v.as_str().map(str::to_string),
+                        PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
+                        PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
+                    };
+                    compared.is_some_and(|s| term.values.contains(&s))
+                })
         }
     }
 
@@ -3630,10 +3670,14 @@ mod tests {
                 null_rule: true,
                 window: 100,
             };
-            let a_legacy =
-                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &legacy_rd, &principal).unwrap();
-            let a_pushed =
-                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap();
+            let a_legacy = search::read_search_selected(
+                &ctx, &req, None, 50, SCAN_LIMIT, &legacy_rd, &principal,
+            )
+            .unwrap();
+            let a_pushed = search::read_search_selected(
+                &ctx, &req, None, 50, SCAN_LIMIT, &pushed_rd, &principal,
+            )
+            .unwrap();
             let (Answer::Enveloped { result: rl, .. }, Answer::Enveloped { result: rp, .. }) =
                 (a_legacy, a_pushed)
             else {
@@ -3708,8 +3752,8 @@ mod tests {
             assert_eq!(run_diff(filter, true), found(&["k12_old_pin_match"], 2));
         }
 
-        // Ineligible: >4 declared props, unresolved clause (direct or nested), a scalar the DDL
-        // does not index, a value the index expression cannot hold, array-of-ref Eq.
+        // With R46 narrowing, unindexed leaves (owner, p3, p4) are skipped alone
+        // while indexed leaves (intent, status) are still pushed.
         run_diff(
             Filter::All(vec![
                 Filter::Eq("intent".into(), ref_id("int-1")),
@@ -3718,8 +3762,10 @@ mod tests {
                 Filter::Eq("p3".into(), json!("a")),
                 Filter::Eq("p4".into(), json!("b")),
             ]),
-            false,
+            true,
         );
+        // Ineligible: unresolved clause (direct or nested), a scalar the DDL
+        // does not index, a value the index expression cannot hold, array-of-ref Eq.
         run_diff(
             Filter::All(vec![
                 Filter::Eq("intent".into(), ref_id("int-1")),
@@ -3797,7 +3843,8 @@ mod tests {
             continuation: None,
         };
         let Answer::Enveloped { result, .. } =
-            search::read_search(&ctx, &req, 10, SCAN_LIMIT, &rd, &principal).unwrap()
+            search::read_search_selected(&ctx, &req, None, 10, SCAN_LIMIT, &rd, &principal)
+                .unwrap()
         else {
             panic!("expected enveloped answer");
         };
@@ -3890,14 +3937,22 @@ mod tests {
                 null_rule: true,
                 window: 100,
             };
-            let Answer::Enveloped { result: rl, .. } =
-                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &unpushed_rd, &principal).unwrap()
-            else {
+            let Answer::Enveloped { result: rl, .. } = search::read_search_selected(
+                &ctx,
+                &req,
+                None,
+                50,
+                SCAN_LIMIT,
+                &unpushed_rd,
+                &principal,
+            )
+            .unwrap() else {
                 panic!("expected enveloped answer");
             };
-            let Answer::Enveloped { result: rp, .. } =
-                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap()
-            else {
+            let Answer::Enveloped { result: rp, .. } = search::read_search_selected(
+                &ctx, &req, None, 50, SCAN_LIMIT, &pushed_rd, &principal,
+            )
+            .unwrap() else {
                 panic!("expected enveloped answer");
             };
             assert_eq!(rp, rl, "pushed vs unpushed mismatch for {:?}", req.filter);
@@ -3991,5 +4046,362 @@ mod tests {
         assert_eq!(keys(&r), ["r1_match"], "{r}");
         assert_eq!(r["basis"]["unresolved_excluded"], json!(1), "{r}");
         assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+    }
+
+    #[test]
+    fn narrow_pushdown_partial_skip_and_random_parity() {
+        // spec: specs/ont/read-sql.md#R5
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read-sql.md#R46
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let cur_pin = set.pin("work").unwrap().clone();
+        let old_pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: 1,
+            sha256: "c".repeat(64),
+        };
+        let ref_id = |instance: &str, ty: &str, nk: &str| {
+            json!({
+                "object_type": ty,
+                "namespace": {"instance": instance, "account": "root"},
+                "native_key": nk
+            })
+        };
+        let run_pair = |rows: &[(Head, ont_sql::HistoryRow)], filter: Filter, limit: u64| {
+            let ctx = Context::new(PathBuf::new(), 1000);
+            let principal = crate::principal::Principal::bind(&set).unwrap();
+            let req = SearchRequest {
+                op: None,
+                object_type: "request".into(),
+                filter: Some(filter),
+                limit: Some(limit),
+                continuation: None,
+            };
+            let unpushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: false,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let pushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let unpushed_rd = SqlRead {
+                set: &set,
+                source: Some((&unpushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let pushed_rd = SqlRead {
+                set: &set,
+                source: Some((&pushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let Answer::Enveloped { result: ru, .. } = search::read_search_selected(
+                &ctx,
+                &req,
+                None,
+                limit as usize,
+                SCAN_LIMIT,
+                &unpushed_rd,
+                &principal,
+            )
+            .unwrap() else {
+                panic!("expected enveloped answer");
+            };
+            let Answer::Enveloped { result: rp, .. } = search::read_search_selected(
+                &ctx,
+                &req,
+                None,
+                limit as usize,
+                SCAN_LIMIT,
+                &pushed_rd,
+                &principal,
+            )
+            .unwrap() else {
+                panic!("expected enveloped answer");
+            };
+            assert_eq!(rp, ru, "pushed vs unpushed mismatch for {:?}", req.filter);
+            let pd = pushed_spy
+                .seen_pushdowns
+                .borrow()
+                .first()
+                .cloned()
+                .flatten();
+            (rp, pd)
+        };
+
+        // Named rows: same-key different ns/type, fresh_until == now, u64, ruled out by 5th leaf.
+        let r1 = ref_id("test", "intent", "int-1");
+        let named_rows = vec![
+            spy_row(
+                1,
+                "k1_match",
+                "public",
+                Coverage::Complete,
+                1000, // fresh_until == now
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(r1.clone())),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("state".into(), Knowledge::Value(json!(7))),
+                    ("flag".into(), Knowledge::Value(json!(true))),
+                    ("owner".into(), Knowledge::Value(json!("alice"))),
+                ]),
+            ),
+            spy_row(
+                2,
+                "k2_other_ns",
+                "public",
+                Coverage::Complete,
+                2000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    (
+                        "intent".into(),
+                        Knowledge::Value(ref_id("other", "intent", "int-1")),
+                    ),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                3,
+                "k3_other_type",
+                "public",
+                Coverage::Complete,
+                2000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    (
+                        "intent".into(),
+                        Knowledge::Value(ref_id("test", "request", "int-1")),
+                    ),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                4,
+                "k4_ruled_out_by_owner",
+                "public",
+                Coverage::Complete,
+                1000, // fresh_until == now: SQL keeps, Rust drops!
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(r1.clone())),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("state".into(), Knowledge::Value(json!(7))),
+                    ("flag".into(), Knowledge::Value(json!(true))),
+                    ("owner".into(), Knowledge::Value(json!("bob"))),
+                ]),
+            ),
+        ];
+
+        // u64 leaf is left out alone while status is still pushed.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("state".into(), json!(u64::MAX)),
+                Filter::Eq("status".into(), json!("open")),
+            ]),
+            50,
+        );
+        let pd = pd.expect("status term must still be pushed");
+        assert_eq!(pd.terms.len(), 1);
+        assert_eq!(pd.terms[0].property, "status");
+        assert_eq!(res["basis"]["matched"], json!(0));
+        // k2, k3 have absent state (R11 null -> dropped); k1, k4 have state=7 != u64::MAX -> dropped.
+        assert_eq!(res["basis"]["scanned"], json!(0));
+
+        // Two leaves on one property are both pushed.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("status".into(), json!("closed")),
+            ]),
+            50,
+        );
+        let pd = pd.expect("both status terms must be pushed");
+        assert_eq!(pd.terms.len(), 2);
+        assert_eq!(pd.terms[0].property, "status");
+        assert_eq!(pd.terms[1].property, "status");
+        assert_eq!(res["basis"]["scanned"], json!(0));
+
+        // 5 leaves (4 indexed + 1 unindexed): pushdown caps at 4 terms, Rust still drops k4 by owner.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("intent".into(), r1.clone()),
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("state".into(), json!(7)),
+                Filter::Eq("flag".into(), json!(true)),
+                Filter::Eq("owner".into(), json!("alice")),
+            ]),
+            1,
+        );
+        let pd = pd.expect("first 4 indexed terms pushed");
+        assert_eq!(pd.terms.len(), 4);
+        assert_eq!(res["basis"]["matched"], json!(1));
+        assert_eq!(res["basis"]["scanned"], json!(1));
+        assert!(res["continuation"].is_null());
+
+        // Same-key refs with different namespace or object_type are dropped in Rust
+        // (and scanned matches pushed vs unpushed).
+        let (res, pd) = run_pair(&named_rows, Filter::Eq("intent".into(), r1), 50);
+        assert!(pd.is_some());
+        assert_eq!(res["basis"]["matched"], json!(2));
+        assert_eq!(res["basis"]["scanned"], json!(2));
+
+        // Deterministic PRNG property test: pushed == unpushed on random heads and filters.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut rand_rows = Vec::new();
+        for i in 0..32usize {
+            let tenant = if next().is_multiple_of(5) {
+                "private"
+            } else {
+                "public"
+            };
+            let cov = if next().is_multiple_of(4) {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            };
+            let fresh = [999u64, 1000, 1001][(next() % 3) as usize];
+            let pin = if next().is_multiple_of(3) {
+                old_pin.clone()
+            } else {
+                cur_pin.clone()
+            };
+            let mut fields = BTreeMap::new();
+            for prop in ["intent", "status", "state", "flag", "owner"] {
+                match next() % 11 {
+                    0 => {} // absent
+                    1 => {
+                        fields.insert(prop.into(), Knowledge::Missing);
+                    }
+                    2 => {
+                        fields.insert(prop.into(), Knowledge::Null);
+                    }
+                    3 => {
+                        fields.insert(prop.into(), Knowledge::Blank);
+                    }
+                    4 => {
+                        fields.insert(prop.into(), Knowledge::Unknown);
+                    }
+                    5 => {
+                        fields.insert(prop.into(), Knowledge::NotPerformed);
+                    }
+                    6 if pin == old_pin => {
+                        // Wrong JSON type from an earlier schema version.
+                        let wrong = match prop {
+                            "state" => json!("not-an-int"),
+                            "flag" => json!("not-a-bool"),
+                            _ => json!(42),
+                        };
+                        fields.insert(prop.into(), Knowledge::Value(wrong));
+                    }
+                    _ => {
+                        let v = match prop {
+                            "intent" => match next() % 4 {
+                                0 => ref_id("test", "intent", "int-1"),
+                                1 => ref_id("test", "intent", "int-2"),
+                                2 => ref_id("other", "intent", "int-1"),
+                                _ => ref_id("test", "request", "int-1"),
+                            },
+                            "status" => json!(["open", "closed", "aside"][(next() % 3) as usize]),
+                            "state" => json!([1i64, 7, -3][(next() % 3) as usize]),
+                            "flag" => json!(next().is_multiple_of(2)),
+                            _ => json!(["alice", "bob"][(next() % 2) as usize]),
+                        };
+                        fields.insert(prop.into(), Knowledge::Value(v));
+                    }
+                }
+            }
+            rand_rows.push(spy_row(
+                (i + 1) as i64,
+                &format!("rk{i:02}"),
+                tenant,
+                cov,
+                fresh,
+                pin,
+                i == 31,
+                fields,
+            ));
+        }
+        let gen_filter =
+            |next: &mut dyn FnMut() -> u64,
+             depth: usize,
+             f: &dyn Fn(&mut dyn FnMut() -> u64, usize) -> Filter| f(next, depth);
+        fn build_f(next: &mut dyn FnMut() -> u64, depth: usize) -> Filter {
+            let ref_id = |instance: &str, nk: &str| {
+                json!({
+                    "object_type": "intent",
+                    "namespace": {"instance": instance, "account": "root"},
+                    "native_key": nk
+                })
+            };
+            if depth == 0 || (depth < 3 && next().is_multiple_of(3)) {
+                let props = ["intent", "status", "state", "flag", "owner"];
+                let p = props[(next() % props.len() as u64) as usize];
+                let mk_v = |next: &mut dyn FnMut() -> u64| match p {
+                    "intent" => match next() % 3 {
+                        0 => ref_id("test", "int-1"),
+                        1 => ref_id("test", "int-2"),
+                        _ => ref_id("other", "int-1"),
+                    },
+                    "status" => json!(["open", "closed", "aside"][(next() % 3) as usize]),
+                    "state" => match next() % 4 {
+                        0 => json!(1),
+                        1 => json!(7),
+                        2 => json!(-3),
+                        _ => json!(u64::MAX),
+                    },
+                    "flag" => json!(next().is_multiple_of(2)),
+                    _ => json!(["alice", "bob"][(next() % 2) as usize]),
+                };
+                return match next() % 6 {
+                    0 => Filter::Eq(p.into(), mk_v(next)),
+                    1 => Filter::Ne(p.into(), mk_v(next)),
+                    2 => {
+                        let n = (next() % 4) as usize;
+                        Filter::In(p.into(), (0..n).map(|_| mk_v(next)).collect())
+                    }
+                    3 if p == "status" || p == "state" || p == "owner" => {
+                        Filter::Lt(p.into(), mk_v(next))
+                    }
+                    4 => Filter::Unresolved(p.into()),
+                    _ => Filter::Eq(p.into(), mk_v(next)),
+                };
+            }
+            let n = 1 + (next() % 3) as usize;
+            let children: Vec<Filter> = (0..n).map(|_| build_f(next, depth - 1)).collect();
+            match next() % 3 {
+                0 => Filter::All(children),
+                1 => Filter::Any(children),
+                _ => Filter::NoneOf(children),
+            }
+        }
+        for _ in 0..100 {
+            let filter = gen_filter(&mut next, 3, &build_f);
+            let limit = 1 + (next() % 10);
+            let _ = run_pair(&rand_rows, filter, limit);
+        }
     }
 }

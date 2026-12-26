@@ -2437,11 +2437,17 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                      used: &[(&str, JsonType)],
                      expected: &[&str]| {
             let pd = ont_sql::CandidatePushdown {
-                property: property.into(),
-                form,
-                values: vec![pushed_value.into()],
                 now_unix: now,
-                used: used.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
+                terms: vec![ont_sql::PushdownTerm {
+                    property: property.into(),
+                    json_type: used
+                        .iter()
+                        .find(|(p, _)| *p == property)
+                        .expect("primary term in used")
+                        .1,
+                    form,
+                    values: vec![pushed_value.into()],
+                }],
             };
             let props: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
             let pushed = snap
@@ -2668,11 +2674,13 @@ fn eq_pushdown_on_an_indexed_property_whose_type_changed_keeps_the_old_head() {
     let reopened = PgStore::open(cfg).unwrap();
     let snap = reopened.snapshot("work").unwrap();
     let pd = ont_sql::CandidatePushdown {
-        property: "state".into(),
-        form: PushdownForm::Integer,
-        values: vec!["7".into()],
         now_unix: 1000,
-        used: vec![("state".into(), JsonType::Number)],
+        terms: vec![ont_sql::PushdownTerm {
+            property: "state".into(),
+            json_type: JsonType::Number,
+            form: PushdownForm::Integer,
+            values: vec!["7".into()],
+        }],
     };
     let keys: Vec<String> = snap
         .object_view_projected_page("request", None, 500, &["state"], Some(&pd))

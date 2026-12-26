@@ -32,6 +32,13 @@ pub struct CandidateCondition {
     /// a candidate: aggregate excludes and counts such a head whatever the
     /// condition says (`specs/ont/read.md` R89).
     pub fit: bool,
+    /// Whether a fresh head of complete coverage on which any necessary
+    /// `eq` or `in` leaf is definitely false is no candidate (`search` only;
+    /// `specs/ont/read-sql.md` R6).
+    pub narrow: bool,
+    /// Necessary `eq` / `in` leaves on declared properties reachable from the
+    /// root through `all` nodes only, in filter order (excluding `$key`).
+    pub necessary: Vec<(String, Vec<Value>)>,
 }
 
 /// A store refusal: a stable code, and for `schema_violation` the first

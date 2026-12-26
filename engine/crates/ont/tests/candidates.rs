@@ -344,11 +344,12 @@ fn a_value_of_a_changed_type_stays_a_candidate() {
         (json!({"eq":["status",1]}), vec!["c"], 3),
         // `extra` did not: `b` and `d` are left out alike.
         (json!({"eq":["extra","x"]}), vec!["a", "c"], 2),
-        // A used property beside the condition counts too.
+        // A used property beside the condition counts too, except `b` has
+        // `extra = "y"` which is definitely false under R6 narrowing.
         (
             json!({"all":[{"eq":["extra","x"]},{"eq":["status",1]}]}),
             vec!["c"],
-            3,
+            2,
         ),
     ] {
         let ans = f.search(filter.clone(), Value::Null);
@@ -443,7 +444,9 @@ fn all_preserves_other_unresolved_properties_and_unsupported_forms_stay_raw() {
     ]);
     let filter = json!({"all":[{"eq":["status","ready"]},{"eq":["extra","x"]}]});
     let ans = f.search(filter, Value::Null);
-    assert_eq!(ans["result"]["basis"]["scanned"], 1);
+    // `extra` is optional and absent on Ontology-owned `b` (null by R11), so
+    // `eq["extra","x"]` is definitely false under R6 narrowing and `b` is dropped.
+    assert_eq!(ans["result"]["basis"]["scanned"], 0);
     assert_eq!(ans["result"]["basis"]["unresolved_excluded"], 0);
     for filter in [
         json!({"any":[{"eq":["status","ready"]}]}),
@@ -636,4 +639,1273 @@ fn render_candidates_match_small_store_and_keep_raw_bound() {
     // spec: specs/ont/render.md#R9
     // spec: specs/ont/render.md#R29
     reader_parity("render");
+}
+
+// --- Narrow search tests (`specs/ont/read-sql.md` R5, R6, R32, R46) ---
+
+struct NarrowFixture(PathBuf);
+impl NarrowFixture {
+    fn new(v1: &Value) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ont-narrow-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
+        let f = Self(dir);
+        ont_sql::Store::open(&f.path())
+            .unwrap()
+            .install_schema(v1.to_string().as_bytes(), &ont_sql::Install::default())
+            .unwrap();
+        f
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("sql")
+    }
+    fn install(&self, schema: &Value) {
+        ont_sql::Store::open(&self.path())
+            .unwrap()
+            .install_schema(schema.to_string().as_bytes(), &ont_sql::Install::default())
+            .unwrap();
+    }
+    fn append(&self, edits: Vec<ont_sql::Edit>) {
+        let mut store = ont_sql::Store::open(&self.path()).unwrap();
+        store
+            .write("test", |w| {
+                for e in &edits {
+                    w.append(e)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn ask(&self, command: &str, request: &Value) -> Value {
+        let out = ont::run(
+            &[
+                "--store".into(),
+                self.path().display().to_string(),
+                "--now".into(),
+                "10".into(),
+                command.into(),
+            ],
+            request.to_string().as_bytes(),
+            0,
+            0,
+        );
+        assert!(out.stderr.is_empty(), "{command}: {}", out.stderr);
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+}
+impl Drop for NarrowFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn narrow_scope(tenant: &str) -> Scope {
+    Scope::domain(
+        ont_core::Namespace {
+            instance: "test".into(),
+            account: "root".into(),
+        },
+        "test",
+        BTreeMap::from([("tenant".into(), tenant.into())]),
+    )
+    .unwrap()
+}
+
+fn narrow_edit(
+    ty: &str,
+    key: &str,
+    tenant: &str,
+    coverage: Coverage,
+    fresh_until: u64,
+    fields: BTreeMap<String, Knowledge>,
+) -> ont_sql::Edit {
+    ont_sql::Edit {
+        object_type: ty.into(),
+        key: key.into(),
+        scope: narrow_scope(tenant),
+        observation: Observation {
+            revision: format!("r-{ty}-{key}"),
+            source_revision: format!("s-{ty}-{key}"),
+            observed_at: 1,
+            fresh_until,
+            change: Change::Initial,
+            supersedes: None,
+            coverage,
+            fields,
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 1,
+    }
+}
+
+fn narrow_schema(version: u64, retyped_extra: &str) -> Value {
+    json!({
+        "format": "ontology-schema/v1",
+        "domain": "test",
+        "version": version,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": ["tenant"],
+        "sources": {},
+        "interfaces": {
+            "routable": {
+                "properties": {
+                    "route": {"type": "string", "required": false},
+                    "intent": {"type": {"ref": "target"}, "required": false}
+                }
+            }
+        },
+        "object_types": {
+            "target": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"name": {"type": "string", "required": false}}
+            },
+            "item": {
+                "owner": "ontology",
+                "implements": ["routable"],
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "route": {"type": "string", "required": false},
+                    "intent": {"type": {"ref": "target"}, "required": false},
+                    "status": {"type": "string", "required": false},
+                    "rank": {"type": "integer", "required": false},
+                    "flag": {"type": "boolean", "required": false},
+                    "extra": {"type": retyped_extra, "required": false},
+                    "p5": {"type": "string", "required": false},
+                    "req": {"type": "string", "required": true}
+                }
+            },
+            "other_item": {
+                "owner": "ontology",
+                "implements": ["routable"],
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "route": {"type": "string", "required": false},
+                    "intent": {"type": {"ref": "target"}, "required": false}
+                }
+            }
+        },
+        "link_types": {
+            "intent_link": {
+                "from": "item",
+                "via": "intent",
+                "to": "target",
+                "cardinality": "many_to_one",
+                "names": {"forward": "target", "reverse": "items"}
+            }
+        },
+        "views": {
+            "narrowed_view": {
+                "object_type": "item",
+                "order": [{"property": "status", "direction": "asc"}],
+                "filter": {"all": [{"eq": ["status", "ready"]}, {"eq": ["route", "intent"]}]},
+                "limit": 1000,
+                "columns": [{"header": "Key", "property": "$key"}]
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {"tenant": "public"},
+            "read": ["target", "item", "other_item"],
+            "derive": ["target", "item", "other_item"],
+            "actions": []
+        }]
+    })
+}
+
+fn narrow_src_schema(version: u64, retyped_extra: &str) -> Value {
+    json!({
+        "format": "ontology-schema/v1",
+        "domain": "test",
+        "version": version,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "sources": {
+            "feed": {
+                "kind": "markdown_fields",
+                "glob": "/tmp/ont-narrow-unused/*/ITEM.md",
+                "head_lines": 40,
+                "complete_listing": true,
+                "fresh_for_s": 60
+            }
+        },
+        "object_types": {
+            "src_item": {
+                "owner": {"source": "feed"},
+                "primary_key": {"from": "/dir"},
+                "properties": {
+                    "route": {"type": "string", "required": false, "from": "/fields/Route"},
+                    "status": {"type": "string", "required": false, "from": "/fields/Status"},
+                    "rank": {"type": "integer", "required": false, "from": "/fields/Rank"},
+                    "extra": {"type": retyped_extra, "required": false, "from": "/fields/Extra"}
+                }
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["src_item"],
+            "derive": ["src_item"],
+            "actions": []
+        }]
+    })
+}
+
+fn narrow_src_edit(
+    key: &str,
+    coverage: Coverage,
+    fresh_until: u64,
+    fields: BTreeMap<String, Knowledge>,
+) -> ont_sql::Edit {
+    ont_sql::Edit {
+        object_type: "src_item".into(),
+        key: key.into(),
+        scope: Scope::domain(
+            ont_core::Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            "test",
+            BTreeMap::new(),
+        )
+        .unwrap(),
+        observation: Observation {
+            revision: format!("r-src_item-{key}"),
+            source_revision: format!("s-src_item-{key}"),
+            observed_at: 1,
+            fresh_until,
+            change: Change::Initial,
+            supersedes: None,
+            coverage,
+            fields,
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 1,
+    }
+}
+
+fn target_ref(instance: &str, account: &str, key: &str) -> Value {
+    json!({
+        "object_type": "target",
+        "namespace": {"instance": instance, "account": account},
+        "native_key": key
+    })
+}
+
+#[test]
+fn narrow_search_only_dropped_heads_after_limit_type_and_interface() {
+    // spec: specs/ont/read-sql.md#R5
+    // spec: specs/ont/read-sql.md#R6
+    let f = NarrowFixture::new(&narrow_schema(1, "string"));
+    f.append(vec![
+        narrow_edit(
+            "item",
+            "a1",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                (
+                    "intent".into(),
+                    Knowledge::Value(target_ref("test", "root", "t1")),
+                ),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "z2_dropped",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("route".into(), Knowledge::Value(json!("subject"))),
+                ("intent".into(), Knowledge::Missing),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "other_item",
+            "b1_dropped",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("route".into(), Knowledge::Value(json!("subject"))),
+                ("intent".into(), Knowledge::Missing),
+            ]),
+        ),
+    ]);
+    let filter = json!({"all": [
+        {"eq": ["intent", target_ref("test", "root", "t1")]},
+        {"eq": ["route", "intent"]}
+    ]});
+    // Single type: only z2_dropped follows a1.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 1}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 1, "{ans}");
+    assert!(ans["result"]["continuation"].is_null(), "{ans}");
+    // Across interface: only z2_dropped (item) and b1_dropped (other_item) follow a1.
+    let ians = f.ask(
+        "search",
+        &json!({"object_type": "routable", "where": filter, "limit": 1}),
+    );
+    assert_eq!(ians["result"]["basis"]["matched"], 1, "{ians}");
+    assert_eq!(ians["result"]["basis"]["scanned"], 1, "{ians}");
+    assert!(ians["result"]["continuation"].is_null(), "{ians}");
+}
+
+#[test]
+fn narrow_search_old_first_scan_over_budget_answers_directly_with_range_leaf() {
+    // spec: specs/ont/read-sql.md#R5
+    // spec: specs/ont/read-sql.md#R6
+    // spec: specs/ont/read-sql.md#R32
+    let f = NarrowFixture::new(&narrow_schema(1, "string"));
+    let mut edits = vec![
+        narrow_edit(
+            "item",
+            "a0_match",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                (
+                    "intent".into(),
+                    Knowledge::Value(target_ref("test", "root", "t1")),
+                ),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("rank".into(), Knowledge::Value(json!(1))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "a1_range_fail",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                (
+                    "intent".into(),
+                    Knowledge::Value(target_ref("test", "root", "t1")),
+                ),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("rank".into(), Knowledge::Value(json!(10))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+    ];
+    for i in 0..10_000 {
+        edits.push(narrow_edit(
+            "item",
+            &format!("z-{i:05}"),
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Missing),
+                ("route".into(), Knowledge::Value(json!("subject"))),
+                ("rank".into(), Knowledge::Value(json!(10))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ));
+    }
+    f.append(edits);
+    let filter = json!({"all": [
+        {"eq": ["intent", target_ref("test", "root", "t1")]},
+        {"eq": ["route", "intent"]},
+        {"lt": ["rank", 5]}
+    ]});
+    // Without R6 narrowing, the first scan had 10,002 candidates (>10,000) and
+    // fell back to R32's second scan, which dropped a1_range_fail (rank=10).
+    // With R6 narrowing, the 10,000 z-* heads are dropped in the first scan,
+    // leaving 2 candidates (a0_match, a1_range_fail), so the first scan answers
+    // directly with scanned=2 and a continuation on limit=1.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 10}),
+    );
+    assert_eq!(ans["status"], "ok", "{ans}");
+    assert_eq!(ans["result"]["basis"]["matched"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 2, "{ans}");
+    let paged = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": filter, "limit": 1}),
+    );
+    assert_eq!(paged["result"]["basis"]["matched"], 1, "{paged}");
+    assert!(paged["result"]["continuation"].is_string(), "{paged}");
+}
+
+#[test]
+fn narrow_search_named_edge_cases() {
+    // spec: specs/ont/read-sql.md#R5
+    // spec: specs/ont/read-sql.md#R6
+    // spec: specs/ont/read-sql.md#R46
+    // spec: specs/ont/read-sql.md#R47
+    let ref_t1 = target_ref("test", "root", "t1");
+    let ref_other_ns = target_ref("other", "root", "t1");
+    // Rewrite k2_other_ns (different namespace) and k3_other_type (different
+    // object_type) directly in SQLite to simulate refs sharing native_key "t1".
+    let ref_other_type = json!({
+        "object_type": "item",
+        "namespace": {"instance": "test", "account": "root"},
+        "native_key": "t1"
+    });
+    let f = NarrowFixture::new(&narrow_schema(1, "string"));
+    f.append(vec![
+        narrow_edit(
+            "item",
+            "k1_match",
+            "public",
+            Coverage::Complete,
+            10, // fresh_until == now (fresh!)
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_t1.clone())),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("status".into(), Knowledge::Value(json!("open"))),
+                ("rank".into(), Knowledge::Value(json!(7))),
+                ("flag".into(), Knowledge::Value(json!(true))),
+                ("extra".into(), Knowledge::Value(json!("x"))),
+                ("p5".into(), Knowledge::Value(json!("five"))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k2_other_ns",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_t1.clone())),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k3_other_type",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_t1.clone())),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k4_ruled_out_by_p5",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_t1.clone())),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                ("status".into(), Knowledge::Value(json!("open"))),
+                ("rank".into(), Knowledge::Value(json!(7))),
+                ("flag".into(), Knowledge::Value(json!(true))),
+                ("extra".into(), Knowledge::Value(json!("x"))),
+                ("p5".into(), Knowledge::Value(json!("WRONG"))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k5_absent_opt",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Missing),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k6_hidden",
+            "private",
+            Coverage::Complete,
+            1, // stale, missing, private
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Missing),
+                ("req".into(), Knowledge::Missing),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "k7_u64_other",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Missing),
+                ("rank".into(), Knowledge::Value(json!(5))),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+    ]);
+    let f_src = NarrowFixture::new(&narrow_src_schema(1, "string"));
+    f_src.append(vec![narrow_src_edit(
+        "s1_absent_source",
+        Coverage::Complete,
+        100,
+        BTreeMap::new(),
+    )]);
+    // Rewrite k2_other_ns and k3_other_type stored `intent` directly in SQLite.
+    {
+        let conn = ont_sql::rusqlite::Connection::open(f.path().join("test.sqlite")).unwrap();
+        for (key, bad_ref) in [
+            ("k2_other_ns", ref_other_ns),
+            ("k3_other_type", ref_other_type),
+        ] {
+            let fields = json!({
+                "intent": {"kind": "value", "value": bad_ref},
+                "route": {"kind": "value", "value": "intent"},
+                "req": {"kind": "value", "value": "ok"}
+            })
+            .to_string();
+            conn.execute(
+                "UPDATE heads SET fields = ?1 WHERE type = 'item' AND key = ?2",
+                [fields, key.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    // Refs with same native_key and different namespace or object_type are dropped.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"eq": ["intent", ref_t1]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 2, "{ans}"); // k1_match, k4_ruled_out_by_p5
+    // k5_absent_opt (intent=Missing, kept) + k7_u64_other (intent=Missing, kept) + k1 + k4 = 4;
+    // k2_other_ns and k3_other_type are dropped; k6_hidden is hidden.
+    assert_eq!(ans["result"]["basis"]["scanned"], 4, "{ans}");
+
+    // Empty `in` drops every fresh complete head with declared type or R11 null,
+    // keeps explicit missing and source-owned absent.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"in": ["route", []]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 0, "{ans}");
+    let sans = f_src.ask(
+        "search",
+        &json!({"object_type": "src_item", "where": {"in": ["route", []]}}),
+    );
+    assert_eq!(sans["result"]["basis"]["matched"], 0, "{sans}");
+    assert_eq!(sans["result"]["basis"]["scanned"], 1, "{sans}");
+
+    // Two leaves on one property: impossible conjunction drops every fresh complete string head.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [
+            {"eq": ["route", "intent"]},
+            {"eq": ["route", "subject"]}
+        ]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 0, "{ans}");
+
+    // More than 4 leaves: 5th leaf (p5) still drops k4_ruled_out_by_p5.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [
+            {"eq": ["intent", ref_t1]},
+            {"eq": ["route", "intent"]},
+            {"eq": ["status", "open"]},
+            {"eq": ["rank", 7]},
+            {"eq": ["p5", "five"]}
+        ]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 1, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 1, "{ans}");
+
+    // u64 value above i64::MAX: k7_u64_other (rank=5, integer) is dropped.
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"eq": ["rank", u64::MAX]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 0, "{ans}");
+
+    // `$key` beside other leaves keeps `$key` fast path (no narrowing of other leaves).
+    let ans = f.ask(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [
+            {"eq": ["route", "intent"]},
+            {"eq": ["$key", "k2_other_ns"]},
+            {"eq": ["intent", ref_t1]}
+        ]}}),
+    );
+    assert_eq!(ans["result"]["basis"]["matched"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["scanned"], 1, "{ans}");
+}
+
+#[test]
+fn narrow_search_leaves_around_aggregate_render_unchanged() {
+    // spec: specs/ont/read-sql.md#R6
+    // spec: specs/ont/read.md#R32
+    let f = NarrowFixture::new(&narrow_schema(1, "string"));
+    f.append(vec![
+        narrow_edit(
+            "item",
+            "m1",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("status".into(), Knowledge::Value(json!("ready"))),
+                ("route".into(), Knowledge::Value(json!("intent"))),
+                (
+                    "intent".into(),
+                    Knowledge::Value(target_ref("test", "root", "t1")),
+                ),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+        narrow_edit(
+            "item",
+            "m2_unknown_first_false_second",
+            "public",
+            Coverage::Complete,
+            100,
+            BTreeMap::from([
+                ("status".into(), Knowledge::Missing),
+                ("route".into(), Knowledge::Value(json!("subject"))),
+                ("intent".into(), Knowledge::Missing),
+                ("req".into(), Knowledge::Value(json!("ok"))),
+            ]),
+        ),
+    ]);
+    let filter = json!({"all": [{"eq": ["status", "ready"]}, {"eq": ["route", "intent"]}]});
+    let s = f.ask("search", &json!({"object_type": "item", "where": filter}));
+    assert_eq!(s["result"]["basis"]["scanned"], 1, "{s}");
+    assert_eq!(s["result"]["basis"]["matched"], 1, "{s}");
+    assert_eq!(s["result"]["basis"]["qualified"], true, "{s}");
+
+    let agg = f.ask(
+        "aggregate",
+        &json!({"object_type": "item", "where": filter, "metrics": ["count"]}),
+    );
+    assert_eq!(agg["result"]["basis"]["scanned"], 2, "{agg}");
+
+    let around = f.ask(
+        "around",
+        &json!({"from": {"object_type": "item", "where": filter}, "path": ["target"]}),
+    );
+    assert_eq!(around["result"]["basis"]["scanned"], 2, "{around}");
+
+    // For render, 10,000 heads with status=Missing and route=subject still hit
+    // result_too_large because render does not set narrow=true.
+    let f_render = NarrowFixture::new(&narrow_schema(1, "string"));
+    let edits: Vec<_> = (0..10_001)
+        .map(|i| {
+            narrow_edit(
+                "item",
+                &format!("r-{i:05}"),
+                "public",
+                Coverage::Complete,
+                100,
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Missing),
+                    ("route".into(), Knowledge::Value(json!("subject"))),
+                    ("req".into(), Knowledge::Value(json!("ok"))),
+                ]),
+            )
+        })
+        .collect();
+    f_render.append(edits);
+    let r = f_render.ask("render", &json!({"view": "narrowed_view"}));
+    assert_eq!(r["code"], "result_too_large", "{r}");
+    // Search on the exact same store answers with scanned=0.
+    let s = f_render.ask("search", &json!({"object_type": "item", "where": filter}));
+    assert_eq!(s["status"], "ok", "{s}");
+    assert_eq!(s["result"]["basis"]["scanned"], 0, "{s}");
+}
+
+// Simple deterministic PRNG for property tests (no new dependencies).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+/// Independent 3-valued oracle for the narrow-search property test.
+fn oracle_eval(
+    f: &Value,
+    fields: &BTreeMap<String, Knowledge>,
+    ontology_owned: bool,
+    optional_props: &[&str],
+    key: &str,
+) -> Option<bool> {
+    let val_of = |p: &str| -> (Option<Value>, bool) {
+        if p == "$key" {
+            return (Some(Value::String(key.to_string())), false);
+        }
+        match fields.get(p) {
+            Some(Knowledge::Value(v)) => (Some(v.clone()), false),
+            Some(_) => (None, false),
+            None => (None, ontology_owned && optional_props.contains(&p)),
+        }
+    };
+    let obj = f.as_object().unwrap();
+    if let Some(arr) = obj.get("all") {
+        let mut acc = Some(true);
+        for c in arr.as_array().unwrap() {
+            match oracle_eval(c, fields, ontology_owned, optional_props, key) {
+                Some(false) => return Some(false),
+                None => acc = None,
+                Some(true) => {}
+            }
+        }
+        return acc;
+    }
+    if let Some(arr) = obj.get("any") {
+        let mut acc = Some(false);
+        for c in arr.as_array().unwrap() {
+            match oracle_eval(c, fields, ontology_owned, optional_props, key) {
+                Some(true) => return Some(true),
+                None => acc = None,
+                Some(false) => {}
+            }
+        }
+        return acc;
+    }
+    if let Some(arr) = obj.get("none") {
+        let mut acc = Some(false);
+        for c in arr.as_array().unwrap() {
+            match oracle_eval(c, fields, ontology_owned, optional_props, key) {
+                Some(true) => return Some(false),
+                None => acc = None,
+                Some(false) => {}
+            }
+        }
+        return acc.map(|b| !b);
+    }
+    if let Some(p) = obj.get("unresolved").and_then(Value::as_str) {
+        let (v, is_null) = val_of(p);
+        return Some(is_null || v.is_none());
+    }
+    let cmp_num_or_str = |a: &Value, b: &Value| -> Option<std::cmp::Ordering> {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => {
+                let wx = x
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| x.as_u64().map(i128::from))?;
+                let wy = y
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| y.as_u64().map(i128::from))?;
+                Some(wx.cmp(&wy))
+            }
+            (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+            _ => None,
+        }
+    };
+    if let Some(pair) = obj.get("eq").and_then(Value::as_array) {
+        let (v, is_null) = val_of(pair[0].as_str().unwrap());
+        return if is_null {
+            Some(false)
+        } else {
+            v.map(|have| have == pair[1])
+        };
+    }
+    if let Some(pair) = obj.get("ne").and_then(Value::as_array) {
+        let (v, is_null) = val_of(pair[0].as_str().unwrap());
+        return if is_null {
+            Some(true)
+        } else {
+            v.map(|have| have != pair[1])
+        };
+    }
+    if let Some(pair) = obj.get("in").and_then(Value::as_array) {
+        let (v, is_null) = val_of(pair[0].as_str().unwrap());
+        let vs = pair[1].as_array().unwrap();
+        return if is_null {
+            Some(false)
+        } else {
+            v.map(|have| vs.contains(&have))
+        };
+    }
+    if let Some(pair) = obj.get("lt").and_then(Value::as_array) {
+        let (v, is_null) = val_of(pair[0].as_str().unwrap());
+        return if is_null {
+            Some(false)
+        } else {
+            v.map(|have| cmp_num_or_str(&have, &pair[1]) == Some(std::cmp::Ordering::Less))
+        };
+    }
+    if let Some(pair) = obj.get("gt").and_then(Value::as_array) {
+        let (v, is_null) = val_of(pair[0].as_str().unwrap());
+        return if is_null {
+            Some(false)
+        } else {
+            v.map(|have| cmp_num_or_str(&have, &pair[1]) == Some(std::cmp::Ordering::Greater))
+        };
+    }
+    panic!("unexpected filter: {f}");
+}
+
+fn oracle_declared_type(prop: &str) -> &'static str {
+    match prop {
+        "intent" => "object",
+        "rank" => "number",
+        "flag" => "boolean",
+        _ => "string",
+    }
+}
+
+fn oracle_json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Object(_) => "object",
+        Value::Array(_) => "array",
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::Null => "null",
+    }
+}
+
+fn oracle_necessary_leaves(f: &Value, out: &mut Vec<(String, Vec<Value>)>) {
+    let obj = f.as_object().unwrap();
+    if let Some(arr) = obj.get("all") {
+        for c in arr.as_array().unwrap() {
+            oracle_necessary_leaves(c, out);
+        }
+    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array) {
+        let p = pair[0].as_str().unwrap();
+        if p != "$key" {
+            out.push((p.to_string(), vec![pair[1].clone()]));
+        }
+    } else if let Some(pair) = obj.get("in").and_then(Value::as_array) {
+        let p = pair[0].as_str().unwrap();
+        if p != "$key" {
+            out.push((p.to_string(), pair[1].as_array().unwrap().clone()));
+        }
+    }
+}
+
+fn oracle_has_key_leaf(f: &Value) -> bool {
+    let obj = f.as_object().unwrap();
+    if let Some(arr) = obj.get("all") {
+        arr.as_array().unwrap().iter().any(oracle_has_key_leaf)
+    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array) {
+        pair[0].as_str() == Some("$key")
+    } else if let Some(pair) = obj.get("in").and_then(Value::as_array) {
+        pair[0].as_str() == Some("$key")
+    } else {
+        false
+    }
+}
+
+fn oracle_comparison_props(f: &Value, out: &mut Vec<String>) {
+    let obj = f.as_object().unwrap();
+    for k in ["all", "any", "none"] {
+        if let Some(arr) = obj.get(k) {
+            for c in arr.as_array().unwrap() {
+                oracle_comparison_props(c, out);
+            }
+            return;
+        }
+    }
+    for k in ["eq", "ne", "in", "lt", "gt"] {
+        if let Some(pair) = obj.get(k).and_then(Value::as_array) {
+            let p = pair[0].as_str().unwrap();
+            if p != "$key" && !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+            return;
+        }
+    }
+}
+
+fn random_filter(rng: &mut Rng, depth: usize, ontology_owned: bool) -> Value {
+    if depth == 0 || (depth < 3 && rng.pick(3) == 0) {
+        let props: &[&str] = if ontology_owned {
+            &[
+                "route", "intent", "status", "rank", "flag", "extra", "req", "$key",
+            ]
+        } else {
+            &["route", "status", "rank", "extra", "$key"]
+        };
+        let p = props[rng.pick(props.len())];
+        let val = |rng: &mut Rng, p: &str| match p {
+            "intent" => match rng.pick(3) {
+                0 => target_ref("test", "root", "t1"),
+                1 => target_ref("test", "root", "t2"),
+                _ => target_ref("other", "root", "t1"),
+            },
+            "rank" => match rng.pick(4) {
+                0 => json!(1),
+                1 => json!(5),
+                2 => json!(-3),
+                _ => json!(u64::MAX),
+            },
+            "flag" => json!(rng.pick(2) == 0),
+            "route" => json!(["intent", "subject", "aside"][rng.pick(3)]),
+            "status" => json!(["open", "closed", "ready"][rng.pick(3)]),
+            "extra" => json!(["x", "y"][rng.pick(2)]),
+            "req" => json!(["ok", "no"][rng.pick(2)]),
+            _ => json!(format!("h{:02}", rng.pick(24))),
+        };
+        return match rng.pick(7) {
+            0 => json!({"eq": [p, val(rng, p)]}),
+            1 => json!({"ne": [p, val(rng, p)]}),
+            2 => {
+                let n = rng.pick(4); // includes empty `in`!
+                let vs: Vec<Value> = (0..n).map(|_| val(rng, p)).collect();
+                json!({"in": [p, vs]})
+            }
+            3 if matches!(p, "rank" | "route" | "status" | "extra" | "req" | "$key") => {
+                json!({"lt": [p, val(rng, p)]})
+            }
+            4 if matches!(p, "rank" | "route" | "status" | "extra" | "req" | "$key") => {
+                json!({"gt": [p, val(rng, p)]})
+            }
+            5 if p != "$key" => json!({"unresolved": p}),
+            _ => json!({"eq": [p, val(rng, p)]}),
+        };
+    }
+    let op = ["all", "any", "none"][rng.pick(3)];
+    let n = 1 + rng.pick(3);
+    let children: Vec<Value> = (0..n)
+        .map(|_| random_filter(rng, depth - 1, ontology_owned))
+        .collect();
+    json!({op: children})
+}
+
+fn random_knowledge(rng: &mut Rng, prop: &str) -> Option<Knowledge> {
+    match rng.pick(12) {
+        0 => None, // absent
+        1 => Some(Knowledge::Missing),
+        2 => Some(Knowledge::Null),
+        3 => Some(Knowledge::Blank),
+        4 => Some(Knowledge::Unknown),
+        5 => Some(Knowledge::NotPerformed),
+        _ => Some(Knowledge::Value(match prop {
+            "intent" => match rng.pick(3) {
+                0 => target_ref("test", "root", "t1"),
+                1 => target_ref("test", "root", "t2"),
+                _ => target_ref("test", "root", "t3"),
+            },
+            "rank" => match rng.pick(4) {
+                0 => json!(1),
+                1 => json!(5),
+                2 => json!(-3),
+                _ => json!(u64::MAX),
+            },
+            "flag" => json!(rng.pick(2) == 0),
+            "route" => json!(["intent", "subject", "aside"][rng.pick(3)]),
+            "status" => json!(["open", "closed", "ready"][rng.pick(3)]),
+            "extra" => json!(["x", "y"][rng.pick(2)]),
+            "req" => json!(["ok", "no"][rng.pick(2)]),
+            _ => json!("x"),
+        })),
+    }
+}
+
+#[test]
+fn narrow_search_property_matches_oracle_on_sqlite() {
+    // spec: specs/ont/read-sql.md#R5
+    // spec: specs/ont/read-sql.md#R6
+    let mut rng = Rng(0x2026_1226_CAFE_BABE);
+    // Install v1 with `extra` as integer, write some heads with wrong-type `extra`,
+    // then upgrade to v2 with `extra` as string.
+    let f = NarrowFixture::new(&narrow_schema(1, "integer"));
+    let mut v1_edits = Vec::new();
+    type OracleHead = (String, Coverage, u64, BTreeMap<String, Knowledge>);
+    let mut model: BTreeMap<(String, String), OracleHead> = BTreeMap::new();
+    for i in 0..8usize {
+        let key = format!("h{i:02}");
+        let tenant = if i == 7 { "private" } else { "public" };
+        let cov = if i.is_multiple_of(3) {
+            Coverage::Partial
+        } else {
+            Coverage::Complete
+        };
+        let fresh = [9u64, 10, 11][i % 3];
+        let fields = BTreeMap::from([
+            (
+                "route".into(),
+                Knowledge::Value(json!(["intent", "subject"][i % 2])),
+            ),
+            ("extra".into(), Knowledge::Value(json!(i as i64))),
+            ("req".into(), Knowledge::Value(json!("ok"))),
+        ]);
+        v1_edits.push(narrow_edit(
+            "item",
+            &key,
+            tenant,
+            cov.clone(),
+            fresh,
+            fields.clone(),
+        ));
+        model.insert(("item".into(), key), (tenant.into(), cov, fresh, fields));
+    }
+    f.append(v1_edits);
+    f.install(&narrow_schema(2, "string"));
+
+    let mut v2_edits = Vec::new();
+    for i in 8..28 {
+        let key = format!("h{i:02}");
+        let tenant = if rng.pick(6) == 0 {
+            "private"
+        } else {
+            "public"
+        };
+        let cov = if rng.pick(4) == 0 {
+            Coverage::Partial
+        } else {
+            Coverage::Complete
+        };
+        let fresh = [9u64, 10, 11][rng.pick(3)];
+        let mut fields = BTreeMap::new();
+        for p in &["route", "intent", "status", "rank", "flag", "extra", "req"] {
+            if let Some(k) = random_knowledge(&mut rng, p) {
+                fields.insert((*p).to_string(), k);
+            } else if *p == "req" {
+                fields.insert((*p).to_string(), Knowledge::Missing);
+            }
+        }
+        v2_edits.push(narrow_edit(
+            "item",
+            &key,
+            tenant,
+            cov.clone(),
+            fresh,
+            fields.clone(),
+        ));
+        model.insert(("item".into(), key), (tenant.into(), cov, fresh, fields));
+    }
+    f.append(v2_edits);
+
+    let f_src = NarrowFixture::new(&narrow_src_schema(1, "integer"));
+    let mut src_v1 = Vec::new();
+    for i in 0..4usize {
+        let key = format!("h{i:02}");
+        let cov = if i.is_multiple_of(2) {
+            Coverage::Partial
+        } else {
+            Coverage::Complete
+        };
+        let fresh = [9u64, 10, 11][i % 3];
+        let fields = BTreeMap::from([
+            (
+                "route".into(),
+                Knowledge::Value(json!(["intent", "subject"][i % 2])),
+            ),
+            ("extra".into(), Knowledge::Value(json!(i as i64))),
+        ]);
+        src_v1.push(narrow_src_edit(&key, cov.clone(), fresh, fields.clone()));
+        model.insert(
+            ("src_item".into(), key),
+            ("public".into(), cov, fresh, fields),
+        );
+    }
+    f_src.append(src_v1);
+    f_src.install(&narrow_src_schema(2, "string"));
+    let mut src_v2 = Vec::new();
+    for i in 4..24 {
+        let key = format!("h{i:02}");
+        let cov = if rng.pick(4) == 0 {
+            Coverage::Partial
+        } else {
+            Coverage::Complete
+        };
+        let fresh = [9u64, 10, 11][rng.pick(3)];
+        let mut fields = BTreeMap::new();
+        for p in &["route", "status", "rank", "extra"] {
+            if let Some(k) = random_knowledge(&mut rng, p) {
+                fields.insert((*p).to_string(), k);
+            }
+        }
+        src_v2.push(narrow_src_edit(&key, cov.clone(), fresh, fields.clone()));
+        model.insert(
+            ("src_item".into(), key),
+            ("public".into(), cov, fresh, fields),
+        );
+    }
+    f_src.append(src_v2);
+
+    let item_opt = ["route", "intent", "status", "rank", "flag", "extra"];
+    for _ in 0..80 {
+        let ontology_owned = rng.pick(2) == 0;
+        let ty = if ontology_owned { "item" } else { "src_item" };
+        let opt_props: &[&str] = if ontology_owned { &item_opt } else { &[] };
+        let filter = random_filter(&mut rng, 3, ontology_owned);
+        let mut necessary = Vec::new();
+        oracle_necessary_leaves(&filter, &mut necessary);
+        let has_key = oracle_has_key_leaf(&filter);
+        let mut used_props = Vec::new();
+        oracle_comparison_props(&filter, &mut used_props);
+
+        let mut want_ids = Vec::new();
+        let mut want_scanned = 0u64;
+        let mut want_unresolved_excluded = 0u64;
+        let mut want_stale = 0u64;
+        let mut want_partial = 0u64;
+        let mut want_used_unresolved = false;
+
+        for ((mty, key), (tenant, cov, fresh, fields)) in &model {
+            if mty != ty || tenant != "public" {
+                continue;
+            }
+            let is_cand = if has_key {
+                // Verify $key candidate match directly from oracle filter.
+                let mut key_vals = Vec::new();
+                fn find_k(f: &Value, out: &mut Vec<String>) -> bool {
+                    let obj = f.as_object().unwrap();
+                    if let Some(arr) = obj.get("all") {
+                        for c in arr.as_array().unwrap() {
+                            if find_k(c, out) {
+                                return true;
+                            }
+                        }
+                        false
+                    } else if let Some(pair) = obj.get("eq").and_then(Value::as_array)
+                        && pair[0].as_str() == Some("$key")
+                    {
+                        out.push(pair[1].as_str().unwrap().to_string());
+                        true
+                    } else if let Some(pair) = obj.get("in").and_then(Value::as_array)
+                        && pair[0].as_str() == Some("$key")
+                    {
+                        out.extend(
+                            pair[1]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_str().unwrap().to_string()),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                find_k(&filter, &mut key_vals);
+                key_vals.contains(key)
+            } else if necessary.is_empty() || *fresh < 10 {
+                true
+            } else if *cov == Coverage::Complete
+                && necessary.iter().any(|(p, vs)| {
+                    if !fields.contains_key(p) && ontology_owned && opt_props.contains(&p.as_str())
+                    {
+                        return true;
+                    }
+                    match fields.get(p) {
+                        Some(Knowledge::Value(v)) => {
+                            oracle_json_type(v) == oracle_declared_type(p) && !vs.contains(v)
+                        }
+                        _ => false,
+                    }
+                })
+            {
+                false
+            } else {
+                // Check standard R6 admission for non-dropped rows.
+                let (p0, vs0) = &necessary[0];
+                let hit = matches!(fields.get(p0), Some(Knowledge::Value(v)) if vs0.contains(v));
+                hit || used_props.iter().any(|p| match fields.get(p) {
+                    Some(Knowledge::Value(v)) => {
+                        *cov != Coverage::Complete || oracle_json_type(v) != oracle_declared_type(p)
+                    }
+                    Some(_) => true,
+                    None => !(ontology_owned && opt_props.contains(&p.as_str())),
+                })
+            };
+            if !is_cand {
+                continue;
+            }
+            want_scanned += 1;
+            if *fresh < 10 {
+                want_stale += 1;
+            }
+            if *cov == Coverage::Partial {
+                want_partial += 1;
+            }
+            let verdict = oracle_eval(&filter, fields, ontology_owned, opt_props, key);
+            if verdict != Some(false) {
+                let all_resolved = used_props.iter().all(|p| {
+                    matches!(fields.get(p), Some(Knowledge::Value(_)))
+                        || (!fields.contains_key(p)
+                            && ontology_owned
+                            && opt_props.contains(&p.as_str()))
+                });
+                if !all_resolved {
+                    want_used_unresolved = true;
+                }
+            }
+            match verdict {
+                Some(true) => want_ids.push(key.clone()),
+                None => want_unresolved_excluded += 1,
+                Some(false) => {}
+            }
+        }
+
+        let target = if ontology_owned { &f } else { &f_src };
+        let ans = target.ask(
+            "search",
+            &json!({"object_type": ty, "where": filter, "limit": 1000}),
+        );
+        assert_eq!(ans["status"], "ok", "{ty} {filter} {ans}");
+        let got_ids: Vec<String> = ans["result"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"]["native_key"].as_str().unwrap().to_string())
+            .collect();
+        let basis = &ans["result"]["basis"];
+        let want_qualified = want_stale == 0
+            && want_partial == 0
+            && want_unresolved_excluded == 0
+            && !want_used_unresolved;
+        assert_eq!(got_ids, want_ids, "ids {ty} {filter}");
+        assert_eq!(
+            basis["scanned"], want_scanned,
+            "scanned {ty} {filter} {basis}"
+        );
+        assert_eq!(
+            basis["matched"],
+            want_ids.len() as u64,
+            "matched {ty} {filter}"
+        );
+        assert_eq!(basis["stale"], want_stale, "stale {ty} {filter}");
+        assert_eq!(basis["partial"], want_partial, "partial {ty} {filter}");
+        assert_eq!(
+            basis["unresolved_excluded"], want_unresolved_excluded,
+            "unresolved_excluded {ty} {filter}"
+        );
+        assert_eq!(
+            basis["qualified"], want_qualified,
+            "qualified {ty} {filter}"
+        );
+    }
 }
