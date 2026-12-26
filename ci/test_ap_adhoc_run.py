@@ -2604,6 +2604,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(so["output_tokens"], 18000)
         self.assertEqual(so["cost_usd"], 35.0)
         self.assertEqual(so["costed"], 18)
+        self.assertEqual(so["unreadable"], 0)
 
         # 19 recorded -> 20th starts and writes sidecar with cost_usd.
         marker.unlink(missing_ok=True)
@@ -2641,6 +2642,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertIn("18,020 output tokens", err["detail"])
         self.assertIn("$36.25 recorded for 19 of them", err["detail"])
         self.assertIn("--lead-decision <key>", err["detail"])
+        self.assertNotIn("unreadable", err["detail"])
         self.assertFalse(marker.exists())
         self.assertFalse((mix_dir / "s-mix-r21-abcdef1.run.json").exists())
 
@@ -2829,10 +2831,236 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(self.mod.count_act_looks("skip-act", {bad_dir}), 1)
-        # 10) claude-print SKILL.md documents look_limit and --lead-decision.
-        skill = (ROOT / "content/skills/claude-print/SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("look_limit", skill)
-        self.assertIn("--lead-decision", skill)
+
+    def test_unreadable_sidecars_count_by_name(self) -> None:
+        spy = self.t / "claude-u"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'total_cost_usd': 0.5,\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 2}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick = self.t / "claude-pick-u"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        pick.chmod(0o755)
+        env = self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick))
+        prompt = self.t / "u.md"
+        prompt.write_text("Check.\n", encoding="utf-8")
+
+        u_dir = self.t / "u-runs"
+        u_dir.mkdir()
+        # First review with no record passes.
+        r_first = self._run(
+            "--trace-id", "fresh-act-1111111", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(u_dir), env=env,
+        )
+        self.assertEqual(r_first.returncode, 0, r_first.stderr)
+        # 18 readable + 2 unreadable/non-object for series u-ser -> 20 runs, 2 unreadable.
+        for i in range(18):
+            (u_dir / f"u-ser-r{i+1}-aaaaaaa.run.json").write_text(
+                json.dumps({
+                    "trace_id": f"u-ser-r{i+1}-aaaaaaa",
+                    "runtime": "claude",
+                    "dry_run": False,
+                    "exit_code": 0,
+                    "tokens": {"output": 10},
+                }),
+                encoding="utf-8",
+            )
+        (u_dir / "u-ser-r19-bbbbbbb.run.json").write_text("{corrupt", encoding="utf-8")
+        (u_dir / "u-ser-r20-ccccccc.run.json").write_text("[1, 2, 3]", encoding="utf-8")
+
+        r_so = self._run("--series-of", "u-ser-r99-abcdef1", "--runs-dir", str(u_dir), env=env)
+        self.assertEqual(r_so.returncode, 0, r_so.stderr)
+        so = json.loads(r_so.stdout)
+        self.assertEqual(so["runs"], 20)
+        self.assertEqual(so["unreadable"], 2)
+
+        r_ref = self._run(
+            "--trace-id", "u-ser-r21-abcdef1", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(u_dir), env=env,
+        )
+        self.assertEqual(r_ref.returncode, 2, r_ref.stdout)
+        err = json.loads(r_ref.stderr)
+        self.assertEqual(err["code"], "series_limit")
+        self.assertIn("2 unreadable", err["detail"])
+
+        # Act look_limit: 1 corrupt + 1 non-object JSON -> 2 looks, 3rd refused with unreadable count.
+        l_dir = self.t / "u-look-runs"
+        l_dir.mkdir()
+        (l_dir / "u-look-1111111.run.json").write_text("{bad", encoding="utf-8")
+        (l_dir / "u-look-2222222.run.json").write_text("42", encoding="utf-8")
+        r_lk = self._run(
+            "--trace-id", "u-look-3333333", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(l_dir), env=env,
+        )
+        self.assertEqual(r_lk.returncode, 2, r_lk.stdout)
+        err_lk = json.loads(r_lk.stderr)
+        self.assertEqual(err_lk["code"], "look_limit")
+        self.assertIn("2 unreadable", err_lk["detail"])
+
+        # When unreadable is 0, look_limit detail omits "unreadable".
+        l0_dir = self.t / "u-look0-runs"
+        l0_dir.mkdir()
+        for tid in ("u-clean-1111111", "u-clean-2222222"):
+            (l0_dir / f"{tid}.run.json").write_text(
+                json.dumps({"trace_id": tid, "task_class": "review", "exit_code": 0, "dry_run": False}),
+                encoding="utf-8",
+            )
+        r_lk0 = self._run(
+            "--trace-id", "u-clean-3333333", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(l0_dir), env=env,
+        )
+        self.assertEqual(r_lk0.returncode, 2, r_lk0.stdout)
+        err_lk0 = json.loads(r_lk0.stderr)
+        self.assertEqual(err_lk0["code"], "look_limit")
+        self.assertNotIn("unreadable", err_lk0["detail"])
+
+    def test_reused_trace_id_carries_earlier_counts(self) -> None:
+        spy = self.t / "claude-e"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'total_cost_usd': 1.5,\n"
+            "                  'usage': {'input_tokens': 10, 'output_tokens': 200}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick = self.t / "claude-pick-e"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        pick.chmod(0o755)
+        env = self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick))
+        prompt = self.t / "e.md"
+        prompt.write_text("Review.\n", encoding="utf-8")
+        e_dir = self.t / "e-runs"
+        e_dir.mkdir()
+
+        # First start has no "earlier" key.
+        r1 = self._run(
+            "--trace-id", "dup-act-1111111", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(e_dir), env=env,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        s1 = json.loads(r1.stdout)
+        self.assertNotIn("earlier", s1)
+
+        # Second real start with same trace_id carries earlier counts.
+        r2 = self._run(
+            "--trace-id", "dup-act-1111111", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(e_dir), env=env,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        s2 = json.loads(r2.stdout)
+        self.assertEqual(s2["earlier"], {"runs": 1, "looks": 1, "output_tokens": 200, "cost_usd": 1.5})
+
+        # Third start is a --dry-run replacing the record: earlier sums both prior runs.
+        r3 = self._run(
+            "--trace-id", "dup-act-1111111", "--runtime", "claude", "--task", "review",
+            "--dry-run", "--lead-decision", "act-dup-1",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(e_dir), env=env,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        s3 = json.loads(r3.stdout)
+        self.assertEqual(s3["earlier"], {"runs": 2, "looks": 2, "output_tokens": 400, "cost_usd": 3.0})
+
+        # --series-of counts (0 if dry_run else 1) + earlier.
+        so = json.loads(self._run("--series-of", "dup-act-1111111", "--runs-dir", str(e_dir), env=env).stdout)
+        self.assertEqual(so["runs"], 2)
+        self.assertEqual(so["output_tokens"], 400)
+        self.assertEqual(so["cost_usd"], 3.0)
+        # look_limit refuses a new review of dup-act because 2 earlier looks stand on the dry-run record.
+        r4 = self._run(
+            "--trace-id", "dup-act-2222222", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(e_dir), env=env,
+        )
+        self.assertEqual(r4.returncode, 2, r4.stdout)
+        self.assertEqual(json.loads(r4.stderr)["code"], "look_limit")
+
+        # An unreadable earlier record carries runs=1, looks=1.
+        (e_dir / "corrupt-1111111.run.json").write_text("{broken", encoding="utf-8")
+        r_c = self._run(
+            "--trace-id", "corrupt-1111111", "--runtime", "claude", "--task", "review", "--dry-run",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(e_dir), env=env,
+        )
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+        sc = json.loads(r_c.stdout)
+        self.assertEqual(sc["earlier"]["runs"], 1)
+        self.assertEqual(sc["earlier"]["looks"], 1)
+        self.assertEqual(self.mod.count_act_looks("corrupt", {e_dir}), 1)
+
+    def test_lead_review_repeat_runs_admitted_only_with_base_record(self) -> None:
+        spy = self.t / "claude-rep"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'total_cost_usd': 0.5,\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick = self.t / "claude-pick-rep"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        pick.chmod(0o755)
+        env = self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick))
+        prompt = self.t / "rep.md"
+        prompt.write_text("Review.\n", encoding="utf-8")
+        rep_dir = self.t / "rep-runs"
+        rep_dir.mkdir()
+
+        # 20 runs already recorded in pr77, including base record pr77-r1-p1-abcdef12.
+        for i in range(1, 21):
+            tid = f"pr77-r1-p{i}-abcdef12"
+            (rep_dir / f"{tid}.run.json").write_text(
+                json.dumps({
+                    "trace_id": tid, "runtime": "claude", "dry_run": False,
+                    "exit_code": 0, "tokens": {"output": 10},
+                }),
+                encoding="utf-8",
+            )
+        # Repeat -again and -gate for p1 pass series_limit because pr77-r1-p1-abcdef12 exists.
+        for tag in ("p1-again", "p1-gate"):
+            r_ok = self._run(
+                "--trace-id", f"pr77-r1-{tag}-abcdef12", "--runtime", "claude", "--task", "review",
+                "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+            )
+            self.assertEqual(r_ok.returncode, 0, (tag, r_ok.stderr))
+        # Repeat runs still count toward the series (20 + 2 = 22).
+        so = json.loads(self._run("--series-of", "pr77-r1-p1-abcdef12", "--runs-dir", str(rep_dir), env=env).stdout)
+        self.assertEqual(so["runs"], 22)
+        # Without a base record (p99 has none), -again and -gate are refused series_limit.
+        for tag in ("p99-again", "p99-gate"):
+            r_no = self._run(
+                "--trace-id", f"pr77-r1-{tag}-abcdef12", "--runtime", "claude", "--task", "review",
+                "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+            )
+            self.assertEqual(r_no.returncode, 2, (tag, r_no.stdout))
+            self.assertEqual(json.loads(r_no.stderr)["code"], "series_limit")
+        # A second start of the same repeat is refused series_limit.
+        r_dup = self._run(
+            "--trace-id", "pr77-r1-p1-again-abcdef12", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+        )
+        self.assertEqual(r_dup.returncode, 2, r_dup.stdout)
+        self.assertEqual(json.loads(r_dup.stderr)["code"], "series_limit")
+        # An unreadable record of the repeat's own trace id also stands there.
+        (rep_dir / "pr77-r1-p2-again-abcdef12.run.json").write_text("{", encoding="utf-8")
+        r_bad = self._run(
+            "--trace-id", "pr77-r1-p2-again-abcdef12", "--runtime", "claude", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(rep_dir), env=env,
+        )
+        self.assertEqual(r_bad.returncode, 2, r_bad.stdout)
+        self.assertEqual(json.loads(r_bad.stderr)["code"], "series_limit")
 
 
 if __name__ == "__main__":

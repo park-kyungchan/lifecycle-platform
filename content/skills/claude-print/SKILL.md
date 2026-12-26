@@ -15,8 +15,14 @@ The names `opus` and `sonnet` move to the newest model by themselves, and a leve
 
 ## Run it
 
-Run `ap-adhoc-run --runtime claude` in the background for every run that only reads: a review (`--task review`), a counsel (`--task design --role counsel`), or a lookup (`--task lookup`), with `--trace-id`, `--prompt-file`, `--out`, `--session`, and `--read-dir <dir>` for each directory that the prompt names. It sets the switches itself (reading tools only, no MCP servers, the prompt kept out of the store's words of the user), keeps a record with tokens and cost, and counts the run to its series; a bare `claude -p` does none of that. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
+Run `ap-adhoc-run --runtime claude` in the background from a scratch directory for every run that only reads: a review (`--task review`), a counsel (`--task design --role counsel`), or a lookup (`--task lookup`), with `--trace-id`, `--prompt-file`, `--out`, `--session`, and `--read-dir <dir>` for each directory that the prompt names. It sets the switches itself (reading tools only, no MCP servers, the prompt kept out of the store's words of the user), keeps a record with tokens and cost, and counts the run to its series; a bare `claude -p` does none of that. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
 
 The 21st run of a series (`series_limit`) and the third completed review of one act (`look_limit`) are refused, where an act is the trace id without its trailing commit and a series also drops the round and part. `--lead-decision <key>` opens both.
 
 A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store. Because `ap-adhoc-run` cannot write to a worktree, this is the one start by hand, where `AP_REQUEST_SKIP=1` is not optional, since without it the hook records the prompt in the store as words of the user.
+
+```bash
+AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p --model <model> --effort <effort> --permission-mode acceptEdits --allowedTools "Read,Edit,Write,Bash" < prompt.md > report.md 2> run.err
+```
+
+Home, model and effort are what `claude-pick` prints; `FORCE_PROMPT_CACHING_5M=1` writes the prompt cache for five minutes instead of one hour, so leave it out when a single command runs longer than five minutes.
