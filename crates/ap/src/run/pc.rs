@@ -1187,6 +1187,48 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     }
     Ok(bytes)
 }
+/// Why `pc::stage` could not build the payload for a PC launch (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageErr {
+    Nonce,
+    Dir,
+    OriginNotGithub,
+    NotAWorktree,
+    Worktree,
+    PayloadStage,
+    PayloadBundle,
+    PayloadGit,
+    PayloadTar,
+    Payload,
+    ExtraDir,
+    ReadOnlyCopy,
+    ExtraTar,
+    Frame,
+    Prompt,
+    InputClone,
+}
+impl StageErr {
+    #[cfg(test)]
+    pub(super) const ALL: &'static [Self] = &[
+        Self::Nonce,
+        Self::Dir,
+        Self::OriginNotGithub,
+        Self::NotAWorktree,
+        Self::Worktree,
+        Self::PayloadStage,
+        Self::PayloadBundle,
+        Self::PayloadGit,
+        Self::PayloadTar,
+        Self::Payload,
+        Self::ExtraDir,
+        Self::ReadOnlyCopy,
+        Self::ExtraTar,
+        Self::Frame,
+        Self::Prompt,
+        Self::InputClone,
+    ];
+}
+
 /// The launch on the PC (R59): the payload, a fresh nonce, and the words after `systemd-run … --` up
 /// to the CLI's. `cli` are the CLI's words as R11 and R12 build them, `resume` whether it resumes.
 pub(super) fn stage(
@@ -1196,27 +1238,38 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, &'static str> {
+) -> Result<Staged, StageErr> {
     let ctx = Ctx::own();
     let temp = ctx.temp_dir();
     check::sweep_left_stages(&ctx, &temp);
-    let nonce = new_session_id(s).map_err(|_| "nonce")?;
+    let nonce = new_session_id(s).map_err(|_| StageErr::Nonce)?;
     let limits = &q.limits;
     let dir = temp.join(format!("ap-stage.{nonce}"));
-    let guard = check::create_locked_stage(dir.clone()).map_err(|_| "stage")?;
-    let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
-    let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| StageErr::Dir)?;
+    let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
+        "origin_not_github" => StageErr::OriginNotGithub,
+        "not_a_worktree" => StageErr::NotAWorktree,
+        _ => StageErr::Worktree,
+    })?;
+    let first =
+        check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
+            "stage" => StageErr::PayloadStage,
+            "bundle" => StageErr::PayloadBundle,
+            "git" => StageErr::PayloadGit,
+            "tar" => StageErr::PayloadTar,
+            _ => StageErr::Payload,
+        })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
     let x = dir.join("x");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&x)
-        .map_err(|_| "stage")?;
+        .map_err(|_| StageErr::ExtraDir)?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
     let mut members = vec!["egress.py", "patch.sh", "build-limits"];
-    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| "stage")?;
-    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| "stage")?;
+    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| StageErr::ExtraDir)?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| StageErr::ExtraDir)?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -1224,8 +1277,9 @@ pub(super) fn stage(
             p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
         ),
     )
-    .map_err(|_| "stage")?;
+    .map_err(|_| StageErr::ExtraDir)?;
     let main = git(&[
+        "--no-optional-locks",
         "rev-parse",
         "-q",
         "--verify",
@@ -1234,16 +1288,25 @@ pub(super) fn stage(
     .and_then(check::line)
     .filter(|m| check::is_hex(m));
     if let Some(main) = &main {
-        fs::write(x.join("main"), main).map_err(|_| "stage")?;
+        fs::write(x.join("main"), main).map_err(|_| StageErr::ExtraDir)?;
         members.push("main");
         let known = p
             .head
             .as_deref()
-            .filter(|h| git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some())
+            .filter(|h| {
+                git(&[
+                    "--no-optional-locks",
+                    "cat-file",
+                    "-e",
+                    &format!("{h}^{{commit}}"),
+                ])
+                .is_some()
+            })
             .map(|h| format!("^{h}"));
         let file = x.join("main.bundle");
-        let file_text = file.to_str().ok_or("stage")?;
+        let file_text = file.to_str().ok_or(StageErr::ExtraDir)?;
         let mut words = vec![
+            "--no-optional-locks",
             "bundle",
             "create",
             "-q",
@@ -1258,33 +1321,33 @@ pub(super) fn stage(
         }
     }
     if !limits.read_only.is_empty() {
-        fs::create_dir(x.join("ro")).map_err(|_| "stage")?;
+        fs::create_dir(x.join("ro")).map_err(|_| StageErr::ExtraDir)?;
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
-            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| "read_only")?;
+            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| StageErr::ReadOnlyCopy)?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
-        fs::write(x.join("ro-paths"), names).map_err(|_| "stage")?;
+        fs::write(x.join("ro-paths"), names).map_err(|_| StageErr::ExtraDir)?;
         members.extend(["ro", "ro-paths"]);
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err("tar");
+        return Err(StageErr::ExtraTar);
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
-    let mut out = File::create(&frame).map_err(|_| "stage")?;
+    let mut out = File::create(&frame).map_err(|_| StageErr::Frame)?;
     for (name, file) in [("tar", &first), ("extra", &second)] {
-        let mut part = File::open(file).map_err(|_| "stage")?;
-        let size = part.metadata().map_err(|_| "stage")?.len();
-        writeln!(out, "{name} {size}").map_err(|_| "stage")?;
-        std::io::copy(&mut part, &mut out).map_err(|_| "stage")?;
+        let mut part = File::open(file).map_err(|_| StageErr::Frame)?;
+        let size = part.metadata().map_err(|_| StageErr::Frame)?.len();
+        writeln!(out, "{name} {size}").map_err(|_| StageErr::Frame)?;
+        std::io::copy(&mut part, &mut out).map_err(|_| StageErr::Frame)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| "stage")?)
-        .map_err(|_| "stage")?;
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| StageErr::Prompt)?)
+        .map_err(|_| StageErr::Frame)?;
     drop(out);
-    let input = File::open(&frame).map_err(|_| "stage")?;
+    let input = File::open(&frame).map_err(|_| StageErr::Frame)?;
     // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
     // drops the payload bytes once the last descriptor closes.
     for path in [&first, &second, &frame, &dir.join("names")] {
@@ -2543,11 +2606,17 @@ pub(super) fn apply<I: System>(
     if git(s, &words(true)).is_none() {
         return Err(REFUSED);
     }
-    if git(s, &words(false)).is_none() {
+    let git_rw = |s: &mut I, words: &[&str]| {
+        super::git_rw(s, &clean, &q.cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+    };
+    if git_rw(s, &words(false)).is_none() {
         // Back to `HEAD` and the clean state read above: a file the patch made is untracked, a
         // file it changed or removed is tracked.
-        let _ = git(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
-        let _ = git(s, &["clean", "-q", "-f", "-d"]);
+        let _ = git_rw(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
+        let _ = git_rw(s, &["clean", "-q", "-f", "-d"]);
         return Err(REFUSED);
     }
     Ok(member)

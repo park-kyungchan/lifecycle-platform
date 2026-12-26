@@ -104,6 +104,430 @@ const ALIVE: [&str; 5] = [
     "refreshing",
 ];
 
+/// The layer at which an `ap run` failure happened (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CauseLevel {
+    /// Refusals exit 2 without writing a record (`specs/ap/run.md` R7); kept in the closed enum.
+    #[allow(
+        dead_code,
+        reason = "refusals exit 2 without a record (R7); kept in the closed CauseLevel enum (R93)"
+    )]
+    Admission,
+    Place,
+    Stage,
+    Launch,
+    Model,
+    Patch,
+}
+impl CauseLevel {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Admission => "admission",
+            Self::Place => "place",
+            Self::Stage => "stage",
+            Self::Launch => "launch",
+            Self::Model => "model",
+            Self::Patch => "patch",
+        }
+    }
+}
+
+/// The closed vocabulary of innermost causes recorded in `"cause": {"code", "at"}` (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CauseCode {
+    // place
+    NoPcInPolicy,
+    PcHeld,
+    PcHoldUnread,
+    PcUnreachable,
+    PcNotReady,
+    PcSignedOut,
+    PcMemoryLow,
+    PcBusy,
+    PcPatchOwed,
+    PcLost,
+    // stage
+    StageNonceFailed,
+    StageDirFailed,
+    OriginNotGithub,
+    NotAWorktree,
+    WorktreeFailed,
+    PayloadStageFailed,
+    PayloadBundleFailed,
+    PayloadGitFailed,
+    PayloadTarFailed,
+    PayloadFailed,
+    PayloadExtraFailed,
+    PayloadReadOnlyFailed,
+    PayloadExtraTarFailed,
+    PayloadFrameFailed,
+    PayloadPromptFailed,
+    PayloadIoFailed,
+    PromptIoFailed,
+    // launch
+    SessionIdFailed,
+    StreamFileFailed,
+    ErrFileFailed,
+    RecordWriteFailed,
+    HomeCreateFailed,
+    ScratchFailed,
+    DoorFailed,
+    EgressFailed,
+    ApiKeyRefused,
+    ClaudeHomeFailed,
+    ClaudeHomeUnsafe,
+    ClaudeSignInUnfit,
+    ClaudeSignInWriteFailed,
+    AgyHomeFailed,
+    AgyTokenUnreadable,
+    AgyTokenInvalid,
+    AgyTokenWriteFailed,
+    AgyRenewalFailed,
+    CodexHomeFailed,
+    CodexAuthMountFailed,
+    CodexConfigReadFailed,
+    CodexConfigWriteFailed,
+    CodexAuthUnreadable,
+    CodexAuthInvalid,
+    CodexAuthWriteFailed,
+    ClaudeHomeMissing,
+    DebtWriteFailed,
+    SpawnFailed,
+    ConnectionLost,
+    StopUnconfirmed,
+    SignInRevoked,
+    AnswerWriteFailed,
+    // model
+    Timeout,
+    Deadline,
+    TokenCeiling,
+    RateLimitCut,
+    NoResultEvent,
+    NoTurn,
+    ErrorResult,
+    EmptyAnswer,
+    FirstLineMismatch,
+    NoToolCall,
+    // patch
+    PcPatchUnsafe,
+    PcPatchRefused,
+    PcPatchTooLarge,
+    PcPatchKeptOnPc,
+    PcPatchLost,
+    PcPatchWaiting,
+    FrontEndNotYours,
+    FrontEndUnread,
+}
+impl CauseCode {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::NoPcInPolicy => "no_pc_in_policy",
+            Self::PcHeld => "pc_held",
+            Self::PcHoldUnread => "pc_hold_unread",
+            Self::PcUnreachable => "pc_unreachable",
+            Self::PcNotReady => "pc_not_ready",
+            Self::PcSignedOut => "pc_signed_out",
+            Self::PcMemoryLow => "pc_memory_low",
+            Self::PcBusy => "pc_busy",
+            Self::PcPatchOwed => "pc_patch_owed",
+            Self::PcLost => "pc_lost",
+            Self::StageNonceFailed => "stage_nonce_failed",
+            Self::StageDirFailed => "stage_dir_failed",
+            Self::OriginNotGithub => "origin_not_github",
+            Self::NotAWorktree => "not_a_worktree",
+            Self::WorktreeFailed => "worktree_failed",
+            Self::PayloadStageFailed => "payload_stage_failed",
+            Self::PayloadBundleFailed => "payload_bundle_failed",
+            Self::PayloadGitFailed => "payload_git_failed",
+            Self::PayloadTarFailed => "payload_tar_failed",
+            Self::PayloadFailed => "payload_failed",
+            Self::PayloadExtraFailed => "payload_extra_failed",
+            Self::PayloadReadOnlyFailed => "payload_read_only_failed",
+            Self::PayloadExtraTarFailed => "payload_extra_tar_failed",
+            Self::PayloadFrameFailed => "payload_frame_failed",
+            Self::PayloadPromptFailed => "payload_prompt_failed",
+            Self::PayloadIoFailed => "payload_io_failed",
+            Self::PromptIoFailed => "prompt_io_failed",
+            Self::SessionIdFailed => "session_id_failed",
+            Self::StreamFileFailed => "stream_file_failed",
+            Self::ErrFileFailed => "err_file_failed",
+            Self::RecordWriteFailed => "record_write_failed",
+            Self::HomeCreateFailed => "home_create_failed",
+            Self::ScratchFailed => "scratch_failed",
+            Self::DoorFailed => "door_failed",
+            Self::EgressFailed => "egress_failed",
+            Self::ApiKeyRefused => "api_key_refused",
+            Self::ClaudeHomeFailed => "claude_home_failed",
+            Self::ClaudeHomeUnsafe => "claude_home_unsafe",
+            Self::ClaudeSignInUnfit => "claude_sign_in_unfit",
+            Self::ClaudeSignInWriteFailed => "claude_sign_in_write_failed",
+            Self::AgyHomeFailed => "agy_home_failed",
+            Self::AgyTokenUnreadable => "agy_token_unreadable",
+            Self::AgyTokenInvalid => "agy_token_invalid",
+            Self::AgyTokenWriteFailed => "agy_token_write_failed",
+            Self::AgyRenewalFailed => "agy_renewal_failed",
+            Self::CodexHomeFailed => "codex_home_failed",
+            Self::CodexAuthMountFailed => "codex_auth_mount_failed",
+            Self::CodexConfigReadFailed => "codex_config_read_failed",
+            Self::CodexConfigWriteFailed => "codex_config_write_failed",
+            Self::CodexAuthUnreadable => "codex_auth_unreadable",
+            Self::CodexAuthInvalid => "codex_auth_invalid",
+            Self::CodexAuthWriteFailed => "codex_auth_write_failed",
+            Self::ClaudeHomeMissing => "claude_home_missing",
+            Self::DebtWriteFailed => "debt_write_failed",
+            Self::SpawnFailed => "spawn_failed",
+            Self::ConnectionLost => "connection_lost",
+            Self::StopUnconfirmed => "stop_unconfirmed",
+            Self::SignInRevoked => "sign_in_revoked",
+            Self::AnswerWriteFailed => "answer_write_failed",
+            Self::Timeout => "timeout",
+            Self::Deadline => "deadline",
+            Self::TokenCeiling => "token_ceiling",
+            Self::RateLimitCut => "rate_limit_cut",
+            Self::NoResultEvent => "no_result_event",
+            Self::NoTurn => "no_turn",
+            Self::ErrorResult => "error_result",
+            Self::EmptyAnswer => "empty_answer",
+            Self::FirstLineMismatch => "first_line_mismatch",
+            Self::NoToolCall => "no_tool_call",
+            Self::PcPatchUnsafe => "pc_patch_unsafe",
+            Self::PcPatchRefused => "pc_patch_refused",
+            Self::PcPatchTooLarge => "pc_patch_too_large",
+            Self::PcPatchKeptOnPc => "pc_patch_kept_on_pc",
+            Self::PcPatchLost => "pc_patch_lost",
+            Self::PcPatchWaiting => "pc_patch_waiting",
+            Self::FrontEndNotYours => "front_end_not_yours",
+            Self::FrontEndUnread => "front_end_unread",
+        }
+    }
+    const fn level(self) -> CauseLevel {
+        match self {
+            Self::NoPcInPolicy
+            | Self::PcHeld
+            | Self::PcHoldUnread
+            | Self::PcUnreachable
+            | Self::PcNotReady
+            | Self::PcSignedOut
+            | Self::PcMemoryLow
+            | Self::PcBusy
+            | Self::PcPatchOwed
+            | Self::PcLost => CauseLevel::Place,
+            Self::StageNonceFailed
+            | Self::StageDirFailed
+            | Self::OriginNotGithub
+            | Self::NotAWorktree
+            | Self::WorktreeFailed
+            | Self::PayloadStageFailed
+            | Self::PayloadBundleFailed
+            | Self::PayloadGitFailed
+            | Self::PayloadTarFailed
+            | Self::PayloadFailed
+            | Self::PayloadExtraFailed
+            | Self::PayloadReadOnlyFailed
+            | Self::PayloadExtraTarFailed
+            | Self::PayloadFrameFailed
+            | Self::PayloadPromptFailed
+            | Self::PayloadIoFailed
+            | Self::PromptIoFailed => CauseLevel::Stage,
+            Self::SessionIdFailed
+            | Self::StreamFileFailed
+            | Self::ErrFileFailed
+            | Self::RecordWriteFailed
+            | Self::HomeCreateFailed
+            | Self::ScratchFailed
+            | Self::DoorFailed
+            | Self::EgressFailed
+            | Self::ApiKeyRefused
+            | Self::ClaudeHomeFailed
+            | Self::ClaudeHomeUnsafe
+            | Self::ClaudeSignInUnfit
+            | Self::ClaudeSignInWriteFailed
+            | Self::AgyHomeFailed
+            | Self::AgyTokenUnreadable
+            | Self::AgyTokenInvalid
+            | Self::AgyTokenWriteFailed
+            | Self::AgyRenewalFailed
+            | Self::CodexHomeFailed
+            | Self::CodexAuthMountFailed
+            | Self::CodexConfigReadFailed
+            | Self::CodexConfigWriteFailed
+            | Self::CodexAuthUnreadable
+            | Self::CodexAuthInvalid
+            | Self::CodexAuthWriteFailed
+            | Self::ClaudeHomeMissing
+            | Self::DebtWriteFailed
+            | Self::SpawnFailed
+            | Self::ConnectionLost
+            | Self::StopUnconfirmed
+            | Self::SignInRevoked
+            | Self::AnswerWriteFailed => CauseLevel::Launch,
+            Self::Timeout
+            | Self::Deadline
+            | Self::TokenCeiling
+            | Self::RateLimitCut
+            | Self::NoResultEvent
+            | Self::NoTurn
+            | Self::ErrorResult
+            | Self::EmptyAnswer
+            | Self::FirstLineMismatch
+            | Self::NoToolCall => CauseLevel::Model,
+            Self::PcPatchUnsafe
+            | Self::PcPatchRefused
+            | Self::PcPatchTooLarge
+            | Self::PcPatchKeptOnPc
+            | Self::PcPatchLost
+            | Self::PcPatchWaiting
+            | Self::FrontEndNotYours
+            | Self::FrontEndUnread => CauseLevel::Patch,
+        }
+    }
+    fn to_value(self) -> Value {
+        json!({"code": self.word(), "at": self.level().word()})
+    }
+}
+
+/// Every `not_launched` path in `attempt()`, mapped exhaustively to a distinct `CauseCode` (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotLaunched {
+    SessionId,
+    Stage(pc::StageErr),
+    PromptIo,
+    StreamFile,
+    ErrFile,
+    RecordWrite,
+    AgyHomeCreate,
+    Scratch,
+    Door,
+    Egress,
+    ApiKeyRefused,
+    ClaudeHome,
+    ClaudeHomeUnsafe,
+    ClaudeSignInUnfit,
+    ClaudeSignInWrite,
+    AgyHomePrepare,
+    AgyTokenUnreadable,
+    AgyTokenInvalid,
+    AgyTokenWrite,
+    CodexHome,
+    CodexAuthMount,
+    CodexConfigRead,
+    CodexConfigWrite,
+    CodexAuthUnreadable,
+    CodexAuthInvalid,
+    CodexAuthWrite,
+    ClaudeHomeMissing,
+    Spawn,
+}
+impl NotLaunched {
+    const fn unmet(self) -> &'static str {
+        match self {
+            Self::RecordWrite => "write",
+            Self::SessionId
+            | Self::Stage(_)
+            | Self::PromptIo
+            | Self::StreamFile
+            | Self::ErrFile
+            | Self::AgyHomeCreate
+            | Self::Scratch
+            | Self::Door
+            | Self::Egress
+            | Self::ApiKeyRefused
+            | Self::ClaudeHome
+            | Self::ClaudeHomeUnsafe
+            | Self::ClaudeSignInUnfit
+            | Self::ClaudeSignInWrite
+            | Self::AgyHomePrepare
+            | Self::AgyTokenUnreadable
+            | Self::AgyTokenInvalid
+            | Self::AgyTokenWrite
+            | Self::CodexHome
+            | Self::CodexAuthMount
+            | Self::CodexConfigRead
+            | Self::CodexConfigWrite
+            | Self::CodexAuthUnreadable
+            | Self::CodexAuthInvalid
+            | Self::CodexAuthWrite
+            | Self::ClaudeHomeMissing
+            | Self::Spawn => "launch",
+        }
+    }
+    const fn cause(self) -> CauseCode {
+        match self {
+            Self::SessionId => CauseCode::SessionIdFailed,
+            Self::Stage(pc::StageErr::Nonce) => CauseCode::StageNonceFailed,
+            Self::Stage(pc::StageErr::Dir) => CauseCode::StageDirFailed,
+            Self::Stage(pc::StageErr::OriginNotGithub) => CauseCode::OriginNotGithub,
+            Self::Stage(pc::StageErr::NotAWorktree) => CauseCode::NotAWorktree,
+            Self::Stage(pc::StageErr::Worktree) => CauseCode::WorktreeFailed,
+            Self::Stage(pc::StageErr::PayloadStage) => CauseCode::PayloadStageFailed,
+            Self::Stage(pc::StageErr::PayloadBundle) => CauseCode::PayloadBundleFailed,
+            Self::Stage(pc::StageErr::PayloadGit) => CauseCode::PayloadGitFailed,
+            Self::Stage(pc::StageErr::PayloadTar) => CauseCode::PayloadTarFailed,
+            Self::Stage(pc::StageErr::Payload) => CauseCode::PayloadFailed,
+            Self::Stage(pc::StageErr::ExtraDir) => CauseCode::PayloadExtraFailed,
+            Self::Stage(pc::StageErr::ReadOnlyCopy) => CauseCode::PayloadReadOnlyFailed,
+            Self::Stage(pc::StageErr::ExtraTar) => CauseCode::PayloadExtraTarFailed,
+            Self::Stage(pc::StageErr::Frame) => CauseCode::PayloadFrameFailed,
+            Self::Stage(pc::StageErr::Prompt) => CauseCode::PayloadPromptFailed,
+            Self::Stage(pc::StageErr::InputClone) => CauseCode::PayloadIoFailed,
+            Self::PromptIo => CauseCode::PromptIoFailed,
+            Self::StreamFile => CauseCode::StreamFileFailed,
+            Self::ErrFile => CauseCode::ErrFileFailed,
+            Self::RecordWrite => CauseCode::RecordWriteFailed,
+            Self::AgyHomeCreate => CauseCode::HomeCreateFailed,
+            Self::Scratch => CauseCode::ScratchFailed,
+            Self::Door => CauseCode::DoorFailed,
+            Self::Egress => CauseCode::EgressFailed,
+            Self::ApiKeyRefused => CauseCode::ApiKeyRefused,
+            Self::ClaudeHome => CauseCode::ClaudeHomeFailed,
+            Self::ClaudeHomeUnsafe => CauseCode::ClaudeHomeUnsafe,
+            Self::ClaudeSignInUnfit => CauseCode::ClaudeSignInUnfit,
+            Self::ClaudeSignInWrite => CauseCode::ClaudeSignInWriteFailed,
+            Self::AgyHomePrepare => CauseCode::AgyHomeFailed,
+            Self::AgyTokenUnreadable => CauseCode::AgyTokenUnreadable,
+            Self::AgyTokenInvalid => CauseCode::AgyTokenInvalid,
+            Self::AgyTokenWrite => CauseCode::AgyTokenWriteFailed,
+            Self::CodexHome => CauseCode::CodexHomeFailed,
+            Self::CodexAuthMount => CauseCode::CodexAuthMountFailed,
+            Self::CodexConfigRead => CauseCode::CodexConfigReadFailed,
+            Self::CodexConfigWrite => CauseCode::CodexConfigWriteFailed,
+            Self::CodexAuthUnreadable => CauseCode::CodexAuthUnreadable,
+            Self::CodexAuthInvalid => CauseCode::CodexAuthInvalid,
+            Self::CodexAuthWrite => CauseCode::CodexAuthWriteFailed,
+            Self::ClaudeHomeMissing => CauseCode::ClaudeHomeMissing,
+            Self::Spawn => CauseCode::SpawnFailed,
+        }
+    }
+}
+
+fn place_cause(reason: &str) -> CauseCode {
+    match reason {
+        "no_pc_in_policy" => CauseCode::NoPcInPolicy,
+        "pc_held" => CauseCode::PcHeld,
+        "pc_hold_unread" => CauseCode::PcHoldUnread,
+        "pc_unreachable" => CauseCode::PcUnreachable,
+        "pc_not_ready" => CauseCode::PcNotReady,
+        "pc_signed_out" => CauseCode::PcSignedOut,
+        "pc_memory_low" => CauseCode::PcMemoryLow,
+        "pc_busy" => CauseCode::PcBusy,
+        "pc_patch_owed" => CauseCode::PcPatchOwed,
+        _ => CauseCode::PcLost,
+    }
+}
+
+fn patch_cause(reason: &str) -> Option<CauseCode> {
+    match reason {
+        "pc_patch_unsafe" => Some(CauseCode::PcPatchUnsafe),
+        "pc_patch_refused" => Some(CauseCode::PcPatchRefused),
+        "pc_patch_too_large" => Some(CauseCode::PcPatchTooLarge),
+        "pc_patch_kept_on_pc" => Some(CauseCode::PcPatchKeptOnPc),
+        "pc_patch_lost" => Some(CauseCode::PcPatchLost),
+        "pc_patch_waiting" => Some(CauseCode::PcPatchWaiting),
+        "front_end_not_yours" => Some(CauseCode::FrontEndNotYours),
+        _ => None,
+    }
+}
+
 /// The CLI a stage runs on. The only value of the request's `runtime` after it is read: every
 /// place that depends on it matches on it with one arm per variant.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -1452,14 +1876,36 @@ fn base_env(s: &impl System, extra: &[(String, String)]) -> Vec<(String, String)
 /// `status --porcelain=v1 -z`, `diff --name-only -z`) that can exceed `LIMIT` (1 MiB) in
 /// large repositories without raising `host::LIMIT`.
 const FE_PATH_LIST_LIMIT: u64 = 128 * 1024 * 1024;
-/// `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller), messages in C.
+/// Whether a `System::call_limit` failure from Git ended at its time bound (`specs/ap/run.md` R93).
+fn is_git_timeout(f: &Failure) -> bool {
+    f.detail["cause"] == "timeout"
+}
+fn worktree_unreadable_git(f: &Failure) -> Failure {
+    let detail = if is_git_timeout(f) {
+        "git_timeout"
+    } else {
+        "git_failed"
+    };
+    fail("worktree_unreadable", "cwd", json!(detail))
+}
+/// Read-only `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller),
+/// messages in C, with `--no-optional-locks` and one retry on timeout (`specs/ap/run.md` R93).
 fn git(
     s: &mut impl System,
     env: &[(String, String)],
     cwd: &str,
     command: &[&str],
 ) -> Result<crate::host::Reply, Failure> {
-    git_limit(s, env, cwd, command, LIMIT)
+    git_call(s, env, cwd, command, LIMIT, true)
+}
+/// Mutating `git -C <cwd> …` in the CLI's clean environment (no `--no-optional-locks`, no retry).
+fn git_rw(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+) -> Result<crate::host::Reply, Failure> {
+    git_call(s, env, cwd, command, LIMIT, false)
 }
 /// Like `git`, with an explicit stdout byte bound (stderr stays capped at `LIMIT`).
 fn git_limit(
@@ -1468,6 +1914,16 @@ fn git_limit(
     cwd: &str,
     command: &[&str],
     out_limit: u64,
+) -> Result<crate::host::Reply, Failure> {
+    git_call(s, env, cwd, command, out_limit, true)
+}
+fn git_call(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+    read_only: bool,
 ) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
@@ -1478,8 +1934,16 @@ fn git_limit(
     a.extend(args(&["LC_ALL=C", "git", "-C", cwd]));
     // No hook or fsmonitor program of the worktree runs.
     a.extend(args(&crate::review::GIT_SAFE));
+    if read_only {
+        a.push("--no-optional-locks".to_owned());
+    }
     a.extend(args(command));
-    s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
+    match s.call_limit("env", &a, &Value::Null, 10_000, out_limit) {
+        Err(f) if read_only && is_git_timeout(&f) => {
+            s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
+        }
+        other => other,
+    }
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
@@ -1725,7 +2189,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         // gets the fixed short list only: the request's `env` (a `GIT_DIR`) cannot skip it.
         let clean = self::base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
-            .map_err(|_| error("worktree_unreadable", "cwd"))?;
+            .map_err(|f| worktree_unreadable_git(&f))?;
         if inside.success && inside.stdout == b"true\n" {
             let status = git(
                 s,
@@ -1733,13 +2197,17 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
                 &cwd,
                 &["status", "--porcelain", "--ignore-submodules=all"],
             )
-            .map_err(|_| error("worktree_unreadable", "cwd"))?;
-            require!(status.success => "worktree_unreadable", "cwd");
+            .map_err(|f| worktree_unreadable_git(&f))?;
+            if !status.success {
+                return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+            }
             require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
         } else {
             let not_a_repository = !inside.success
                 && String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
-            require!(not_a_repository => "worktree_unreadable", "cwd");
+            if !not_a_repository {
+                return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+            }
         }
     }
     // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, so that its
@@ -1903,12 +2371,12 @@ fn check_pc_author_worktree(
 ) -> Result<Option<String>, Failure> {
     let clean = base_env(s, &[]);
     let inside = git(s, &clean, cwd, &["rev-parse", "--is-inside-work-tree"])
-        .map_err(|_| error("worktree_unreadable", "cwd"))?;
+        .map_err(|f| worktree_unreadable_git(&f))?;
     if !(inside.success && inside.stdout == b"true\n") {
         let not_a_repository = inside.success
             || String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
         require!(!not_a_repository => "invalid_input", "host");
-        return Err(error("worktree_unreadable", "cwd"));
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
     }
     let status = git(
         s,
@@ -1916,8 +2384,10 @@ fn check_pc_author_worktree(
         cwd,
         &["status", "--porcelain", "--ignore-submodules=all"],
     )
-    .map_err(|_| error("worktree_unreadable", "cwd"))?;
-    require!(status.success => "worktree_unreadable", "cwd");
+    .map_err(|f| worktree_unreadable_git(&f))?;
+    if !status.success {
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+    }
     require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
     let head = git(
         s,
@@ -2429,17 +2899,18 @@ fn wall_secs(s: &impl System) -> u64 {
 /// The renewal of an `agy` launch's token (`specs/ap/run-limits.md` R21): when the account's token
 /// `bytes` ends within the launch's bound `bound` (seconds) plus `GRACE`, the CLI outside the limits
 /// refreshes a copy of it in the renewal home `<home>.renew`, which is removed again. Returns the
-/// bytes to derive the stage's token from: the renewed copy, else the account's as read. The
+/// bytes to derive the stage's token from (the renewed copy, else the account's as read) and
+/// whether a due renewal failed to produce a newer valid token (`specs/ap/run.md` R93). The
 /// account's file is never written; the call's exit and output are not read.
-fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> Vec<u8> {
+fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> (Vec<u8>, bool) {
     let Some((v, at, end)) = agy_token_end(&bytes) else {
-        return bytes;
+        return (bytes, false);
     };
     if end > wall_secs(s).saturating_add(bound).saturating_add(GRACE) {
-        return bytes;
+        return (bytes, false);
     }
     let Some(copy) = agy_renewal_copy(v, at) else {
-        return bytes;
+        return (bytes, true);
     };
     let r = PathBuf::from(format!("{}{AGY_RENEW_SUFFIX}", home.to_string_lossy()));
     let renewed = if make_renewal_home(&r, &copy).is_ok() {
@@ -2459,7 +2930,10 @@ fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> 
         None
     };
     let _ = remove_entry(&r);
-    renewed.unwrap_or(bytes)
+    match renewed {
+        Some(newer) => (newer, false),
+        None => (bytes, true),
+    }
 }
 /// Prepares `<home>/.gemini/antigravity-cli/antigravity-oauth-token` as a regular file (never a
 /// symlink pointing to host `/root/.gemini`) and `<home>/.gemini/config` when needed, so `bwrap`
@@ -3956,7 +4430,9 @@ fn named(out: &str, record: &mut Value, seen: &Seen) -> bool {
 /// The last entry of `attempts` takes what the record holds of the launch running.
 fn mirror(record: &mut Value, worked: bool) {
     let mut entry = json!({"worked": worked});
-    for k in ["account", "session", "start", "end", "state", "limit"] {
+    for k in [
+        "account", "session", "start", "end", "state", "limit", "cause",
+    ] {
         entry[k] = record[k].clone();
     }
     // A Claude stage's `auth` and `auth_fault` (R56); no other runtime has them.
@@ -4755,8 +5231,8 @@ struct Launch<'a> {
     resume: Option<&'a str>,
     /// It asks the session of the launch before it again (R20).
     ask: bool,
-    /// The scratch directory, if the request has one, could be made.
-    ready: bool,
+    /// `None` when the scratch directory, door and proxy could be made; else the step that failed.
+    ready: Option<NotLaunched>,
     /// The proxy of a call with `limits` (`specs/ap/run-limits.md` R17), when it could be opened.
     proxy: Option<&'a egress::Proxy>,
     /// The host's Git hooks directory when R4 made the stage's `hooks/pre-commit` (R16 (k)).
@@ -4832,6 +5308,7 @@ fn attempt(
         "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
         "permission_denials": [], "results": 0, "expect_met": null, "unmet": null,
         "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
+        "cause": null,
         "policy": policy_member(q),
         "run_object": object.member(),
     });
@@ -4895,9 +5372,10 @@ fn attempt(
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
-    let not_launched = |mut record: Value, unmet: &str| {
+    let not_launched = |mut record: Value, which: NotLaunched| {
         record["state"] = json!("failed");
-        record["unmet"] = json!(unmet);
+        record["unmet"] = json!(which.unmet());
+        record["cause"] = which.cause().to_value();
         record["end"] = json!(stamp(SystemTime::now()));
         // The text went to no launch.
         record["attempts"][earlier.len()]["continued"] = json!(false);
@@ -4913,7 +5391,7 @@ fn attempt(
             .map_or_else(|| new_session_id(s), |r| Ok(r.to_owned())),
         new_session_id(s),
     ) else {
-        return not_launched(record, "launch");
+        return not_launched(record, NotLaunched::SessionId);
     };
     let unit = format!("ap-run-{unit}.scope");
     // The `agy` and `codex` CLIs name a fresh session themselves (`init` / `thread.started`).
@@ -5010,31 +5488,40 @@ fn attempt(
                 Runtime::Codex => words = codex_args(q),
             }
             match pc::stage(s, q, p, (lead, ask), &session, &words[1..]) {
-                Ok(made) => {
-                    let input = made.input.try_clone();
-                    staged = Some(made);
-                    input
-                }
-                Err(_) => Err(std::io::Error::other("payload")),
+                Ok(made) => match made.input.try_clone() {
+                    Ok(input) => {
+                        staged = Some(made);
+                        Ok(input)
+                    }
+                    Err(_) => Err(NotLaunched::Stage(pc::StageErr::InputClone)),
+                },
+                Err(err) => Err(NotLaunched::Stage(err)),
             }
         }
-        None => input(q, lead, ask),
+        None => input(q, lead, ask).map_err(|_| NotLaunched::PromptIo),
     };
-    let (Ok(prompt), Ok(stdout), Ok(stderr)) = (prompt, empty(output), empty(errs)) else {
-        return not_launched(record, "launch");
+    let prompt = match prompt {
+        Ok(f) => f,
+        Err(which) => return not_launched(record, which),
+    };
+    let Ok(stdout) = empty(output) else {
+        return not_launched(record, NotLaunched::StreamFile);
+    };
+    let Ok(stderr) = empty(errs) else {
+        return not_launched(record, NotLaunched::ErrFile);
     };
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
-        return not_launched(record, "write");
+        return not_launched(record, NotLaunched::RecordWrite);
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
         && make_home(account, home).is_err()
     {
-        return not_launched(record, "launch");
+        return not_launched(record, NotLaunched::AgyHomeCreate);
     }
-    if !ready {
-        return not_launched(record, "launch");
+    if let Some(fault) = ready {
+        return not_launched(record, fault);
     }
     // A key launch: its key, read and examined before any home is made for it (R54).
     let mut key = None;
@@ -5043,7 +5530,7 @@ fn attempt(
             Ok(found) => key = Some(found),
             Err(fault) => {
                 record["auth_fault"] = json!(fault);
-                return not_launched(record, "launch");
+                return not_launched(record, NotLaunched::ApiKeyRefused);
             }
         }
     }
@@ -5052,13 +5539,14 @@ fn attempt(
     // host `/root/.gemini`) (R14, R15).
     let mut sign = None;
     let mut agy_sign = None;
+    let mut agy_renewal_failed = false;
     let mut codex_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::ClaudeHome);
         }
         if !plain_names(home) {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::ClaudeHomeUnsafe);
         }
         // A key launch derives no sign-in and calls no `claude auth status` (R55).
         let read = if key.is_some() {
@@ -5068,32 +5556,36 @@ fn attempt(
         };
         match read {
             Reading::Absent => (),
-            Reading::Unfit => return not_launched(record, "launch"),
+            Reading::Unfit => return not_launched(record, NotLaunched::ClaudeSignInUnfit),
             Reading::Derived(text) => match SignIn::create(sign_in_path(home), text, s.now()) {
                 Ok(made) => sign = Some(made),
-                Err(_) => return not_launched(record, "launch"),
+                Err(_) => return not_launched(record, NotLaunched::ClaudeSignInWrite),
             },
         }
     } else if let (Some(home), Runtime::Agy) = (&stage_home, q.runtime) {
         if prepare_agy_limited_home(home).is_err() {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyHomePrepare);
         }
         let src = lossy(&Path::new(account).join(".gemini").join(AGY_TOKEN));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyTokenUnreadable);
         };
         // A token that ends within the launch's bound is renewed on a copy first (R21).
-        let bytes = agy_renewal(s, home, bytes, q.timeout);
+        let (bytes, failed) = agy_renewal(s, home, bytes, q.timeout);
+        agy_renewal_failed = failed;
         let Some(derived) = derive_agy(&bytes) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyTokenInvalid);
         };
         match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
             Ok(made) => agy_sign = Some(made),
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::AgyTokenWrite),
         }
     } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
-        if make_stage_home(home).is_err() || create_codex_auth_mount(home).is_err() {
-            return not_launched(record, "launch");
+        if make_stage_home(home).is_err() {
+            return not_launched(record, NotLaunched::CodexHome);
+        }
+        if create_codex_auth_mount(home).is_err() {
+            return not_launched(record, NotLaunched::CodexAuthMount);
         }
         // Snapshot the invoking user's global Codex configuration into the isolated home.
         let limits = &q.limits;
@@ -5101,22 +5593,22 @@ fn attempt(
         match std::fs::read(global_config) {
             Ok(config) => {
                 if std::fs::write(home.join("config.toml"), config).is_err() {
-                    return not_launched(record, "launch");
+                    return not_launched(record, NotLaunched::CodexConfigWrite);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::CodexConfigRead),
         }
         let src = lossy(&Path::new(account).join("auth.json"));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::CodexAuthUnreadable);
         };
         let Some(derived) = derive_codex(&bytes) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::CodexAuthInvalid);
         };
         match SignIn::create(codex_sign_in_path(home), derived, s.now()) {
             Ok(made) => codex_sign = Some(made),
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::CodexAuthWrite),
         }
     }
     let mut argv = args(&[
@@ -5147,7 +5639,7 @@ fn attempt(
             claude_args(q, &mut argv, resume, &session);
             // The CLI's configuration directory is its home of the launch, never the account.
             let Some(dir) = stage_home.as_deref() else {
-                return not_launched(record, "launch");
+                return not_launched(record, NotLaunched::ClaudeHomeMissing);
             };
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
@@ -5277,6 +5769,7 @@ fn attempt(
                     // Refused as an owed patch; nothing is launched (R88 (d)).
                     record["state"] = json!("failed");
                     record["unmet"] = json!("pc_patch_owed");
+                    record["cause"] = CauseCode::DebtWriteFailed.to_value();
                     record["host_reason"] = json!("pc_patch_owed");
                     record["patch"] = Value::Null;
                     record["patch_reason"] = Value::Null;
@@ -5298,7 +5791,7 @@ fn attempt(
             if let Some(owed) = owed {
                 owed.settle();
             }
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::Spawn);
         }
     };
     // A reviewer's stage ends at its first result; an implementer's or a fixer's only
@@ -5332,8 +5825,16 @@ fn attempt(
     let mut place_locked = pc.is_none();
     // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
     let mut cpu_last = started;
+    let mut exit_code: Option<i32> = None;
     let end = loop {
-        let exited = !matches!(child.try_wait(), Ok(None));
+        let exited = match child.try_wait() {
+            Ok(None) => false,
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                true
+            }
+            Err(_) => true,
+        };
         if !place_locked
             && let (Some(p), Some(made)) = (pc, &staged)
             && saw_pc_locked(
@@ -5438,6 +5939,7 @@ fn attempt(
     record["end"] = json!(stamp(SystemTime::now()));
     record["results"] = json!(seen.results.len());
     let mut write_failed = false;
+    let mut is_error_result = false;
     let state = match chosen(q, &seen) {
         None if timed_out => "timeout",
         None => {
@@ -5445,6 +5947,7 @@ fn attempt(
             "failed"
         }
         Some(e) => {
+            is_error_result = e["is_error"] == true;
             // A tool run in this launch or in an earlier one of the call counts (R17).
             let worked = seen.worked || earlier.iter().any(|a| a["worked"] == true);
             let judged = judge(q, &mut record, &seen, e, &mut write_failed, worked);
@@ -5622,6 +6125,50 @@ fn attempt(
             eprintln!("ap run: {}: patch_reason {r} ({d})", record_path(&q.out));
         }
     }
+    let patch_level_cause = record
+        .get("patch_reason")
+        .and_then(Value::as_str)
+        .and_then(patch_cause);
+    let cause = if record["state"] == "ok" && patch_level_cause.is_none() {
+        None
+    } else if !stopped {
+        Some(CauseCode::StopUnconfirmed)
+    } else if seen.over() && q.token_ceiling.is_some() {
+        Some(CauseCode::TokenCeiling)
+    } else if let Some(c) = patch_level_cause {
+        Some(c)
+    } else if pc.is_some() && matches!(end, End::Exit) && exit_code == Some(255) {
+        Some(CauseCode::ConnectionLost)
+    } else if timed_out {
+        Some(CauseCode::Timeout)
+    } else if record["state"] == "cut" {
+        Some(CauseCode::RateLimitCut)
+    } else if record["state"] == "failed" {
+        let no_turn = matches!(record["turns"].as_u64(), None | Some(0));
+        if agy_renewal_failed && no_turn {
+            Some(CauseCode::AgyRenewalFailed)
+        } else if record["auth_fault"] == "sign_in_revoked" {
+            Some(CauseCode::SignInRevoked)
+        } else if record["unmet"] == "write" {
+            Some(CauseCode::AnswerWriteFailed)
+        } else if record["unmet"] == "result_event" {
+            Some(CauseCode::NoResultEvent)
+        } else if is_error_result && record["turns"].as_u64() == Some(0) {
+            Some(CauseCode::NoTurn)
+        } else {
+            Some(CauseCode::ErrorResult)
+        }
+    } else if record["state"] == "no_result" {
+        Some(match record["unmet"].as_str() {
+            Some("answer") => CauseCode::EmptyAnswer,
+            Some("first_line") => CauseCode::FirstLineMismatch,
+            Some("no_tool_call") => CauseCode::NoToolCall,
+            _ => CauseCode::EmptyAnswer,
+        })
+    } else {
+        None
+    };
+    record["cause"] = cause.map_or(Value::Null, CauseCode::to_value);
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     let may_settle = saved || !bytes_not_held;
@@ -5889,7 +6436,7 @@ fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
 /// directory (removed by the call whose `mkdir` made it, after its last launch, R8), the door and the
 /// stage's network with its proxy; `ready` is false when one could not be made.
 struct Here<'a> {
-    ready: bool,
+    ready: Option<NotLaunched>,
     proxy: Option<egress::Proxy>,
     door: Option<crate::door::Door>,
     removal: Option<Removal<'a>>,
@@ -5900,24 +6447,28 @@ type Removal<'a> = std::mem::DropGuard<&'a str, fn(&str)>;
 /// stage's network and its proxy (a failure of any is a call that launches nothing).
 fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> Here<'a> {
     let scratch = q.limits.scratch.as_str();
-    let (made, ready) = make_scratch(scratch, hooks.is_some());
+    let (made, ok) = make_scratch(scratch, hooks.is_some());
     // Only the call whose `mkdir` made it removes it, after its last launch (R8): the guard is
     // dropped where the removal runs, and on a panic that unwinds out of the call.
     let removal = made.then(|| std::mem::DropGuard::new(scratch, remove_scratch as fn(&str)));
     // The door: opened after the scratch directory and before the first launch; one that cannot be
     // opened is a scratch directory that cannot be made (R13, `specs/ap/door.md` R1).
     let mut door = None;
-    let mut ready = ready;
-    if ready {
+    let mut ready = (!ok).then_some(NotLaunched::Scratch);
+    if ready.is_none() {
         door = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch)).ok();
-        ready = door.is_some();
+        if door.is_none() {
+            ready = Some(NotLaunched::Door);
+        }
     }
     // The stage's network and its proxy: after the door and before the first launch; one that
     // cannot be made is a scratch directory that cannot be made (`specs/ap/run-limits.md` R17).
     let mut proxy = None;
-    if ready {
+    if ready.is_none() {
         proxy = egress::open(s, record_path(&q.out), q.runtime, &q.role).ok();
-        ready = proxy.is_some();
+        if proxy.is_none() {
+            ready = Some(NotLaunched::Egress);
+        }
     }
     Here {
         ready,
@@ -5970,6 +6521,7 @@ fn out_of_deadline(out: &str, last: &mut Value) -> bool {
     last["state"] = json!("timeout");
     last["unmet"] = json!("deadline");
     last["expect_met"] = json!(false);
+    last["cause"] = CauseCode::Deadline.to_value();
     persist(out, last)
 }
 /// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
@@ -6301,7 +6853,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 lead: None,
                 resume: None,
                 ask: false,
-                ready: true,
+                ready: None,
                 proxy: None,
                 hooks: None,
                 tally: &tally,
@@ -6336,7 +6888,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     lead: Some(lead),
                     resume: Some(session),
                     ask: true,
-                    ready: true,
+                    ready: None,
                     proxy: None,
                     hooks: None,
                     tally: &tally,
@@ -6400,6 +6952,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
                 "permission_denials": [], "results": 0, "expect_met": null,
                 "unmet": reason, "resumes": null, "limit": null,
+                "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
@@ -6599,6 +7152,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_not_yours");
+                    last["cause"] = CauseCode::FrontEndNotYours.to_value();
                 }
                 eprintln!(
                     "ap run: front_end_not_yours ({}): {} {message}",
@@ -6616,6 +7170,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_unread");
+                    last["cause"] = CauseCode::FrontEndUnread.to_value();
                 }
                 eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
                 dirty = true;
@@ -7818,7 +8373,7 @@ mod tests {
                     lead: None,
                     resume: None,
                     ask: false,
-                    ready: true,
+                    ready: None,
                     proxy: None,
                     hooks: None,
                     tally: &tally,
@@ -8292,7 +8847,7 @@ mod tests {
                 lead: None,
                 resume: None,
                 ask: false,
-                ready: true,
+                ready: None,
                 proxy: None,
                 hooks: None,
                 tally: &tally,
@@ -9050,7 +9605,7 @@ mod tests {
             lead: None,
             resume: None,
             ask: false,
-            ready: true,
+            ready: None,
             proxy: None,
             hooks: None,
             tally: &tally,
@@ -9140,5 +9695,118 @@ mod tests {
             "PATCH_DROP must run once bytes are held and synced"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R93
+    #[test]
+    fn r93_every_not_launched_path_has_a_unique_cause_code() {
+        use super::{NotLaunched, pc};
+        let mut all = vec![
+            NotLaunched::SessionId,
+            NotLaunched::PromptIo,
+            NotLaunched::StreamFile,
+            NotLaunched::ErrFile,
+            NotLaunched::RecordWrite,
+            NotLaunched::AgyHomeCreate,
+            NotLaunched::Scratch,
+            NotLaunched::Door,
+            NotLaunched::Egress,
+            NotLaunched::ApiKeyRefused,
+            NotLaunched::ClaudeHome,
+            NotLaunched::ClaudeHomeUnsafe,
+            NotLaunched::ClaudeSignInUnfit,
+            NotLaunched::ClaudeSignInWrite,
+            NotLaunched::AgyHomePrepare,
+            NotLaunched::AgyTokenUnreadable,
+            NotLaunched::AgyTokenInvalid,
+            NotLaunched::AgyTokenWrite,
+            NotLaunched::CodexHome,
+            NotLaunched::CodexAuthMount,
+            NotLaunched::CodexConfigRead,
+            NotLaunched::CodexConfigWrite,
+            NotLaunched::CodexAuthUnreadable,
+            NotLaunched::CodexAuthInvalid,
+            NotLaunched::CodexAuthWrite,
+            NotLaunched::ClaudeHomeMissing,
+            NotLaunched::Spawn,
+        ];
+        for err in pc::StageErr::ALL {
+            all.push(NotLaunched::Stage(*err));
+        }
+        // Exhaustive match so adding a variant to NotLaunched or StageErr forces updating this test.
+        for which in &all {
+            match which {
+                NotLaunched::SessionId
+                | NotLaunched::PromptIo
+                | NotLaunched::StreamFile
+                | NotLaunched::ErrFile
+                | NotLaunched::RecordWrite
+                | NotLaunched::AgyHomeCreate
+                | NotLaunched::Scratch
+                | NotLaunched::Door
+                | NotLaunched::Egress
+                | NotLaunched::ApiKeyRefused
+                | NotLaunched::ClaudeHome
+                | NotLaunched::ClaudeHomeUnsafe
+                | NotLaunched::ClaudeSignInUnfit
+                | NotLaunched::ClaudeSignInWrite
+                | NotLaunched::AgyHomePrepare
+                | NotLaunched::AgyTokenUnreadable
+                | NotLaunched::AgyTokenInvalid
+                | NotLaunched::AgyTokenWrite
+                | NotLaunched::CodexHome
+                | NotLaunched::CodexAuthMount
+                | NotLaunched::CodexConfigRead
+                | NotLaunched::CodexConfigWrite
+                | NotLaunched::CodexAuthUnreadable
+                | NotLaunched::CodexAuthInvalid
+                | NotLaunched::CodexAuthWrite
+                | NotLaunched::ClaudeHomeMissing
+                | NotLaunched::Spawn => {}
+                NotLaunched::Stage(err) => match err {
+                    pc::StageErr::Nonce
+                    | pc::StageErr::Dir
+                    | pc::StageErr::OriginNotGithub
+                    | pc::StageErr::NotAWorktree
+                    | pc::StageErr::Worktree
+                    | pc::StageErr::PayloadStage
+                    | pc::StageErr::PayloadBundle
+                    | pc::StageErr::PayloadGit
+                    | pc::StageErr::PayloadTar
+                    | pc::StageErr::Payload
+                    | pc::StageErr::ExtraDir
+                    | pc::StageErr::ReadOnlyCopy
+                    | pc::StageErr::ExtraTar
+                    | pc::StageErr::Frame
+                    | pc::StageErr::Prompt
+                    | pc::StageErr::InputClone => {}
+                },
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for which in all {
+            let code = which.cause();
+            let word = code.word();
+            let at = code.level().word();
+            assert!(
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "bad cause word: {word}"
+            );
+            assert!(
+                matches!(
+                    at,
+                    "admission" | "place" | "stage" | "launch" | "model" | "patch"
+                ),
+                "bad level: {at}"
+            );
+            assert!(
+                seen.insert(code),
+                "duplicate CauseCode {word} for {which:?}"
+            );
+        }
+        assert_eq!(seen.len(), 27 + pc::StageErr::ALL.len());
     }
 }
