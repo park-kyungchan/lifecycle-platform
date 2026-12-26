@@ -65,8 +65,11 @@ class ArchiveRecordTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "word_use_refused")
 
 
+_REAL_RUN = subprocess.run
+
+
 def _git(repo, *args):
-    subprocess.run(["git", "-C", repo, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _REAL_RUN(["git", "-C", repo, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _init_repo(path, ignore=None, remote_url=None):
@@ -178,62 +181,73 @@ class ProtectionRulesTest(unittest.TestCase):
             self.assertTrue(ap_archive.dir_has_repo(clean))
 
     def test_rule_p_repo_protected_and_env_isolation(self):
-        # Non-repo dir with no .git up to /.
-        self.assertFalse(ap_archive.repo_protected(self.plain))
-        # Orphaned .git file with nonexistent gitdir is protected.
-        orphan = os.path.join(self.base, "orphan")
-        os.makedirs(orphan)
-        with open(os.path.join(orphan, ".git"), "w") as f:
-            f.write("gitdir: /nonexistent/dir\n")
-        self.assertTrue(ap_archive.repo_protected(orphan))
-        # Clean repo is NOT protected even when global gitconfig and GIT_* env vars hold protected words.
-        ok_repo = os.path.join(self.base, "ok-repo")
-        _init_repo(ok_repo, remote_url="https://example.com/ws-reduce.git")
-        fake_home = os.path.join(self.base, "fake-home")
-        os.makedirs(fake_home)
-        gcfg = os.path.join(fake_home, ".gitconfig")
-        with open(gcfg, "w") as f:
-            f.write("[user]\n\tname = edu-global\n")
-        with mock.patch.dict(os.environ, {"HOME": fake_home, "GIT_CONFIG_GLOBAL": gcfg, "GIT_DIR": orphan}, clear=False):
-            self.assertFalse(ap_archive.repo_protected(ok_repo))
-        # Protected word in local config value and key.
-        bad_val = os.path.join(self.base, "bad-val")
-        _init_repo(bad_val, remote_url="https://example.com/academy-platform.git")
-        self.assertTrue(ap_archive.repo_protected(bad_val))
-        # Remote name does not protect; url.<base>.insteadof base does.
-        bad_key = os.path.join(self.base, "bad-key")
-        _init_repo(bad_key)
-        _git(bad_key, "config", "remote.phone.url", "https://example.com/clean.git")
-        self.assertFalse(ap_archive.repo_protected(bad_key))
-        _git(bad_key, "config", "url.https://example.com/phone/.insteadof", "p:")
-        self.assertTrue(ap_archive.repo_protected(bad_key))
-        # Protected word via include.path.
-        inc_repo = os.path.join(self.base, "inc-repo")
-        _init_repo(inc_repo)
-        inc_file = os.path.join(self.base, "extra.cfg")
-        with open(inc_file, "w") as f:
-            f.write('[remote "origin"]\n\turl = https://example.com/education.git\n')
-        _git(inc_repo, "config", "include.path", inc_file)
-        self.assertTrue(ap_archive.repo_protected(inc_repo))
-        # Protected word in worktree-specific config; clean worktree config passes; absent config.worktree is not protected.
-        wt_main = os.path.join(self.base, "wt-main")
-        wt_link = os.path.join(self.base, "wt-link")
-        wt_clean = os.path.join(self.base, "wt-clean")
-        _init_repo(wt_main, ignore="build/")
-        _git(wt_main, "config", "extensions.worktreeConfig", "true")
-        _git(wt_main, "worktree", "add", "-q", "-b", "side", wt_link)
-        _git(wt_main, "worktree", "add", "-q", "-b", "clean", wt_clean)
-        _git(wt_link, "config", "--worktree", "remote.origin.url", "https://example.com/acad.git")
-        _git(wt_clean, "config", "--worktree", "remote.origin.url", "https://example.com/reduce.git")
-        self.assertFalse(ap_archive.repo_protected(wt_main))  # worktreeConfig=true with absent config.worktree has nothing to read
-        self.assertTrue(ap_archive.repo_protected(wt_link))
-        self.assertFalse(ap_archive.repo_protected(wt_clean))
-        # Protected common dir name.
-        edu_common = os.path.join(self.base, "edu-main")
-        plain_wt = os.path.join(self.base, "plain-wt")
-        _init_repo(edu_common, ignore="build/")
-        _git(edu_common, "worktree", "add", "-q", "-b", "side", plain_wt)
-        self.assertTrue(ap_archive.repo_protected(plain_wt))
+        orig_run = ap_archive.subprocess.run
+        git_timeouts = []
+
+        def check_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                git_timeouts.append(kwargs.get("timeout"))
+            return orig_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(ap_archive.subprocess, "run", side_effect=check_run):
+            # Non-repo dir with no .git up to /.
+            self.assertFalse(ap_archive.repo_protected(self.plain))
+            # Orphaned .git file with nonexistent gitdir is protected.
+            orphan = os.path.join(self.base, "orphan")
+            os.makedirs(orphan)
+            with open(os.path.join(orphan, ".git"), "w") as f:
+                f.write("gitdir: /nonexistent/dir\n")
+            self.assertTrue(ap_archive.repo_protected(orphan))
+            # Clean repo is NOT protected even when global gitconfig and GIT_* env vars hold protected words.
+            ok_repo = os.path.join(self.base, "ok-repo")
+            _init_repo(ok_repo, remote_url="https://example.com/ws-reduce.git")
+            fake_home = os.path.join(self.base, "fake-home")
+            os.makedirs(fake_home)
+            gcfg = os.path.join(fake_home, ".gitconfig")
+            with open(gcfg, "w") as f:
+                f.write("[user]\n\tname = edu-global\n")
+            with mock.patch.dict(os.environ, {"HOME": fake_home, "GIT_CONFIG_GLOBAL": gcfg, "GIT_DIR": orphan}, clear=False):
+                self.assertFalse(ap_archive.repo_protected(ok_repo))
+            # Protected word in local config value and key.
+            bad_val = os.path.join(self.base, "bad-val")
+            _init_repo(bad_val, remote_url="https://example.com/academy-platform.git")
+            self.assertTrue(ap_archive.repo_protected(bad_val))
+            # Remote name does not protect; url.<base>.insteadof base does.
+            bad_key = os.path.join(self.base, "bad-key")
+            _init_repo(bad_key)
+            _git(bad_key, "config", "remote.phone.url", "https://example.com/clean.git")
+            self.assertFalse(ap_archive.repo_protected(bad_key))
+            _git(bad_key, "config", "url.https://example.com/phone/.insteadof", "p:")
+            self.assertTrue(ap_archive.repo_protected(bad_key))
+            # Protected word via include.path.
+            inc_repo = os.path.join(self.base, "inc-repo")
+            _init_repo(inc_repo)
+            inc_file = os.path.join(self.base, "extra.cfg")
+            with open(inc_file, "w") as f:
+                f.write('[remote "origin"]\n\turl = https://example.com/education.git\n')
+            _git(inc_repo, "config", "include.path", inc_file)
+            self.assertTrue(ap_archive.repo_protected(inc_repo))
+            # Protected word in worktree-specific config; clean worktree config passes; absent config.worktree is not protected.
+            wt_main = os.path.join(self.base, "wt-main")
+            wt_link = os.path.join(self.base, "wt-link")
+            wt_clean = os.path.join(self.base, "wt-clean")
+            _init_repo(wt_main, ignore="build/")
+            _git(wt_main, "config", "extensions.worktreeConfig", "true")
+            _git(wt_main, "worktree", "add", "-q", "-b", "side", wt_link)
+            _git(wt_main, "worktree", "add", "-q", "-b", "clean", wt_clean)
+            _git(wt_link, "config", "--worktree", "remote.origin.url", "https://example.com/acad.git")
+            _git(wt_clean, "config", "--worktree", "remote.origin.url", "https://example.com/reduce.git")
+            self.assertFalse(ap_archive.repo_protected(wt_main))  # worktreeConfig=true with absent config.worktree has nothing to read
+            self.assertTrue(ap_archive.repo_protected(wt_link))
+            self.assertFalse(ap_archive.repo_protected(wt_clean))
+            # Protected common dir name.
+            edu_common = os.path.join(self.base, "edu-main")
+            plain_wt = os.path.join(self.base, "plain-wt")
+            _init_repo(edu_common, ignore="build/")
+            _git(edu_common, "worktree", "add", "-q", "-b", "side", plain_wt)
+            self.assertTrue(ap_archive.repo_protected(plain_wt))
+        self.assertTrue(git_timeouts)
+        self.assertTrue(all(t == 30 for t in git_timeouts), git_timeouts)
         # Non-repo git failure and timeout fail closed (and assert timeout was given).
         with mock.patch.object(ap_archive.subprocess, "run", return_value=mock.Mock(returncode=128, stdout=b"", stderr=b"fatal: dubious ownership")):
             self.assertTrue(ap_archive.repo_protected(ok_repo))

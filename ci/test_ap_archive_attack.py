@@ -482,6 +482,70 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rec.get("deleted"), 0, rec)
         self.assertEqual(rec.get("kept_protected"), 2, rec)
 
+    def test_append_during_repo_walk_keeps_session_and_rolls_back_mark(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        cwd = self.neutral_cwd()
+        prot = os.path.join(self.e.tmp, "edu-walk-late")
+        os.makedirs(prot)
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                extra_files={"subagents/old.txt": "x\n"})
+        old_txt = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
+                               "s1", "subagents", "old.txt")
+        rid = self.e.upload_and_verify("session-records")
+        calls = {"walk": 0}
+        orig_walk = ap._dir_has_repo_if_present
+
+        def hook_walk(abs_dir):
+            calls["walk"] += 1
+            if calls["walk"] == 2:
+                with open(j, "ab") as f:
+                    f.write((json.dumps({"cwd": prot}) + "\n").encode("utf-8"))
+            return orig_walk(abs_dir)
+
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                   "native_key": "w-walk"}
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(ap, "_dir_has_repo_if_present", side_effect=hook_walk), \
+             mock.patch.object(ap, "find_word", return_value=(word_id, {
+                 "status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}",
+             }, 55)), \
+             mock.patch.object(ap, "ont_read", return_value={"valid": True}), \
+             mock.patch.object(ap, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
+            rec = ap.do_prune(rid, {"--owner-word": "w-walk", "--client": "c", "--agent": "a", "--session": "s"})
+        self.assertEqual(calls["walk"], 2, calls)
+        self.assertTrue(os.path.exists(j), rec)
+        self.assertTrue(os.path.exists(old_txt), rec)
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True):
+            self.assertEqual(ap.State().read_started(rid), set())
+
+    def test_append_started_truncates_on_oserror(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True):
+            st = ap.State()
+            rid = "r-trunc"
+            st.append_started(rid, "session-one")
+            before = os.path.getsize(st.started_path(rid))
+            with open(st.started_path(rid), "rb") as f:
+                content_before = f.read()
+            orig_write = ap.os.write
+            writes = {"n": 0}
+
+            def fail_write(fd, buf):
+                writes["n"] += 1
+                orig_write(fd, bytes(buf)[:3])
+                raise OSError(28, "No space left on device")
+
+            with mock.patch.object(ap.os, "write", side_effect=fail_write):
+                with self.assertRaises(OSError):
+                    st.append_started(rid, "session-two")
+            self.assertEqual(writes["n"], 1)
+            self.assertEqual(os.path.getsize(st.started_path(rid)), before)
+            with open(st.started_path(rid), "rb") as f:
+                self.assertEqual(f.read(), content_before)
+            self.assertEqual(st.read_started(rid), {"session-one"})
+
     def test_unwritable_started_marker_refuses_or_fails_keeping_restorable(self):
         cwd = self.neutral_cwd()
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
@@ -542,6 +606,41 @@ class AttackTest(unittest.TestCase):
             self.assertEqual(words2[-1]["status"], "granted")
         finally:
             td2.cleanup()
+
+        # When a first session was wholly absent and its empty directories were removed,
+        # failing to write the second session's mark exits 3 with record kept restorable.
+        td3 = tempfile.TemporaryDirectory(prefix="ap-attack-rmdir-")
+        try:
+            e3 = ArchiveEnv(td3.name)
+            cwd3 = os.path.join(td3.name, "neutral-cwd")
+            os.makedirs(cwd3, exist_ok=True)
+            j1 = e3.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd3}],
+                                 extra_files={"subagents/x.txt": "x\n"})
+            j2 = e3.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd3}])
+            rid3 = e3.upload_and_verify("session-records")
+            s1_dir = os.path.join(e3.root_a, "projects", "-root-workspace-neutral", "s1")
+            os.unlink(j1)
+            os.unlink(os.path.join(s1_dir, "subagents", "x.txt"))
+            wkey3 = f"w-{rid3[-12:]}"
+            e3.add_word(wkey3, f"ap-archive:session-records:{rid3}")
+
+            with mock.patch.dict(os.environ, e3.base_env(), clear=True), \
+                 mock.patch.object(ap.State, "append_started", side_effect=OSError(13, "Permission denied")):
+                with self.assertRaises(ap.Stop) as ctx:
+                    ap.do_prune(rid3, {"--owner-word": wkey3, "--client": "cli", "--agent": "ag", "--session": "s1"})
+            self.assertEqual(ctx.exception.exit_code, 3)
+            self.assertEqual(ctx.exception.code, "state_write_failed")
+            self.assertEqual(ctx.exception.line.get("state"), "restorable")
+            self.assertFalse(os.path.exists(s1_dir))
+            self.assertTrue(os.path.exists(j2))
+            with open(os.path.join(e3.state, "log.jsonl"), encoding="utf-8") as f:
+                last3 = json.loads(f.read().strip().splitlines()[-1])
+            self.assertEqual(last3["state"], "restorable")
+            with open(e3.words_path, encoding="utf-8") as f:
+                words3 = json.load(f)
+            self.assertEqual(words3[-1]["status"], "granted")
+        finally:
+            td3.cleanup()
 
     # 11. repo_protected judges only location-bearing config entries (remote/submodule URLs, insteadof/pushinsteadof
     #     with base, core.worktree, include/includeif paths), not branch or remote names.

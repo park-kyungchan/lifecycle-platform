@@ -15,8 +15,8 @@ Usage:
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
 /var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz, and <id>.started.jsonl while a session prune is
 open), AP_ARCHIVE_ROOTS (directories joined by `:`,
-replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (default
-/root/workspace/private), and for tests only AP_ARCHIVE_NOW
+replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (adds a second
+private root alongside /root/workspace/private), and for tests only AP_ARCHIVE_NOW
 (an RFC 3339 UTC time taken as now, never later than the clock) and AP_ARCHIVE_PROC (the directory read in place of
 /proc for the open-file test of prune).
 
@@ -25,7 +25,7 @@ output); 3 a step failed after an effect began (the error line on standard error
 standard output). The output of gpg, zstd and rclone is read and discarded, never passed on. Every process is started
 from an argument list. The tool deletes nothing on the remote. Only `prune` deletes local files:
 under a granted owner word of class deletion for the exact target, unchanged and held open by no process, and allowed
-by the N/G/P protection rules (protected names/private root, any repository in a task dir, session `.jsonl` `cwd`
+by the N/G/P protection rules (protected names/private root, any repository in a task directory or a session directory, session `.jsonl` `cwd`
 values clear of N and P; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
 store action is `use_owner_word` (or `prune_offload_archive` + `close_offload_archive` on work@56+), which `close`
 applies again for a prune cut after it wrote `pruned`.
@@ -838,17 +838,39 @@ class State:
                 os.close(fd)
 
     def append_started(self, rid, key):
-        """Append `key` as one JSON line to `<state>/<id>.started.jsonl` (mode 0600, no symlink, fsync)."""
+        """Append `key` as one JSON line to `<state>/<id>.started.jsonl` (mode 0600, no symlink, fsync).
+        Returns the file size before the write so a caller can roll back if no unlink happens."""
         fd = os.open(self.started_path(rid), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        size_before = None
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(errno.EINVAL, "not a regular file")
+            size_before = st.st_size
             os.fchmod(fd, 0o600)
             data = ("\n" + dumps(key) + "\n").encode("utf-8")
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
+            os.fsync(fd)
+            return size_before
+        except OSError:
+            if size_before is not None:
+                with contextlib.suppress(OSError):
+                    os.ftruncate(fd, size_before)
+                    os.fsync(fd)
+            raise
+        finally:
+            os.close(fd)
+
+    def truncate_started(self, rid, size):
+        """Truncate `<state>/<id>.started.jsonl` back to `size` bytes (regular file, no symlink, fsync)."""
+        fd = os.open(self.started_path(rid), os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            os.ftruncate(fd, size)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -3265,14 +3287,15 @@ def _jsonl_stamps_ok(stamps, skip=()):
     return True
 
 
-def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, skipped_jsonls=()):
+def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=()):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
     the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
     a failed test stops the session. Directly before the first unlink, the session's `.jsonl` files are listed
-    again (`_session_disk_jsonls`); any unjudged path keeps the session (`kept_protected`). `on_before_unlink` runs
-    once directly before the first unlink; returning False leaves the session untouched. Returns the number of
-    emptied directories removed."""
+    again (`_session_disk_jsonls`), its directory is checked for a repository, `on_before_unlink` runs, and then
+    open files and `.jsonl` stamps are checked last before the unlink; if any check fails before the first unlink,
+    `on_undo_mark` rolls back the mark and the rest counts `kept_protected` (or as probe counts it). Returns the
+    number of emptied directories removed."""
     held = open_inodes()
     if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
         for r in rows:
@@ -3302,18 +3325,6 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, s
     deleted_paths = set()
     started_marked = False
     for n, r in enumerate(todo):
-        now_m = time.monotonic()
-        if n > 0 and (
-            per_file
-            or n % PRUNE_SESSION_PROC_BATCH == 0
-            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
-        ):
-            held = open_inodes()
-            last_scan = now_m
-        if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps, deleted_paths):
-            for rem in todo[n:]:
-                counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
-            return 0
         if not started_marked:
             if jsonl_stamps is not None:
                 disk = _session_disk_jsonls(key, rows)
@@ -3324,11 +3335,23 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, s
                     for rem in todo[n:]:
                         counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
                     return 0
-            if on_before_unlink is not None and not on_before_unlink():
-                for rem in todo[n:]:
-                    counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
-                return 0
+            if on_before_unlink is not None:
+                on_before_unlink()
             started_marked = True
+        now_m = time.monotonic()
+        if n == 0 or (
+            per_file
+            or n % PRUNE_SESSION_PROC_BATCH == 0
+            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+        ):
+            held = open_inodes()
+            last_scan = now_m
+        if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps, deleted_paths):
+            if not deleted_paths and on_undo_mark is not None:
+                on_undo_mark()
+            for rem in todo[n:]:
+                counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
+            return 0
         s = probe(r, held, delete=True)
         if s == "absent":
             counts["already_absent"] += 1
@@ -3337,6 +3360,8 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, s
             counts["deleted"] += 1
             counts["bytes_freed"] += r["size"]
         else:
+            if not deleted_paths and on_undo_mark is not None:
+                on_undo_mark()
             counts["kept_changed" if s == "changed" else "kept_open"] += 1
             counts["kept_with_session"] += len(todo) - n - 1
             return 0
@@ -3427,11 +3452,13 @@ def name_protected(path):
 
 def _dir_has_repo_if_present(abs_dir):
     try:
-        os.lstat(abs_dir)
+        st = os.lstat(abs_dir)
     except FileNotFoundError:
         return False
     except OSError:
         return True
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        return False
     return dir_has_repo(abs_dir)
 
 
@@ -3761,21 +3788,36 @@ def do_prune(rid, opts):
     else:
         started_keys = state.read_started(rid)
         effect_occurred = False
+        mark_rollback = []
 
         def _mark_started(k):
             if started_keys is not None and k in started_keys:
-                return True
+                return
             try:
-                state.append_started(rid, k)
+                pos = state.append_started(rid, k)
             except OSError:
                 if effect_occurred:
                     raise fail("state_write_failed", rec)
                 raise refuse("state_write_failed")
             if started_keys is not None:
                 started_keys.add(k)
-            return True
+            if pos is not None:
+                mark_rollback.append((k, pos))
+
+        def _undo_mark():
+            while mark_rollback:
+                k, pos = mark_rollback.pop()
+                try:
+                    state.truncate_started(rid, pos)
+                except OSError:
+                    if effect_occurred:
+                        raise fail("state_write_failed", rec)
+                    raise refuse("state_write_failed")
+                if started_keys is not None:
+                    started_keys.discard(k)
 
         for key, rs in sessions_of(rows):
+            mark_rollback.clear()
             if unit_held(rec["class"], key, rs, held, cache=real_cache, allow_absent=True):
                 for r in rs:
                     if file_absent(r):
@@ -3811,6 +3853,7 @@ def do_prune(rid, opts):
                 continue
             dirs_removed = prune_session(key, rs, counts, jsonl_stamps=stamps,
                                          on_before_unlink=lambda k=key: _mark_started(k),
+                                         on_undo_mark=_undo_mark,
                                          skipped_jsonls=skipped)
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
