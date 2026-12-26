@@ -22732,3 +22732,97 @@ fn front_end_over_objects_reads_unit_objects() {
         );
     }
 }
+
+// spec: specs/ap/check.md#R51
+// spec: specs/ap/run.md#R59
+#[test]
+fn r51_ap_stage_holds_lock_and_drops_payload_paths() {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::FileExt;
+
+    struct Spy {
+        inner: Fake,
+        stage_dir: Option<PathBuf>,
+        head: Vec<u8>,
+    }
+    impl System for Spy {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            self.inner.call(p, a, i, ms)
+        }
+        fn call_limit(&mut self, p: &str, a: &[String], i: &Value, ms: u64, lim: u64) -> Answer {
+            self.inner.call_limit(p, a, i, ms, lim)
+        }
+        fn directory(&self, p: &str) -> std::io::Result<PathBuf> {
+            self.inner.directory(p)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<Child> {
+            let remote = argv.last().expect("remote command");
+            let idx = remote.find("'ap-stage' '").expect("ap-stage marker");
+            let mut rest = &remote[idx + "'ap-stage' '".len()..];
+            for _ in 0..2 {
+                let end = rest.find("' '").expect("arg separator");
+                rest = &rest[end + 3..];
+            }
+            let nonce = &rest[..rest.find('\'').expect("nonce end")];
+            assert_eq!(nonce.len(), 36, "{nonce}");
+            let dir = std::env::temp_dir().join(format!("ap-stage.{nonce}"));
+            assert!(dir.is_dir(), "stage dir missing: {}", dir.display());
+            let lock = std::fs::File::open(dir.join("lock")).expect("open stage lock");
+            assert_eq!(
+                flock(&lock, FlockOperation::NonBlockingLockExclusive),
+                Err(rustix::io::Errno::WOULDBLOCK),
+                "ap-stage lock must be held while launch runs"
+            );
+            for removed in ["payload.tar", "extra.tar", "frame", "names", "p", "x"] {
+                assert!(
+                    !dir.join(removed).exists(),
+                    "{removed} should already be unlinked"
+                );
+            }
+            let mut head = vec![0u8; 4];
+            files[0]
+                .read_exact_at(&mut head, 0)
+                .expect("read frame head");
+            self.head = head;
+            self.stage_dir = Some(dir);
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let mut spy = Spy {
+        inner: Fake::new(),
+        stage_dir: None,
+        head: vec![],
+    };
+    spy.inner.pc();
+    let r = spy.inner.look("x.md");
+    let (_, status) = ap::run::execute(&mut spy, &r).unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(spy.head, b"tar ");
+    let dir = spy.stage_dir.expect("launch ran");
+    assert!(!dir.exists(), "stage dir should be removed after launch");
+}

@@ -1197,15 +1197,13 @@ pub(super) fn stage(
     session: &str,
     cli: &[String],
 ) -> Result<Staged, &'static str> {
-    let nonce = new_session_id(s).map_err(|_| "nonce")?;
     let ctx = Ctx::own();
+    let temp = ctx.temp_dir();
+    check::sweep_left_stages(&ctx, &temp);
+    let nonce = new_session_id(s).map_err(|_| "nonce")?;
     let limits = &q.limits;
-    let dir = ctx.temp_dir().join(format!("ap-stage.{nonce}"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|_| "stage")?;
-    let guard = Stage::unlocked(dir.clone());
+    let dir = temp.join(format!("ap-stage.{nonce}"));
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| "stage")?;
     let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
     let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
@@ -1287,6 +1285,13 @@ pub(super) fn stage(
         .map_err(|_| "stage")?;
     drop(out);
     let input = File::open(&frame).map_err(|_| "stage")?;
+    // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
+    // drops the payload bytes once the last descriptor closes.
+    for path in [&first, &second, &frame, &dir.join("names")] {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_dir_all(dir.join("p"));
+    let _ = fs::remove_dir_all(&x);
     // The words of the PC's shell: each one quoted, since `tailscale ssh` joins them with spaces.
     let outside = proxy::outside(q.runtime, &q.role, Path::new(SOCKET), &nonce);
     let mut words = vec![
