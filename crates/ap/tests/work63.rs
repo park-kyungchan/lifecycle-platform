@@ -286,7 +286,8 @@ fn work63_scope_valid_and_gate_behavior() {
         "files_cycle_out_of_bounds",
     ));
     // Table of old calls with equal answers in 62 and 63.
-    let old_calls: &[(&str, Value, i64, i64, i64, i64, i64, Value, &str)] = &[
+    type OldCall<'a> = (&'a str, Value, i64, i64, i64, i64, i64, Value, &'a str);
+    let old_calls: &[OldCall<'_>] = &[
         (
             "v1_ciphertext_proof",
             json!(["evals-gt7d"]),
