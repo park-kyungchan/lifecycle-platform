@@ -15,17 +15,14 @@ The names `opus` and `sonnet` move to the newest model by themselves, and a leve
 
 ## Run it
 
-Run it in the background from a scratch directory, with the prompt in a file:
+Run `ap-adhoc-run --runtime claude` in the background from a scratch directory for every run that only reads: a review (`--task review`), a counsel (`--task design --role counsel`), or a lookup (`--task lookup`), with `--trace-id`, `--prompt-file`, `--out`, `--session`, and `--read-dir <dir>` for each directory that the prompt names. It sets the switches itself (reading tools only, no MCP servers, the prompt kept out of the store's words of the user), keeps a record with tokens and cost, and counts the run to its series; a bare `claude -p` does none of that. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
+
+The 21st run of a series (`series_limit`) and the third completed review of one act (`look_limit`) are refused, where an act is the trace id without its trailing commit and a series also drops the round and part. `--lead-decision <key>` opens both.
+
+A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store. Because `ap-adhoc-run` cannot write to a worktree, this is the one start by hand, where `AP_REQUEST_SKIP=1` is not optional, since without it the hook records the prompt in the store as words of the user.
 
 ```bash
-AP_REQUEST_SKIP=1 FORCE_PROMPT_CACHING_5M=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
-  --model <model> --effort <effort> \
-  --restricted --strict-mcp-config --tools "Read,Glob,Grep" --no-session-persistence \
-  < prompt.md > report.md 2> run.err
+AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p --model <model> --effort <effort> --permission-mode acceptEdits --allowedTools "Read,Edit,Write,Bash" < prompt.md > report.md 2> run.err
 ```
 
-`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `FORCE_PROMPT_CACHING_5M=1` writes the prompt cache for five minutes instead of one hour; leave it out (or set `0`) when a single command runs longer than five minutes. `--restricted` with `--strict-mcp-config` and `--tools` leaves the run only tools that read, only inside the working directory, and without hooks and MCP servers; do not add `--allowedTools`, which opens every path again, or the plan mode, which puts an instruction of its own before your prompt. Add `--add-dir <dir>` for each further directory that the prompt names. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
-
-A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
-
-`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it. A counsel goes the same way, with `--task design --role counsel`, so that its cost and its use can be counted.
+Home, model and effort are what `claude-pick` prints; `FORCE_PROMPT_CACHING_5M=1` writes the prompt cache for five minutes instead of one hour, so leave it out when a single command runs longer than five minutes.

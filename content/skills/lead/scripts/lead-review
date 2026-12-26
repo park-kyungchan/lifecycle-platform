@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run one fresh Opus 5.6 review of a pull request head and record its verdict in the store."""
-import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures as cf, fnmatch, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--lead-decision", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -12,6 +12,9 @@ def run(argv, timeout=60, **kw):
 def fail(code, msg):
     if a.status_file: Path(a.status_file).write_text(json.dumps({"code": code, "detail": msg[:300]}), encoding="utf-8")
     print(f"{code}: {msg}", file=sys.stderr); sys.exit(2)
+LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
+if a.lead_decision is not None and not LEAD_DECISION_RE.fullmatch(a.lead_decision):
+    fail("lead_decision_invalid", a.lead_decision)
 def family_of(m):
     if m in ("opus", "sonnet", "haiku", "fable") or m.startswith("claude-"): return "anthropic"
     if m.startswith("gemini-"): return "google"
@@ -380,6 +383,46 @@ def diff_files_in_part(part):
     return out
 parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
+def check_series_limit(trace_id, num_parts):
+    if a.lead_decision:
+        return
+    r = run(["ap-adhoc-run", "--series-of", trace_id], timeout=30)
+    if r.returncode != 0:
+        print(f"series count not read: exit {r.returncode}", file=sys.stderr)
+        return
+    if not r.stdout.strip():
+        print("series count not read: empty output", file=sys.stderr)
+        return
+    try:
+        info = json.loads(r.stdout.strip().splitlines()[-1])
+    except ValueError:
+        print("series count not read: invalid JSON", file=sys.stderr)
+        return
+    if not isinstance(info, dict):
+        print("series count not read: JSON root is not an object", file=sys.stderr)
+        return
+    runs, limit = info.get("runs"), info.get("limit")
+    if type(runs) is not int or type(limit) is not int:
+        print("series count not read: missing runs or limit", file=sys.stderr)
+        return
+    unreadable = info.get("unreadable")
+    if type(unreadable) is int and unreadable > 0:
+        print(f"series count: {unreadable} unreadable record(s) counted by name", file=sys.stderr)
+    if runs + num_parts <= limit:
+        return
+    series = info.get("series") or trace_id
+    cost, costed = info.get("cost_usd"), info.get("costed")
+    out_tok = info.get("output_tokens")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and type(costed) is int and costed > 0:
+        mean = cost / costed
+        spent = f"${cost:.2f} recorded for {costed} of {runs} run(s), est. +${mean * num_parts:.2f} for {num_parts} part(s)"
+    elif type(out_tok) is int and runs > 0:
+        mean = out_tok / runs
+        spent = f"{out_tok:,} output tokens, est. +{int(round(mean * num_parts)):,} for {num_parts} part(s)"
+    else:
+        spent = f"{runs} run(s) recorded"
+    fail("series_limit", f"{series}: {runs} runs + {num_parts} part(s) exceeds limit {limit} ({spent}); pass --lead-decision <key>")
+check_series_limit(f"pr{a.pr}-r{a.round}-p1-{head[:8]}", len(parts))
 def gate_section(files):
     if not files: return ""
     items = "\n".join(f"- {f}" for f in files)
@@ -405,7 +448,7 @@ goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.di
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
 prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"again": a.again} if a.again else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
 def read_dir_args(raw_dirs):
@@ -421,8 +464,15 @@ def read_dir_args(raw_dirs):
 own = bool((a.owner_word or standing_pair or not cross_family) and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
+ld_args = ["--lead-decision", a.lead_decision] if a.lead_decision else []
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    if r.returncode != 0 and r.stderr:
+        for ln in r.stderr.splitlines():
+            if "series_limit" in ln or "look_limit" in ln:
+                print(ln, file=sys.stderr)
+                break
+    return r
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)
@@ -492,6 +542,19 @@ def ask_missing_gates(i, text, miss):
 def write_rep(v, body, weakened=()):
     findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
     Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+def show_after_repair(repository, pr_num, clone_dir):
+    script = Path(__file__).resolve().parent / "after-repair"
+    if not script.is_file(): return
+    proc = None
+    try:
+        proc = subprocess.Popen([str(script), repository, str(pr_num)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", env={**os.environ, "LEAD_CLONE": clone_dir}, start_new_session=True)
+        out, _ = proc.communicate(timeout=5)
+        if proc.returncode == 0 and out: print(out, end="" if out.endswith("\n") else "\n")
+    except Exception: pass
+    finally:
+        if proc is not None and proc.poll() is None:
+            try: os.killpg(proc.pid, signal.SIGKILL); proc.wait(timeout=1.0)
+            except Exception: pass
 def close_review(v, word=None, retry_unread=False, gate_notes=None):
     req = {**who, "report": rep, **({"owner_word": word} if word else {})}
     for attempt in range(2 if retry_unread else 1):
@@ -504,6 +567,7 @@ def close_review(v, word=None, retry_unread=False, gate_notes=None):
                 for kind in ("less", "new"):
                     for f in gate_notes.get(kind) or ():
                         print(f"gate {kind}: {f}")
+            if v == "repair": show_after_repair(repo, a.pr, a.clone)
             sys.exit(0 if v == "accept" else 1)
         ecode = (closed.get("error") or {}).get("code", "close_refused")
         if retry_unread and attempt == 0 and ecode == "gate_files_unread": time.sleep(gate_wait); continue
