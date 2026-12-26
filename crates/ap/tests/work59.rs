@@ -32,10 +32,12 @@ fn work59_enums_and_objects_contract() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(cls_enum.len(), 14);
+    assert_eq!(cls_enum.len(), 16);
     assert!(cls_enum.contains(&"codex-homes"));
     assert!(cls_enum.contains(&"deliver-reviews-gt7d"));
     assert!(cls_enum.contains(&"claude-homes"));
+    assert!(cls_enum.contains(&"agy-homes"));
+    assert!(cls_enum.contains(&"pg-ddl-backups"));
 
     let oa_props = s["object_types"]["offload_archive"]["properties"]
         .as_object()

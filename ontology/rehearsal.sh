@@ -2823,10 +2823,11 @@ def w62_scope(profile, classes, grace=1, cyc=1024, day=2048, files=10, canary=30
     }, now=W62_T0)
 
 assert w62_scope("v3_host_restore", W62_CLASSES, grace=1) == "ok"
-assert w62_scope("v3_host_restore", W62_CLASSES, grace=0) == "v3_grace_too_short"
+assert w62_scope("v3_host_restore", W62_CLASSES, grace=0) == "ok"
+assert w62_scope("v3_host_restore", W62_CLASSES, grace=-1) == "grace_negative"
 assert w62_scope("v3_host_restore", ["rebuildable"], grace=1) == "class_not_allowed_for_v3"
 assert w62_scope("v3_host_restore", ["ont-v2-frozen"], grace=1) == "class_not_allowed_for_v3"
-assert w62_scope("v3_host_restore", ["codex-homes"], grace=1) == "upload_only_class"
+assert w62_scope("v3_host_restore", ["codex-homes"], grace=1) == "ok"
 assert w62_scope("v3_host_restore", ["claude-homes"], grace=1, canary=0) == "canary_age_out_of_bounds"
 assert w62_scope("v3_host_restore", ["claude-homes"], grace=1, kids=[]) == "empty_keyids"
 assert w62_scope("v1_ciphertext_proof", ["claude-homes"], grace=7) == "class_requires_v3"
@@ -2895,7 +2896,7 @@ w62_refuse("grant_standing_prune_policy", "w62-g-bad-class", {
 w62_refuse("grant_standing_prune_policy", "w62-g-grace0", {
     "policy": oid("standing_prune_policy", "polbadg"), "policy_id": "polbadg",
     "classes": ["claude-homes"], "verification_profile": "v3_host_restore",
-    "grace_days": 0, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "grace_days": -1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
     "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
     "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
 }, now=W62_T_GRANT, want_failed="policy_scope_invalid")
@@ -3106,6 +3107,90 @@ assert w62_gate(wt_day, bf=950) == "bytes_day_exceeded"  # 600 + 950 = 1550 > 15
 # Revoked policy refuses
 w62_ok("revoke_standing_prune_policy", "w62-rev-v3", {"policy": P_V3, "revoke_reason": "done"}, role="prune_runner", now=W62_T_GATE)
 assert w62_gate(wt_day, bf=500) == "policy_not_active"
+
+# 37. work@63: agy-homes, pg-ddl-backups, 13 v3 classes, grace_days>=0, v3-only caps, codex-homes/deliver-reviews-gt7d through v3 gate.
+W63_CLASSES = [
+    "session-records", "task-dirs", "evals-gt7d", "units-closed-gt7d",
+    "corpus-releases-old", "archive-cold", "pg-dumps-old", "agy-sessions",
+    "codex-homes", "deliver-reviews-gt7d", "claude-homes", "agy-homes",
+    "pg-ddl-backups",
+]
+for cls in ("agy-homes", "pg-ddl-backups"):
+    assert w62_scope("v3_host_restore", [cls], grace=0) == "ok", cls
+    assert w62_scope("v1_ciphertext_proof", [cls], grace=7) == "class_requires_v3", cls
+    assert w62_scope("v2_pc_decrypt_attest", [cls], grace=7) == "class_requires_v3", cls
+for cls in ("ont-v2-frozen", "pg-hot-dumps-old", "rebuildable"):
+    assert w62_scope("v3_host_restore", [cls], grace=0) == "class_not_allowed_for_v3", cls
+assert w62_scope("v3_host_restore", W63_CLASSES, grace=0) == "ok"
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=-1) == "grace_negative"
+assert w62_scope("v1_ciphertext_proof", ["evals-gt7d"], grace=0) == "v1_grace_too_short"
+assert w62_scope("v2_pc_decrypt_attest", ["task-dirs"], grace=0) == "ok"
+assert w62_scope("v2_pc_decrypt_attest", ["task-dirs"], grace=-1) == "grace_negative"
+# v3-only bounds at edge and one above; v1/v2 bounds unchanged from 62.
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=0, cyc=21474836480, day=21474836480, files=300000) == "ok"
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=0, cyc=21474836481, day=68719476736, files=10) == "bytes_cycle_out_of_bounds"
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=0, cyc=1024, day=68719476736, files=10) == "ok"
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=0, cyc=1024, day=68719476737, files=10) == "bytes_day_out_of_bounds"
+assert w62_scope("v3_host_restore", ["agy-homes"], grace=0, cyc=1024, day=2048, files=300001) == "files_cycle_out_of_bounds"
+for prof, cls, gr in (("v1_ciphertext_proof", ["evals-gt7d"], 7), ("v2_pc_decrypt_attest", ["task-dirs"], 0)):
+    assert w62_scope(prof, cls, grace=gr, cyc=5368709120, day=10737418240, files=50000) == "ok"
+    assert w62_scope(prof, cls, grace=gr, cyc=5368709121, day=10737418240, files=10) == "bytes_cycle_out_of_bounds"
+    assert w62_scope(prof, cls, grace=gr, cyc=1024, day=10737418241, files=10) == "bytes_day_out_of_bounds"
+    assert w62_scope(prof, cls, grace=gr, cyc=1024, day=2048, files=50001) == "files_cycle_out_of_bounds"
+# Equal-answer table of old calls from 62.
+for args, want in (
+    (("v1_ciphertext_proof", ["evals-gt7d"], 7, 1024, 2048, 10, 30, [W62_KID]), "ok"),
+    (("v1_ciphertext_proof", ["task-dirs"], 7, 1024, 2048, 10, 30, [W62_KID]), "class_a_requires_v2"),
+    (("v1_ciphertext_proof", ["codex-homes"], 7, 1024, 2048, 10, 30, [W62_KID]), "upload_only_class"),
+    (("v2_pc_decrypt_attest", ["codex-homes"], 7, 1024, 2048, 10, 30, [W62_KID]), "upload_only_class"),
+    (("v2_pc_decrypt_attest", ["deliver-reviews-gt7d"], 7, 1024, 2048, 10, 30, [W62_KID]), "upload_only_class"),
+    (("v1_ciphertext_proof", ["claude-homes"], 7, 1024, 2048, 10, 30, [W62_KID]), "class_requires_v3"),
+    (("v2_pc_decrypt_attest", ["claude-homes"], 7, 1024, 2048, 10, 30, [W62_KID]), "class_requires_v3"),
+    (("v2_pc_decrypt_attest", [], 7, 1024, 2048, 10, 30, [W62_KID]), "empty_classes"),
+    (("v2_pc_decrypt_attest", ["task-dirs"], 0, 1024, 2048, 10, 30, ["0000000000000000"]), "wildcard_keyid"),
+    (("v2_pc_decrypt_attest", ["task-dirs"], 0, 1024, 2048, 10, 30, []), "empty_keyids"),
+    (("v2_pc_decrypt_attest", ["task-dirs"], 0, 1024, 2048, 10, 31, [W62_KID]), "canary_age_out_of_bounds"),
+):
+    assert w62_scope(*args) == want, (args, want)
+# Gate: codex-homes and deliver-reviews-gt7d pass under v3_host_restore (grace=0) and refuse under v2_pc_decrypt_attest.
+P_V3_63_ID = "polv363"
+P_V3_63 = oid("standing_prune_policy", P_V3_63_ID)
+w63_cls = ["codex-homes", "deliver-reviews-gt7d", "agy-homes", "pg-ddl-backups"]
+w_v3_63_g = w62_make_word("g-v363", "standing_policy_grant", w62_target(P_V3_63_ID, w63_cls, "v3_host_restore", 0, 21474836480, 68719476736, 300000, 30, 1, W62_EXP, [W62_KID], "grant", [h1, h2]), now=W62_T_GRANT)
+w62_ok("grant_standing_prune_policy", "w63-g-ok", {
+    "policy": P_V3_63, "policy_id": P_V3_63_ID,
+    "classes": w63_cls, "verification_profile": "v3_host_restore",
+    "grace_days": 0, "max_bytes_per_cycle": 21474836480, "max_bytes_per_day": 68719476736,
+    "max_files_per_cycle": 300000, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_v3_63_g,
+    "disregarded_holds": [h1, h2],
+}, now=W62_T_GRANT)
+w62_ok("record_service_pass", "w63-sp-ok", {
+    "service": "ap-disk-auto-prune.service", "host": W62_HOST, "trigger": "manual",
+    "started_at": utc(W62_T_GRANT + 56), "ended_at": utc(W62_T_GRANT + 60),
+    "next_due_by": utc(W62_T_GRANT + 3600), "outcome": "ok",
+    "members": [{"member": P_V3_63_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+}, role="prune_runner", now=W62_T_GRANT + 60)
+w_v3_63_e = w62_make_word("e-v363", "standing_policy_enforce", w62_target(P_V3_63_ID, w63_cls, "v3_host_restore", 0, 21474836480, 68719476736, 300000, 30, 1, W62_EXP, [W62_KID], "enforce", [h1, h2]), now=W62_T_GRANT + 70)
+w62_ok("promote_standing_prune_policy", "w63-p-ok", {"policy": P_V3_63, "policy_id": P_V3_63_ID, "owner_word": w_v3_63_e}, now=W62_T_GRANT + 75)
+wt_63_cx = w62_rec_arch("cx-63", cls="codex-homes", now=W62_T_ARCH)
+wt_63_dr = w62_rec_arch("dr-63", cls="deliver-reviews-gt7d", now=W62_T_ARCH)
+wt_63_ah = w62_rec_arch("ah-63", cls="agy-homes", now=W62_T_ARCH)
+wt_63_pd = w62_rec_arch("pd-63", cls="pg-ddl-backups", now=W62_T_ARCH)
+for wt in (wt_63_cx, wt_63_dr, wt_63_ah, wt_63_pd):
+    assert w62_gate(wt, now=W62_T_ARCH, pk=P_V3_63_ID) == "ok", wt
+w62_db = sqlite3.connect(str(w62_store / "work.sqlite"))
+ins_head(w62_db, "standing_prune_policy", "polv2-63", {
+    "status": "active", "mode": "enforce", "verification_profile": "v2_pc_decrypt_attest",
+    "classes": ["codex-homes", "deliver-reviews-gt7d"], "grace_days": 0,
+    "max_bytes_per_cycle": 5368709120, "max_bytes_per_day": 10737418240, "max_files_per_cycle": 50000,
+    "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "expires_at": W62_EXP, "scope_digest": W62_SCOPE, "min_dry_run_passes": 1,
+})
+w62_db.commit()
+w62_db.close()
+assert w62_gate(wt_63_cx, now=W62_T_GATE, pk="polv2-63") == "upload_only_class"
+assert w62_gate(wt_63_dr, now=W62_T_GATE, pk="polv2-63") == "upload_only_class"
 
 print("work schema rehearsal: ok")
 
