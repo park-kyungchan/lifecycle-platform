@@ -4,14 +4,16 @@
 Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), reads
 student names, slugs and keys from the live academy store (SQLite or PostgreSQL, as named by
 backend.json beside --academy-db) via scripts/ap_pupil_store.py (refusing with student_terms_failed
-and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs
-allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*) and
+and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*),
 bundles of unpushed commits for allowlisted repositories (lifecycle-platform, lifecycle-corpus,
-kcpalantir-dashboard), deduplicates identical content with hard links, compresses with gzip level 6,
-excludes store dumps, nested archives and any file matching student names or keys held on the host,
-encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and keeps the newest
-seven copies. With --check-store, reads pupils from the live store without config, lock, packing or
-sending, prints one JSON line ({"ok":true,"store":"sqlite"|"postgresql","pupils":<n>} or
+kcpalantir-dashboard), and archive-state/ (log.jsonl cut after the last newline at its opening size,
+and <name>.manifest.gz directly inside --archive-state, default /var/lib/agent-platform/archive,
+unfiltered because each manifest already lies in its own encrypted archive on the same Drive),
+deduplicates identical content with hard links, compresses with gzip level 6, excludes store dumps,
+nested archives and any file matching student names or keys held on the host, encrypts with gpg,
+uploads to its own remote folder, verifies size and MD5, and keeps the newest seven copies. With
+--check-store, reads pupils from the live store without config, lock, packing or sending, prints one
+JSON line ({"ok":true,"store":"sqlite"|"postgresql","pupils":<n>} or
 {"ok":false,"error":{"code":"<code>"}}), and exits 0 on success or 1 on fault. Exits 0 ok/busy,
 2 config error, 3 copy error, 4 partial copy (uploaded, some file, directory or repository
 unreadable).
@@ -20,6 +22,7 @@ import argparse, datetime, errno, fcntl, fnmatch, hashlib, importlib.machinery, 
 from pathlib import Path
 
 DEFAULT_ROSTER_DIR = "/var/lib/agent-platform/private/pupil-terms"
+DEFAULT_ARCHIVE_STATE = "/var/lib/agent-platform/archive"
 
 
 def _load_pupil_store():
@@ -55,9 +58,12 @@ PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "
 BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
 
-Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>").
+Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>"); archive-state/ (log.jsonl and <name>.manifest.gz of ap-archive).
 Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
 Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, git, chmod, and mkdir.
+To restore an ap-archive backup, copy archive-state/ to a directory with mode 0700,
+name it in AP_ARCHIVE_STATE, and run:
+ap-archive restore <id> --into <empty directory> --key-file <path>
 
 1. Unpack into an empty mode-0700 directory <extract>:
    tar -xzf <archive> -C <extract>
@@ -475,7 +481,81 @@ def cpu_seconds() -> float:
     s, c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
     return (s.ru_utime + s.ru_stime) + (c.ru_utime + c.ru_stime)
 
-def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None) -> tuple[str, int, int, int, int, int, int]:
+def add_archive_state(tar: tarfile.TarFile, archive_state: Path, spool: Path) -> tuple[int, int]:
+    """Copy archive-state/log.jsonl and archive-state/<name>.manifest.gz directly inside archive_state.
+
+    Taken as they are without the student-term filter because each manifest already lies in its own
+    encrypted archive on the same Drive. Returns (files, unread).
+    """
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(archive_state, dir_flags)
+    except OSError:
+        return 0, 1
+    files = unread = 0
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return 0, 1
+        for name in names:
+            is_log = name == "log.jsonl"
+            if not is_log and not (name.endswith(".manifest.gz") and len(name) > len(".manifest.gz")):
+                continue
+            try:
+                fd = os.open(name, file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENXIO, errno.ENOENT, errno.ENOTDIR, errno.EISDIR):
+                    unread += 1
+                continue
+            try:
+                try:
+                    st = os.fstat(fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                        unread += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                limit = st.st_size
+                size = 0
+                last_nl = -1
+                with os.fdopen(fd, "rb", closefd=False) as src, spool.open("w+b") as dst:
+                    read_err = False
+                    while size < limit:
+                        try:
+                            chunk = src.read(min(65536, limit - size))
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                                unread += 1
+                            read_err = True
+                            break
+                        if not chunk:
+                            break
+                        if is_log:
+                            idx = chunk.rfind(b"\n")
+                            if idx != -1:
+                                last_nl = size + idx
+                        dst.write(chunk)
+                        size += len(chunk)
+                    if read_err:
+                        continue
+                    if is_log:
+                        size = last_nl + 1
+                        dst.truncate(size)
+                    dst.seek(0)
+                    info = tarfile.TarInfo(f"archive-state/{name}")
+                    info.size, info.mtime, info.mode = size, int(st.st_mtime), 0o600
+                    tar.addfile(info, dst)
+                    files += 1
+            finally:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
+    return files, unread
+
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None, archive_state: Path | None = None) -> tuple[str, int, int, int, int, int, int]:
     """Archive allowlisted task dirs and unpushed commit bundles; return (sha256, files, links, changed, skipped, named, unread)."""
     spool, equal_path = tmp / ".spool", tmp / ".equal.txt"
     seen: Seen = {}; changed_paths: list[str] = []; dir_stats: list[tuple[str, int, int, int, float]] = []
@@ -527,6 +607,9 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                 dir_stats.append((top.name, d_files, d_links, d_equal, time.monotonic() - t_dir))
         for name, rpath in repo_targets:
             unread += max(1 if name in blob_failed else 0, bundle_repo(tar, name, rpath, tmp))
+        if archive_state is not None:
+            a_files, a_unread = add_archive_state(tar, archive_state, spool)
+            files += a_files; unread += a_unread
         if equal > 0:
             equal_fh.flush()
             with equal_path.open("rb") as efh:
@@ -541,7 +624,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
-    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--archive-state", DEFAULT_ARCHIVE_STATE), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--extra-repo", action="append", default=[])
     ap.add_argument("--keep", type=int, default=7)
@@ -565,7 +648,7 @@ def main() -> None:
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
             stats: dict[str, object] = {}
-            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats)
+            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats, archive_state=Path(args.archive_state))
             except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
