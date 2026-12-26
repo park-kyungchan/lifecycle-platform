@@ -4636,9 +4636,10 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     for l in [
         "Type=oneshot",
         "TimeoutStartSec=1800",
-        "Slice=agents.slice",
+        "Slice=lanes.slice",
         "Nice=10",
-        "CPUQuota=60%",
+        "CPUQuota=50%",
+        "MemoryMax=2600M",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=measure",
