@@ -90,6 +90,8 @@ struct F {
     unreadable_read: bool,
     /// Per-call search page cap for simulating continuation after `ont read` page 1.
     search_page_cap: Option<usize>,
+    /// When set, items from this index onward in `ont read` return exit 2 `read_list_timeout`.
+    timeout_from: Option<usize>,
 }
 impl F {
     fn new() -> Self {
@@ -117,6 +119,7 @@ impl F {
             refuse_item: None,
             unreadable_read: false,
             search_page_cap: None,
+            timeout_from: None,
         };
         // Requests of the user, invented: q-* are current and unrouted unless routed below.
         for (key, kind, said) in [
@@ -616,8 +619,16 @@ impl F {
         let reads = body["reads"].as_array().unwrap();
         assert!((1..=32).contains(&reads.len()));
         let refuse_item = self.refuse_item.take();
+        let timeout_from = self.timeout_from.take();
         let mut answers = Vec::with_capacity(reads.len());
         for (i, item) in reads.iter().enumerate() {
+            if timeout_from.is_some_and(|from| i >= from) {
+                answers.push(json!({
+                    "exit": 2,
+                    "answer": {"status": "refused", "code": "read_list_timeout"},
+                }));
+                continue;
+            }
             if let Some((idx, exit, ref ans)) = refuse_item
                 && idx == i
             {
@@ -3799,18 +3810,14 @@ fn r18_show_unreadable_read_list_and_refused_items() {
     assert_eq!(e.code, "store_answer_unreadable");
     assert_eq!(f.names(), ["read"]);
 
-    // `read_list_timeout` inside an item propagates as its refusal without falling back.
+    // Non-`read_list_timeout` refusal inside an item propagates without falling back or retrying.
     f.unreadable_read = false;
-    f.refuse_item = Some((
-        1,
-        2,
-        json!({"status": "refused", "code": "read_list_timeout"}),
-    ));
+    f.refuse_item = Some((1, 2, json!({"status": "refused", "code": "not_granted"})));
     f.calls.clear();
     let e = refusal(&mut f, &json!({"op": "show", "intent": "widget-report"}));
     assert_eq!(
         (e.code.as_str(), e.field.as_str()),
-        ("read_list_timeout", "criteria")
+        ("not_granted", "criteria")
     );
     assert_eq!(f.names(), ["read"]);
 
@@ -3912,4 +3919,179 @@ fn r21_read_list_fallback_is_one_shot_for_unknown_command_and_retries_busy() {
     .unwrap();
     assert_eq!(v5, v);
     assert_eq!(old_door.0.names(), ["read"]);
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_read_list_timeout_at_get_reasks_each_by_single_call() {
+    let mut f = led();
+    let full = show(&mut f);
+    let full_bytes = serde_json::to_vec(&full).unwrap();
+
+    f.timeout_from = Some(0);
+    f.calls.clear();
+    let retried = show(&mut f);
+    let retried_bytes = serde_json::to_vec(&retried).unwrap();
+    assert_eq!(retried_bytes, full_bytes);
+    assert_eq!(
+        f.calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<&str>>(),
+        ["read", "get", "search", "search", "search", "log"]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_read_list_timeout_at_log_only_reasks_log() {
+    let mut f = led();
+    let full = show(&mut f);
+    let full_bytes = serde_json::to_vec(&full).unwrap();
+
+    f.timeout_from = Some(4);
+    f.calls.clear();
+    let retried = show(&mut f);
+    let retried_bytes = serde_json::to_vec(&retried).unwrap();
+    assert_eq!(retried_bytes, full_bytes);
+    assert_eq!(
+        f.calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<&str>>(),
+        ["read", "log"]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_read_list_timeout_does_not_loop_and_refuses_other_codes() {
+    struct LoopGuard(F, bool);
+    impl System for LoopGuard {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if self.1 && a.first().map(String::as_str) == Some("search") {
+                self.1 = false;
+                self.0.calls.push((a.to_vec(), i.clone()));
+                return refused(json!({"code": "read_list_timeout"}));
+            }
+            self.0.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+    let mut f = led();
+    f.refuse_item = Some((
+        1,
+        2,
+        json!({"status": "refused", "code": "read_list_timeout"}),
+    ));
+    let mut g = LoopGuard(f, true);
+    let e = execute(
+        &mut g,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .expect_err("must stop after one retry");
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("read_list_timeout", "criteria")
+    );
+    assert_eq!(
+        g.0.calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<&str>>(),
+        ["read", "search"]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_output_too_large_and_door_bound_fall_back_once() {
+    struct FaultRead {
+        inner: F,
+        fault: Option<Failure>,
+    }
+    impl System for FaultRead {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            if a.first().map(String::as_str) == Some("read")
+                && let Some(err) = self.fault.take()
+            {
+                self.inner.calls.push((a.to_vec(), i.clone()));
+                return Err(err);
+            }
+            self.inner.call(p, a, i, ms)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let mut f = led();
+    let full = show(&mut f);
+    let full_bytes = serde_json::to_vec(&full).unwrap();
+
+    // 1. `output_too_large` (> 8 MiB combined `ont read` stdout) falls back once to single calls.
+    let mut s1 = FaultRead {
+        inner: f,
+        fault: Some(Failure {
+            code: "process_failed",
+            field: "ont".into(),
+            detail: json!({"cause": "output_too_large", "stream": "stdout", "ms": 1, "bound_ms": 30000}),
+        }),
+    };
+    s1.inner.calls.clear();
+    let v1 = execute(
+        &mut s1,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&v1).unwrap(), full_bytes);
+    assert_eq!(s1.inner.calls[0].0[0], "read");
+    assert_eq!(s1.inner.calls[1].0[0], "get");
+    assert!(s1.inner.calls.iter().skip(1).all(|c| c.0[0] != "read"));
+    s1.inner.calls.clear();
+    let v1_next = execute(
+        &mut s1,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&v1_next).unwrap(), full_bytes);
+    assert_eq!(s1.inner.names(), ["read"]);
+
+    // 2. Door `bound` (> 2 MiB `SERVICE_STREAM_MAX`) falls back once to single calls.
+    s1.fault = Some(Failure {
+        code: "no_door",
+        field: "AP_DOOR_SERVICE".into(),
+        detail: json!("bound"),
+    });
+    s1.inner.calls.clear();
+    let v2 = execute(
+        &mut s1,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&v2).unwrap(), full_bytes);
+    assert_eq!(s1.inner.calls[0].0[0], "read");
+    assert_eq!(s1.inner.calls[1].0[0], "get");
+    assert!(s1.inner.calls.iter().skip(1).all(|c| c.0[0] != "read"));
+    s1.inner.calls.clear();
+    let v2_next = execute(
+        &mut s1,
+        None,
+        &json!({"op": "show", "intent": "widget-report"}),
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_vec(&v2_next).unwrap(), full_bytes);
+    assert_eq!(s1.inner.names(), ["read"]);
 }

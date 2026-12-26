@@ -721,10 +721,13 @@ pub struct ReadAnswer {
 const READ_LIST_MAX: usize = 32;
 
 /// Sends 1 to 32 read items of `domain` in one `ont read` call (`engine/specs/ont/read-sql.md` R48).
-/// Retries `store_busy` up to `RETRIES` times; returns `Ok(None)` only when the installed `ont`
-/// refuses the command `read` (`invalid_argument` at `command`) or an older door service refuses
-/// `op: "read"` (`invalid_request` at `op`), so the caller can fall back to single calls for that
-/// one refusal. Any other failure or unreadable envelope is returned as `Err`.
+/// Retries `store_busy` up to `RETRIES` times; returns `Ok(None)` when the installed `ont`
+/// refuses the command `read` (`invalid_argument` at `command`), an older door service refuses
+/// `op: "read"` (`invalid_request` at `op`), the combined answer exceeds `host::ANSWER_LIMIT`
+/// (`output_too_large`), or the door ends the list `bound` (e.g. `SERVICE_STREAM_MAX`), so the
+/// caller can fall back to single calls for that one call. Any item refused `read_list_timeout`
+/// (exit 2) is asked again once by its single call (no loop; no other item refusal is retried).
+/// Any other failure or unreadable envelope is returned as `Err`.
 pub fn read_list(
     s: &mut impl System,
     store: Option<&str>,
@@ -748,7 +751,15 @@ pub fn read_list(
     let mut tries = 0;
     let v: Value = loop {
         let reply = match call_store(s, store, &["read"], &body, 30_000, None) {
-            Err(f) if f.code == "invalid_request" && f.field == "op" => return Ok(None),
+            Err(f)
+                if (f.code == "invalid_request" && f.field == "op")
+                    || (f.code == "process_failed" && f.detail["cause"] == "output_too_large")
+                    || (f.code == "no_door"
+                        && f.field == "AP_DOOR_SERVICE"
+                        && f.detail == "bound") =>
+            {
+                return Ok(None);
+            }
             other => other?,
         };
         let v: Value = serde_json::from_slice(&reply.bytes)
@@ -787,7 +798,38 @@ pub fn read_list(
             answer: answer.clone(),
         });
     }
+    for (item, slot) in items.iter().zip(out.iter_mut()) {
+        if is_read_list_timeout(slot) {
+            *slot = retry_single_read(s, store, item)?;
+        }
+    }
     Ok(Some(out))
+}
+
+fn is_read_list_timeout(item: &ReadAnswer) -> bool {
+    item.exit == 2
+        && item.answer["status"] == "refused"
+        && item.answer["code"] == "read_list_timeout"
+}
+
+fn retry_single_read(
+    s: &mut impl System,
+    store: Option<&str>,
+    item: &ReadItem<'_>,
+) -> Result<ReadAnswer, Failure> {
+    let (op, request) = match item {
+        ReadItem::Get { kind, key } => ("get", json!({"id": id(kind, key)})),
+        ReadItem::Search { request } => ("search", request.clone()),
+        ReadItem::Log { request } => ("log", request.clone()),
+    };
+    match answer_in(s, store, &[op], &request, (RETRIES, 30_000)) {
+        Ok(v) => Ok(ReadAnswer { exit: 0, answer: v }),
+        Err(f) if f.code == REFUSED && f.detail.is_object() => Ok(ReadAnswer {
+            exit: 2,
+            answer: f.detail,
+        }),
+        Err(f) => Err(f),
+    }
 }
 
 fn unpack_read(op: &str, item: &ReadAnswer) -> Result<Value, Failure> {

@@ -84,6 +84,8 @@ struct F {
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
     git_merged_prs: BTreeSet<(String, u64)>,
+    /// When set, items from this index onward in `ont read` return exit 2 `read_list_timeout`.
+    timeout_from: Option<usize>,
 }
 impl F {
     fn empty() -> Self {
@@ -113,6 +115,7 @@ impl F {
             installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
+            timeout_from: None,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -364,8 +367,16 @@ impl System for F {
             "log" => self.log(input),
             "read" => {
                 let reads = input["reads"].as_array().unwrap();
+                let timeout_from = self.timeout_from.take();
                 let mut answers = Vec::with_capacity(reads.len());
-                for item in reads {
+                for (i, item) in reads.iter().enumerate() {
+                    if timeout_from.is_some_and(|from| i >= from) {
+                        answers.push(json!({
+                            "exit": 2,
+                            "answer": {"status": "refused", "code": "read_list_timeout"},
+                        }));
+                        continue;
+                    }
                     let req = &item["request"];
                     let ans = match item["op"].as_str().unwrap() {
                         "get" => self.get(req),
@@ -7064,4 +7075,43 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
     let last = erules.last().unwrap();
     assert!(last.starts_with("rules not shown: "), "{last}");
     assert!(last.ends_with("more)"), "{last}");
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_intent_shown_read_list_timeout_reasks_timed_out_searches() {
+    let mut f = F::empty();
+    let fields = json!({"status": "draft", "outcome": "O", "first_user": "U"});
+    intent(
+        &mut f,
+        "widget-report",
+        "draft",
+        json!({"outcome": "O", "first_user": "U"}),
+    );
+    f.objects.insert(
+        ("criterion".into(), "cr-1".into()),
+        json!({"intent": oid("intent", "widget-report"), "statement": "S", "check": "C",
+            "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+    );
+    f.objects.insert(
+        ("request".into(), "q-1".into()),
+        json!({"intent": oid("intent", "widget-report"), "status": "current", "route": "intent",
+            "topic": "T", "kind": "order", "said_at": "2026-11-17T12:00:00Z", "words_verified": true}),
+    );
+
+    let full = ap::store::intent_shown(&mut f, None, "widget-report", fields.clone()).unwrap();
+    f.timeout_from = Some(1);
+    f.calls.clear();
+    let retried = ap::store::intent_shown(&mut f, None, "widget-report", fields).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&retried).unwrap(),
+        serde_json::to_vec(&full).unwrap()
+    );
+    assert_eq!(
+        f.calls
+            .iter()
+            .map(|c| c.0[0].as_str())
+            .collect::<Vec<&str>>(),
+        ["read", "search", "search"]
+    );
 }
