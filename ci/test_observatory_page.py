@@ -75,26 +75,32 @@ if [ "$1" = "show" ]; then
   printf '%s' "$n" > "$show_count"
   case "$mode" in
     running)
-      printf 'ActiveState=activating\\nResult=success\\nConditionResult=yes\\n'
+      printf 'ActiveState=activating\\nResult=success\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
+      ;;
+    deactivating)
+      printf 'ActiveState=deactivating\\nResult=success\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
       ;;
     exec_condition)
-      printf 'ActiveState=inactive\\nResult=exec-condition\\nConditionResult=yes\\n'
+      printf 'ActiveState=inactive\\nResult=exec-condition\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
       ;;
     cond_no)
-      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=no\\n'
+      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=no\\nConditionTimestampMonotonic=123456\\n'
+      ;;
+    cond_no_never)
+      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=no\\nConditionTimestampMonotonic=0\\n'
       ;;
     failed)
-      printf 'ActiveState=failed\\nResult=exit-code\\nConditionResult=yes\\n'
+      printf 'ActiveState=failed\\nResult=exit-code\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
       ;;
     error)
       exit 1
       ;;
     slow)
       sleep 7
-      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=yes\\n'
+      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
       ;;
     *)
-      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=yes\\n'
+      printf 'ActiveState=inactive\\nResult=success\\nConditionResult=yes\\nConditionTimestampMonotonic=0\\n'
       ;;
   esac
   exit 0
@@ -388,6 +394,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
         # No login header
         st, hdrs, body = _http_req(self.fx.sock_path, "/", login=None)
         self.assertEqual((st, body), (403, b""))
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
         self.fx.assert_sec_headers(hdrs, self)
 
         # Two login headers
@@ -398,18 +405,70 @@ class ObservatoryPageServerTest(unittest.TestCase):
             extra_headers=[("Tailscale-User-Login", FAKE_LOGIN)],
         )
         self.assertEqual((st, body), (403, b""))
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
         self.fx.assert_sec_headers(hdrs, self)
 
         # Unknown login
         st, hdrs, body = _http_req(self.fx.sock_path, "/", login=OTHER_LOGIN)
         self.assertEqual((st, body), (403, b""))
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
         self.fx.assert_sec_headers(hdrs, self)
 
-        # Allow file with mode 0644
-        os.chmod(self.fx.allow_path, 0o644)
-        st, hdrs, body = _http_req(self.fx.sock_path, "/", login=FAKE_LOGIN)
-        self.assertEqual((st, body), (403, b""))
-        self.fx.assert_sec_headers(hdrs, self)
+        # Allow file with group/other modes (0644, 0620, 0602)
+        for bad_mode in (0o644, 0o620, 0o602):
+            with self.subTest(allow_mode=oct(bad_mode)):
+                os.chmod(self.fx.allow_path, bad_mode)
+                st, hdrs, body = _http_req(self.fx.sock_path, "/", login=FAKE_LOGIN)
+                self.assertEqual((st, body), (403, b""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                self.fx.assert_sec_headers(hdrs, self)
+
+        # Allow file owned by another user (geteuid mocked) lets nobody in
+        os.chmod(self.fx.allow_path, 0o600)
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        with mock.patch.object(mod.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assertEqual(
+                app.check_login(
+                    [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+                ),
+                "allow_unreadable",
+            )
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                with mock.patch.object(app, "peer_allowed", return_value=True):
+                    th = threading.Thread(target=app.serve_connection, args=(a,), daemon=True)
+                    th.start()
+                    b.settimeout(2.0)
+                    b.sendall(
+                        (
+                            f"GET / HTTP/1.1\r\nHost: localhost\r\n"
+                            f"Tailscale-User-Login: {FAKE_LOGIN}\r\n"
+                            f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n"
+                        ).encode("latin-1")
+                    )
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = b.recv(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    th.join(timeout=2.0)
+                    self.assertFalse(th.is_alive())
+                st, hdrs, body = _parse_http_response(b"".join(chunks))
+                self.assertEqual((st, body), (403, b""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                self.fx.assert_sec_headers(hdrs, self)
+            finally:
+                b.close()
 
         # Broken allow file
         self.fx.allow_path.write_text("{not-json", encoding="utf-8")
@@ -530,6 +589,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
         st, hdrs, body = _http_req(self.fx.sock_path, "/", method="POST", body=b"abc")
         self.assertEqual((st, body), (405, b""))
         self.assertEqual(hdrs.get("allow"), "GET, HEAD")
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
         self.fx.assert_sec_headers(hdrs, self)
 
         # Request with Content-Length > 0 is 400
@@ -541,6 +601,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             body=b"hello",
         )
         self.assertEqual(st, 400)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
         self.fx.assert_sec_headers(hdrs, self)
 
         # Content-Length over 4,300 digits is 400 without raising in int()
@@ -553,6 +614,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     extra_headers=[("Content-Length", cl_val)],
                 )
                 self.assertEqual(st, 400)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
                 self.fx.assert_sec_headers(hdrs, self)
 
         # Request with Transfer-Encoding is 400
@@ -616,6 +678,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             with self.subTest(path=bad_path):
                 st, hdrs, body = _http_req(self.fx.sock_path, bad_path)
                 self.assertEqual((st, body), (404, b""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
                 self.fx.assert_sec_headers(hdrs, self)
 
         # File over 2,097,152 bytes is 404; file of exact limit is 200.
@@ -651,6 +714,27 @@ class ObservatoryPageServerTest(unittest.TestCase):
         st, _, body = _http_req(self.fx.sock_path, "/")
         self.assertEqual(st, 200)
         self.assertIn(b"v2", body)
+
+        # Release whose site/ is itself a link to a directory outside -> 404
+        outside_site = self.root / "outside-site"
+        outside_site.mkdir()
+        (outside_site / "index.html").write_text("<html>outside-site</html>\n", encoding="utf-8")
+        (outside_site / "app.js").write_text("const secret = 1;\n", encoding="utf-8")
+        rel_link_site = self.root / "releases" / "v-link-site"
+        rel_link_site.mkdir()
+        (rel_link_site / "release.json").write_text(
+            json.dumps({"forms": ["observatory-record/v2"]}), encoding="utf-8"
+        )
+        os.symlink(str(outside_site), str(rel_link_site / "site"))
+        tmp_link2 = self.root / "current.linksite"
+        os.symlink(str(rel_link_site), str(tmp_link2))
+        os.replace(str(tmp_link2), str(self.fx.release_link))
+        for target in ("/", "/app.js"):
+            with self.subTest(site_link_target=target):
+                st, hdrs, body = _http_req(self.fx.sock_path, target)
+                self.assertEqual((st, body), (404, b""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                self.fx.assert_sec_headers(hdrs, self)
 
         self.fx.stop()
         events = [json.loads(ln) for ln in self.fx.stderr_lines if ln.strip()]
@@ -831,7 +915,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             if argv[1] == "show":
                 show_calls += 1
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\nConditionTimestampMonotonic=0\n"
                 )
             if argv[1] == "start":
                 start_calls += 1
@@ -950,7 +1034,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             if argv[1] == "show":
                 show_calls += 1
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\nConditionTimestampMonotonic=0\n"
                 )
             if argv[1] == "start":
                 start_calls += 1
@@ -1016,8 +1100,10 @@ class ObservatoryPageServerTest(unittest.TestCase):
             ("ok", -10, "fresh"),
             ("ok", -300, "old"),
             ("running", -300, "writing"),
+            ("deactivating", -300, "writing"),
             ("exec_condition", -300, "resting"),
             ("cond_no", -300, "resting"),
+            ("cond_no_never", -300, "old"),
             ("failed", -300, "failed"),
             ("error", -300, "failed"),
         )
@@ -1028,16 +1114,18 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     try:
                         fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(age), "waits": []})
                         fx.start()
-                        # GET on a running unit must not start it (R9); other stale cases use HEAD to read state only.
-                        method = "GET" if mode == "running" else "HEAD"
+                        # GET on a running/deactivating unit must not start it (R9); other stale cases use HEAD to read state only.
+                        method = "GET" if mode in ("running", "deactivating") else "HEAD"
                         st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method=method)
                         self.assertEqual(st, 200)
                         self.assertEqual(hdrs.get("x-observatory"), expected)
                         if age < -120:
                             self.assertNotEqual(hdrs.get("x-observatory"), "fresh")
-                        if mode == "running":
+                        if mode in ("running", "deactivating"):
                             self.assertEqual([c for c in fx.ctl_calls() if c[0] == "start"], [])
-                            self.assertEqual(len([c for c in fx.ctl_calls() if c[0] == "show"]), 1)
+                        show_calls = [c for c in fx.ctl_calls() if c[0] == "show"]
+                        self.assertEqual(len(show_calls), 1)
+                        self.assertIn("ConditionTimestampMonotonic", show_calls[0])
                     finally:
                         fx.stop()
 
@@ -1393,6 +1481,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             st, hdrs, body = _parse_http_response(b"".join(chunks))
             self.assertEqual((st, body), (500, b""))
             self.assertEqual(hdrs.get("content-length"), "0")
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.fx.assert_sec_headers(hdrs, self)
             lines = [ln for ln in log_buf.getvalue().splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1)
@@ -1428,6 +1517,210 @@ class ObservatoryPageServerTest(unittest.TestCase):
             self.assertNotIn(secret_msg, log_buf2.getvalue())
         finally:
             b2.close()
+
+    # spec: specs/ap/observatory-page.md#R7
+    def test_r7_rejects_nan_and_infinity_and_preserves_copy(self) -> None:
+        good_rec = {"v": "observatory-record/v2", "made_at": _iso_offset(-5), "waits": [{"id": "q-1"}]}
+        self.fx.set_record(good_rec)
+        self.fx.start()
+
+        # First GET populates the saved copy.
+        st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+        self.assertEqual((st, hdrs.get("x-observatory")), (200, "fresh"))
+        copy_path = self.fx.state_dir / "record-copy.json"
+        saved_copy = copy_path.read_bytes()
+        self.assertEqual(json.loads(saved_copy), good_rec)
+
+        # Record with NaN / Infinity / -Infinity falls back to copy and leaves copy unchanged.
+        for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+            with self.subTest(record_token=token):
+                self.fx.record_path.write_text(
+                    f'{{"v":"observatory-record/v2","made_at":"{_iso_offset(-1)}","n":{token},"waits":[]}}',
+                    encoding="utf-8",
+                )
+                if idx == 0:
+                    # Before any start, HEAD reports failed (not fresh) for the fallback copy.
+                    h_st, h_hdrs, h_body = _http_req(self.fx.sock_path, "/record.json", method="HEAD")
+                    self.assertEqual((h_st, h_body), (200, b""))
+                    self.assertEqual(h_hdrs.get("cache-control"), "no-store")
+                    self.assertEqual(h_hdrs.get("x-observatory"), "failed")
+                st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                if idx == 0:
+                    self.assertEqual(hdrs.get("x-observatory"), "writing")
+                else:
+                    self.assertIn(hdrs.get("x-observatory"), ("writing", "failed"))
+                self.assertEqual(body, saved_copy)
+                self.assertEqual(copy_path.read_bytes(), saved_copy)
+
+        # release.json with NaN / Infinity falls back to copy.
+        self.fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-1), "waits": []})
+        for token in ("NaN", "Infinity"):
+            with self.subTest(release_token=token):
+                (self.fx.rel_v1 / "release.json").write_text(
+                    f'{{"forms":["observatory-record/v2"],"n":{token}}}', encoding="utf-8"
+                )
+                st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                self.assertEqual(body, saved_copy)
+                self.assertEqual(copy_path.read_bytes(), saved_copy)
+
+        # Record copy with NaN / Infinity is rejected -> 503 when record is unreadable.
+        (self.fx.rel_v1 / "release.json").write_text(
+            json.dumps({"forms": ["observatory-record/v2"]}), encoding="utf-8"
+        )
+        self.fx.record_path.unlink()
+        for token in ("NaN", "Infinity"):
+            with self.subTest(copy_token=token):
+                copy_path.write_text(
+                    f'{{"v":"observatory-record/v2","made_at":"{_iso_offset(-1)}","n":{token},"waits":[]}}',
+                    encoding="utf-8",
+                )
+                st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+                self.assertEqual((st, body), (503, b""))
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+    # spec: specs/ap/observatory-page.md#R8
+    def test_r8_deep_entry_near_recursion_limit_keeps_good_entry(self) -> None:
+        (self.fx.words_dir / "q-ok.json").write_text(
+            json.dumps({"id": "q-ok", "title": "Good"}), encoding="utf-8"
+        )
+        self.fx.set_record(
+            {
+                "v": "observatory-record/v2",
+                "made_at": _iso_offset(-5),
+                "waits": [{"id": "q-ok"}, {"id": "q-deep"}],
+            }
+        )
+        self.fx.start()
+        limit = sys.getrecursionlimit()
+        for depth in range(max(1, limit - 40), limit + 5):
+            with self.subTest(depth=depth):
+                payload = '{"id":"q-deep","a":' + ("[" * depth) + ("]" * depth) + "}"
+                (self.fx.words_dir / "q-deep.json").write_text(payload, encoding="utf-8")
+                st, hdrs, body = _http_req(self.fx.sock_path, "/waits.json")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                data = json.loads(body.decode("utf-8"))
+                self.assertIn("q-ok", data["waits"])
+
+    # spec: specs/ap/observatory-page.md#R9
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r9_r10_made_at_bounds_with_fixed_now(self) -> None:
+        mod = _load_page_module()
+        fixed_now = dt.datetime(2026, 12, 27, 8, 0, 0, tzinfo=dt.timezone.utc)
+
+        class FixedDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        # (offset_seconds, exp_fresh, exp_stale, exp_head_obs, exp_get_obs, exp_starts)
+        cases = (
+            (-120, True, False, "fresh", "fresh", 0),
+            (-121, False, True, "old", "writing", 1),
+            (5, True, False, "fresh", "fresh", 0),
+            (6, False, True, "old", "writing", 1),
+        )
+        for offset, exp_fresh, exp_stale, exp_head_obs, exp_get_obs, exp_starts in cases:
+            with self.subTest(offset=offset):
+                made_at = (fixed_now + dt.timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rec = {"v": "observatory-record/v2", "made_at": made_at, "waits": []}
+                self.assertEqual(app._record_is_fresh(rec, False, fixed_now), exp_fresh)
+                self.assertEqual(app._record_is_stale(rec, fixed_now), exp_stale)
+                self.fx.set_record(rec)
+                app._last_show_mono = None
+                app._last_start_mono = None
+                app._last_start_failed = False
+                start_calls = 0
+
+                def fake_run(argv, **_kwargs):
+                    nonlocal start_calls
+                    if argv[1] == "show":
+                        return subprocess.CompletedProcess(
+                            argv,
+                            0,
+                            stdout=(
+                                b"ActiveState=inactive\nResult=success\n"
+                                b"ConditionResult=yes\nConditionTimestampMonotonic=0\n"
+                            ),
+                        )
+                    if argv[1] == "start":
+                        start_calls += 1
+                        return subprocess.CompletedProcess(argv, 0)
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                with (
+                    mock.patch.object(mod.dt, "datetime", FixedDateTime),
+                    mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+                ):
+                    head, body = app.handle_request("HEAD", "/record.json", req_hdrs)
+                    st, hdrs, _ = _parse_http_response(head + body)
+                    self.assertEqual((st, hdrs.get("x-observatory")), (200, exp_head_obs))
+                    self.assertEqual(start_calls, 0)
+                    head, body = app.handle_request("GET", "/record.json", req_hdrs)
+                    st, hdrs, _ = _parse_http_response(head + body)
+                    self.assertEqual((st, hdrs.get("x-observatory")), (200, exp_get_obs))
+                    self.assertEqual(start_calls, exp_starts)
+
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r10_never_started_cond_no_with_failed_start_is_failed_not_resting(self) -> None:
+        mod = _load_page_module()
+        self.fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        for ts_val, exp_obs in (
+            ("0", "failed"),
+            ("000", "failed"),
+            ("", "failed"),
+            ("-1", "failed"),
+            ("abc", "failed"),
+            ("123456", "resting"),
+        ):
+            with self.subTest(cond_ts_mono=ts_val):
+                app._last_show_mono = None
+                app._last_start_mono = None
+                app._last_start_failed = False
+
+                def fake_run(argv, **_kwargs):
+                    if argv[1] == "show":
+                        out = (
+                            f"ActiveState=inactive\nResult=success\n"
+                            f"ConditionResult=no\nConditionTimestampMonotonic={ts_val}\n"
+                        ).encode("utf-8")
+                        return subprocess.CompletedProcess(argv, 0, stdout=out)
+                    if argv[1] == "start":
+                        return subprocess.CompletedProcess(argv, 1)
+                    raise AssertionError(f"unexpected argv: {argv}")
+
+                with (
+                    mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+                ):
+                    head, body = app.handle_request("GET", "/record.json", req_hdrs)
+                    st, hdrs, _ = _parse_http_response(head + body)
+                    self.assertEqual((st, hdrs.get("x-observatory")), (200, exp_obs))
 
     # spec: specs/ap/observatory-page.md#R9
     # spec: specs/ap/observatory-page.md#R10
@@ -1683,7 +1976,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     show_calls += 1
                 time.sleep(0.15)
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\nConditionTimestampMonotonic=0\n"
                 )
             if argv[1] == "start":
                 with cnt_lock:
@@ -1984,6 +2277,73 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             else:
                 os.environ["AP_OBSERVATORY_ROOT"] = old_root
         self.assertEqual(stat.S_IMODE(os.lstat(foreign_dir).st_mode), 0o700)
+
+        # Symlink (to a valid 0700 dir or dangling) or regular file in place of --words -> words_unsafe
+        real_dir = self.root / "real-words"
+        real_dir.mkdir()
+        os.chmod(real_dir, 0o700)
+        (real_dir / "q-existing.json").write_text(
+            json.dumps({"id": "q-existing", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        link_dir = self.root / "link-words"
+        os.symlink(str(real_dir), str(link_dir))
+        dangling_link = self.root / "dangling-words"
+        os.symlink(str(self.root / "no-such-dir"), str(dangling_link))
+        file_words = self.root / "file-words"
+        file_words.write_text("not-a-dir\n", encoding="utf-8")
+        for label, bad_path in (
+            ("symlink_dir", link_dir),
+            ("dangling_symlink", dangling_link),
+            ("regular_file", file_words),
+        ):
+            with self.subTest(bad_words_path=label):
+                rc, out, _ = self._run_words(
+                    ["put", "--words", str(bad_path)], json.dumps(self._valid_word(id="q-new"))
+                )
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                rc, out, _ = self._run_words(["drop", "q-existing", "--words", str(bad_path)])
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                rc, out, _ = self._run_words(["list", "--words", str(bad_path)])
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+        self.assertFalse((real_dir / "q-new.json").exists())
+        self.assertTrue((real_dir / "q-existing.json").exists())
+
+    # spec: specs/ap/observatory-page.md#R12
+    def test_words_list_at_requires_time_and_handles_surrogate_at(self) -> None:
+        self.words_dir.mkdir(mode=0o700)
+        os.chmod(self.words_dir, 0o700)
+        (self.words_dir / "q-valid-z.json").write_text(
+            json.dumps({"id": "q-valid-z", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-valid-off.json").write_text(
+            json.dumps({"id": "q-valid-off", "at": "2026-12-01T09:00:00+09:00"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-bad-str.json").write_text(
+            json.dumps({"id": "q-bad-str", "at": "not-a-time"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-naive.json").write_text(
+            json.dumps({"id": "q-naive", "at": "2026-12-01T00:00:00"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-int.json").write_text(
+            json.dumps({"id": "q-int", "at": 12345}), encoding="utf-8"
+        )
+        (self.words_dir / "q-surrogate-at.json").write_text(
+            '{"id":"q-surrogate-at","at":"\\ud800"}', encoding="utf-8"
+        )
+        rc, out, _ = self._run_words(["list", "--words", str(self.words_dir)])
+        self.assertEqual(rc, 0, out)
+        by_id = {item["id"]: item["at"] for item in out["words"]}  # type: ignore[index]
+        self.assertEqual(
+            by_id,
+            {
+                "q-bad-str": None,
+                "q-int": None,
+                "q-naive": None,
+                "q-surrogate-at": None,
+                "q-valid-off": "2026-12-01T09:00:00+09:00",
+                "q-valid-z": "2026-12-01T00:00:00Z",
+            },
+        )
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_refusals_never_repeat_found_text(self) -> None:
@@ -2452,6 +2812,85 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_roster_term_in_every_text_field_cli(self) -> None:
+        field_cases: list[tuple[str, dict[str, object], str]] = [
+            ("id", self._valid_word(id="id-998877"), "id-998877"),
+            ("title", self._valid_word(title="Check AlphaPupil"), "AlphaPupil"),
+            ("short", self._valid_word(short="AlphaPupil"), "AlphaPupil"),
+            ("what", self._valid_word(what="About AlphaPupil."), "AlphaPupil"),
+            ("silent", self._valid_word(silent="Wait for AlphaPupil."), "AlphaPupil"),
+            ("happened", self._valid_word(happened="Saw AlphaPupil."), "AlphaPupil"),
+            ("why", self._valid_word(why="Ask AlphaPupil."), "AlphaPupil"),
+            ("how", self._valid_word(how="Ping AlphaPupil."), "AlphaPupil"),
+            ("holds", self._valid_word(holds="Hold AlphaPupil."), "AlphaPupil"),
+            ("mark", self._valid_word(mark="AlphaPupil"), "AlphaPupil"),
+            ("to", self._valid_word(to="lead-id-998877"), "id-998877"),
+            ("link", self._valid_word(link="https://example.invalid/AlphaPupil"), "AlphaPupil"),
+            (
+                "answers[0].label",
+                self._valid_word(answers=[{"label": "AlphaPupil", "paste": "p", "then": "t"}]),
+                "AlphaPupil",
+            ),
+            (
+                "answers[0].paste",
+                self._valid_word(answers=[{"label": "l", "paste": "Ask AlphaPupil.", "then": "t"}]),
+                "AlphaPupil",
+            ),
+            (
+                "answers[0].then",
+                self._valid_word(answers=[{"label": "l", "paste": "p", "then": "Notify AlphaPupil."}]),
+                "AlphaPupil",
+            ),
+        ]
+        for field, obj, needle in field_cases:
+            with self.subTest(field=field):
+                rc, out, raw_out = self._run_words(
+                    ["put", "--words", str(self.words_dir)], json.dumps(obj)
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, {"ok": False, "code": "pupil_term", "field": field})
+                self.assertNotIn(needle, raw_out)
+        self.assertFalse(self.words_dir.exists())
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_yeo_unit_dollar_scale_words_and_script_boundary(self) -> None:
+        refused = (
+            "\uc218\ub9ac\ube44\ub85c 30\uc5ec\ub9cc \uc6d0\uc774 \ub4ed\ub2c8\ub2e4",
+            "\uc218\uc2ed\uc5ec\ub9cc \uc6d0",
+            "30\uc5ec\ub9cc\uc6d0",
+            "\uc608\uc0b0\uc740 \uc624\ubc31\ub9cc\ub2ec\ub7ec\uc785\ub2c8\ub2e4",
+            "a budget of 5 million won",
+            "3 hundred dollars",
+            "2.5 billion KRW",
+            "5\ub9cc \uc6d0",
+            "\ub9cc \uc6d0",
+        )
+        for text in refused:
+            with self.subTest(refused=text):
+                rc, out, raw_out = self._run_words(
+                    ["put", "--words", str(self.words_dir)],
+                    json.dumps(self._valid_word(what=text)),
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, {"ok": False, "code": "money", "field": "what"})
+                self.assertNotIn(text, raw_out)
+        self.assertFalse(self.words_dir.exists())
+
+        allowed = (
+            "5 million rows won the race",
+            "DB\ub9cc \uc6d0\uc778\uc785\ub2c8\ub2e4",
+            "API\ub9cc \uc6d0\uc778\uc774\ub2e4",
+            "A\uc870 \uc6d0\uc778 \ubd84\uc11d",
+        )
+        for idx, text in enumerate(allowed):
+            with self.subTest(allowed=text):
+                rc, out, _ = self._run_words(
+                    ["put", "--words", str(self.words_dir)],
+                    json.dumps(self._valid_word(id=f"q-allow-r13-{idx}", what=text)),
+                )
+                self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_known_passing_sentences(self) -> None:
         sentences = (
             "The workbook printing cost fifty thousand won.",
@@ -2553,17 +2992,39 @@ class ObservatoryPageUnitTest(unittest.TestCase):
         self.assertFalse(any(ln.startswith("InaccessiblePaths=") for ln in svc))
 
         exec_lines = [ln for ln in svc if ln.startswith("ExecStart=")]
-        self.assertEqual(len(exec_lines), 1)
-        for token in (
-            "/usr/local/bin/ap-observatory-page serve",
-            "--socket /run/observatory-page/page.sock",
-            "--release /opt/observatory/current",
-            "--record /var/lib/agent-platform/observatory/record.json",
-            "--words /var/lib/agent-platform/observatory-words",
-            "--allow /etc/agent-platform/observatory-allow.json",
-            "--state /var/lib/agent-platform/observatory-page",
-        ):
-            self.assertIn(token, exec_lines[0])
+        self.assertEqual(
+            exec_lines,
+            [
+                "ExecStart=/usr/bin/python3 -I -B /usr/local/bin/ap-observatory-page serve "
+                "--socket /run/observatory-page/page.sock "
+                "--release /opt/observatory/current "
+                "--record /var/lib/agent-platform/observatory/record.json "
+                "--words /var/lib/agent-platform/observatory-words "
+                "--allow /etc/agent-platform/observatory-allow.json "
+                "--state /var/lib/agent-platform/observatory-page"
+            ],
+        )
+
+        # spec: specs/ap/observatory-page.md#R2
+        mod = _load_page_module()
+        args = mod.build_parser().parse_args(
+            [
+                "serve",
+                "--socket",
+                "/s",
+                "--release",
+                "/r",
+                "--record",
+                "/f",
+                "--state",
+                "/st",
+                "--words",
+                "/w",
+                "--allow",
+                "/a",
+            ]
+        )
+        self.assertEqual(args.peer, "/usr/sbin/tailscaled")
 
         for conf in (
             "NoNewPrivileges=yes",

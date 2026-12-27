@@ -47,6 +47,7 @@ SEEN_MIN_INTERVAL = 5.0
 START_MIN_INTERVAL = 60.0
 SHOW_CACHE_TTL = 2.0
 STALE_AFTER_SECONDS = 120.0
+FUTURE_SKEW_SECONDS = 5.0
 SYSTEMCTL_TIMEOUT = 5.0
 SOCKET_TIMEOUT = 10.0
 ACCEPT_ERROR_BACKOFF = 0.05
@@ -99,6 +100,7 @@ _MONEY_NUM_SYLLABLES = frozenset(
 _MONEY_UNITS = frozenset("\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870")
 _MONEY_END_CHARS = frozenset("0123456789") | _MONEY_UNITS
 _MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
+_MONEY_SCALE_WORDS = ("hundred", "thousand", "million", "billion", "trillion")
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
 _MONEY_AFTER_RE = re.compile(
     r"(?:(?:(?<![A-Za-z])|(?<=[0-9][kmb])|(?<=[0-9]bn))(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{(]))",
@@ -269,7 +271,7 @@ def _ensure_words_dir(path: str) -> str | None:
     except OSError:
         return "write_failed"
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return "write_failed"
+        return "words_unsafe"
     if created:
         try:
             os.chmod(path, 0o700)
@@ -316,9 +318,17 @@ def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
+def _no_json_constant(token: str) -> object:
+    raise ValueError(f"invalid_constant:{token}")
+
+
 def parse_json_object_bytes(raw: bytes) -> dict[str, object] | None:
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_no_json_constant,
+        )
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
@@ -475,7 +485,7 @@ class ObservatoryPageApp:
         self._lock = threading.Lock()
         self._systemctl_lock = threading.Lock()
         self._last_show_mono: float | None = None
-        self._last_show_state: tuple[str, str, str, bool] = ("", "", "", False)
+        self._last_show_state: tuple[str, str, str, str, bool] = ("", "", "", "", False)
         self._last_start_mono: float | None = None
         self._last_start_failed: bool = False
         self._last_seen_mono: float | None = None
@@ -639,7 +649,8 @@ class ObservatoryPageApp:
         made_at = parse_ts(obj.get("made_at"))
         if made_at is None:
             return False
-        return (now - made_at).total_seconds() <= STALE_AFTER_SECONDS
+        age = (now - made_at).total_seconds()
+        return -FUTURE_SKEW_SECONDS <= age <= STALE_AFTER_SECONDS
 
     def _record_is_stale(self, obj: dict[str, object] | None, now: dt.datetime) -> bool:
         if obj is None:
@@ -647,15 +658,16 @@ class ObservatoryPageApp:
         made_at = parse_ts(obj.get("made_at"))
         if made_at is None:
             return True
-        return (now - made_at).total_seconds() > STALE_AFTER_SECONDS
+        age = (now - made_at).total_seconds()
+        return age > STALE_AFTER_SECONDS or age < -FUTURE_SKEW_SECONDS
 
-    def _systemctl_show_locked(self) -> tuple[str, str, str, bool]:
-        """R10: read ActiveState, Result, ConditionResult at most once per 2s (caller holds _systemctl_lock)."""
+    def _systemctl_show_locked(self) -> tuple[str, str, str, str, bool]:
+        """R10: read ActiveState, Result, ConditionResult, ConditionTimestampMonotonic at most once per 2s."""
         now_m = time.monotonic()
         with self._lock:
             if self._last_show_mono is not None and (now_m - self._last_show_mono) < SHOW_CACHE_TTL:
                 return self._last_show_state
-        active_state, result, cond_result, failed = "", "", "", False
+        active_state, result, cond_result, cond_ts_mono, failed = "", "", "", "", False
         try:
             proc = subprocess.run(
                 [
@@ -667,6 +679,8 @@ class ObservatoryPageApp:
                     "Result",
                     "-p",
                     "ConditionResult",
+                    "-p",
+                    "ConditionTimestampMonotonic",
                     RECORD_SERVICE,
                 ],
                 stdin=subprocess.DEVNULL,
@@ -685,9 +699,11 @@ class ObservatoryPageApp:
                         result = line[7:].strip()
                     elif line.startswith("ConditionResult="):
                         cond_result = line[16:].strip()
+                    elif line.startswith("ConditionTimestampMonotonic="):
+                        cond_ts_mono = line[28:].strip()
         except (OSError, subprocess.TimeoutExpired):
             failed = True
-        state = (active_state, result, cond_result, failed)
+        state = (active_state, result, cond_result, cond_ts_mono, failed)
         with self._lock:
             self._last_show_mono = time.monotonic()
             self._last_show_state = state
@@ -714,7 +730,7 @@ class ObservatoryPageApp:
                 with self._lock:
                     self._last_start_failed = False
                     self._last_show_mono = time.monotonic()
-                    self._last_show_state = ("activating", "", "", False)
+                    self._last_show_state = ("activating", "", "", "", False)
                 return True, False
             with self._lock:
                 self._last_start_failed = True
@@ -726,17 +742,17 @@ class ObservatoryPageApp:
 
     def _unit_state_and_maybe_start(
         self, *, allow_start: bool, needs_start: bool
-    ) -> tuple[str, str, str, bool, bool, bool]:
+    ) -> tuple[str, str, str, str, bool, bool, bool]:
         """R9/R10: hold one lock across show and start, re-checking cached state inside."""
         with self._systemctl_lock:
-            active_state, result, cond_result, show_failed = self._systemctl_show_locked()
-            running = active_state in ("active", "activating", "reloading")
+            active_state, result, cond_result, cond_ts_mono, show_failed = self._systemctl_show_locked()
+            running = active_state in ("active", "activating", "reloading", "deactivating")
             if allow_start and not running and needs_start:
                 just_started, start_failed = self._maybe_start_record_locked()
             else:
                 with self._lock:
                     just_started, start_failed = False, self._last_start_failed
-            return active_state, result, cond_result, show_failed, just_started, start_failed
+            return active_state, result, cond_result, cond_ts_mono, show_failed, just_started, start_failed
 
     def _record_seen(self, query: str) -> None:
         """R11: rate-limited append of validated query metrics to seen.jsonl (0600), rotated at 1 MB."""
@@ -813,9 +829,14 @@ class ObservatoryPageApp:
                     continue
                 entry = parse_json_object_bytes(raw)
                 if entry is not None:
-                    # R8: leave out any entry that cannot be written as JSON in UTF-8.
+                    # R8: leave out any entry that cannot be written as JSON in UTF-8 in its place.
                     try:
-                        json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                        json.dumps(
+                            {"waits": {wid: entry}},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8")
                     except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
                         continue
                     out[wid] = entry
@@ -832,8 +853,12 @@ class ObservatoryPageApp:
         accept_enc: list[str] | None = None,
     ) -> tuple[bytes, bytes]:
         hdrs: list[tuple[str, str]] = list(SECURITY_HEADERS)
+        has_cc = False
         if headers:
+            has_cc = any(k.lower() == "cache-control" for k, _ in headers)
             hdrs.extend(headers)
+        if not has_cc:
+            hdrs.append(("Cache-Control", "no-store"))
         out_body = body
         if compress and len(body) >= GZIP_MIN_BYTES and accept_enc is not None:
             hdrs.append(("Vary", "Accept-Encoding"))
@@ -863,16 +888,21 @@ class ObservatoryPageApp:
             raw_rec, obj, used_copy = self.resolve_record()
             now = dt.datetime.now(dt.timezone.utc)
             needs_start = used_copy or self._record_is_stale(obj, now)
-            active_state, result, cond_result, show_failed, just_started, start_failed = (
+            active_state, result, cond_result, cond_ts_mono, show_failed, just_started, start_failed = (
                 self._unit_state_and_maybe_start(allow_start=(not is_head), needs_start=needs_start)
             )
-            running = active_state in ("active", "activating", "reloading")
+            running = active_state in ("active", "activating", "reloading", "deactivating")
             is_fresh = self._record_is_fresh(obj, used_copy, now)
+            cond_skipped = (
+                cond_result == "no"
+                and bool(DIGITS_RE.fullmatch(cond_ts_mono))
+                and any(ch != "0" for ch in cond_ts_mono)
+            )
             if running or just_started:
                 x_obs = "writing"
             elif is_fresh and not used_copy:
                 x_obs = "fresh"
-            elif result == "exec-condition" or cond_result == "no":
+            elif result == "exec-condition" or cond_skipped:
                 x_obs = "resting"
             elif show_failed or start_failed or result != "success" or used_copy:
                 x_obs = "failed"
@@ -1247,10 +1277,30 @@ def _has_number_before(text: str, pos: int, *, allow_scale: bool = False) -> boo
         elif text[j].lower() in ("k", "m", "b"):
             j -= 1
         else:
-            return False
+            matched_word = False
+            for word in _MONEY_SCALE_WORDS:
+                start = i - len(word) + 1
+                if start >= 0 and text[start : i + 1].lower() == word:
+                    if start > 0 and text[start - 1].isalpha():
+                        continue
+                    j = start - 1
+                    while j >= 0 and text[j].isspace():
+                        j -= 1
+                    matched_word = True
+                    break
+            if not matched_word:
+                return False
         if j < 0 or not ("0" <= text[j] <= "9"):
             return False
         i = j
+    if i >= 0 and text[i] in _MONEY_UNITS:
+        k = i - 1
+        while k >= 0 and text[k].isspace():
+            k -= 1
+        if k >= 0 and text[k] == "\uc5ec":
+            i = k - 1
+            while i >= 0 and text[i].isspace():
+                i -= 1
     if i < 0 or text[i] not in _MONEY_END_CHARS:
         return False
     while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
@@ -1289,13 +1339,26 @@ def has_money(text: str) -> bool:
         i = _skip_yeo_before(text, m.start())
         if i < 0:
             continue
-        if token == "\uc6d0" and not had_space:
+        if token in ("\uc6d0", "\ub2ec\ub7ec") and not had_space:
             if text[i] in _MONEY_UNITS:
                 return True
         elif token in ("\uc6d0", "\ub2ec\ub7ec") and had_space:
             w = i
             has_unit = False
             only_num_syl = True
+            yeo_skipped = False
+            seen_before_yeo = False
+            if w >= 0 and text[w] in _MONEY_UNITS:
+                has_unit = True
+                w -= 1
+                k = w
+                while k >= 0 and text[k].isspace():
+                    k -= 1
+                if k >= 0 and text[k] == "\uc5ec":
+                    yeo_skipped = True
+                    w = k - 1
+                    while w >= 0 and text[w].isspace():
+                        w -= 1
             while w >= 0 and _is_hangul(text[w]):
                 ch = text[w]
                 if ch in _MONEY_UNITS:
@@ -1303,8 +1366,15 @@ def has_money(text: str) -> bool:
                 if ch not in _MONEY_NUM_SYLLABLES:
                     only_num_syl = False
                     break
+                if yeo_skipped:
+                    seen_before_yeo = True
                 w -= 1
-            if has_unit and only_num_syl:
+            if (
+                has_unit
+                and only_num_syl
+                and (not yeo_skipped or seen_before_yeo)
+                and (w < 0 or not text[w].isalpha())
+            ):
                 return True
         if _has_number_before(text, i + 1, allow_scale=token.lower() in ("krw", "usd")):
             return True
@@ -1542,7 +1612,7 @@ def cmd_words_drop(wid: str, words_dir: str) -> int:
     except OSError:
         return _emit_json({"ok": False, "code": "drop_failed"}, 1)
     if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
-        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
     if not _is_private_dir_stat(dir_st):
         return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
     target = os.path.join(words_dir, f"{wid}.json")
@@ -1571,7 +1641,7 @@ def cmd_words_list(words_dir: str) -> int:
         return _emit_json({"ok": False, "code": "list_failed"}, 1)
     if st is not None:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return _emit_json({"ok": False, "code": "list_failed"}, 1)
+            return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
         if not _is_private_dir_stat(st):
             return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
         try:
@@ -1592,7 +1662,7 @@ def cmd_words_list(words_dir: str) -> int:
             if obj is None:
                 continue
             at_val = obj.get("at")
-            items.append({"id": wid, "at": at_val if isinstance(at_val, str) else None})
+            items.append({"id": wid, "at": at_val if parse_ts(at_val) is not None else None})
     items.sort(key=lambda x: str(x["id"]))
     return _emit_json({"ok": True, "words": items}, 0)
 
