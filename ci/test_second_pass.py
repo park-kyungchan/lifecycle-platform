@@ -1,6 +1,7 @@
 """Tests of content/skills/lead/scripts/second-pass using fake gh and ap CLIs."""
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -43,7 +44,7 @@ elif cmd == "ap":
         sys.stderr.write(state["ap_stderr"])
     if state.get("ap_rc") == 2:
         sys.exit(2)
-    out_text = state.get("ap_answer", "second pass answer\nfaults: 0\n")
+    out_text = state.get("ap_answer", "none for 1, 2, 3, 4, 5, 6: ok\nfaults: 0\nnone against.\n")
     rec = state.get("ap_record", {"state": "ok", "cause": None, "unmet": None})
     if rec.get("state") == "ok":
         with open(req["out"], "w", encoding="utf-8") as fh:
@@ -157,12 +158,13 @@ class SecondPassTest(unittest.TestCase):
             "turns": 3,
             "tokens": {"input": 1000, "output": 250, "cache_read": 400, "cache_creation": 0},
         }
+        ans = "FAULT 1 (question 1): a.txt:1; x; y; z\nnone for 2, 3, 4, 5, 6: ok\nfaults: 1\nnone against.\n"
         p = self._run(
             ["42", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
-            {"pr_head": self.head, "ap_answer": "Finding 1\nfaults: 1\n", "ap_record": record},
+            {"pr_head": self.head, "ap_answer": ans, "ap_record": record},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, "Finding 1\nfaults: 1\n")
+        self.assertEqual(p.stdout, ans)
         self.assertIn("83s", p.stderr)
         self.assertIn("input=1000", p.stderr)
         self.assertIn("output=250", p.stderr)
@@ -480,13 +482,80 @@ class SecondPassTest(unittest.TestCase):
         self.assertIn("not looked at:", p.stderr)
 
     def test_answer_whole_accepted(self):
-        body = "none for 1: looked at main\nfaults: 0\nnone against.\n"
+        body = "none for 1, 2, 3, 4, 5, 6: looked at main\nfaults: 0\nnone against.\n"
         p = self._run(
             ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
             {"pr_head": self.head, "ap_answer": body},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout, body)
+
+    def _run_pr(self, head=None, wt=None, env_extra=None, **state):
+        return self._run(["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(wt or self.wt), "--out", str(self.out)], {"pr_head": head or self.head, **state}, env_extra=env_extra)
+
+    def test_missing_unreadable_or_invalid_fe_policy_refused(self):
+        pf = self.root / "bad-policy.json"
+        for body in (None, "{bad", "[]", "{}", '{"front_end":{"paths":[]}}', '{"front_end":{"paths":[1]}}'):
+            if body is not None: pf.write_text(body, encoding="utf-8")
+            p = self._run_pr(env_extra={"AP_POLICY_FILE": str(self.root / "missing.json" if body is None else pf)})
+            self.assertEqual((p.returncode, len(p.stderr.strip().splitlines()), any(e["cmd"] == "ap" for e in self._events())), (1, 1, False), repr(body))
+
+    def test_tracked_sensitive_data_vs_code_and_test_exempt(self):
+        def add(rels, msg):
+            for r in rels:
+                (self.wt / r).parent.mkdir(parents=True, exist_ok=True); (self.wt / r).write_text(f"{msg}\n", encoding="utf-8")
+            _git(self.wt, "add", "."); _git(self.wt, "commit", "-qm", msg)
+            return _git(self.wt, "rev-parse", "HEAD")
+        _git(self.wt, "checkout", "-q", "main")
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", add(("fixtures/pupil.csv", "test/student.txt", "tests/private.json"), "t"))
+        _git(self.wt, "checkout", "-qb", "code-ok")
+        self.assertEqual(self._run_pr(add(("src/student-view.ts", "private_notes.py"), "c")).returncode, 0)
+        self.out.unlink(); Path(f"{self.out}.prompt.md").unlink()
+        for bad in ("docs/student_list.CSV", "src/private.json", "tests/private.json"):
+            _git(self.wt, "checkout", "-qb", f"b-{bad.replace('/', '-')}", "origin/main")
+            p = self._run_pr(add((bad,), bad))
+            self.assertEqual((p.returncode, bad in p.stderr), (1, True), bad)
+        _git(self.wt, "checkout", "-q", "main")
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", add(("data/students.xlsx",), "d"))
+        _git(self.wt, "checkout", "-qb", "u")
+        p = self._run_pr(add(("a.txt",), "u"))
+        self.assertEqual((p.returncode, "data/students.xlsx" in p.stderr), (1, True))
+
+    def test_answer_completeness_and_fault_count(self):
+        for ans in ("none for 1, 2, 3, 5, 6: ok\nfaults: 0\nnone against.\n", "FAULT 1 (question 1): a.py:1\nnone for 2, 3, 4, 5, 6: ok\nfaults: 2\nnone against.\n", "none for 1, 2, 3, 4, 5, 6: ok\nfaults: 0\n   \n", "none for 1, 2, 3, 4, 5, 6: ok\nfaults: 0\nfaults: 0\nok\n"):
+            p = self._run_pr(ap_answer=ans)
+            self.assertEqual((p.returncode, "not looked at:" in p.stderr, str(self.out) in p.stderr), (1, True, True), repr(ans))
+            self.out.unlink(); Path(f"{self.out}.prompt.md").unlink()
+        good = "### FAULT 1 (question 2): a.py:1; x; y; z\n* none for 1, 3: ok\n- **none for 4, 5, 6:** ok\nfaults: 1\nFAULT 1 (question 2) may be moot.\n"
+        self.assertEqual(self._run_pr(ap_answer=good).stdout, good)
+
+    def test_existing_out_or_sidecar_refused(self):
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", ".prompt.md", ".run.json", ".stream.jsonl", ".err", ".patch"):
+            t = Path(f"{self.out}{suffix}"); t.write_text("old\n", encoding="utf-8")
+            p = self._run_pr()
+            self.assertEqual((p.returncode, str(t) in p.stderr, "another --out" in p.stderr, t.read_text(encoding="utf-8")), (1, True, True, "old\n"), suffix)
+            t.unlink()
+        link = Path(f"{self.out}.prompt.md"); link.symlink_to(self.root / "dangling")
+        p = self._run_pr()
+        self.assertEqual((p.returncode, str(link) in p.stderr), (1, True))
+
+    def test_ignored_sensitive_before_build_dir_refused(self):
+        (self.wt / ".gitignore").write_text("students/\npupil/\n", encoding="utf-8")
+        _git(self.wt, "add", ".gitignore"); _git(self.wt, "commit", "-qm", "gi"); head2 = _git(self.wt, "rev-parse", "HEAD")
+        for rel in ("students/target/x.csv", "pupil/node_modules/a.js"):
+            full = self.wt / rel; full.parent.mkdir(parents=True, exist_ok=True); full.write_text("x\n", encoding="utf-8")
+            p = self._run_pr(head2)
+            self.assertEqual((p.returncode, rel in p.stderr), (1, True), rel)
+            full.unlink()
+
+    def test_hint_paths_shell_quoted(self):
+        odd = self.root / "wt $x"; shutil.copytree(self.wt, odd)
+        p = self._run_pr("b" * 40, wt=odd)
+        self.assertEqual((p.returncode, shlex.quote(str(odd)) in p.stderr), (1, True))
+        (odd / "a.txt").write_text("dirty\n", encoding="utf-8")
+        p = self._run_pr(wt=odd)
+        self.assertEqual((p.returncode, shlex.quote(str(odd)) in p.stderr), (1, True))
 
 
 if __name__ == "__main__":

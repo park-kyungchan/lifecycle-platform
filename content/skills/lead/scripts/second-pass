@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,11 @@ URL_REPO_RE = re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
 HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
 IGNORED_BUILD_DIRS = frozenset({"node_modules", "target", ".venv", "__pycache__", ".git"})
-FAULTS_LINE_RE = re.compile(r"^faults: [0-9]+$")
+DATA_EXTS = frozenset("csv tsv xls xlsx json jsonl ndjson txt pdf hwp hwpx doc docx db sqlite sqlite3 parquet zip png jpg jpeg webp heic mp3 m4a mp4 wav".split())
+EXEMPT_TRACKED_DIRS = frozenset({"tests", "test", "fixtures"})
+FAULTS_LINE_RE = re.compile(r"^faults: ([0-9]+)$")
+FAULT_LINE_RE = re.compile(r"^FAULT [0-9]+ \(question ([0-9]+)\)")
+NONE_FOR_RE = re.compile(r"^none for ([1-6](?:\s*,\s*(?:and\s+)?[1-6]|\s+and\s+[1-6])*)(?=$|[:.\s*(])")
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_creation")
 PLACEHOLDERS = ("{{base}}", "{{head}}", "{{goal}}")
 TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "second-pass.md"
@@ -31,6 +36,10 @@ def die(msg):
 def fmt_path(path):
     clean = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     return clean.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def qpath(path):
+    return shlex.quote(fmt_path(str(path)))
 
 
 def run(argv, **kw):
@@ -115,21 +124,35 @@ def load_fe(git):
         return paths, nots
     policy_path = Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json")
     try:
-        fe = json.loads(policy_path.read_text(encoding="utf-8")).get("front_end")
-    except OSError:
-        return [], []
-    if isinstance(fe, dict) and isinstance(fe.get("paths"), list) and all(isinstance(x, str) for x in fe["paths"]):
-        return list(fe["paths"]), []
-    return [], []
+        doc = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"no readable front-end list ({FE_LIST} absent, {qpath(policy_path)} unreadable: {fmt_path(str(exc))})") from exc
+    fe = doc.get("front_end") if isinstance(doc, dict) else None
+    paths = fe.get("paths") if isinstance(fe, dict) else None
+    if isinstance(paths, list) and paths and all(isinstance(x, str) and x for x in paths):
+        return list(paths), []
+    raise ValueError(f"no valid front_end.paths in {qpath(policy_path)} and no {FE_LIST}")
 
 
-def find_private_changed(changed):
-    hits = []
-    for path in changed:
-        dirs = path.split("/")[:-1]
-        if any(d.lower() == "private" or d.lower().startswith("private-") for d in dirs):
-            hits.append(path)
-    return hits
+def is_sensitive_tracked(path):
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return False
+    if any(d.lower() == "private" or d.lower().startswith("private-") for d in parts[:-1]):
+        return True
+    _, ext = os.path.splitext(parts[-1])
+    return ext.lstrip(".").lower() in DATA_EXTS and any(SENSITIVE_WORD_RE.search(p) for p in parts)
+
+
+def find_sensitive_tracked(git, changed_set):
+    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-z"])
+    if proc.returncode != 0:
+        raise RuntimeError("git ls-files tracked check failed")
+    return [
+        p for raw in proc.stdout.split(b"\0") if raw
+        for p in (raw.decode("utf-8", "surrogateescape"),)
+        if p not in changed_set and is_sensitive_tracked(p) and not (set(p.split("/")[:-1]) & EXEMPT_TRACKED_DIRS)
+    ]
 
 
 def find_sensitive_ignored(git):
@@ -138,15 +161,36 @@ def find_sensitive_ignored(git):
         raise RuntimeError("git ls-files ignored check failed")
     hits = []
     for raw in proc.stdout.split(b"\0"):
-        if not raw:
-            continue
         path = raw.decode("utf-8", "surrogateescape")
-        parts = [p for p in path.rstrip("/").split("/") if p]
-        if any(part in IGNORED_BUILD_DIRS for part in parts):
-            continue
-        if any(SENSITIVE_WORD_RE.search(part) for part in parts):
-            hits.append(path)
+        for part in (p for p in path.rstrip("/").split("/") if p):
+            if part in IGNORED_BUILD_DIRS:
+                break
+            if SENSITIVE_WORD_RE.search(part):
+                hits.append(path)
+                break
     return hits
+
+
+def check_answer(answer):
+    lines = answer.splitlines()
+    fl = [(i, int(m.group(1))) for i, ln in enumerate(lines) if (m := FAULTS_LINE_RE.fullmatch(ln.rstrip()))]
+    if len(fl) != 1:
+        return "answer has multiple 'faults: <number>' lines" if fl else "answer missing 'faults: <number>' line"
+    idx, declared = fl[0]
+    faults, covered = 0, set()
+    for ln in lines[:idx]:
+        body = ln.lstrip("*-# ")
+        if (mf := FAULT_LINE_RE.match(body)):
+            faults += 1
+            covered.add(int(mf.group(1)))
+        elif (mn := NONE_FOR_RE.match(body)):
+            covered.update(int(d) for d in re.findall(r"[1-6]", mn.group(1)))
+    missing = [str(q) for q in range(1, 7) if q not in covered]
+    if missing:
+        return f"answer missing question(s) {', '.join(missing)}"
+    if faults != declared:
+        return f"answer says faults: {declared} but has {faults} FAULT line(s)"
+    return None if any(ln.strip() for ln in lines[idx + 1:]) else "answer missing line after 'faults: <number>'"
 
 
 def render(template, values):
@@ -219,20 +263,29 @@ def main(argv):
     if args.pr < 1:
         return die("pull request number must be positive")
     wt = os.path.abspath(args.worktree)
+    qwt = qpath(wt)
     out_path = os.path.abspath(args.out)
     prompt_path = f"{out_path}.prompt.md"
+    for existing in (out_path, *(f"{out_path}{s}" for s in (".prompt.md", ".run.json", ".stream.jsonl", ".err", ".patch"))):
+        try:
+            os.lstat(existing)
+            return die(f"output file exists: {qpath(existing)}; give another --out")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return die(f"cannot stat {qpath(existing)}: {fmt_path(str(exc))}; give another --out")
     if not os.path.isdir(wt):
-        return die(f"worktree does not exist: {wt}")
+        return die(f"worktree does not exist: {qwt}")
     git = ["git", "--no-optional-locks", "-C", wt]
     st = run([*git, "status", "--porcelain", "--ignore-submodules=all"])
     if st.returncode != 0:
-        return die(f"cannot read worktree: run git -C {wt} status")
+        return die(f"cannot read worktree: run git -C {qwt} status")
     if st.stdout:
-        return die(f"worktree is dirty: run git -C {wt} status and commit or stash changes")
+        return die(f"worktree is dirty: run git -C {qwt} status and commit or stash changes")
     hd = run([*git, "rev-parse", "--verify", "HEAD"])
     head = hd.stdout.strip()
     if hd.returncode != 0 or not HEX_RE.match(head):
-        return die(f"cannot read HEAD: run git -C {wt} status")
+        return die(f"cannot read HEAD: run git -C {qwt} status")
     repo = args.repo
     if not repo:
         origin = run([*git, "config", "--get", "remote.origin.url"])
@@ -254,45 +307,51 @@ def main(argv):
     if not isinstance(pr_head, str) or not HEX_RE.match(pr_head):
         return die("gh pr view returned no headRefOid")
     if head != pr_head:
-        hint = f"git -C {wt} fetch origin pull/{args.pr}/head && git -C {wt} checkout --detach FETCH_HEAD"
+        hint = f"git -C {qwt} fetch origin pull/{args.pr}/head && git -C {qwt} checkout --detach FETCH_HEAD"
         return die(f"HEAD {head[:12]} != PR #{args.pr} head {pr_head[:12]}: run {hint}")
     mb = run([*git, "merge-base", "origin/main", "HEAD"])
     base = mb.stdout.strip()
     if mb.returncode != 0 or not HEX_RE.match(base):
-        return die(f"cannot compute merge-base with origin/main: run git -C {wt} fetch origin main")
+        return die(f"cannot compute merge-base with origin/main: run git -C {qwt} fetch origin main")
     diff = run_bytes([*git, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head])
     if diff.returncode != 0:
         return die("git diff --name-only failed")
     changed = [x.decode("utf-8", "surrogateescape") for x in diff.stdout.split(b"\0") if x]
-    private_hits = find_private_changed(changed)
+    private_hits = [p for p in changed if is_sensitive_tracked(p)]
     if private_hits:
-        shown = ", ".join(fmt_path(p) for p in private_hits[:5])
-        return die(f"private path in change: {shown}")
+        return die(f"private path in change: {', '.join(qpath(p) for p in private_hits[:5])}")
     try:
+        tracked_hits = find_sensitive_tracked(git, set(changed))
         ignored_hits = find_sensitive_ignored(git)
     except RuntimeError as exc:
         return die(str(exc))
+    if tracked_hits:
+        return die(f"tracked path may hold pupil data: {', '.join(qpath(p) for p in tracked_hits[:5])}")
     if ignored_hits:
-        shown = ", ".join(fmt_path(p) for p in ignored_hits[:5])
-        return die(f"ignored path may hold pupil data: {shown}")
+        return die(f"ignored path may hold pupil data: {', '.join(qpath(p) for p in ignored_hits[:5])}")
     try:
         fe_paths, fe_not = load_fe(git)
     except (OSError, ValueError) as exc:
         return die(str(exc))
     fe_hits = [f for f in changed if any(fe_match(p, f) for p in fe_paths) and not any(fe_match(p, f) for p in fe_not)]
     if fe_hits:
-        shown = ", ".join(fmt_path(p) for p in fe_hits[:5])
-        return die(f"front-end change gets no Gemini second pass: {shown}")
+        return die(f"front-end change gets no Gemini second pass: {', '.join(qpath(p) for p in fe_hits[:5])}")
     try:
         tmpl = TEMPLATE.read_text(encoding="utf-8")
         goal = Path(args.goal_file).read_text(encoding="utf-8")
     except OSError as exc:
         return die(str(exc))
     if not all(k in tmpl for k in PLACEHOLDERS):
-        return die(f"template missing placeholder: {TEMPLATE}")
+        return die(f"template missing placeholder: {qpath(TEMPLATE)}")
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     rendered = render(tmpl, {"{{base}}": base, "{{head}}": head, "{{goal}}": goal})
-    Path(prompt_path).write_text(rendered, encoding="utf-8")
+    try:
+        with open(prompt_path, "x", encoding="utf-8") as fh:
+            fh.write(rendered)
+    except FileExistsError:
+        return die(f"output file exists: {qpath(prompt_path)}; give another --out")
+    except OSError as exc:
+        return die(f"cannot write {qpath(prompt_path)}: {fmt_path(str(exc))}")
     tmp = tempfile.mkdtemp(prefix="second-pass-")
     try:
         req = {
@@ -335,11 +394,10 @@ def main(argv):
     try:
         answer = Path(out_path).read_text(encoding="utf-8")
     except OSError as exc:
-        return die(f"not looked at: {exc}")
-    if not answer.strip():
-        return die("not looked at: empty answer")
-    if not any(FAULTS_LINE_RE.fullmatch(line.rstrip()) for line in answer.splitlines()):
-        return die("not looked at: answer missing 'faults: <number>' line")
+        return die(f"not looked at: {fmt_path(str(exc))} ({qpath(out_path)})")
+    problem = "empty answer" if not answer.strip() else check_answer(answer)
+    if problem:
+        return die(f"not looked at: {problem} ({qpath(out_path)})")
     print(f"second-pass: {format_usage(rec)}", file=sys.stderr)
     sys.stdout.write(answer)
     return 0

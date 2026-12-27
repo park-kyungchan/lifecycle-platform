@@ -22,6 +22,6 @@ A fault counts only with all of: the `path:line` in this worktree, a concrete in
 Answer in English, at most 700 words:
 - For each fault, most serious first: `FAULT <n> (question <k>): path:line; input; wrong result; why it is wrong`.
 - Then for each question without a fault one line: `none for <k>: looked at ...`.
-- Last line: `faults: <number>`.
+- Then one line: `faults: <number>`.
 
-Then one more line: the strongest fact against your first fault, and what you did to look for it.
+Then one more line: the strongest fact against your first fault (or against there being none), and what you did to look for it.
