@@ -664,6 +664,56 @@ fn r6_record_sums_two_runs_and_floors_score_bps() {
     assert_eq!(sent["parameters"]["cost_usd_micros"], 20002);
 }
 
+fn run_rec(s: &Scratch, base: &str, name: &str, cand: &str) -> (std::process::Output, PathBuf) {
+    let b = s.write("base.json", base, false);
+    let c = s.write(name, cand, false);
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let log = s.dir.join("recorded.json");
+    let sh = format!(
+        "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\"}}'\n",
+        log.display()
+    );
+    let ont = s.write("fake-ont", &sh, true);
+    let args = [
+        "--target",
+        b.to_str().unwrap(),
+        "--candidate",
+        c.to_str().unwrap(),
+        "--goal",
+        "improve_accuracy",
+        "--suite",
+        suite.to_str().unwrap(),
+        "--record",
+    ];
+    (ap_evolve(&args, &[("ONT_BIN", ont.to_str().unwrap())]), log)
+}
+
+// spec: specs/ap/evolve.md#R3
+#[test]
+fn r3_passed_above_total_refused_before_record() {
+    let s = Scratch::new("r3-over-total");
+    let ok = r#"{"passed":18,"total":20,"elapsed_ms":100,"cost_usd_micros":1000}"#;
+    let bad = r#"{"passed":25,"total":20,"elapsed_ms":100,"cost_usd_micros":1000}"#;
+    let (out, log) = run_rec(&s, ok, "cand.json", bad);
+    assert_eq!(out.status.code(), Some(3));
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "suite_failed");
+    let detail = err["error"]["detail"].as_str().unwrap();
+    assert!(detail.contains("25") && detail.contains("20"), "{detail}");
+    assert!(!log.exists(), "fake ont was called");
+}
+
+// spec: specs/ap/evolve.md#R6
+#[test]
+fn r6_record_falls_back_to_candidate_filename() {
+    let s = Scratch::new("r6-fallback-model");
+    let ok = r#"{"passed":18,"total":20,"elapsed_ms":100,"cost_usd_micros":1000}"#;
+    let (out, log) = run_rec(&s, ok, "fallback-cand.json", ok);
+    assert_eq!(out.status.code(), Some(0));
+    let sent: Value = serde_json::from_str(&fs::read_to_string(log).unwrap()).unwrap();
+    assert_eq!(sent["parameters"]["target_model"], "fallback-cand.json");
+}
+
 // spec: specs/ap/evolve.md#R7
 #[test]
 fn r7_help_and_readme_document_evolve() {

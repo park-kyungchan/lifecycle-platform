@@ -457,6 +457,14 @@ fn run_suite(
             3,
         )
     })?;
+    if passed > total {
+        return Err(EvolveError::new(
+            "suite_failed",
+            "suite",
+            format!("suite JSON passed ({passed}) exceeds total ({total})"),
+            3,
+        ));
+    }
     let pass_rate = parsed["pass_rate"].as_f64().unwrap_or_else(|| {
         if total == 0 {
             0.0
