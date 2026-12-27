@@ -3442,6 +3442,9 @@ class TestBatchInputScan(unittest.TestCase):
             "@@ -1,3 +1,2 @@\n-@pytest.mark.skip\ndef test_a(): pass",
             "+    @app.route",
             "@@ -1,2 +1,3 @@\n+    @app.route\n     def f(): pass",
+            "+@pytest.mark.skip_if(x)",
+            "+@a.b\r\n",
+            '-@app.get("/x")',
         ]
         refused_emails = [
             "+name@" + "host.tld",
@@ -3453,6 +3456,20 @@ class TestBatchInputScan(unittest.TestCase):
             "x +@" + "host.tld",
             "++@" + "host.tld",
             "a+@" + "host.tld",
+            "+@a.b/x@" + "host.tld",
+            "+@a_b.c@" + "host.tld",
+            "+@a.b(x@" + "host.tld)",
+            # 2-letter TLD triggers _EMAIL_RE (unlike 1-letter .b which _EMAIL_RE does not match).
+            "+@a.bc@" + "example.com+alice@" + "host.tld",
+            "+@a.bc@" + "example.com.xalice@" + "host.tld",
+            "+@a.bc@" + "example.com.1alice@" + "host.tld",
+            "+@a.bc@" + "example.com_xalice@" + "host.tld",
+            "+@a.bc@" + "example.com%xalice@" + "host.tld",
+            ".x@a.bc@" + "example.com+alice@" + "host.tld",
+            ".1@a.bc@" + "example.com+alice@" + "host.tld",
+            "_x@a.bc@" + "example.com+alice@" + "host.tld",
+            "%x@a.bc@" + "example.com+alice@" + "host.tld",
+            "+@1a.bc",
         ]
         other_planted = [
             (form, planted) for _, form, planted in self._planted_cases() if form != "email"
@@ -3521,6 +3538,60 @@ class TestBatchInputScan(unittest.TestCase):
                     out,
                 )
                 self.assertNotIn(diff_bad, json.dumps(out))
+
+    # spec: specs/ap/batch-runners.md#R11
+    def test_diff_decorator_exhaustive_short_texts(self) -> None:
+        import itertools
+        import re
+
+        # Verify both runners carry byte-identical scan blocks before walking once.
+        start_mark = "SECRET_FORMS = frozenset("
+        end_mark = "def is_academy_or_pii_path("
+        c_src = CLAUDE_BIN.read_text(encoding="utf-8")
+        v_src = VERTEX_BIN.read_text(encoding="utf-8")
+        self.assertEqual(
+            c_src[c_src.index(start_mark) : c_src.index(end_mark)],
+            v_src[v_src.index(start_mark) : v_src.index(end_mark)],
+        )
+
+        decorator_re = re.compile(
+            r"(?<![^\n])[+-]@[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?=\s|\(|\Z)"
+        )
+        tokens = ("+", "@", "a.bc", "_", "\n", "(", "x@" + "example.com")
+        mod = load_vertex()
+        email_re = mod._EMAIL_RE
+        is_admitted = mod._is_admitted_email
+        scan_string = mod._scan_string
+
+        def old_scan(text: str) -> str | None:
+            for m in email_re.finditer(text):
+                if not is_admitted(m.group(1), m.group(2)):
+                    return "email"
+            return None
+
+        checked = 0
+        exceptions = 0
+        for length in range(8):
+            for parts in itertools.product(tokens, repeat=length):
+                text = "".join(parts)
+                checked += 1
+                if "@" not in text:
+                    continue
+                old_hit = old_scan(text)
+                new_hit = scan_string(text)
+                if old_hit is None:
+                    self.assertIsNone(new_hit, f"old admitted, new refused: {text!r}")
+                elif new_hit is None:
+                    exceptions += 1
+                    self.assertIsNone(
+                        old_scan(decorator_re.sub("", text)),
+                        f"escaped outside decorator: {text!r}",
+                    )
+                else:
+                    self.assertEqual(new_hit, "email", f"unexpected form: {text!r}")
+
+        self.assertEqual(checked, sum(len(tokens) ** k for k in range(8)))
+        self.assertGreater(exceptions, 0)
 
     def test_api_credit_readme_h3_matches_key_file_checks(self):
         readme = (ROOT / "host" / "deployments" / "api-credit" / "README.md").read_text(encoding="utf-8")

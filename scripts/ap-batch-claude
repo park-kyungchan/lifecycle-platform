@@ -110,6 +110,7 @@ _KR_MOBILE_RE = re.compile(
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])"
 )
+_DIFF_DECORATOR_RE = re.compile(r"(?<![^\n])[+-]@[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?=\s|\(|\Z)")
 _ADMITTED_EMAIL_DOMAINS = ("example.com", "example.org", "example.net")
 
 
@@ -168,11 +169,10 @@ def _scan_string(text: str) -> str | None:
         return "kr_mobile"
     pos = 0
     while (match := _EMAIL_RE.search(text, pos)) is not None:
-        local, domain = match.group(1), match.group(2)
-        if local in ("+", "-") and (match.start() == 0 or text[match.start() - 1] == "\n"):
-            pos = match.end(1) + 1
+        if (dec := _DIFF_DECORATOR_RE.match(text, match.start())) is not None:
+            pos = dec.end()
             continue
-        if not _is_admitted_email(local, domain):
+        if not _is_admitted_email(match.group(1), match.group(2)):
             return "email"
         pos = match.end()
     return None
