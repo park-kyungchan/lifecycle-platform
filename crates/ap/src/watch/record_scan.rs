@@ -1,6 +1,6 @@
 //! The detector `transcripts` of `ap watch` (`specs/ap/watch.md` R50): the session records of this
 //! host's Claude Code and Antigravity sessions under the four record roots of
-//! `specs/ap/request.md` R25, judged line by line by the five forms of `scan::form` and by
+//! `specs/ap/request.md` R25, judged line by line by the five forms of `scan` that pass `keep` and by
 //! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
@@ -109,10 +109,9 @@ fn keep(line: &[u8], s: scan::Span) -> bool {
             v.len() > 40 || (v.len() == 40 && base62_6(crc32(&v[4..34])) == v[34..40])
         }
         "model_key" if v.starts_with(b"AIza") => {
-            let b64 = |b: u8| b"+/=".contains(&b);
             v.len() == 39
-                && (s.start == 0 || !b64(line[s.start - 1]))
-                && line.get(s.end).is_none_or(|b| !b64(*b))
+                && (s.start == 0 || !b"+/".contains(&line[s.start - 1]))
+                && line.get(s.end).is_none_or(|b| !b"+/=".contains(b))
         }
         "model_key" => has_mixed_piece(&v[3..]),
         "assigned_value" => {
@@ -207,6 +206,15 @@ pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
 }
 fn encoded_token(line: &[u8]) -> bool {
     (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
+}
+/// Whether a line holds `f` by the forms as they were before `keep`: the triage compares a hit
+/// that stands from them too.
+fn wide(line: &[u8], f: &str) -> bool {
+    let code = || (0..line.len()).any(|i| oauth_code_end(line, i, 20).is_some());
+    scan::form(line)
+        .or_else(|| code().then_some(OAUTH_CODE))
+        .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
+        == Some(f)
 }
 /// The form a line of a record holds: the first of `scan`'s whose span passes `keep`, else
 /// `oauth code`, else `encoded token`; a line yields at most one hit.
@@ -450,8 +458,8 @@ pub struct Scanned {
 }
 /// Lists the records of the window under `home` and reads, newest first and at most `bound` bytes
 /// in all, what each added since its entry of `prior`: an unchanged size is not read, a grown one
-/// is read from its scanned length, a shrunk or new one from 0. An entry's `oauth code` hits are
-/// judged again first (`rejudge`). A record not reached keeps its entry; one outside the window or
+/// is read from its scanned length, a shrunk or new one from 0. The hits of an entry
+/// of older forms are judged again first (`rejudge`). A record not reached keeps its entry; one outside the window or
 /// gone has none.
 pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<Scanned, String> {
     let mut records = vec![];
@@ -1094,7 +1102,8 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
         let judge = |n: u64, line: &[u8]| {
             if let Some(f) = wanted.get(&n) {
-                let held = (form(line) == Some(*f)).then(|| matched(line, &creds.values));
+                let held =
+                    (form(line) == Some(*f) || wide(line, f)).then(|| matched(line, &creds.values));
                 judged.borrow_mut().insert(n, held);
             }
             None

@@ -8837,7 +8837,9 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     assert_eq!(kept.read, 0);
     assert_eq!(kept.state[&image], prior[&image]);
     assert_eq!(kept.state[&pasted], prior[&pasted]);
-    assert_eq!(kept.state[&clean]["forms"], json!(2));
+    let mut clean_now = prior[&clean].clone();
+    clean_now["forms"] = json!(2);
+    assert_eq!(kept.state[&clean], clean_now);
     // Once judged again, an entry with the current forms version is not read again.
     let after = scan(&home, now, Some(&next.state), 1 << 20).unwrap();
     assert_eq!(after.read, 0);
@@ -9066,7 +9068,11 @@ fn transcripts_record_forms_table() {
         ("AIza 40 fail", format!("\"{aiza}{aiza_body}Z\""), None),
         ("AIza before + fail", format!("+{aiza}{aiza_body}\""), None),
         ("AIza before / fail", format!("/{aiza}{aiza_body}\""), None),
-        ("AIza before = fail", format!("={aiza}{aiza_body}\""), None),
+        (
+            "AIza before = pass",
+            format!("?key={aiza}{aiza_body}\""),
+            Some("model_key"),
+        ),
         ("AIza after + fail", format!("\"{aiza}{aiza_body}+"), None),
         ("AIza after / fail", format!("\"{aiza}{aiza_body}/"), None),
         ("AIza after = fail", format!("\"{aiza}{aiza_body}="), None),
@@ -9304,6 +9310,30 @@ fn transcripts_rejudges_old_state_once_within_bound_and_triage_keeps_spans() {
     });
     let ren_after = scan(&f.home, now, Some(&ren_prior), 1 << 20).unwrap();
     assert_eq!(ren_after.state[&rec_r]["hits"], json!([[1, "oauth code"]]));
+
+    // Triage R54 compares a hit kept from the older forms on a line that yields another form now.
+    let mut of = F::quiet();
+    let old_rec = put_record(
+        &of,
+        ".claude/projects/-root-work/old-form.jsonl",
+        &format!("{{\"m\":\"{gh_bad} {oauth_ok}\"}}\n"),
+        of.now() - 10,
+    );
+    let old_size = std::fs::metadata(&old_rec).unwrap().len();
+    let state_file = of.dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    state["transcripts"] = json!({
+        old_rec.clone(): {"length": old_size, "lines": 1, "hits": [[1, "github_token"]]}
+    });
+    std::fs::write(&state_file, state.to_string()).unwrap();
+    of.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let old_creds = credentials_dir(&of);
+    put_file(&old_creds.join("oauth"), &format!("{oauth_ok}\n"));
+    set_policy(&mut of, json!({"accounts": {}}));
+    let (ov, exit) = triage(&mut of, &old_creds);
+    assert_eq!(exit, 0, "{ov}");
+    assert_eq!(ov["matched_credentials"], json!(1), "{ov}");
 
     // Triage R54 still matches a planted credential on a kept line, including a short `4/0`
     // credential alongside a kept `github_token` (spans are not narrowed).
