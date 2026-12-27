@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Family prefix of the detector's signals (R7, R61).
 pub const FAMILIES: [&str; 1] = ["ci level"];
@@ -27,7 +28,11 @@ const MAX_RUNS_PER_PASS: usize = 15;
 /// Maximum stored run rows kept per repository (oldest dropped).
 const MAX_RUNS_KEPT: usize = 200;
 /// Per-call timeout for `gh api`.
-const GH_MS: u64 = 30_000;
+const GH_MS: u64 = 10_000;
+/// Slot width (seconds) used to rotate due repositories across passes: `(now / 300) % due.len()`.
+const PASS_SLOT_SECS: u64 = 300;
+/// Monotonic elapsed time limit after which no further run's jobs are queried in one pass.
+const READ_BUDGET: Duration = Duration::from_secs(45);
 /// Required jq filter for the workflow runs list.
 const RUNS_JQ: &str = "[.workflow_runs[] | {id, run_attempt, created_at, name}]";
 /// Required jq filter for one run's jobs list.
@@ -291,15 +296,31 @@ fn parse_jobs(
     Ok(jobs)
 }
 
-/// Reads all due new runs for one repository into a new `RepoState` without mutating `existing`
+/// Reads due new runs for one repository into a new `RepoState` without mutating `existing`
 /// on error: a failed or malformed `gh` call leaves the repository's rows, levels, and `read_at`
-/// untouched.
+/// untouched. Stops before any job call once `READ_BUDGET` monotonic seconds have elapsed,
+/// keeping the rows read so far and setting `read_at`.
 fn read_repo(
     s: &mut impl System,
     repo: &str,
     now: u64,
     existing: Option<&RepoState>,
 ) -> Result<RepoState, String> {
+    let started = Instant::now();
+    read_repo_with(s, repo, now, existing, READ_BUDGET, || started.elapsed())
+}
+
+fn read_repo_with<F>(
+    s: &mut impl System,
+    repo: &str,
+    now: u64,
+    existing: Option<&RepoState>,
+    budget: Duration,
+    mut elapsed: F,
+) -> Result<RepoState, String>
+where
+    F: FnMut() -> Duration,
+{
     let runs_endpoint =
         format!("repos/{repo}/actions/runs?event=pull_request&status=success&per_page=100");
     let (runs_val, runs_exit) = gh_api_jq(s, &runs_endpoint, RUNS_JQ)?;
@@ -324,6 +345,9 @@ fn read_repo(
 
     let mut new_rows = Vec::with_capacity(selected.len());
     for cand in selected {
+        if elapsed() >= budget {
+            break;
+        }
         let jobs_endpoint = format!("repos/{repo}/actions/runs/{}/jobs?per_page=100", cand.id);
         let (jobs_val, jobs_exit) = gh_api_jq(s, &jobs_endpoint, JOBS_JQ)?;
         let jobs = parse_jobs(&jobs_val, &cand.name, &jobs_endpoint, &jobs_exit)?;
@@ -610,30 +634,21 @@ pub(crate) fn detect(
 
     let mut file = load_file(dir)?;
     let mut changed = false;
-    let mut read_errors = Vec::new();
 
-    for repo in &repos {
-        let existing = file.repositories.get(repo);
-        let due = existing.is_none_or(|state| {
-            parse_ts(&state.read_at).is_none_or(|t| now.saturating_sub(t) >= READ_EVERY)
-        });
-        if !due {
-            continue;
-        }
-        match read_repo(s, repo, now, existing) {
-            Ok(updated) => {
-                file.repositories.insert(repo.clone(), updated);
-                changed = true;
-            }
-            Err(cause) => read_errors.push(cause),
-        }
-    }
-
-    if !read_errors.is_empty() {
-        if changed && let Err(write_err) = save_file(dir, &file) {
-            read_errors.push(write_err);
-        }
-        return Err(read_errors.join("; "));
+    let due: Vec<&String> = repos
+        .iter()
+        .filter(|repo| {
+            file.repositories.get(*repo).is_none_or(|state| {
+                parse_ts(&state.read_at).is_none_or(|t| now.saturating_sub(t) >= READ_EVERY)
+            })
+        })
+        .collect();
+    if !due.is_empty() {
+        let pick = due[((now / PASS_SLOT_SECS) % due.len() as u64) as usize];
+        let existing = file.repositories.get(pick);
+        let updated = read_repo(s, pick, now, existing)?;
+        file.repositories.insert(pick.clone(), updated);
+        changed = true;
     }
 
     let mut r = Read::default();
@@ -675,5 +690,101 @@ mod tests {
         assert_eq!(pct_rise(100, 100), 0);
         assert_eq!(pct_rise(200, 250), 25);
         assert_eq!(pct_rise(145, 259), 79);
+    }
+
+    struct FakeGh {
+        runs_reply: Value,
+        jobs_reply: Value,
+        endpoints: Vec<String>,
+        timeouts: Vec<u64>,
+    }
+
+    impl System for FakeGh {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            _input: &Value,
+            ms: u64,
+        ) -> crate::host::Answer {
+            assert_eq!(program, "gh");
+            let endpoint = args[1].clone();
+            self.timeouts.push(ms);
+            self.endpoints.push(endpoint.clone());
+            let body = if endpoint.contains("/jobs?") {
+                &self.jobs_reply
+            } else {
+                &self.runs_reply
+            };
+            let bytes = serde_json::to_vec(body).expect("json");
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                stdout: bytes.clone(),
+                bytes,
+            })
+        }
+    }
+
+    #[test]
+    fn r61_early_stop_keeps_read_rows_and_sets_read_at() {
+        let now = 1_795_046_400;
+        let t0 = now - 1_000;
+        let runs_reply = serde_json::json!([
+            {"id": 1, "run_attempt": 1, "created_at": utc(t0), "name": "ci"},
+            {"id": 2, "run_attempt": 1, "created_at": utc(t0 + 60), "name": "ci"},
+            {"id": 3, "run_attempt": 1, "created_at": utc(t0 + 120), "name": "ci"},
+            {"id": 4, "run_attempt": 1, "created_at": utc(t0 + 180), "name": "ci"},
+        ]);
+        let jobs_reply = serde_json::json!([
+            {"name": "build", "conclusion": "success", "started_at": utc(t0), "completed_at": utc(t0 + 60)}
+        ]);
+        let mut fake = FakeGh {
+            runs_reply,
+            jobs_reply,
+            endpoints: Vec::new(),
+            timeouts: Vec::new(),
+        };
+        let mut ticks = [
+            Duration::from_secs(0),
+            Duration::from_secs(20),
+            Duration::from_secs(45),
+            Duration::from_secs(50),
+        ]
+        .into_iter();
+        let state = read_repo_with(
+            &mut fake,
+            "example-owner/r0",
+            now,
+            None,
+            Duration::from_secs(45),
+            || ticks.next().unwrap_or(Duration::from_secs(60)),
+        )
+        .expect("read_repo_with ok");
+
+        let job_calls: Vec<&String> = fake
+            .endpoints
+            .iter()
+            .filter(|e| e.contains("/jobs?"))
+            .collect();
+        assert_eq!(
+            job_calls.len(),
+            2,
+            "expected stop before run 3 at 45s, got {job_calls:?}"
+        );
+        assert_eq!(
+            state.runs.len(),
+            2,
+            "expected 2 kept rows: {:?}",
+            state.runs
+        );
+        assert_eq!(state.runs[0].run, 1);
+        assert_eq!(state.runs[1].run, 2);
+        assert_eq!(state.read_at, utc(now));
+        assert!(
+            fake.timeouts.iter().all(|&ms| ms == 10_000),
+            "expected 10s gh deadline, got {:?}",
+            fake.timeouts
+        );
     }
 }

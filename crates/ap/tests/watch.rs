@@ -13014,7 +13014,8 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
     let repo_a = "example-owner/aaa";
     let repo_b = "example-owner/bbb";
 
-    // 1. gh fails for the second of two repositories.
+    // 1. Two due repositories: pass 1 reads repo_a, pass 2 (300 s later) fails on repo_b
+    // while keeping what pass 1 read for repo_a and leaving repo_b untouched.
     let mut f = F::quiet();
     ci_set_repo_policy(&mut f, &[repo_a, repo_b]);
     let old_read = f.now() - 3600;
@@ -13040,6 +13041,25 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
     );
     f.gh_actions_runs
         .insert(repo_b.into(), exited(1, "", "boom"));
+    let v0 = f.pass();
+    assert_eq!(
+        v0["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v0}"
+    );
+    let read_a_at = utc(f.now());
+    let saved_a = ci_read_levels(&f);
+    assert_eq!(
+        saved_a["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
+        90
+    );
+    assert_eq!(saved_a["repositories"][repo_a]["read_at"], read_a_at);
+    assert_eq!(
+        saved_a["repositories"][repo_b],
+        initial["repositories"][repo_b]
+    );
+
+    f.at(5);
     let v1 = f.pass();
     assert_eq!(
         v1["detectors"]["ci"],
@@ -13055,7 +13075,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
         saved["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
         90
     );
-    assert_eq!(saved["repositories"][repo_a]["read_at"], utc(f.now()));
+    assert_eq!(saved["repositories"][repo_a]["read_at"], read_a_at);
     assert_eq!(
         saved["repositories"][repo_b],
         initial["repositories"][repo_b]
@@ -13063,7 +13083,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
 
     // 2. gh answers malformed JSON for the second repository.
     f.gh_actions_runs.insert(repo_b.into(), ok("{not-array"));
-    f.at(5);
+    f.at(10);
     let v2 = f.pass();
     assert_eq!(
         v2["detectors"]["ci"],
@@ -13078,7 +13098,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
     // 3. File is garbage: not overwritten, byte for byte identical.
     let garbage = b"{not valid json at all";
     std::fs::write(f.dir.join("ci-levels.json"), garbage).unwrap();
-    f.at(10);
+    f.at(15);
     let v3 = f.pass();
     assert_eq!(
         v3["detectors"]["ci"],
@@ -13093,7 +13113,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
     // 4. File version is 2: not overwritten, byte for byte identical.
     let v2_bytes = b"{\"version\":2,\"repositories\":{}}\n";
     std::fs::write(f.dir.join("ci-levels.json"), v2_bytes).unwrap();
-    f.at(15);
+    f.at(20);
     let v4 = f.pass();
     assert_eq!(
         v4["detectors"]["ci"],
@@ -13138,7 +13158,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
     let over_bytes = format!("{over_file}\n").into_bytes();
     std::fs::write(f.dir.join("ci-levels.json"), &over_bytes).unwrap();
     f.refuse.insert("get".into(), "store_down".into());
-    f.at(20);
+    f.at(25);
     let v5 = f.pass();
     assert_eq!(
         v5["detectors"]["ci"],
@@ -13251,4 +13271,153 @@ fn r61_filters_attempts_and_jobs_caps_15_per_pass_and_keeps_200_rows() {
     assert_eq!(runs2.len(), 200);
     assert_eq!(runs2[0]["run"], 101);
     assert_eq!(runs2[199]["run"], 300);
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_one_repo_per_pass_four_due_read_in_four_passes() {
+    let mut f = F::quiet();
+    let repos = [
+        "example-owner/r0",
+        "example-owner/r1",
+        "example-owner/r2",
+        "example-owner/r3",
+    ];
+    ci_set_repo_policy(&mut f, &repos);
+    let run_at = f.now() - 1000;
+    for (i, repo) in repos.iter().enumerate() {
+        let id = 100 + i as u64;
+        f.gh_actions_runs.insert(
+            (*repo).into(),
+            json_reply(
+                true,
+                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
+            ),
+        );
+        f.gh_run_jobs.insert(
+            ((*repo).into(), id),
+            json_reply(
+                true,
+                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 60)}]),
+            ),
+        );
+    }
+
+    let mut read_order = Vec::new();
+    for step in 0..4u64 {
+        f.reset();
+        f.at(step * 5); // 300 s apart
+        let v = f.pass();
+        assert_eq!(
+            v["detectors"]["ci"],
+            json!({"state": "ok", "signals": 0}),
+            "step {step}: {v}"
+        );
+        let calls = ci_actions_calls(&f);
+        let queried: BTreeSet<String> = calls
+            .iter()
+            .filter_map(|a| {
+                a[1].strip_prefix("repos/")
+                    .and_then(|rest| rest.split_once("/actions/runs"))
+                    .map(|(r, _)| r.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            queried.len(),
+            1,
+            "step {step}: expected exactly 1 repo queried, got {queried:?} ({calls:?})"
+        );
+        read_order.extend(queried);
+    }
+    let unique: BTreeSet<&str> = read_order.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), 4, "expected all 4 repos read: {read_order:?}");
+    let saved = ci_read_levels(&f);
+    for repo in repos {
+        assert_eq!(
+            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 60,
+            "missing repo {repo}: {saved}"
+        );
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_failing_repo_does_not_starve_other_three() {
+    let mut f = F::quiet();
+    let bad = "example-owner/r0";
+    let good = ["example-owner/r1", "example-owner/r2", "example-owner/r3"];
+    let all = [bad, good[0], good[1], good[2]];
+    ci_set_repo_policy(&mut f, &all);
+
+    let old_read = f.now() - 3600;
+    let initial = json!({
+        "version": 1,
+        "repositories": {
+            bad: {
+                "read_at": utc(old_read),
+                "generation": 1,
+                "runs": [ci_run_row(7, old_read - 60, &[("ci/old", 90)])],
+                "levels": {"ci/old": {"base": 90, "since": utc(old_read - 60), "over": false}}
+            }
+        }
+    });
+    ci_write_levels(&f, &initial);
+
+    let run_at = f.now() - 1000;
+    f.gh_actions_runs.insert(bad.into(), exited(1, "", "boom"));
+    for (i, repo) in good.iter().enumerate() {
+        let id = 200 + i as u64;
+        f.gh_actions_runs.insert(
+            (*repo).into(),
+            json_reply(
+                true,
+                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
+            ),
+        );
+        f.gh_run_jobs.insert(
+            ((*repo).into(), id),
+            json_reply(
+                true,
+                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 75)}]),
+            ),
+        );
+    }
+
+    // With 4 due repos and 1 always failing, slot rotation reads all 3 healthy repos within 6 passes.
+    let mut bad_failures = 0;
+    for step in 0..6u64 {
+        f.reset();
+        f.at(step * 5);
+        let v = f.pass();
+        if v["detectors"]["ci"]["state"] == "unreadable" {
+            bad_failures += 1;
+        }
+        let calls = ci_actions_calls(&f);
+        let queried: BTreeSet<String> = calls
+            .iter()
+            .filter_map(|a| {
+                a[1].strip_prefix("repos/")
+                    .and_then(|rest| rest.split_once("/actions/runs"))
+                    .map(|(r, _)| r.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            queried.len(),
+            1,
+            "step {step}: expected 1 repo queried, got {queried:?}"
+        );
+    }
+    assert!(bad_failures >= 1, "expected failing repo to be attempted");
+
+    let saved = ci_read_levels(&f);
+    for repo in good {
+        assert_eq!(
+            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 75,
+            "healthy repo {repo} was not read: {saved}"
+        );
+    }
+    assert_eq!(
+        saved["repositories"][bad], initial["repositories"][bad],
+        "failing repo state must stay untouched"
+    );
 }
