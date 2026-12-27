@@ -718,6 +718,10 @@ fn scan_limit_is_ten_thousand_heads() {
         (2, Some("result_too_large")),
         "{ans}"
     );
+    assert!(
+        ans["hint"].as_str().is_some_and(|h| h.contains("10,000")),
+        "{ans}"
+    );
     // A page that fills up inside the scan window is fine.
     let (code, ans) = search(&t, 2, &json!({"object_type":"note","limit":3}));
     assert_eq!(code, 0);

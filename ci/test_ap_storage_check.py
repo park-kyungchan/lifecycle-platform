@@ -606,7 +606,7 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
 
     def test_pg_dump_timer_stays_daily_until_tiered_retention(self):
         lines = DUMP_TIMER.read_text(encoding="utf-8").splitlines()
-        self.assertIn("OnCalendar=*-*-* 02:21:15 UTC", lines)
+        self.assertIn("OnCalendar=*-*-* 17:10:15 UTC", lines)
         self.assertFalse(any("*:00,15,30,45" in line for line in lines))
         self.assertIn("Persistent=true", lines)
 

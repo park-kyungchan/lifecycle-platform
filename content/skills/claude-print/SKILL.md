@@ -1,6 +1,6 @@
 ---
 name: claude-print
-description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a review of work by another model family, a counsel or a proposal with a fresh context, an attack on a design, or a lookup."
+description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a fresh Opus 5.6 review of any other run's work, a counsel or a proposal with a fresh context, an attack on a design, or a lookup."
 ---
 
 # claude-print
@@ -9,23 +9,20 @@ One prompt, one Claude Code run that is not interactive, usually one file as the
 
 ## Choose the model and the account
 
-`scripts/claude-pick --task <review|lookup|check|design|author>` prints one JSON line with the model, the effort and the account home. The task sets the model and the effort; the policy file and the quota that is left admit them or refuse. `--model`, `--effort`, `--floor` and `--account` override it. It refuses what the policy does not admit, and stops with `exhausted` (exit 3) when no account has room; choose another admitted reviewer then, and say so. Claude reviews only work that another model family wrote, and never an author ranked above it in `reviews.rank`; a counsel is no review, so a Claude session may take the counsel of a fresh Claude run. `claude-pick` leaves out the API-key account, which is on hold (`act-rq-5803d722`); do not name it by hand.
+`scripts/claude-pick --task <review|lookup|check|design|author>` prints one JSON line with the model, the effort and the account home. The task sets the model and the effort; the policy file and the quota that is left admit them or refuse. `--model`, `--effort`, `--floor` and `--account` override it. It refuses what the policy does not admit, and stops with `exhausted` (exit 3) when no account has room; say so and wait. Every review is a fresh Opus 5.6 run of any other run's work, never an author ranked above it in `reviews.rank`; a counsel is no review, so a Claude session may take the counsel of a fresh Claude run. `claude-pick` leaves out the API-key account, which is on hold (`act-rq-5803d722`); do not name it by hand.
 
-The names `opus` and `sonnet` move to the newest model by themselves, and a level of effort does not mean the same on the next one (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:433`, below `/root/workspace/external/reference-docs/`): compare again before you rely on a level. A request about security, cryptography, biology or the training of language models can be answered by an older model or refused (`anthropic/writing/news/claude-opus-5-6-and-sonnet-5-6.md:399-441`); give such a review or attack to the other family.
+The names `opus` and `sonnet` move to the newest model by themselves, and a level of effort does not mean the same on the next one (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:433`, below `/root/workspace/external/reference-docs/`): compare again before you rely on a level. A request about security, cryptography, biology or the training of language models can be answered by an older model or refused (`anthropic/writing/news/claude-opus-5-6-and-sonnet-5-6.md:399-441`); when a review or an attack on a design is refused, say so, let Helium check the facts, and go on only with what can be undone.
 
 ## Run it
 
-Run it in the background from a scratch directory, with the prompt in a file:
+Run `ap-adhoc-run --runtime claude` in the background from a scratch directory for every run that only reads: a review (`--task review`), a counsel (`--task design --role counsel`), or a lookup (`--task lookup`), with `--trace-id`, `--prompt-file`, `--out`, `--session`, and `--read-dir <dir>` for each directory that the prompt names. It sets the switches itself (reading tools only, no MCP servers, the prompt kept out of the store's words of the user), keeps a record with tokens and cost, and counts the run to its series; a bare `claude -p` does none of that. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
+
+The 21st run of a series (`series_limit`) and the third completed review of one act (`look_limit`) are refused, where an act is the trace id without its trailing commit and a series also drops the round and part. `--lead-decision <key>` opens both.
+
+A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store. Because `ap-adhoc-run` cannot write to a worktree, this is the one start by hand, where `AP_REQUEST_SKIP=1` is not optional, since without it the hook records the prompt in the store as words of the user.
 
 ```bash
-AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
-  --model <model> --effort <effort> \
-  --restricted --strict-mcp-config --tools "Read,Glob,Grep" --no-session-persistence \
-  < prompt.md > report.md 2> run.err
+AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p --model <model> --effort <effort> --permission-mode acceptEdits --allowedTools "Read,Edit,Write,Bash" < prompt.md > report.md 2> run.err
 ```
 
-`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--restricted` with `--strict-mcp-config` and `--tools` leaves the run only tools that read, only inside the working directory, and without hooks and MCP servers; do not add `--allowedTools`, which opens every path again, or the plan mode, which puts an instruction of its own before your prompt. Add `--add-dir <dir>` for each further directory that the prompt names. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
-
-A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
-
-`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it. A counsel goes the same way, with `--task design --role counsel`, so that its cost and its use can be counted.
+Home, model and effort are what `claude-pick` prints; `FORCE_PROMPT_CACHING_5M=1` writes the prompt cache for five minutes instead of one hour, so leave it out when a single command runs longer than five minutes.

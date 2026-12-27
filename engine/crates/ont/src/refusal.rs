@@ -62,6 +62,18 @@ pub(crate) fn ensure_hint(mut refusal: Refusal) -> Refusal {
     refusal
 }
 
+pub(crate) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Fallback hint by refusal code for refusals that did not set a richer
 /// context-specific hint at their origin.
 fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {

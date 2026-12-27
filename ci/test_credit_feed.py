@@ -28,6 +28,7 @@ batch = importlib.util.module_from_spec(batch_spec)
 batch_loader.exec_module(batch)
 ENV = ("AP_POLICY_FILE", "AP_CLAUDE_BATCH_LEDGER", "AP_BATCH_NOW")
 GRANT = {"amount": 100, "unit": "USD", "kind": "monthly"}
+HOST_GRANT = {"amount": 210, "unit": "USD", "kind": "monthly"}
 NOW = dt.datetime(2040, 2, 10, 12, 30, 5, tzinfo=dt.timezone.utc)
 LEDGER = [
     {"batch_id": "b1", "job": "drift", "started_at": "2040-02-01T01:00:00Z", "reserved_usd": 10.0},
@@ -264,7 +265,7 @@ class ClaudeFeed(WithFakes):
         self.policy.write_text(json.dumps({"credit_grants": {"claude-max-api-monthly": GRANT}}), encoding="utf-8")
         self.assertEqual(feed.read_grant(str(self.policy)), GRANT)
         host = json.loads((REPO_ROOT / "host" / "etc" / "agent-platform" / "policy.json").read_text())
-        self.assertEqual(host["credit_grants"], {"claude-max-api-monthly": GRANT})
+        self.assertEqual(host["credit_grants"], {"claude-max-api-monthly": HOST_GRANT})
 
     def test_main_writes_the_claude_pool_first_when_gcloud_fails(self):
         log = Path(self.tmp.name) / "ont.log"

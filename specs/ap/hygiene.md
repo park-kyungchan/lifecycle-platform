@@ -8,4 +8,4 @@ A program of this platform that makes a directory under `/tmp` removes it when i
 
 ## Not included
 
-- No package cache, build directory or task directory is removed by age; `ap-archive` removes rebuildable directories on the owner's word (`specs/ap/archive.md` R41).
+- No package cache, build directory or task directory is removed by age (`plan-rebuildable` and `prune-rebuildable` were retired, `specs/ap/archive.md` R41).

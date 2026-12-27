@@ -1,9 +1,9 @@
 [Unit]
-Description=Daily storage telemetry and Stage 3 trigger check at 02:41:10 UTC
+Description=Daily storage telemetry and Stage 3 trigger check at 17:40:10 UTC
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
-OnCalendar=*-*-* 02:41:10 UTC
+OnCalendar=*-*-* 17:40:10 UTC
 RandomizedDelaySec=10s
 FixedRandomDelay=yes
 AccuracySec=1s

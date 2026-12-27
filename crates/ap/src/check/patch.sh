@@ -24,5 +24,7 @@ make_patch() (
   rc=${PIPESTATUS[0]}
   size=$(wc -c < "$made/out") || exit 1
   [ "$rc" -eq 0 ] || [ "$size" -gt 8388608 ] || exit 1
-  mv -- "$made/out" "$patch"
+  sync -- "$made/out" || exit 1
+  mv -- "$made/out" "$patch" || exit 1
+  sync -- "$(dirname -- "$patch")" || exit 1
 ) </dev/null >/dev/null 2>&1

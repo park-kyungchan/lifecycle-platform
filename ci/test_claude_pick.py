@@ -63,7 +63,7 @@ class ClaudePickTest(unittest.TestCase):
             ("lookup", "haiku", "low"),
             ("check", "opus", "medium"),
             ("review", "opus", "medium"),
-            ("design", "opus", "medium"),
+            ("design", "opus", "high"),
             ("author", "opus", "medium"),
         ):
             code, out = self.run_pick(self.quota(9.0), "--task", task)

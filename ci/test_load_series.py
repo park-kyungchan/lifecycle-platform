@@ -369,8 +369,9 @@ class TestUnitsAndDocs(unittest.TestCase):
             svc.splitlines(),
         )
         self.assertEqual(self.value(svc, "Type"), ["oneshot"])
-        for key in ("Slice", "Nice"):
-            self.assertEqual(self.value(svc, key), self.value(disk, key), key)
+        self.assertEqual(self.value(svc, "Slice"), ["agents.slice"], "Slice")
+        self.assertEqual(self.value(svc, "Nice"), ["19"], "Nice")
+        self.assertEqual(self.value(svc, "Nice"), self.value(disk, "Nice"), "Nice")
         self.assertNotIn("Environment=ONT_ROLE=", svc)
         self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* *:*:40 UTC"])
         self.assertEqual(self.value(tmr, "WantedBy"), ["timers.target"])

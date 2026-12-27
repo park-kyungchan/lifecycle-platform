@@ -91,9 +91,9 @@ jobs:
               fi
             fi
           fi
-          if [ -n "$compare" ] && changed=$(git -c core.quotePath=false diff --no-renames --name-only -z "$compare" HEAD | python3 -I -B -c '
-          import json, sys
-          cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
+          if [ -n "$compare" ] && inputs=$(git show "$compare:ci/job-inputs.json" 2>/dev/null) && changed=$(git -c core.quotePath=false diff --no-renames --name-only -z "$compare" HEAD | JOB_INPUTS="$inputs" python3 -I -B -c '
+          import json, os, sys
+          cfg = json.loads(os.environ["JOB_INPUTS"])
           def matches(path, patterns):
               return any(path.startswith(p[:-2]) if p.endswith("/**") else path == p for p in patterns)
           paths = [p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]

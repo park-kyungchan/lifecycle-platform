@@ -307,6 +307,40 @@ impl Snapshot {
             Snapshot::Pg(_) => false,
         }
     }
+    /// Run one read of a read list inside a PostgreSQL savepoint (`ont_read`)
+    /// so a failed statement does not abort the next read; on SQLite runs `f`
+    /// directly. Ends with `store_failure` if the connection breaks or the
+    /// savepoint cannot be established or restored.
+    pub(crate) fn in_read<T>(
+        &self,
+        f: impl FnOnce() -> T,
+        is_err: impl FnOnce(&T) -> bool,
+    ) -> Result<T, Failure> {
+        let Snapshot::Pg(pg) = self else {
+            return Ok(f());
+        };
+        pg.begin_read().map_err(sql_err)?;
+        let out = f();
+        if pg.is_broken() {
+            return Err(sql_err(ont_sql::Refusal {
+                code: "store_failure",
+                violations: Vec::new(),
+            }));
+        }
+        let restored = if is_err(&out) || pg.in_aborted_tx() {
+            pg.rollback_read()
+        } else {
+            pg.release_read()
+        };
+        if pg.is_broken() {
+            return Err(sql_err(ont_sql::Refusal {
+                code: "store_failure",
+                violations: Vec::new(),
+            }));
+        }
+        restored.map_err(sql_err)?;
+        Ok(out)
+    }
     fn read(&self) -> &dyn DomainRead {
         match self {
             Snapshot::Sql(s) => s,

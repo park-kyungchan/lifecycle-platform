@@ -92,7 +92,7 @@ path for the tests. It writes no other path, never runs `systemctl` and never
 touches a login part.
 
 The policy's v3 members: `units.approval` says which unit of class contract merges on its verifier's accept (its head meets no path of `guarded`, and `sample` sets how many accepted merges are drawn for a later look); `work.slots` is how many units the dispatch pass runs at once (6); `routing` holds the tier `order`, the `large_lines` bound, the `map` of implementer and verifier tiers by kind and size, and the `bar` a tier must meet; and `measure.domain_clis` lists domain CLIs and their read/write verbs counted by `ap measure sessions` (`specs/ap/measure.md` R7).
-The member `routing.order` names two AGY pairs: `["agy","gemini-4-hydrogen-high"]` stands directly after `["claude","sonnet"]` and `["agy","gemini-4-neon-high"]` directly after `["claude","opus"]`. The order decides: a tier is admitted where its pair stands at or after the row's pair, so Neon is admitted wherever the map gives Sonnet or Opus, and Hydrogen only where it gives Sonnet or a pair before it; no row of the map changes.
+The member `routing.order` lists `["agy","gemini-helium-low"]`, `["agy","gemini-helium-medium"]`, `["agy","gemini-helium-high"]`, `["claude","sonnet"]`, and `["claude","opus"]` (Neon and Hydrogen are no longer in `routing.order`). The order decides: a tier is admitted where its pair stands at or after the row's pair, and `routing.map` sends implementers to `gemini-helium-{medium,high}` and verifiers to `["claude","opus"]`.
 A unit whose tier names a runtime outside `routing.order` is refused `tier_not_in_order` until a later policy unit adds it.
 Muse left the policy on the user's word of 2026-11-24: its models and its account are no longer in the file.
 
@@ -133,14 +133,14 @@ only when the user orders it, by the user's procedure and by no timer:
 | File | What it is |
 | --- | --- |
 | `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
-| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the Academy's roster files) |
+| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the pupil roster files, `roster*.json`) |
 | `git/clones.gitconfig` | For every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/alias.gitconfig` | The alias `git task-new <name>` |
 | `git/hooks/pre-commit` | The commit roster check |
 | `git/hooks/pre-push` | The push roster check |
 
-**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*` and
-`work/mem-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
+**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*`,
+`work/mem-*` and `work/studio-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
 every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`
 with its linked worktrees (the patterns end in a slash and carry no `.git`, so
 Git matches the main checkout's `.git` and every `.git/worktrees/<n>`). A clone
@@ -164,7 +164,8 @@ directory lies in its clone and matches only the clone's line.
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
 files named by `agents.roster`
-(`/var/lib/agent-platform/private/pupil-terms/roster.json`), each a JSON array
+(`/var/lib/agent-platform/private/pupil-terms/roster*.json`, holding `roster.json`
+and `roster-studio.json` when present), each a JSON array
 of objects. The terms are the values of `student_name` and `student_id` of at
 least 2 characters (a number counts as its decimal text). They refuse with
 `roster_unreadable` when the key is absent, the glob names no file, a file is
@@ -206,10 +207,11 @@ read it stops after `remote add`, the directory holds only `.git`, and the name
 answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
 overrides the base directory (for tests).
 
-**Install and undo** (the Lead, after a merge). Check that the roster file
-`/var/lib/agent-platform/private/pupil-terms/roster.json` is present and not
-empty first: without it every commit and push in every scope is refused
-(`roster_unreadable`). `ap-pupil-terms.service` creates and updates that file.
+**Install and undo** (the Lead, after a merge). Check that at least one roster
+file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for
+example `roster.json`) is present and not empty first: without it every commit
+and push in every scope is refused (`roster_unreadable`). `ap-pupil-terms.service`
+creates and updates those files.
 
 ```bash
 test -s /var/lib/agent-platform/private/pupil-terms/roster.json

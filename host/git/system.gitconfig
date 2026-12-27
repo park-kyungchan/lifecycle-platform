@@ -14,6 +14,8 @@
 	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/home/palantirkc/work/mem-*/"]
 	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/home/palantirkc/work/studio-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/home/palantirkc/platforms/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/work/ws-*/"]
@@ -23,6 +25,8 @@
 [includeIf "gitdir:/root/workspace/work/ont-*/"]
 	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/root/workspace/work/mem-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/root/workspace/work/studio-*/"]
 	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/root/workspace/platforms/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig

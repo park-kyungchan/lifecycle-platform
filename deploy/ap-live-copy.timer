@@ -1,8 +1,8 @@
 [Unit]
-Description=Nightly encrypted copy of live work at 03:50 UTC
+Description=Nightly encrypted copy of live work at 18:00 UTC
 
 [Timer]
-OnCalendar=*-*-* 03:50:00 UTC
+OnCalendar=*-*-* 18:00:00 UTC
 RandomizedDelaySec=5m
 AccuracySec=1s
 Persistent=true

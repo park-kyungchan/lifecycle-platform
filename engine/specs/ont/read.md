@@ -17,7 +17,7 @@ Moved from crates/ont/README.md ("search", "Linked object-set reads", "Count agg
 | --- | --- | --- |
 - R6: | `search` | 10,000 admitted candidates per page | 1-1,000 rows, default 100 |
 - R7: | `around` | 10,000 unique admitted heads per type across all hops; candidates at first hop | 1-3 hops, 10,000 reference entries, 1-1,000 rows (default 100) |
-- R8: | `aggregate` | 10,000 admitted candidates per operation | 2 group keys, 1 count metric, 1,000 buckets, 1,024 bytes/group value |
+- R8: | `aggregate` | 40,000 admitted candidates per operation | 2 group keys, 1 count metric, 1,000 buckets, 1,024 bytes/group value |
 - R9: | `render` | 10,000 admitted candidates across all pages | 1-1,000 displayed rows, default 200; exact omitted count |
 - R10: | One observation | `ont_core::MAX_OBSERVATION_BYTES` = 65,536 canonical UTF-8 JSON bytes | `ont_core::MAX_OBSERVATION_ARRAY_ITEMS` = 1,024 items in every array, including nested arrays |
 - R11: | `get` history | `ont_store::schema_mode::MAX_HISTORY_OBSERVATIONS` = 100 observations | Newest 100 rows in append order; `basis.older_omitted` counts older rows from SQL metadata after admission; no continuation |
@@ -75,7 +75,7 @@ Candidate selection and search pagination:
 - R82: The answer has `kind: aggregation`, `groups:[{key:{status:"open"},count:0},...]` and basis `scanned`, `unresolved_excluded`, `stale`, `partial`, `oldest_observed_at` (null for no admitted heads), `qualified`, `stale_sources`.
 - R83: Read and derive grants are required on the type and on each candidate object's scope, before loading payloads.
 - R84: Hidden objects affect no counts.
-- R85: Bounds are 10,000 admitted candidates, 2 distinct group properties, 1 metric, 1,000 buckets including enum zero buckets, and 1,024 compact JSON bytes per group value.
+- R85: Bounds are 40,000 admitted candidates (it holds one page of 256 heads at a time; a scan of 8,873 heads took 0.8 to 1.0 s on 2026-12-25), 2 distinct group properties, 1 metric, 1,000 buckets including enum zero buckets, and 1,024 compact JSON bytes per group value.
 - R86: Enum keys expand all declared combinations, including on an empty store when all keys are enums; mixed keys expand for observed non-enum combinations.
 - R87: `group_by` may be omitted for zero keys.
 - R88: `where` uses search membership, including `unresolved`, `any` and `none`; missing filter values are evaluated by that grammar.

@@ -3546,13 +3546,74 @@ mod tests {
         ));
     }
 
+    /// The host's policy with multi-family review routing restored for tests of the routing
+    /// mechanism, so these tests hold regardless of whether the host admits only Opus 5.6 reviews.
+    fn multi_family_test_policy() -> Value {
+        let mut policy: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .unwrap();
+        policy["routing"]["cross_family"] = json!(true);
+        let allowed = policy["models"]["allowed"].as_array_mut().unwrap();
+        for model in ["gemini-4-neon-high", "claude-opus-5-5-high"] {
+            if !allowed.iter().any(|m| m.as_str() == Some(model)) {
+                allowed.push(json!(model));
+            }
+        }
+        let agy_accounts = json!(["/root/.agy-accounts/a", "/root/.agy-accounts/b"]);
+        for key in ["agy/gemini-4-neon-high", "agy/claude-opus-5-5-high"] {
+            policy["accounts"][key] = agy_accounts.clone();
+        }
+        policy["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+        ]);
+        policy["quota_routing"]["tiers"]["review_medium"] = json!([
+            {"runtime": "claude", "model": "opus", "effort": "medium"},
+            {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
+            {"runtime": "claude", "model": "sonnet", "effort": "medium"}
+        ]);
+        policy
+    }
+
     // spec: specs/ap/policy.md#R22
     #[test]
-    fn the_hosts_policy_is_claude_only_so_no_look_leaves_anthropic() {
+    fn the_hosts_policy_has_only_opus_reviewers_and_no_cross_family() {
         let policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
         .unwrap();
+        assert_eq!(policy["routing"]["cross_family"], json!(false));
+        assert!(!routing::cross_family(&policy));
+        assert_eq!(policy["reviews"]["runtime"], json!("claude"));
+        assert_eq!(policy["reviews"]["model"], json!("opus"));
+        assert_eq!(policy["reviews"]["models"], json!(["opus"]));
+        for tier in ["review_large", "review_medium"] {
+            let entries = policy["quota_routing"]["tiers"][tier]
+                .as_array()
+                .expect("review tier array");
+            assert!(!entries.is_empty(), "{tier} must not be empty");
+            for entry in entries {
+                assert_eq!(entry["runtime"], json!("claude"), "{tier}: {entry}");
+                assert_eq!(entry["model"], json!("opus"), "{tier}: {entry}");
+            }
+        }
+        for (kind, sizes) in policy["routing"]["map"].as_object().unwrap() {
+            for (size, row) in sizes.as_object().unwrap() {
+                assert_eq!(
+                    row["verifier"],
+                    json!(["claude", "opus"]),
+                    "routing.map.{kind}.{size}.verifier"
+                );
+            }
+        }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn the_hosts_policy_is_claude_only_so_no_look_leaves_anthropic() {
+        let policy = multi_family_test_policy();
         let snapshot = |agy: f64| {
             short_snapshot(&[
                 ("agy", "/root/.agy-accounts/a", agy_window(json!(agy))),
@@ -3722,10 +3783,7 @@ mod tests {
     // spec: specs/ap/policy.md#R22
     #[test]
     fn cross_family_strict_selection_regressions() {
-        let host_policy: Value = serde_json::from_slice(include_bytes!(
-            "../../../../host/etc/agent-platform/policy.json"
-        ))
-        .unwrap();
+        let host_policy = multi_family_test_policy();
         let cfg = config(&host_policy).unwrap().unwrap();
         assert!(routing::cross_family(&host_policy));
 
@@ -5249,10 +5307,7 @@ mod tests {
     // spec: specs/ap/policy.md#R22
     #[test]
     fn multi_family_agy_claude_opus_verifies_google_implementer_and_blocks_anthropic() {
-        let mut policy: Value = serde_json::from_slice(include_bytes!(
-            "../../../../host/etc/agent-platform/policy.json"
-        ))
-        .unwrap();
+        let mut policy = multi_family_test_policy();
         let agy_claude_opus =
             json!({"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"});
         for tier in ["review_large", "review_medium"] {

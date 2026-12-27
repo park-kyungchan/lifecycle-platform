@@ -1156,9 +1156,10 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         )
         self.assertNotIn("Environment=ONT_ROLE=", svc)
         self.assertIn("TimeoutStartSec=3600", svc)
-        self.assertIn("CPUQuota=15%", svc)
+        self.assertIn("Slice=night.slice", svc)
+        self.assertNotIn("CPUQuota=", svc)
         self.assertIn("Persistent=true", tmr)
-        self.assertIn("OnCalendar=*-*-* 02:04:10 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* 15:05:10 UTC", tmr)
 
     def test_deploy_readme_documents_backup_key_and_units(self) -> None:
         text = DEPLOY_README.read_text(encoding="utf-8")

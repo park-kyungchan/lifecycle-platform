@@ -2710,13 +2710,15 @@ fn r11_new_timers_are_read_once_installed() {
     let cases = [
         ("ap-credit-feed", 3_600),
         ("ap-merge", 60),
-        ("ap-measure-sessions", 3_600),
+        ("ap-measure-sessions", 14_400),
         ("ap-load-series", 60),
+        ("ap-pc-memory", 120),
         ("ap-bypass-audit", 3_600),
         ("ap-pg-dump-hot", 900),
         ("ap-live-copy", 86_400),
         ("ap-record-triage", 3_600),
         ("ap-pupil-terms", 86_400),
+        ("ap-observatory-record", 300),
     ];
     // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
     let mut f = F::quiet();
@@ -2756,6 +2758,44 @@ fn r11_new_timers_are_read_once_installed() {
             "{name}: expected reopen past 3 intervals"
         );
     }
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/observatory.md#R22
+#[test]
+fn r11_ap_observatory_record_is_late_only_when_idle_past_three_intervals() {
+    let kt = k("services", "timer ap-observatory-record");
+    // Not installed (LoadState=not-found in F::quiet()): no signal.
+    let mut f = F::quiet();
+    assert_eq!(f.pass()["opened"], json!([]));
+
+    // Installed, last fired 16 min ago, service running now: not late.
+    let mut f = F::quiet();
+    f.show(
+        "ap-observatory-record.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    f.trigger_age
+        .insert("ap-observatory-record.timer".into(), 16 * 60);
+    f.show(
+        "ap-observatory-record.service",
+        &[("ActiveState", "activating")],
+    );
+    assert_eq!(f.pass()["opened"], json!([]));
+
+    // Last fired 16 min ago and service rests: late.
+    f.show(
+        "ap-observatory-record.service",
+        &[("ActiveState", "inactive")],
+    );
+    f.at(5);
+    assert_eq!(f.pass()["opened"], json!([kt]));
+
+    // Last fired 14 min ago and service rests: not late.
+    f.trigger_age
+        .insert("ap-observatory-record.timer".into(), 14 * 60);
+    f.at(10);
+    assert_eq!(f.pass_close2()["closed"], json!([kt]));
 }
 
 // ---- host.

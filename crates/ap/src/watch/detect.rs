@@ -37,7 +37,7 @@ const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
 /// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
-pub const TIMERS: [(&str, u64); 19] = [
+pub const TIMERS: [(&str, u64); 21] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
@@ -50,13 +50,15 @@ pub const TIMERS: [(&str, u64); 19] = [
     ("ap-pg-dump", 86_400),
     ("ap-credit-feed", 3_600),
     ("ap-merge", 60),
-    ("ap-measure-sessions", 3_600),
+    ("ap-measure-sessions", 14_400),
     ("ap-load-series", 60),
+    ("ap-pc-memory", 120),
     ("ap-bypass-audit", 3_600),
     ("ap-pg-dump-hot", 900),
     ("ap-live-copy", 86_400),
     ("ap-record-triage", 3_600),
     ("ap-pupil-terms", 86_400),
+    ("ap-observatory-record", 300),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];

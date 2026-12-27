@@ -157,6 +157,66 @@ class ApDiskArchiveHookTests(unittest.TestCase):
         self.assertEqual(by_cls["evals-gt7d"], "output_truncated")
         self.assertEqual(by_cls["pg-dumps-old"], "store_record_failed")
 
+    # spec: specs/ap/archive.md#R60
+    def test_held_paths_unreadable_recorded_in_plan_and_upload(self):
+        uploads_log = self.tmp / "uploads.log"
+        fake = self.tmp / "fake.py"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1] == 'plan':\n"
+            "    if sys.argv[2] == 'task-dirs':\n"
+            "        print('{\"class\":\"task-dirs\",\"bytes\":2000000000}')\n"
+            "        sys.exit(0)\n"
+            "    if sys.argv[2] == 'session-records':\n"
+            "        print('{\"error\":{\"code\":\"held_paths_unreadable\"}}', file=sys.stderr)\n"
+            "        sys.exit(2)\n"
+            "    print('{\"class\":\"' + sys.argv[2] + '\",\"bytes\":0}')\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1] == 'upload':\n"
+            f"    with open({str(uploads_log)!r}, 'a') as f:\n"
+            "        f.write(sys.argv[2] + '\\n')\n"
+            "    print('{\"error\":{\"code\":\"held_paths_unreadable\"}}', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "sys.exit(0)\n"
+        )
+        os.chmod(fake, 0o755)
+        cp = self._run_hook(fake, ["--free-bytes", str(50 * (1 << 30))])
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        st = json.loads((self.state / "hook-last.json").read_text())
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["uploaded"], [])
+        self.assertEqual(st["plan_errors"], [
+            {"class": "session-records", "rc": 2, "error_code": "held_paths_unreadable"},
+        ])
+        self.assertEqual(st["upload_errors"], [
+            {"class": "task-dirs", "rc": 2, "error_code": "held_paths_unreadable", "reconcile_action": "no_record_no_retry"},
+        ])
+        self.assertEqual(uploads_log.read_text().splitlines(), ["task-dirs"])
+
+        # When every plan refuses held_paths_unreadable, no upload is attempted at all.
+        uploads_log.unlink()
+        fake_all = self.tmp / "fake_all.py"
+        fake_all.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1] == 'upload':\n"
+            f"    with open({str(uploads_log)!r}, 'a') as f:\n"
+            "        f.write(sys.argv[2] + '\\n')\n"
+            "print('{\"error\":{\"code\":\"held_paths_unreadable\"}}', file=sys.stderr)\n"
+            "sys.exit(2)\n"
+        )
+        os.chmod(fake_all, 0o755)
+        cp2 = self._run_hook(fake_all, ["--free-bytes", str(50 * (1 << 30))])
+        self.assertEqual(cp2.returncode, 0, cp2.stderr)
+        st2 = json.loads((self.state / "hook-last.json").read_text())
+        self.assertEqual(st2["status"], "degraded")
+        self.assertEqual(st2["uploaded"], [])
+        self.assertEqual(st2["upload_errors"], [])
+        self.assertFalse(uploads_log.exists())
+        self.assertEqual(len(st2["plan_errors"]), 10)
+        self.assertTrue(all(e["error_code"] == "held_paths_unreadable" and e["rc"] == 2 for e in st2["plan_errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

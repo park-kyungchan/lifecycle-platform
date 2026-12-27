@@ -6,7 +6,7 @@ Usage:
   check-policy-model-lists.py --git [--base-commit <rev>]
 
 The first form compares two policy files as `ap policy guard` does without the store: a change of an
-owner list (models.allowed, models.never, routing.map, quota_routing.tiers, reviews.models, reviews.rank) needs a
+owner list (models.allowed, models.never, routing.map, quota_routing.tiers, reviews.models, reviews.rank, reviews.same_family_pairs, front_end) needs a
 --request, a change of a qualification list (ontology.qualified, roles.<role>.models) a --request and
 an --eval-run. The second form is the step of ./check: host/etc/agent-platform/policy.json at the base
 commit against the file at HEAD, the citations taken from the messages of the commits from the base to
@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 POLICY_SOURCE = "host/etc/agent-platform/policy.json"
-OWNER_LISTS = ("models.allowed", "models.never", "routing.map", "quota_routing.tiers", "reviews.models", "reviews.rank")
+OWNER_LISTS = ("models.allowed", "models.never", "routing.map", "quota_routing.tiers", "reviews.models", "reviews.rank", "reviews.same_family_pairs", "front_end")
 KEY_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
 SEP = "[ \\t\\r\\n:=`'\"]+"
 REQUEST_CITE_RE = re.compile(r"(?<![A-Za-z0-9._-])act-rq-[A-Za-z0-9._-]*[A-Za-z0-9]")

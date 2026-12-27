@@ -1,7 +1,8 @@
 //! Store-owned reviews; a derived GitHub status is posted only after local checks.
+mod gate;
 use crate::host::{
     Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, json_cli,
-    ont, parse, refused, require, text,
+    ont, ont_within, parse, refused, require, text,
 };
 use serde_json::{Value, json};
 use std::{
@@ -100,9 +101,11 @@ pub(crate) fn field<'a>(o: &'a Value, k: &str) -> &'a Value {
     &o["head"]["fields"][k]["value"]
 }
 /// Every object of one search, over its pages; the answer must be `ok` and qualified. On the
-/// engine a filter on an optional property answers `qualified: false` as soon as one scanned
-/// object lacks it, so `all` names only properties every object of the type has. The second value
-/// is the last answer, whose `schema` names the installed schema's version.
+/// SQL store core (`engine/specs/ont/read-sql.md` R11), an absent `required: false` property of
+/// an Ontology-owned type is null and does not make `qualified` false; `missing` and other
+/// non-value kinds, an absent required property, and every property of a source-owned type stay
+/// unknown unless the filter's three-valued verdict is false. The second value is the last
+/// answer, whose `schema` names the installed schema's version.
 pub(crate) fn objects(
     s: &mut impl System,
     r: &Value,
@@ -233,6 +236,16 @@ pub(crate) fn apply(
     request: String,
     parameters: Value,
 ) -> Result<Value, Failure> {
+    apply_within(s, r, action, request, parameters, APPLY_ONT_MS)
+}
+fn apply_within(
+    s: &mut impl System,
+    r: &Value,
+    action: &str,
+    request: String,
+    parameters: Value,
+    ms: u64,
+) -> Result<Value, Failure> {
     let mut body =
         json!({"action_type":action,"request_id":request,"role":"lead","parameters":parameters});
     let (agent, session) = resolve_attribution(s, r);
@@ -243,7 +256,7 @@ pub(crate) fn apply(
         body["session"] = json!(sess);
     }
     let v = apply_answer(
-        ont(s, r, &["action", "apply", "--client", "lead"], &body)?,
+        ont_within(s, r, &["action", "apply", "--client", "lead"], &body, ms)?,
         "store_answer_unreadable",
     )?;
     if refused(&v) {
@@ -536,15 +549,8 @@ fn validate_start(
         .is_some_and(|xs| xs.len() == 1 && xs[0] == "duplicate_running_review");
     if only_dup {
         let store = r.get("store").and_then(Value::as_str);
-        let env = s.environment();
-        let agent = env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "ONT_AGENT")
-            .map(|(_, v)| v.as_str())
-            .filter(|v| !v.is_empty())
-            .unwrap_or("");
-        let key = derived_review_key("lead", agent, request);
+        let agent = effective_agent(s, r);
+        let key = derived_review_key("lead", &agent, request);
         if crate::store::get_of::<crate::store::work::objects::Review>(s, store, &key)?.is_some() {
             return Ok(false);
         }
@@ -649,11 +655,14 @@ fn names_unit(r: &Value) -> bool {
 pub(crate) const WORD_SECONDS: u64 = 86_400;
 /// The longest key of an owner word.
 pub(crate) const WORD_KEY_MAX: usize = 120;
-/// The owner word `word` is granted, of the class `bypass_merge`, for a target `target` accepts, of a request
-/// with `words_verified` true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
-/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired` (field
-/// `owner_word`), checked in that order. It reads the word and uses nothing: `ap merge break-glass` (`specs/ap/merge.md`
-/// R22) and the same-family admission of `ap review start` (`specs/ap/review.md` R14) share it.
+/// Checks an owner word by the rules and order of `specs/ap/review.md` R14: `word` is granted,
+/// of the class `bypass_merge`, for a target `target` accepts, of a request with `words_verified`
+/// true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
+/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired`
+/// (field `owner_word`), checked in that order. It reads the word and uses nothing:
+/// `ap merge break-glass` (`specs/ap/merge.md` R22), the same-family admission of `ap review start`
+/// (`specs/ap/review.md` R14) and the weakened-gate admission of `ap review close`
+/// (`specs/ap/review.md` R18) share it.
 pub(crate) fn check_owner_word(
     s: &mut impl System,
     store: Option<&str>,
@@ -744,23 +753,84 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
             .ok_or_else(|| error("invalid_input", "owner_word")),
     }
 }
+/// Checks whether a pull request (or landed packet) touches a path matching `units.approval.guarded`
+/// or the R15 union of `ci/gate-files.json`, failing closed if unreadable or unrefreshed
+/// (`specs/ap/review.md` R6, R14, R15). Returns `None` when no guarded or gate path matched, or
+/// `Some(detail)` describing the `review_same_family` refusal.
+fn guarded_path_refusal(
+    s: &mut impl System,
+    r: &Value,
+    policy: &Value,
+    model_family: &str,
+    author_family: &str,
+) -> Option<Value> {
+    let check = match (
+        crate::policy::approval(policy),
+        r.get("repository").and_then(Value::as_str),
+        r.get("base").and_then(Value::as_str),
+        r.get("head").and_then(Value::as_str),
+    ) {
+        (Ok(Some(approval)), Some(repository), Some(base), Some(head)) => {
+            gate::matched_guarded_paths(s, repository, base, head, &approval.guarded)
+        }
+        _ => Err("missing_inputs_or_approval".to_owned()),
+    };
+    match check {
+        Ok(matched) if matched.is_empty() => None,
+        Ok(matched) => Some(json!({
+            "family": model_family,
+            "author_family": author_family,
+            "reason": "guarded_path",
+            "paths": matched,
+        })),
+        Err(cause) => Some(json!({
+            "family": model_family,
+            "author_family": author_family,
+            "reason": "paths_unreadable",
+            "cause": cause,
+        })),
+    }
+}
+/// Admits a pull request under R14 when `owner_word` is supplied and valid; otherwise refuses
+/// `review_same_family` (field `model`) with `detail`.
+fn admit_by_owner_word_or_refuse(
+    s: &mut impl System,
+    r: &Value,
+    derived_author_family: Option<&'static str>,
+    detail: Value,
+) -> Result<(bool, Option<&'static str>), Failure> {
+    if let Some(word) = owner_word(r)? {
+        let repository = text(r, "repository")?;
+        let number = r["pull_request"].as_u64().unwrap_or_default();
+        let store = r.get("store").and_then(Value::as_str);
+        check_owner_word(s, store, word, |t| {
+            same_family_target(t, repository, number)
+        })?;
+        return Ok((true, derived_author_family));
+    }
+    Err(fail("review_same_family", "model", detail))
+}
 /// The admission of a start of a pull request (with or without a unit), or of a packet of a repository without a pull
 /// request (with or without a unit) (`specs/ap/review.md` R6): whether the review records `same_family_admitted`
-/// `true`. When `reviews.rank` is present in the policy, both kinds require `author_model` and must pass the rank
+/// `true`. When `reviews.models` is present in the policy, `model` must appear in that list on both kinds before the
+/// rank check and before any store write, else `reviewer_not_admitted` (field `model`, detail `{"model","models"}`);
+/// `owner_word` does not lift it. When `reviews.rank` is present in the policy, both kinds require `author_model` and must pass the rank
 /// check before any unit+pull-request early return, before `owner_word` (R14), before reading the prompt file, and
 /// before any store call; a refusal names which model(s) are unranked and the rank `groups`.
 /// The family and quota rules apply only to a pull request without a unit, or a packet of a repository without a pull
 /// request (with or without a unit); a pull request with a unit skips them after the rank check. With
 /// `routing.cross_family` true (for those starts), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`; equal families are admitted
-/// only by the owner's word of R14, without the quota probe), eligible runtimes
+/// only by a standing pair in `reviews.same_family_pairs` (with `author_model`) or by the owner's word of R14, without the quota probe), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
 /// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
 /// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
-/// false a look on the author's family records `same_family_admitted: true`; an absent policy or member admits
-/// nothing. Reads `model`, optional `account`, policy and snapshot only, before the prompt file and any write.
-/// Returns `(same_family_admitted, derived_author_family)`.
+/// false a look on the author's family records `same_family_admitted: true`, except that when `author_model` equals
+/// `model` and the policy has `units.approval`, changed paths must match neither `units.approval.guarded` nor the R15
+/// gate files (else a pull request needs `owner_word` of R14 or refuses `review_same_family`, and a packet without a
+/// pull request is refused). An absent policy or member admits nothing. Reads `model`, optional `account`, policy and
+/// snapshot only, before the prompt file and any write. Returns `(same_family_admitted, derived_author_family)`.
 fn start_admission(
     s: &mut impl System,
     r: &Value,
@@ -775,6 +845,18 @@ fn start_admission(
         return Ok((false, None));
     }
     let policy = policy_of(s);
+    // Reviewer allowlist (`specs/ap/review.md` R6) runs before the rank check, unit+PR early
+    // return, `owner_word` (R14), and any store write.
+    if let Some(models) = crate::policy::review_models(&policy)? {
+        let model = text(r, "model")?;
+        if !models.iter().any(|m| m == model) {
+            return Err(fail(
+                "reviewer_not_admitted",
+                "model",
+                json!({"model": model, "models": models}),
+            ));
+        }
+    }
     // Review-rank enforcement (`specs/ap/review.md` R6) runs whenever `reviews.rank` is present on
     // any pull-request review (with or without a unit) or any packet of a repository without a pull
     // request (with or without a unit), before the unit+PR early return and before `owner_word`
@@ -835,15 +917,27 @@ fn start_admission(
         return Ok((false, derived_author_family));
     };
     if !cross {
+        let Some(model) = r.get("model").and_then(Value::as_str) else {
+            return Ok((false, derived_author_family));
+        };
         let author = r
             .get("author_family")
             .and_then(Value::as_str)
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
             .or(derived_author_family);
+        let same_model = r
+            .get("author_model")
+            .and_then(Value::as_str)
+            .is_some_and(|am| am == model);
+        if same_model && policy.pointer("/units/approval").is_some() {
+            let model_family = family_of(model).or(author).unwrap_or("unknown");
+            let author_family = author.unwrap_or(model_family);
+            if let Some(detail) = guarded_path_refusal(s, r, &policy, model_family, author_family) {
+                return admit_by_owner_word_or_refuse(s, r, derived_author_family, detail);
+            }
+            return Ok((true, derived_author_family));
+        }
         let Some(author) = author else {
-            return Ok((false, derived_author_family));
-        };
-        let Some(model) = r.get("model").and_then(Value::as_str) else {
             return Ok((false, derived_author_family));
         };
         return Ok((family_of(model) == Some(author), derived_author_family));
@@ -868,21 +962,28 @@ fn start_admission(
         ));
     };
     if model_family == author {
-        // The owner's word for this pull request admits it (R14); without it nothing opens.
-        if let Some(word) = owner_word(r)? {
-            let repository = text(r, "repository")?;
-            let number = r["pull_request"].as_u64().unwrap_or_default();
-            let store = r.get("store").and_then(Value::as_str);
-            check_owner_word(s, store, word, |t| {
-                same_family_target(t, repository, number)
-            })?;
-            return Ok((true, derived_author_family));
+        // A standing `[author_model, model]` pair in `reviews.same_family_pairs` admits a
+        // pull request (never a landed packet) only when `base` matches R15's merge base and no
+        // changed path to `head` matches `units.approval.guarded` or the R15 union of
+        // `ci/gate-files.json`, failing closed if unreadable or unrefreshed
+        // (`specs/ap/review.md` R6, R14, R15).
+        let mut pair_refusal: Option<Value> = None;
+        if has_pull_request
+            && let Some(author_model) = r.get("author_model").and_then(Value::as_str)
+            && let Some(pairs) = crate::policy::same_family_pairs(&policy)?
+            && pairs
+                .iter()
+                .any(|(a, rev)| a == author_model && rev == model)
+        {
+            match guarded_path_refusal(s, r, &policy, model_family, author) {
+                None => return Ok((true, derived_author_family)),
+                Some(detail) => pair_refusal = Some(detail),
+            }
         }
-        return Err(fail(
-            "review_same_family",
-            "model",
-            json!({"family": model_family, "author_family": author}),
-        ));
+        // The owner's word for this pull request admits it (R14); without it nothing opens.
+        let detail = pair_refusal
+            .unwrap_or_else(|| json!({"family": model_family, "author_family": author}));
+        return admit_by_owner_word_or_refuse(s, r, derived_author_family, detail);
     }
     let Some(cfg) = crate::status::quota::config(&policy)? else {
         return Err(fail(
@@ -985,6 +1086,473 @@ fn resolve_unit_by_branch(
     Ok(Some((unit_id, intent_id)))
 }
 
+/// Total wall-clock bound for looking up `author_run` on `ap review start`.
+const AUTHOR_RUN_SEARCH_MS: u64 = 5_000;
+/// Total wall-clock bound shared by `start_run` and `close_run` for `author_session`.
+const AUTHOR_SESSION_MS: u64 = 5_000;
+/// Bound of `crate::host::ont`, used by `apply` and the single recovery read on
+/// `request_id_reused`.
+const APPLY_ONT_MS: u64 = 30_000;
+/// Only runs that started within the last 14 days are candidates for `author_run`.
+const AUTHOR_RUN_MAX_AGE_SECS: u64 = 14 * 86_400;
+
+struct AuthorSession<'a> {
+    session: &'a str,
+    model: &'a str,
+    effort: Option<&'a str>,
+}
+
+fn parse_author_session(raw: &Value) -> Option<AuthorSession<'_>> {
+    let obj = raw.as_object()?;
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "session" | "model" | "effort"))
+    {
+        return None;
+    }
+    let session = obj
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 200)?;
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 80)?;
+    let effort = match obj.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 20)?,
+        ),
+    };
+    Some(AuthorSession {
+        session,
+        model,
+        effort,
+    })
+}
+
+fn close_author_marker(
+    s: &mut impl System,
+    r: &Value,
+    run_id: &Value,
+    deadline: std::time::Instant,
+) {
+    let ms = time_left(s, deadline);
+    if ms > 0
+        && let Some(key) = run_id["native_key"].as_str()
+    {
+        let rid = format!("rv-author-close-{}", &digest(key.as_bytes())[..40]);
+        let _ = apply_within(
+            s,
+            r,
+            "close_run",
+            rid,
+            json!({"run": run_id, "state": "ok"}),
+            ms,
+        );
+    }
+}
+
+fn pick_author_marker<'a>(objects: &'a [Value], trace_id: &str, now: u64) -> Option<&'a Value> {
+    let absent = |o: &Value, k: &str| match o["head"]["fields"].get(k) {
+        None => true,
+        Some(f) => f["kind"] == "missing" || (f["kind"] == "value" && f["value"].is_null()),
+    };
+    objects
+        .iter()
+        .filter_map(|o| {
+            let started = field(o, "started_at")
+                .as_str()
+                .and_then(crate::run::parse_rfc3339)?;
+            let status = field(o, "status");
+            (complete_id(&o["id"])
+                && o["id"]["object_type"] == "run"
+                && field(o, "trace_id").as_str() == Some(trace_id)
+                && field(o, "role") == "lead"
+                && field(o, "runtime") == "claude"
+                && absent(o, "record")
+                && absent(o, "unit")
+                && (status == "running" || (status == "closed" && field(o, "state") == "ok"))
+                && now <= started.saturating_add(AUTHOR_RUN_MAX_AGE_SECS))
+            .then_some((started, o))
+        })
+        .min_by_key(|(s, o)| {
+            (
+                *s,
+                field(o, "started_at").as_str().unwrap_or(""),
+                o["id"]["native_key"].as_str().unwrap_or(""),
+            )
+        })
+        .map(|(_, o)| o)
+}
+
+/// Records the caller-declared `author_session` as a closed `lead`/`claude` run marker with
+/// `start_run`'s request id derived from `(repository, branch, session, model, effort, intent)`
+/// and `close_run`'s from the run's key (`specs/ap/review.md` R23). Both applies share
+/// `AUTHOR_SESSION_MS`. Never refuses the review: malformed input or a failed `start_run` returns
+/// `why: "session_refused"`; if `start_run` succeeded and `close_run` failed, the existing run is
+/// still named with `why: "session"`.
+fn record_author_session(
+    s: &mut impl System,
+    r: &Value,
+    raw: &Value,
+    repository: &str,
+    head_branch: &str,
+    trace_id: &str,
+    intent: Option<&Value>,
+) -> (Option<Value>, AuthorRunSearch) {
+    let refused = || {
+        (
+            None,
+            AuthorRunSearch {
+                found: None,
+                matched: 0,
+                why: Some("session_refused"),
+            },
+        )
+    };
+    let Some(parsed) = parse_author_session(raw) else {
+        return refused();
+    };
+    let intent_key = intent.and_then(|v| v["native_key"].as_str());
+    let key_input = json!([
+        repository,
+        head_branch,
+        parsed.session,
+        parsed.model,
+        parsed.effort,
+        intent_key,
+    ])
+    .to_string();
+    let start_req = format!("rv-author-start-{}", &digest(key_input.as_bytes())[..40]);
+    let mut start_params = json!({
+        "role": "lead",
+        "runtime": "claude",
+        "model": parsed.model,
+        "session": parsed.session,
+        "trace_id": trace_id,
+    });
+    if let Some(effort) = parsed.effort {
+        start_params["effort"] = json!(effort);
+    }
+    if let Some(intent_id) = intent {
+        start_params["intent"] = intent_id.clone();
+    }
+    let deadline = s.now() + std::time::Duration::from_millis(AUTHOR_SESSION_MS);
+    let ms = time_left(s, deadline);
+    if ms == 0 {
+        return refused();
+    }
+    let Ok(v) = apply_within(s, r, "start_run", start_req, start_params, ms) else {
+        return refused();
+    };
+    let Some(edits) = v["result"]["edits"].as_array() else {
+        return refused();
+    };
+    if !(edits.len() == 1
+        && edits[0]["change"] == "initial"
+        && complete_id(&edits[0]["id"])
+        && edits[0]["id"]["object_type"] == "run")
+    {
+        return refused();
+    }
+    let run_id = edits[0]["id"].clone();
+    let run_key = run_id["native_key"].as_str().map(str::to_owned);
+    close_author_marker(s, r, &run_id, deadline);
+    (
+        Some(run_id),
+        AuthorRunSearch {
+            found: run_key,
+            matched: 0,
+            why: Some("session"),
+        },
+    )
+}
+
+struct AuthorRunSearch {
+    found: Option<String>,
+    matched: usize,
+    why: Option<&'static str>,
+}
+
+impl AuthorRunSearch {
+    fn to_json(&self) -> Value {
+        json!({
+            "found": self.found,
+            "matched": self.matched,
+            "why": self.why,
+        })
+    }
+}
+
+fn time_left(s: &impl System, deadline: std::time::Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(s.now()).as_millis()).unwrap_or(0)
+}
+
+fn effective_agent(s: &impl System, r: &Value) -> String {
+    if let Some(a) = resolve_attribution(s, r).0 {
+        return a;
+    }
+    s.environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == "ONT_AGENT")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+fn head_fields(v: &Value, object: &Value) -> Option<serde_json::Map<String, Value>> {
+    if v["status"] != "ok" || v.get("code").is_some() || v.get("error").is_some() {
+        return None;
+    }
+    let objects = v["result"]["objects"].as_array()?;
+    let [obj] = objects.as_slice() else {
+        return None;
+    };
+    if obj["id"] != *object {
+        return None;
+    }
+    let head = obj["head"].as_str().filter(|s| !s.is_empty())?;
+    let obs: Vec<_> = obj["observations"]
+        .as_array()?
+        .iter()
+        .filter(|o| o["revision"] == head)
+        .collect();
+    let [only] = obs.as_slice() else {
+        return None;
+    };
+    if only["change"] == "retraction" {
+        return None;
+    }
+    only["fields"].as_object().cloned()
+}
+
+/// Reads the derived review object for `request_id` within `ms` milliseconds.
+/// Returns `Ok(Some(author_run))` when the review exists, `Ok(None)` when the store answers
+/// `unavailable`, or `Err("timeout" | "refused")` on timeout, refusal, or unreadable reply.
+fn read_derived_review(
+    s: &mut impl System,
+    r: &Value,
+    request_id: &str,
+    ms: u64,
+) -> Result<Option<Option<Value>>, &'static str> {
+    let agent = effective_agent(s, r);
+    let key = derived_review_key("lead", &agent, request_id);
+    let review_obj = crate::host::id("review", &key);
+    let v = match crate::host::ont_within(s, r, &["get"], &json!({"id": review_obj}), ms) {
+        Err(f) if f.code == "process_failed" && f.detail["cause"] == "timeout" => {
+            return Err("timeout");
+        }
+        Err(_) => return Err("refused"),
+        Ok(reply) => {
+            let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes) else {
+                return Err("refused");
+            };
+            if v["status"] == "refused" && v["code"] == "unavailable" {
+                return Ok(None);
+            }
+            if !reply.success || v["status"] != "ok" {
+                return Err("refused");
+            }
+            v
+        }
+    };
+    let Some(obj_fields) = head_fields(&v, &review_obj) else {
+        return Err("refused");
+    };
+    let existing = obj_fields
+        .get("author_run")
+        .filter(|f| f["kind"] == "value")
+        .map(|f| &f["value"])
+        .filter(|val| complete_id(val) && val["object_type"] == "run")
+        .cloned();
+    Ok(Some(existing))
+}
+
+/// Resolves `author_run` for `ap review start` on a pull request (`specs/ap/review.md` R22):
+/// 1. Caller-supplied `author_run` wins untouched (`why: "caller"`).
+/// 2. Check the review derived from this call's `request_id`; if it already exists, carry
+///    the `author_run` it holds (or none) so a retry never differs from the first call
+///    (`why: "already_started"`).
+/// 3. When `isCrossRepository` is `Some(false)`, search `run` objects with
+///    `trace_id == "branch:<repository>#<headRefName>"` (using `headRefName` from `pr()`,
+///    never from the caller), role `implementer` or `fixer`, `status == "closed"`,
+///    `state == "ok"`, and `started_at` within the last 14 days, choosing the newest by
+///    `(ended_at, started_at, native_key)`.
+///
+/// The whole lookup (steps 2 and 3) is bounded to `AUTHOR_RUN_SEARCH_MS` (5 s) and never
+/// refuses or writes anything on a miss, multi-page result (`why: "too_many"`), timeout, or
+/// store refusal.
+fn resolve_author_run(
+    s: &mut impl System,
+    r: &Value,
+    request_id: &str,
+    repository: &str,
+    pr_info: &Value,
+) -> (Option<Value>, AuthorRunSearch) {
+    if let Some(v) = r.get("author_run").filter(|v| !v.is_null()) {
+        let key = v["native_key"]
+            .as_str()
+            .or_else(|| v.as_str())
+            .map(str::to_owned);
+        return (
+            Some(v.clone()),
+            AuthorRunSearch {
+                found: key,
+                matched: 0,
+                why: Some("caller"),
+            },
+        );
+    }
+    let deadline = s.now() + std::time::Duration::from_millis(AUTHOR_RUN_SEARCH_MS);
+    let miss = |why: &'static str| {
+        (
+            None,
+            AuthorRunSearch {
+                found: None,
+                matched: 0,
+                why: Some(why),
+            },
+        )
+    };
+    let ms = time_left(s, deadline);
+    if ms == 0 {
+        return miss("timeout");
+    }
+    match read_derived_review(s, r, request_id, ms) {
+        Ok(_) | Err(_) if s.now() >= deadline => return miss("timeout"),
+        Err(why) => return miss(why),
+        Ok(Some(existing)) => {
+            let found = existing
+                .as_ref()
+                .and_then(|val| val["native_key"].as_str())
+                .map(str::to_owned);
+            return (
+                existing,
+                AuthorRunSearch {
+                    found,
+                    matched: 0,
+                    why: Some("already_started"),
+                },
+            );
+        }
+        Ok(None) => {}
+    }
+    if pr_info["isCrossRepository"].as_bool() != Some(false) {
+        return miss("none");
+    }
+    let Some(head_branch) = pr_info["headRefName"].as_str().filter(|b| !b.is_empty()) else {
+        return miss("none");
+    };
+    let trace_id = format!("branch:{repository}#{head_branch}");
+    if trace_id.len() > 128 {
+        return miss("none");
+    }
+    let ms = time_left(s, deadline);
+    if ms == 0 {
+        return miss("timeout");
+    }
+    let q = json!({
+        "object_type": "run",
+        "where": {"all": [{"eq": ["trace_id", trace_id]}]},
+        "limit": 200,
+    });
+    let v = match crate::host::ont_within(s, r, &["search"], &q, ms) {
+        Err(f) if f.code == "process_failed" && f.detail["cause"] == "timeout" => {
+            return miss("timeout");
+        }
+        Err(_) => {
+            return miss(if s.now() >= deadline {
+                "timeout"
+            } else {
+                "refused"
+            });
+        }
+        Ok(reply) => {
+            if s.now() >= deadline {
+                return miss("timeout");
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes) else {
+                return miss("refused");
+            };
+            if !reply.success || v["status"] != "ok" || v["result"]["basis"]["qualified"] != true {
+                return miss("refused");
+            }
+            v
+        }
+    };
+    let Some(objects) = v["result"]["objects"].as_array() else {
+        return miss("refused");
+    };
+    if !v["result"]["continuation"].is_null() {
+        return miss("too_many");
+    }
+    let now = s
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut matches: Vec<&Value> = objects
+        .iter()
+        .filter(|o| {
+            complete_id(&o["id"])
+                && o["id"]["object_type"] == "run"
+                && field(o, "trace_id").as_str() == Some(trace_id.as_str())
+                && matches!(field(o, "role").as_str(), Some("implementer" | "fixer"))
+                && field(o, "status") == "closed"
+                && field(o, "state") == "ok"
+                && field(o, "started_at")
+                    .as_str()
+                    .and_then(crate::run::parse_rfc3339)
+                    .is_some_and(|started| now <= started.saturating_add(AUTHOR_RUN_MAX_AGE_SECS))
+        })
+        .collect();
+    let matched = matches.len();
+    if matched == 0 {
+        if r.get("author_session")
+            .filter(|v| !v.is_null())
+            .and_then(parse_author_session)
+            .is_some()
+            && let Some(marker) = pick_author_marker(objects, &trace_id, now)
+        {
+            let run_id = marker["id"].clone();
+            let run_key = run_id["native_key"].as_str().map(str::to_owned);
+            if field(marker, "status") == "running" {
+                let close_deadline = s.now() + std::time::Duration::from_millis(AUTHOR_SESSION_MS);
+                close_author_marker(s, r, &run_id, close_deadline);
+            }
+            return (
+                Some(run_id),
+                AuthorRunSearch {
+                    found: run_key,
+                    matched: 0,
+                    why: Some("session"),
+                },
+            );
+        }
+        return miss("none");
+    }
+    fn run_sort_key(o: &Value) -> (&str, &str, &str) {
+        (
+            field(o, "ended_at").as_str().unwrap_or(""),
+            field(o, "started_at").as_str().unwrap_or(""),
+            o["id"]["native_key"].as_str().unwrap_or(""),
+        )
+    }
+    matches.sort_by(|a, b| run_sort_key(a).cmp(&run_sort_key(b)));
+    let chosen = matches[matched - 1];
+    let found = chosen["id"]["native_key"].as_str().map(str::to_owned);
+    (
+        Some(chosen["id"].clone()),
+        AuthorRunSearch {
+            found,
+            matched,
+            why: None,
+        },
+    )
+}
+
 pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if r.get("carry_forward").is_some() {
         return Err(error("invalid_input", "carry_forward"));
@@ -1050,7 +1618,13 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
+    let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
+    if let Some(attempt) = attempt {
+        input.push_str(&format!("\n{attempt}"));
+    }
+    let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
     let mut delegated_cap = None;
+    let mut author_run_search: Option<AuthorRunSearch> = None;
     if let Some(number) = r.get("pull_request") {
         let repository = text(r, "repository")?;
         require!(number.as_u64().is_some_and(|n| n > 0) => "invalid_input", "pull_request");
@@ -1075,35 +1649,88 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
                 parameters["intent"] = intent_id;
             }
         }
+        let (mut author_run, mut search) = resolve_author_run(s, r, &request, repository, &p);
+        if search.why == Some("none")
+            && p["isCrossRepository"].as_bool() == Some(false)
+            && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
+            && let Some(raw_session) = r.get("author_session").filter(|v| !v.is_null())
+        {
+            let trace_id = format!("branch:{repository}#{head_branch}");
+            if trace_id.len() <= 128 {
+                let intent = parameters.get("intent").filter(|v| !v.is_null());
+                (author_run, search) = record_author_session(
+                    s,
+                    r,
+                    raw_session,
+                    repository,
+                    head_branch,
+                    &trace_id,
+                    intent,
+                );
+            }
+        }
+        if let Some(ar) = author_run {
+            parameters["author_run"] = ar;
+        }
+        author_run_search = Some(search);
+    } else if let Some(v) = r.get("author_run").filter(|v| !v.is_null()) {
+        parameters["author_run"] = v.clone();
     }
-    let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
-    if let Some(attempt) = attempt {
-        input.push_str(&format!("\n{attempt}"));
-    }
-    let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
     if let Some(cap) = &delegated_cap
         && validate_start(s, r, &request, &parameters)?
     {
         queue_cap_question(s, r, cap)?;
     }
-    let v = apply(s, r, "start_unit_review", request, parameters)?;
+    let v = match apply(
+        s,
+        r,
+        "start_unit_review",
+        request.clone(),
+        parameters.clone(),
+    ) {
+        Err(f)
+            if author_run_search
+                .as_ref()
+                .is_some_and(|search| search.why != Some("caller"))
+                && refused_only(&f, "request_id_reused") =>
+        {
+            let Ok(Some(existing)) = read_derived_review(s, r, &request, APPLY_ONT_MS) else {
+                return Err(f);
+            };
+            if let Some(ar) = &existing {
+                parameters["author_run"] = ar.clone();
+            } else if let Some(m) = parameters.as_object_mut() {
+                m.remove("author_run");
+            }
+            if let Some(search) = author_run_search.as_mut() {
+                search.found = existing
+                    .as_ref()
+                    .and_then(|val| val["native_key"].as_str())
+                    .map(str::to_owned);
+                search.why = Some("reused");
+            }
+            apply(s, r, "start_unit_review", request, parameters)?
+        }
+        other => other?,
+    };
     let edits = v["result"]["edits"]
         .as_array()
         .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
     require!(edits.len() == 1 && edits[0]["change"] == "initial" && complete_id(&edits[0]["id"]) && edits[0]["id"]["object_type"] == "review" => "store_answer_unreadable", "apply");
-    if v["result"]["outcome"] != "applied" {
+    let mut answer = if v["result"]["outcome"] != "applied" {
         let review = &edits[0]["id"];
         let f = fields(s, r, review, "store_review_unreadable", "review")?;
         if f["status"] != "running" {
             return Err(fail("review_already_closed", "review", review.clone()));
         }
-        return Ok(
-            json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256}),
-        );
+        json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256})
+    } else {
+        json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256})
+    };
+    if let Some(search) = author_run_search {
+        answer["author_run_search"] = search.to_json();
     }
-    Ok(
-        json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256}),
-    )
+    Ok(answer)
 }
 /// A repair report names a finding: some line after the second holds `<path>:<line>`, a path
 /// token with a slash or a dot extension, a colon and digits (`specs/ap/review.md` R8).
@@ -1163,6 +1790,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         kept = Some((sha, bytes));
         verdict
     };
+    let _ = gate::owner_word(r)?;
     parameters["verdict"] = json!(verdict);
     for key in ["account", "session"] {
         if let Some(v) = r.get(key) {
@@ -1170,15 +1798,28 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
-    if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
+    let given_unit = r.get("unit").filter(|u| !u.is_null());
+    if let Some(u) = given_unit {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
-    } else if let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
-        && complete_id(&f["unit"])
-        && f["unit"]["object_type"] == "unit"
-    {
-        parameters["unit"] = f["unit"].clone();
     }
+    let gates = if verdict == "accept" {
+        let f = fields(s, r, &review, "store_review_unreadable", "review")?;
+        if given_unit.is_none() && complete_id(&f["unit"]) && f["unit"]["object_type"] == "unit" {
+            parameters["unit"] = f["unit"].clone();
+        }
+        let bytes = kept.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
+        gate::check_accept(s, r, &f, bytes)?
+    } else {
+        if given_unit.is_none()
+            && let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
+            && complete_id(&f["unit"])
+            && f["unit"]["object_type"] == "unit"
+        {
+            parameters["unit"] = f["unit"].clone();
+        }
+        gate::AcceptGates::default()
+    };
     if let Some((sha, bytes)) = kept {
         let path = s
             .keep_report(&sha, &bytes)
@@ -1193,7 +1834,17 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             [..40]
     );
     apply(s, r, "close_unit_review", request, parameters)?;
-    Ok(json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256}))
+    let mut answer = json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256});
+    if !gates.less.is_empty() {
+        answer["less"] = json!(gates.less);
+    }
+    if !gates.new.is_empty() {
+        answer["new"] = json!(gates.new);
+    }
+    if gates.list_not_refreshed {
+        answer["list_not_refreshed"] = json!(true);
+    }
+    Ok(answer)
 }
 fn reap(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let older_than = match r.get("older_than_seconds") {
@@ -1528,6 +2179,7 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
         "close" => close(s, r)?,
         "revoke" => revoke(s, r)?,
         "reap" => reap(s, r)?,
+        "gate" => gate::execute(s, r)?,
         _ => return Err(error("usage", "args")),
     };
     Ok((value, 0))
@@ -1637,8 +2289,14 @@ mod r14_target_tests {
             "owner/repo#12;other/x#7 :same_family_review",
             "owner/repo#12;other/x#7@abc:same_family_review",
             "owner/repo#12@abc;other/x#7",
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
         ] {
             assert!(!same_family_target(bad, "other/x", 7), "{bad}");
         }
+        assert!(!same_family_target(
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
+            "owner/repo",
+            12
+        ));
     }
 }

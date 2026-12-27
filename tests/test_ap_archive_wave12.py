@@ -82,6 +82,8 @@ class ApArchiveWave12Tests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state_dir = self.tmp / "state"
         self.state_dir.mkdir(mode=0o700)
+        (self.state_dir / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(self.state_dir / "held-paths.json", 0o600)
         self.recip = self.tmp / "recipient.asc"
         self.recip.write_bytes(b"FAKE-PUBKEY")
         self.cfg = self.tmp / "backup.json"
@@ -189,6 +191,8 @@ class ApArchiveWave12Tests(unittest.TestCase):
         workdir.mkdir(parents=True)
         state_dir = workdir / "state"
         state_dir.mkdir(mode=0o700)
+        (state_dir / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(state_dir / "held-paths.json", 0o600)
         fake_bin = workdir / "bin"
         fake_bin.mkdir()
         fifo = workdir / "rclone.fifo"

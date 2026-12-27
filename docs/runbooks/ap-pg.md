@@ -4,7 +4,7 @@
 (`sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061`, PostgreSQL 17 with pgvector):
 data in `/var/lib/agent-platform/pg/data`, port 5432 published on `127.0.0.1` only, `--memory 1536m --memory-swap 1536m`
 (1.5 GiB, no swap beyond it), `--oom-score-adj -500`, `--cpus 1`, `shared_buffers=384MB`, `maintenance_work_mem=256MB`. `deploy/ap-pg-dump.timer` starts
-`deploy/ap-pg-dump.service` daily at 02:21:15 UTC. `scripts/ap-pg` (Python 3, standard library, the docker CLI) is the
+`deploy/ap-pg-dump.service` daily at 17:10:15 UTC. `scripts/ap-pg` (Python 3, standard library, the docker CLI) is the
 one tool of the service; each verb prints one JSON line on stdout and exits 0 done, 1 failed, 2 usage.
 
 | Verb | What it does |
@@ -155,6 +155,14 @@ What it proves, and why a pasted list of commands did not:
   `install` or `back` ends with `freeze_stays` and `"frozen":true`: the detail says who it is, `"after"` what had stopped
   the verb. When that process has ended, `$M lift`, or the same verb again. When the backup timer does not start either,
   the code is `timer_stopped`, `"after":"freeze_stays"`, and who it is stands in `"after_detail"`.
+- **The pupil-name readers can read the store before and after.** Step `names` runs after `preflight` and before
+  anything of the store or the database is touched (also with `--until rehearsal`): it runs `ap-pupil-terms` and
+  `ap-live-copy` beside `AP_MOVE_TOOL` (`--check-store --academy-db <live>`), and both must answer the live store with
+  the same count (else `names_unread`, naming only the program and its code or `no answer`). Inside step `marker`,
+  after comparing the roster with the backup and while still frozen, it asks both again: both must answer `postgresql`
+  with at least the count from before and agree with each other (else `names_unread` or `names_differ`, and the move
+  returns to SQLite; after a kill that found the marker set, they must agree with each other). `back`, `lift` and
+  `status` do not ask.
 
 **When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
 freeze by itself unless it says `freeze_stays`; a kill or a power loss leaves it, and the terminal then reads but takes no
@@ -326,12 +334,13 @@ A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the l
 | Consumer | Status | Behavior with `backend.json` on `postgresql` |
 | --- | --- | --- |
 | `scripts/ap-storage-check` | PG-aware | Reads `<store_dir>/backend.json` (same R36–R37 contract as `engine/crates/ont/src/backend.rs`). PG domains are queried over the marker's Unix socket (peer auth, no password) for `pg_database_size`, schema bytes (`pg_total_relation_size` over `relkind IN ('r','m')`), `heads`/`active_heads`/`history`/`action_log` counts, and `idx_ont_%` index count; frozen `*.sqlite` files whose domain is in the marker are skipped. Without a marker, SQLite behavior is unchanged. Vector telemetry defaults to the served corpus release (`<CORPUS_RELEASES>/current.json` -> `<release_id>/index.sqlite`), returning explicit `present: false` and `reason` if absent (never falling back to stale `corpus-vectors.sqlite`). |
-| `deploy/ap-pg-dump.timer` | Daily full (`02:21:15 UTC`) | Runs `scripts/ap-pg dump` daily at `02:21:15 UTC` with `KEEP = 3` (~1.65 GiB total, including `public.corpus_chunks`). |
+| `deploy/ap-pg-dump.timer` | Daily full (`17:10:15 UTC`) | Runs `scripts/ap-pg dump` daily at `17:10:15 UTC` with `KEEP = 3` (~1.65 GiB total, including `public.corpus_chunks`). |
 | `deploy/ap-pg-dump-hot.timer` | Every 15m (`*:00,15,30,45:00 UTC`) | Runs `scripts/ap-pg dump-hot` (`pg_dump -Fc -N public`, excluding `rehearse_*` and `academy`) with tiered retention (`8` recent, `24` hourly, `3` daily) and a 10 GiB free-space floor. Hot dumps exclude `public`, so Ontology schemas must not reference non-extension objects in `public`. |
 | `scripts/ap-pg` | Split full + hot | `dump` keeps flat `KEEP = 3` for full backups; `dump-hot` keeps tiered `8/24/3` for hot (`-N public`) backups. Both refuse with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `scripts/backup-store.sh` | PG-aware | Copies the dump of the marker's database: `dump-hot` for `corpus` (remote name `pg-hot-…`), else `dump-private` (`pg-<database>-…`), and refuses an answer that names another database. Key file and remote directory are those of the job's own configuration. |
 | `scripts/restore-drill.sh` | PG-aware | Restores the newest `pg-hot-*.dump.gpg` for a marker on `corpus`, `pg-<database>-*.dump.gpg` for one on another database (by `ap-pg restore`, into a copy closed to `ont_engine`), `<AP_DRILL_DOMAIN>-*.sqlite.gpg` without a marker. |
-| `scripts/ap-pupil-terms` | SQLite-only (refuses on PG) | Refuses with `store_moved` (exit 1, old list unchanged) until it learns to read PostgreSQL. |
+| `scripts/ap-pupil-terms` | PG-aware | Reads `backend.json` beside `--academy-db` through `scripts/ap_pupil_store.py` (reusing `read_backend_marker` and `pg_query_unix` from `scripts/ap-storage-check`). On `postgresql`, queries `"<pg_schema>"."history"` and `"<pg_schema>"."heads"` in one statement over the marker's Unix socket (peer auth, no password, retracted rows included, never opens SQLite or falls back). Refuses `store_moved` (invalid/unreadable/link/non-regular/other-backend/changed marker), `store_unreadable` (missing domain, unreachable/failing socket, bad row), or `store_empty` (exit 1, old list unchanged). Supports `--check-store`. |
+| `scripts/ap-live-copy` | PG-aware | Reads the live academy store through `scripts/ap_pupil_store.py` (same marker and Unix socket behavior as `ap-pupil-terms`, never falls back to SQLite). Any reader refusal (`store_moved`, `store_unreadable`, `store_empty`, including missing or empty store) aborts before packing or sending with `student_terms_failed` and the reader code on stderr (exit 3). Supports `--check-store` with no backup config, lock, or copy. |
 
 Hot restore procedure (`ap-pg-hot-*.dump` contains only non-`public` schemas; **do not** run `pg_restore --clean --if-exists` against the live `corpus` database because `pg_dump -Fc -N public` can omit/conflict with `public` objects and `DROP EXTENSION vector` fails):
 

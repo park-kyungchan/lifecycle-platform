@@ -86,6 +86,12 @@ struct Fake {
     bounds: Vec<u64>,
     /// Optional policy file path returned by `System::policy_file`.
     policy: Option<PathBuf>,
+    /// Whole-call refusal code returned by `ont read` (e.g. `store_busy`, `invalid_argument`, `not_granted`).
+    read_list_refuse: Option<&'static str>,
+    /// Per-item refusal `(op, code)` returned once inside `ont read` answers.
+    item_refuse: Vec<(&'static str, &'static str)>,
+    /// Remaining `store_busy` answers for single `ont <op>` calls (and optional `object_type` for `search`).
+    single_busy: Vec<(&'static str, Option<&'static str>, usize)>,
 }
 /// The limits of a read from 1,000 halved down to 1.
 const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
@@ -111,6 +117,9 @@ impl Fake {
             unqualified: vec![],
             bounds: vec![],
             policy: None,
+            read_list_refuse: None,
+            item_refuse: vec![],
+            single_busy: vec![],
         }
     }
     /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
@@ -132,14 +141,89 @@ impl Fake {
             .find(|(k, f, l, _)| *k == kind && *f == filtered && *l == limit)
             .map(|(_, _, _, cause)| *cause)
     }
+    /// The `log` handler shared by `ont log` and `ont read`.
+    fn log_call(&self, input: &Value) -> Answer {
+        let action = input["action_type"].clone();
+        let since = input["since"].as_str();
+        let until = input["until"].as_str();
+        let rows: Vec<Value> = self
+            .log
+            .iter()
+            .filter(|r| {
+                r["action_type"] == action
+                    && since.is_none_or(|s| r["submitted_at"].as_str().is_some_and(|t| t >= s))
+                    && until.is_none_or(|u| r["submitted_at"].as_str().is_some_and(|t| t <= u))
+            })
+            .cloned()
+            .collect();
+        self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
+    }
+    /// The `ont read` handler (`engine/specs/ont/read-sql.md` R48): 1 to 32 items of one domain.
+    fn read_list(&mut self, input: &Value, ms: u64) -> Answer {
+        if let Some(code) = self.read_list_refuse {
+            return reply(&json!({"status": "refused", "code": code}));
+        }
+        assert_eq!(input["domain"], "work");
+        let reads = input["reads"].as_array().expect("reads array");
+        assert!((1..=32).contains(&reads.len()), "read list bounds");
+        let mut answers = Vec::with_capacity(reads.len());
+        for item in reads {
+            let op = item["op"].as_str().expect("op");
+            let req = &item["request"];
+            if let Some(pos) = self.item_refuse.iter().position(|(o, _)| *o == op) {
+                let (_, code) = self.item_refuse.remove(pos);
+                let exit = if code == "store_busy" || code == "read_list_timeout" {
+                    2
+                } else {
+                    1
+                };
+                answers.push(json!({"exit": exit, "answer": {"status": "refused", "code": code}}));
+                continue;
+            }
+            let r = match op {
+                "get" => self.get(req),
+                "search" => match self.failing(req) {
+                    Some(cause) => {
+                        return Err(ap::host::Failure {
+                            code: "process_failed",
+                            field: "ont".into(),
+                            detail: json!({"cause": cause, "ms": ms, "bound_ms": ms}),
+                        });
+                    }
+                    None if self.fail_search => {
+                        reply(&json!({"status": "refused", "code": "store_unreadable"}))
+                    }
+                    None => self.search(req),
+                },
+                "log" => self.log_call(req),
+                other => panic!("ont read op {other}"),
+            }?;
+            let answer: Value = serde_json::from_slice(&r.bytes).unwrap();
+            let exit = if answer["status"] == "ok" { 0 } else { 1 };
+            answers.push(json!({"exit": exit, "answer": answer}));
+        }
+        reply(&json!({"status": "ok", "answers": answers}))
+    }
     /// The searches of `kind` with a filter or not, each with its time bound.
     fn reads(&self, kind: &str, filtered: bool) -> Vec<(Value, u64)> {
-        (self.calls.iter().zip(&self.bounds))
-            .filter(|((a, b), _)| {
-                a[0] == "search" && b["object_type"] == kind && b.get("where").is_some() == filtered
-            })
-            .map(|((_, b), ms)| (b.clone(), *ms))
-            .collect()
+        let mut out = vec![];
+        for ((a, b), ms) in self.calls.iter().zip(&self.bounds) {
+            if a[0] == "search" && b["object_type"] == kind && b.get("where").is_some() == filtered
+            {
+                out.push((b.clone(), *ms));
+            } else if a[0] == "read" {
+                for item in b["reads"].as_array().into_iter().flatten() {
+                    let req = &item["request"];
+                    if item["op"] == "search"
+                        && req["object_type"] == kind
+                        && req.get("where").is_some() == filtered
+                    {
+                        out.push((req.clone(), *ms));
+                    }
+                }
+            }
+        }
+        out
     }
     /// The keys of the objects of `kind`, in the order a search answers them.
     fn keys(&self, kind: &str) -> Vec<String> {
@@ -190,6 +274,10 @@ impl Fake {
         let kind = b["object_type"].as_str().unwrap();
         let filter = b.get("where");
         let after = b["continuation"].as_str();
+        let select: Option<Vec<&str>> = b
+            .get("select")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect());
         let mut found: Vec<(String, Value)> = self
             .objects
             .iter()
@@ -203,7 +291,30 @@ impl Fake {
                     .as_object()
                     .unwrap()
                     .iter()
-                    .map(|(n, v)| (n.clone(), json!({"kind": "value", "value": v})))
+                    .filter(|(n, _)| select.as_ref().is_none_or(|sel| sel.contains(&n.as_str())))
+                    .map(|(n, v)| {
+                        let entry = match v.as_object() {
+                            Some(m)
+                                if m.len() == 1
+                                    && m.get("kind").is_some_and(|k| {
+                                        matches!(
+                                            k.as_str(),
+                                            Some(
+                                                "missing"
+                                                    | "null"
+                                                    | "blank"
+                                                    | "unknown"
+                                                    | "not_performed"
+                                            )
+                                        )
+                                    }) =>
+                            {
+                                v.clone()
+                            }
+                            _ => json!({"kind": "value", "value": v}),
+                        };
+                        (n.clone(), entry)
+                    })
                     .collect();
                 (
                     key.clone(),
@@ -363,6 +474,14 @@ impl System for Fake {
         assert_eq!(program, "ont");
         self.calls.push((args.to_vec(), input.clone()));
         self.bounds.push(ms);
+        if let Some(pos) = self.single_busy.iter().position(|(op, kind, left)| {
+            *op == args[0]
+                && *left > 0
+                && kind.is_none_or(|k| input["object_type"].as_str() == Some(k))
+        }) {
+            self.single_busy[pos].2 -= 1;
+            return reply(&json!({"status": "refused", "code": "store_busy"}));
+        }
         let failing = (args[0] == "search").then(|| self.failing(input)).flatten();
         match args[0].as_str() {
             "search" if failing.is_some() => Err(ap::host::Failure {
@@ -376,24 +495,8 @@ impl System for Fake {
             "search" => self.search(input),
             "get" => self.get(input),
             "action" => self.apply(input),
-            "log" => {
-                let action = input["action_type"].clone();
-                let since = input["since"].as_str();
-                let until = input["until"].as_str();
-                let rows: Vec<Value> = self
-                    .log
-                    .iter()
-                    .filter(|r| {
-                        r["action_type"] == action
-                            && since
-                                .is_none_or(|s| r["submitted_at"].as_str().is_some_and(|t| t >= s))
-                            && until
-                                .is_none_or(|u| r["submitted_at"].as_str().is_some_and(|t| t <= u))
-                    })
-                    .cloned()
-                    .collect();
-                self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
-            }
+            "log" => self.log_call(input),
+            "read" => self.read_list(input, ms),
             "render" => {
                 let unit = input["args"]["unit"].as_str().unwrap_or_default();
                 let kind = match input["view"].as_str() {
@@ -423,6 +526,7 @@ impl System for Fake {
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
     }
+    fn pause(&mut self, _: Duration) {}
 }
 
 /// Evaluates a store `where` filter against an object's fields in the test fake.
@@ -434,7 +538,18 @@ fn matches_filter(f: &Value, c: &Value) -> bool {
         return arr.iter().any(|sub| matches_filter(f, sub));
     }
     if let Some(prop) = c.get("unresolved").and_then(Value::as_str) {
-        return f.get(prop).is_none_or(Value::is_null);
+        return f.get(prop).is_none_or(|v| {
+            v.is_null()
+                || v.as_object().is_some_and(|m| {
+                    m.len() == 1
+                        && m.get("kind").is_some_and(|k| {
+                            matches!(
+                                k.as_str(),
+                                Some("missing" | "null" | "blank" | "unknown" | "not_performed")
+                            )
+                        })
+                })
+        });
     }
     if let Some(e) = c.get("eq") {
         return f[e[0].as_str().unwrap()] == e[1];
@@ -2189,16 +2304,13 @@ fn r10_a_long_run_without_tokens_is_unmeasured() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
     for (key, ended, duration) in [
-        ("long", None, Some(11)),
-        ("long-by-times", Some("2026-11-16T10:00:11Z"), None),
-        ("short", None, Some(10)),
+        ("long", "2026-11-16T10:00:05Z", Some(11)),
+        ("long-by-times", "2026-11-16T10:00:11Z", None),
+        ("short", "2026-11-16T10:00:10Z", Some(10)),
     ] {
         let mut r = json!({"role": "reviewer", "runtime": "codex", "model": OPUS, "status": "closed",
-            "started_at": "2026-11-16T10:00:00Z", "measured_at": "2026-11-16T11:00:00Z",
+            "started_at": "2026-11-16T10:00:00Z", "ended_at": ended, "measured_at": "2026-11-16T11:00:00Z",
             "input_tokens": 0, "output_tokens": 0, "days": []});
-        if let Some(e) = ended {
-            r["ended_at"] = json!(e);
-        }
         if let Some(d) = duration {
             r["duration_seconds"] = json!(d);
         }
@@ -2209,6 +2321,35 @@ fn r10_a_long_run_without_tokens_is_unmeasured() {
         json!({"since": "2026-11-16", "until": "2026-11-17"}),
     );
     assert_eq!(v["unmeasured"], 2, "{v}");
+}
+
+// spec: specs/ap/review.md#R23
+#[test]
+fn cost_excludes_author_session_marker_from_unmeasured() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put(
+        "run",
+        "author-marker",
+        json!({
+            "role": "lead",
+            "runtime": "claude",
+            "model": "opus",
+            "effort": "high",
+            "session": "lead-install-2",
+            "status": "closed",
+            "state": "ok",
+            "trace_id": "branch:owner/repo#feat/lead-wrote",
+            "started_at": "2026-11-16T10:00:00Z",
+            "ended_at": "2026-11-16T10:00:01Z",
+            "days": [],
+        }),
+    );
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-17"}),
+    );
+    assert_eq!(v["unmeasured"], 0, "{v}");
 }
 
 fn cost_store(bed: &Bed) -> Fake {
@@ -2229,7 +2370,7 @@ fn cost_store(bed: &Bed) -> Fake {
                intent: Option<&str>,
                days: Value,
                measured: bool| {
-        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "days": days});
+        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "ended_at": "2026-11-16T10:00:05Z", "days": days});
         if let Some(u) = unit {
             r["unit"] = oid("unit", u);
         }
@@ -2290,7 +2431,7 @@ fn cost_store(bed: &Bed) -> Fake {
         "r-cold",
         run("implementer", None, None, json!([]), false),
     );
-    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000}));
+    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "ended_at": "2026-11-17T01:05:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000}));
     f.put("run", "r-batch-open", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "running", "started_at": "2026-11-17T02:00:00Z", "reserved_usd_micros": 250_000}));
     for (unit, at) in [
         ("u1", "2026-11-17T10:00:00Z"),
@@ -2451,7 +2592,7 @@ fn r10_cost_separates_subagent_from_lead_share_and_stages() {
         "r-subagent",
         json!({"role": "subagent", "runtime": "agy", "model": "gemini-helium-high",
             "status": "closed", "state": "session", "session": "sub-1",
-            "started_at": "2026-11-18T10:00:00Z", "measured_at": "2026-11-18T11:00:00Z",
+            "started_at": "2026-11-18T10:00:00Z", "ended_at": "2026-11-18T10:05:00Z", "measured_at": "2026-11-18T11:00:00Z",
             "days": [{"day": "2026-11-18", "messages": 2, "usd_micros": 2_000_000}]}),
     );
     let v = cost(
@@ -2545,7 +2686,7 @@ fn cost_counts_a_token_run_without_spend_as_unmeasured() {
     };
     let run = |started: &str, tokens: u64, days: Value, measured: bool| {
         let mut r = json!({"role": "verifier", "runtime": "claude", "model": "opus", "status": "closed",
-            "started_at": started, "input_tokens": tokens, "days": days});
+            "started_at": started, "ended_at": started, "input_tokens": tokens, "days": days});
         if measured {
             r["measured_at"] = json!("2026-12-12T00:00:00Z");
         }
@@ -2773,6 +2914,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-16T10:00:00Z",
+            "ended_at": "2026-11-25T10:00:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [
                 day_entry("2026-11-16", 2, 2_500_000),
@@ -2791,6 +2933,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-17T10:00:00Z",
+            "ended_at": "2026-11-17T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-17", 1, 1_000_000)]
         }),
@@ -2805,6 +2948,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-18T10:00:00Z",
+            "ended_at": "2026-11-18T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-18", 4, 2_250_000)]
         }),
@@ -2818,6 +2962,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-19", 2, 750_000)]
         }),
@@ -2831,6 +2976,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-19T11:00:00Z",
+            "ended_at": "2026-11-19T11:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-19", 1, 500_000)]
         }),
@@ -3050,7 +3196,7 @@ fn flow_store(f: &mut Fake) {
     }
     // The runs: the Lead (a day before the window, a day in it), the stages of u1 and u2, a page writer, a session of
     // no intent, a verifier with no step, and a run of the API credit with a day (no group counts it).
-    let run = |role: &str, days: Value| json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-15T10:00:00Z", "measured_at": "2026-11-20T00:00:00Z", "days": days});
+    let run = |role: &str, days: Value| json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-15T10:00:00Z", "ended_at": "2026-11-18T10:05:00Z", "measured_at": "2026-11-20T00:00:00Z", "days": days});
     let with = |mut r: Value, k: &str, v: Value| {
         r[k] = v;
         r
@@ -3114,7 +3260,7 @@ fn flow_store(f: &mut Fake) {
             json!([d("2026-11-18", 500_000, 0, [10, 10, 0, 0])]),
         ),
     );
-    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000, "days": [d("2026-11-17", 0, 0, [1, 1, 1, 1])]}));
+    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "ended_at": "2026-11-17T01:05:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000, "days": [d("2026-11-17", 0, 0, [1, 1, 1, 1])]}));
 }
 fn flow(f: &mut Fake, p: Value) -> Value {
     measure::answer(f, "flow", "/scratch/store.sqlite", &p).unwrap()
@@ -3191,6 +3337,106 @@ fn r11_flow_answers_the_merged_units_of_the_window() {
         ),
         (Some(3.0), Some(1.0), Some(0.0))
     );
+}
+
+// spec: specs/ap/measure.md#R11
+#[test]
+fn r11_flow_counts_unitless_landed_merges_and_nulls_unknown_unit_metrics() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "lc-one-work-form", json!({"status": "confirmed"}));
+    f.put("intent", "other", json!({"status": "confirmed"}));
+    // Three landed merges for the intent with no unit in [2026-12-24, 2026-12-26] (inclusive).
+    for (k, at) in [
+        ("m1", "2026-12-24T01:00:00Z"),
+        ("m2", "2026-12-25T12:00:00Z"),
+        ("m3", "2026-12-26T23:59:59Z"),
+    ] {
+        f.put(
+            "merge",
+            k,
+            json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": at}),
+        );
+    }
+    // Excluded: outside window (before/after), wrong intent, non-landed outcome.
+    f.put(
+        "merge",
+        "m-before",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-23T23:59:59Z"}),
+    );
+    f.put(
+        "merge",
+        "m-after",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-27T00:00:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-other",
+        json!({"outcome": "landed", "intent": oid("intent", "other"), "closed_at": "2026-12-25T12:00:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-conflict",
+        json!({"outcome": "conflict", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-25T12:00:00Z"}),
+    );
+
+    let a = flow(
+        &mut f,
+        json!({"intent": "lc-one-work-form", "since": "2026-12-24", "until": "2026-12-26"}),
+    );
+    assert_eq!(a["merged"], 3);
+    assert_eq!(a["merged_a_day"], 1.0);
+    assert_eq!(a["log_cut"], false);
+    for m in [
+        "median_minutes",
+        "packet_first_accept",
+        "units_stopped",
+        "stops",
+        "page_looks",
+        "looks_after_accept",
+        "first_accept",
+        "late_lead_rejected_rounds",
+        "verifier_accepted_rounds",
+        "late_lead_reject_rate",
+        "recall",
+        "tp",
+        "fn",
+        "fp",
+        "recurring_defect_classes",
+    ] {
+        assert!(a[m].is_null(), "expected null for {m}, got {}", a[m]);
+    }
+
+    // Mixed store: a landed merge whose unit is already counted in indicators is not double-counted;
+    // unit-based ratios divide by the unit-backed merged count (1), not total merged (4).
+    f.put(
+        "unit",
+        "u1",
+        json!({"state": "merged", "intent": oid("intent", "lc-one-work-form"), "class": "plain"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-12-25T08:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-12-25T09:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.put(
+        "review",
+        "p1",
+        json!({"unit": oid("unit", "u1"), "kind": "page", "status": "closed", "verdict": "accept", "closed_at": "2026-12-25T08:30:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-u1",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "unit": oid("unit", "u1"), "closed_at": "2026-12-25T09:00:00Z"}),
+    );
+    let mixed = flow(
+        &mut f,
+        json!({"intent": "lc-one-work-form", "since": "2026-12-24", "until": "2026-12-26"}),
+    );
+    assert_eq!(mixed["merged"], 4);
+    assert_eq!(mixed["merged_a_day"], 1.33);
+    assert_eq!(mixed["page_looks"], 1.0);
+    assert_eq!(mixed["first_accept"], 1.0);
+    assert_eq!(mixed["looks_after_accept"], 0.0);
+    assert_eq!(mixed["units_stopped"], 0);
+    assert_eq!(mixed["stops"], json!({}));
 }
 
 // spec: specs/ap/measure.md#R11
@@ -3883,7 +4129,7 @@ fn r13_a_run_across_the_windows_edge_counts_only_its_days_inside_it() {
         (Some(1), Some(106), Some(101))
     );
     // An entry that lacks a count counts 0; the run is still counted.
-    f.put("run", "r-old", json!({"role": "lead", "runtime": "claude", "days": [{"day": "2026-11-17", "messages": 1, "usd_micros": 0, "refusals": 0}]}));
+    f.put("run", "r-old", json!({"role": "lead", "runtime": "claude", "status": "closed", "ended_at": "2026-11-17T10:00:00Z", "days": [{"day": "2026-11-17", "messages": 1, "usd_micros": 0, "refusals": 0}]}));
     let old = share(
         &mut f,
         json!({"since": "2026-11-17", "until": "2026-11-17"}),
@@ -4419,8 +4665,10 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     for l in [
         "Type=oneshot",
         "TimeoutStartSec=1800",
-        "Slice=agents.slice",
+        "Slice=lanes.slice",
         "Nice=10",
+        "CPUQuota=50%",
+        "MemoryMax=2600M",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=measure",
@@ -4444,7 +4692,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
             .iter()
             .filter(|l| l.starts_with("OnCalendar="))
             .collect::<Vec<_>>(),
-        [&"OnCalendar=*-*-* *:52:10 UTC"]
+        [&"OnCalendar=*-*-* 02/4:52:10 UTC"]
     );
     assert!(timer.contains(&"WantedBy=timers.target"));
     assert!(!timer.iter().any(|l| l.starts_with("Persistent=")));
@@ -4499,6 +4747,8 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     f.paging = true;
     f.halve("run", true);
     f.halve("unit", false);
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", "2026-11-15"]}]});
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
         f.calls.clear();
@@ -4508,44 +4758,75 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             want,
             "{name} {p}"
         );
-        for (kind, filtered) in [("run", true), ("unit", false)] {
-            let reads = f.reads(kind, filtered);
-            if kind == "unit" && !reads_units(name, &p) {
-                assert!(reads.is_empty(), "{name} {p}");
-                continue;
-            }
-            // The first page asks 1,000; each failed page is asked again with half the limit, and
-            // the read goes on at the limit it reached, each next page with the continuation of the last answer.
-            let keys = f.keys(kind);
-            assert!(keys.len() > 1);
-            assert_eq!(reads[0].0["object_type"], kind);
+        // `cost` and `share` never scan all runs without a `where` filter.
+        assert!(f.reads("run", false).is_empty(), "{name}");
+        let run_reads = f.reads("run", true);
+        assert!(
+            run_reads
+                .iter()
+                .all(|(b, ms)| b.get("where").is_some() && *ms == 5_000)
+        );
+        for (query, want_keys) in [
+            (&running_q, vec!["r-batch-open"]),
+            (
+                &ended_q,
+                vec!["r-batch", "r-cold", "r-impl", "r-lead", "r-ver", "r-writer"],
+            ),
+        ] {
+            let reads: Vec<&(Value, u64)> = run_reads
+                .iter()
+                .filter(|(b, _)| b["where"] == *query)
+                .collect();
+            assert_eq!(reads[0].0["object_type"], "run");
             assert_eq!(reads[0].0["limit"], 1000);
-            assert!(reads[0].0["select"].is_array(), "{name} {kind}");
+            assert!(reads[0].0["select"].is_array(), "{name} run");
             let limits: Vec<u64> = reads
                 .iter()
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
             let mut want_limits = HALVED[..9].to_vec();
-            want_limits.extend(std::iter::repeat_n(1, keys.len()));
-            assert_eq!(limits, want_limits, "{name} {kind}");
+            want_limits.extend(std::iter::repeat_n(1, want_keys.len()));
+            assert_eq!(limits, want_limits, "{name} {query}");
             let continuations: Vec<Value> = reads[9..]
                 .iter()
                 .map(|(b, _)| b["continuation"].clone())
                 .collect();
             let mut want_continuations = vec![Value::Null];
+            want_continuations.extend(want_keys[..want_keys.len() - 1].iter().map(|k| json!(k)));
+            assert_eq!(continuations, want_continuations, "{name} {query}");
+        }
+        let unit_reads = f.reads("unit", false);
+        if !reads_units(name, &p) {
+            assert!(unit_reads.is_empty(), "{name} {p}");
+        } else {
+            let keys = f.keys("unit");
+            assert!(keys.len() > 1);
+            assert_eq!(unit_reads[0].0["object_type"], "unit");
+            assert_eq!(unit_reads[0].0["limit"], 1000);
+            assert!(unit_reads[0].0["select"].is_array(), "{name} unit");
+            let limits: Vec<u64> = unit_reads
+                .iter()
+                .map(|(b, _)| b["limit"].as_u64().unwrap())
+                .collect();
+            let mut want_limits = HALVED[..9].to_vec();
+            want_limits.extend(std::iter::repeat_n(1, keys.len()));
+            assert_eq!(limits, want_limits, "{name} unit");
+            let continuations: Vec<Value> = unit_reads[9..]
+                .iter()
+                .map(|(b, _)| b["continuation"].clone())
+                .collect();
+            let mut want_continuations = vec![Value::Null];
             want_continuations.extend(keys[..keys.len() - 1].iter().map(|k| json!(k)));
-            assert_eq!(continuations, want_continuations, "{name} {kind}");
+            assert_eq!(continuations, want_continuations, "{name} unit");
             assert!(
-                reads
+                unit_reads
                     .iter()
-                    .all(|(b, ms)| b.get("where").is_some() == filtered && *ms == 5_000)
+                    .all(|(b, ms)| b.get("where").is_none() && *ms == 5_000)
             );
         }
-        // No unfiltered full scan of `run` is issued by `cost` or `share`.
-        assert!(f.reads("run", false).is_empty(), "{name}");
     }
     assert_eq!(f.applies().len(), 0, "a function applies nothing");
-    // At the limit 1 the failure is returned: exit 3, the run read asked at every limit once.
+    // At the limit 1 the failure is returned: exit 3, run reads asked from 1000 halved down to 1.
     for cause in ["output_too_large", "timeout"] {
         for name in ["cost", "share"] {
             let mut g = cost_store(&bed);
@@ -4560,7 +4841,14 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             let limits: Vec<u64> = (g.reads("run", true).iter())
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
-            assert_eq!(limits, HALVED, "{name} {cause}");
+            if name == "cost" {
+                // Wave 1 `ont read` carries both `running` and `ended` at 1000 before falling back.
+                let mut want = vec![1000];
+                want.extend_from_slice(&HALVED);
+                assert_eq!(limits, want, "{name} {cause}");
+            } else {
+                assert_eq!(limits, HALVED, "{name} {cause}");
+            }
         }
     }
     // Another failure of the call is returned at once, as on the base.
@@ -4569,7 +4857,13 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
         g.fail.push(("run", true, 1000, "spawn"));
         let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
         assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
-        assert_eq!(g.reads("run", true).len(), 1, "{name}");
+        if name == "cost" {
+            // One `ont read` call failed immediately without retrying.
+            assert_eq!(g.calls.len(), 1, "{name}");
+            assert_eq!(g.calls[0].0[0], "read", "{name}");
+        } else {
+            assert_eq!(g.reads("run", true).len(), 1, "{name}");
+        }
     }
 }
 
@@ -4593,7 +4887,99 @@ fn cost_and_share_count_an_unqualified_page() {
             want,
             "{name} {p}"
         );
-        assert_eq!(f.reads("run", true).len(), 9 + f.keys("run").len());
+        // Two filtered searches (running + ended_at >= floor), each halving 9 times.
+        assert_eq!(f.reads("run", true).len(), 18 + f.keys("run").len());
+    }
+}
+
+// Fails on origin/main because cost and share send a `where` filter with `any` and no equality
+// or range leaf under `all`, so `ont search` refuses past 10,000 heads instead of paging.
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+// spec: specs/ap/measure.md#R12
+#[test]
+fn cost_and_share_filter_runs_in_program_matching_old_filter() {
+    let bed = Bed::new();
+    let mut full = Fake::new(&bed.dir);
+    let mut filtered = Fake::new(&bed.dir);
+    let day = |d: &str, micros: i64, reads: u64| {
+        json!({"day": d, "messages": 1, "usd_micros": micros, "refusals": 0, "file_reads": reads,
+            "file_writes": 0, "store_reads": reads, "store_writes": 0})
+    };
+    let floor = "2026-11-15";
+    let old_filter = json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]});
+    let runs = [
+        (
+            "r-closed-before",
+            json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-10T00:00:00Z", "ended_at": "2026-11-14T23:59:59Z",
+                "measured_at": "2026-11-15T00:00:00Z", "days": [day("2026-11-16", 1_000_000, 1)]}),
+        ),
+        (
+            "r-span",
+            json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-14T23:00:00Z", "ended_at": "2026-11-15T00:00:01Z",
+                "measured_at": "2026-11-15T01:00:00Z", "days": [day("2026-11-16", 2_000_000, 2)]}),
+        ),
+        (
+            "r-after",
+            json!({"role": "reviewer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-15T01:00:00Z", "ended_at": "2026-11-15T02:00:00Z",
+                "measured_at": "2026-11-15T02:00:00Z", "days": [day("2026-11-16", 3_000_000, 3)]}),
+        ),
+        (
+            "r-running-before",
+            json!({"role": "verifier", "runtime": "claude", "model": OPUS, "status": "running",
+                "started_at": "2026-11-10T00:00:00Z",
+                "days": [day("2026-11-16", 4_000_000, 4)]}),
+        ),
+        (
+            "r-running-after",
+            json!({"role": "lead", "runtime": "claude", "model": OPUS, "status": "running",
+                "started_at": "2026-11-15T03:00:00Z",
+                "days": [day("2026-11-16", 5_000_000, 5)]}),
+        ),
+    ];
+    for (key, row) in runs {
+        full.put("run", key, row.clone());
+        if matches_filter(&row, &old_filter) {
+            filtered.put("run", key, row);
+        }
+    }
+    // Sanity: only `r-closed-before` is excluded by the old filter.
+    assert_eq!(
+        filtered.keys("run"),
+        vec!["r-after", "r-running-after", "r-running-before", "r-span"]
+    );
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", floor]}]});
+    let p = json!({"since": "2026-11-16", "until": "2026-11-18"});
+    for name in ["cost", "share"] {
+        full.calls.clear();
+        let got = measure::answer(&mut full, name, STORE, &p).unwrap();
+        let want = measure::answer(&mut filtered, name, STORE, &p).unwrap();
+        assert_eq!(got, want, "{name}");
+        assert!(full.reads("run", false).is_empty(), "{name}");
+        let reads = full.reads("run", true);
+        assert_eq!(reads.len(), 2, "{name}");
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|(b, _)| b["where"] == running_q)
+                .count(),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            reads.iter().filter(|(b, _)| b["where"] == ended_q).count(),
+            1,
+            "{name}"
+        );
+        for (b, _) in &reads {
+            let sel = b["select"].as_array().unwrap();
+            assert!(sel.contains(&json!("started_at")), "{name}: {sel:?}");
+            assert!(sel.contains(&json!("ended_at")), "{name}: {sel:?}");
+        }
     }
 }
 
@@ -4711,6 +5097,241 @@ fn r9_cost_share_and_flow_accept_rfc3339_windows() {
 // spec: specs/ap/measure.md#R9
 // spec: specs/ap/measure.md#R10
 #[test]
+fn cost_answer_is_byte_equal_across_all_by_values_and_intent() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+    f.put(
+        "intent",
+        "gadget",
+        json!({"status": "confirmed", "lead_session": "lead-s1"}),
+    );
+    f.put(
+        "run",
+        "r-lead-sess",
+        json!({
+            "role": "lead", "runtime": "agy", "model": "gemini-4-neon-high", "account": "acct-a",
+            "session": "lead-s1", "status": "closed",
+            "started_at": "2026-11-16T08:00:00Z", "ended_at": "2026-11-16T09:00:00Z",
+            "measured_at": "2026-11-16T10:00:00Z",
+            "input_tokens": 1000, "cache_read_tokens": 5000, "cache_write_tokens": 500, "output_tokens": 200,
+            "days": [{"day": "2026-11-16", "messages": 4, "usd_micros": 2_000_000, "refusals": 1,
+                "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "run",
+        "r-sub",
+        json!({
+            "role": "subagent", "runtime": "agy", "model": "gemini-4-neon-high", "account": "acct-b",
+            "status": "closed", "intent": oid("intent", "gadget"),
+            "started_at": "2026-11-16T12:00:00Z", "ended_at": "2026-11-16T12:10:00Z",
+            "measured_at": "2026-11-16T13:00:00Z",
+            "days": [{"day": "2026-11-16", "messages": 2, "usd_micros": 500_000, "refusals": 0,
+                "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "merge",
+        "m-landed",
+        json!({"outcome": "landed", "intent": oid("intent", "gadget"), "closed_at": "2026-11-17T11:00:00Z"}),
+    );
+    let cases = [
+        (
+            "role",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "role"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"role","groups":[{"key":"implementer","messages":2,"runs":1,"usd":3.0},{"key":"lead","messages":8,"runs":2,"usd":7.0},{"key":"subagent","messages":2,"runs":1,"usd":0.5},{"key":"verifier","messages":2,"runs":1,"usd":1.0},{"key":"writer","messages":2,"runs":1,"usd":1.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "intent"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"intent","groups":[{"key":"gadget","messages":8,"runs":3,"usd":8.5},{"key":null,"messages":8,"runs":3,"usd":4.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "unit",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "unit"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"unit","groups":[{"key":"u1","messages":2,"runs":1,"usd":3.0},{"key":"u2","messages":2,"runs":1,"usd":1.0},{"key":null,"messages":12,"runs":4,"usd":8.5}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "day",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "day"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"day","groups":[{"key":"2026-11-16","messages":10,"runs":4,"usd":9.5},{"key":"2026-11-17","messages":6,"runs":3,"usd":3.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "runtime",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "runtime"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"runtime","groups":[{"key":"agy","messages":6,"runs":2,"usd":2.5},{"key":"claude","messages":10,"runs":4,"usd":10.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "account",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "account"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"account","groups":[{"key":"acct-a","messages":4,"runs":1,"usd":2.0},{"key":"acct-b","messages":2,"runs":1,"usd":0.5},{"key":null,"messages":10,"runs":4,"usd":10.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "with_intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"role","groups":[{"key":"implementer","messages":2,"runs":1,"usd":3.0},{"key":"lead","messages":8,"runs":2,"usd":7.0},{"key":"subagent","messages":2,"runs":1,"usd":0.5}],"intent":"gadget","landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":70.0,"merged":1,"since":"2026-11-16","total_usd":10.5,"unmeasured":1,"until":"2026-11-22","usd_a_landed_pr":10.5,"usd_a_pr":10.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":3.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":0.0}"#,
+        ),
+        (
+            "by_intent_with_intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "intent", "intent": "gadget"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"intent","groups":[{"key":"gadget","messages":12,"runs":4,"usd":10.5}],"intent":"gadget","landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":70.0,"merged":1,"since":"2026-11-16","total_usd":10.5,"unmeasured":1,"until":"2026-11-22","usd_a_landed_pr":10.5,"usd_a_pr":10.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":3.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":0.0}"#,
+        ),
+    ];
+    for (label, p, want) in cases {
+        f.calls.clear();
+        let got = serde_json::to_string(&cost(&mut f, p)).unwrap();
+        assert_eq!(got, want, "byte mismatch for {label}");
+        assert_eq!(f.calls.len(), 1, "expected 1 batched ont read for {label}");
+        assert_eq!(f.calls[0].0[0], "read", "expected ont read for {label}");
+    }
+}
+
+fn cost_fallback_fixture(bed: &Bed) -> Fake {
+    let mut f = cost_store(bed);
+    f.put(
+        "intent",
+        "gadget",
+        json!({"status": "confirmed", "lead_session": "lead-s1"}),
+    );
+    f.put(
+        "merge",
+        "m-landed",
+        json!({"outcome": "landed", "intent": oid("intent", "gadget"), "closed_at": "2026-11-17T11:00:00Z"}),
+    );
+    f
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_whole_busy_falls_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("store_busy");
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls[0].0[0], "read");
+    assert!(f.calls[1..].iter().all(|(a, _)| a[0] != "read"));
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_unknown_falls_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("invalid_argument");
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls[0].0[0], "read");
+    assert!(f.calls[1..].iter().all(|(a, _)| a[0] != "read"));
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_item_timeout_and_busy_fall_back() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    for (op, code) in [("log", "read_list_timeout"), ("search", "store_busy")] {
+        let mut f = cost_fallback_fixture(&bed);
+        f.item_refuse.push((op, code));
+        let got = serde_json::to_string(&cost(&mut f, ask.clone())).unwrap();
+        assert_eq!(got, good_bytes, "item {op} {code}");
+        assert!(f.calls.iter().any(|(a, _)| a[0] == op), "item {op} {code}");
+    }
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_single_search_retries_once_on_store_busy() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "store_busy"));
+    f.single_busy.push(("search", Some("merge"), 1));
+    let got = serde_json::to_string(&cost(&mut f, ask.clone())).unwrap();
+    assert_eq!(got, good_bytes, "single search busy once");
+    assert_eq!(
+        f.calls
+            .iter()
+            .filter(|(a, b)| a[0] == "search" && b["object_type"] == "merge")
+            .count(),
+        2
+    );
+
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "store_busy"));
+    f.single_busy.push(("search", Some("merge"), 2));
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("store_busy"))
+    );
+    assert_eq!(
+        f.calls
+            .iter()
+            .filter(|(a, b)| a[0] == "search" && b["object_type"] == "merge")
+            .count(),
+        2
+    );
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_single_log_retries_twice_on_store_busy() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let good_bytes =
+        serde_json::to_string(&cost(&mut cost_fallback_fixture(&bed), ask.clone())).unwrap();
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("log", "store_busy"));
+    f.single_busy.push(("log", None, 2));
+    let got = serde_json::to_string(&cost(&mut f, ask)).unwrap();
+    assert_eq!(got, good_bytes);
+    assert_eq!(f.calls.iter().filter(|(a, _)| a[0] == "log").count(), 3);
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_not_granted_passes_through() {
+    let bed = Bed::new();
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let mut f = cost_fallback_fixture(&bed);
+    f.read_list_refuse = Some("not_granted");
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("not_granted"))
+    );
+    assert_eq!(f.calls.len(), 1);
+
+    let mut f = cost_fallback_fixture(&bed);
+    f.item_refuse.push(("search", "not_granted"));
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(
+        (e.code, e.detail["code"].as_str()),
+        ("store_refused", Some("not_granted"))
+    );
+    assert_eq!(f.calls.len(), 1);
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
 fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
@@ -4813,12 +5434,29 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
     assert_eq!(v["merged"], 1);
     assert_eq!(v["landed"], 1);
 
-    // Verify date-filtered queries and zero full-store indicators scan.
+    // Verify date-filtered queries (running counted apart) and zero full-store indicators scan.
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", "2026-12-07"]}]});
     assert!(
         f.reads("run", false).is_empty(),
         "cost must not scan all runs"
     );
-    assert_eq!(f.reads("run", true).len(), 1);
+    let run_reads = f.reads("run", true);
+    assert_eq!(run_reads.len(), 2);
+    assert_eq!(
+        run_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == running_q)
+            .count(),
+        1
+    );
+    assert_eq!(
+        run_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == ended_q)
+            .count(),
+        1
+    );
     assert!(
         f.reads("merge", false).is_empty(),
         "cost must not scan all merges"
@@ -4828,19 +5466,31 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         f.reads("review", false).is_empty() && f.reads("review", true).is_empty(),
         "cost must not invoke indicators review scan"
     );
-    let log_calls: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|(a, _)| a[0] == "log")
-        .map(|(_, b)| b)
-        .collect();
+    let mut log_calls: Vec<&Value> = vec![];
+    for (a, b) in &f.calls {
+        if a[0] == "log" {
+            log_calls.push(b);
+        } else if a[0] == "read" {
+            for item in b["reads"].as_array().into_iter().flatten() {
+                if item["op"] == "log" {
+                    log_calls.push(&item["request"]);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        f.calls.len(),
+        1,
+        "all cost first-page reads fit in 1 ont read"
+    );
+    assert_eq!(f.calls[0].0[0], "read");
     assert_eq!(log_calls.len(), 1);
     assert_eq!(log_calls[0]["action_type"], "merge_unit");
     assert_eq!(log_calls[0]["domain"], "work");
     assert_eq!(log_calls[0]["since"], "2026-12-08T00:00:00Z");
     assert_eq!(log_calls[0]["until"], "2026-12-22T00:00:00Z");
 
-    // Verify share also uses date-filtered run queries with select projection.
+    // Verify share also uses date-filtered and running run queries with select projection.
     f.calls.clear();
     let sv = measure::answer(
         &mut f,
@@ -4854,8 +5504,23 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         f.reads("run", false).is_empty(),
         "share must not scan all runs"
     );
-    assert_eq!(f.reads("run", true).len(), 1);
-    assert!(f.reads("run", true)[0].0["select"].is_array());
+    let share_reads = f.reads("run", true);
+    assert_eq!(share_reads.len(), 2);
+    assert_eq!(
+        share_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == running_q)
+            .count(),
+        1
+    );
+    assert_eq!(
+        share_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == ended_q)
+            .count(),
+        1
+    );
+    assert!(share_reads.iter().all(|(b, _)| b["select"].is_array()));
 }
 
 // spec: specs/ap/measure.md#R6
@@ -6092,6 +6757,47 @@ fn tiny_tokens_bad_timestamps_canceled_claude_and_running_adhoc_edge_cases() {
     assert_eq!(crun["end_state"], "partial", "{crun}");
 }
 
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_intent_id_mismatch_refused() {
+    struct Mismatch(Fake);
+    impl System for Mismatch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            let mut r = self.0.call(program, args, input, ms)?;
+            if args.first().map(String::as_str) == Some("read") {
+                let mut v: Value = serde_json::from_slice(&r.bytes).unwrap();
+                if let Some(answers) = v["answers"].as_array_mut() {
+                    for entry in answers {
+                        if let Some(objs) = entry["answer"]["result"]["objects"].as_array_mut() {
+                            for o in objs {
+                                if o["id"]["object_type"] == "intent" {
+                                    o["id"]["native_key"] = json!("wrong-intent");
+                                }
+                            }
+                        }
+                    }
+                }
+                let bytes = serde_json::to_vec(&v).unwrap();
+                r.bytes = bytes.clone();
+                r.stdout = bytes;
+            }
+            Ok(r)
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+        fn wall(&self) -> SystemTime {
+            self.0.wall()
+        }
+    }
+    let bed = Bed::new();
+    let mut f = Mismatch(cost_fallback_fixture(&bed));
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(e.code, "store_answer_unreadable", "{e:?}");
+    assert_eq!(e.field, "intent", "{e:?}");
+}
+
 // The real engine for a store whose PostgreSQL socket does not exist, asked by `ap status`: it stands here because
 // `./check` runs the ignored tests of this file as uid 0 with the engine of the tree.
 // spec: specs/ap/status.md#R66
@@ -6119,4 +6825,628 @@ fn the_real_engine_without_its_store_is_said_to_be_down() {
         assert_eq!(e["error"]["code"], "store_answer_unreadable", "{said}");
         assert_eq!(e["error"]["detail"], ap::host::STORE_DOWN, "{said}");
     }
+}
+
+// spec: specs/ap/run-object.md#R16
+#[test]
+fn lineage_open_and_closed_runs_without_intent_are_joined_not_doubled() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let work = bed.dir.path("work");
+    let rec_open = bed.stage(
+        "units/u1/open.implementer.md.run.json",
+        "implementer",
+        "s-open-nointent",
+        "2026-11-18T09:00:00Z",
+    );
+    let rec_closed = bed.stage(
+        "units/u1/closed.fixer.md.run.json",
+        "fixer",
+        "s-closed-nointent",
+        "2026-11-18T09:05:00Z",
+    );
+    let trace_open = "branch:park-kyungchan/lifecycle-platform#feat/open";
+    let trace_closed = "branch:park-kyungchan/academy-platform#feat/closed";
+    f.put(
+        "run",
+        "run-open-1",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-18T09:00:00Z",
+            "record": rec_open, "session": "s-open-nointent", "trace_id": trace_open
+        }),
+    );
+    f.put(
+        "run",
+        "run-closed-1",
+        json!({
+            "role": "fixer", "runtime": "claude", "model": OPUS,
+            "status": "closed", "state": "ok",
+            "started_at": "2026-11-18T09:05:00Z", "ended_at": "2026-11-18T09:20:00Z",
+            "record": rec_closed, "session": "s-closed-nointent", "trace_id": trace_closed
+        }),
+    );
+    let rec_nostage = "/var/lib/agent-platform/missing/s3.run.json";
+    f.put(
+        "run",
+        "run-open-nostage",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-18T09:10:00Z",
+            "record": rec_nostage, "session": "s-open-nostage",
+            "trace_id": "branch:park-kyungchan/lifecycle-platform#feat/nostage"
+        }),
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-open-nointent/projects/-scratch-work/s-open-nointent.jsonl",
+        &[msg(
+            "s-open-nointent",
+            "2026-11-18T09:01:00Z",
+            &work,
+            "m-open",
+        )],
+        "2026-11-18T09:01:01Z",
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-closed-nointent/projects/-scratch-work/s-closed-nointent.jsonl",
+        &[msg(
+            "s-closed-nointent",
+            "2026-11-18T09:06:00Z",
+            &work,
+            "m-closed",
+        )],
+        "2026-11-18T09:06:01Z",
+    );
+    bed.file(
+        "accounts/claude-b/homes/s-open-nostage/projects/-scratch-work/s-open-nostage.jsonl",
+        &[msg(
+            "s-open-nostage",
+            "2026-11-18T09:11:00Z",
+            &work,
+            "m-nostage",
+        )],
+        "2026-11-18T09:11:01Z",
+    );
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["runs"]["recorded"], 0, "{line}");
+    assert_eq!(line["runs"]["measured"], 3, "{line}");
+    let record_sessions: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, body)| body["action_type"] == "record_session")
+        .collect();
+    assert!(record_sessions.is_empty(), "{record_sessions:?}");
+    let open = f.run_of("record", &rec_open);
+    assert_eq!(open["trace_id"], trace_open);
+    assert_eq!(open["status"], "running");
+    assert_eq!(days(&open), [("2026-11-18".to_owned(), 1)]);
+    let closed = f.run_of("record", &rec_closed);
+    assert_eq!(closed["trace_id"], trace_closed);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(days(&closed), [("2026-11-18".to_owned(), 1)]);
+    let nostage = f.run_of("record", rec_nostage);
+    assert_eq!(nostage["status"], "running");
+    assert_eq!(days(&nostage), [("2026-11-18".to_owned(), 1)]);
+}
+
+// Dead records and orphan run objects (`specs/ap/run.md` R25, `specs/ap/measure.md` R8).
+// Separate from `Fake` so other tests stay strict on `systemctl` and `close_run`.
+struct DeadFake {
+    inner: Fake,
+    ids: [Option<String>; 3], // boot_id, machine_id, pid_ns
+    procs: BTreeMap<u64, Result<Option<(char, u64)>, std::io::ErrorKind>>,
+    units: BTreeMap<String, Option<String>>,
+    pauses: Vec<Duration>,
+    on_pause: Option<Box<dyn FnMut()>>,
+    closes: Vec<Value>,
+    refuse: bool,
+}
+impl DeadFake {
+    fn new(dir: &Scratch) -> Self {
+        let ids = [Some("b1".into()), Some("m1".into()), Some("p1".into())];
+        Self {
+            inner: Fake::new(dir),
+            ids,
+            procs: BTreeMap::new(),
+            units: BTreeMap::new(),
+            pauses: vec![],
+            on_pause: None,
+            closes: vec![],
+            refuse: false,
+        }
+    }
+    fn run(&mut self, bed: &Bed) -> (Value, u8) {
+        measure::run(self, &bed.args("2026-11-18")).unwrap()
+    }
+}
+impl System for DeadFake {
+    fn call(&mut self, prog: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        if prog == "systemctl" {
+            return match self.units.get(&args[1]).expect("unexpected systemctl") {
+                Some(st) => Ok(Reply {
+                    success: true,
+                    exit: None,
+                    stdout: st.as_bytes().into(),
+                    bytes: vec![],
+                }),
+                None => Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "systemctl".into(),
+                    detail: Value::Null,
+                }),
+            };
+        }
+        if prog == "ont" && args[0] == "action" && input["action_type"] == "close_run" {
+            assert_eq!(
+                (&input["agent"], &input["role"]),
+                (&json!("ap-run"), &json!("dispatch"))
+            );
+            let p = input["parameters"].clone();
+            self.closes.push(p.clone());
+            if self.refuse {
+                return reply(&json!({"status":"refused","code":"invalid_state"}));
+            }
+            let key = p["run"]["native_key"].as_str().unwrap().to_owned();
+            let obj = self.inner.objects.get_mut(&("run".into(), key)).unwrap();
+            obj["status"] = json!("closed");
+            for (k, v) in p.as_object().unwrap().iter().filter(|(k, _)| *k != "run") {
+                obj[k] = v.clone();
+            }
+            return self.inner.ok(json!({"outcome":"applied","edits":[]}));
+        }
+        self.inner.call(prog, args, input, ms)
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.inner.environment()
+    }
+    fn wall(&self) -> SystemTime {
+        self.inner.wall()
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.inner.policy_file()
+    }
+    fn boot_id(&self) -> Option<String> {
+        self.ids[0].clone()
+    }
+    fn machine_id(&self) -> Option<String> {
+        self.ids[1].clone()
+    }
+    fn pid_ns(&self) -> Option<String> {
+        self.ids[2].clone()
+    }
+    fn proc_stat(&self, pid: u64) -> std::io::Result<Option<(char, u64)>> {
+        match self.procs.get(&pid) {
+            Some(Ok(v)) => Ok(*v),
+            Some(Err(k)) => Err(std::io::Error::from(*k)),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    }
+    fn pause(&mut self, d: Duration) {
+        self.pauses.push(d);
+        if let Some(mut cb) = self.on_pause.take() {
+            cb();
+        }
+    }
+}
+fn drv(pid: u64, ticks: u64, b: &str, m: &str, ns: &str) -> Value {
+    json!({"pid":pid,"start_ticks":ticks,"boot_id":b,"machine_id":m,"pid_ns":ns})
+}
+fn set_age(p: &Path, wall: u64, age: u64) {
+    let t = UNIX_EPOCH + Duration::from_secs(wall - age);
+    std::fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+fn uid_s(n: u32) -> String {
+    format!("ap-run-00000000-0000-0000-0000-{n:012x}.scope")
+}
+fn wrec(bed: &Bed, n: &str, mut v: Value, age: u64, wall: u64) -> PathBuf {
+    let p = bed.dir.at(&format!("work/t/{n}.run.json"));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    v.as_object_mut()
+        .unwrap()
+        .entry("cwd")
+        .or_insert(json!(bed.dir.path("x")));
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    set_age(&p, wall, age);
+    p
+}
+fn rj(p: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+#[test]
+fn dead_records_table_of_gone_and_dead() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    let procs = [
+        (10, Ok(Some(('S', 100)))),
+        (11, Ok(Some(('S', 200)))),
+        (12, Ok(Some(('Z', 300)))),
+        (13, Ok(Some(('X', 400)))),
+        (14, Err(std::io::ErrorKind::PermissionDenied)),
+    ];
+    f.procs.extend(procs);
+    let d0 = drv(99, 1, "b1", "m1", "p1");
+    let mut ps = vec![];
+    // (name, driver, unit_state: Some(Some(s)) | Some(None=fail) | None=null, age, expect_killed)
+    let mut add = |n: &str, d: Option<Value>, u: Option<Option<&str>>, age: u64, ex: bool| {
+        let un = match u {
+            None => Value::Null,
+            Some(st) => {
+                let id = uid_s(ps.len() as u32 + 1);
+                f.units.insert(id.clone(), st.map(|s| format!("{s}\n")));
+                json!(id)
+            }
+        };
+        let st = if n == "ok" { "ok" } else { "running" };
+        let mut r = json!({"state":st,"unit":un,"start":"2026-11-19T10:00:00Z"});
+        if let Some(d) = d {
+            r["driver"] = d;
+        }
+        ps.push((n.to_owned(), wrec(&bed, n, r, age, wall), ex));
+    };
+    let inact = Some(Some("inactive"));
+    add(
+        "living",
+        Some(drv(10, 100, "b1", "m1", "p1")),
+        inact,
+        120,
+        false,
+    );
+    add(
+        "reused",
+        Some(drv(11, 100, "b1", "m1", "p1")),
+        inact,
+        120,
+        true,
+    );
+    add(
+        "boot",
+        Some(drv(10, 100, "b0", "m1", "p1")),
+        inact,
+        120,
+        true,
+    );
+    add("z", Some(drv(12, 300, "b1", "m1", "p1")), inact, 120, true);
+    add("x", Some(drv(13, 400, "b1", "m1", "p1")), inact, 120, true);
+    add(
+        "mach",
+        Some(drv(99, 1, "b0", "m2", "p1")),
+        inact,
+        90_000,
+        false,
+    );
+    add(
+        "ns",
+        Some(drv(99, 1, "b0", "m1", "p2")),
+        inact,
+        90_000,
+        false,
+    );
+    add(
+        "perr",
+        Some(drv(14, 1, "b1", "m1", "p1")),
+        inact,
+        120,
+        false,
+    );
+    for s in [
+        "active",
+        "activating",
+        "deactivating",
+        "reloading",
+        "refreshing",
+        "",
+    ] {
+        add(
+            &format!("u_{s}"),
+            Some(d0.clone()),
+            Some(Some(s)),
+            120,
+            false,
+        );
+    }
+    add("ufail", Some(d0.clone()), Some(None), 120, false);
+    add("unull", Some(d0.clone()), None, 120, true);
+    add("a59", Some(d0.clone()), None, 59, false);
+    add("a61", Some(d0.clone()), None, 61, true);
+    add("n23", None, inact, 23 * 3600, false);
+    add("n25", None, inact, 25 * 3600, true);
+    add("nnull", None, None, 25 * 3600, false);
+    add("ok", Some(d0.clone()), None, 120, false);
+    let s61 = bed.dir.at("work/t/a61.stream.jsonl");
+    std::fs::write(&s61, b"{}\n").unwrap();
+    set_age(&s61, wall, 30);
+    let (line, status) = f.run(&bed);
+    assert_eq!(
+        (status, f.pauses),
+        (0, vec![Duration::from_secs(10)]),
+        "{line}"
+    );
+    let closed = ps.iter().filter(|(_, _, ex)| *ex).count();
+    for (n, p, ex) in &ps {
+        let r = rj(p);
+        let want = if *ex {
+            "killed"
+        } else if n == "ok" {
+            "ok"
+        } else {
+            "running"
+        };
+        assert_eq!(r["state"], want, "{n}: {r}");
+        if *ex {
+            assert_eq!(r["cause"], json!({"code":"driver_gone","at":"ours"}), "{n}");
+            assert_eq!(
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "{n}"
+            );
+        }
+    }
+    assert_eq!(
+        rj(&bed.dir.at("work/t/a61.run.json"))["end"],
+        ap::watch::utc(wall - 30)
+    );
+    assert_eq!(line["records"], json!({"closed":closed,"left":21 - closed}));
+    for i in 0..3 {
+        let b2 = Bed::new();
+        let mut f2 = DeadFake::new(&b2.dir);
+        f2.ids[i] = None;
+        let p = wrec(
+            &b2,
+            "m",
+            json!({"state":"running","unit":null,"driver":d0}),
+            120,
+            f2.inner.wall,
+        );
+        assert_eq!(
+            (f2.run(&b2).1, rj(&p)["state"].as_str()),
+            (0, Some("running")),
+            "{i}"
+        );
+    }
+}
+
+#[test]
+fn dead_objects_table_and_cap() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    f.procs.insert(10, Ok(Some(('S', 100))));
+    let (gd, ld) = (drv(99, 1, "b1", "m1", "p1"), drv(10, 100, "b1", "m1", "p1"));
+    let put = |f: &mut DeadFake, k: &str, p: &Path| {
+        f.inner.put("run", k, json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":p.to_str().unwrap()}));
+    };
+    for (k, v) in [
+        (
+            "r-first",
+            json!({"state":"killed","run_object":{"key":"r-first"},"driver":gd,"session":"s1","start":"2026-11-19T10:00:00Z","end":"2026-11-19T10:01:00Z"}),
+        ),
+        (
+            "r-null",
+            json!({"state":"killed","run_object":{"key":null},"driver":gd}),
+        ),
+        (
+            "r-other",
+            json!({"state":"killed","run_object":{"key":"else"},"driver":gd}),
+        ),
+        (
+            "r-ok",
+            json!({"state":"ok","run_object":{"key":"r-ok","close":"process_failed"},"driver":gd}),
+        ),
+        (
+            "r-live",
+            json!({"state":"ok","run_object":{"key":"r-live"},"driver":ld}),
+        ),
+    ] {
+        put(&mut f, k, &wrec(&bed, k, v, 120, wall));
+    }
+    for (k, b, a) in [
+        ("r-e23", &b""[..], 23 * 3600),
+        ("r-e25", &b""[..], 25 * 3600),
+        ("r-bad", &b"[1]"[..], 25 * 3600),
+    ] {
+        let p = bed.dir.at(&format!("work/t/{k}.run.json"));
+        std::fs::write(&p, b).unwrap();
+        set_age(&p, wall, a);
+        put(&mut f, k, &p);
+    }
+    f.refuse = true;
+    let (l1, s1) = f.run(&bed);
+    assert_eq!((s1, &l1["failed"]["close_run"]), (3, &json!(5)), "{l1}");
+    f.refuse = false;
+    f.closes.clear();
+    let (l2, s2) = f.run(&bed);
+    assert_eq!((s2, f.closes.len()), (0, 5), "{l2}");
+    for (k, pr, ex) in [
+        ("r-first", "state", "killed"),
+        ("r-null", "status", "closed"),
+        ("r-other", "status", "running"),
+        ("r-ok", "state", "ok"),
+        ("r-live", "status", "running"),
+        ("r-e23", "status", "running"),
+        ("r-e25", "state", "failed"),
+        ("r-bad", "state", "failed"),
+    ] {
+        assert_eq!(f.inner.objects[&("run".into(), k.into())][pr], ex, "{k}");
+    }
+    f.closes.clear();
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 0));
+    let bc = Bed::new();
+    let mut fc = DeadFake::new(&bc.dir);
+    let cw = fc.inner.wall;
+    for i in 0..55 {
+        let k = format!("r-cap-{i:02}");
+        put(
+            &mut fc,
+            &k,
+            &wrec(
+                &bc,
+                &k,
+                json!({"state":"killed","run_object":{"key":k},"driver":gd}),
+                120,
+                cw,
+            ),
+        );
+    }
+    assert_eq!((fc.run(&bc).1, fc.closes.len()), (0, 50));
+}
+
+#[test]
+fn dead_records_pause_races_leave_ok_and_keep_patch() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let wall = f.inner.wall;
+    let d = drv(99, 1, "b1", "m1", "p1");
+    let base = json!({"state":"running","unit":null,"driver":d});
+    let (p_ok, p_pat) = (
+        wrec(&bed, "r_ok", base.clone(), 120, wall),
+        wrec(&bed, "r_pat", base, 120, wall),
+    );
+    let ok_b = serde_json::to_vec(&json!({"state":"ok","keep":1})).unwrap();
+    let pat_b = serde_json::to_vec(
+        &json!({"state":"running","unit":null,"driver":d,"patch":{"sha256":"a"}}),
+    )
+    .unwrap();
+    let (p1, p2, b1, b2) = (p_ok.clone(), p_pat.clone(), ok_b.clone(), pat_b.clone());
+    f.on_pause = Some(Box::new(move || {
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+    }));
+    let (line, st) = f.run(&bed);
+    assert_eq!((st, &line["records"]), (0, &json!({"closed":0,"left":2})));
+    assert_eq!(
+        (
+            std::fs::read(&p_ok).unwrap(),
+            std::fs::read(&p_pat).unwrap()
+        ),
+        (ok_b, pat_b)
+    );
+}
+
+#[test]
+fn dead_pc_record_closes_at_once_leaving_patch_and_debt() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let u = uid_s(77);
+    f.units.insert(u.clone(), Some("inactive\n".into()));
+    let rp = wrec(
+        &bed,
+        "pc",
+        json!({"host":"pc","state":"running","unit":u,"patch":null,"driver":drv(99,1,"b1","m1","p1")}),
+        120,
+        f.inner.wall,
+    );
+    let (pp, dp) = (
+        bed.dir.at("work/t/pc.patch"),
+        bed.dir.at("pc-patches/n1.json"),
+    );
+    std::fs::create_dir_all(dp.parent().unwrap()).unwrap();
+    let (pb, db) = (b"diff --git a/x b/x\n", format!("{{\"unit\":\"{u}\"}}"));
+    std::fs::write(&pp, pb).unwrap();
+    std::fs::write(&dp, &db).unwrap();
+    let (line, st) = f.run(&bed);
+    assert_eq!((st, &line["records"]), (0, &json!({"closed":1,"left":0})));
+    let r = rj(&rp);
+    assert_eq!(
+        (&r["state"], &r["cause"]),
+        (&json!("killed"), &json!({"code":"driver_gone","at":"ours"}))
+    );
+    assert_eq!(
+        (
+            std::fs::read(&pp).unwrap().as_slice(),
+            std::fs::read_to_string(&dp).unwrap()
+        ),
+        (pb.as_slice(), db)
+    );
+}
+
+#[test]
+fn dead_driverless_refused_close_retries_next_pass() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let u = uid_s(88);
+    f.units.insert(u.clone(), Some("inactive\n".into()));
+    let p = wrec(
+        &bed,
+        "dless",
+        json!({"state":"running","unit":u,"run_object":{"key":"r-dless"}}),
+        25 * 3600,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-dless", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-18T10:00:00Z","record":p.to_str().unwrap()}));
+    f.refuse = true;
+    let (l1, s1) = f.run(&bed);
+    assert_eq!(
+        (s1, &l1["records"]["closed"], &l1["failed"]["close_run"]),
+        (3, &json!(1), &json!(1))
+    );
+    assert_eq!(rj(&p)["cause"]["code"], "driver_gone");
+    f.refuse = false;
+    f.closes.clear();
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 1));
+    let obj = &f.inner.objects[&("run".into(), "r-dless".into())];
+    assert_eq!(
+        (&obj["status"], &obj["state"]),
+        (&json!("closed"), &json!("killed"))
+    );
+}
+
+#[test]
+fn dead_request_search_failure_precedes_closes() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    agy_policy(&bed, &mut f.inner);
+    f.inner
+        .fail
+        .push(("request", false, ap::store::BULK_PAGE, "boom"));
+    let d = drv(99, 1, "b1", "m1", "p1");
+    let rp = wrec(
+        &bed,
+        "rec",
+        json!({"state":"running","unit":null,"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    let op = wrec(
+        &bed,
+        "obj",
+        json!({"state":"killed","run_object":{"key":"r-obj"},"driver":d}),
+        120,
+        f.inner.wall,
+    );
+    f.inner.put("run", "r-obj", json!({"role":"implementer","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":op.to_str().unwrap()}));
+    assert!(measure::run(&mut f, &bed.args("2026-11-18")).is_err());
+    assert_eq!(
+        (rj(&rp)["state"].as_str(), f.closes.len()),
+        (Some("running"), 0)
+    );
+}
+
+#[test]
+fn dead_objects_skip_academy_unless_included() {
+    let bed = Bed::new();
+    let mut f = DeadFake::new(&bed.dir);
+    let d = drv(99, 1, "b1", "m1", "p1");
+    for (k, sub) in [("r-edu", "edu-math/a"), ("r-acad", "academy-ops/b")] {
+        let p = wrec(
+            &bed,
+            sub,
+            json!({"state":"killed","run_object":{"key":k},"driver":d}),
+            120,
+            f.inner.wall,
+        );
+        f.inner.put("run", k, json!({"role":"lesson","runtime":"claude","model":OPUS,"status":"running","started_at":"2026-11-19T10:00:00Z","record":p.to_str().unwrap()}));
+    }
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 0));
+    f.inner
+        .env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    assert_eq!((f.run(&bed).1, f.closes.len()), (0, 2));
 }

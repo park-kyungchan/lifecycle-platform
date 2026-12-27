@@ -2199,6 +2199,12 @@ fn document_blocks_share_the_candidate_bound() {
         (code, answer["code"].as_str()),
         (2, Some("result_too_large"))
     );
+    assert!(
+        answer["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("10,000")),
+        "{answer}"
+    );
     assert!(answer.get("markdown").is_none(), "{answer}");
 }
 

@@ -24,15 +24,13 @@ use std::{
 
 /// The PC's side, run as `bash -c` (R6 to R12).
 const PC_SCRIPT: &str = include_str!("check/pc.sh");
-/// The PC's CPUs, its one-minute load, the `MemAvailable` of its Linux in kB, Windows'
-/// `FreePhysicalMemory` in kB as PowerShell answers it (its whitespace made spaces; empty when the
-/// call fails); on the second line the first line of the account's `ont --version` (R19), run once
-/// in the login environment (the PC user's `~/.profile`, read in a subshell of its own as the PC's
-/// script reads it), outside any sandbox, bounded, its input empty and its errors discarded; and the
-/// HEAD of the worktree's repository there, if any (R4): the file read as text, no git run on what a
-/// command might have left. One bounded PowerShell call, which only reads; its text holds no `"`,
-/// since interop rebuilds a Windows command line from the arguments.
-const PROBE: &str = r#"w=$(timeout 10 /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' </dev/null 2>/dev/null) || w=; e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; cb=${CARGO_HOME:-$HOME/.cargo}/bin; [ -d "$cb" ] && case ":${PATH:-}:" in ":$cb:"*) ;; *) PATH="$cb${PATH:+:$PATH}"; export PATH ;; esac; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${w//[[:space:]]/ }" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
+/// The PC's CPUs, its one-minute load, and the `MemAvailable` of its Linux in kB; on the second
+/// line the first line of the account's `ont --version` (R19), run once in the login environment
+/// (the PC user's `~/.profile`, read in a subshell of its own as the PC's script reads it), outside
+/// any sandbox, bounded, its input empty and its errors discarded; and the HEAD of the worktree's
+/// repository there, if any (R4): the file read as text, no git run on what a command might have
+/// left.
+const PROBE: &str = r#"e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; cb=${CARGO_HOME:-$HOME/.cargo}/bin; [ -d "$cb" ] && case ":${PATH:-}:" in ":$cb:"*) ;; *) PATH="$cb${PATH:+:$PATH}"; export PATH ;; esac; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
 /// The only variables of this process that a `tailscale` child gets (R7): not `LANG` or `LC_*`, which
 /// the ssh client's default `SendEnv` would send to the PC, nor an agent socket.
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
@@ -46,6 +44,14 @@ const DEFAULT_LOCK: &str = "/var/lib/agent-platform/build.lock";
 const DEFAULT_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
 /// Monthly VM-hour state file for `hosts.cloud` (R4).
 const DEFAULT_CLOUD_USAGE_FILE: &str = "/var/lib/agent-platform/cloud-usage.json";
+/// Windows free physical memory reading written by `scripts/ap-pc-memory` (R4).
+const DEFAULT_PC_WINDOWS_MEMORY_FILE: &str = "/var/lib/agent-platform/pc-memory/windows.json";
+/// Bounds of `hosts.pc.windows.min_free_mb` (R16).
+const MIN_WINDOWS_FREE_MB: u64 = 256;
+const MAX_WINDOWS_FREE_MB: u64 = 16_384;
+/// Freshness window of `windows.json` (R4): at most 300 s old and not more than 60 s in the future.
+const WINDOWS_MAX_AGE_SECS: f64 = 300.0;
+const WINDOWS_MAX_FUTURE_SECS: f64 = 60.0;
 /// `hosts.pc.min_available_mb` and `hosts.cloud.min_available_mb` when omitted (R16).
 const DEFAULT_MIN_AVAILABLE_MB: u64 = 2_048;
 /// `hosts.pc.review_min_available_mb` when omitted (`specs/ap/check.md` R16, `specs/ap/run.md` R77).
@@ -282,6 +288,14 @@ pub struct Pc {
     /// The stage account of `hosts.pc.stages` (R16): where a look of `ap run` runs; `ap check`
     /// reads it and ignores it.
     pub stages: Option<Stages>,
+    /// The Windows free memory reader configuration (`hosts.pc.windows`, R16).
+    pub windows: Option<Windows>,
+}
+/// The Windows memory target file path and floor (`hosts.pc.windows`, R16).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Windows {
+    pub target: String,
+    pub min_free_mb: u64,
 }
 /// The stage account of the PC: its login for `tailscale ssh` and its work directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -334,6 +348,7 @@ impl Cloud {
             slot_wait_seconds: DEFAULT_PC_SLOT_WAIT_SECONDS,
             max_authors: None,
             stages: None,
+            windows: None,
         }
     }
 }
@@ -446,6 +461,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         "min_available_mb",
                         "review_min_available_mb",
                         "stages",
+                        "windows",
                         "max_slots",
                         "cargo_jobs",
                         "max_authors",
@@ -459,7 +475,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, max_slots, cargo_jobs, max_authors, slot_wait_seconds, availability_class and staleness_slo_hours besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, windows, max_slots, cargo_jobs, max_authors, slot_wait_seconds, availability_class and staleness_slo_hours besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -558,6 +574,41 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             })
         }
     };
+    let windows = match m.get("windows") {
+        None => None,
+        Some(v) => {
+            let w = v
+                .as_object()
+                .filter(|w| {
+                    w.len() == 2 && w.contains_key("target") && w.contains_key("min_free_mb")
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.pc.windows",
+                        "is not an object with exactly target and min_free_mb",
+                    )
+                })?;
+            let target = w["target"].as_str().filter(|s| work_ok(s)).ok_or_else(|| {
+                invalid(
+                    "hosts.pc.windows.target",
+                    "is not an absolute path of letters, digits and ._-/",
+                )
+            })?;
+            let min_free_mb = w["min_free_mb"]
+                .as_u64()
+                .filter(|n| (MIN_WINDOWS_FREE_MB..=MAX_WINDOWS_FREE_MB).contains(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.pc.windows.min_free_mb",
+                        "is not a whole number from 256 to 16384",
+                    )
+                })?;
+            Some(Windows {
+                target: target.to_owned(),
+                min_free_mb,
+            })
+        }
+    };
     let _ = parse_availability(m, "hosts.pc", AvailabilityClass::Intermittent)?;
     let pc = Pc {
         ssh: ssh.to_owned(),
@@ -570,6 +621,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         cargo_jobs,
         slot_wait_seconds,
         stages,
+        windows,
     };
     let cloud = match obj.get("cloud") {
         None => None,
@@ -712,6 +764,8 @@ pub struct Call {
     pub no_wait: bool,
     /// `--here`: run on this host at once, without asking a worker (R1).
     pub here: bool,
+    /// `--cloud-only` or `AP_CHECK_CLOUD_ONLY=1`: skip the PC and ask `hosts.cloud` alone (R52).
+    pub cloud_only: bool,
 }
 /// Scope label stored in `checks.jsonl` and read by `--verify-ready`.
 pub(crate) fn command_scope(command: &[String]) -> &'static str {
@@ -771,10 +825,27 @@ fn say_not_run(reason: &str, under_door: bool) {
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
 }
-/// `<dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]` (R1).
+/// Parses `AP_CHECK_CLOUD_ONLY` (R52): unset or empty is false, `"1"` is true, any other value is
+/// refused `invalid_input` on field `cloud_only`.
+pub(crate) fn cloud_only_env(raw: Option<&OsStr>) -> Result<bool, Failure> {
+    match raw {
+        None => Ok(false),
+        Some(v) if v.is_empty() => Ok(false),
+        Some(v) if v == OsStr::new("1") => Ok(true),
+        Some(_) => Err(invalid_input("cloud_only")),
+    }
+}
+/// `[--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [--cloud-only] [-- <command> [<arg>...]]` (R1, R52).
 pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
     let usage = || fail("usage", "args", Value::Null);
-    let (first, mut rest) = argv.split_first().ok_or_else(usage)?;
+    let env_cloud_only = cloud_only_env(std::env::var_os("AP_CHECK_CLOUD_ONLY").as_deref())?;
+    let mut rest = argv;
+    let mut cloud_only_flag = false;
+    if rest.first().is_some_and(|a| a == "--cloud-only") {
+        cloud_only_flag = true;
+        rest = &rest[1..];
+    }
+    let (first, mut rest) = rest.split_first().ok_or_else(usage)?;
     if first.as_bytes().starts_with(b"-") {
         return Err(usage());
     }
@@ -819,9 +890,19 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             }
             here = true;
             rest = &rest[1..];
+        } else if opt == "--cloud-only" {
+            if cloud_only_flag {
+                return Err(usage());
+            }
+            cloud_only_flag = true;
+            rest = &rest[1..];
         } else {
             break;
         }
+    }
+    let cloud_only = cloud_only_flag || env_cloud_only;
+    if cloud_only && here {
+        return Err(invalid_input("cloud_only"));
     }
     let command = match rest {
         [] => vec!["./check".to_owned()],
@@ -850,6 +931,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         reason,
         no_wait,
         here,
+        cloud_only,
     })
 }
 
@@ -998,6 +1080,42 @@ fn stage_view() -> bool {
         Some("implementer" | "fixer" | "verifier")
     )
 }
+/// Returns whether `--cloud-only` appears among `argv`'s options before `--` (R52), skipping
+/// option values of `--timeout` and `--reason`.
+fn cloud_only_flag_in(argv: &[OsString]) -> bool {
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
+        if a == "--timeout" || a == "--reason" {
+            let _ = it.next();
+            continue;
+        }
+        if a == "--cloud-only" {
+            return true;
+        }
+    }
+    false
+}
+fn check_cloud_configured(configured: Option<&Hosts>) -> Result<(), Failure> {
+    if configured.and_then(|h| h.cloud.as_ref()).is_none() {
+        return Err(fail(
+            "invalid_input",
+            "cloud_only",
+            json!("no cloud host configured"),
+        ));
+    }
+    Ok(())
+}
+/// Checks that the policy file at `policy` configures `hosts.cloud` (R52).
+pub(crate) fn require_cloud_host(policy: Option<PathBuf>) -> Result<(), Failure> {
+    let configured = match policy::policy(&PolicyAt(policy))? {
+        Some(v) => all_hosts(&v)?,
+        None => None,
+    };
+    check_cloud_configured(configured.as_ref())
+}
 /// Every refusal comes before any effect (R1 to R3, R39): the arguments, a stage view's whole
 /// suite, the worktree, the policy.
 pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option<Hosts>), Failure> {
@@ -1010,6 +1128,9 @@ pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option
         Some(v) => all_hosts(&v)?,
         None => None,
     };
+    if call.cloud_only && std::env::var_os("AP_DOOR").is_none_or(|v| v.is_empty()) {
+        check_cloud_configured(configured.as_ref())?;
+    }
     Ok((call, tree, configured))
 }
 /// The policy file at a path the door read of its port, as a port that knows only that path.
@@ -1041,6 +1162,59 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
+/// Kills `root`'s process group and any further group led by a living descendant found through
+/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
+/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+fn kill_tree(ctx: &Ctx, root: u32) {
+    let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+    if root == 0 || root == own {
+        return;
+    }
+    let (mut tree, mut killed_root) = (BTreeSet::from([root]), false);
+    for _ in 0..8 {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            if !killed_root {
+                ctx.kill_group(root);
+            }
+            break;
+        };
+        let procs: Vec<(u32, u32, u32)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let s = e.file_name().into_string().ok()?;
+                let pid = s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse().ok())??;
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
+            })
+            .collect();
+        let mut found_new = false;
+        while procs.iter().fold(false, |a, &(p, pp, _)| {
+            a | (tree.contains(&pp) && tree.insert(p))
+        }) {
+            found_new = true;
+        }
+        if killed_root && !found_new {
+            break;
+        }
+        let groups: BTreeSet<u32> = procs
+            .iter()
+            .filter(|&&(pid, _, g)| {
+                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
+            })
+            .map(|&(_, _, g)| g)
+            .collect();
+        ctx.kill_group(root);
+        killed_root = true;
+        for pgid in groups {
+            ctx.kill_group(pgid);
+        }
+    }
+}
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
 fn wait_until(ctx: &Ctx, child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     wait_unless(ctx, child, deadline, &|| false)
@@ -1066,7 +1240,7 @@ fn wait_unless(
             Ok(Some(status)) => break Some(status),
             Ok(None) if goes_on() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                ctx.kill_group(child.id());
+                kill_tree(ctx, child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -1078,26 +1252,89 @@ fn wait_unless(
 }
 
 /// What the probe of R4 read on the PC: its CPUs, its one-minute load (as the PC wrote it), the
-/// `MemAvailable` of its Linux and Windows' free physical memory, both in MB rounded down.
+/// `MemAvailable` of its Linux, and (populated in `place_pc` from `windows.json` when configured)
+/// Windows' free physical memory, both in MB rounded down.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     pub cpus: u64,
     pub load: String,
     pub wsl_mb: u64,
     pub windows_mb: Option<u64>,
+    pub windows_unknown: Option<&'static str>,
 }
 impl Probe {
-    /// The PC's available memory: the smaller of the two, or the Linux reading alone.
+    /// The PC's Linux available memory (`MemAvailable` in MB rounded down).
     pub fn available_mb(&self) -> u64 {
-        self.windows_mb.map_or(self.wsl_mb, |w| w.min(self.wsl_mb))
+        self.wsl_mb
     }
     fn load_value(&self) -> f64 {
         self.load.parse().unwrap_or(f64::MAX)
     }
 }
-/// The probe's first line, `<cpus> <load> <MemAvailable kB> <Windows' answer>`: None when the CPUs,
-/// the load or the Linux memory cannot be parsed; Windows' answer, trimmed of whitespace, is None
-/// unless it is then a whole number of kB.
+/// A fresh reading from `windows.json` (`scripts/ap-pc-memory`, R4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowsMemory {
+    pub(crate) at_secs: f64,
+    pub(crate) free_mb: u64,
+}
+/// Outcome of reading `windows.json` (`scripts/ap-pc-memory`, R4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WindowsMemoryRead {
+    Fresh(WindowsMemory),
+    Unknown(&'static str),
+}
+/// The warning line printed once when `hosts.pc.windows` is configured, the PC answered the
+/// probe, and Windows free memory is unknown (R4).
+pub(crate) fn windows_unknown_line(why: &str) -> String {
+    format!("check: the free memory of Windows is unknown ({why}); its floor was not applied")
+}
+/// Reads and validates the Windows free memory file when fresh (`at` at most 300 s old and not
+/// more than 60 s in the future). Returns `Unknown("absent" | "stale" | "null")` otherwise.
+pub(crate) fn read_windows_memory_status(
+    env: &[(String, String)],
+    wall: SystemTime,
+) -> WindowsMemoryRead {
+    let path = env_val(env, "AP_PC_MEMORY_FILE").unwrap_or(DEFAULT_PC_WINDOWS_MEMORY_FILE);
+    let Ok(meta) = fs::metadata(path) else {
+        return WindowsMemoryRead::Unknown("absent");
+    };
+    if !meta.is_file() {
+        return WindowsMemoryRead::Unknown("absent");
+    }
+    if meta.len() > 4096 {
+        return WindowsMemoryRead::Unknown("null");
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return WindowsMemoryRead::Unknown("absent");
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Some(obj) = v.as_object() else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Some(at_secs) = obj
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_utc_secs)
+    else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Ok(now_dur) = wall.duration_since(UNIX_EPOCH) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let age = now_dur.as_secs_f64() - at_secs;
+    if !(-WINDOWS_MAX_FUTURE_SECS..=WINDOWS_MAX_AGE_SECS).contains(&age) {
+        return WindowsMemoryRead::Unknown("stale");
+    }
+    let Some(free_mb) = obj.get("free_mb").and_then(Value::as_u64) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    WindowsMemoryRead::Fresh(WindowsMemory { at_secs, free_mb })
+}
+/// The probe's first line, `<cpus> <load> <MemAvailable kB>`: None when the CPUs, the load or the
+/// Linux memory cannot be parsed; any optional trailing field is ignored (`windows_mb` is read
+/// separately from `windows.json` in `place_pc`).
 pub fn probe_line(line: &str) -> Option<Probe> {
     let mut f = line.splitn(4, ' ');
     let cpus = f.next()?.parse::<u64>().ok().filter(|c| *c >= 1)?;
@@ -1109,16 +1346,12 @@ pub fn probe_line(line: &str) -> Option<Probe> {
         .filter(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))?
         .parse::<u64>()
         .ok()?;
-    let windows_kb = f.next().map(str::trim).and_then(|w| {
-        (!w.is_empty() && w.bytes().all(|c| c.is_ascii_digit()))
-            .then(|| w.parse::<u64>().ok())
-            .flatten()
-    });
     Some(Probe {
         cpus,
         load: load.to_owned(),
         wsl_mb: wsl_kb / 1024,
-        windows_mb: windows_kb.map(|k| k / 1024),
+        windows_mb: None,
+        windows_unknown: None,
     })
 }
 /// One reading of the PC as the store's host object holds it (`specs/ap/run.md` R76): the probe's
@@ -1575,14 +1808,35 @@ pub fn place_hosts_noted(
     p: &Placement<'_>,
     note: &mut dyn FnMut(&str),
 ) -> Place {
+    place_hosts_detailed(s, hosts, p, note).0
+}
+
+/// Same as `place_hosts_noted`, also returning the cloud host's own refusal reason when the PC
+/// was asked first and the cloud second (R52).
+fn place_hosts_detailed(
+    s: &mut impl System,
+    hosts: &Hosts,
+    p: &Placement<'_>,
+    note: &mut dyn FnMut(&str),
+) -> (Place, Option<&'static str>) {
     let begun = s.now();
     let bound = Duration::from_secs(hosts.pc.slot_wait_seconds)
         .min(p.deadline.saturating_duration_since(begun) / 2);
     let mut said = false;
+    let mut win_unknown_said = false;
     loop {
         let (place, may_change) = place_pc(s, hosts, p, note);
+        if !win_unknown_said
+            && let Some(why) = match &place {
+                Place::Pc { probe, .. } | Place::Here(_, Some(probe)) => probe.windows_unknown,
+                Place::Cloud { .. } | Place::Here(_, None) => None,
+            }
+        {
+            note(&windows_unknown_line(why));
+            win_unknown_said = true;
+        }
         let Place::Here(reason, probe) = place else {
-            return place;
+            return (place, None);
         };
         let left = (begun + bound).saturating_duration_since(s.now());
         if may_change && !left.is_zero() {
@@ -1596,32 +1850,69 @@ pub fn place_hosts_noted(
             s.pause(LOOK_AGAIN.min(left));
             continue;
         }
-        return place_after_pc(s, hosts, p, (reason, probe), note);
+        return place_after_pc_detailed(s, hosts, p, (reason, probe), note);
     }
+}
+
+/// Placement on `hosts.cloud` alone (`--cloud-only` or `AP_CHECK_CLOUD_ONLY=1`, R52): skips the
+/// PC's hold check, ping, probe and wait, and keeps the cloud host's own reason.
+fn place_cloud_only_noted(
+    s: &mut impl System,
+    cloud: &Cloud,
+    p: &Placement<'_>,
+    note: &mut dyn FnMut(&str),
+) -> Place {
+    let env = s.environment();
+    place_cloud(s, &env, cloud, p, "cloud_only", note).0
 }
 
 /// The cloud host for a call the PC did not take, for the reason and with the readings given (R4).
 /// When the cloud host does not take it either, a PC that answered stays the reason of the row, with its
-/// readings, and the cloud host's own reason is said.
-fn place_after_pc(
+/// readings, and the cloud host's own reason is said (and returned as the second tuple element for
+/// `cloud_reason`, R52).
+fn place_after_pc_detailed(
     s: &mut impl System,
     hosts: &Hosts,
     p: &Placement<'_>,
     (pc_reason, probe): (&'static str, Option<Probe>),
     note: &mut dyn FnMut(&str),
-) -> Place {
+) -> (Place, Option<&'static str>) {
     let Some(cloud) = &hosts.cloud else {
-        return Place::Here(pc_reason, probe);
+        return (Place::Here(pc_reason, probe), None);
     };
+    let pc_windows_unknown = probe.as_ref().and_then(|pr| pr.windows_unknown);
     let env = s.environment();
     match place_cloud(s, &env, cloud, p, pc_reason, note) {
-        Place::Here(why, _) if pc_reason != "pc_unreachable" => {
-            if why != pc_reason {
+        (Place::Here(why, _), explicit) if pc_reason != "pc_unreachable" => {
+            let cloud_reason = explicit.or_else(|| (why != pc_reason).then_some(why));
+            if explicit.is_none() && cloud_reason.is_some() {
                 note(&format!("check: cloud not used ({why})"));
             }
-            Place::Here(pc_reason, probe)
+            (Place::Here(pc_reason, probe), cloud_reason)
         }
-        place => place,
+        (Place::Here(why, cloud_probe), explicit) => {
+            let cloud_reason = explicit.or_else(|| (why != pc_reason).then_some(why));
+            (Place::Here(why, cloud_probe), cloud_reason)
+        }
+        (
+            Place::Cloud {
+                probe: mut cloud_probe,
+                head,
+                reason,
+            },
+            _,
+        ) => {
+            cloud_probe.windows_unknown = pc_windows_unknown;
+            (
+                Place::Cloud {
+                    probe: cloud_probe,
+                    head,
+                    reason,
+                },
+                None,
+            )
+        }
+        (place, _) => (place, None),
     }
 }
 
@@ -1716,6 +2007,18 @@ fn place_pc(
     let Some(mut answer) = probe_sys(s, &env, &hosts.pc, p.key, 30_000, p.scratch) else {
         return unreachable;
     };
+    if hosts.pc.windows.is_some() {
+        match read_windows_memory_status(&env, s.wall()) {
+            WindowsMemoryRead::Fresh(w) => {
+                answer.probe.windows_mb = Some(w.free_mb);
+                answer.probe.windows_unknown = None;
+            }
+            WindowsMemoryRead::Unknown(why) => {
+                answer.probe.windows_mb = None;
+                answer.probe.windows_unknown = Some(why);
+            }
+        }
+    }
     // The engine before the load and the memory (R19).
     if engine_differs(p.pin, answer.engine.as_deref()) {
         // Delivery pushes to a checks account alone (`specs/ap/deliver.md` R60).
@@ -1727,7 +2030,21 @@ fn place_pc(
         };
         let differs = Place::Here("pc_engine_differs", Some(answer.probe.clone()));
         match synced {
-            Ok(renewed) => answer = renewed,
+            Ok(renewed) => {
+                answer = renewed;
+                if hosts.pc.windows.is_some() {
+                    match read_windows_memory_status(&env, s.wall()) {
+                        WindowsMemoryRead::Fresh(w) => {
+                            answer.probe.windows_mb = Some(w.free_mb);
+                            answer.probe.windows_unknown = None;
+                        }
+                        WindowsMemoryRead::Unknown(why) => {
+                            answer.probe.windows_mb = None;
+                            answer.probe.windows_unknown = Some(why);
+                        }
+                    }
+                }
+            }
             Err(Unsynced::Busy) => return (differs, true),
             Err(Unsynced::Unreachable(_)) => return unreachable,
             Err(Unsynced::Refused(why)) => {
@@ -2436,12 +2753,12 @@ fn place_cloud<S: System>(
     p: &Placement<'_>,
     pc_reason: &'static str,
     note: &mut dyn FnMut(&str),
-) -> Place {
+) -> (Place, Option<&'static str>) {
     // Active holds on host `cloud` block cloud placement before any budget read or wake.
     if crate::store::host_active_holds(s, p.store_req["store"].as_str(), "cloud")
         .is_ok_and(|n| n > 0)
     {
-        return Place::Here("cloud_held", None);
+        return (Place::Here("cloud_held", None), None);
     }
     // Blocking budget constraint before calling gcloud (`plans-and-constraints.md:115-119`, R4):
     // if already-closed VM uptime spans in the current UTC month reach the cap, stop here.
@@ -2450,15 +2767,28 @@ fn place_cloud<S: System>(
     let cap_seconds = (cloud.monthly_hours as f64) * 3600.0;
     let pre = read_cloud_budget_closed(usage_path, &month);
     if pre.total_seconds() >= cap_seconds {
-        return finish_cloud_budget(
-            s,
-            p.store_req,
-            usage_path,
-            &month,
-            &pre,
-            cloud.monthly_hours,
+        return (
+            finish_cloud_budget(
+                s,
+                p.store_req,
+                usage_path,
+                &month,
+                &pre,
+                cloud.monthly_hours,
+            ),
+            None,
         );
     }
+    let cloud_only = pc_reason == "cloud_only";
+    let short_timeout_exit =
+        |note: &mut dyn FnMut(&str), why: &'static str, probe: Option<Probe>| {
+            if cloud_only {
+                (Place::Here(why, probe), None)
+            } else {
+                note("check: cloud not used (short_timeout)");
+                (Place::Here(pc_reason, None), Some(why))
+            }
+        };
     // Waking a stopped VM requires `wait_seconds + 150 + 600` s so probe, gated engine push and
     // re-probe (when store calls answer promptly) still leave >= 600 s for the run (R4). With less
     // time left, describe the instance once and use it only when it is already RUNNING.
@@ -2470,13 +2800,12 @@ fn place_cloud<S: System>(
     );
     let remaining = p.deadline.saturating_duration_since(s.now());
     if remaining.as_millis() == 0 {
-        note("check: cloud not used (short_timeout)");
-        return Place::Here(pc_reason, None);
+        return short_timeout_exit(note, "cloud_short_timeout", None);
     }
     let short_timeout = remaining < min_needed;
     // The floors of the GCP credit pools before any wake (R35): at or under one, the call stays here.
     if !short_timeout && let Some(reason) = budget_floor_hold(s, p.store_req) {
-        return Place::Here(reason, None);
+        return (Place::Here(reason, None), None);
     }
     let wake_start = s.now();
     let wait_end = if short_timeout {
@@ -2511,36 +2840,36 @@ fn place_cloud<S: System>(
         }
     };
     if rem_ms(s, 30_000) == 0 {
-        note("check: cloud not used (short_timeout)");
-        return Place::Here(pc_reason, None);
+        return short_timeout_exit(note, "cloud_short_timeout", None);
     }
     let Some(mut desc) = describe(s) else {
         if short_timeout {
-            note("check: cloud not used (short_timeout)");
-            return Place::Here(pc_reason, None);
+            return short_timeout_exit(note, "cloud_start_failed", None);
         }
-        return Place::Here("cloud_start_failed", None);
+        return (Place::Here("cloud_start_failed", None), None);
     };
     let snap = record_cloud_describe(usage_path, s.wall(), &desc);
     if snap.total_seconds() >= cap_seconds {
         let now_month = utc_month(s.wall());
-        return finish_cloud_budget(
-            s,
-            p.store_req,
-            usage_path,
-            &now_month,
-            &snap,
-            cloud.monthly_hours,
+        return (
+            finish_cloud_budget(
+                s,
+                p.store_req,
+                usage_path,
+                &now_month,
+                &snap,
+                cloud.monthly_hours,
+            ),
+            None,
         );
     }
     if short_timeout {
         if desc.status != "RUNNING" {
-            note("check: cloud not used (short_timeout)");
-            return Place::Here(pc_reason, None);
+            return short_timeout_exit(note, "cloud_short_timeout", None);
         }
         // Check credit pool floors before any use of the already-RUNNING instance (R4, R35).
         if let Some(reason) = budget_floor_hold(s, p.store_req) {
-            return Place::Here(reason, None);
+            return (Place::Here(reason, None), None);
         }
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
@@ -2554,31 +2883,34 @@ fn place_cloud<S: System>(
         note(&format!(
             "check: cloud engine sync refused (pre_wake: {limit_code})"
         ));
-        return Place::Here("cloud_engine_differs", None);
+        return (Place::Here("cloud_engine_differs", None), None);
     }
     while desc.status == "STOPPING" {
         let now = s.now();
         if now >= wait_end {
-            return Place::Here("cloud_start_failed", None);
+            return (Place::Here("cloud_start_failed", None), None);
         }
         let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(now));
         if step.is_zero() {
-            return Place::Here("cloud_start_failed", None);
+            return (Place::Here("cloud_start_failed", None), None);
         }
         s.pause(step);
         let Some(next) = describe(s) else {
-            return Place::Here("cloud_start_failed", None);
+            return (Place::Here("cloud_start_failed", None), None);
         };
         let snap = record_cloud_describe(usage_path, s.wall(), &next);
         if snap.total_seconds() >= cap_seconds {
             let now_month = utc_month(s.wall());
-            return finish_cloud_budget(
-                s,
-                p.store_req,
-                usage_path,
-                &now_month,
-                &snap,
-                cloud.monthly_hours,
+            return (
+                finish_cloud_budget(
+                    s,
+                    p.store_req,
+                    usage_path,
+                    &now_month,
+                    &snap,
+                    cloud.monthly_hours,
+                ),
+                None,
             );
         }
         desc = next;
@@ -2602,11 +2934,11 @@ fn place_cloud<S: System>(
         ]);
         let ms = rem_ms(s, 120_000);
         if ms == 0 {
-            return Place::Here("cloud_start_failed", None);
+            return (Place::Here("cloud_start_failed", None), None);
         }
         match s.call("gcloud", &start_args, &Value::Null, ms) {
             Ok(r) if r.success => {}
-            _ => return Place::Here("cloud_start_failed", None),
+            _ => return (Place::Here("cloud_start_failed", None), None),
         }
         // Re-describe right after start/resume so `open_start` is recorded immediately and no VM
         // run is lost if the wait falls back and the VM later idle-stops before another describe.
@@ -2614,13 +2946,16 @@ fn place_cloud<S: System>(
             let snap = record_cloud_describe(usage_path, s.wall(), &post);
             if snap.total_seconds() >= cap_seconds {
                 let now_month = utc_month(s.wall());
-                return finish_cloud_budget(
-                    s,
-                    p.store_req,
-                    usage_path,
-                    &now_month,
-                    &snap,
-                    cloud.monthly_hours,
+                return (
+                    finish_cloud_budget(
+                        s,
+                        p.store_req,
+                        usage_path,
+                        &now_month,
+                        &snap,
+                        cloud.monthly_hours,
+                    ),
+                    None,
                 );
             }
             if !matches!(
@@ -2636,7 +2971,7 @@ fn place_cloud<S: System>(
     loop {
         let now = s.now();
         if now >= wait_end {
-            return note_cloud_unreachable(note, wake_start, now, "ping");
+            return (note_cloud_unreachable(note, wake_start, now, "ping"), None);
         }
         let rem = wait_end.saturating_duration_since(now);
         let ping_ms = u64::try_from(rem.min(Duration::from_secs(12)).as_millis())
@@ -2646,15 +2981,24 @@ fn place_cloud<S: System>(
             break;
         }
         if short_timeout {
-            return note_cloud_unreachable(note, wake_start, s.now(), "ping");
+            return (
+                note_cloud_unreachable(note, wake_start, s.now(), "ping"),
+                None,
+            );
         }
         let after = s.now();
         if after >= wait_end {
-            return note_cloud_unreachable(note, wake_start, after, "ping");
+            return (
+                note_cloud_unreachable(note, wake_start, after, "ping"),
+                None,
+            );
         }
         let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(after));
         if step.is_zero() {
-            return note_cloud_unreachable(note, wake_start, after, "ping");
+            return (
+                note_cloud_unreachable(note, wake_start, after, "ping"),
+                None,
+            );
         }
         s.pause(step);
     }
@@ -2681,7 +3025,7 @@ fn place_cloud<S: System>(
             }
         } else {
             if now >= wait_end {
-                return note_cloud_unreachable(note, wake_start, now, "probe");
+                return (note_cloud_unreachable(note, wake_start, now, "probe"), None);
             }
             u64::try_from(
                 wait_end
@@ -2696,15 +3040,24 @@ fn place_cloud<S: System>(
             break a;
         }
         if short_timeout {
-            return note_cloud_unreachable(note, wake_start, s.now(), "probe");
+            return (
+                note_cloud_unreachable(note, wake_start, s.now(), "probe"),
+                None,
+            );
         }
         let after = s.now();
         if after >= wait_end {
-            return note_cloud_unreachable(note, wake_start, after, "probe");
+            return (
+                note_cloud_unreachable(note, wake_start, after, "probe"),
+                None,
+            );
         }
         let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(after));
         if step.is_zero() {
-            return note_cloud_unreachable(note, wake_start, after, "probe");
+            return (
+                note_cloud_unreachable(note, wake_start, after, "probe"),
+                None,
+            );
         }
         s.pause(step);
     };
@@ -2713,8 +3066,7 @@ fn place_cloud<S: System>(
     let mut said = false;
     while engine_differs(p.pin, ans.engine.as_deref()) {
         if short_timeout {
-            note("check: cloud not used (short_timeout)");
-            return Place::Here(pc_reason, None);
+            return short_timeout_exit(note, "cloud_engine_differs", Some(ans.probe));
         }
         let why = match sync_engine(s, env, p, "cloud", &cloud_pc, DEFAULT_CLOUD_ONT) {
             Ok(renewed) => {
@@ -2722,7 +3074,10 @@ fn place_cloud<S: System>(
                 break;
             }
             Err(Unsynced::Unreachable(stage)) => {
-                return note_cloud_unreachable(note, wake_start, s.now(), stage);
+                return (
+                    note_cloud_unreachable(note, wake_start, s.now(), stage),
+                    None,
+                );
             }
             Err(Unsynced::Busy) if !short_timeout && s.now() < wait_end => {
                 let left = wait_end.saturating_duration_since(s.now());
@@ -2743,9 +3098,9 @@ fn place_cloud<S: System>(
             Err(Unsynced::Refused(why)) => why,
         };
         note(&format!("check: cloud engine sync refused ({why})"));
-        return Place::Here("cloud_engine_differs", Some(ans.probe));
+        return (Place::Here("cloud_engine_differs", Some(ans.probe)), None);
     }
-    if ans.probe.load_value() >= cloud.busy_load * ans.probe.cpus as f64 {
+    let place = if ans.probe.load_value() >= cloud.busy_load * ans.probe.cpus as f64 {
         Place::Here("cloud_busy", Some(ans.probe))
     } else if ans.probe.available_mb() < cloud.min_available_mb {
         Place::Here("cloud_memory_low", Some(ans.probe))
@@ -2755,16 +3110,23 @@ fn place_cloud<S: System>(
             head: ans.head,
             reason: pc_reason,
         }
-    }
+    };
+    (place, None)
 }
-/// None when the PC takes the call: its available memory is at least `min_available_mb`.
-/// High instantaneous load routes into the PC slot queue instead of spilling here (R4, R9).
+/// None when the PC takes the call: its Linux available memory is at least `min_available_mb`,
+/// and when `hosts.pc.windows` is set and a fresh Windows reading is present, that reading is at
+/// least `min_free_mb`. High instantaneous load routes into the PC slot queue instead of spilling
+/// here (R4, R9).
 pub fn placement(pc: &Pc, probe: &Probe) -> Option<&'static str> {
     if probe.available_mb() < pc.min_available_mb {
-        Some("pc_memory_low")
-    } else {
-        None
+        return Some("pc_memory_low");
     }
+    if let (Some(win), Some(free)) = (&pc.windows, probe.windows_mb)
+        && free < win.min_free_mb
+    {
+        return Some("pc_memory_low");
+    }
+    None
 }
 
 /// What a command run on this host left (R5, R14, R15): `ap check`'s exit status, whether the command
@@ -3178,6 +3540,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
 
 const STAGE_LOCK: &str = "lock";
 const STAGE_SWEEP_AGE: Duration = Duration::from_secs(6 * 3600);
+const STAGE_UNLOCKED_SWEEP_AGE: Duration = Duration::from_secs(25 * 3600);
 const STAGE_SWEEP_LIMIT: usize = 50;
 
 /// Removes the staging directory of one call's payload, holding its `lock` descriptor while alive.
@@ -3206,7 +3569,7 @@ fn lock_stage(dir: &Path) -> std::io::Result<File> {
 }
 
 /// Creates a mode-0700 staging directory and holds an exclusive close-on-exec `flock` on its `lock` file (R51).
-fn create_locked_stage(dir: PathBuf) -> std::io::Result<Stage> {
+pub(crate) fn create_locked_stage(dir: PathBuf) -> std::io::Result<Stage> {
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     match lock_stage(&dir) {
         Ok(lock) => Ok(Stage(dir, Some(lock))),
@@ -3238,11 +3601,26 @@ fn is_pid_seq(s: &str) -> bool {
         && seq.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageKind {
+    Check,
+    Run,
+}
+
+fn stage_dir_kind(name: &OsStr) -> Option<StageKind> {
+    let s = name.to_str()?;
+    if let Some(rest) = s.strip_prefix("ap-check.") {
+        (is_lower_uuid(rest) || is_pid_seq(rest)).then_some(StageKind::Check)
+    } else if let Some(rest) = s.strip_prefix("ap-stage.") {
+        is_lower_uuid(rest).then_some(StageKind::Run)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 fn is_stage_dir_name(name: &OsStr) -> bool {
-    let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("ap-check.")) else {
-        return false;
-    };
-    is_lower_uuid(rest) || is_pid_seq(rest)
+    stage_dir_kind(name).is_some()
 }
 
 /// Checks whether `<path>/lock` is absent (`Some(None)`) or can be exclusively flocked without
@@ -3267,9 +3645,10 @@ fn try_lock_existing_stage(path: &Path) -> Option<Option<File>> {
     }
 }
 
-/// Removes left `ap-check.<uuid>` and `ap-check.<pid>.<n>` staging directories older than 6 hours,
-/// owned by the effective user, not links, and unlocked or without a `lock` file (R51).
-fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
+/// Removes left `ap-check.<uuid>`, `ap-check.<pid>.<n>`, and `ap-stage.<uuid>` staging
+/// directories older than 6 hours (25 hours for `ap-stage.<uuid>` without a `lock` file), owned by
+/// the effective user, not links, and unlocked or without a `lock` file (R51).
+pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(temp) else {
         return;
@@ -3284,9 +3663,9 @@ fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         let Ok(entry) = entry else {
             continue;
         };
-        if !is_stage_dir_name(&entry.file_name()) {
+        let Some(kind) = stage_dir_kind(&entry.file_name()) else {
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -3303,9 +3682,13 @@ fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         if age <= STAGE_SWEEP_AGE {
             continue;
         }
-        let Some(_lock) = try_lock_existing_stage(&path) else {
+        let Some(lock) = try_lock_existing_stage(&path) else {
             continue;
         };
+        if kind == StageKind::Run && lock.is_none() && age <= STAGE_UNLOCKED_SWEEP_AGE {
+            continue;
+        }
+        let _lock = lock;
         if fs::remove_dir_all(&path).is_ok() {
             swept += 1;
         }
@@ -3952,12 +4335,20 @@ fn place_and_run(
     p: &Placement<'_>,
     call: &Call,
     tree: &Tree,
-) -> (Place, Option<Result<OnPc, PcErr>>) {
+) -> (Place, Option<&'static str>, Option<Result<OnPc, PcErr>>) {
     let mut sys = CtxSystem { ctx };
     let mut note = |line: &str| ctx.say(line);
-    let placed = place_hosts_noted(&mut sys, hosts, p, &mut note);
+    let (placed, cloud_reason) = if call.cloud_only {
+        let p = match &hosts.cloud {
+            Some(cloud) => place_cloud_only_noted(&mut sys, cloud, p, &mut note),
+            None => Place::Here("cloud_unreachable", None),
+        };
+        (p, None)
+    } else {
+        place_hosts_detailed(&mut sys, hosts, p, &mut note)
+    };
     let Place::Pc { probe, head } = &placed else {
-        return (placed, None);
+        return (placed, cloud_reason, None);
     };
     ctx.say(&on_host_line("pc", probe));
     let head = head.as_deref();
@@ -3967,12 +4358,14 @@ fn place_and_run(
             PcErr::Lost => "pc_lost",
             _ => "pc_queue_timeout",
         };
-        let next = place_after_pc(&mut sys, hosts, p, (why, Some(probe.clone())), &mut note);
+        let (next, next_cloud_reason) =
+            place_after_pc_detailed(&mut sys, hosts, p, (why, Some(probe.clone())), &mut note);
         if matches!(next, Place::Cloud { .. }) {
-            return (next, None);
+            return (next, None, None);
         }
+        return (placed, next_cloud_reason, Some(ran));
     }
-    (placed, Some(ran))
+    (placed, cloud_reason, Some(ran))
 }
 /// What the PC's standard output named skipped (`specs/ap/check.md` R27): no `check: skipped ` line,
 /// the ids of the last such line, or a last such line that could not be read.
@@ -4083,6 +4476,7 @@ fn record(
     seconds: f64,
     host: &str,
     reason: Option<&str>,
+    cloud_reason: Option<&str>,
     tree: &Tree,
     call: &Call,
     exit: i32,
@@ -4110,11 +4504,15 @@ fn record(
         "pc_load": probe.map(Probe::load_value),
         "pc_wsl_available_mb": probe.map(|p| p.wsl_mb),
         "pc_windows_available_mb": probe.and_then(|p| p.windows_mb),
+        "pc_windows_unknown": probe.and_then(|p| p.windows_unknown),
         "pc_available_mb": probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": min_wsl_available_mb,
         "lock_wait_seconds": lock_wait,
         "failed_tests": failed,
     });
+    if let Some(cloud_reason) = cloud_reason {
+        line["cloud_reason"] = json!(cloud_reason);
+    }
     if let Some((run, head_reported)) = door {
         line["run"] = json!(run);
         line["head_reported"] = json!(head_reported);
@@ -4134,6 +4532,9 @@ pub(crate) struct Reported<'a> {
     pub end: SystemTime,
     pub seconds: f64,
     pub reason: &'a str,
+    /// The cloud host's own reason when the PC was asked first and neither host took the call
+    /// (`specs/ap/check.md` R52).
+    pub cloud_reason: Option<&'a str>,
     pub dir: &'a str,
     pub head: Option<String>,
     pub repository: Option<String>,
@@ -4172,6 +4573,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "pc_load": r.probe.map(Probe::load_value),
         "pc_wsl_available_mb": r.probe.map(|p| p.wsl_mb),
         "pc_windows_available_mb": r.probe.and_then(|p| p.windows_mb),
+        "pc_windows_unknown": r.probe.and_then(|p| p.windows_unknown),
         "pc_available_mb": r.probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": null,
         "lock_wait_seconds": r.lock_wait,
@@ -4180,6 +4582,9 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(cloud_reason) = r.cloud_reason {
+        line["cloud_reason"] = json!(cloud_reason);
+    }
     if let Some(tp) = ctx
         .var("TRACEPARENT")
         .and_then(|v| parse_valid_w3c_traceparent(&v))
@@ -4479,7 +4884,8 @@ pub(crate) struct Owed {
 /// stage's to run here, paths Git cannot list leave it not run (R50); met rows, after an exit 0 on the
 /// PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
-/// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
+/// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer,
+/// and the cloud host's own reason when the PC was asked first and neither host took the call (R52).
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -4488,17 +4894,17 @@ pub(crate) fn for_door(
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
     store: Option<&str>,
-) -> (Ended, Option<Probe>) {
+) -> (Ended, Option<Probe>, Option<&'static str>) {
     let tree = match worktree(ctx, &call.dir) {
         Ok(t) => t,
-        Err(f) => return (Ended::Here(f.code), None),
+        Err(f) => return (Ended::Here(f.code), None, None),
     };
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
         Ok(Some(h)) => h,
-        Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
-        Err(f) => return (Ended::Here(f.code), None),
+        Ok(None) => return (Ended::Here("no_pc_in_policy"), None, None),
+        Err(f) => return (Ended::Here(f.code), None, None),
     };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
     let owed = if whole(&call.command) {
@@ -4507,8 +4913,8 @@ pub(crate) fn for_door(
         Skips::No
     };
     match owed {
-        Skips::Here => return (Ended::Here("skip_rows_here"), None),
-        Skips::Unread => return (Ended::Here("skip_paths_unread"), None),
+        Skips::Here => return (Ended::Here("skip_rows_here"), None, None),
+        Skips::Unread => return (Ended::Here("skip_paths_unread"), None, None),
         Skips::No | Skips::Owed(..) => {}
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
@@ -4527,10 +4933,11 @@ pub(crate) fn for_door(
         deadline,
         scratch: &scratch,
     };
-    let (placed, ran) = place_and_run(ctx, &configured, &placement, call, &tree);
+    let (placed, cloud_reason, ran) = place_and_run(ctx, &configured, &placement, call, &tree);
     match placed {
-        Place::Here(reason, probe) => (Ended::Here(reason), probe),
+        Place::Here(reason, probe) => (Ended::Here(reason), probe, cloud_reason),
         Place::Pc { probe, .. } => {
+            let mut end_cloud_reason = None;
             let ended = match ran.unwrap_or(Err(PcErr::Lost)) {
                 Ok((exit, low, named, failed)) => {
                     if served() {
@@ -4543,6 +4950,7 @@ pub(crate) fn for_door(
                             seconds,
                             host,
                             reason,
+                            None,
                             &tree,
                             call,
                             exit,
@@ -4574,8 +4982,14 @@ pub(crate) fn for_door(
                         _ => Ended::Exit("pc", exit),
                     }
                 }
-                Err(PcErr::Lost) => Ended::Here("pc_lost"),
-                Err(PcErr::QueueTimeout) => Ended::Here("pc_queue_timeout"),
+                Err(PcErr::Lost) => {
+                    end_cloud_reason = cloud_reason;
+                    Ended::Here("pc_lost")
+                }
+                Err(PcErr::QueueTimeout) => {
+                    end_cloud_reason = cloud_reason;
+                    Ended::Here("pc_queue_timeout")
+                }
                 Err(PcErr::Dropped { exit, failed }) => {
                     ctx.say(&format!(
                         "check: pc: pc_ssh_dropped ({} failed tests seen)",
@@ -4589,6 +5003,7 @@ pub(crate) fn for_door(
                             seconds,
                             "pc",
                             Some("pc_ssh_dropped"),
+                            None,
                             &tree,
                             call,
                             exit,
@@ -4602,7 +5017,7 @@ pub(crate) fn for_door(
                     Ended::Exit("pc", exit)
                 }
             };
-            (ended, Some(probe))
+            (ended, Some(probe), end_cloud_reason)
         }
         Place::Cloud {
             probe,
@@ -4610,7 +5025,7 @@ pub(crate) fn for_door(
             reason: pc_reason,
         } => {
             let Some(cloud) = &configured.cloud else {
-                return (Ended::Here("cloud_unreachable"), Some(probe));
+                return (Ended::Here("cloud_unreachable"), Some(probe), None);
             };
             let cloud_pc = cloud.as_pc();
             ctx.say(&on_host_line("cloud", &probe));
@@ -4624,6 +5039,7 @@ pub(crate) fn for_door(
                             seconds,
                             "cloud",
                             Some(pc_reason),
+                            None,
                             &tree,
                             call,
                             exit,
@@ -4654,6 +5070,7 @@ pub(crate) fn for_door(
                             seconds,
                             "cloud",
                             Some("cloud_ssh_dropped"),
+                            None,
                             &tree,
                             call,
                             exit,
@@ -4667,7 +5084,7 @@ pub(crate) fn for_door(
                     Ended::Exit("cloud", exit)
                 }
             };
-            (ended, Some(probe))
+            (ended, Some(probe), None)
         }
     }
 }
@@ -5075,6 +5492,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     // Inside a stage with limits the door is asked on every call, and every row is the door's (R20);
     // the output of a command run here is the stage's, and the door's row has no names.
     if let Some(at) = std::env::var_os("AP_DOOR").filter(|v| !v.is_empty()) {
+        if cloud_only_flag_in(argv) {
+            say("check: --cloud-only is decided by the run, not by a stage");
+        }
         let local = |reason: &str| local(reason, false);
         let pc = configured.is_some();
         return under_door(Path::new(&at), &call, &tree, pc, (started, deadline), local);
@@ -5095,9 +5515,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
-    let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
-        _ if call.here => (None, None, local("here_asked")),
-        None => (None, None, local("no_pc_in_policy")),
+    let (probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) = match &configured {
+        _ if call.here => (None, None, None, local("here_asked")),
+        None => (None, None, None, local("no_pc_in_policy")),
         Some(configured) => {
             let pin = worktree_engine(&ctx, &tree.dir);
             let store_req = json!({});
@@ -5110,16 +5530,22 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                 deadline,
                 scratch: &scratch,
             };
-            let (placed, ran) = place_and_run(&ctx, configured, &placement, &call, &tree);
+            let (placed, cloud_reason, ran) =
+                place_and_run(&ctx, configured, &placement, &call, &tree);
             match placed {
-                Place::Here(reason, probe) => (probe, None, fallback(reason)),
+                Place::Here(reason, probe) => (probe, None, cloud_reason, fallback(reason)),
                 Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
                     Ok((exit, low, _, failed)) => {
                         let reason = (exit == 124).then_some("pc_cmd_timeout");
-                        (Some(probe), low, ("pc", reason, exit, None, failed))
+                        (Some(probe), low, None, ("pc", reason, exit, None, failed))
                     }
-                    Err(PcErr::Lost) => (Some(probe), None, fallback("pc_lost")),
-                    Err(PcErr::QueueTimeout) => (Some(probe), None, fallback("pc_queue_timeout")),
+                    Err(PcErr::Lost) => (Some(probe), None, cloud_reason, fallback("pc_lost")),
+                    Err(PcErr::QueueTimeout) => (
+                        Some(probe),
+                        None,
+                        cloud_reason,
+                        fallback("pc_queue_timeout"),
+                    ),
                     Err(PcErr::Dropped { exit, failed }) => {
                         ctx.say(&format!(
                             "check: pc: pc_ssh_dropped ({} failed tests seen)",
@@ -5127,6 +5553,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         ));
                         (
                             Some(probe),
+                            None,
                             None,
                             ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
                         )
@@ -5152,11 +5579,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             Ok((exit, low, _, failed)) => (
                                 Some(probe),
                                 low,
+                                None,
                                 ("cloud", Some(pc_reason), exit, None, failed),
                             ),
-                            Err(PcErr::Lost) => (Some(probe), None, fallback("cloud_lost")),
+                            Err(PcErr::Lost) => (Some(probe), None, None, fallback("cloud_lost")),
                             Err(PcErr::QueueTimeout) => {
-                                (Some(probe), None, fallback("cloud_queue_timeout"))
+                                (Some(probe), None, None, fallback("cloud_queue_timeout"))
                             }
                             Err(PcErr::Dropped { exit, failed }) => {
                                 ctx.say(&format!(
@@ -5166,12 +5594,13 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 (
                                     Some(probe),
                                     None,
+                                    None,
                                     ("cloud", Some("cloud_ssh_dropped"), exit, None, Some(failed)),
                                 )
                             }
                         }
                     } else {
-                        (Some(probe), None, fallback("cloud_unreachable"))
+                        (Some(probe), None, None, fallback("cloud_unreachable"))
                     }
                 }
             }
@@ -5184,6 +5613,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         seconds,
         host,
         reason,
+        cloud_reason,
         &tree,
         &call,
         exit,
@@ -5249,6 +5679,7 @@ fn under_door(
                     reason: None,
                     no_wait: call.no_wait,
                     here: false,
+                    cloud_only: false,
                 };
                 let ran = here(&how, tree, deadline, false);
                 report(at, &row.call, &ran, seconds_of(begun.elapsed()), tree);
@@ -5667,6 +6098,7 @@ exec /usr/bin/git "$@"
                 slot_wait_seconds: 180,
                 max_authors: None,
                 stages: None,
+                windows: None,
             })
         );
         let refused = |v: Value| hosts(&json!({"hosts": v})).unwrap_err().detail;
@@ -5834,7 +6266,7 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R4
     #[test]
-    fn the_probe_reads_cpus_load_and_both_memories_in_mb_rounded_down() {
+    fn the_probe_reads_cpus_load_and_linux_memory_in_mb_rounded_down() {
         let p = probe_line("22 1.50 15022080 3761152\r ").unwrap();
         assert_eq!(
             p,
@@ -5842,14 +6274,15 @@ exec /usr/bin/git "$@"
                 cpus: 22,
                 load: "1.50".into(),
                 wsl_mb: 14670,
-                windows_mb: Some(3673)
+                windows_mb: None,
+                windows_unknown: None,
             }
         );
-        assert_eq!(p.available_mb(), 3673);
+        assert_eq!(p.available_mb(), 14670);
         // 2,047 MB and 1,023 kB is 2,047 MB.
         assert_eq!(probe_line("4 0.1 2097151 ").unwrap().wsl_mb, 2047);
-        // Windows answers nothing, a failure or no number: the Linux reading alone.
-        for windows in ["", " ", "x", "12 34", "-5", "1.5"] {
+        // Any fourth field is ignored; windows_mb is read from windows.json in place_pc.
+        for windows in ["", " ", "x", "12 34", "-5", "1.5", "3761152"] {
             let p = probe_line(&format!("4 0.1 2097152 {windows}")).unwrap();
             assert_eq!(
                 (p.windows_mb, p.available_mb()),
@@ -5889,12 +6322,17 @@ exec /usr/bin/git "$@"
             slot_wait_seconds: 180,
             max_authors: None,
             stages: None,
+            windows: Some(Windows {
+                target: "/etc/agent-platform/pc-memory/target.json".into(),
+                min_free_mb: 2048,
+            }),
         };
         let probe = |load: &str, wsl: u64, windows: Option<u64>| Probe {
             cpus: 4,
             load: load.into(),
             wsl_mb: wsl,
             windows_mb: windows,
+            windows_unknown: None,
         };
         assert_eq!(placement(&pc, &probe("2.99", 2048, None)), None);
         assert_eq!(placement(&pc, &probe("2.99", 9000, Some(2048))), None);
@@ -5914,8 +6352,15 @@ exec /usr/bin/git "$@"
             placement(&pc, &probe("0.1", 9000, Some(2047))),
             Some("pc_memory_low")
         );
+        // Windows floor is separate: without hosts.pc.windows it is not judged.
+        let no_win = Pc {
+            windows: None,
+            ..pc.clone()
+        };
+        assert_eq!(placement(&no_win, &probe("0.1", 9000, Some(500))), None);
         let none = Pc {
             min_available_mb: 0,
+            windows: None,
             ..pc
         };
         assert_eq!(placement(&none, &probe("0.1", 0, Some(0))), None);
@@ -6231,6 +6676,7 @@ exec /usr/bin/git "$@"
                     slot_wait_seconds: 180,
                     max_authors: None,
                     stages: None,
+                    windows: None,
                 },
                 cloud: Some(Cloud {
                     ssh: "apcheck@gce-checks".into(),
@@ -6936,6 +7382,7 @@ exec /usr/bin/git "$@"
                     load: "0.25".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 },
                 head: Some(head.into()),
                 reason: "pc_unreachable",
@@ -7081,6 +7528,7 @@ exec /usr/bin/git "$@"
                     load: "12.00".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );
@@ -7111,6 +7559,7 @@ exec /usr/bin/git "$@"
                     load: "0.10".into(),
                     wsl_mb: 1024,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );
@@ -7171,6 +7620,7 @@ exec /usr/bin/git "$@"
                     load: "0.20".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 },
                 head: Some(head.into()),
                 reason: "pc_unreachable",
@@ -7212,6 +7662,7 @@ exec /usr/bin/git "$@"
                     load: "0.20".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );
@@ -8225,6 +8676,62 @@ exec /usr/bin/git "$@"
             assert_eq!(cloud_ssh_calls, 0, "held={held}");
             assert!(sys.start_install_hosts.is_empty(), "held={held}");
         }
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn r4_short_timeout_open_span_past_monthly_cap_returns_cloud_budget() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let new_pin = "1111111111111111111111111111111111111111";
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.cloud.as_mut().unwrap().monthly_hours = 1;
+        let mut sys = FakeCloudSys::new(new_pin);
+        // Default wall is 2026-12-09T04:00:00Z; open span of 2h exceeds 1h cap with no closed spans.
+        sys.gcloud_describe =
+            Ok(r#"{"status":"RUNNING","lastStartTimestamp":"2026-12-09T02:00:00Z"}"#.into());
+        let deadline = sys.now() + Duration::from_secs(600);
+        let mut notes = vec![];
+        let p = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                repository: "example/repo",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        let gcloud_calls: Vec<_> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+            .collect();
+        let cloud_ssh_calls = sys
+            .launches
+            .iter()
+            .filter(|(a, _)| {
+                a.get(1).map(String::as_str) == Some("ssh")
+                    && a.iter().any(|w| w.ends_with("@gce-checks"))
+            })
+            .count();
+        assert_eq!(p, Place::Here("cloud_budget", None));
+        assert_eq!(gcloud_calls, vec!["describe"]);
+        assert_eq!(sys.cloud_pings_seen, 0);
+        assert_eq!(cloud_ssh_calls, 0);
+        assert!(
+            !notes.iter().any(|l| l.contains("short_timeout")),
+            "{notes:?}"
+        );
+        assert_eq!(sys.open_finding_params.len(), 1);
+        assert_eq!(
+            sys.open_finding_params[0]["finding"]["native_key"],
+            "cloud-budget-2026-12"
+        );
     }
 
     // spec: specs/ap/check.md#R4
@@ -9594,5 +10101,200 @@ exec /usr/bin/git "$@"
         assert!(err_buf.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_sweep_handles_ap_stage_dirs() {
+        use rustix::fs::{AtFlags, CWD, FlockOperation, Timespec, Timestamps, flock, utimensat};
+
+        assert!(is_stage_dir_name(OsStr::new(
+            "ap-stage.01234567-89ab-cdef-0123-456789abcdef"
+        )));
+        for bad in [
+            "ap-stage.123.0",
+            "ap-stage.notes",
+            "ap-stage.01234567-89AB-cdef-0123-456789abcdef",
+            "ap-stage-01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert!(!is_stage_dir_name(OsStr::new(bad)), "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-sweep-stage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("symlink-target");
+        fs::create_dir(&target).unwrap();
+        let target_file = target.join("keep.txt");
+        fs::write(&target_file, "keep\n").unwrap();
+
+        let h7 = SystemTime::now() - Duration::from_secs(7 * 3600);
+        let h26 = SystemTime::now() - Duration::from_secs(26 * 3600);
+        let set_mtime = |path: &Path, at: SystemTime| {
+            File::open(path).unwrap().set_modified(at).unwrap();
+        };
+
+        // Free lock, 7h: removed.
+        let free_7h = dir.join("ap-stage.11111111-1111-1111-1111-111111111111");
+        fs::create_dir(&free_7h).unwrap();
+        fs::write(free_7h.join(STAGE_LOCK), "").unwrap();
+        set_mtime(&free_7h, h7);
+
+        // Held lock, 26h: kept.
+        let held_26h = dir.join("ap-stage.22222222-2222-2222-2222-222222222222");
+        fs::create_dir(&held_26h).unwrap();
+        let held = File::create(held_26h.join(STAGE_LOCK)).unwrap();
+        flock(&held, FlockOperation::NonBlockingLockExclusive).unwrap();
+        set_mtime(&held_26h, h26);
+
+        // No lock, 7h: kept (older ap call may live up to 24h).
+        let unlocked_7h = dir.join("ap-stage.33333333-3333-3333-3333-333333333333");
+        fs::create_dir(&unlocked_7h).unwrap();
+        set_mtime(&unlocked_7h, h7);
+
+        // No lock, 26h: removed.
+        let unlocked_26h = dir.join("ap-stage.44444444-4444-4444-4444-444444444444");
+        fs::create_dir(&unlocked_26h).unwrap();
+        set_mtime(&unlocked_26h, h26);
+
+        // Symlink, 26h: link and target kept.
+        set_mtime(&target, h26);
+        let link = dir.join("ap-stage.55555555-5555-5555-5555-555555555555");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let d = h26.duration_since(UNIX_EPOCH).unwrap();
+        let ts = Timespec {
+            tv_sec: i64::try_from(d.as_secs()).unwrap(),
+            tv_nsec: d.subsec_nanos().into(),
+        };
+        utimensat(
+            CWD,
+            &link,
+            &Timestamps {
+                last_access: ts,
+                last_modification: ts,
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+
+        // Foreign names, 26h: kept.
+        let foreign_notes = dir.join("ap-stage.notes");
+        fs::create_dir(&foreign_notes).unwrap();
+        set_mtime(&foreign_notes, h26);
+        let foreign_pid = dir.join("ap-stage.123.0");
+        fs::create_dir(&foreign_pid).unwrap();
+        set_mtime(&foreign_pid, h26);
+
+        // ap-check without lock, 7h: still removed under present rule.
+        let check_7h = dir.join("ap-check.66666666-6666-6666-6666-666666666666");
+        fs::create_dir(&check_7h).unwrap();
+        set_mtime(&check_7h, h7);
+
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Io for Capture {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+        let ctx = Ctx::of(Arc::new(vec![]), Arc::new(Capture(err_buf.clone())));
+        sweep_left_stages(&ctx, &dir);
+
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 3 left staging directories\n");
+        assert!(!free_7h.exists(), "free locked ap-stage 7h must be swept");
+        assert!(held_26h.exists(), "held locked ap-stage 26h must stay");
+        assert!(unlocked_7h.exists(), "unlocked ap-stage 7h must stay");
+        assert!(
+            !unlocked_26h.exists(),
+            "unlocked ap-stage 26h must be swept"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must stay"
+        );
+        assert!(target_file.exists(), "symlink target must stay");
+        assert!(foreign_notes.exists(), "ap-stage.notes must stay");
+        assert!(foreign_pid.exists(), "ap-stage.123.0 must stay");
+        assert!(
+            !check_7h.exists(),
+            "unlocked ap-check 7h must still be swept"
+        );
+
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn probe_holds_no_word_of_powershell() {
+        assert!(
+            !PROBE.to_ascii_lowercase().contains("powershell"),
+            "PROBE still mentions powershell: {PROBE}"
+        );
+    }
+
+    // spec: specs/ap/check.md#R52
+    #[test]
+    fn r52_cloud_only_never_probes_pc_and_records_cloud_busy_unit() {
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let cloud = hosts.cloud.as_ref().unwrap();
+        let mut sys = FakeCloudSys::new(pin);
+        sys.pc_ping_ok = true;
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        // Load 9.00 on 8 CPUs >= busy_load (1.0) * 8 -> cloud_busy.
+        sys.ssh_replies
+            .push_back((0, format!("8 9.00 12582912 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let mut notes = vec![];
+        let p = place_cloud_only_noted(
+            &mut sys,
+            cloud,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                repository: "example/repo",
+                store_req: &json!({}),
+                deadline,
+                scratch: &std::env::temp_dir(),
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert_eq!(
+            p,
+            Place::Here(
+                "cloud_busy",
+                Some(Probe {
+                    cpus: 8,
+                    load: "9.00".into(),
+                    wsl_mb: 12288,
+                    windows_mb: None,
+                    windows_unknown: None,
+                })
+            )
+        );
+        assert!(
+            !sys.calls
+                .iter()
+                .any(|(prog, a)| prog == "ont" && a.iter().any(|w| w == "pc")),
+            "must not check PC hold: {:?}",
+            sys.calls
+        );
+        assert!(
+            !sys.launches.iter().any(|(a, _)| a
+                .iter()
+                .any(|w| w == "ap-checks" || w == "apcheck@ap-checks")),
+            "must not ping or ssh PC: {:?}",
+            sys.launches
+        );
     }
 }

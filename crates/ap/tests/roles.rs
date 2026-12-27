@@ -497,6 +497,7 @@ fn every_service_names_its_role() {
         ("ap-restore-drill", "measure"),
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
+        ("ap-observatory-record", "verifier"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
@@ -520,6 +521,7 @@ fn every_service_names_its_role() {
                 | "ap-live-copy"
                 | "ap-pupil-terms"
                 | "ap-load-series"
+                | "ap-pc-memory"
                 | "ap-pg"
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
@@ -656,7 +658,7 @@ fn every_apply_of_ap_claims_its_role() {
     let table: [(&str, &[&str]); 8] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
-        ("review.rs", &["lead", "lead"]),
+        ("review.rs", &["lead", "lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
         ("deliver.rs", &["deliver"]),

@@ -5,9 +5,9 @@ import fnmatch, json, math, os, subprocess, sys
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
 TASK_ROUTES = {
     "extract": ("helium", "low"), "bounded": ("helium", "medium"),
-    "debug": ("helium", "high"), "review": ("neon", "high"), "design": ("neon", "high"),
+    "debug": ("helium", "high"),
 }
-FAMILIES = {"helium": "gemini-helium-", "neon": "gemini-4-neon-", "carbon": "gemini-4-carbon-"}
+FAMILIES = {"helium": "gemini-helium-", "carbon": "gemini-4-carbon-"}
 EFFORTS = ("low", "medium", "high", "xhigh")
 RETIRED_PREFIXES = ("gemini-4-hydrogen-",)
 

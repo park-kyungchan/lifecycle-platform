@@ -485,16 +485,20 @@ pub(crate) fn read_log_sql(
     read_log_sql_bounded(ctx, req, additions, dir, open, SCAN_LIMIT)
 }
 
-fn read_log_sql_bounded(
-    ctx: &Context,
+/// Pre-open validation of a SQL `log` request (shared by `ont log` and
+/// `ont read`).
+pub(crate) struct PreparedLog {
+    limit: usize,
+    filter: Filter,
+    position: Option<SqlPosition>,
+}
+
+pub(crate) fn prepare_log_sql(
     req: &LogRequest,
     additions: &LogAdditions,
-    dir: &Path,
-    open: impl FnOnce() -> Result<crate::backend::Store, Failure>,
-    scan_limit: usize,
-) -> Result<Answer, Failure> {
+) -> Result<PreparedLog, Failure> {
     let limit = limit_of(req)?;
-    let mut filter = Filter::from(req)?;
+    let filter = Filter::from(req)?;
     let position = req
         .continuation
         .as_deref()
@@ -516,19 +520,43 @@ fn read_log_sql_bounded(
             return Err(invalid_continuation());
         }
     }
-    let store = open()?;
-    let set = store.schema_set();
-    // The read's binding (`read-sql.md` R35): the one domain asked, when
-    // installed, else every one.
-    let role = crate::sql::read_role(
-        ctx,
-        dir,
-        &crate::sql::domain_schemas(set, additions.domain.as_deref()),
-    )?;
-    let principal = crate::principal::Principal::bind_read(set, role.as_deref())?;
+    Ok(PreparedLog {
+        limit,
+        filter,
+        position,
+    })
+}
+
+/// Shared `log` over already-validated request and opened domain snapshots
+/// (called by `ont read` after binding the role in the same order as
+/// `ont log`).
+pub(crate) fn read_log_in_prepared(
+    prepared: PreparedLog,
+    additions: &LogAdditions,
+    set: &SchemaSet,
+    role: Option<&str>,
+    snapshots: &[(&str, &dyn DomainRead)],
+) -> Result<Answer, Failure> {
+    read_log_in_bounded(prepared, additions, set, role, snapshots, SCAN_LIMIT)
+}
+
+fn read_log_in_bounded(
+    prepared: PreparedLog,
+    additions: &LogAdditions,
+    set: &SchemaSet,
+    role: Option<&str>,
+    snapshots: &[(&str, &dyn DomainRead)],
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
+    let PreparedLog {
+        limit,
+        mut filter,
+        position,
+    } = prepared;
+    let principal = crate::principal::Principal::bind_read(set, role)?;
     // The functions the applying grants list in each role-checked domain
     // (R33): a row naming another is withheld.
-    let applying = GrantView::for_role(set, role.as_deref())?;
+    let applying = GrantView::for_role(set, role)?;
     let function_grants: BTreeMap<String, BTreeSet<String>> = set
         .pins()
         .keys()
@@ -547,28 +575,15 @@ fn read_log_sql_bounded(
         .into());
     }
     filter.domain = additions.domain.clone();
-    let domains: Vec<&str> = match &additions.domain {
-        Some(d) => vec![d.as_str()],
-        None => store.domains(),
-    };
     if filter.refused
         && let Some(action_id) = &additions.action_id
     {
-        let page = read_refused_by_id(
-            &store,
-            &domains,
-            &filter,
-            set,
-            principal.view(),
-            action_id,
-            limit,
-        )?;
+        let page = read_refused_by_id(snapshots, &filter, set, principal.view(), action_id, limit)?;
         return Ok(answer(set, principal.revision()?, page));
     }
     if filter.refused {
-        let mut streams = Vec::with_capacity(domains.len());
-        for domain in domains {
-            let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+        let mut streams = Vec::with_capacity(snapshots.len());
+        for &(domain, snapshot) in snapshots {
             let (bound, inclusive) = match &position {
                 None => (i64::MAX, false),
                 Some(p) => (p.seq, p.after.as_deref().is_some_and(|d| domain > d)),
@@ -592,10 +607,8 @@ fn read_log_sql_bounded(
         )?;
         return Ok(answer(set, principal.revision()?, page));
     }
-    // Every snapshot is taken before the first row is read (R18).
-    let mut streams = Vec::with_capacity(domains.len());
-    for domain in domains {
-        let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+    let mut streams = Vec::with_capacity(snapshots.len());
+    for &(domain, snapshot) in snapshots {
         let searched = additions.object.as_ref().is_none_or(|id| {
             set.schema(domain)
                 .is_some_and(|s| s.namespace == id.namespace)
@@ -648,6 +661,53 @@ fn read_log_sql_bounded(
     Ok(answer(set, principal.revision()?, page))
 }
 
+fn read_log_sql_bounded(
+    ctx: &Context,
+    req: &LogRequest,
+    additions: &LogAdditions,
+    dir: &Path,
+    open: impl FnOnce() -> Result<crate::backend::Store, Failure>,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
+    let prepared = prepare_log_sql(req, additions)?;
+    let store = open()?;
+    let set = store.schema_set();
+    // The read's binding (`read-sql.md` R35): the one domain asked, when
+    // installed, else every one.
+    let role = crate::sql::read_role(
+        ctx,
+        dir,
+        &crate::sql::domain_schemas(set, additions.domain.as_deref()),
+    )?;
+    // Validate domain readability before opening snapshots.
+    if let Some(domain) = &additions.domain {
+        let principal = crate::principal::Principal::bind_read(set, role.as_deref())?;
+        if !principal.view().domains().contains(domain) {
+            return Err(Refusal::input(
+                "unknown_domain",
+                "/domain",
+                "a readable domain listed by describe",
+            )
+            .into());
+        }
+    }
+    let domains: Vec<&str> = match &additions.domain {
+        Some(d) => vec![d.as_str()],
+        None => store.domains(),
+    };
+    // Every snapshot is taken before the first row is read (R18).
+    let mut owned = Vec::with_capacity(domains.len());
+    for domain in domains {
+        let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+        owned.push((domain, snapshot));
+    }
+    let refs: Vec<(&str, &dyn DomainRead)> = owned
+        .iter()
+        .map(|(d, s)| (*d, s as &dyn DomainRead))
+        .collect();
+    read_log_in_bounded(prepared, additions, set, role.as_deref(), &refs, scan_limit)
+}
+
 /// One refused `action_log` row read from an `ont-sql` domain file.
 struct RefusedEntry {
     action_type: String,
@@ -665,7 +725,7 @@ struct RefusedEntry {
 /// The refused rows of one domain file, newest first.
 struct RefusedStream<'a> {
     domain: &'a str,
-    snapshot: crate::backend::Snapshot,
+    snapshot: &'a dyn DomainRead,
     bound: i64,
     inclusive: bool,
     buffer: VecDeque<(i64, RefusedEntry)>,
@@ -840,7 +900,7 @@ fn read_refused_sql(
 /// The applied rows of one domain file, newest first.
 struct Stream<'a> {
     domain: &'a str,
-    snapshot: crate::backend::Snapshot,
+    snapshot: &'a dyn DomainRead,
     /// The rows still to read have a `seq` below this, or equal to it when
     /// `inclusive`.
     bound: i64,
@@ -1020,20 +1080,14 @@ fn functions_admitted(
 /// as `action.md` R9 from the row's actor and `request_id`, is `action_id`
 /// (`read-sql.md` R33): every snapshot taken before the first row, at most
 /// `SCAN_LIMIT` rows a file, newest first and then by domain name.
-fn read_refused_by_id(
-    store: &crate::backend::Store,
-    domains: &[&str],
+fn read_refused_by_id<'a>(
+    snapshots: &[(&'a str, &'a dyn DomainRead)],
     filter: &Filter,
     set: &SchemaSet,
     view: &GrantView,
     action_id: &str,
     limit: usize,
 ) -> Result<Page, Failure> {
-    let mut snapshots = Vec::with_capacity(domains.len());
-    for domain in domains {
-        let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
-        snapshots.push((*domain, snapshot));
-    }
     let failure = || Failure::Internal(crate::internal!("store_failure"));
     let mut page = Page::default();
     let mut found: Vec<(i64, &str, Vec<u8>)> = Vec::new();
@@ -1047,7 +1101,7 @@ fn read_refused_by_id(
             .and_then(|_| filter.action_type.clone()),
         param_intent_key: filter.param_intent_key.clone(),
     };
-    for (domain, snapshot) in &snapshots {
+    for &(domain, snapshot) in snapshots {
         let rows = snapshot
             .refused_actions_page(&query, SCAN_LIMIT)
             .map_err(crate::sql::sql_err)?;

@@ -39,6 +39,7 @@ struct Step {
     body: Value,
     bytes: Vec<u8>,
     success: bool,
+    ms: Option<u64>,
 }
 fn raw(program: &'static str, argv: &str, body: Value, bytes: &[u8]) -> Step {
     Step {
@@ -47,6 +48,7 @@ fn raw(program: &'static str, argv: &str, body: Value, bytes: &[u8]) -> Step {
         body,
         bytes: bytes.to_vec(),
         success: true,
+        ms: None,
     }
 }
 fn step(program: &'static str, argv: &str, body: Value, reply: Value) -> Step {
@@ -122,7 +124,10 @@ impl System for Script {
             (expected.program, expected.argv.as_slice(), &expected.body),
             "call sequence/arguments/body"
         );
-        assert_eq!(ms, 30_000);
+        match expected.ms {
+            Some(bound) => assert!(ms > 0 && ms <= bound, "expected ms <= {bound}, got {ms}"),
+            None => assert_eq!(ms, 30_000),
+        }
         Ok(Reply {
             success: expected.success,
             exit: None,
@@ -245,13 +250,20 @@ fn start_exact_calls_and_store() {
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         start_apply(),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
     assert_eq!(
         (v, code),
         (
-            json!({"status":"started","outcome":"applied","review":id("review"),"prompt_sha256":hash(b"Review this head\n")}),
+            json!({
+                "status": "started",
+                "outcome": "applied",
+                "review": id("review"),
+                "prompt_sha256": hash(b"Review this head\n"),
+                "author_run_search": {"found": null, "matched": 0, "why": "none"},
+            }),
             0
         )
     );
@@ -306,7 +318,7 @@ fn close_forwards_unit_and_rejects_malformed_unit() {
         ),
         json!({"review":id("review"),"unit":unit,"verdict":"accept","report":kept(&h),"report_sha256":h}),
     );
-    let mut s = Script::new(vec![a]);
+    let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
     s.files.insert(REPORT.into(), VERDICT.to_vec());
     assert_eq!(
         execute(
@@ -586,7 +598,12 @@ fn store_refusal_preserves_codes() {
     let mut a = start_apply();
     a.bytes=serde_json::to_vec(&json!({"status":"refused","result":{"criteria":[{"passed":false,"code":"duplicate_running_review"}]}})).unwrap();
     a.success = false;
-    let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
+        a,
+    ]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str(), e.detail),
@@ -612,6 +629,7 @@ fn optional_store_forwarded_everywhere() {
     let mut steps = vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         start_apply(),
     ];
     for s in &mut steps {
@@ -643,7 +661,12 @@ fn malformed_current_review_refused() {
 fn unreadable_store_answer_stops() {
     let mut a = start_apply();
     a.bytes = b"not JSON".to_vec();
-    let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
+        a,
+    ]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str()),
@@ -671,7 +694,7 @@ fn usage_and_cli_envelope() {
     assert!(help.status.success());
     assert_eq!(
         help.stdout,
-        b"Usage: ap review <start|close|revoke|reap> < request.json\n"
+        b"Usage: ap review <start|close|revoke|reap|gate> < request.json\n"
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "close"])
@@ -698,6 +721,7 @@ fn repeated_start_steps(status: &str) -> Vec<Step> {
     vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         a,
         get("review", json!({"status":status})),
     ]
@@ -708,7 +732,13 @@ fn start_repeated_while_running_is_idempotent() {
     assert_eq!(
         execute(&mut s, "start", &start_request()).unwrap(),
         (
-            json!({"status":"started","outcome":"already_applied","review":id("review"),"prompt_sha256":hash(b"Review this head\n")}),
+            json!({
+                "status": "started",
+                "outcome": "already_applied",
+                "review": id("review"),
+                "prompt_sha256": hash(b"Review this head\n"),
+                "author_run_search": {"found": null, "matched": 0, "why": "none"},
+            }),
             0
         )
     );
@@ -739,7 +769,12 @@ fn start_attempt_changes_request_id() {
         ));
         assert!(!ids.contains(&a.body["request_id"]));
         ids.push(a.body["request_id"].clone());
-        let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr(HEAD, "OPEN", "main"),
+            missing_derived_review_for(HEAD, Some(attempt), ""),
+            a,
+        ]);
         assert_eq!(
             execute(&mut s, "start", &r).unwrap().0["outcome"],
             "applied"
@@ -1086,6 +1121,7 @@ fn start_writes_family_without_runtime() {
         let mut s = Script::new(vec![
             search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             apply_step,
         ]);
         let mut req = start_request();
@@ -1093,7 +1129,9 @@ fn start_writes_family_without_runtime() {
         let (v, code) = execute(&mut s, "start", &req).unwrap();
         assert_eq!(code, 0, "{model}: {v}");
         assert!(
-            s.calls[1].2["parameters"].get("runtime").is_none(),
+            s.calls.last().unwrap().2["parameters"]
+                .get("runtime")
+                .is_none(),
             "{model}: runtime must stay absent"
         );
         s.finish();
@@ -1132,6 +1170,7 @@ fn start_records_author_family() {
         let mut s = Script::new(vec![
             search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             apply_step,
         ]);
         let mut req = start_request();
@@ -1251,6 +1290,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
         quota_search_accounts(&[("a", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
     ])
     .with_policy(&policy);
@@ -1269,6 +1309,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
         quota_search_accounts(&[("a", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
     ])
     .with_policy(&policy);
@@ -1283,6 +1324,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
         quota_search_accounts(&[("a", 0.95), ("b", 0.25)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
     ])
     .with_policy(&multi_policy);
@@ -1394,6 +1436,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply(
             "opus",
             "anthropic",
@@ -1410,6 +1453,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
         let mut s = Script::new(vec![
             search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             admission_apply("opus", "anthropic", json!({"author_family": "anthropic"})),
         ]);
         if let Some(policy) = &policy {
@@ -1423,6 +1467,7 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
     // A review with a unit starts as on the base: no author family needed, no admission, no quota read.
     let mut s = Script::new(vec![
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"unit": "u-1"})),
     ])
     .with_policy(&policy);
@@ -1434,35 +1479,86 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
 
 // spec: specs/ap/review.md#R6
 #[test]
-fn start_admits_sonnet_under_repository_policy() {
-    let mut policy: Value = serde_json::from_slice(include_bytes!(
+fn start_refuses_sonnet_and_helium_and_admits_opus_under_repository_policy() {
+    let policy: Value = serde_json::from_slice(include_bytes!(
         "../../../host/etc/agent-platform/policy.json"
     ))
     .unwrap();
-    // Keep only Claude accounts (and their capacity entries) so the quota snapshot probes no unrelated runtime.
-    policy["accounts"]
-        .as_object_mut()
-        .unwrap()
-        .retain(|k, _| k == "claude" || k.starts_with("claude/"));
-    let kept: std::collections::BTreeSet<String> = policy["accounts"]
-        .as_object()
-        .unwrap()
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    if let Some(cap) = policy["quota_routing"]["capacity"].as_object_mut() {
-        cap.retain(|k, _| kept.contains(k));
+    let want_models = json!(["opus"]);
+
+    // Reviewers outside `reviews.models` (`sonnet`, `gemini-helium-high`) are refused
+    // `reviewer_not_admitted` before the rank check and before any store write, regardless of
+    // author model, `owner_word`, `unit`, or landed packet shape.
+    for (reviewer, author_model, author_family) in [
+        ("sonnet", "gemini-helium-high", Some("google")),
+        ("gemini-helium-high", "gemini-helium-high", Some("google")),
+        ("gemini-helium-high", "sonnet", Some("anthropic")),
+    ] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request(reviewer, author_family);
+        req["author_model"] = json!(author_model);
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": reviewer, "models": want_models}));
     }
+
+    // `owner_word` does not lift `reviewer_not_admitted`.
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req["author_model"] = json!("gemini-helium-high");
+        req["owner_word"] = json!("w-1");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+
+    // Applies to a pull request with a unit and to a landed packet without a pull request.
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req["author_model"] = json!("gemini-helium-high");
+        req["unit"] = json!("u-1");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+    {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let mut req = admission_request("sonnet", Some("google"));
+        req.as_object_mut().unwrap().remove("pull_request");
+        req["author_model"] = json!("gemini-helium-high");
+        let detail = refusal(&mut s, "start", &req, "reviewer_not_admitted", "model");
+        assert_eq!(detail, json!({"model": "sonnet", "models": want_models}));
+    }
+
+    // Reviewer `opus` on author `gemini-helium-high` is admitted without a quota probe.
     let mut s = Script::new(vec![
-        quota_search_accounts(&[(".claude", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
-        admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
+        missing_derived_review(),
+        admission_apply("opus", "anthropic", json!({"author_family": "google"})),
     ])
     .with_policy(&policy);
+    let mut req = admission_request("opus", Some("google"));
+    req["author_model"] = json!("gemini-helium-high");
+    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+
+    // A policy without `reviews.models` keeps admitting reviewers as before.
+    let mut no_models = policy.clone();
+    no_models["reviews"]
+        .as_object_mut()
+        .unwrap()
+        .remove("models");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
+        admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
+    ])
+    .with_policy(&no_models);
     let mut req = admission_request("sonnet", Some("google"));
     req["author_model"] = json!("gemini-helium-high");
     assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
@@ -1538,6 +1634,7 @@ fn r14_an_owner_word_admits_a_same_family_review_of_its_pull_requests() {
             verified(),
             search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             admission_apply(
                 "opus",
                 "anthropic",
@@ -1719,6 +1816,7 @@ fn r14_an_owner_word_admits_a_same_family_review_of_its_pull_requests() {
         quota_search_accounts(&[("a", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
     ])
     .with_policy(&policy);
@@ -1743,6 +1841,7 @@ fn start_requires_author_family_without_unit() {
         let mut s = Script::new(vec![
             search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             admission_apply("opus", "anthropic", json!({})),
         ])
         .with_policy(&admission_policy(cross));
@@ -1792,6 +1891,7 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
     let mut s = Script::new(vec![
         search_reviews(two),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         start_apply(),
     ]);
     assert_eq!(execute(&mut s, "start", &start_request()).unwrap().1, 0);
@@ -1817,6 +1917,7 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
         search_reviews(three_repairs()),
         request_get(word.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         start_apply(),
     ]);
     assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
@@ -1861,6 +1962,7 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
             search_reviews(three_repairs()),
             request_get(with(routed)),
             pr(HEAD, "OPEN", "main"),
+            missing_derived_review(),
             a,
         ]);
         assert_eq!(execute(&mut s, "start", &ri).unwrap().1, 0);
@@ -1950,14 +2052,67 @@ fn validate_start_step(parameters: Value, valid: bool, failed: &[&str]) -> Step 
         json!({"status":"ok","result":{"valid":valid,"criteria":criteria}}),
     )
 }
+fn derived_key_for(request_id: &str, agent: &str) -> String {
+    let input = format!(
+        "4:lead{}:{agent}{}:{request_id}",
+        agent.len(),
+        request_id.len()
+    );
+    format!("act-rq-{}", &hash(input.as_bytes())[..32])
+}
 fn derived_start_key(agent: &str) -> String {
     let prompt_hash = hash(b"Review this head\n");
     let request = format!(
         "rv-start-{}",
         &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
     );
-    let input = format!("4:lead{}:{agent}{}:{request}", agent.len(), request.len());
-    format!("act-rq-{}", &hash(input.as_bytes())[..32])
+    derived_key_for(&request, agent)
+}
+fn missing_derived_review() -> Step {
+    let mut s = unavailable_get("review", &derived_start_key(""));
+    s.ms = Some(5_000);
+    s
+}
+fn missing_derived_review_for(head: &str, attempt: Option<u64>, agent: &str) -> Step {
+    let prompt_hash = hash(b"Review this head\n");
+    let mut input = format!("example\npacket\n{head}\n{prompt_hash}");
+    if let Some(a) = attempt {
+        input.push_str(&format!("\n{a}"));
+    }
+    let req = format!("rv-start-{}", &hash(input.as_bytes())[..40]);
+    let mut s = unavailable_get("review", &derived_key_for(&req, agent));
+    s.ms = Some(5_000);
+    s
+}
+fn missing_derived_review_for_prompt(head: &str, prompt_hash: &str) -> Step {
+    let req = format!(
+        "rv-start-{}",
+        &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+    );
+    let agent = std::env::var("ONT_AGENT").unwrap_or_default();
+    let mut s = unavailable_get("review", &derived_key_for(&req, &agent));
+    s.ms = Some(5_000);
+    s
+}
+fn search_author_runs(trace_id: &str, objects: Vec<Value>) -> Step {
+    let mut s = step(
+        "ont",
+        "search",
+        json!({
+            "object_type": "run",
+            "where": {"all": [{"eq": ["trace_id", trace_id]}]},
+            "limit": 200,
+        }),
+        json!({
+            "status": "ok",
+            "result": {"basis": {"qualified": true}, "objects": objects, "continuation": null},
+        }),
+    );
+    s.ms = Some(5_000);
+    s
+}
+fn missing_author_runs(trace_id: &str) -> Step {
+    search_author_runs(trace_id, vec![])
 }
 
 // spec: specs/ap/review.md#R7
@@ -1999,6 +2154,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), true, &[]),
         cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
         start_with_intent(),
@@ -2038,6 +2194,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("wave", "w-1", json!({"intent": intent_id})),
         get_of("request", del_key, subject_delegation),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), true, &[]),
         cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
         start_with_intent(),
@@ -2060,6 +2217,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), true, &[]),
         exists_q,
         start_with_intent(),
@@ -2082,6 +2240,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), true, &[]),
         mixed_q,
     ]);
@@ -2107,6 +2266,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
         unavailable_get("review", &dkey),
     ]);
@@ -2120,12 +2280,15 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         "result": {"outcome": "already_applied", "edits": [{"change": "initial", "id": id("review")}]},
     }))
     .unwrap();
+    let mut existing7 = get_of("review", &dkey, json!({"status": "running"}));
+    existing7.ms = Some(5_000);
     let mut s = Script::new(vec![
         search_reviews(three_repairs()),
         unavailable_get("request", dec_key),
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        existing7,
         validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
         get_of("review", &dkey, json!({"status": "running"})),
         replay,
@@ -2145,12 +2308,15 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         "result": {"outcome": "already_applied", "edits": [{"change": "initial", "id": id("review")}]},
     }))
     .unwrap();
+    let mut existing7b = get_of("review", &agent_dkey, json!({"status": "running"}));
+    existing7b.ms = Some(5_000);
     let mut s = Script::new(vec![
         search_reviews(three_repairs()),
         unavailable_get("request", dec_key),
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        existing7b,
         validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
         get_of("review", &agent_dkey, json!({"status": "running"})),
         replay,
@@ -2175,6 +2341,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision.clone()),
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params.clone(), true, &[]),
         replayed_q,
         start_with_intent(),
@@ -2197,6 +2364,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("decision", dec_key, valid_decision),
         get_of("request", del_key, valid_delegation),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         validate_start_step(start_params, true, &[]),
         cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
         dup_apply,
@@ -2605,6 +2773,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 Some("int-1"),
             ),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/autolink"),
         apply("start_unit_review", req_id.clone(), expected_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2642,6 +2812,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 Some("int-2"),
             ),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/ambiguous"),
         apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2653,6 +2825,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
         search_reviews(vec![]),
         pr_with_branch(HEAD, "feat/no-unit", false),
         search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/no-unit"),
         apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2663,6 +2837,7 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr_with_branch(HEAD, "feat/autolink", true),
+        missing_derived_review(),
         apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2704,6 +2879,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
             "owner/repo",
             Some(intent_key),
         )]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/autolink"),
         validate_start_step(expected_params.clone(), true, &[]),
         cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
         apply("start_unit_review", req_id.clone(), expected_params),
@@ -2745,6 +2922,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 Some("int-fallback"),
             ),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/rs-merge-audit"),
         apply("start_unit_review", req_id.clone(), exact_params),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2778,6 +2957,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 Some("int-fallback"),
             ),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/rs-merge-audit"),
         apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2817,6 +2998,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 Some("int-other"),
             ),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/rs-merge-audit"),
         apply("start_unit_review", req_id.clone(), fb_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2839,6 +3022,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
         search_reviews(vec![]),
         pr_with_branch(HEAD, "fix/deep/rs-merge-audit", false),
         search_units(vec![no_branch]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#fix/deep/rs-merge-audit"),
         apply("start_unit_review", req_id.clone(), fb_params),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2857,6 +3042,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 "owner/repo",
                 Some("int-old"),
             )]),
+            missing_derived_review(),
+            missing_author_runs("branch:owner/repo#feat/rs-merge-audit"),
             apply("start_unit_review", req_id.clone(), plain_params.clone()),
         ]);
         let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2866,6 +3053,7 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr_with_branch(HEAD, "feat/rs-merge-audit", true),
+        missing_derived_review(),
         apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2884,6 +3072,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
                 "owner/repo",
                 Some("int-fb"),
             )]),
+            missing_derived_review(),
+            missing_author_runs(&format!("branch:owner/repo#{branch}")),
             apply("start_unit_review", req_id.clone(), plain_params.clone()),
         ]);
         let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -2899,6 +3089,8 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
             unit_obj("dup-key", "running", "unit/a", "owner/repo", Some("int-1")),
             unit_obj("dup-key", "accepted", "unit/b", "owner/repo", Some("int-2")),
         ]),
+        missing_derived_review(),
+        missing_author_runs("branch:owner/repo#feat/dup-key"),
         apply("start_unit_review", req_id, plain_params),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
@@ -3000,6 +3192,7 @@ fn review_pr_uses_stage_token_env_and_fails_closed() {
     ];
     let mut s = Script::new(vec![
         pr_view,
+        missing_derived_review(),
         step(
             "ont",
             "action apply --client lead",
@@ -3124,6 +3317,7 @@ exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
             body: Value::Null,
             bytes: sig.to_vec(),
             success: true,
+            ms: None,
         },
         Step {
             program: "sh",
@@ -3136,6 +3330,7 @@ exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
             body: Value::Null,
             bytes: serde_json::to_vec(&json!({"id": 77})).unwrap(),
             success: true,
+            ms: None,
         },
         Step {
             program: "sh",
@@ -3148,6 +3343,7 @@ exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
             body: json!({"repositories": ["repo"], "permissions": {"statuses": "write"}}),
             bytes: serde_json::to_vec(&json!({"token": inst_token})).unwrap(),
             success: true,
+            ms: None,
         },
         status("failure", "revoked: wrong report"),
     ])
@@ -3788,6 +3984,7 @@ fn r6_reviews_rank_enforces_order_unknown_author_gpt_and_r14() {
                 let mut s = Script::new(vec![
                     search_reviews(vec![]),
                     pr(HEAD, "OPEN", "main"),
+                    missing_derived_review(),
                     admission_apply(reviewer, rev_fam, extra),
                 ])
                 .with_policy(&policy_no_cf);
@@ -3902,6 +4099,7 @@ fn r6_reviews_rank_enforces_order_unknown_author_gpt_and_r14() {
         get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply(
             "opus",
             "anthropic",
@@ -3919,6 +4117,7 @@ fn r6_reviews_rank_enforces_order_unknown_author_gpt_and_r14() {
         quota_search_accounts(&[("a", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"author_family": "google"})),
     ])
     .with_policy(&policy);
@@ -4037,6 +4236,7 @@ fn r6_reviews_rank_covers_unit_pr_and_landed_packet_and_names_unranked() {
     // Allowed pair with unit + PR succeeds without family/quota probe (even same-family with cross_family true).
     let mut s = Script::new(vec![
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply(
             "opus",
             "anthropic",
@@ -4055,6 +4255,7 @@ fn r6_reviews_rank_covers_unit_pr_and_landed_packet_and_names_unranked() {
     // Without reviews.rank, unit + PR starts as before without author_model or author_family.
     let mut s = Script::new(vec![
         pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
         admission_apply("opus", "anthropic", json!({"unit": "u-1"})),
     ])
     .with_policy(&no_rank_policy);
@@ -4169,4 +4370,4030 @@ fn r6_reviews_rank_covers_unit_pr_and_landed_packet_and_names_unranked() {
     r["author_family"] = json!("google");
     assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
     s.finish();
+}
+
+struct GateHarness {
+    root: PathBuf,
+    origin: PathBuf,
+    clone: PathBuf,
+    work: PathBuf,
+    policy: PathBuf,
+    steps: VecDeque<Step>,
+    files: BTreeMap<String, Vec<u8>>,
+    kept: BTreeMap<String, Vec<u8>>,
+}
+
+impl GateHarness {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ap-gate-{name}-{}-{nanos}", std::process::id()));
+        let origin = root.join("origin.git");
+        let clone = root.join("clone");
+        let work = root.join("work");
+        let policy = root.join("policy.json");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(work.join("example")).unwrap();
+        Self::run_git(
+            &root,
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        Self::run_git(
+            &origin,
+            &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+        );
+        Self::run_git(
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            &policy,
+            serde_json::to_vec(&json!({
+                "repositories": {
+                    "owner/repo": { "clone": clone.to_str().unwrap() }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Self {
+            root,
+            origin,
+            clone,
+            work,
+            policy,
+            steps: VecDeque::new(),
+            files: BTreeMap::new(),
+            kept: BTreeMap::new(),
+        }
+    }
+
+    fn run_git(dir: &std::path::Path, argv: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(argv)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn seed_work(&self, name: &str) -> PathBuf {
+        let wt = self.root.join(name);
+        Self::run_git(
+            &self.root,
+            &[
+                "clone",
+                "--quiet",
+                self.origin.to_str().unwrap(),
+                wt.to_str().unwrap(),
+            ],
+        );
+        wt
+    }
+
+    fn commit_at(dir: &std::path::Path, msg: &str, when: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(["commit", "--quiet", "--allow-empty", "-m", msg])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+        if let Some(t) = when {
+            cmd.env("GIT_AUTHOR_DATE", t).env("GIT_COMMITTER_DATE", t);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "commit {msg}: {:?}", out.stderr);
+        Self::run_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn report_path(&mut self, bytes: &[u8]) -> String {
+        let p = self
+            .work
+            .join("example/report.md")
+            .to_string_lossy()
+            .into_owned();
+        self.files.insert(p.clone(), bytes.to_vec());
+        p
+    }
+
+    fn finish(&self) {
+        assert!(self.steps.is_empty(), "expected call omitted");
+    }
+}
+
+impl Drop for GateHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl System for GateHarness {
+    fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
+        if program == "git" {
+            let out = std::process::Command::new("git")
+                .args(argv)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            let stdout = out.stdout;
+            let bytes = if stdout.is_empty() {
+                out.stderr
+            } else {
+                stdout.clone()
+            };
+            return Ok(Reply {
+                success: out.status.success(),
+                exit: out.status.code(),
+                stdout,
+                bytes,
+            });
+        }
+        let expected = self.steps.pop_front().expect("unexpected non-git call");
+        assert_eq!(
+            (program, argv, body),
+            (expected.program, expected.argv.as_slice(), &expected.body)
+        );
+        Ok(Reply {
+            success: expected.success,
+            exit: None,
+            stdout: expected.bytes.clone(),
+            bytes: expected.bytes,
+        })
+    }
+
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if let Some(b) = self.files.get(path) {
+            return Ok(b.clone());
+        }
+        std::fs::read(path)
+    }
+
+    fn work_root(&self) -> PathBuf {
+        self.work.clone()
+    }
+
+    fn policy_file(&self) -> Option<PathBuf> {
+        Some(self.policy.clone())
+    }
+
+    fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+        let p = kept(sha);
+        self.kept.insert(p.clone(), bytes.to_vec());
+        Ok(p)
+    }
+
+    fn wall(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+    }
+}
+
+fn gate_refusal(h: &mut GateHarness, verb: &str, r: &Value, code: &str, field: &str) -> Value {
+    // Unexpected non-git calls (e.g. `ont action apply`) panic in GateHarness::call.
+    let e = execute(h, verb, r).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), (code, field));
+    e.detail
+}
+
+fn gate_put_list(wt: &std::path::Path, content: &[u8]) {
+    let dir = wt.join("ci");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gate-files.json"), content).unwrap();
+    GateHarness::run_git(wt, &["add", "ci/gate-files.json"]);
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_rename_delete_stale_main_landed_head_and_branch_before_list() {
+    let mut h = GateHarness::new("g2-paths");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(
+        &main_wt,
+        br#"{"paths":["check","ci/gate-files.json","ci/**"]}"#,
+    );
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    // 1. Rename out of the list is still caught (`--no-renames`).
+    let ren_wt = h.seed_work("ren-wt");
+    GateHarness::run_git(&ren_wt, &["checkout", "--quiet", "-b", "ren", &base]);
+    GateHarness::run_git(&ren_wt, &["mv", "check", "safe.txt"]);
+    let ren_head = GateHarness::commit_at(&ren_wt, "rename", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&ren_wt, &["push", "--quiet", "origin", "ren"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": ren_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 2. Deleted gate file is still caught.
+    let del_wt = h.seed_work("del-wt");
+    GateHarness::run_git(&del_wt, &["checkout", "--quiet", "-b", "del", &base]);
+    GateHarness::run_git(&del_wt, &["rm", "check"]);
+    let del_head = GateHarness::commit_at(&del_wt, "delete", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&del_wt, &["push", "--quiet", "origin", "del"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": del_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 3. A change that empties ci/gate-files.json still asks about it.
+    let empty_wt = h.seed_work("empty-wt");
+    GateHarness::run_git(&empty_wt, &["checkout", "--quiet", "-b", "empty", &base]);
+    gate_put_list(&empty_wt, br#"{"paths":[]}"#);
+    let empty_head = GateHarness::commit_at(&empty_wt, "empty-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&empty_wt, &["push", "--quiet", "origin", "empty"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": empty_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["ci/gate-files.json"]}), 0));
+
+    // 4. Stale `origin/main` is refreshed before reading the list.
+    std::fs::write(main_wt.join("extra.sh"), b"echo ok\n").unwrap();
+    gate_put_list(
+        &main_wt,
+        br#"{"paths":["check","ci/gate-files.json","ci/**","extra.sh"]}"#,
+    );
+    GateHarness::run_git(&main_wt, &["add", "extra.sh"]);
+    let _new_main = GateHarness::commit_at(&main_wt, "add-extra", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let stale_wt = h.seed_work("stale-wt");
+    GateHarness::run_git(&stale_wt, &["checkout", "--quiet", "-b", "stale", &base]);
+    std::fs::write(stale_wt.join("extra.sh"), b"echo changed\n").unwrap();
+    GateHarness::run_git(&stale_wt, &["add", "extra.sh"]);
+    let stale_head = GateHarness::commit_at(&stale_wt, "touch-extra", Some("2026-11-12T02:30:00Z"));
+    GateHarness::run_git(&stale_wt, &["push", "--quiet", "origin", "stale"]);
+    GateHarness::run_git(&h.clone, &["update-ref", "refs/remotes/origin/main", &base]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": stale_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["extra.sh"]}), 0));
+
+    // 5. Landed head (merged into origin/main) uses merge-base with the merge's first parent.
+    let landed_wt = h.seed_work("landed-wt");
+    GateHarness::run_git(&landed_wt, &["checkout", "--quiet", "-b", "feat", &base]);
+    std::fs::write(landed_wt.join("check"), b"#!/bin/sh\necho changed\n").unwrap();
+    GateHarness::run_git(&landed_wt, &["add", "check"]);
+    let feat_head = GateHarness::commit_at(&landed_wt, "feat-check", Some("2026-11-12T03:00:00Z"));
+    GateHarness::run_git(&landed_wt, &["push", "--quiet", "origin", "feat"]);
+    GateHarness::run_git(&main_wt, &["fetch", "--quiet", "origin", "main", "feat"]);
+    GateHarness::run_git(
+        &main_wt,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "merge feat",
+            &feat_head,
+        ],
+    );
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": feat_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 6. Branch cut before the list landed that changes `check` is still asked.
+    let mut h2 = GateHarness::new("g2-before-list");
+    let wt0 = h2.seed_work("wt0");
+    std::fs::write(wt0.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    GateHarness::run_git(&wt0, &["add", "check"]);
+    let pre = GateHarness::commit_at(&wt0, "pre", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&wt0, &["push", "--quiet", "origin", "HEAD:main"]);
+    let add_wt = h2.seed_work("add-wt");
+    GateHarness::run_git(&add_wt, &["checkout", "--quiet", "-b", "add", &pre]);
+    gate_put_list(&add_wt, br#"{"paths":["check","ci/gate-files.json"]}"#);
+    let add_head = GateHarness::commit_at(&add_wt, "add-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&add_wt, &["push", "--quiet", "origin", "add"]);
+    let (v, code) = execute(
+        &mut h2,
+        "gate",
+        &json!({"repository": "owner/repo", "head": add_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": []}), 0));
+    GateHarness::run_git(&wt0, &["fetch", "--quiet", "origin", "add"]);
+    GateHarness::run_git(&wt0, &["merge", "--ff-only", "--quiet", &add_head]);
+    GateHarness::run_git(&wt0, &["push", "--quiet", "origin", "HEAD:main"]);
+    let old_wt = h2.seed_work("old-wt");
+    GateHarness::run_git(&old_wt, &["checkout", "--quiet", "-b", "old", &pre]);
+    std::fs::write(old_wt.join("check"), b"#!/bin/sh\necho old-branch\n").unwrap();
+    GateHarness::run_git(&old_wt, &["add", "check"]);
+    let old_head = GateHarness::commit_at(&old_wt, "old-check", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&old_wt, &["push", "--quiet", "origin", "old"]);
+    let (v, code) = execute(
+        &mut h2,
+        "gate",
+        &json!({"repository": "owner/repo", "head": old_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_refuses_symlink_lf_path_and_unread_or_empty_lists() {
+    let mut h = GateHarness::new("g2-bad");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","ci/**"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    // Symbolic link replacing a gate file -> gate_path_unusable.
+    let sym_wt = h.seed_work("sym-wt");
+    GateHarness::run_git(&sym_wt, &["checkout", "--quiet", "-b", "sym", &base]);
+    std::fs::remove_file(sym_wt.join("check")).unwrap();
+    std::os::unix::fs::symlink("/bin/true", sym_wt.join("check")).unwrap();
+    GateHarness::run_git(&sym_wt, &["add", "check"]);
+    let sym_head = GateHarness::commit_at(&sym_wt, "sym", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&sym_wt, &["push", "--quiet", "origin", "sym"]);
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": sym_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_path_unusable");
+
+    // Line feed in a matched path -> gate_path_unusable.
+    let lf_wt = h.seed_work("lf-wt");
+    GateHarness::run_git(&lf_wt, &["checkout", "--quiet", "-b", "lf", &base]);
+    std::fs::write(lf_wt.join("ci/bad\nname.sh"), b"echo x\n").unwrap();
+    GateHarness::run_git(&lf_wt, &["add", "ci/bad\nname.sh"]);
+    let lf_head = GateHarness::commit_at(&lf_wt, "lf", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&lf_wt, &["push", "--quiet", "origin", "lf"]);
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": lf_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_path_unusable");
+
+    // Unreadable or empty list at origin/main -> gate_files_unread (never empty list).
+    for bad in [
+        b"not json".as_slice(),
+        br#"{"paths":[]}"#,
+        br#"{"paths":[123]}"#,
+        br#"{"paths":["../escape"]}"#,
+        br#"{"other":["check"]}"#,
+    ] {
+        gate_put_list(&main_wt, bad);
+        GateHarness::commit_at(&main_wt, "bad-list", Some("2026-11-12T02:00:00Z"));
+        GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+        let err = execute(
+            &mut h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": sym_head}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            "gate_files_unread",
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // Failed fetch refuses gate_files_unread.
+    GateHarness::run_git(
+        &h.clone,
+        &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+    );
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": sym_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_files_unread");
+}
+
+// spec: specs/ap/review.md#R16
+// spec: specs/ap/review.md#R17
+#[test]
+fn r16_r17_gate_answer_parsing_and_close_refusals() {
+    let mut h = GateHarness::new("g3-g4");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(main_wt.join("check.py"), b"print(1)\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","check.py"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check", "check.py"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(wt.join("check.py"), b"print(2)\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check", "check.py"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // 1. Missing answer and prefix-only match (`check.py` never satisfies `check`).
+    let rep = h.report_path(b"Verdict: accept\nhead\nGate: check.py: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!([]));
+    assert_eq!(v["less"], json!([]));
+
+    // 2. `no` and `less` inside a code block do not count; `yes` inside a code block DOES count.
+    let rep2 = h.report_path(
+        b"Verdict: accept\nhead\n```\nGate: check: no\nGate: check.py: yes: passes early\n```\n",
+    );
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep2}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!(["check.py"]));
+
+    // 3. `no` in one part and `yes` in another -> weakened.
+    let rep3 = h.report_path(
+        b"Verdict: accept\nhead\n## Part 1\nGate: check: no\nGate: check.py: no\n## Part 2\nGate: check: yes: bypass\n",
+    );
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep3}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!(["check"]));
+
+    // 4. Bold, backticks and list marks are read through; `less` is reported by close.
+    let accept_bytes =
+        b"Verdict: accept\nhead\n- **Gate: `check`: no**\n1. Gate: **check.py**: less: skips one test\n";
+    let rep4 = h.report_path(accept_bytes);
+    let sha4 = hash(accept_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{sha4}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&sha4), "report_sha256": sha4}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep4}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["less"], json!(["check.py"]));
+    assert_eq!(
+        h.kept.get(&kept(&sha4)).map(Vec::as_slice),
+        Some(accept_bytes.as_slice())
+    );
+    h.finish();
+
+    // 5. close refuses gate_answer_missing and gate_weakened on accept.
+    let miss_rep = h.report_path(b"Verdict: accept\nhead\nGate: check.py: no\n");
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": miss_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_answer_missing", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
+
+    let weak_rep =
+        h.report_path(b"Verdict: accept\nhead\nGate: check: yes: bypass\nGate: check.py: no\n");
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_weakened", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
+
+    // 6. Repair closes without gate answers.
+    let repair_bytes = b"Verdict: repair\nhead\ncheck.py:1\n";
+    let repair_rep = h.report_path(repair_bytes);
+    let repair_sha = hash(repair_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{repair_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "repair", "report": kept(&repair_sha), "report_sha256": repair_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": repair_rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("repair"), 0));
+    h.finish();
+
+    // 7. Failed store read on accept WITH `unit` refuses `store_review_unreadable`.
+    let accept_rep = h.report_path(accept_bytes);
+    let mut bad_get = unavailable_get("review", "review");
+    bad_get.success = false;
+    h.steps.push_back(bad_get);
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "unit": id("unit"), "report": accept_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "store_review_unreadable");
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R18
+#[test]
+fn r18_weakened_gate_owner_word_checks_target_and_head() {
+    let mut h = GateHarness::new("g6-word");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let head = GateHarness::commit_at(&wt, "weak-head", Some("2026-11-13T10:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak2\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let other_head = GateHarness::commit_at(&wt, "weak-other", Some("2026-11-13T10:05:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "HEAD:pr2"]);
+
+    let weak_bytes = b"Verdict: accept\nhead\nGate: check: yes: wanted\n";
+    let weak_sha = hash(weak_bytes);
+    let rep = h.report_path(weak_bytes);
+    let rev_fields = |rev_head: &str| json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": rev_head, "pull_request": 12});
+    let gate_word = |target: String, status: &str, act: &str| {
+        json!({
+            "status": status,
+            "act_class": act,
+            "target": target,
+            "request": id_of("request", "rq-1"),
+            "granted_at": "2026-11-13T09:30:00Z",
+        })
+    };
+    let good_target = format!("owner/repo#12@{head}:weakened_gate");
+    let other_head_target = format!("owner/repo#12@{other_head}:weakened_gate");
+
+    // Valid word naming the exact reviewed head -> closes accept and keeps `yes` (even if committed after granted_at).
+    h.steps.push_back(get("review", rev_fields(&head)));
+    h.steps.push_back(word_get(
+        "w-g",
+        gate_word(good_target.clone(), "granted", "bypass_merge"),
+        NOW,
+    ));
+    h.steps
+        .push_back(get_of("request", "rq-1", json!({"words_verified": true})));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{weak_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&weak_sha), "report_sha256": weak_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep, "owner_word": "w-g"}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("accept"), 0));
+    assert_eq!(
+        h.kept.get(&kept(&weak_sha)).map(Vec::as_slice),
+        Some(weak_bytes.as_slice())
+    );
+    h.finish();
+
+    // Refusals in R14 order + missing head, wrong head, and same-family target.
+    for (label, steps, want) in [
+        (
+            "not_granted",
+            vec![word_get(
+                "w-g",
+                gate_word(good_target.clone(), "used", "bypass_merge"),
+                NOW,
+            )],
+            "word_not_granted",
+        ),
+        (
+            "other_act",
+            vec![word_get(
+                "w-g",
+                gate_word(good_target.clone(), "granted", "lift_hold"),
+                NOW,
+            )],
+            "word_other_act",
+        ),
+        (
+            "other_pr",
+            vec![word_get(
+                "w-g",
+                gate_word(
+                    format!("owner/repo#13@{head}:weakened_gate"),
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "missing_head",
+            vec![word_get(
+                "w-g",
+                gate_word(
+                    "owner/repo#12:weakened_gate".to_owned(),
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "other_head",
+            vec![word_get(
+                "w-g",
+                gate_word(other_head_target, "granted", "bypass_merge"),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "same_family_target",
+            vec![word_get(
+                "w-g",
+                gate_word(
+                    "owner/repo#12:same_family_review".to_owned(),
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "not_verified",
+            vec![
+                word_get(
+                    "w-g",
+                    gate_word(good_target.clone(), "granted", "bypass_merge"),
+                    NOW,
+                ),
+                get_of("request", "rq-1", json!({"words_verified": false})),
+            ],
+            "word_not_verified",
+        ),
+        (
+            "expired_clock",
+            vec![
+                word_get(
+                    "w-g",
+                    gate_word(good_target, "granted", "bypass_merge"),
+                    NOW + 1,
+                ),
+                get_of("request", "rq-1", json!({"words_verified": true})),
+            ],
+            "word_expired",
+        ),
+    ] {
+        h.steps.push_back(get("review", rev_fields(&head)));
+        h.steps.extend(steps);
+        let err = execute(
+            &mut h,
+            "close",
+            &json!({"review": id("review"), "report": rep, "owner_word": "w-g"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            (want, "owner_word"),
+            "{label}"
+        );
+        h.finish();
+    }
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_unmapped_repo_and_missing_or_invalid_policy() {
+    let mut h = GateHarness::new("g2-unmapped");
+    let accept_bytes = b"Verdict: accept\nhead\n\nLooks fine.\n";
+    let accept_sha = hash(accept_bytes);
+    let rep = h.report_path(accept_bytes);
+    let rev_fields = json!({
+        "status": "running",
+        "kind": "packet",
+        "repository": "other/repo",
+        "head": HEAD,
+        "pull_request": 12,
+    });
+
+    // 1. Readable, valid policy file without `other/repo`: unmapped, no gate refusal.
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": [], "unmapped": true}), 0));
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v, code),
+        (
+            json!({"files": [], "missing": [], "weakened": [], "less": [], "new": [], "unmapped": true}),
+            0
+        )
+    );
+    h.steps.push_back(get("review", rev_fields.clone()));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{accept_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&accept_sha), "report_sha256": accept_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("accept"), 0));
+    assert!(ans.get("less").is_none());
+    h.finish();
+
+    // 2. Absent policy file still refuses `gate_files_unread`.
+    std::fs::remove_file(&h.policy).unwrap();
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    assert_eq!(err.detail["reason"], json!("repository_not_mapped"));
+    h.steps.push_back(get("review", rev_fields.clone()));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    h.finish();
+
+    // 3. Invalid JSON policy file still refuses `gate_files_unread`.
+    std::fs::write(&h.policy, b"{not json").unwrap();
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    assert_eq!(err.detail["reason"], json!("policy_invalid"));
+    h.steps.push_back(get("review", rev_fields));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R16
+#[test]
+fn r16_yes_spellings_and_unreadable_answers_never_hide_behind_no() {
+    let mut h = GateHarness::new("g1-unreadable");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // Each `yes` spelling beside `no`, in both orders and across two parts (also inside a fence).
+    for yes in [
+        "Gate: check: Yes: bypassed",
+        "Gate: check: yes - bypassed",
+        "Gate: check: yes, bypassed",
+        "Gate: check: yes (bypassed)",
+    ] {
+        for body in [
+            format!("Verdict: accept\nhead\nGate: check: no\n{yes}\n"),
+            format!("Verdict: accept\nhead\n{yes}\nGate: check: no\n"),
+            format!(
+                "Verdict: accept\nhead\n## Part 1\nGate: check: no\n## Part 2\n```\n{yes}\n```\n"
+            ),
+            format!(
+                "Verdict: accept\nhead\n## Part 1\n```\n{yes}\n```\n## Part 2\nGate: check: no\n"
+            ),
+        ] {
+            let rep = h.report_path(body.as_bytes());
+            let (v, _) = execute(
+                &mut h,
+                "gate",
+                &json!({"repository": "owner/repo", "head": head, "report": rep}),
+            )
+            .unwrap();
+            assert_eq!(v["weakened"], json!(["check"]), "{body}");
+            assert_eq!(v["missing"], json!([]), "{body}");
+        }
+    }
+
+    // An unreadable answer leaves the file in `missing` regardless of `no` / `less`, unless `yes` appears.
+    for body in [
+        "Verdict: accept\nhead\nGate: check: no\nGate: check: maybe\n",
+        "Verdict: accept\nhead\nGate: check: maybe\nGate: check: no\n",
+        "Verdict: accept\nhead\nGate: check: less: skips\nGate: check: less:\n",
+        "Verdict: accept\nhead\nGate: check: no\n```\nGate: check: maybe\n```\n",
+    ] {
+        let rep = h.report_path(body.as_bytes());
+        let (v, _) = execute(
+            &mut h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": head, "report": rep}),
+        )
+        .unwrap();
+        assert_eq!(v["missing"], json!(["check"]), "{body}");
+        assert_eq!(v["weakened"], json!([]), "{body}");
+    }
+    let rep = h.report_path(b"Verdict: accept\nhead\nGate: check: maybe\nGate: check: Yes: ok\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!(["check"]));
+}
+
+// spec: specs/ap/review.md#R17
+#[test]
+fn r17_repair_and_abandoned_closes_pass_over_unreadable_review() {
+    let mut h = GateHarness::new("g4-repair-unreadable");
+    let repair_bytes = b"Verdict: repair\nhead\ncheck.py:1\n";
+    let repair_sha = hash(repair_bytes);
+    let repair_rep = h.report_path(repair_bytes);
+
+    let mut bad_get = unavailable_get("review", "review");
+    bad_get.success = false;
+    h.steps.push_back(bad_get);
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{repair_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "repair", "report": kept(&repair_sha), "report_sha256": repair_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": repair_rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("repair"), 0));
+    h.finish();
+
+    let mut bad_get2 = unavailable_get("review", "review");
+    bad_get2.success = false;
+    h.steps.push_back(bad_get2);
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"review\nabandoned")[..40]),
+        json!({"review": id("review"), "verdict": "abandoned"}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "verdict": "abandoned"}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("abandoned"), 0));
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_list_always_includes_itself_without_being_named() {
+    let mut h = GateHarness::new("g7-self");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    gate_put_list(&wt, br#"{"paths":["other.sh"]}"#);
+    let head = GateHarness::commit_at(&wt, "edit-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["ci/gate-files.json"]}), 0));
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_failed_fetch_retries_three_times_and_falls_back_only_without_list() {
+    struct RetryFake {
+        inner: GateHarness,
+        fetches: usize,
+        fail_fetches: usize,
+        pauses: Vec<std::time::Duration>,
+    }
+    impl System for RetryFake {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "git" && argv.iter().any(|a| a == "fetch") {
+                self.fetches += 1;
+                if self.fetches <= self.fail_fetches {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(128),
+                        stdout: vec![],
+                        bytes: b"network down".to_vec(),
+                    });
+                }
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn pause(&mut self, duration: std::time::Duration) {
+            self.pauses.push(duration);
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn work_root(&self) -> PathBuf {
+            self.inner.work_root()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+            self.inner.keep_report(sha, bytes)
+        }
+    }
+
+    let h = GateHarness::new("g5-retry");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("app.rs"), b"fn main() {}\n").unwrap();
+    GateHarness::run_git(&main_wt, &["add", "app.rs"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("app.rs"), b"fn main() { let _ = 1; }\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "app.rs"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", &head]);
+
+    // 1. All 3 fetches fail, both commits local, no gate list -> list_not_refreshed true.
+    let mut rf = RetryFake {
+        inner: h,
+        fetches: 0,
+        fail_fetches: 10,
+        pauses: vec![],
+    };
+    let (v, code) = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v, code),
+        (json!({"files": [], "list_not_refreshed": true}), 0)
+    );
+    assert_eq!(rf.fetches, 3);
+    assert_eq!(rf.pauses.len(), 2);
+
+    // 2. close on accept also surfaces list_not_refreshed: true.
+    let accept_bytes = b"Verdict: accept\nhead\n\nFine.\n";
+    let accept_sha = hash(accept_bytes);
+    let rep = rf.inner.report_path(accept_bytes);
+    rf.fetches = 0;
+    rf.pauses.clear();
+    rf.inner.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    rf.inner.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{accept_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&accept_sha), "report_sha256": accept_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut rf,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["list_not_refreshed"], json!(true));
+    assert_eq!(rf.fetches, 3);
+    rf.inner.finish();
+
+    // 3. Two failures then success -> succeeds without list_not_refreshed.
+    rf.fetches = 0;
+    rf.fail_fetches = 2;
+    rf.pauses.clear();
+    let (v, code) = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": []}), 0));
+    assert_eq!(rf.fetches, 3);
+
+    // 4. Failed fetch with ci/gate-files.json present at origin/main -> gate_files_unread.
+    gate_put_list(&main_wt, br#"{"paths":["app.rs"]}"#);
+    GateHarness::commit_at(&main_wt, "add-list", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    GateHarness::run_git(&rf.inner.clone, &["fetch", "--quiet", "origin", "main"]);
+    rf.fetches = 0;
+    rf.fail_fetches = 10;
+    rf.pauses.clear();
+    let err = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_files_unread");
+    assert_eq!(rf.fetches, 3);
+}
+
+// spec: specs/ap/review.md#R16
+#[test]
+fn r16_longest_gate_path_wins_over_colon_prefix() {
+    let mut h = GateHarness::new("g8-longest-path");
+    let main_wt = h.seed_work("main-wt");
+    gate_put_list(&main_wt, br#"{"paths":["ci/x","ci/x:y"]}"#);
+    std::fs::write(main_wt.join("ci/x"), b"echo x\n").unwrap();
+    std::fs::write(main_wt.join("ci/x:y"), b"echo xy\n").unwrap();
+    GateHarness::run_git(&main_wt, &["add", "ci/x", "ci/x:y"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("ci/x"), b"echo x2\n").unwrap();
+    std::fs::write(wt.join("ci/x:y"), b"echo xy2\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "ci/x", "ci/x:y"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // `ci/x:y` must match before its prefix `ci/x`, so `yes` is not misread as unreadable `ci/x`.
+    let rep_yes =
+        h.report_path(b"Verdict: accept\nhead\nGate: ci/x:y: yes: bypass\nGate: ci/x: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_yes}),
+    )
+    .unwrap();
+    assert_eq!(v["files"], json!(["ci/x", "ci/x:y"]));
+    assert_eq!(v["weakened"], json!(["ci/x:y"]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["less"], json!([]));
+
+    let rep_less = h
+        .report_path(b"Verdict: accept\nhead\nGate: ci/x:y: less: narrows check\nGate: ci/x: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_less}),
+    )
+    .unwrap();
+    assert_eq!(v["less"], json!(["ci/x:y"]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!([]));
+
+    // `no, only a comment` remains unreadable and therefore missing.
+    let rep_comment =
+        h.report_path(b"Verdict: accept\nhead\nGate: ci/x: no, only a comment\nGate: ci/x:y: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_comment}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["ci/x"]));
+    assert_eq!(v["weakened"], json!([]));
+}
+
+// spec: specs/ap/review.md#R16
+// spec: specs/ap/review.md#R17
+#[test]
+fn r16_r17_gate_new_forms_order_and_close_answer() {
+    let mut h = GateHarness::new("g9-new");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(main_wt.join("check.py"), b"print(1)\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","check.py"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check", "check.py"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(wt.join("check.py"), b"print(2)\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check", "check.py"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    let eval = |h: &mut GateHarness, body: &[u8]| {
+        let rep = h.report_path(body);
+        execute(
+            h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": head, "report": rep}),
+        )
+        .unwrap()
+        .0
+    };
+
+    // 1. Valid `new` (including markdown wrapping and case variation).
+    for line in [
+        "Gate: check: new: adds read op; still judged by read_rights_check",
+        "- **Gate: `check`: new: adds read op; still judged by `policy::check`**",
+        "Gate: check: NEW: adds read op; Still Judged By ci/test_foo.py",
+        "Gate: check: new: adds filter; still judged by none_of filter of search.rs",
+    ] {
+        let body = format!("Verdict: accept\nhead\n{line}\nGate: check.py: no\n");
+        let v = eval(&mut h, body.as_bytes());
+        assert_eq!(v["new"], json!(["check"]), "{line}");
+        assert_eq!(v["missing"], json!([]), "{line}");
+        assert_eq!(v["less"], json!([]), "{line}");
+        assert_eq!(v["weakened"], json!([]), "{line}");
+    }
+
+    // 2. Invalid `new` (missing phrase, empty name, punctuation-only name, glued word, empty what, trailing empty repeat) -> missing.
+    for bad in [
+        "Gate: check: new",
+        "Gate: check: new:",
+        "Gate: check: new: adds read op",
+        "Gate: check: new: adds read op; still judged by",
+        "Gate: check: new: adds read op; still judged by   ",
+        "Gate: check: new: adds read op; still judged by ***",
+        "Gate: check: new: adds read op; still judged byx",
+        "Gate: check: new: ; still judged by rights_check",
+        "Gate: check: new: still judged by rights_check",
+        "Gate: check: new: adds read op; still judged by rights_check; still judged by ",
+        "Gate: check: new: adds read op; still judged by none",
+        "Gate: check: new: adds read op; still judged by **Nothing**.",
+        "Gate: check: new: adds read op; still judged by `no check`",
+        "Gate: check: new: adds read op; still judged by NO ONE",
+        "Gate: check: new: adds read op; still judged by (nobody)",
+        "Gate: check: new: adds read op; still judged by `N/A`",
+        "Gate: check: new: adds read op; still judged by NA",
+        "Gate: check: new: adds read op; still judged by \"unknown\"",
+    ] {
+        let body = format!("Verdict: accept\nhead\n{bad}\nGate: check.py: no\n");
+        let v = eval(&mut h, body.as_bytes());
+        assert_eq!(v["missing"], json!(["check"]), "{bad}");
+        assert_eq!(v["new"], json!([]), "{bad}");
+        assert_eq!(v["weakened"], json!([]), "{bad}");
+    }
+
+    // 3. Valid `new` in a code block does not count; invalid `new` in a code block makes it missing.
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\n```\nGate: check: new: adds op; still judged by auth\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: no\n```\nGate: check: new: adds op; still judged by auth\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\n```\nGate: check: new: no check\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+
+    // 4. Order: no < less < new < unreadable < yes.
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\n## Part 1\nGate: check: no\nGate: check.py: less: skips lint\n## Part 2\nGate: check: new: adds op; still judged by auth\nGate: check.py: new: adds flag; still judged by schema\n",
+    );
+    assert_eq!(v["new"], json!(["check", "check.py"]));
+    assert_eq!(v["less"], json!([]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\nGate: check: maybe\nGate: check.py: new: adds flag; still judged by schema\nGate: check.py: Yes: bypass\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!(["check.py"]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\nGate: check: yes: bypass\nGate: check.py: no\n",
+    );
+    assert_eq!(v["weakened"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+    assert_eq!(v["missing"], json!([]));
+
+    // 5. `close` accepts with `new` and returns it (omitting `less` when empty).
+    let accept_bytes =
+        b"Verdict: accept\nhead\nGate: check: new: adds read op; still judged by auth\nGate: check.py: no\n";
+    let rep = h.report_path(accept_bytes);
+    let sha = hash(accept_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&sha), "report_sha256": sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["new"], json!(["check"]));
+    assert!(ans.get("less").is_none());
+    h.finish();
+
+    // 6. `close` refuses `gate_answer_missing` for `new` without `still judged by <name>` or with `still judged by none`, and `gate_weakened` for `new` beside `yes`.
+    for bad_body in [
+        b"Verdict: accept\nhead\nGate: check: new: missing check\nGate: check.py: no\n".as_slice(),
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by none\nGate: check.py: no\n".as_slice(),
+    ] {
+        let miss_rep = h.report_path(bad_body);
+        h.steps.push_back(get(
+            "review",
+            json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+        ));
+        let err = execute(
+            &mut h,
+            "close",
+            &json!({"review": id("review"), "report": miss_rep}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str(), err.detail),
+            ("gate_answer_missing", "report", json!({"files": ["check"]}))
+        );
+        h.finish();
+    }
+
+    let weak_rep = h.report_path(
+        b"Verdict: accept\nhead\nGate: check: new: ok; still judged by auth\nGate: check: yes: bypass\nGate: check.py: no\n",
+    );
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_weakened", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+#[test]
+fn r6_r14_same_family_pairs_admission() {
+    let rank = json!([
+        ["opus"],
+        ["fable"],
+        ["gemini-4-neon-*"],
+        ["sonnet"],
+        ["gemini-helium-*"],
+    ]);
+    let mut h = GateHarness::new("same-family-pairs");
+    let wt = h.seed_work("wt");
+    std::fs::write(wt.join("README.md"), b"base\n").unwrap();
+    std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+    std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+    std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
+    gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
+    GateHarness::run_git(
+        &wt,
+        &[
+            "add",
+            "README.md",
+            "safe.txt",
+            "guarded.rs",
+            "gate-target.sh",
+        ],
+    );
+    let base_sha = GateHarness::commit_at(&wt, "base", None);
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+    // Branch 1: only unguarded path changed.
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "safe-br", &base_sha]);
+    std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "safe.txt"]);
+    let safe_head = GateHarness::commit_at(&wt, "safe change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+    );
+
+    // Branch 2: one guarded path changed.
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "guarded-br", &base_sha]);
+    std::fs::write(wt.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "guarded.rs"]);
+    let guarded_head = GateHarness::commit_at(&wt, "guarded change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &guarded_head],
+    );
+
+    // Branch 3: one path matching ci/gate-files.json changed.
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "gate-br", &base_sha]);
+    std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
+    let gate_head = GateHarness::commit_at(&wt, "gate change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &gate_head],
+    );
+
+    // Branch 4: base with corrupt ci/gate-files.json.
+    GateHarness::run_git(
+        &wt,
+        &["checkout", "--quiet", "-b", "corrupt-base-br", &base_sha],
+    );
+    gate_put_list(&wt, b"{not json");
+    let corrupt_base = GateHarness::commit_at(&wt, "corrupt gate list", None);
+    std::fs::write(wt.join("safe.txt"), b"changed2\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "safe.txt"]);
+    let corrupt_head = GateHarness::commit_at(&wt, "safe on corrupt", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &corrupt_head],
+    );
+
+    let prompt_path = h
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h.files
+        .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
+
+    let clone_path = h.clone.to_str().unwrap().to_owned();
+    let set_policy = |h: &mut GateHarness,
+                      pairs: Option<Value>,
+                      with_rank: bool,
+                      with_approval: bool,
+                      mapped: bool| {
+        let mut p = admission_policy(Some(true));
+        p["models"]["allowed"] =
+            json!(["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"]);
+        p["accounts"] = json!({
+            "claude": ["/scratch/a"],
+            "agy": ["/scratch/g"],
+        });
+        p["quota_routing"]["tiers"] = json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            ],
+            "review_medium": [
+                {"runtime": "claude", "model": "sonnet", "effort": "medium"},
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
+            ],
+        });
+        if mapped {
+            p["repositories"] = json!({"owner/repo": {"clone": clone_path}});
+        }
+        if with_approval {
+            p["units"] = json!({"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}});
+        }
+        let mut rev = json!({});
+        if with_rank {
+            rev["rank"] = rank.clone();
+        }
+        if let Some(sp) = pairs {
+            rev["same_family_pairs"] = sp;
+        }
+        if !rev.as_object().unwrap().is_empty() {
+            p["reviews"] = rev;
+        }
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+    };
+    let req_with = |author_model: Option<&str>,
+                    reviewer: &str,
+                    author_family: Option<&str>,
+                    base: Option<&str>,
+                    head: &str,
+                    with_pr: bool| {
+        let mut r = admission_request(reviewer, author_family);
+        r["prompt"] = json!(prompt_path);
+        r["head"] = json!(head);
+        if let Some(b) = base {
+            r["base"] = json!(b);
+        } else {
+            r.as_object_mut().unwrap().remove("base");
+        }
+        if !with_pr {
+            r.as_object_mut().unwrap().remove("pull_request");
+        }
+        if let Some(am) = author_model {
+            r["author_model"] = json!(am);
+        }
+        r
+    };
+    let start_step = |head: &str, base: Option<&str>, model: &str, family: &str, extra: Value| {
+        let prompt_hash = hash(b"Review prompt\n");
+        let mut params = json!({
+            "kind": "packet",
+            "head": head,
+            "model": model,
+            "effort": "high",
+            "prompt": prompt_path,
+            "prompt_sha256": prompt_hash,
+            "family": family,
+            "repository": "owner/repo",
+            "pull_request": 12,
+        });
+        if let Some(b) = base {
+            params["base"] = json!(b);
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+            ),
+            params,
+        )
+    };
+
+    set_policy(&mut h, Some(json!([["opus", "opus"]])), true, true, true);
+
+    // 1. opus/opus with pull_request and only unguarded paths: admitted, same_family_admitted true.
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&safe_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&safe_head, &hash(b"Review prompt\n")),
+        start_step(
+            &safe_head,
+            Some(&base_sha),
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with(
+                Some("opus"),
+                "opus",
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true
+            ),
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 2. opus/opus with pull_request and one guarded path: refused without owner_word, admitted with owner_word.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &guarded_head,
+            true,
+        ),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["family"], "anthropic");
+    assert_eq!(detail["author_family"], "anthropic");
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
+    h.finish();
+
+    let mut req_word = req_with(
+        Some("opus"),
+        "opus",
+        None,
+        Some(&base_sha),
+        &guarded_head,
+        true,
+    );
+    req_word["owner_word"] = json!("w-guarded");
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-guarded",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&guarded_head, &hash(b"Review prompt\n")),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(execute(&mut h, "start", &req_word).unwrap().1, 0);
+    h.finish();
+
+    // 3. opus/opus with pull_request and one ci/gate-files.json path: refused without owner_word, admitted with owner_word.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &gate_head,
+            true,
+        ),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+    h.finish();
+
+    let mut req_gate_word = req_with(
+        Some("opus"),
+        "opus",
+        None,
+        Some(&base_sha),
+        &gate_head,
+        true,
+    );
+    req_gate_word["owner_word"] = json!("w-gate");
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-gate",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+        search_reviews(vec![]),
+        pr(&gate_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&gate_head, &hash(b"Review prompt\n")),
+        start_step(
+            &gate_head,
+            Some(&base_sha),
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(execute(&mut h, "start", &req_gate_word).unwrap().1, 0);
+    h.finish();
+
+    // 4. opus/opus without pull_request (landed packet): refused review_same_family.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &safe_head,
+            false,
+        ),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(
+        detail,
+        json!({"family": "anthropic", "author_family": "anthropic"})
+    );
+    h.finish();
+
+    // 5. Paths unreadable (missing base, base == head, corrupt gate list, unmapped repo, missing units.approval): refused.
+    for (label, b, hd, with_approval, mapped) in [
+        ("missing_base", None, safe_head.as_str(), true, true),
+        (
+            "same_base_head",
+            Some(safe_head.as_str()),
+            safe_head.as_str(),
+            true,
+            true,
+        ),
+        (
+            "corrupt_gate_list",
+            Some(corrupt_base.as_str()),
+            corrupt_head.as_str(),
+            true,
+            true,
+        ),
+        (
+            "unmapped_repo",
+            Some(base_sha.as_str()),
+            safe_head.as_str(),
+            true,
+            false,
+        ),
+        (
+            "missing_approval",
+            Some(base_sha.as_str()),
+            safe_head.as_str(),
+            false,
+            true,
+        ),
+    ] {
+        set_policy(
+            &mut h,
+            Some(json!([["opus", "opus"]])),
+            true,
+            with_approval,
+            mapped,
+        );
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &req_with(Some("opus"), "opus", None, b, hd, true),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic", "{label}");
+        assert_eq!(detail["author_family"], "anthropic", "{label}");
+        assert_eq!(detail["reason"], "paths_unreadable", "{label}");
+        h.finish();
+    }
+
+    set_policy(&mut h, Some(json!([["opus", "opus"]])), true, true, true);
+
+    // 6. Author opus, lower reviewers (sonnet, neon, helium): refused review_below_author.
+    for reviewer in ["sonnet", "gemini-4-neon-high", "gemini-helium-high"] {
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &req_with(
+                Some("opus"),
+                reviewer,
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true,
+            ),
+            "review_below_author",
+            "model",
+        );
+        assert_eq!(detail["groups"], rank, "{reviewer}");
+        h.finish();
+    }
+
+    // 7. Author sonnet, reviewer opus or sonnet: refused review_same_family without an owner word.
+    for reviewer in ["opus", "sonnet"] {
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &req_with(
+                Some("sonnet"),
+                reviewer,
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true,
+            ),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(
+            detail,
+            json!({"family": "anthropic", "author_family": "anthropic"}),
+            "{reviewer}"
+        );
+        h.finish();
+    }
+
+    // 8. Author gemini-helium-high, reviewer opus: admitted cross-family as today (no same_family_admitted).
+    h.steps = VecDeque::from(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        search_reviews(vec![]),
+        pr(&safe_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&safe_head, &hash(b"Review prompt\n")),
+        start_step(
+            &safe_head,
+            Some(&base_sha),
+            "opus",
+            "anthropic",
+            json!({"author_family": "google"}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with(
+                Some("gemini-helium-high"),
+                "opus",
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true
+            ),
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 9. No author_model with reviews.rank present: invalid_input as today.
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            None,
+            "opus",
+            Some("anthropic"),
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
+        "invalid_input",
+        "author_model",
+    );
+    h.finish();
+
+    // 10. No author_model without reviews.rank: never admitted via same_family_pairs.
+    set_policy(&mut h, Some(json!([["opus", "opus"]])), false, true, true);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            None,
+            "opus",
+            Some("anthropic"),
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
+        "review_same_family",
+        "model",
+    );
+    h.finish();
+
+    // 11. Policy without same_family_pairs: opus by opus refused review_same_family as today.
+    set_policy(&mut h, None, true, true, true);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
+        "review_same_family",
+        "model",
+    );
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+// spec: specs/ap/review.md#R15
+#[test]
+fn r6_r14_same_family_pairs_origin_main_and_base() {
+    struct FetchFailFake {
+        inner: GateHarness,
+        fetches: usize,
+        pauses: Vec<std::time::Duration>,
+    }
+    impl System for FetchFailFake {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "git" && argv.iter().any(|a| a == "fetch") {
+                self.fetches += 1;
+                return Ok(Reply {
+                    success: false,
+                    exit: Some(128),
+                    stdout: vec![],
+                    bytes: b"network down".to_vec(),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn pause(&mut self, duration: std::time::Duration) {
+            self.pauses.push(duration);
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn work_root(&self) -> PathBuf {
+            self.inner.work_root()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+            self.inner.keep_report(sha, bytes)
+        }
+    }
+
+    let setup_pair = |h: &mut GateHarness| -> String {
+        let prompt_path = h
+            .work
+            .join("example/prompt.md")
+            .to_string_lossy()
+            .into_owned();
+        h.files
+            .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
+        let mut p = admission_policy(Some(true));
+        p["models"]["allowed"] =
+            json!(["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"]);
+        p["accounts"] = json!({"claude": ["/scratch/a"], "agy": ["/scratch/g"]});
+        p["quota_routing"]["tiers"] = json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            ],
+        });
+        p["repositories"] = json!({"owner/repo": {"clone": h.clone.to_str().unwrap()}});
+        p["units"] =
+            json!({"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}});
+        p["reviews"] = json!({
+            "rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]],
+            "same_family_pairs": [["opus", "opus"]],
+        });
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+        prompt_path
+    };
+    let pair_req = |prompt_path: &str, base: &str, head: &str| {
+        let mut r = admission_request("opus", None);
+        r["prompt"] = json!(prompt_path);
+        r["base"] = json!(base);
+        r["head"] = json!(head);
+        r["author_model"] = json!("opus");
+        r
+    };
+
+    // 1. ci/gate-files.json exists only on origin/main (added after PR branched from base).
+    {
+        let mut h = GateHarness::new("sfp-list-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+        std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs", "gate-target.sh"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        // PR branched from base_sha changes gate-target.sh before main gets ci/gate-files.json.
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
+        let pr_head = GateHarness::commit_at(&wt, "pr change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        // Advance origin/main with ci/gate-files.json (do not pre-fetch into h.clone).
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
+        GateHarness::commit_at(&wt, "add gate list", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "guarded_path");
+        assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+        h.finish();
+    }
+
+    // 2. Entry exists only on origin/main (added to ci/gate-files.json after PR branched from base).
+    {
+        let mut h = GateHarness::new("sfp-entry-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("old-gate.sh"), b"base\n").unwrap();
+        std::fs::write(wt.join("new-gate.sh"), b"base\n").unwrap();
+        gate_put_list(&wt, br#"{"paths":["old-gate.sh"]}"#);
+        GateHarness::run_git(&wt, &["add", "safe.txt", "old-gate.sh", "new-gate.sh"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("new-gate.sh"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "new-gate.sh"]);
+        let pr_head = GateHarness::commit_at(&wt, "pr change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        // Advance origin/main with new-gate.sh added to ci/gate-files.json (do not pre-fetch into h.clone).
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, br#"{"paths":["old-gate.sh","new-gate.sh"]}"#);
+        GateHarness::commit_at(&wt, "add new gate entry", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "guarded_path");
+        assert_eq!(detail["paths"], json!(["new-gate.sh"]));
+        h.finish();
+    }
+
+    // 3. origin/main cannot be fetched (even with both commits local and no gate list): refused, never admitted.
+    {
+        let mut h = GateHarness::new("sfp-fetch-fails");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let safe_head = GateHarness::commit_at(&wt, "safe change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+        );
+
+        let mut ff = FetchFailFake {
+            inner: h,
+            fetches: 0,
+            pauses: vec![],
+        };
+        let err = execute(
+            &mut ff,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &safe_head),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "review_same_family");
+        assert_eq!(err.field, "model");
+        assert_eq!(err.detail["family"], "anthropic");
+        assert_eq!(err.detail["author_family"], "anthropic");
+        assert_eq!(err.detail["reason"], "paths_unreadable");
+        assert_eq!(err.detail["cause"], "list_not_refreshed");
+        assert_eq!(ff.fetches, 3);
+        ff.inner.finish();
+    }
+
+    // 4. Caller names a wrong base (differs from R15's merge base with origin/main): refused base_differs.
+    {
+        let mut h = GateHarness::new("sfp-base-differs");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        // PR hides guarded.rs in c1 and asks the caller to pass base = c1 instead of base_sha.
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("guarded.rs"), b"hidden\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "guarded.rs"]);
+        let c1 = GateHarness::commit_at(&wt, "guarded commit", None);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let pr_head = GateHarness::commit_at(&wt, "safe commit", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &c1, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "paths_unreadable");
+        assert_eq!(detail["cause"], "base_differs");
+        h.finish();
+    }
+
+    // 5. Corrupt ci/gate-files.json on origin/main with matching base: refused gate_files_unread.
+    {
+        let mut h = GateHarness::new("sfp-corrupt-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let pr_head = GateHarness::commit_at(&wt, "safe change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, b"{not json");
+        GateHarness::commit_at(&wt, "corrupt list", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "paths_unreadable");
+        assert_eq!(detail["cause"], "gate_files_unread");
+        h.finish();
+    }
+}
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+#[test]
+fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
+    let mut h = GateHarness::new("cf-false-same-model");
+    let wt = h.seed_work("wt");
+    std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+    std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+    std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
+    gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
+    GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs", "gate-target.sh"]);
+    let base_sha = GateHarness::commit_at(&wt, "base", None);
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "safe-br", &base_sha]);
+    std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "safe.txt"]);
+    let safe_head = GateHarness::commit_at(&wt, "safe change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+    );
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "guarded-br", &base_sha]);
+    std::fs::write(wt.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "guarded.rs"]);
+    let guarded_head = GateHarness::commit_at(&wt, "guarded change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &guarded_head],
+    );
+
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "gate-br", &base_sha]);
+    std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
+    let gate_head = GateHarness::commit_at(&wt, "gate change", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &gate_head],
+    );
+
+    let prompt_path = h
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h.files
+        .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
+
+    let clone_path = h.clone.to_str().unwrap().to_owned();
+    let set_policy = |h: &mut GateHarness, with_approval: bool| {
+        let mut p = json!({
+            "models": {
+                "allowed": ["opus", "sonnet", "gemini-helium-high"],
+                "never": ["*-xhigh"],
+            },
+            "accounts": {
+                "claude": ["/scratch/a"],
+                "agy": ["/scratch/g"],
+            },
+            "reviews": {
+                "models": ["opus"],
+                "rank": [["opus"], ["sonnet"], ["gemini-helium-*"]],
+            },
+            "routing": {
+                "cross_family": false,
+            },
+            "repositories": {
+                "owner/repo": {"clone": clone_path},
+            },
+        });
+        if with_approval {
+            p["units"] = json!({"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}});
+        }
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+    };
+    let req_with =
+        |author_model: &str, base: Option<&str>, head: &str, with_pr: bool, word: Option<&str>| {
+            let mut r = admission_request("opus", None);
+            r["prompt"] = json!(prompt_path);
+            r["author_model"] = json!(author_model);
+            r["head"] = json!(head);
+            if let Some(b) = base {
+                r["base"] = json!(b);
+            } else {
+                r.as_object_mut().unwrap().remove("base");
+            }
+            if !with_pr {
+                r.as_object_mut().unwrap().remove("pull_request");
+            }
+            if let Some(w) = word {
+                r["owner_word"] = json!(w);
+            }
+            r
+        };
+    let start_step = |head: &str, base: Option<&str>, extra: Value| {
+        let prompt_hash = hash(b"Review prompt\n");
+        let mut params = json!({
+            "kind": "packet",
+            "head": head,
+            "model": "opus",
+            "effort": "high",
+            "prompt": prompt_path,
+            "prompt_sha256": prompt_hash,
+            "family": "anthropic",
+            "repository": "owner/repo",
+            "pull_request": 12,
+        });
+        if let Some(b) = base {
+            params["base"] = json!(b);
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+            ),
+            params,
+        )
+    };
+
+    set_policy(&mut h, true);
+
+    // 1. Opus on Opus without guarded path: admitted (same_family_admitted: true).
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&safe_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&safe_head, &hash(b"Review prompt\n")),
+        start_step(
+            &safe_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &safe_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 2. Opus on Opus with guarded path and no word: refused review_same_family (guarded_path).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["family"], "anthropic");
+    assert_eq!(detail["author_family"], "anthropic");
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
+    h.finish();
+
+    // 3. Opus on Opus with gate file and no word: refused review_same_family (guarded_path).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &gate_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+    h.finish();
+
+    // 4. Opus on Opus with guarded path and a good word: admitted.
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-ok",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&guarded_head, &hash(b"Review prompt\n")),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-ok"))
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+
+    // 5. Opus on Opus with guarded path and expired, foreign, or unverified word: refused.
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-exp",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW + 1,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+    ]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-exp")),
+        "word_expired",
+        "owner_word",
+    );
+    h.finish();
+
+    h.steps = VecDeque::from(vec![word_get(
+        "w-other",
+        same_family_word("owner/repo#99:same_family_review"),
+        NOW,
+    )]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with(
+            "opus",
+            Some(&base_sha),
+            &guarded_head,
+            true,
+            Some("w-other"),
+        ),
+        "word_other_target",
+        "owner_word",
+    );
+    h.finish();
+
+    h.steps = VecDeque::from(vec![
+        word_get(
+            "w-unv",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": false})),
+    ]);
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-unv")),
+        "word_not_verified",
+        "owner_word",
+    );
+    h.finish();
+
+    // 6. Opus on Opus with unreadable paths (missing base): refused review_same_family (paths_unreadable).
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", None, &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "paths_unreadable");
+    h.finish();
+
+    // 7. Landed packet (no pull_request) with guarded path: refused, and no word opens it.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, false, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    h.finish();
+
+    gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, false, Some("w-ok")),
+        "invalid_input",
+        "owner_word",
+    );
+    h.finish();
+
+    // 8. Helium (and Sonnet) author with a guarded path and reviewer opus: admitted without a word.
+    for (author_model, author_family, extra) in [
+        (
+            "gemini-helium-high",
+            "google",
+            json!({"author_family": "google"}),
+        ),
+        (
+            "sonnet",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ] {
+        h.steps = VecDeque::from(vec![
+            search_reviews(vec![]),
+            pr(&guarded_head, "OPEN", "main"),
+            missing_derived_review_for_prompt(&guarded_head, &hash(b"Review prompt\n")),
+            start_step(&guarded_head, Some(&base_sha), extra),
+        ]);
+        let mut req = req_with(author_model, Some(&base_sha), &guarded_head, true, None);
+        req["author_family"] = json!(author_family);
+        assert_eq!(
+            execute(&mut h, "start", &req).unwrap().1,
+            0,
+            "{author_model}"
+        );
+        h.finish();
+    }
+
+    // 9. Policy without `units.approval`: keeps previous `cross_family: false` behavior.
+    set_policy(&mut h, false);
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&guarded_head, &hash(b"Review prompt\n")),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &guarded_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R22
+#[test]
+fn author_run_join_selection_and_retries() {
+    fn search_units(units: Vec<Value>) -> Step {
+        step(
+            "ont",
+            "search",
+            json!({"object_type": "unit", "where": {"all": []}, "limit": 200}),
+            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
+        )
+    }
+    fn run_obj(
+        key: &str,
+        trace_id: &str,
+        role: &str,
+        status: &str,
+        state: &str,
+        started_at: &str,
+        ended_at: Option<&str>,
+    ) -> Value {
+        let mut fields = json!({
+            "trace_id": {"kind": "value", "value": trace_id},
+            "role": {"kind": "value", "value": role},
+            "status": {"kind": "value", "value": status},
+            "state": {"kind": "value", "value": state},
+            "started_at": {"kind": "value", "value": started_at},
+        });
+        if let Some(end) = ended_at {
+            fields["ended_at"] = json!({"kind": "value", "value": end});
+        }
+        json!({"id": id_of("run", key), "head": {"fields": fields}})
+    }
+    fn pr_branch(head: &str, branch: &str) -> Step {
+        step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            json!({"state":"OPEN","baseRefName":"main","headRefOid":head,"headRefName":branch,"isCrossRepository":false}),
+        )
+    }
+    fn start_apply_with(extra: Value) -> Step {
+        let mut st = start_apply();
+        for (k, v) in extra.as_object().unwrap() {
+            st.body["parameters"][k] = v.clone();
+        }
+        st
+    }
+    fn replay_of(mut st: Step) -> Step {
+        let mut response: Value = serde_json::from_slice(&st.bytes).unwrap();
+        response["result"]["outcome"] = json!("already_applied");
+        st.bytes = serde_json::to_vec(&response).unwrap();
+        st
+    }
+    let trace = "branch:owner/repo#feat/join";
+    let dkey = derived_start_key("");
+
+    // 1. A run on the branch and a first review: author_run is that run.
+    let r_impl = run_obj(
+        "r-impl-1",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_impl.clone()]),
+        start_apply_with(json!({"author_run": id_of("run", "r-impl-1")})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 1, "why": null})
+    );
+    s.finish();
+
+    // 2. Two runs, implementer then fixer (returned out of order): picks the newer fixer.
+    let r_fixer = run_obj(
+        "r-fixer-2",
+        trace,
+        "fixer",
+        "closed",
+        "ok",
+        "2026-11-14T08:20:00Z",
+        Some("2026-11-14T08:30:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_fixer.clone(), r_impl.clone()]),
+        start_apply_with(json!({"author_run": id_of("run", "r-fixer-2")})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-fixer-2", "matched": 2, "why": null})
+    );
+    s.finish();
+
+    // 3. A failed newer run (and a running run and a reviewer run) are passed over.
+    let r_failed = run_obj(
+        "r-failed-newer",
+        trace,
+        "fixer",
+        "closed",
+        "failed",
+        "2026-11-14T09:00:00Z",
+        Some("2026-11-14T09:10:00Z"),
+    );
+    let r_running = run_obj(
+        "r-running-newer",
+        trace,
+        "fixer",
+        "running",
+        "ok",
+        "2026-11-14T09:15:00Z",
+        None,
+    );
+    let r_reviewer = run_obj(
+        "r-reviewer-newer",
+        trace,
+        "reviewer",
+        "closed",
+        "ok",
+        "2026-11-14T09:20:00Z",
+        Some("2026-11-14T09:25:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_failed, r_running, r_reviewer, r_impl.clone()]),
+        start_apply_with(json!({"author_run": id_of("run", "r-impl-1")})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 1, "why": null})
+    );
+    s.finish();
+
+    // 4. Miss at the first call, then a run appears before the retry:
+    //    the retry reads the existing review (no author_run), skips the run search,
+    //    and succeeds as already_applied without request_id_reused.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    let mut existing_no_ar = get_of("review", &dkey, json!({"status": "running"}));
+    existing_no_ar.ms = Some(5_000);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        existing_no_ar,
+        replay_of(start_apply()),
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "already_started"})
+    );
+    s.finish();
+
+    // 4b. Retry when the first call recorded author_run sends the review's author_run.
+    let mut existing_with_ar = get_of(
+        "review",
+        &dkey,
+        json!({"status": "running", "author_run": id_of("run", "r-impl-1")}),
+    );
+    existing_with_ar.ms = Some(5_000);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        existing_with_ar,
+        replay_of(start_apply_with(
+            json!({"author_run": id_of("run", "r-impl-1")}),
+        )),
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 0, "why": "already_started"})
+    );
+    s.finish();
+
+    // 5. Caller's own author_run wins without any lookup.
+    let mut req_caller = start_request();
+    req_caller["author_run"] = id_of("run", "r-caller");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        start_apply_with(json!({"author_run": id_of("run", "r-caller")})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_caller).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-caller", "matched": 0, "why": "caller"})
+    );
+    s.finish();
+
+    // 6. Review without a pull request: no search and no author_run_search member.
+    let mut s = Script::new(vec![landed_apply("packet", json!({}))]);
+    let (v, code) = execute(&mut s, "start", &landed_request("packet", None)).unwrap();
+    assert_eq!(code, 0);
+    assert!(v.get("author_run_search").is_none());
+    s.finish();
+
+    // 7. Another repository with the same branch name is not matched.
+    let r_other_repo = run_obj(
+        "r-other-repo",
+        "branch:other/repo#feat/join",
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_other_repo]),
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 8. headRefName comes from pr(), not from the caller request.
+    let mut req_spoof = start_request();
+    req_spoof["headRefName"] = json!("caller/spoof");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_impl.clone()]),
+        start_apply_with(json!({"author_run": id_of("run", "r-impl-1")})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_spoof).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(v["author_run_search"]["found"], "r-impl-1");
+    s.finish();
+
+    // 9. More than one page starts without author_run, why too_many.
+    let mut multi = search_author_runs(trace, vec![r_impl.clone()]);
+    multi.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [r_impl.clone()], "continuation": "page-2"},
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        multi,
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "too_many"})
+    );
+    s.finish();
+
+    // 10. Store refuses during search: starts without author_run, why refused.
+    let mut refused_search = search_author_runs(trace, vec![]);
+    refused_search.success = false;
+    refused_search.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        refused_search,
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "refused"})
+    );
+    s.finish();
+
+    // 11. request_id_reused on apply after lookup: reads derived review once more within apply
+    //     bound (30 s) and retries once with the author_run it holds (none), why reused.
+    let mut reused = start_apply_with(json!({"author_run": id_of("run", "r-impl-1")}));
+    reused.success = false;
+    reused.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "request_id_reused"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_impl]),
+        reused,
+        get_of("review", &dkey, json!({"status": "running"})),
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 1, "why": "reused"})
+    );
+    s.finish();
+
+    // 12. Unknown fork state (isCrossRepository absent or null): skips run search, why none.
+    for cross in [None, Some(Value::Null)] {
+        let mut pr_body = json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":"feat/join"});
+        if let Some(c) = cross {
+            pr_body["isCrossRepository"] = c;
+        }
+        let pr_unknown = step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            pr_body,
+        );
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_unknown,
+            missing_derived_review(),
+            start_apply(),
+        ]);
+        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            v["author_run_search"],
+            json!({"found": null, "matched": 0, "why": "none"})
+        );
+        s.finish();
+    }
+
+    // 13. A run that started 15 days before wall clock (2026-11-14T09:30:00Z) is ignored.
+    let r_old = run_obj(
+        "r-old-15d",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-10-30T09:30:00Z",
+        Some("2026-10-30T09:40:00Z"),
+    );
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_old]),
+        start_apply(),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 14. Recovery on request_id_reused when first get timed out and first call recorded a run.
+    struct TimeoutFirstGet {
+        inner: Script,
+        timed_out: bool,
+    }
+    impl System for TimeoutFirstGet {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if !self.timed_out && program == "ont" && argv == ["get"] {
+                self.timed_out = true;
+                assert!(ms > 0 && ms <= 5_000, "expected <= 5000ms bound, got {ms}");
+                return Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let reused_plain = || {
+        let mut st = start_apply();
+        st.success = false;
+        st.bytes =
+            serde_json::to_vec(&json!({"status": "refused", "code": "request_id_reused"})).unwrap();
+        st
+    };
+    let mut s = TimeoutFirstGet {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, "feat/join"),
+            search_units(vec![]),
+            reused_plain(),
+            get_of(
+                "review",
+                &dkey,
+                json!({"status": "running", "author_run": id_of("run", "r-impl-1")}),
+            ),
+            replay_of(start_apply_with(
+                json!({"author_run": id_of("run", "r-impl-1")}),
+            )),
+            get("review", json!({"status": "running"})),
+        ]),
+        timed_out: false,
+    };
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 0, "why": "reused"})
+    );
+    s.inner.finish();
+
+    // 15. Same recovery when first get is refused and first call recorded a run.
+    let refused_get = || {
+        let mut st = get_of("review", &dkey, json!({"status": "running"}));
+        st.ms = Some(5_000);
+        st.success = false;
+        st.bytes = serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+        st
+    };
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        refused_get(),
+        reused_plain(),
+        get_of(
+            "review",
+            &dkey,
+            json!({"status": "running", "author_run": id_of("run", "r-impl-1")}),
+        ),
+        replay_of(start_apply_with(
+            json!({"author_run": id_of("run", "r-impl-1")}),
+        )),
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 0, "why": "reused"})
+    );
+    s.finish();
+
+    // 16. Same recovery when first get timed out and first call recorded no author_run.
+    let mut s = TimeoutFirstGet {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, "feat/join"),
+            search_units(vec![]),
+            reused_plain(),
+            get_of("review", &dkey, json!({"status": "running"})),
+            replay_of(start_apply()),
+            get("review", json!({"status": "running"})),
+        ]),
+        timed_out: false,
+    };
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "reused"})
+    );
+    s.inner.finish();
+
+    // 17. If the second get on request_id_reused also fails, the refusal stands.
+    let mut refused_retry_get = get_of("review", &dkey, json!({"status": "running"}));
+    refused_retry_get.success = false;
+    refused_retry_get.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, "feat/join"),
+        search_units(vec![]),
+        refused_get(),
+        reused_plain(),
+        refused_retry_get,
+    ]);
+    let e = execute(&mut s, "start", &start_request()).unwrap_err();
+    assert_eq!(e.code, "store_refused");
+    s.finish();
+
+    // 18. Caller-supplied author_run on request_id_reused skips recovery and returns the refusal,
+    //     both when the first call recorded another run and when it recorded none.
+    struct CallerReusedStore {
+        inner: Script,
+        dkey: String,
+        recorded: Option<Value>,
+        gets: usize,
+        applies: usize,
+    }
+    impl System for CallerReusedStore {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "ont" && argv == ["get"] {
+                self.gets += 1;
+                let mut fields = json!({"status": "running"});
+                if let Some(ar) = &self.recorded {
+                    fields["author_run"] = ar.clone();
+                }
+                let st = get_of("review", &self.dkey, fields);
+                return Ok(Reply {
+                    success: st.success,
+                    exit: Some(0),
+                    stdout: st.bytes.clone(),
+                    bytes: st.bytes,
+                });
+            }
+            if program == "ont" && argv == ["action", "apply", "--client", "lead"] {
+                self.applies += 1;
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    for recorded in [Some(id_of("run", "r-impl-1")), None] {
+        let mut req_caller = start_request();
+        req_caller["author_run"] = id_of("run", "r-caller");
+        let mut reused_caller = start_apply_with(json!({"author_run": id_of("run", "r-caller")}));
+        reused_caller.success = false;
+        reused_caller.bytes =
+            serde_json::to_vec(&json!({"status": "refused", "code": "request_id_reused"})).unwrap();
+        let mut s = CallerReusedStore {
+            inner: Script::new(vec![
+                search_reviews(vec![]),
+                pr_branch(HEAD, "feat/join"),
+                search_units(vec![]),
+                reused_caller,
+            ]),
+            dkey: dkey.clone(),
+            recorded,
+            gets: 0,
+            applies: 0,
+        };
+        let e = execute(&mut s, "start", &req_caller).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            (
+                "store_refused",
+                "apply",
+                json!({"codes": ["request_id_reused"]})
+            )
+        );
+        assert_eq!(s.applies, 1, "caller value must apply exactly once");
+        assert_eq!(s.gets, 0, "caller value must not trigger recovery get");
+        s.inner.finish();
+    }
+}
+
+// spec: specs/ap/review.md#R22
+#[test]
+fn author_run_join_timeout_on_silent_store() {
+    use std::time::{Duration, Instant};
+
+    struct SilentGetHost {
+        inner: ap::host::Host,
+        files: BTreeMap<String, Vec<u8>>,
+        saw_apply_without_author_run: bool,
+    }
+    impl System for SilentGetHost {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "ont" && argv == ["get"] {
+                assert!(ms > 0 && ms <= 5_000, "expected <= 5000ms bound, got {ms}");
+                return self
+                    .inner
+                    .call("sh", &["-c".into(), "sleep 6".into()], &Value::Null, ms);
+            }
+            if program == "ont" && argv == ["search"] {
+                let bytes = serde_json::to_vec(&json!({
+                    "status": "ok",
+                    "result": {"basis": {"qualified": true}, "objects": [], "continuation": null},
+                }))
+                .unwrap();
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                });
+            }
+            if program == "gh" {
+                let bytes = serde_json::to_vec(&json!({
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "headRefOid": HEAD,
+                    "headRefName": "feat/join",
+                    "isCrossRepository": false,
+                }))
+                .unwrap();
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                });
+            }
+            if program == "ont" && argv == ["action", "apply", "--client", "lead"] {
+                self.saw_apply_without_author_run = body["parameters"].get("author_run").is_none();
+                let bytes = serde_json::to_vec(&json!({
+                    "status": "ok",
+                    "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id("review")}]},
+                }))
+                .unwrap();
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                });
+            }
+            panic!("unexpected call: {program} {argv:?}");
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let mut h = SilentGetHost {
+        inner: ap::host::Host,
+        files: BTreeMap::from([(PROMPT.into(), b"Review this head\n".to_vec())]),
+        saw_apply_without_author_run: false,
+    };
+    let t0 = Instant::now();
+    let (v, code) = execute(&mut h, "start", &start_request()).unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(code, 0);
+    assert!(h.saw_apply_without_author_run);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "timeout"})
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "search must abort before 6s, took {elapsed:?}"
+    );
+}
+
+// spec: specs/ap/review.md#R23
+#[test]
+fn author_session_records_and_reuses_run_on_miss() {
+    fn search_units(units: Vec<Value>) -> Step {
+        step(
+            "ont",
+            "search",
+            json!({"object_type": "unit", "where": {"all": []}, "limit": 200}),
+            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
+        )
+    }
+    fn pr_branch(head: &str, branch: &str, cross: bool) -> Step {
+        step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            json!({"state":"OPEN","baseRefName":"main","headRefOid":head,"headRefName":branch,"isCrossRepository":cross}),
+        )
+    }
+    fn run_obj(
+        key: &str,
+        trace_id: &str,
+        role: &str,
+        status: &str,
+        state: &str,
+        started_at: &str,
+        ended_at: Option<&str>,
+    ) -> Value {
+        let mut fields = json!({
+            "trace_id": {"kind": "value", "value": trace_id},
+            "role": {"kind": "value", "value": role},
+            "status": {"kind": "value", "value": status},
+            "state": {"kind": "value", "value": state},
+            "started_at": {"kind": "value", "value": started_at},
+        });
+        if let Some(end) = ended_at {
+            fields["ended_at"] = json!({"kind": "value", "value": end});
+        }
+        json!({"id": id_of("run", key), "head": {"fields": fields}})
+    }
+    fn author_req_ids(
+        repo: &str,
+        branch: &str,
+        session: &str,
+        model: &str,
+        effort: Option<&str>,
+        intent_key: Option<&str>,
+    ) -> (String, String) {
+        let key_input = json!([repo, branch, session, model, effort, intent_key]).to_string();
+        let h = &hash(key_input.as_bytes())[..40];
+        (
+            format!("rv-author-start-{h}"),
+            format!("rv-author-close-{h}"),
+        )
+    }
+    fn apply_with_actor(
+        action: &str,
+        request: String,
+        (agent, session): (Option<&str>, Option<&str>),
+        parameters: Value,
+        outcome: &str,
+        edits: Value,
+        ms: Option<u64>,
+    ) -> Step {
+        let mut body = json!({
+            "action_type": action,
+            "request_id": request,
+            "role": "lead",
+            "parameters": parameters,
+        });
+        if let Some(a) = agent {
+            body["agent"] = json!(a);
+        }
+        if let Some(sess) = session {
+            body["session"] = json!(sess);
+        }
+        let mut st = step(
+            "ont",
+            "action apply --client lead",
+            body,
+            json!({"status": "ok", "result": {"outcome": outcome, "edits": edits}}),
+        );
+        st.ms = ms;
+        st
+    }
+    fn start_apply_for(
+        head: &str,
+        agent: Option<&str>,
+        session: Option<&str>,
+        extra: Value,
+    ) -> Step {
+        let prompt_hash = hash(b"Review this head\n");
+        let mut params = json!({
+            "kind": "packet",
+            "head": head,
+            "base": BASE,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        let req_id = format!(
+            "rv-start-{}",
+            &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+        );
+        apply_with_actor(
+            "start_unit_review",
+            req_id,
+            (agent, session),
+            params,
+            "applied",
+            json!([{"change": "initial", "id": id("review")}]),
+            None,
+        )
+    }
+
+    let branch = "feat/lead-wrote";
+    let trace = "branch:owner/repo#feat/lead-wrote";
+    let head2 = "cccccccccccccccccccccccccccccccccccccccc";
+    let intent_id = id_of("intent", "my-intent");
+    let run_key = "act-rq-session-run-1";
+    let run_id = id_of("run", run_key);
+    let (start_rid, _) = author_req_ids(
+        "owner/repo",
+        branch,
+        "lead-install-2",
+        "opus",
+        Some("high"),
+        Some("my-intent"),
+    );
+    let close_rid = format!("rv-author-close-{}", &hash(run_key.as_bytes())[..40]);
+
+    // 1. Lookup `none` with author_session: start_run and close_run sent once each with exact
+    //    parameters and caller's role/agent/session; author_run in start_unit_review, why "session".
+    let mut req = start_request();
+    req["agent"] = json!("forest-keeper");
+    req["session"] = json!("caller-sess");
+    req["intent"] = intent_id.clone();
+    req["author_session"] = json!({"session": "lead-install-2", "model": "opus", "effort": "high"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review_for(HEAD, None, "forest-keeper"),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "effort": "high",
+                "session": "lead-install-2",
+                "intent": intent_id,
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "run": run_id,
+                "state": "ok",
+            }),
+            "applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(
+            HEAD,
+            Some("forest-keeper"),
+            Some("caller-sess"),
+            json!({"intent": intent_id, "author_run": run_id}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 2. Same pull request at a second head gives the exact same two request ids (already_applied).
+    let mut req2 = req.clone();
+    req2["head"] = json!(head2);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(head2, branch, false),
+        search_units(vec![]),
+        missing_derived_review_for(head2, None, "forest-keeper"),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "effort": "high",
+                "session": "lead-install-2",
+                "intent": intent_id,
+                "trace_id": trace,
+            }),
+            "already_applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "run": run_id,
+                "state": "ok",
+            }),
+            "already_applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(
+            head2,
+            Some("forest-keeper"),
+            Some("caller-sess"),
+            json!({"intent": intent_id, "author_run": run_id}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req2).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 3. Without effort and without intent: both omitted from start_run.
+    let (start_no_opt, _) = author_req_ids("owner/repo", branch, "lead-plain", "opus", None, None);
+    let close_no_opt = close_rid.clone();
+    let mut req_no_opt = start_request();
+    req_no_opt["author_session"] = json!({"session": "lead-plain", "model": "opus"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_no_opt,
+            (None, None),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "session": "lead-plain",
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_no_opt,
+            (None, None),
+            json!({"run": run_id, "state": "ok"}),
+            "applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(HEAD, None, None, json!({"author_run": run_id})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_no_opt).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 4. Found run wins and nothing is written.
+    let r_impl = run_obj(
+        "r-impl-1",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let mut req_base = start_request();
+    req_base["author_session"] = json!({"session": "lead-install-2", "model": "opus"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_impl]),
+        start_apply_for(
+            HEAD,
+            None,
+            None,
+            json!({"author_run": id_of("run", "r-impl-1")}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 1, "why": null})
+    );
+    s.finish();
+
+    // 5. Never after caller, already_started, refused, too_many, timeout, or cross-repository PR.
+    // 5a. caller
+    let mut req_caller = req_base.clone();
+    req_caller["author_run"] = id_of("run", "r-caller");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        start_apply_for(
+            HEAD,
+            None,
+            None,
+            json!({"author_run": id_of("run", "r-caller")}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_caller).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-caller", "matched": 0, "why": "caller"})
+    );
+    s.finish();
+
+    // 5b. already_started
+    let dkey = derived_start_key("");
+    let mut existing_no_ar = get_of("review", &dkey, json!({"status": "running"}));
+    existing_no_ar.ms = Some(5_000);
+    let mut replay = start_apply_for(HEAD, None, None, json!({}));
+    let mut resp: Value = serde_json::from_slice(&replay.bytes).unwrap();
+    resp["result"]["outcome"] = json!("already_applied");
+    replay.bytes = serde_json::to_vec(&resp).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        existing_no_ar,
+        replay,
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "already_started"})
+    );
+    s.finish();
+
+    // 5c. refused
+    let mut refused_search = search_author_runs(trace, vec![]);
+    refused_search.success = false;
+    refused_search.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        refused_search,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "refused"})
+    );
+    s.finish();
+
+    // 5d. too_many
+    let mut multi = search_author_runs(trace, vec![]);
+    multi.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [], "continuation": "page-2"},
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        multi,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "too_many"})
+    );
+    s.finish();
+
+    // 5e. timeout on lookup
+    struct TimeoutLookup {
+        inner: Script,
+    }
+    impl System for TimeoutLookup {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "ont" && argv == ["get"] {
+                assert!(ms > 0 && ms <= 5_000);
+                return Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut s = TimeoutLookup {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, branch, false),
+            search_units(vec![]),
+            start_apply_for(HEAD, None, None, json!({})),
+        ]),
+    };
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "timeout"})
+    );
+    s.inner.finish();
+
+    // 5f. cross-repository PR
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, true),
+        missing_derived_review(),
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 5g. trace_id over 128 bytes
+    let long_branch = "b".repeat(120);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, &long_branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 6. start_run refused: review starts without author_run, why "session_refused".
+    let (sr_id, _) = author_req_ids("owner/repo", branch, "lead-install-2", "opus", None, None);
+    let cr_id = close_rid.clone();
+    let mut start_refused = apply_with_actor(
+        "start_run",
+        sr_id.clone(),
+        (None, None),
+        json!({
+            "role": "lead",
+            "runtime": "claude",
+            "model": "opus",
+            "session": "lead-install-2",
+            "trace_id": trace,
+        }),
+        "applied",
+        json!([]),
+        Some(5_000),
+    );
+    start_refused.success = false;
+    start_refused.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "not_granted"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        start_refused,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "session_refused"})
+    );
+    s.finish();
+
+    // 7. close_run refused: the run is still named in start_unit_review, why "session".
+    let mut close_refused = apply_with_actor(
+        "close_run",
+        cr_id,
+        (None, None),
+        json!({"run": run_id, "state": "ok"}),
+        "applied",
+        json!([]),
+        Some(5_000),
+    );
+    close_refused.success = false;
+    close_refused.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            sr_id,
+            (None, None),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "session": "lead-install-2",
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        close_refused,
+        start_apply_for(HEAD, None, None, json!({"author_run": run_id})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 8. Malformed author_session values: never refuse the review; why "session_refused".
+    for bad in [
+        json!("not-an-object"),
+        json!([]),
+        json!({}),
+        json!({"session": "", "model": "opus"}),
+        json!({"session": "   ", "model": "opus"}),
+        json!({"session": "x".repeat(201), "model": "opus"}),
+        json!({"session": "s1", "model": ""}),
+        json!({"session": "s1", "model": "m".repeat(81)}),
+        json!({"session": "s1", "model": "opus", "effort": ""}),
+        json!({"session": "s1", "model": "opus", "effort": "e".repeat(21)}),
+        json!({"session": "s1", "model": "opus", "extra": true}),
+    ] {
+        let mut req_bad = start_request();
+        req_bad["author_session"] = bad.clone();
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, branch, false),
+            search_units(vec![]),
+            missing_derived_review(),
+            missing_author_runs(trace),
+            start_apply_for(HEAD, None, None, json!({})),
+        ]);
+        let (v, code) = execute(&mut s, "start", &req_bad).unwrap();
+        assert_eq!(code, 0, "{bad}");
+        assert_eq!(
+            v["author_run_search"],
+            json!({"found": null, "matched": 0, "why": "session_refused"}),
+            "{bad}"
+        );
+        s.finish();
+    }
+
+    // 9. Existing marker reuse (R23): earliest started_at (then key), closed or running.
+    let marker = |k: &str, started: &str, status: &str, rec: Option<&str>| {
+        let mut o = run_obj(k, trace, "lead", status, "ok", started, None);
+        let f = o["head"]["fields"].as_object_mut().unwrap();
+        f.insert(
+            "runtime".into(),
+            json!({"kind": "value", "value": "claude"}),
+        );
+        if status == "running" {
+            f.remove("state");
+        }
+        if let Some(p) = rec {
+            f.insert("record".into(), json!({"kind": "value", "value": p}));
+        }
+        o
+    };
+    let close_key = |k: &str| {
+        let rid = format!("rv-author-close-{}", &hash(k.as_bytes())[..40]);
+        let id = id_of("run", k);
+        apply_with_actor(
+            "close_run",
+            rid,
+            (None, None),
+            json!({"run": id, "state": "ok"}),
+            "applied",
+            json!([{"change": "update", "id": id}]),
+            Some(5_000),
+        )
+    };
+    let m1 = marker("marker-1", "2026-11-14T08:00:00Z", "closed", None);
+    let m2 = marker("marker-0", "2026-11-14T08:05:00Z", "closed", None);
+    let m_tie = marker("marker-a", "2026-11-14T08:00:00Z", "closed", None);
+    let m_run = marker("marker-run", "2026-11-14T08:00:00Z", "running", None);
+    let r_rec = marker(
+        "lead-rec",
+        "2026-11-14T08:00:00Z",
+        "closed",
+        Some("/tmp/lead.run.json"),
+    );
+    let r_impl = run_obj(
+        "r-impl-1",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let (sr_e, _) = author_req_ids("owner/repo", branch, "lead-2", "opus", Some("high"), None);
+    let new_id = id_of("run", "marker-new");
+    let start_e = apply_with_actor(
+        "start_run",
+        sr_e,
+        (None, None),
+        json!({"role": "lead", "runtime": "claude", "model": "opus", "effort": "high", "session": "lead-2", "trace_id": trace}),
+        "applied",
+        json!([{"change": "initial", "id": new_id}]),
+        Some(5_000),
+    );
+    let ses = |k: &str| json!({"found": k, "matched": 0, "why": "session"});
+    // (a) new head, other effort; (b) other session, tie-break; (c) running marker closed;
+    // (d) implementer wins; (e) lead run with record is ignored.
+    for (h, sess, eff, runs, extra, ar, want) in [
+        (
+            head2,
+            "lead-1",
+            "low",
+            vec![m2, m1.clone()],
+            vec![],
+            "marker-1",
+            ses("marker-1"),
+        ),
+        (
+            head2,
+            "lead-2",
+            "medium",
+            vec![m_tie, m1.clone()],
+            vec![],
+            "marker-1",
+            ses("marker-1"),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![m_run],
+            vec![close_key("marker-run")],
+            "marker-run",
+            ses("marker-run"),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![m1, r_impl],
+            vec![],
+            "r-impl-1",
+            json!({"found": "r-impl-1", "matched": 1, "why": null}),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![r_rec],
+            vec![start_e, close_key("marker-new")],
+            "marker-new",
+            ses("marker-new"),
+        ),
+    ] {
+        let mut r = start_request();
+        r["head"] = json!(h);
+        r["author_session"] = json!({"session": sess, "model": "opus", "effort": eff});
+        let mut steps = vec![
+            search_reviews(vec![]),
+            pr_branch(h, branch, false),
+            search_units(vec![]),
+            missing_derived_review_for(h, None, ""),
+            search_author_runs(trace, runs),
+        ];
+        steps.extend(extra);
+        steps.push(start_apply_for(
+            h,
+            None,
+            None,
+            json!({"author_run": id_of("run", ar)}),
+        ));
+        let mut s = Script::new(steps);
+        let (v, c) = execute(&mut s, "start", &r).unwrap();
+        assert_eq!((c, &v["author_run_search"]), (0, &want));
+        s.finish();
+    }
 }

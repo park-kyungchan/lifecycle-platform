@@ -4842,6 +4842,17 @@ impl SchemaSet {
     pub fn schema(&self, domain: &str) -> Option<&Schema> {
         self.domains.get(domain)
     }
+    /// A schema set holding only `domain` and its pin, if present.
+    pub fn only_domain(&self, domain: &str) -> Option<Self> {
+        let schema = self.domains.get(domain)?.clone();
+        let mut domains = BTreeMap::new();
+        domains.insert(domain.to_string(), schema);
+        let mut pins = BTreeMap::new();
+        if let Some(pin) = self.pins.get(domain) {
+            pins.insert(domain.to_string(), pin.clone());
+        }
+        Some(Self { domains, pins })
+    }
     /// This set with one domain replaced (or added) by a checked schema.
     pub fn with_domain(&self, checked: CheckedSchema) -> Result<Self, Vec<Violation>> {
         let mut entries: Vec<(Schema, Option<SchemaPin>)> = self

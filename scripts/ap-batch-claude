@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CLI-agnostic Anthropic Message Batches API runner (50% off + Prompt Caching).
 
-Designed for the monthly Claude Max $100 Platform API credit (no rollover).
+Designed for the monthly Claude Max Platform API credit (no rollover); the month's and the day's stops are those of the policy file.
 Enforces strict key-file permission checks, Academy PII path exclusions, and
 pre-flight monthly/daily/per-job USD hard caps from /etc/agent-platform/policy.json
 and the Claude API credit pool row (claude-max-api-monthly, written by

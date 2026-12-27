@@ -270,6 +270,45 @@ def validate_systemd_timers(
         )
 
 
+def validate_night_slice_units(deploy_dir: Path) -> list[str]:
+    """Every service in night.slice carries no CPUQuota= of its own and its timer starts in [15:00Z, 21:00Z]."""
+    night_services: list[str] = []
+    window_start = 15 * 3600
+    window_end = 21 * 3600
+    for sf in sorted(deploy_dir.glob("*.service")):
+        sections = _parse_ini_sections(sf.read_text(encoding="utf-8"))
+        svc_entries = sections.get("Service", [])
+        slices = [v for k, v in svc_entries if k == "Slice"]
+        if "night.slice" not in slices:
+            continue
+        night_services.append(sf.stem)
+        quotas = [v for k, v in svc_entries if k == "CPUQuota"]
+        if quotas:
+            raise AssertionError(
+                f"{sf.name}: service in night.slice must not carry CPUQuota= of its own: {quotas}"
+            )
+        tf = deploy_dir / f"{sf.stem}.timer"
+        if not tf.is_file():
+            raise AssertionError(f"{sf.name}: missing backing timer {tf.name}")
+        t_sections = _parse_ini_sections(tf.read_text(encoding="utf-8"))
+        cals = [v for k, v in t_sections.get("Timer", []) if k == "OnCalendar"]
+        if not cals:
+            raise AssertionError(f"{tf.name}: service in night.slice requires an OnCalendar= trigger")
+        for cal in cals:
+            m = re.fullmatch(r"\*-\*-\*\s+(\d{2}):(\d{2}):(\d{2})\s+UTC", cal)
+            if not m:
+                raise AssertionError(f"{tf.name}: unexpected OnCalendar= format for night.slice: {cal!r}")
+            hh, mm, ss = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            sec = hh * 3600 + mm * 60 + ss
+            if not (window_start <= sec <= window_end):
+                raise AssertionError(
+                    f"{tf.name}: night.slice timer must start between 15:00Z and 21:00Z, got {cal!r}"
+                )
+    if not night_services:
+        raise AssertionError(f"expected at least one service in night.slice under {deploy_dir}")
+    return night_services
+
+
 class SystemdTimersInvariantTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -345,6 +384,40 @@ class SystemdTimersInvariantTest(unittest.TestCase):
             ("Environment", "AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json"),
             sections.get("Service", []),
         )
+
+    def test_night_slice_services_have_no_cpu_quota_and_run_in_night_window(self) -> None:
+        night_services = validate_night_slice_units(DEPLOY_DIR)
+        self.assertEqual(
+            night_services,
+            ["ap-disk-series", "ap-live-copy", "ap-pg-dump", "ap-storage-check"],
+        )
+
+    def test_rejects_night_slice_with_cpu_quota_or_outside_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "ap-job.service").write_text(
+                "[Unit]\nDescription=job\n[Service]\nSlice=night.slice\nCPUQuota=15%\n",
+                encoding="utf-8",
+            )
+            (d / "ap-job.timer").write_text(
+                "[Unit]\nDescription=job\n[Timer]\nOnCalendar=*-*-* 16:00:00 UTC\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "must not carry CPUQuota="):
+                validate_night_slice_units(d)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "ap-job.service").write_text(
+                "[Unit]\nDescription=job\n[Service]\nSlice=night.slice\n",
+                encoding="utf-8",
+            )
+            (d / "ap-job.timer").write_text(
+                "[Unit]\nDescription=job\n[Timer]\nOnCalendar=*-*-* 02:04:10 UTC\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "between 15:00Z and 21:00Z"):
+                validate_night_slice_units(d)
 
     def test_retired_api_batch_units_absent_from_deploy(self) -> None:
         # API-key batch timers are retired from deploy/ under hold-api-key-breach-20261126

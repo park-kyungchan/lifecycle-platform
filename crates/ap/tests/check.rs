@@ -618,12 +618,12 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     // 3.00 is 0.75 of 4 CPUs: still routes to the PC slot queue when memory suffices.
     write(&w.p("pc/loadavg"), "2.99 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
-        run("check: on pc (4 CPUs, load 2.99, 8192 MB available)", tree),
+        run("check: on pc (4 CPUs, load 2.99, 16384 MB available)", tree),
         ("pc".into(), Value::Null)
     );
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
-        run("check: on pc (4 CPUs, load 3.00, 8192 MB available)", tree),
+        run("check: on pc (4 CPUs, load 3.00, 16384 MB available)", tree),
         ("pc".into(), Value::Null)
     );
     write(&w.p("pc/probe-fails"), "", 0o644);
@@ -645,8 +645,8 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     let _ = fs::remove_file(w.p("pc/down"));
     let _ = fs::remove_file(w.p("pc/probe-fails"));
     write(&w.p("pc/loadavg"), "0.20 0.10 0.10 1/100 1\n", 0o644);
-    // The memory: the smaller of Linux's MemAvailable and Windows' free memory, in MB rounded down,
-    // against min_available_mb, 2,048 when the policy does not give it.
+    // Memory: Linux's MemAvailable in MB rounded down, against min_available_mb (2,048 by default).
+    // Windows free memory is no longer read through PowerShell in PROBE.
     let pc_ = |s: &str| format!("check: on pc (4 CPUs, load 0.20, {s} MB available)");
     let memory = |r: &Value| {
         Value::Array(
@@ -655,6 +655,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
                 "pc_load",
                 "pc_wsl_available_mb",
                 "pc_windows_available_mb",
+                "pc_windows_unknown",
                 "pc_available_mb",
             ]
             .iter()
@@ -662,22 +663,9 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
             .collect(),
         )
     };
-    let calls_before = fs::read_to_string(w.p("pc/powershell-calls")).unwrap();
-    write(&w.p("pc/windows-free"), "2097152", 0o644);
+    let calls_before = fs::read_to_string(w.p("pc/powershell-calls")).unwrap_or_default();
+    meminfo(&w, 2_097_152);
     assert_eq!(run(&pc_("2048"), tree), ("pc".into(), Value::Null));
-    write(&w.p("pc/windows-free"), "2097151", 0o644);
-    assert_eq!(
-        run(
-            "check: not run (pc_memory_low); push for hosted CI or pass --here",
-            NOWHERE
-        ),
-        ("not_run".into(), "pc_memory_low".into())
-    );
-    let r = w.records().pop().unwrap();
-    assert_eq!(memory(&r), serde_json::json!([4, 0.2, 16384, 2047, 2047]));
-    assert_eq!(r["pc_min_wsl_available_mb"], Value::Null);
-    // Linux short while Windows is not.
-    write(&w.p("pc/windows-free"), "8388608", 0o644);
     meminfo(&w, 2_097_151);
     assert_eq!(
         run(
@@ -686,10 +674,12 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
         ),
         ("not_run".into(), "pc_memory_low".into())
     );
+    let r = w.records().pop().unwrap();
     assert_eq!(
-        memory(&w.records().pop().unwrap()),
-        serde_json::json!([4, 0.2, 2047, 8192, 2047])
+        memory(&r),
+        serde_json::json!([4, 0.2, 2047, null, null, 2047])
     );
+    assert_eq!(r["pc_min_wsl_available_mb"], Value::Null);
     // High load and short of memory: pc_memory_low, with what the probe read.
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
@@ -701,23 +691,15 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     assert_eq!(
         memory(&w.records().pop().unwrap()),
-        serde_json::json!([4, 3.0, 2047, 8192, 2047])
+        serde_json::json!([4, 3.0, 2047, null, null, 2047])
     );
     write(&w.p("pc/loadavg"), "0.20 0.10 0.10 1/100 1\n", 0o644);
-    // Windows without an answer, failing, or answering no number: Linux's reading alone.
     meminfo(&w, 3_072_000);
-    write(&w.p("pc/windows-free"), "not a number", 0o644);
-    assert_eq!(run(&pc_("3000"), tree), ("pc".into(), Value::Null));
-    write(&w.p("pc/windows-fails"), "", 0o644);
-    assert_eq!(run(&pc_("3000"), tree), ("pc".into(), Value::Null));
-    fs::remove_file(w.p("pc/windows-fails")).unwrap();
-    fs::rename(w.p("pc/powershell.exe"), w.p("pc/powershell.off")).unwrap();
     assert_eq!(run(&pc_("3000"), tree), ("pc".into(), Value::Null));
     assert_eq!(
         memory(&w.records().pop().unwrap()),
-        serde_json::json!([4, 0.2, 3000, null, 3000])
+        serde_json::json!([4, 0.2, 3000, null, null, 3000])
     );
-    fs::rename(w.p("pc/powershell.off"), w.p("pc/powershell.exe")).unwrap();
     // The policy's bound is the one taken.
     policy(r#", "min_available_mb": 4096"#);
     assert_eq!(
@@ -739,20 +721,12 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     let r = w.records().pop().unwrap();
     assert_eq!(
         memory(&r),
-        serde_json::json!([null, null, null, null, null])
+        serde_json::json!([null, null, null, null, null, null])
     );
-    // PowerShell ran once per probe that reached it, as the page's one call: no profile, no input.
-    let calls = fs::read_to_string(w.p("pc/powershell-calls")).unwrap();
-    let new: Vec<&str> = calls[calls_before.len()..].lines().collect();
-    assert_eq!(new.len(), 8, "{calls}");
-    for c in new {
-        assert_eq!(
-            c,
-            "-NoProfile -NonInteractive -Command (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory"
-        );
-    }
+    // PROBE never runs PowerShell.
+    let calls = fs::read_to_string(w.p("pc/powershell-calls")).unwrap_or_default();
+    assert_eq!(&calls[calls_before.len()..], "", "{calls}");
     meminfo(&w, 16_777_216);
-    write(&w.p("pc/windows-free"), "8388608", 0o644);
     w.policy(&format!(
         r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75}}}}}}"#,
         w.s("pc/work")
@@ -764,7 +738,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     assert_eq!(
         lines(&out.stderr),
         [
-            "check: on pc (4 CPUs, load 0.20, 8192 MB available)",
+            "check: on pc (4 CPUs, load 0.20, 16384 MB available)",
             "check err"
         ]
     );
@@ -1660,6 +1634,95 @@ fn r10_at_the_timeout_the_status_is_124_and_no_process_is_left() {
 }
 
 // spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_in_its_own_process_group() {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let token = "ap-check-timeout-nested-pg-e5";
+    let _cleanup = Cleanup(token.to_owned());
+    let started = w.p("nested-started");
+    let started_s = started.to_str().unwrap();
+    let script = w.p("nested-step.sh");
+    write(
+        &script,
+        "#!/usr/bin/env bash\ntimeout --kill-after=20s 30 sh -c 'touch \"$1\"; sleep 60' \"$1\" \"$2\"\n",
+        0o755,
+    );
+    let t = Instant::now();
+    let out = w.ap(&[
+        &d,
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "bash",
+        script.to_str().unwrap(),
+        token,
+        started_s,
+    ]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    assert!(started.exists(), "nested timeout child did not start");
+    assert!(
+        !running(token),
+        "a process in timeout's own process group survived the deadline"
+    );
+}
+
+// spec: specs/ap/check.md#R14
+#[test]
+fn r14_bad_interpreter_is_not_started() {
+    for (name, shebang) in [("missing", "#!/no/such\n"), ("passwd", "#!/etc/passwd\n")] {
+        let w = World::new();
+        w.no_policy();
+        let d = w.dir();
+        let script = w.repo.join(format!("bad-{name}"));
+        write(&script, shebang, 0o755);
+        let closing = serde_json::json!({"here": "no_pc_in_policy", "call": "d".repeat(32)});
+        let (door, lines_seen) = fake_door(&w, &format!("door-{name}"), &closing);
+        let out = door_client(&w, &door, &[&d, "--", &format!("./bad-{name}")]);
+        assert_eq!(out.status.code(), Some(127), "{name}: {out:?}");
+        assert!(
+            lines(&out.stderr)
+                .iter()
+                .any(|l| l == "check: the command could not be started"),
+            "{name}: {out:?}"
+        );
+        let sent = lines_seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{name}: {sent:?}");
+        assert_eq!(sent[1]["verb"], "checked", "{name}: {sent:?}");
+        assert!(sent[1]["exit"].is_null(), "{name}: {sent:?}");
+    }
+}
+
+// spec: specs/ap/check.md#R5
+#[test]
+fn r5_relative_path_entry_is_found_below_tree() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    write(
+        &w.repo.join("sub/rel-tool"),
+        "#!/bin/sh\necho from-rel-path\n",
+        0o755,
+    );
+    let path = format!("sub:{}", std::env::var("PATH").unwrap_or_default());
+    let mut c = w.command(&[&d, "--here", "--", "rel-tool"]);
+    let out = c.current_dir(&w.root).env("PATH", path).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from-rel-path");
+}
+
+// spec: specs/ap/check.md#R10
 // spec: specs/ap/check.md#R11
 #[test]
 fn r11_a_command_that_cannot_start_on_the_pc_ends_at_once_with_its_own_status() {
@@ -1801,7 +1864,7 @@ fn r11_a_lost_call_does_not_run_here_and_the_commands_255_is_its_own() {
     assert_eq!(
         lines(&out.stderr),
         [
-            "check: on pc (4 CPUs, load 0.10, 8192 MB available)",
+            "check: on pc (4 CPUs, load 0.10, 16384 MB available)",
             "check: not run (pc_lost); push for hosted CI or pass --here"
         ]
     );
@@ -1814,7 +1877,7 @@ fn r11_a_lost_call_does_not_run_here_and_the_commands_255_is_its_own() {
     // What the probe read is kept; no lowest memory came back.
     assert_eq!(
         (&r["pc_available_mb"], &r["pc_min_wsl_available_mb"]),
-        (&Value::from(8192), &Value::Null)
+        (&Value::from(16384), &Value::Null)
     );
     // The command ran there, but its status never came back: it does not run once more here.
     fs::remove_file(w.p("pc/lose")).unwrap();
@@ -1834,7 +1897,7 @@ fn r11_a_lost_call_does_not_run_here_and_the_commands_255_is_its_own() {
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(
         lines(&out.stderr),
-        ["check: on pc (4 CPUs, load 0.10, 8192 MB available)"]
+        ["check: on pc (4 CPUs, load 0.10, 16384 MB available)"]
     );
     let r = w.records().pop().unwrap();
     assert_eq!(
@@ -2247,6 +2310,7 @@ fn r15_each_call_appends_one_record_line() {
         "pc_load",
         "pc_min_wsl_available_mb",
         "pc_windows_available_mb",
+        "pc_windows_unknown",
         "pc_wsl_available_mb",
         "reason",
         "repository",
@@ -2289,8 +2353,9 @@ fn r15_each_call_appends_one_record_line() {
         ("pc_cpus", Value::from(4)),
         ("pc_load", Value::from(0.1)),
         ("pc_wsl_available_mb", Value::from(16384)),
-        ("pc_windows_available_mb", Value::from(8192)),
-        ("pc_available_mb", Value::from(8192)),
+        ("pc_windows_available_mb", Value::Null),
+        ("pc_windows_unknown", Value::Null),
+        ("pc_available_mb", Value::from(16384)),
         ("pc_min_wsl_available_mb", Value::from(16384)),
     ] {
         assert_eq!((k, &r[0][k]), (k, &v));
@@ -2314,7 +2379,6 @@ fn r15_each_call_appends_one_record_line() {
     ));
     let used = "touch \"$1/running\"; printf 'MemAvailable: 1049599 kB\\n' > \"$1/meminfo\"; sleep 5; \
                 printf 'MemAvailable: 16777216 kB\\n' > \"$1/meminfo\"; rm \"$1/running\"";
-    let calls = fs::read_to_string(w.p("pc/powershell-calls")).unwrap();
     let out = w.ap(&[&d, "--", "sh", "-c", used, "x", &w.s("pc")]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let r = w.records().pop().unwrap();
@@ -2326,9 +2390,7 @@ fn r15_each_call_appends_one_record_line() {
         ),
         (&Value::from("pc"), &Value::from(16384), &Value::from(1024))
     );
-    let after = fs::read_to_string(w.p("pc/powershell-calls")).unwrap();
-    assert_eq!(after[calls.len()..].lines().count(), 1, "{after}");
-    assert!(!after.contains("during"), "{after}");
+    assert!(!w.p("pc/powershell-calls").exists());
     w.no_policy();
     // A record that cannot be written is said, and the status stays the command's.
     let out = w
@@ -3455,7 +3517,7 @@ impl World {
         assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
         assert_eq!(
             lines(&out.stderr),
-            ["check: on pc (4 CPUs, load 0.10, 8192 MB available)"],
+            ["check: on pc (4 CPUs, load 0.10, 16384 MB available)"],
             "{what}"
         );
         assert_eq!(
@@ -3495,8 +3557,9 @@ impl World {
             ("pc_cpus", Value::from(4)),
             ("pc_load", Value::from(load)),
             ("pc_wsl_available_mb", Value::from(16384)),
-            ("pc_windows_available_mb", Value::from(8192)),
-            ("pc_available_mb", Value::from(8192)),
+            ("pc_windows_available_mb", Value::Null),
+            ("pc_windows_unknown", Value::Null),
+            ("pc_available_mb", Value::from(16384)),
             ("pc_min_wsl_available_mb", Value::Null),
         ] {
             assert_eq!((k, &r[k]), (k, &v), "{what}");
@@ -3637,7 +3700,7 @@ fn r19_a_call_waits_for_a_pc_whose_engine_a_running_delivery_renews() {
         lines(&out.stderr),
         [
             "check: waiting up to 60s for the pc (pc_engine_differs)",
-            "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
+            "check: on pc (4 CPUs, load 0.10, 16384 MB available)"
         ]
     );
     assert_eq!(lines(&out.stdout), [format!("in {}", w.tree().display())]);
@@ -3753,7 +3816,7 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
         write(&w.p("bin/cargo"), &cargo, 0o755);
         write(&w.p("pc/bin/cargo"), &cargo, 0o755);
         let place = if on_pc {
-            "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
+            "check: on pc (4 CPUs, load 0.10, 16384 MB available)"
         } else {
             "check: on this host (here_asked)"
         };
@@ -5440,6 +5503,66 @@ fn stage_shim_refuses_a_whole_suite() {
             false,
             true,
         ),
+        (&["ap", "check", "--cloud-only", "/x"], true, false),
+        (&["ap", "check", "/x", "--cloud-only"], true, false),
+        (
+            &[
+                "ap",
+                "check",
+                "--cloud-only",
+                "/x",
+                "--timeout",
+                "60",
+                "--reason",
+                "why",
+            ],
+            true,
+            false,
+        ),
+        (
+            &["ap", "check", "/x", "--no-wait", "--cloud-only"],
+            true,
+            false,
+        ),
+        (&["ap", "check", "/x", "--here"], true, false),
+        (
+            &["ap", "check", "/x", "--cloud-only", "--reason", "why"],
+            true,
+            false,
+        ),
+        (
+            &[
+                "ap",
+                "check",
+                "--cloud-only",
+                "/x",
+                "--",
+                "./check",
+                "content",
+            ],
+            false,
+            true,
+        ),
+        (
+            &[
+                "ap",
+                "check",
+                "/x",
+                "--cloud-only",
+                "--",
+                "./check",
+                "content",
+            ],
+            false,
+            true,
+        ),
+        (&["ap", "check", "--cloud-only"], false, true),
+        (
+            &["ap", "check", "--cloud-only", "--cloud-only", "/x"],
+            false,
+            true,
+        ),
+        (&["ap", "check", "/x", "--timeout"], false, true),
         // Extra quoting, whitespace/tabs, env-var prefixes, and shell-parsing edge cases.
         (&["bash", "-c", r#" './check' "#], true, false),
         (&["bash", "-c", r#" "./check" "all" "#], true, false),
@@ -5859,6 +5982,7 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         slot_wait_seconds: 180,
         max_authors: None,
         stages: None,
+        windows: None,
     };
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, Some(valid)),
@@ -6229,15 +6353,113 @@ fn r4_short_timeout_skips_stopped_cloud_host_and_says_so() {
             );
             let rec = w.records().pop().unwrap();
             assert_eq!(
-                (&rec["host"], &rec["reason"], &rec["exit"]),
+                (
+                    &rec["host"],
+                    &rec["reason"],
+                    &rec["cloud_reason"],
+                    &rec["exit"]
+                ),
                 (
                     &Value::from("not_run"),
                     &Value::from(pc_reason),
+                    &Value::from("cloud_short_timeout"),
                     &Value::from(75)
                 ),
                 "{pc_flag} {status}"
             );
         }
+    }
+
+    // RUNNING cloud VM whose engine differs on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_engine_differs"`.
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    write(
+        &w.p("cloud/bin/ont"),
+        &format!("#!/bin/sh\necho 'ont 0.1.0 {other}'\n"),
+        0o755,
+    );
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let _ = fs::remove_file(w.p("cloud/gcloud-calls"));
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} engine_differs: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} engine_differs: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} engine_differs"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_engine_differs"),
+                &Value::from(75)
+            ),
+            "{pc_flag} engine_differs"
+        );
+    }
+
+    // Failing `gcloud describe` on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_start_failed"`.
+    write(&w.p("bin/gcloud"), "#!/bin/sh\nexit 1\n", 0o755);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} describe_fail: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} describe_fail: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} describe_fail"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_start_failed"),
+                &Value::from(75)
+            ),
+            "{pc_flag} describe_fail"
+        );
     }
 }
 
@@ -6340,5 +6562,417 @@ fn r47_not_run_line_differs_under_door_and_outside() {
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run\n"
+    );
+}
+
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/check.md#R16
+#[test]
+fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
+    let w = World::new();
+    let d = w.dir();
+    let win_file = w.p("windows.json");
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let write_win = |at_secs: u64, free_mb: Value| {
+        let body = serde_json::json!({
+            "at": ap::watch::utc(at_secs),
+            "free_mb": free_mb,
+        });
+        write(&win_file, &body.to_string(), 0o644);
+    };
+    let set_policy = |with_windows: bool, with_cloud: bool| {
+        let mut pc = serde_json::json!({
+            "ssh": "tester@fake-pc",
+            "work": w.s("pc/work"),
+            "busy_load": 1.0,
+            "slot_wait_seconds": 0,
+        });
+        if with_windows {
+            pc["windows"] = serde_json::json!({
+                "target": w.s("pc-memory-target.json"),
+                "min_free_mb": 2048,
+            });
+        }
+        let mut hosts = serde_json::json!({"pc": pc});
+        if with_cloud {
+            hosts["cloud"] = serde_json::json!({
+                "ssh": "apcheck@fake-cloud",
+                "work": w.s("cloud/work"),
+                "busy_load": 1.0,
+                "start": {"project": "proj", "zone": "zone-a", "instance": "inst"},
+            });
+        }
+        w.policy(&serde_json::json!({"hosts": hosts}).to_string());
+    };
+    let run = || {
+        w.command(&[&d, "--", "sh", "-c", "echo ok"])
+            .env("AP_PC_MEMORY_FILE", &win_file)
+            .output()
+            .unwrap()
+    };
+
+    // Linux has 16,384 MB available.
+    meminfo(&w, 16_777_216);
+    set_policy(true, false);
+
+    // Below min_free_mb -> pc_memory_low, records Windows number while Linux stays 16384.
+    write_win(now_secs(), serde_json::json!(2047));
+    let out = run();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "not_run");
+    assert_eq!(r["reason"], "pc_memory_low");
+    assert_eq!(r["pc_wsl_available_mb"], 16384);
+    assert_eq!(r["pc_windows_available_mb"], 2047);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
+    assert_eq!(r["pc_available_mb"], 16384);
+
+    // At and above min_free_mb -> placed on PC, pc_available_mb stays Linux's 16384.
+    for mb in [2048, 4096] {
+        write_win(now_secs(), serde_json::json!(mb));
+        let out = run();
+        assert_eq!(out.status.code(), Some(0), "{mb}: {out:?}");
+        let r = w.records().pop().unwrap();
+        assert_eq!(r["host"], "pc");
+        assert_eq!(r["reason"], Value::Null);
+        assert_eq!(r["pc_wsl_available_mb"], 16384);
+        assert_eq!(r["pc_windows_available_mb"], mb);
+        assert_eq!(r["pc_windows_unknown"], Value::Null);
+        assert_eq!(r["pc_available_mb"], 16384);
+        assert_eq!(
+            lines(&out.stderr)[0],
+            "check: on pc (4 CPUs, load 0.10, 16384 MB available)"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+            "{mb}: {out:?}"
+        );
+    }
+
+    // 301s old, >60s future, absent, bad JSON, null, negative -> unknown (pc, null, stderr line).
+    for (case, want_unknown) in [
+        ("stale", "stale"),
+        ("future", "stale"),
+        ("absent", "absent"),
+        ("badjson", "null"),
+        ("null", "null"),
+        ("neg", "null"),
+    ] {
+        let t = now_secs();
+        match case {
+            "stale" => write_win(t - 301, serde_json::json!(500)),
+            "future" => write_win(t + 62, serde_json::json!(500)),
+            "absent" => {
+                let _ = fs::remove_file(&win_file);
+            }
+            "badjson" => write(&win_file, "{not json", 0o644),
+            "null" => write_win(t, Value::Null),
+            "neg" => write_win(t, serde_json::json!(-10)),
+            _ => unreachable!(),
+        }
+        let out = run();
+        assert_eq!(out.status.code(), Some(0), "{case}: {out:?}");
+        let r = w.records().pop().unwrap();
+        assert_eq!(r["host"], "pc", "{case}");
+        assert_eq!(r["pc_windows_available_mb"], Value::Null, "{case}");
+        assert_eq!(r["pc_windows_unknown"], want_unknown, "{case}");
+        assert_eq!(r["pc_available_mb"], 16384, "{case}");
+        let want_line = format!(
+            "check: the free memory of Windows is unknown ({want_unknown}); its floor was not applied"
+        );
+        assert!(
+            lines(&out.stderr).iter().any(|l| l == &want_line),
+            "{case}: missing {want_line:?} in {:?}",
+            lines(&out.stderr)
+        );
+    }
+
+    // Policy member absent: low file is ignored and not recorded.
+    write_win(now_secs(), serde_json::json!(500));
+    set_policy(false, false);
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "pc");
+    assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
+
+    // PC off with low number -> pc_unreachable, null.
+    set_policy(true, false);
+    write(&w.p("pc/down"), "", 0o644);
+    let out = run();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "not_run");
+    assert_eq!(r["reason"], "pc_unreachable");
+    assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
+    fs::remove_file(w.p("pc/down")).unwrap();
+
+    // Low number + cloud host: cloud takes it and is not judged by the Windows number.
+    set_policy(true, true);
+    fs::create_dir_all(w.p("cloud/bin")).unwrap();
+    write(
+        &w.p("cloud/bin/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("cloud")),
+        0o755,
+    );
+    write(&w.p("cloud/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
+    write(
+        &w.p("cloud/meminfo"),
+        "MemTotal: 32000000 kB\nMemAvailable: 16777216 kB\n",
+        0o644,
+    );
+    let gcloud = r#"#!/bin/sh
+echo '{"status":"RUNNING"}'
+"#;
+    write(&w.p("bin/gcloud"), gcloud, 0o755);
+    let ts_cloud = format!(
+        r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  if [ "$host" = "fake-pc" ]; then [ -e "$pc/down" ] && exit 1; exit 0; fi
+  if [ "$host" = "fake-cloud" ]; then exit 0; fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  case $dest in *@fake-cloud) h=$cloud ;; *) h=$pc ;; esac
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#(nproc)#(echo 4)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+        pc = w.s("pc"),
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/tailscale"), &ts_cloud, 0o755);
+    write_win(now_secs(), serde_json::json!(500));
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "cloud");
+    assert_eq!(r["reason"], "pc_memory_low");
+    assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+
+    // PC answers with null Windows reading and low Linux memory -> cloud takes it, keeping pc_windows_unknown.
+    meminfo(&w, 1_048_576);
+    write_win(now_secs(), Value::Null);
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "cloud");
+    assert_eq!(r["reason"], "pc_memory_low");
+    assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], "null");
+    assert!(
+        lines(&out.stderr).iter().any(|l| {
+            l == "check: the free memory of Windows is unknown (null); its floor was not applied"
+        }),
+        "{:?}",
+        lines(&out.stderr)
+    );
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_cloud_only_never_probes_pc_and_records_cloud_busy() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    // Busy cloud: load 9.00 on 8 CPUs >= busy_load (1.0) * 8.
+    write(&w.p("cloud/loadavg"), "9.00 9.00 9.00 1/100 1\n", 0o644);
+
+    // Via CLI flag `--cloud-only` before `<dir>`.
+    let out = w.ap(&["--cloud-only", &d, "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let calls = fs::read_to_string(w.p("pc/calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("fake-pc"),
+        "PC must never be probed under --cloud-only: {calls}"
+    );
+    let err = lines(&out.stderr);
+    assert_eq!(
+        err,
+        ["check: not run (cloud_busy); push for hosted CI or pass --here"],
+        "{err:?}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "cloud_busy");
+    assert!(
+        rec.get("cloud_reason").is_none(),
+        "cloud_reason must be omitted under --cloud-only: {rec}"
+    );
+    assert_eq!(rec["exit"], 75);
+
+    // Via env var `AP_CHECK_CLOUD_ONLY=1`.
+    let _ = fs::remove_file(w.p("pc/calls"));
+    let out = w
+        .command(&[&d, "--", "sh", "-c", "echo never"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let calls = fs::read_to_string(w.p("pc/calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("fake-pc"),
+        "PC must never be probed under AP_CHECK_CLOUD_ONLY=1: {calls}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "cloud_busy");
+    assert!(rec.get("cloud_reason").is_none());
+
+    // When cloud takes the call under --cloud-only, reason is `cloud_only`.
+    write(&w.p("cloud/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
+    let out = w.ap(&["--cloud-only", &d, "--", "sh", "-c", "echo cloud-ok"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["cloud-ok"]);
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "cloud");
+    assert_eq!(rec["reason"], "cloud_only");
+    assert!(rec.get("cloud_reason").is_none());
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_pc_and_cloud_refused_record_both_reasons() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+    // PC answers with low memory; cloud answers busy.
+    write(
+        &w.p("pc/meminfo"),
+        "MemTotal:       16000000 kB\nMemAvailable:   1048576 kB\n",
+        0o644,
+    );
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    write(&w.p("cloud/loadavg"), "9.00 9.00 9.00 1/100 1\n", 0o644);
+
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let err = lines(&out.stderr);
+    assert_eq!(
+        err,
+        [
+            "check: cloud not used (cloud_busy)",
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+        ],
+        "{err:?}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "pc_memory_low");
+    assert_eq!(rec["cloud_reason"], "cloud_busy");
+    assert_eq!(rec["exit"], 75);
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_cloud_only_flags_and_env_refusals() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+
+    // `--cloud-only` with `--here` is refused before any effect.
+    let e = error(&w.ap(&["--cloud-only", &d, "--here", "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // `AP_CHECK_CLOUD_ONLY=1` with `--here` is refused before any effect.
+    let out = w
+        .command(&[&d, "--here", "--", "true"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    let e = error(&out);
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // `AP_CHECK_CLOUD_ONLY` with `0` or `yes` is refused before any effect.
+    for bad in ["0", "yes"] {
+        let out = w
+            .command(&[&d, "--", "true"])
+            .env("AP_CHECK_CLOUD_ONLY", bad)
+            .output()
+            .unwrap();
+        let e = error(&out);
+        assert_eq!(
+            (e["code"].as_str(), e["field"].as_str()),
+            (Some("invalid_input"), Some("cloud_only")),
+            "value={bad}"
+        );
+    }
+
+    // Without a configured `hosts.cloud`, `--cloud-only` and `AP_CHECK_CLOUD_ONLY=1` are refused.
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 1.0}}}}}}"#,
+        w.s("pc/work"),
+    ));
+    let e = error(&w.ap(&["--cloud-only", &d, "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+    let out = w
+        .command(&[&d, "--", "true"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    let e = error(&out);
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // No policy file at all is also refused under `--cloud-only`.
+    w.no_policy();
+    let e = error(&w.ap(&["--cloud-only", &d, "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    assert!(!w.p("checks.jsonl").exists(), "no record on refusals");
+    assert!(!w.p("pc/calls").exists(), "no PC call on refusals");
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "no gcloud call on refusals"
     );
 }

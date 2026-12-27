@@ -1,8 +1,8 @@
-# Included by /etc/gitconfig for the task directories ws-*, ap-*, ont-* and mem-*
-# under the work directory. Installed as /usr/local/lib/agents-git/work.gitconfig.
+# Included by /etc/gitconfig for the task directories ws-*, ap-*, ont-*, mem-*
+# and studio-* under the work directory. Installed as /usr/local/lib/agents-git/work.gitconfig.
 [core]
 	hooksPath = /usr/local/lib/agents-git/hooks
 [push]
 	default = upstream
 [agents]
-	roster = /var/lib/agent-platform/private/pupil-terms/roster.json
+	roster = /var/lib/agent-platform/private/pupil-terms/roster*.json
