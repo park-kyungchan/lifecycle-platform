@@ -223,9 +223,15 @@ def _scan_string(text: str) -> str | None:
         return "rrn"
     if _KR_MOBILE_RE.search(text):
         return "kr_mobile"
-    for match in _EMAIL_RE.finditer(text):
-        if not _is_admitted_email(match.group(1), match.group(2)):
+    pos = 0
+    while (match := _EMAIL_RE.search(text, pos)) is not None:
+        local, domain = match.group(1), match.group(2)
+        if local in ("+", "-") and (match.start() == 0 or text[match.start() - 1] == "\n"):
+            pos = match.end(1) + 1
+            continue
+        if not _is_admitted_email(local, domain):
             return "email"
+        pos = match.end()
     return None
 
 

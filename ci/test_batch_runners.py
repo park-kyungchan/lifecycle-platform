@@ -3433,6 +3433,95 @@ class TestBatchInputScan(unittest.TestCase):
         self.assertEqual(reads["count"], 1)
         self.assertEqual(out["requests_sha256"], expected_sha)
 
+    # spec: specs/ap/batch-runners.md#R11
+    def test_diff_decorator_lines_email_scan(self) -> None:
+        admitted = [
+            "+@contextlib.contextmanager",
+            "-@pytest.mark.skip",
+            "@@ -1,3 +1,4 @@\n+@contextlib.contextmanager\ndef f(): pass",
+            "@@ -1,3 +1,2 @@\n-@pytest.mark.skip\ndef test_a(): pass",
+            "+    @app.route",
+            "@@ -1,2 +1,3 @@\n+    @app.route\n     def f(): pass",
+        ]
+        refused_emails = [
+            "+name@" + "host.tld",
+            "-name@" + "host.tld",
+            "+ x@" + "y.co",
+            "+@a.dec x@" + "y.co",
+            "+@first.last@" + "host.tld",
+            "+@a.dec\nname@" + "host.tld",
+            "x +@" + "host.tld",
+            "++@" + "host.tld",
+            "a+@" + "host.tld",
+        ]
+        other_planted = [
+            (form, planted) for _, form, planted in self._planted_cases() if form != "email"
+        ]
+
+        for name, mod in (("vertex", load_vertex()), ("claude", load_claude())):
+            for sample in admitted:
+                with self.subTest(runner=name, kind="admitted", sample=sample):
+                    self.assertIsNone(mod.scan_items([(1, sample)]), sample)
+            for sample in refused_emails:
+                with self.subTest(runner=name, kind="refused_email", sample=sample):
+                    self.assertEqual(mod.scan_items([(1, sample)]), (1, "email"), sample)
+            for form, planted in other_planted:
+                for sample in (
+                    f"+@contextlib.contextmanager\n{planted}",
+                    f"-@pytest.mark.skip {planted}",
+                ):
+                    with self.subTest(runner=name, kind="other_behind_decorator", form=form):
+                        self.assertEqual(mod.scan_items([(1, sample)]), (1, form))
+
+        diff_ok = (
+            "@@ -1,2 +1,3 @@\n"
+            "+@contextlib.contextmanager\n"
+            "-@pytest.mark.skip\n"
+            "+    @app.route\n"
+        )
+        vok = self.base / "v-diff-ok.jsonl"
+        vok.write_text(json.dumps(self._vertex_line(diff_ok)) + "\n", encoding="utf-8")
+        cok = self.base / "c-diff-ok.jsonl"
+        cok.write_text(json.dumps(self._claude_line("diff-ok", diff_ok)) + "\n", encoding="utf-8")
+        with self.subTest(runner="vertex", kind="dry_run_admitted"):
+            rc, out = run_cmd(
+                [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(vok), "--dry-run"],
+                env=self._vertex_env(offline=False),
+            )
+            self.assertEqual(rc, 0, out)
+        with self.subTest(runner="claude", kind="dry_run_admitted"):
+            rc, out = run_cmd(
+                [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(cok), "--dry-run"],
+                env=self._claude_env(),
+            )
+            self.assertEqual(rc, 0, out)
+
+        diff_bad = "+@first.last@" + "host.tld"
+        vbad = self.base / "v-diff-bad.jsonl"
+        vbad.write_text(json.dumps(self._vertex_line(diff_bad)) + "\n", encoding="utf-8")
+        cbad = self.base / "c-diff-bad.jsonl"
+        cbad.write_text(json.dumps(self._claude_line("diff-bad", diff_bad)) + "\n", encoding="utf-8")
+        for name, cmd, env in (
+            (
+                "vertex",
+                [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(vbad), "--dry-run"],
+                self._vertex_env(offline=True),
+            ),
+            (
+                "claude",
+                [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(cbad), "--dry-run"],
+                self._claude_env(),
+            ),
+        ):
+            with self.subTest(runner=name, kind="dry_run_refused"):
+                rc, out = run_cmd(cmd, env=env)
+                self.assertEqual(
+                    (rc, out.get("code"), out.get("detail")),
+                    (2, "input_personal_data", {"line": 1, "form": "email"}),
+                    out,
+                )
+                self.assertNotIn(diff_bad, json.dumps(out))
+
     def test_api_credit_readme_h3_matches_key_file_checks(self):
         readme = (ROOT / "host" / "deployments" / "api-credit" / "README.md").read_text(encoding="utf-8")
         self.assertNotIn("specs/ap/api.md", readme)
