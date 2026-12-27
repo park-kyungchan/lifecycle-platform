@@ -4118,18 +4118,32 @@ def _policy_action_body(action_type, suffix, rec, policy_key, agent, session):
         if type(rec.get(k)) is int: params[k] = rec[k]
     if isinstance(rec.get("unresolved_holds"), list): params["unresolved_hold_count"] = len(rec["unresolved_holds"])
     elif type(rec.get("unresolved_hold_count")) is int: params["unresolved_hold_count"] = rec["unresolved_hold_count"]
-    return {"action_type": action_type, "request_id": _bounded_req_id("", rec["id"], suffix),
+    ph = hashlib.sha256(policy_key.encode("utf-8")).hexdigest()[:12]
+    return {"action_type": action_type, "request_id": _bounded_req_id("", rec["id"], f"-{ph}{suffix}"),
             "agent": agent, "session": session, "role": "prune_runner", "parameters": params}
-def finish_policy_prune(state, rec, policy_key, client, agent, session):
-    live_st, _, ok = live_archive_state(rec)
-    if not ok: raise fail("policy_apply_refused", rec)
-    if live_st != "closed":
-        for at, suf in (("auto_prune_offload_archive", "-auto-prune"), ("close_offload_archive", "-close")):
-            if at == "auto_prune_offload_archive" and live_st == "pruned": continue
-            k, g = ont(["action", "apply", "--client", client],
-                       _policy_action_body(at, suf, dict(rec, client=client), policy_key, agent, session), role_env="prune_runner")
-            if k != "ok" or g.get("outcome") not in ("applied", "already_applied"): raise fail("policy_apply_refused", rec)
-    new = dict(rec, state="closed", prune_policy_id=policy_key, client=client, agent=agent)
+def _live_archive_info(rec):
+    kind, env_v = ont_raw_envelope(["get"], {"id": archive_oid(rec)})
+    objs = ((env_v.get("result") or {}).get("objects") or []) if kind == "ok" else []
+    if len(objs) != 1 or not isinstance(objs[0], dict): return None, None, False
+    return head_field(objs[0], "state"), head_field(objs[0], "prune_policy_id"), True
+def finish_policy_prune(state, rec, policy_key, client, agent, session, precheck=None):
+    live_st, store_pk, ok = _live_archive_info(rec)
+    die = refuse if precheck else (lambda _: fail("policy_apply_refused", rec))
+    if not ok: raise die("store_unreadable")
+    if live_st == "closed":
+        use_key, actions = (store_pk if isinstance(store_pk, str) and store_pk else rec["prune_policy_id"]), ()
+    elif live_st == "pruned" and isinstance(store_pk, str) and store_pk:
+        use_key, actions = store_pk, (("close_offload_archive", "-close"),)
+    elif live_st == "restorable":
+        if precheck: check_policy(policy_key, precheck[0], now=precheck[1]); check_auto_prune_gate(policy_key, rec)
+        use_key, actions = policy_key, (("auto_prune_offload_archive", "-auto-prune"), ("close_offload_archive", "-close"))
+    else: raise die("archive_state_invalid")
+    if precheck and precheck[2]: return {"id": rec["id"], "state": "pruned", "dry_run": True, "units": 0, "files": 0, "bytes": 0, "reasons": {}}
+    for at, suf in actions:
+        k, g = ont(["action", "apply", "--client", client],
+                   _policy_action_body(at, suf, dict(rec, client=client), use_key, agent, session), role_env="prune_runner")
+        if k != "ok" or g.get("outcome") not in ("applied", "already_applied"): raise fail("policy_apply_refused", rec)
+    new = dict(rec, state="closed", prune_policy_id=use_key, client=client, agent=agent)
     state.append(new); return new
 def _walk_unit_extra(unit_dir, manifest_paths):
     try: dst = os.lstat(unit_dir)
@@ -4168,9 +4182,7 @@ def do_prune_policy(rid, opts):
     raw_now_env, start_now, start_mono = os.environ.get("AP_ARCHIVE_NOW", ""), now_utc(), time.monotonic()
     if start_now is None: raise refuse("usage")
     if rec.get("state") == "pruned" and rec.get("prune_policy_id"):
-        check_policy(policy_key, cls, now=start_now); check_auto_prune_gate(policy_key, rec)
-        if dry_run: return {"id": rid, "state": "pruned", "dry_run": True, "units": 0, "files": 0, "bytes": 0, "reasons": {}}
-        return finish_policy_prune(state, rec, policy_key, client, agent, session)
+        return finish_policy_prune(state, rec, policy_key, client, agent, session, precheck=(cls, start_now, dry_run))
     rows = manifest_rows(state, rec) if rec.get("state") == "restorable" else None
     if rows is None: raise refuse("record_not_restorable")
     check_policy(policy_key, cls, now=start_now); last_policy_check = start_mono

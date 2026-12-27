@@ -243,6 +243,7 @@ class Harness:
         self.policies = {"pol-ok": _policy_obj("pol-ok")}
         self.gate_result = ("ok", "ok")
         self.live_state = state
+        self.live_prune_policy_id = extra_rec.get("prune_policy_id") if extra_rec else None
         self.applied = []
         self.calls = []
         self.listing = [{
@@ -301,13 +302,16 @@ class Harness:
             return "ok", {"status": "ok", "schema": {"work": {"version": 62}}, "result": {"objects": [obj]}}
         if args == ["get"] and oid.get("object_type") == "offload_archive":
             self.calls.append(("archive_get", oid.get("native_key")))
+            fields = {"state": {"kind": "value", "value": self.live_state}}
+            if self.live_prune_policy_id is not None:
+                fields["prune_policy_id"] = {"kind": "value", "value": self.live_prune_policy_id}
             return "ok", {
                 "status": "ok",
                 "schema": {"work": {"version": 62}},
                 "result": {"objects": [{
                     "id": oid,
                     "head": 1,
-                    "observations": [{"revision": 1, "fields": {"state": {"kind": "value", "value": self.live_state}}}],
+                    "observations": [{"revision": 1, "fields": fields}],
                 }]},
             }
         raise AssertionError((args, body))
@@ -328,6 +332,7 @@ class Harness:
         self.applied.append((args, body, role_env))
         if at == "auto_prune_offload_archive":
             self.live_state = "pruned"
+            self.live_prune_policy_id = body.get("parameters", {}).get("policy_key")
         elif at == "close_offload_archive":
             self.live_state = "closed"
         return "ok", {"outcome": "applied"}
@@ -916,6 +921,378 @@ class AgyPrunePolicyTests(unittest.TestCase):
         self.assertEqual(out["bytes"], sum(row["size"] for row in h.rows if UUID_1 in row["path"]))
         self.assertGreater(out["reasons"].get("changed", 0), 0)
         self.assertGreater(out["reasons"].get("extra_file", 0), 0)
+
+
+import re as _re
+
+_REQ_ID_RE = _re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+B2_STORE_STATES = ("restorable", "pruned_old", "pruned_new", "closed", "unreadable")
+B2_POLICIES = ("same_valid", "same_expired", "new_valid", "none_valid")
+
+
+class SchemaFakeStore:
+    """Fake store implementing the three rules from ontology/work.schema.json and action.md R9-R11."""
+
+    def __init__(self, state, prune_policy_id=None, policies=None, archive_class="agy-sessions",
+                 gate_override=None, readable=True):
+        self.state = state
+        self.prune_policy_id = prune_policy_id
+        self.policies = dict(policies or {})
+        self.archive_class = archive_class
+        self.gate_override = gate_override
+        self.readable = readable
+        self.action_log = {}  # action_id -> (action_type, canonical_params)
+        self.calls = []
+        self.applied = []
+
+    def _head_val(self, obj, name):
+        return obj["observations"][0]["fields"].get(name, {}).get("value")
+
+    def _action_id(self, client, agent, req_id):
+        parts = [client or "", agent or "", req_id]
+        raw = b"".join(f"{len(p.encode())}:".encode() + p.encode() for p in parts)
+        return "act-rq-" + hashlib.sha256(raw).hexdigest()[:32]
+
+    def _gate_ok(self, policy_key):
+        pol = self.policies.get(policy_key)
+        if pol is None:
+            return "policy_or_archive_missing"
+        if self._head_val(pol, "status") != "active":
+            return "policy_not_active"
+        if self._head_val(pol, "mode") != "enforce":
+            return "policy_not_enforced"
+        exp = self._head_val(pol, "expires_at")
+        if not exp or exp <= NOW_ISO:
+            return "policy_expired"
+        if self.archive_class not in (self._head_val(pol, "classes") or []):
+            return "class_not_in_policy"
+        if self.state != "restorable":
+            return "archive_state_invalid"
+        if self.gate_override:
+            return self.gate_override
+        return "ok"
+
+    def _check_replay(self, client, agent, req_id, action_type, params):
+        if not isinstance(req_id, str) or not _REQ_ID_RE.match(req_id):
+            return ("refused", "invalid_request"), None
+        aid = self._action_id(client, agent, req_id)
+        canon = json.dumps(params, sort_keys=True, separators=(",", ":"))
+        prev = self.action_log.get(aid)
+        if prev is not None:
+            if prev == (action_type, canon):
+                return ("ok", {"outcome": "already_applied"}), aid
+            return ("refused", "request_id_reused"), aid
+        return None, (aid, action_type, canon)
+
+    def raw_envelope(self, args, body, role_env=None):
+        oid = body.get("id") or {}
+        ot = oid.get("object_type")
+        if args == ["get"] and ot == "standing_prune_policy":
+            pk = oid["native_key"]
+            self.calls.append(("policy_get", pk))
+            obj = self.policies.get(pk)
+            if obj is None:
+                return "refused", {"status": "refused", "code": "unavailable"}
+            return "ok", {"status": "ok", "schema": {"work": {"version": 62}}, "result": {"objects": [obj]}}
+        if args == ["get"] and ot == "offload_archive":
+            self.calls.append(("archive_get", oid.get("native_key")))
+            if not self.readable:
+                return "unreadable", None
+            fields = {"state": {"kind": "value", "value": self.state}}
+            if self.prune_policy_id is not None:
+                fields["prune_policy_id"] = {"kind": "value", "value": self.prune_policy_id}
+            return "ok", {
+                "status": "ok",
+                "schema": {"work": {"version": 62}},
+                "result": {"objects": [{
+                    "id": oid,
+                    "head": 1,
+                    "observations": [{"revision": 1, "fields": fields}],
+                }]},
+            }
+        raise AssertionError((args, body))
+
+    def ont_fn(self, name, parameters, role_env=None):
+        self.calls.append(("ont_fn", name, dict(parameters)))
+        if not self.readable:
+            return "unreadable", None
+        if name == "sql_auto_prune_gate_ok":
+            return "ok", self._gate_ok(parameters.get("policy_key"))
+        raise AssertionError((name, parameters))
+
+    def ont(self, args, body, role_env=None):
+        at = body.get("action_type")
+        params = body.get("parameters") or {}
+        req_id = body.get("request_id")
+        client = args[args.index("--client") + 1] if "--client" in args else "cli"
+        agent = body.get("agent", "")
+        self.calls.append(("ont_apply", at, req_id, dict(params)))
+        replay, entry = self._check_replay(client, agent, req_id, at, params)
+        if replay is not None:
+            return replay
+        if at == "auto_prune_offload_archive":
+            pk = params.get("policy_key")
+            pol = self.policies.get(pk)
+            if pol is None or self._head_val(pol, "policy_key") != pk or self._gate_ok(pk) != "ok":
+                return "refused", "auto_prune_gate_refused"
+            self.state = "pruned"
+            self.prune_policy_id = pk
+        elif at == "close_offload_archive":
+            pk = params.get("prune_policy_id")
+            if self.state != "pruned":
+                return "refused", "archive_close_precondition"
+            if not pk or "owner_word" in params or not self.prune_policy_id or self.prune_policy_id != pk:
+                return "refused", "archive_close_owner_word"
+            self.state = "closed"
+        else:
+            return "refused", "unknown_action"
+        aid, at_, canon = entry
+        self.action_log[aid] = (at_, canon)
+        self.applied.append((at, req_id, dict(params)))
+        return "ok", {"outcome": "applied"}
+
+
+class PrunedFinishOrderB2Tests(unittest.TestCase):
+    def setUp(self):
+        self.ap = _load_ap()
+        self.tmp = tempfile.TemporaryDirectory(prefix="ap-b2-pruned-")
+        self.addCleanup(self.tmp.cleanup)
+
+    def _setup_case(self, name, store_state, policy_case, extra_rec=None, rid=None, gate_override=None):
+        r = os.path.join(self.tmp.name, name)
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        rec_extra = {"prune_policy_id": "pol-old", "deleted": 2, "bytes_freed": 500,
+                     "client": "old-c", "agent": "old-a"}
+        if extra_rec:
+            rec_extra.update(extra_rec)
+        kwargs = {"state": "pruned", "extra_rec": rec_extra}
+        if rid is not None:
+            kwargs["rid"] = rid
+        h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"keep-me")], **kwargs)
+        policies = {
+            "same_valid": ("pol-old", {"pol-old": _policy_obj("pol-old")}),
+            "same_expired": ("pol-old", {"pol-old": _policy_obj("pol-old", expires_at=PAST_ISO)}),
+            "new_valid": ("pol-new", {
+                "pol-old": _policy_obj("pol-old", expires_at=PAST_ISO),
+                "pol-new": _policy_obj("pol-new"),
+            }),
+            "none_valid": ("pol-missing", {"pol-old": _policy_obj("pol-old", expires_at=PAST_ISO)}),
+        }
+        cli_key, pol_map = policies[policy_case]
+        st_map = {
+            "restorable": ("restorable", None, True),
+            "pruned_old": ("pruned", "pol-old", True),
+            "pruned_new": ("pruned", "pol-new", True),
+            "closed": ("closed", "pol-old", True),
+            "unreadable": (None, None, False),
+        }
+        st, spk, readable = st_map[store_state]
+        store = SchemaFakeStore(st, prune_policy_id=spk, policies=pol_map,
+                                gate_override=gate_override, readable=readable)
+        return h, store, cli_key
+
+    def _run_with_store(self, h, store, cli_key, client="c1", agent="a1", session="s1", dry_run=False):
+        unlinked = []
+        ap = self.ap
+        orig_unlink = os.unlink
+        saved_states = []
+        orig_lock = ap.State.lock
+
+        def spy(path, *a, **kw):
+            unlinked.append(path)
+            return orig_unlink(path, *a, **kw)
+
+        def track_lock(st_self):
+            orig_lock(st_self)
+            saved_states.append(st_self)
+
+        patches = [
+            mock.patch.dict(os.environ, h.env(), clear=True),
+            mock.patch.object(ap, "ont_raw_envelope", side_effect=store.raw_envelope),
+            mock.patch.object(ap, "ont_fn", side_effect=store.ont_fn),
+            mock.patch.object(ap, "ont", side_effect=store.ont),
+            mock.patch.object(ap, "list_remote", side_effect=h.fake_list_remote),
+            mock.patch.object(ap.os, "unlink", side_effect=spy),
+            mock.patch.object(ap.State, "lock", track_lock),
+        ]
+        try:
+            for p in patches:
+                p.start()
+            try:
+                out = ap.do_prune_policy(h.rid, h.opts(cli_key, client, agent, session, dry_run))
+                return "ok", out, unlinked
+            except ap.Stop as s:
+                return "stop", s, unlinked
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            for s in saved_states:
+                s.unlock()
+
+    def test_pruned_finish_matrix(self):
+        cells = [(s, p) for s in B2_STORE_STATES for p in B2_POLICIES]
+        self.assertEqual(len(cells), 20)
+        for store_state, policy_case in cells:
+            with self.subTest(store=store_state, policy=policy_case):
+                h, store, cli_key = self._setup_case(f"m-{store_state}-{policy_case}", store_state, policy_case)
+                files_before = _snapshot_tree(h.agy)
+                log_before = h.read_log()
+
+                kind, res, unlinked = self._run_with_store(h, store, cli_key)
+                self.assertEqual(unlinked, [])
+                self.assertEqual(_snapshot_tree(h.agy), files_before)
+                last = h.last_rec()
+                self.assertEqual((last["deleted"], last["bytes_freed"]), (2, 500))
+                self.assertTrue(store.calls and store.calls[0][0] == "archive_get", store.calls)
+
+                if store_state == "restorable":
+                    if policy_case in ("same_valid", "new_valid"):
+                        self.assertEqual(kind, "ok")
+                        self.assertEqual(res["state"], "closed")
+                        self.assertEqual(res["prune_policy_id"], cli_key)
+                        self.assertEqual([(a[0], a[2].get("policy_key") or a[2].get("prune_policy_id")) for a in store.applied], [
+                            ("auto_prune_offload_archive", cli_key),
+                            ("close_offload_archive", cli_key),
+                        ])
+                        self.assertEqual(store.state, "closed")
+                    else:
+                        want_code = "policy_expired" if policy_case == "same_expired" else "policy_missing"
+                        self.assertEqual(kind, "stop")
+                        self.assertEqual((res.exit_code, res.code), (2, want_code))
+                        self.assertEqual(store.applied, [])
+                        self.assertEqual(h.read_log(), log_before)
+                elif store_state in ("pruned_old", "pruned_new"):
+                    want_key = "pol-old" if store_state == "pruned_old" else "pol-new"
+                    self.assertEqual(kind, "ok")
+                    self.assertEqual(res["state"], "closed")
+                    self.assertEqual(res["prune_policy_id"], want_key)
+                    self.assertFalse(any(c[0] in ("policy_get", "ont_fn") for c in store.calls), store.calls)
+                    self.assertEqual([(a[0], a[2].get("prune_policy_id")) for a in store.applied], [
+                        ("close_offload_archive", want_key),
+                    ])
+                    self.assertEqual(store.state, "closed")
+                elif store_state == "closed":
+                    self.assertEqual(kind, "ok")
+                    self.assertEqual(res["state"], "closed")
+                    self.assertEqual(res["prune_policy_id"], "pol-old")
+                    self.assertFalse(any(c[0] in ("policy_get", "ont_fn") for c in store.calls), store.calls)
+                    self.assertEqual(store.applied, [])
+                    self.assertEqual(store.state, "closed")
+                else:  # unreadable
+                    self.assertEqual(kind, "stop")
+                    self.assertEqual((res.exit_code, res.code), (2, "store_unreadable"))
+                    self.assertFalse(any(c[0] in ("policy_get", "ont_fn") for c in store.calls), store.calls)
+                    self.assertEqual(store.applied, [])
+                    self.assertEqual(h.read_log(), log_before)
+
+                # Second call afterwards changes nothing.
+                log_after_1 = h.read_log()
+                applied_after_1 = list(store.applied)
+                state_after_1 = store.state
+                kind2, res2, unlinked2 = self._run_with_store(h, store, cli_key)
+                self.assertEqual(unlinked2, [])
+                self.assertEqual(_snapshot_tree(h.agy), files_before)
+                self.assertEqual(h.read_log(), log_after_1)
+                self.assertEqual(store.applied, applied_after_1)
+                self.assertEqual(store.state, state_after_1)
+                self.assertEqual(kind2, "stop")
+                self.assertEqual(res2.exit_code, 2)
+
+    def test_pruned_other_store_state_and_missing_store_policy(self):
+        for bad_state in ("uploaded", "verified", "uploading", "abandoned", None):
+            with self.subTest(store_state=bad_state):
+                h, store, cli_key = self._setup_case(f"other-{bad_state}", "restorable", "same_valid")
+                store.state = bad_state
+                files_before = _snapshot_tree(h.agy)
+                log_before = h.read_log()
+                kind, res, unlinked = self._run_with_store(h, store, cli_key)
+                self.assertEqual((kind, unlinked), ("stop", []))
+                self.assertEqual((res.exit_code, res.code), (2, "archive_state_invalid"))
+                self.assertEqual([c[0] for c in store.calls], ["archive_get"])
+                self.assertEqual(store.applied, [])
+                self.assertEqual(h.read_log(), log_before)
+                self.assertEqual(_snapshot_tree(h.agy), files_before)
+
+        # Store says pruned without prune_policy_id
+        h, store, cli_key = self._setup_case("pruned-no-key", "pruned_old", "same_valid")
+        store.prune_policy_id = None
+        log_before = h.read_log()
+        kind, res, unlinked = self._run_with_store(h, store, cli_key)
+        self.assertEqual((kind, unlinked), ("stop", []))
+        self.assertEqual((res.exit_code, res.code), (2, "archive_state_invalid"))
+        self.assertEqual([c[0] for c in store.calls], ["archive_get"])
+        self.assertEqual(store.applied, [])
+        self.assertEqual(h.read_log(), log_before)
+
+    def test_pruned_gate_refusal_exits_2_and_later_run_finishes(self):
+        for word in ("grace_not_elapsed", "bytes_day_exceeded", "bytes_cycle_exceeded", "active_hold_blocks_prune"):
+            with self.subTest(gate_word=word):
+                h, store, cli_key = self._setup_case(f"gate-{word}", "restorable", "same_valid", gate_override=word)
+                files_before = _snapshot_tree(h.agy)
+                log_before = h.read_log()
+                kind, res, unlinked = self._run_with_store(h, store, cli_key)
+                self.assertEqual((kind, unlinked), ("stop", []))
+                self.assertEqual((res.exit_code, res.code), (2, word))
+                self.assertEqual(h.last_rec()["state"], "pruned")
+                self.assertEqual(h.read_log(), log_before)
+                self.assertEqual(_snapshot_tree(h.agy), files_before)
+                self.assertEqual(store.applied, [])
+
+                # Gate clears -> later run finishes to closed
+                store.gate_override = None
+                kind2, res2, unlinked2 = self._run_with_store(h, store, cli_key)
+                self.assertEqual((kind2, unlinked2), ("ok", []))
+                self.assertEqual(res2["state"], "closed")
+                self.assertEqual((res2["deleted"], res2["bytes_freed"]), (2, 500))
+                self.assertEqual(_snapshot_tree(h.agy), files_before)
+
+    def test_request_id_distinct_across_policies_and_bounded(self):
+        for label, rid in (
+            ("normal", "agy-sessions-older-1d-20261220T080000Z-abcdef01"),
+            ("long", "agy-sessions-older-1d-20261220T080000Z-" + "a" * 50),
+        ):
+            with self.subTest(rid_kind=label):
+                h, store, _ = self._setup_case(f"reqid-{label}", "restorable", "new_valid", rid=rid)
+                store.policies["pol-old"] = _policy_obj("pol-old")
+                # First policy applied on the archive (same client="c1", agent="a1")
+                b1 = self.ap._policy_action_body(
+                    "auto_prune_offload_archive", "-auto-prune",
+                    dict(h.last_rec(), client="c1"), "pol-old", "a1", "s1",
+                )
+                self.assertRegex(b1["request_id"], _REQ_ID_RE)
+                k1, g1 = store.ont(["action", "apply", "--client", "c1"], b1, role_env="prune_runner")
+                self.assertEqual((k1, g1), ("ok", {"outcome": "applied"}))
+
+                # Suppose the archive is restorable again while action_log keeps the pol-old entry.
+                store.state = "restorable"
+                store.prune_policy_id = None
+                kind, res, unlinked = self._run_with_store(h, store, "pol-new", client="c1", agent="a1", session="s1")
+                self.assertEqual((kind, unlinked), ("ok", []))
+                self.assertEqual(res["state"], "closed")
+                self.assertEqual(res["prune_policy_id"], "pol-new")
+                self.assertEqual(store.state, "closed")
+                # Second policy's auto_prune and close were both applied with distinct valid request_ids.
+                self.assertEqual([a[0] for a in store.applied], [
+                    "auto_prune_offload_archive",
+                    "auto_prune_offload_archive",
+                    "close_offload_archive",
+                ])
+                r_old, r_new, r_close = [a[1] for a in store.applied]
+                for rq in (r_old, r_new, r_close):
+                    self.assertRegex(rq, _REQ_ID_RE)
+                self.assertNotEqual(r_old, r_new)
+                self.assertNotEqual(r_new, r_close)
+                self.assertNotEqual(r_old, r_close)
+
+                # Retry same policy body is idempotent already_applied
+                b2_again = self.ap._policy_action_body(
+                    "auto_prune_offload_archive", "-auto-prune",
+                    dict(h.rec, client="c1"), "pol-new", "a1", "s1",
+                )
+                self.assertEqual(b2_again["request_id"], r_new)
+                k_rep, g_rep = store.ont(["action", "apply", "--client", "c1"], b2_again, role_env="prune_runner")
+                self.assertEqual((k_rep, g_rep), ("ok", {"outcome": "already_applied"}))
 
 
 if __name__ == "__main__":
