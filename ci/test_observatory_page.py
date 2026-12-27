@@ -543,6 +543,18 @@ class ObservatoryPageServerTest(unittest.TestCase):
         self.assertEqual(st, 400)
         self.fx.assert_sec_headers(hdrs, self)
 
+        # Content-Length over 4,300 digits is 400 without raising in int()
+        for cl_val in ("0" * 5000, "9" * 5000):
+            with self.subTest(cl_digits=len(cl_val), lead=cl_val[0]):
+                st, hdrs, _ = _http_req(
+                    self.fx.sock_path,
+                    "/",
+                    method="GET",
+                    extra_headers=[("Content-Length", cl_val)],
+                )
+                self.assertEqual(st, 400)
+                self.fx.assert_sec_headers(hdrs, self)
+
         # Request with Transfer-Encoding is 400
         st, hdrs, _ = _http_req(
             self.fx.sock_path,
@@ -572,6 +584,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
         self.fx.stop()
         method_lines = [json.loads(ln) for ln in self.fx.stderr_lines if '"method_refused"' in ln]
         self.assertEqual(len(method_lines), 1)
+        self.assertNotIn('"internal"', "\n".join(self.fx.stderr_lines))
 
     # spec: specs/ap/observatory-page.md#R5
     # spec: specs/ap/observatory-page.md#R6
@@ -1808,6 +1821,16 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertEqual(out, {"ok": False, "code": "not_found"})
         self.assertNotIn(missing_id, raw_out)
 
+        # Link of exactly 2,000 characters is accepted
+        link_prefix = "https://example.invalid/"
+        link_2000 = link_prefix + ("a" * (2000 - len(link_prefix)))
+        self.assertEqual(len(link_2000), 2000)
+        rc, out, _ = self._run_words(
+            ["put", "--words", str(self.words_dir)],
+            json.dumps(self._valid_word(id="q-link-2000", answers=[], link=link_2000)),
+        )
+        self.assertEqual(rc, 0, out)
+
     # spec: specs/ap/observatory-page.md#R12
     def test_words_put_r12_refusals_write_nothing(self) -> None:
         bad_cases: list[tuple[str, dict[str, object], str, str | None]] = [
@@ -1830,6 +1853,17 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             ),
             ("bad_to", self._valid_word(to="not-a-lead"), "to", None),
             ("bad_link", self._valid_word(link="http://example.invalid/x"), "link", None),
+            (
+                "long_link",
+                self._valid_word(link="https://example.invalid/" + ("a" * (2001 - len("https://example.invalid/")))),
+                "link",
+                "a" * 100,
+            ),
+            ("space_link", self._valid_word(link="https://example.invalid/a b"), "link", "a b"),
+            ("trail_space_link", self._valid_word(link="https://example.invalid/a "), "link", "a "),
+            ("tab_link", self._valid_word(link="https://example.invalid/a\tb"), "link", "a\tb"),
+            ("nbsp_link", self._valid_word(link="https://example.invalid/a\u00a0b"), "link", "\u00a0"),
+            ("fw_space_link", self._valid_word(link="https://example.invalid/a\u3000b"), "link", "\u3000"),
             ("no_answers_no_link", self._valid_word(answers=[]), "answers", None),
             (
                 "four_answers",
@@ -2227,6 +2261,19 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 ("money_12_dollars_apostrophe_space", "what", "12 dollars' value", "money", "12 dollars"),
                 ("money_no_space_won_hangul", "what", "5000\uc6d0\uaca9", "money", "5000\uc6d0\uaca9"),
                 ("money_gujo_won_no_follow", "what", "\uad6c\uc870 \uc6d0", "money", "\uad6c\uc870 \uc6d0"),
+                ("money_500k_krw", "what", "500k KRW", "money", "500k KRW"),
+                ("money_25k_usd", "what", "25k USD", "money", "25k USD"),
+                ("money_dollar_2_4m", "what", "$2.4M", "money", "$2.4M"),
+                ("money_12k_won", "what", "12K won", "money", "12K won"),
+                ("money_3m_dollars", "what", "3m dollars", "money", "3m dollars"),
+                ("money_1_5bn_usd", "what", "1.5bn USD", "money", "1.5bn USD"),
+                ("money_500k_krw_tight", "what", "500kKRW", "money", "500kKRW"),
+                ("money_12k_won_tight", "what", "12Kwon", "money", "12Kwon"),
+                ("money_3m_dollars_tight", "what", "3mdollars", "money", "3mdollars"),
+                ("money_1_5bn_won_tight", "what", "1.5bnwon", "money", "1.5bnwon"),
+                ("money_dollar_dot_05", "what", "$.05", "money", "$.05"),
+                ("money_won_sym_dot_5", "what", "\u20a9.5", "money", "\u20a9.5"),
+                ("money_fw_won_sym_dot_5", "what", "\uffe6.5", "money", "\uffe6.5"),
             )
             for label, field, text, exp_code, needle in refusals:
                 with self.subTest(label=label):
@@ -2333,6 +2380,15 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 "\ud558\uc9c0\ub9cc \uc6d0",
                 "\ucc38\uc870 \uc6d0",
                 "\ud30c\uc77c\ub9cc \uc6d0",
+                "3 kbps",
+                "5 MB",
+                "20 km won",
+                "20 k won",
+                "500kb KRW",
+                "100kmwon",
+                "$.",
+                "k USD",
+                "bn won",
             ):
                 with self.subTest(safe=safe):
                     self.assertIsNone(mod.scan_word_texts([("what", safe)]))
@@ -2368,6 +2424,10 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             ("what", "30\ub9cc \uc6d0\ubcf4\ub2e4 \ube44\uc309\ub2c8\ub2e4", "money"),
             ("what", "50 \ub2ec\ub7ec\ubcf4\ub2e4 \uc309\ub2c8\ub2e4", "money"),
             ("what", "30\ub9cc\uc5ec \uc6d0", "money"),
+            ("what", "500k KRW", "money"),
+            ("what", "1.5bn USD", "money"),
+            ("what", "$.05", "money"),
+            ("what", "\u20a9.5", "money"),
         ):
             rc, out, raw_out = self._run_words(
                 ["put", "--words", str(self.words_dir)],
@@ -2390,6 +2450,22 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             ),
         )
         self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_known_passing_sentences(self) -> None:
+        sentences = (
+            "The workbook printing cost fifty thousand won.",
+            "Picked up a used keyboard for twenty bucks.",
+            "외주 견적이 400불이래요.",
+            "환산하면 한화로 15만 정도 됩니다.",
+        )
+        for idx, sentence in enumerate(sentences):
+            with self.subTest(sentence=sentence):
+                rc, out, _ = self._run_words(
+                    ["put", "--words", str(self.words_dir)],
+                    json.dumps(self._valid_word(id=f"q-known-pass-{idx}", what=sentence)),
+                )
+                self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_roster_unreadable_refuses(self) -> None:

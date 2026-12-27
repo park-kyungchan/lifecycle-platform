@@ -101,11 +101,11 @@ _MONEY_END_CHARS = frozenset("0123456789") | _MONEY_UNITS
 _MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
 _MONEY_AFTER_RE = re.compile(
-    r"(?:(?<![A-Za-z])(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{(]))",
+    r"(?:(?:(?<![A-Za-z])|(?<=[0-9][kmb])|(?<=[0-9]bn))(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{(]))",
     re.IGNORECASE,
 )
 _MONEY_SYMBOL_RE = re.compile(
-    r"(?:[\u20a9\uffe6$]|(?<![A-Za-z])(?:KRW|USD))\s*[0-9][0-9,]*(?:\.[0-9]+)?",
+    r"(?:[\u20a9\uffe6$]\s*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)|(?<![A-Za-z])(?:KRW|USD)\s*[0-9][0-9,]*(?:\.[0-9]+)?)",
     re.IGNORECASE,
 )
 KR_MOBILE_INTL_RE = re.compile(
@@ -1023,7 +1023,7 @@ class ObservatoryPageApp:
         if not cl_vals:
             return False
         for v in cl_vals:
-            if not DIGITS_RE.fullmatch(v) or int(v) != 0:
+            if not DIGITS_RE.fullmatch(v) or len(v) > 4300 or any(ch != "0" for ch in v):
                 return True
         return False
 
@@ -1234,10 +1234,23 @@ def _is_hangul(ch: str) -> bool:
     return "\uac00" <= ch <= "\ud7a3"
 
 
-def _has_number_before(text: str, pos: int) -> bool:
+def _has_number_before(text: str, pos: int, *, allow_scale: bool = False) -> bool:
     i = pos - 1
     while i >= 0 and text[i].isspace():
         i -= 1
+    if i < 0:
+        return False
+    if allow_scale and text[i] not in _MONEY_END_CHARS:
+        j = i
+        if j >= 1 and text[j - 1 : j + 1].lower() == "bn":
+            j -= 2
+        elif text[j].lower() in ("k", "m", "b"):
+            j -= 1
+        else:
+            return False
+        if j < 0 or not ("0" <= text[j] <= "9"):
+            return False
+        i = j
     if i < 0 or text[i] not in _MONEY_END_CHARS:
         return False
     while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
@@ -1264,8 +1277,11 @@ def has_money(text: str) -> bool:
     if _MONEY_SYMBOL_RE.search(text):
         return True
     for m in _MONEY_AFTER_RE.finditer(text):
+        token = m.group(0)
         i = _skip_yeo_before(text, m.start())
-        if i >= 0 and _has_number_before(text, i + 1):
+        if i >= 0 and _has_number_before(
+            text, i + 1, allow_scale=token.lower() in ("won", "dollar", "dollars")
+        ):
             return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
         token = m.group(0)
@@ -1290,7 +1306,7 @@ def has_money(text: str) -> bool:
                 w -= 1
             if has_unit and only_num_syl:
                 return True
-        if _has_number_before(text, i + 1):
+        if _has_number_before(text, i + 1, allow_scale=token.lower() in ("krw", "usd")):
             return True
     return False
 
