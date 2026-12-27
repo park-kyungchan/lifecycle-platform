@@ -337,8 +337,9 @@ impl Fake {
             "effort": "high", "cwd": self.s("repo"),
             "prompt": self.s("prompt.md"), "out": self.s("x.md"),
             "limits": {"scratch": self.s("scratch")}});
-        // An author names its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
+        // An author names its host (R94) and its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
         if matches!(role, "implementer" | "fixer") {
+            r["host"] = json!("vps");
             r["limits"]["write"] = json!([self.s("repo")]);
         }
         r
