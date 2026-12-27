@@ -593,6 +593,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
 
     # spec: specs/ap/observatory-page.md#R7
     # spec: specs/ap/observatory-page.md#R8
+    # spec: specs/ap/observatory-page.md#R10
     def test_record_copy_fallback_503_and_waits_filtering(self) -> None:
         # Remove record before any copy exists -> 503
         self.fx.record_path.unlink()
@@ -614,6 +615,14 @@ class ObservatoryPageServerTest(unittest.TestCase):
         good_rec = {"v": "observatory-record/v2", "made_at": _iso_offset(-5), "waits": [{"id": "q-in"}, {"id": "q-missing"}]}
         self.fx.set_record(good_rec)
 
+        # Within 2s after the 503 GET triggered start, R10 keeps X-Observatory: writing
+        st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("x-observatory"), "writing")
+        self.assertEqual(json.loads(body), good_rec)
+
+        time.sleep(2.2)
         st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("cache-control"), "no-store")
