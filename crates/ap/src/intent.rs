@@ -1589,13 +1589,28 @@ fn readiness<S: System>(
         "advisories": advisories,
     }))
 }
+fn order_criteria(v: &mut Value, logged: &[String]) {
+    let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
+    if let Some(list) = v["criteria"].as_array_mut() {
+        // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
+        list.sort_by_key(place);
+    }
+}
 /// `show`: the intent as the store holds it, with its criteria and the requests routed to it.
 fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Failure> {
     only(r, "op intent", "")?;
     let key = key(r, "intent")?;
+    if let Some(parts) = store::read_intent_parts(s, store, key, true)
+        && let Some(intent) = parts.intent
+    {
+        let mut v =
+            store::assemble_intent_shown(key, intent, parts.criteria, parts.requests, parts.routed);
+        order_criteria(&mut v, &parts.logged);
+        return Ok(v);
+    }
     let intent = at(store::get(s, store, "intent", key), "intent")?;
     let v = intent.ok_or_else(|| error("unknown_intent", "intent"))?;
-    let mut v = store::intent_shown(s, store, key, v)?;
+    let mut v = store::intent_shown_single(s, store, key, v)?;
     let needed: std::collections::HashSet<String> = v["criteria"]
         .as_array()
         .into_iter()
@@ -1613,11 +1628,7 @@ fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Fa
         store::criteria_logged_subset(s, store, key, &needed),
         "criteria",
     )?;
-    let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
-    if let Some(list) = v["criteria"].as_array_mut() {
-        // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
-        list.sort_by_key(place);
-    }
+    order_criteria(&mut v, &logged);
     Ok(v)
 }
 /// The lines of `show --text`.

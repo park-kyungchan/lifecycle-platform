@@ -63,6 +63,14 @@ const MEMBERS: [&str; 19] = [
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
 const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer or host pc"#;
+/// The detail line of the refusal `host_unnamed` (`specs/ap/run.md` R94).
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+/// The machine a request names in `host` (`specs/ap/run.md` R57).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    Pc,
+    Vps,
+}
 /// The program that holds a stage with `limits` to its home and its scratch directory
 /// (`specs/ap/run-limits.md`).
 pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
@@ -118,6 +126,7 @@ enum CauseLevel {
     Launch,
     Model,
     Patch,
+    Ours,
 }
 impl CauseLevel {
     const fn word(self) -> &'static str {
@@ -128,6 +137,7 @@ impl CauseLevel {
             Self::Launch => "launch",
             Self::Model => "model",
             Self::Patch => "patch",
+            Self::Ours => "ours",
         }
     }
 }
@@ -217,6 +227,8 @@ enum CauseCode {
     PcPatchWaiting,
     FrontEndNotYours,
     FrontEndUnread,
+    // ours
+    DriverGone,
 }
 impl CauseCode {
     const fn word(self) -> &'static str {
@@ -298,6 +310,7 @@ impl CauseCode {
             Self::PcPatchWaiting => "pc_patch_waiting",
             Self::FrontEndNotYours => "front_end_not_yours",
             Self::FrontEndUnread => "front_end_unread",
+            Self::DriverGone => "driver_gone",
         }
     }
     const fn level(self) -> CauseLevel {
@@ -379,6 +392,7 @@ impl CauseCode {
             | Self::PcPatchWaiting
             | Self::FrontEndNotYours
             | Self::FrontEndUnread => CauseLevel::Patch,
+            Self::DriverGone => CauseLevel::Ours,
         }
     }
     fn to_value(self) -> Value {
@@ -676,6 +690,8 @@ struct Request {
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
+    /// `host` `vps` (R57, R63): runs on this server as without `host`, recording `local` and `named`.
+    host_vps: bool,
     /// Relative paths of the five instruction files an author on the PC may touch (R84).
     instruction_files: Vec<String>,
     pc: Option<crate::check::Pc>,
@@ -1925,6 +1941,47 @@ fn git_call(
     out_limit: u64,
     read_only: bool,
 ) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        out_limit,
+        read_only,
+        (10_000, read_only),
+    )
+}
+/// Bounded lineage Git call: 4 s limit and no retry so all lineage Git calls stay under 30 s
+/// before launch (4 calls, 16 s) and after end (7 calls, 28 s) (`specs/ap/run-object.md` R10).
+const LINEAGE_GIT_MS: u64 = 4_000;
+/// Total deadline for resolving an author lineage run's intent from the directory before launch.
+const LINEAGE_INTENT_MS: u64 = 5_000;
+fn git_lineage(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    read_only: bool,
+) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        LIMIT,
+        read_only,
+        (LINEAGE_GIT_MS, false),
+    )
+}
+fn git_call_in(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+    read_only: bool,
+    (timeout_ms, retry): (u64, bool),
+) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
         env.iter()
@@ -1938,9 +1995,9 @@ fn git_call(
         a.push("--no-optional-locks".to_owned());
     }
     a.extend(args(command));
-    match s.call_limit("env", &a, &Value::Null, 10_000, out_limit) {
-        Err(f) if read_only && is_git_timeout(&f) => {
-            s.call_limit("env", &a, &Value::Null, 10_000, out_limit)
+    match s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit) {
+        Err(f) if retry && is_git_timeout(&f) => {
+            s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit)
         }
         other => other,
     }
@@ -1984,12 +2041,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some(path(v, "record").map_err(|_| error("invalid_input", "resume"))?)
         }
     };
-    // `host` is the string `pc` (R57); its other conditions (R78) are checked once `limits` is read.
-    let host = match r.get("host") {
-        None => false,
-        Some(v) if v == "pc" => true,
+    // `host` is `pc` or `vps` (R57); `pc`'s other conditions (R78, R84) are checked once `limits` is read.
+    let named_host = match r.get("host") {
+        None => None,
+        Some(v) if v == "pc" => Some(Host::Pc),
+        Some(v) if v == "vps" => Some(Host::Vps),
         Some(_) => return Err(error("invalid_input", "host")),
     };
+    let host = named_host == Some(Host::Pc);
+    let host_vps = named_host == Some(Host::Vps);
     // `instruction_files` (R84): admitted only for host `pc` with an author role.
     let instruction_files = match r.get("instruction_files") {
         None => vec![],
@@ -2184,13 +2244,22 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some((rec, (session, account, file.clone())))
         }
     };
-    if at_cwd && earlier.is_none() && role == "implementer" {
-        // Fails closed: only "not a repository" lets an implementer start without the check. Git
+    if at_cwd
+        && earlier.is_none()
+        && !host
+        && pc::author(role)
+        && (named_host.is_none() || role == "implementer")
+    {
+        // Fails closed: only "not a repository" lets an author start without the check. Git
         // gets the fixed short list only: the request's `env` (a `GIT_DIR`) cannot skip it.
         let clean = self::base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
             .map_err(|f| worktree_unreadable_git(&f))?;
         if inside.success && inside.stdout == b"true\n" {
+            // A fresh author in a Git worktree must name its host (R94).
+            if named_host.is_none() {
+                return Err(fail("host_unnamed", "host", json!(HOST_UNNAMED_DETAIL)));
+            }
             let status = git(
                 s,
                 &clean,
@@ -2352,6 +2421,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         limits,
         pc,
         host,
+        host_vps,
         instruction_files,
         pc_env,
         place_wait_seconds,
@@ -2395,11 +2465,14 @@ fn check_pc_author_worktree(
         cwd,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
     )
-    .ok()
-    .filter(|r| r.success)
-    .and_then(|r| crate::check::line(r.stdout));
+    .map_err(|f| worktree_unreadable_git(&f))?;
+    if !head.success {
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+    }
+    let head = crate::check::line(head.stdout)
+        .ok_or_else(|| fail("worktree_unreadable", "cwd", json!("git_failed")))?;
     if let Some(want) = expected_head
-        && head.as_deref() != Some(want)
+        && head != want
     {
         return Err(fail(
             "worktree_dirty",
@@ -2407,7 +2480,7 @@ fn check_pc_author_worktree(
             json!({"hint": "HEAD changed while waiting for a place on the pc"}),
         ));
     }
-    Ok(head)
+    Ok(Some(head))
 }
 /// The checks of admission on a resumed record (`specs/ap/run.md` R10, `specs/ap/run-limits.md` R14), in
 /// their order: the record, its runtime, its session and account, its `cwd`, its role, the end of its
@@ -3260,7 +3333,7 @@ pub(crate) fn glob(pattern: &str, line: &str) -> bool {
 /// The temporary name is unique per write and created exclusively, so it is never a file of
 /// another run (whose `out` may be any name).
 pub(crate) fn write(path: &str, bytes: &[u8]) -> Result<(), Failure> {
-    write_with(path, bytes, None)
+    write_with(path, bytes, None, None).map_err(|_| error("io_error", "out"))
 }
 #[cfg(test)]
 type RecordHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
@@ -3297,8 +3370,15 @@ fn record_sync_dir(path: &Path) -> std::io::Result<()> {
 fn record_sync_dir(path: &Path) -> std::io::Result<()> {
     sync_parent(path)
 }
-/// `write` with the mode every temporary name is created with (the default options' when none).
-fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure> {
+type BeforeRename<'a> = &'a dyn Fn(&File) -> Result<(), CloseErr>;
+/// `write` with the mode every temporary name is created with (the default options' when none)
+/// and an optional step run on the synced temporary file directly before the rename.
+fn write_with(
+    path: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+    before_rename: Option<BeforeRename<'_>>,
+) -> Result<(), CloseErr> {
     use std::os::unix::fs::OpenOptionsExt;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3312,21 +3392,26 @@ fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure
         }
         match options.open(&tmp) {
             Ok(mut f) => {
-                let done = f
-                    .write_all(bytes)
-                    .and_then(|()| record_sync_file(Path::new(&tmp), &f));
-                let done = done.and_then(|()| std::fs::rename(&tmp, path));
-                if done.is_err() {
+                let done = (|| -> Result<(), CloseErr> {
+                    f.write_all(bytes)
+                        .and_then(|()| record_sync_file(Path::new(&tmp), &f))
+                        .map_err(|_| CloseErr::Io)?;
+                    if let Some(step) = before_rename {
+                        step(&f)?;
+                    }
+                    std::fs::rename(&tmp, path).map_err(|_| CloseErr::Io)
+                })();
+                if let Err(err) = done {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(error("io_error", "out"));
+                    return Err(err);
                 }
-                return record_sync_dir(Path::new(path)).map_err(|_| error("io_error", "out"));
+                return record_sync_dir(Path::new(path)).map_err(|_| CloseErr::Io);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(_) => break,
         }
     }
-    Err(error("io_error", "out"))
+    Err(CloseErr::Io)
 }
 /// The mode of the record, the stream and the error file: readable by their owner alone, asked
 /// for at the creation (`specs/ap/run.md` R11).
@@ -3827,7 +3912,8 @@ fn late_patch(
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
-    write_with(&record_path(out), &bytes, Some(OWNER_ONLY))
+    write_with(&record_path(out), &bytes, Some(OWNER_ONLY), None)
+        .map_err(|_| error("io_error", "out"))
 }
 /// After an effect: the record through the rename, else written in place. False when neither
 /// write succeeded.
@@ -4566,6 +4652,25 @@ fn with_alternate_objects(clean: &[(String, String)], alt: Option<&str>) -> Vec<
     env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.to_owned()));
     env
 }
+fn match_over_objects(over: &[(String, String)], resolved_obj: &Path) -> Option<String> {
+    over.iter().rev().find_map(|(src, target)| {
+        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        (t == resolved_obj).then(|| src.clone())
+    })
+}
+fn objects_dir_from_reply(top: &str, reply: &crate::host::Reply) -> Option<PathBuf> {
+    let raw = std::str::from_utf8(&reply.stdout)
+        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
+        .ok()
+        .filter(|t| !t.is_empty())?;
+    let p = Path::new(raw);
+    let obj_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(top).join(p)
+    };
+    Some(std::fs::canonicalize(&obj_path).unwrap_or(obj_path))
+}
 fn front_end_objects_source(
     s: &mut impl System,
     clean: &[(String, String)],
@@ -4583,23 +4688,9 @@ fn front_end_objects_source(
             &reply,
         ));
     }
-    let raw = std::str::from_utf8(&reply.stdout)
-        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
-        .ok()
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| fe_unread("empty git objects path"))?;
-    let p = Path::new(raw);
-    let obj_path = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(top).join(p)
-    };
-    let resolved_obj = std::fs::canonicalize(&obj_path).unwrap_or(obj_path);
-    let found = over.iter().rev().find_map(|(src, target)| {
-        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
-        (t == resolved_obj).then(|| src.clone())
-    });
-    Ok(found)
+    let resolved_obj =
+        objects_dir_from_reply(top, &reply).ok_or_else(|| fe_unread("empty git objects path"))?;
+    Ok(match_over_objects(over, &resolved_obj))
 }
 fn fe_unread(detail: impl Into<String>) -> Failure {
     fail("front_end_list_unread", "cwd", json!(detail.into()))
@@ -5311,6 +5402,8 @@ fn attempt(
         "cause": null,
         "policy": policy_member(q),
         "run_object": object.member(),
+        "lineage": object.lineage_member(),
+        "driver": current_driver(s),
     });
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
@@ -5366,6 +5459,10 @@ fn attempt(
             entry["limits"] = pc::limits_member(q);
             record["limits"] = pc::limits_member(q);
         }
+    } else if q.host_vps {
+        record["host"] = json!("local");
+        record["host_reason"] = json!("named");
+        entry["host"] = json!("local");
     }
     attempts.push(entry);
     record["attempts"] = json!(attempts);
@@ -6204,10 +6301,336 @@ fn attempt(
     }
     (record, seen.worked, saved && kept && !write_failed)
 }
-/// The `run` object of a stage that names an `intent` (`specs/ap/run-object.md`).
+/// Repositories whose author runs open a `run` object and carry branch lineage even without an
+/// `intent` (`specs/ap/run-object.md` R1, R7).
+const LINEAGE_REPOS: [&str; 2] = [
+    "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/academy-platform",
+];
+static LINEAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+struct Lineage {
+    repository: String,
+    branch: Option<String>,
+    branch_end: Option<String>,
+    base: Option<String>,
+    tree: Option<String>,
+    policy_installed: Option<String>,
+    why: Option<&'static str>,
+    trace_id: Option<String>,
+}
+impl Lineage {
+    fn member(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "branch": self.branch,
+            "branch_end": self.branch_end,
+            "base": self.base,
+            "tree": self.tree,
+            "policy_installed": self.policy_installed,
+            "why": self.why,
+        })
+    }
+}
+/// Whether a branch name satisfies Git's ref-format rules in one line of printable non-space ASCII
+/// (`specs/ap/run-object.md` R7).
+fn valid_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch == "@"
+        || branch == "HEAD"
+        || branch.starts_with(['/', '-'])
+        || branch.ends_with('/')
+    {
+        return false;
+    }
+    if !branch.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+        return false;
+    }
+    if branch.contains("..") || branch.contains("@{") || branch.contains("//") {
+        return false;
+    }
+    if branch
+        .bytes()
+        .any(|b| matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+    {
+        return false;
+    }
+    branch
+        .split('/')
+        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with('.') && !c.ends_with(".lock"))
+}
+/// Reads branch lineage before the first launch for `implementer` and `fixer` runs in one of the
+/// two platform repositories (`specs/ap/run-object.md` R1, R7).
+fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
+    if !pc::author(&q.role) {
+        return None;
+    }
+    let clean = base_env(s, &[]);
+    let inside = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "--is-inside-work-tree"],
+        true,
+    )
+    .ok()?;
+    if !inside.success || std::str::from_utf8(&inside.stdout).ok()?.trim() != "true" {
+        return None;
+    }
+    let remote = git_lineage(s, &clean, &q.cwd, &["remote", "get-url", "origin"], true).ok()?;
+    if !remote.success {
+        return None;
+    }
+    let url = String::from_utf8(remote.stdout).ok()?;
+    let url = url.strip_suffix('\n').unwrap_or(&url);
+    let repository = crate::check::github(url)?;
+    if !LINEAGE_REPOS.contains(&repository.as_str()) {
+        return None;
+    }
+    let base = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| String::from_utf8(r.stdout).ok())
+    .map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned())
+    .filter(|o| {
+        matches!(o.len(), 40 | 64)
+            && o.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let sym = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        true,
+    );
+    let (branch, why, trace_id) = match sym {
+        Ok(r) if r.success => match String::from_utf8(r.stdout) {
+            Ok(raw) => {
+                let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+                match raw.strip_prefix("refs/heads/") {
+                    Some(b) => {
+                        let branch = Some(b.to_owned());
+                        if !valid_branch_name(b) {
+                            (branch, Some("name_form"), None)
+                        } else {
+                            let candidate = format!("branch:{repository}#{b}");
+                            if candidate.len() > 128 {
+                                (branch, Some("too_long"), None)
+                            } else {
+                                (branch, None, Some(candidate))
+                            }
+                        }
+                    }
+                    None => (None, Some("name_form"), None),
+                }
+            }
+            Err(_) => (None, Some("name_form"), None),
+        },
+        Ok(r) if r.exit == Some(1) => (None, Some("detached"), None),
+        Ok(_) => (None, Some("unread"), None),
+        Err(_) => (None, Some("unread"), None),
+    };
+    let policy_installed = s
+        .read(POLICY_DEFAULT)
+        .ok()
+        .filter(|b| b.len() as u64 <= LIMIT)
+        .map(|b| digest(&b));
+    Some(Lineage {
+        repository,
+        branch,
+        branch_end: None,
+        base,
+        tree: None,
+        policy_installed,
+        why,
+        trace_id,
+    })
+}
+/// Resolves an author lineage run's intent from `cwd` using the same rule as `ap measure sessions`
+/// (`specs/ap/measure.md` R5), bounded to 5 s total; returns `None` on any failure and never
+/// refuses the run.
+fn resolve_lineage_intent(s: &mut impl System, store: Option<&str>, cwd: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(LINEAGE_INTENT_MS);
+    let mut q = json!({
+        "object_type": "intent",
+        "select": ["directory"],
+        "limit": store::BULK_PAGE,
+    });
+    let mut found = vec![];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        if remaining == 0 {
+            return None;
+        }
+        let v = store::call_in(s, store, &["search"], &q, (0, remaining)).ok()?;
+        let r = &v["result"];
+        for o in r["objects"].as_array()? {
+            let key = o["id"]["native_key"].as_str()?;
+            let fields = o["head"]["fields"].as_object()?;
+            found.push((key.to_owned(), store::values(fields)));
+        }
+        match &r["continuation"] {
+            Value::Null => return crate::measure::intent_of(&found, cwd, ""),
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
+/// Reads the branch at the end of the run and returns it only when it differs from the start
+/// branch (`specs/ap/run-object.md` R8).
+fn lineage_branch_end(
+    s: &mut impl System,
+    cwd: &str,
+    start_branch: Option<&str>,
+) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let sym = git_lineage(s, &clean, cwd, &["symbolic-ref", "--quiet", "HEAD"], true).ok()?;
+    let end_branch = if sym.success {
+        let raw = String::from_utf8(sym.stdout).ok()?;
+        let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+        raw.strip_prefix("refs/heads/").map(str::to_owned)
+    } else if sym.exit == Some(1) {
+        None
+    } else {
+        return None;
+    };
+    if end_branch.as_deref() == start_branch {
+        None
+    } else {
+        end_branch
+    }
+}
+struct LineageTempDir(PathBuf);
+impl Drop for LineageTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE` and a
+/// temporary `GIT_OBJECT_DIRECTORY` with the real object store (and any alternate from
+/// `limits.over`) as alternates; never touches the repository's real index or object store
+/// (`specs/ap/run-object.md` R7, R8, `specs/ap/run.md` R25).
+fn lineage_tree(
+    s: &mut impl System,
+    cwd: &str,
+    base_known: bool,
+    over: &[(String, String)],
+) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let top_reply = git_lineage(s, &clean, cwd, &["rev-parse", "--show-toplevel"], true).ok()?;
+    if !top_reply.success {
+        return None;
+    }
+    let top = String::from_utf8(top_reply.stdout)
+        .ok()
+        .map(|t| t.strip_suffix('\n').unwrap_or(&t).to_owned())
+        .filter(|t| !t.is_empty())?;
+    let obj_reply = git_lineage(
+        s,
+        &clean,
+        &top,
+        &["rev-parse", "--git-path", "objects"],
+        true,
+    )
+    .ok()?;
+    if !obj_reply.success {
+        return None;
+    }
+    let real_obj_path = objects_dir_from_reply(&top, &obj_reply)?;
+    let real_objects = real_obj_path.to_str()?;
+    let over_objects = if over.is_empty() {
+        None
+    } else {
+        match_over_objects(over, &real_obj_path)
+    };
+    let dir = {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "ap-run-lineage-{}-{nanos}-{}",
+            std::process::id(),
+            LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
+        let guard = LineageTempDir(p);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(guard.0.join("objects"))
+            .ok()?;
+        guard
+    };
+    let idx = dir.0.join("index");
+    let idx_str = idx.to_str()?;
+    let tmp_objects = dir.0.join("objects");
+    let tmp_objects_str = tmp_objects.to_str()?;
+    let alt = match over_objects.as_deref() {
+        Some(u) if u != real_objects => format!("{u}:{real_objects}"),
+        _ => real_objects.to_owned(),
+    };
+    let mut idx_env = with_alternate_objects(&clean, Some(&alt));
+    idx_env.push((
+        "GIT_OBJECT_DIRECTORY".to_owned(),
+        tmp_objects_str.to_owned(),
+    ));
+    idx_env.push(("GIT_INDEX_FILE".to_owned(), idx_str.to_owned()));
+    let head = git_lineage(
+        s,
+        &idx_env,
+        &top,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
+    )
+    .ok()?;
+    let read_args = if head.success {
+        &["read-tree", "HEAD"][..]
+    } else if !base_known && head.exit == Some(1) {
+        &["read-tree", "--empty"][..]
+    } else {
+        return None;
+    };
+    if !git_lineage(s, &idx_env, &top, read_args, false)
+        .ok()?
+        .success
+    {
+        return None;
+    }
+    if !git_lineage(s, &idx_env, &top, &["add", "-A"], false)
+        .ok()?
+        .success
+    {
+        return None;
+    }
+    let written = git_lineage(s, &idx_env, &top, &["write-tree"], false).ok()?;
+    if !written.success {
+        return None;
+    }
+    let oid = String::from_utf8(written.stdout).ok()?;
+    let oid = oid.strip_suffix('\n').unwrap_or(&oid);
+    (matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| oid.to_owned())
+}
+/// The `run` object of a stage that names an `intent`, or of an author stage on one of the two
+/// platform repositories (`specs/ap/run-object.md`).
 #[derive(Default)]
 struct Object {
     intent: Option<String>,
+    lineage: Option<Lineage>,
     key: Option<String>,
     start: Option<String>,
     close: Option<String>,
@@ -6220,15 +6643,24 @@ struct Object {
     session: Option<String>,
 }
 impl Object {
+    fn active(&self) -> bool {
+        self.intent.is_some() || self.lineage.is_some()
+    }
     fn member(&self) -> Value {
-        match self.intent {
-            None => Value::Null,
-            Some(_) => json!({"key": self.key, "start": self.start, "close": self.close}),
+        if !self.active() {
+            Value::Null
+        } else {
+            json!({"key": self.key, "start": self.start, "close": self.close})
         }
     }
+    fn lineage_member(&self) -> Value {
+        self.lineage.as_ref().map_or(Value::Null, Lineage::member)
+    }
     fn reference(&self) -> Value {
-        let key = self.intent.as_deref().unwrap_or_default();
-        json!({"intent": crate::host::id("intent", key)})
+        match self.intent.as_deref() {
+            Some(key) => json!({"intent": crate::host::id("intent", key)}),
+            None => json!({}),
+        }
     }
     /// The start: after admission and the claim, before the first launch. `account` is the first
     /// launch's; the paths and the session are as the stage will hold them.
@@ -6255,6 +6687,9 @@ impl Object {
         p["session"] = json!(self.session);
         p["record"] = json!(fits(record_path(&q.out)));
         p["stream"] = json!(fits(format!("{}.stream.jsonl", q.out)));
+        if let Some(tid) = self.lineage.as_ref().and_then(|l| l.trace_id.as_deref()) {
+            p["trace_id"] = json!(tid);
+        }
         p.as_object_mut()
             .into_iter()
             .for_each(|o| o.retain(|_, v| !v.is_null()));
@@ -6288,7 +6723,7 @@ impl Object {
     }
     /// After the stage ended: the repeat of a start that gave no answer, then the close.
     fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value) {
-        if self.intent.is_none() {
+        if !self.active() {
             return;
         }
         if self.unanswered {
@@ -6825,7 +7260,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 owed_detail = collected.detail;
             }
         }
-        if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
+        object.lineage = lineage_start(s, &q);
+        if object.active() && !(author_pc_only && placed.is_none()) {
+            if object.intent.is_none() && object.lineage.is_some() {
+                object.intent = resolve_lineage_intent(s, q.store.as_deref(), &q.cwd);
+            }
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -6954,6 +7393,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "unmet": reason, "resumes": null, "limit": null,
                 "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
+                "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
@@ -7201,10 +7641,23 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let _ = persist(&q.out, &last);
         clean = false;
     }
+    let mut touched = false;
+    if let Some(lin) = object.lineage.as_mut() {
+        let pc_patch_applied = last["patch"].is_object() && last["patch"]["applied"] != false;
+        if !q.host || pc_patch_applied {
+            lin.tree = lineage_tree(s, &q.cwd, lin.base.is_some(), &q.limits.over);
+            lin.branch_end = lineage_branch_end(s, &q.cwd, lin.branch.as_deref());
+        }
+        last["lineage"] = lin.member();
+        touched = true;
+    }
     if object.start.is_some() {
         // Whatever the store answers, the stage's state, exit code and answer stand: only the record's member changes.
         object.finish(s, &q, &last);
         last["run_object"] = object.member();
+        touched = true;
+    }
+    if touched {
         let _ = persist(&q.out, &last);
     }
     if std::fs::metadata(&errors).is_ok_and(|m| m.len() == 0) {
@@ -7240,7 +7693,7 @@ impl From<Failure> for Refused {
 const CLOSING: [&str; 2] = ["close", "store"];
 /// The youngest record of a stage that an orphan's close takes, and the pause between its two
 /// readings: a stage's record is younger, or changes, while its stage lives (R14).
-const SETTLED: Duration = Duration::from_secs(60);
+pub(crate) const SETTLED: Duration = Duration::from_secs(60);
 const SECOND_READING: Duration = Duration::from_secs(10);
 /// `ap run` with the member `close`: a `run` object left `running` by a stage whose process is gone
 /// closed with its record's state (R14). A store call that fails ends the call with exit 3.
@@ -7301,6 +7754,19 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     if settled(s, record, scope)? != first {
         return Err(still("the record changed").into());
     }
+    let role = run["role"].as_str().unwrap_or_default();
+    close_run_object(s, store.as_deref(), key, role, record, &rec).map_err(failed)?;
+    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+}
+/// Close a `run` object by `close_run` with R14's state, session, duration and request id.
+pub(crate) fn close_run_object(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    role: &str,
+    record: &str,
+    rec: &Value,
+) -> Result<store::Applied, Failure> {
     let state = match rec["state"].as_str() {
         Some("running") => "killed",
         other => other.unwrap_or("failed"),
@@ -7312,15 +7778,164 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     {
         p["session"] = json!(t);
     }
-    if let Some(d) = duration_seconds(&rec, Some(s.wall())) {
+    if let Some(d) = duration_seconds(rec, Some(s.wall())) {
         p["duration_seconds"] = json!(d);
     }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
-    // The stage's own request id: the close its `ap run` would have applied (`specs/ap/run-object.md` R14).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
-    let role = run["role"].as_str().unwrap_or_default();
-    store::close_run(s, store.as_deref(), (&rid, role, &p)).map_err(failed)?;
-    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+    store::close_run(s, store, (&rid, role, &p))
+}
+/// A regular file's modification time, size and inode.
+pub(crate) type FileStamp = (SystemTime, u64, u64);
+pub(crate) fn file_stamp(m: &std::fs::Metadata) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+/// Error from closing a dead `"running"` record file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseErr {
+    Skipped,
+    Io,
+}
+/// Age at which a driverless or unreadable record is treated as abandoned (25 h, R25).
+pub(crate) const OLD_AGE: Duration = Duration::from_secs(90_000);
+/// Parse `(state, start_ticks)` (fields 3 and 22) of a Linux `/proc/<pid>/stat` line.
+pub(crate) fn parse_proc_stat(text: &str) -> Option<(char, u64)> {
+    let mut it = text.rsplit_once(')')?.1.split_ascii_whitespace();
+    let state = it.next()?;
+    let st = (state.len() == 1).then(|| state.as_bytes()[0] as char)?;
+    let ticks = it.nth(18)?.parse().ok()?;
+    Some((st, ticks))
+}
+/// The driver identity written when `ap run` creates a record (`specs/ap/run.md` R25).
+pub(crate) fn current_driver(s: &impl System) -> Value {
+    let pid = std::process::id();
+    let start_ticks = s.proc_stat(u64::from(pid)).ok().flatten().map(|(_, t)| t);
+    json!({
+        "pid": pid,
+        "start_ticks": start_ticks,
+        "boot_id": s.boot_id(),
+        "machine_id": s.machine_id(),
+        "pid_ns": s.pid_ns(),
+    })
+}
+/// Whether `rec`'s driver is gone (`specs/ap/run.md` R25).
+pub(crate) fn gone(s: &impl System, rec: &Value, age: Duration) -> bool {
+    let Some(driver) = rec.get("driver").filter(|v| !v.is_null()) else {
+        return age >= OLD_AGE && rec["unit"].as_str().is_some_and(scope_name);
+    };
+    if !driver.is_object() {
+        return false;
+    }
+    let (Some(dm), Some(dpns)) = (
+        driver["machine_id"].as_str().filter(|v| !v.is_empty()),
+        driver["pid_ns"].as_str().filter(|v| !v.is_empty()),
+    ) else {
+        return false;
+    };
+    let (Some(cm), Some(cpns)) = (s.machine_id(), s.pid_ns()) else {
+        return false;
+    };
+    if dm != cm || dpns != cpns {
+        return false;
+    }
+    let (Some(pid), Some(ticks), Some(dboot), Some(cboot)) = (
+        driver["pid"].as_u64(),
+        driver["start_ticks"].as_u64(),
+        driver["boot_id"].as_str().filter(|v| !v.is_empty()),
+        s.boot_id(),
+    ) else {
+        return false;
+    };
+    if dboot != cboot {
+        return true;
+    }
+    match s.proc_stat(pid) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(Some((st, ct))) if ct != ticks || matches!(st, 'Z' | 'X') => true,
+        _ => false,
+    }
+}
+/// One reading of a dead `"running"` record (`specs/ap/run.md` R25). Never signals or stops.
+pub(crate) fn dead(s: &mut impl System, path: &str) -> Option<(FileStamp, Value)> {
+    let m1 = std::fs::symlink_metadata(path).ok()?;
+    let s1 = m1.file_type().is_file().then(|| file_stamp(&m1))??;
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+    let m2 = std::fs::symlink_metadata(path).ok()?;
+    if !m2.file_type().is_file() || file_stamp(&m2) != Some(s1) {
+        return None;
+    }
+    let rec: Value = serde_json::from_slice(&bytes).ok()?;
+    if !rec.is_object() || rec["state"].as_str() != Some("running") {
+        return None;
+    }
+    let age = s.wall().duration_since(s1.0).ok()?;
+    if age < SETTLED || !gone(s, &rec, age) {
+        return None;
+    }
+    match rec.get("unit") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(u)) if !u.is_empty() => {
+            if !ended(s, u) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some((s1, rec))
+}
+/// Close a dead `"running"` record atomically, keeping owner and mode, checking `expected`
+/// directly before rename (`specs/ap/run.md` R25).
+pub(crate) fn close_dead_record(
+    path: &str,
+    expected: FileStamp,
+    mut rec: Value,
+) -> Result<Value, CloseErr> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let orig = std::fs::symlink_metadata(path).map_err(|_| CloseErr::Skipped)?;
+    if !orig.file_type().is_file() || file_stamp(&orig) != Some(expected) {
+        return Err(CloseErr::Skipped);
+    }
+    let (uid, gid, mode) = (orig.uid(), orig.gid(), orig.mode() & 0o7777);
+    let out = path.strip_suffix(".run.json").unwrap_or(path);
+    let end_time = [format!("{out}.stream.jsonl"), format!("{out}.err")]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max()
+        .unwrap_or(expected.0);
+    let end_stamp = stamp(end_time);
+    let cause = CauseCode::DriverGone.to_value();
+    rec["state"] = json!("killed");
+    rec["end"] = json!(end_stamp);
+    rec["cause"] = cause.clone();
+    if let Some(last) = rec["attempts"].as_array_mut().and_then(|a| a.last_mut())
+        && last["state"].as_str() == Some("running")
+    {
+        last["state"] = json!("killed");
+        last["end"] = json!(end_stamp);
+        last["cause"] = cause;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&rec).map_err(|_| CloseErr::Io)?;
+    bytes.push(b'\n');
+    let check = |f: &File| -> Result<(), CloseErr> {
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|_| CloseErr::Io)?;
+        if let Ok(tm) = f.metadata()
+            && (tm.uid() != uid || tm.gid() != gid)
+        {
+            std::os::unix::fs::fchown(f, Some(uid), Some(gid)).map_err(|_| CloseErr::Io)?;
+        }
+        f.sync_all().map_err(|_| CloseErr::Io)?;
+        let ok = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .and_then(|m| file_stamp(&m))
+            == Some(expected);
+        ok.then_some(()).ok_or(CloseErr::Skipped)
+    };
+    write_with(path, &bytes, Some(mode), Some(&check))?;
+    Ok(rec)
 }
 /// One reading of an orphan: the record's modification time and size, when the scope reads ended.
 fn settled(s: &mut impl System, record: &str, scope: &str) -> Result<(SystemTime, u64), Failure> {
@@ -7389,7 +8004,7 @@ mod tests {
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
         agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
         duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
-        usage_seconds,
+        usage_seconds, valid_branch_name,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -8357,6 +8972,7 @@ mod tests {
                         given: serde_json::Map::new(),
                     },
                     host: true,
+                    host_vps: false,
                     instruction_files: vec![],
                     pc: None,
                     pc_env: vec![],
@@ -8831,6 +9447,7 @@ mod tests {
                     given: serde_json::Map::new(),
                 },
                 host: true,
+                host_vps: false,
                 instruction_files: vec![],
                 pc: None,
                 pc_env: vec![],
@@ -9326,7 +9943,7 @@ mod tests {
                 }
             }));
         });
-        assert!(write_with(&rec, b"{}\n", Some(0o600)).is_err());
+        assert!(write_with(&rec, b"{}\n", Some(0o600), None).is_err());
         assert!(!persist(&out_str, &serde_json::json!({"ok": true})));
         assert_eq!(*dir_syncs.borrow(), 3);
 
@@ -9589,6 +10206,7 @@ mod tests {
                 given: serde_json::Map::new(),
             },
             host: true,
+            host_vps: false,
             instruction_files: vec![],
             pc: None,
             pc_env: vec![],
@@ -9808,5 +10426,93 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 27 + pc::StageErr::ALL.len());
+    }
+
+    #[test]
+    fn lineage_branch_name_rules() {
+        for ok in [
+            "main",
+            "lifecycle/run-lineage",
+            "a/b-c_d.1",
+            "release/v2.0",
+            "x",
+        ] {
+            assert!(valid_branch_name(ok), "expected valid: {ok:?}");
+        }
+        for bad in [
+            "",
+            "@",
+            "HEAD",
+            "-foo",
+            "/a",
+            "a/",
+            "a//b",
+            "a..b",
+            "a@{b}",
+            "a b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            ".hidden",
+            "a/.b",
+            "end.",
+            "a.lock",
+            "a/b.lock/c",
+            "café",
+            "a\x7fb",
+        ] {
+            assert!(!valid_branch_name(bad), "expected invalid: {bad:?}");
+        }
+    }
+    #[test]
+    fn parse_proc_stat_reads_state_and_start_ticks() {
+        let mut f = vec!["0"; 25];
+        f[0] = "Z";
+        f[19] = "987654";
+        let line = format!("1234 (ap run (test) 1) {}\n", f.join(" "));
+        assert_eq!(super::parse_proc_stat(&line), Some(('Z', 987_654)));
+        f[0] = "X";
+        let line = format!("1234 (x) {}\n", f.join(" "));
+        assert_eq!(super::parse_proc_stat(&line), Some(('X', 987_654)));
+        assert_eq!(super::parse_proc_stat("1234 (no close"), None);
+        assert_eq!(super::parse_proc_stat("1234 (x) S 1 2"), None);
+        assert_eq!(super::parse_proc_stat("1234 (x) ZZ 1 2 3"), None);
+    }
+    #[test]
+    fn close_dead_record_skips_when_file_changes_before_rename() {
+        use super::{CloseErr, RECORD_HOOK, close_dead_record, file_stamp};
+        let dir = std::env::temp_dir().join(format!("ap-dead-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec_path = dir.join("a.run.json");
+        let orig = b"{\"state\":\"running\"}\n";
+        std::fs::write(&rec_path, orig).unwrap();
+        let stamp = file_stamp(&std::fs::symlink_metadata(&rec_path).unwrap()).unwrap();
+        let target = rec_path.clone();
+        let raced = b"{\"state\":\"ok\",\"sentinel\":1}\n";
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, _| {
+                if kind == "sync_file" {
+                    std::fs::write(&target, raced)?;
+                }
+                Ok(())
+            }));
+        });
+        let res = close_dead_record(
+            rec_path.to_str().unwrap(),
+            stamp,
+            json!({"state":"running"}),
+        );
+        RECORD_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(res, Err(CloseErr::Skipped));
+        assert_eq!(std::fs::read(&rec_path).unwrap(), raced);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
