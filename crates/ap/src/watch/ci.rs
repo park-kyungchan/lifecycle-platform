@@ -602,22 +602,20 @@ fn judge_repo(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let mut ev_parts: Vec<String> = over_jobs
-        .iter()
-        .map(|j| {
-            let ids = j
-                .newest_ids
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                "{}: base={}s, since={}, m20={}s, q25={}s, runs={ids}",
-                j.name, j.base, j.since, j.m20, j.q25
-            )
-        })
-        .collect();
+    let mut ev_parts: Vec<String> = Vec::with_capacity(over_jobs.len() + 1);
     ev_parts.push(ACCEPT_GUIDANCE.to_owned());
+    ev_parts.extend(over_jobs.iter().map(|j| {
+        let ids = j
+            .newest_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{}: base={}s, since={}, m20={}s, q25={}s, runs={ids}",
+            j.name, j.base, j.since, j.m20, j.q25
+        )
+    }));
     let evidence = ev_parts.join("; ");
     Ok((
         Some(Signal::new(signature, Severity::Act, &what, evidence)),
@@ -663,7 +661,7 @@ pub(crate) fn detect(
         .iter()
         .filter(|repo| {
             file.repositories.get(*repo).is_none_or(|state| {
-                parse_ts(&state.read_at).is_none_or(|t| now.saturating_sub(t) >= READ_EVERY)
+                parse_ts(&state.read_at).is_none_or(|t| t > now || now - t >= READ_EVERY)
             })
         })
         .collect();

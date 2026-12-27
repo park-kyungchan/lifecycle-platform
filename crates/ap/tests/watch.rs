@@ -12594,7 +12594,7 @@ fn r61_runs_25pct_slower_open_one_finding_within_20_runs() {
     );
     let evidence = found["evidence"].as_str().unwrap();
     assert!(
-        evidence.contains("to accept the new level dismiss this finding with the reason; to undo it, change the job: the finding closes by itself"),
+        evidence.starts_with("to accept the new level dismiss this finding with the reason; to undo it, change the job: the finding closes by itself; "),
         "{evidence}"
     );
     assert!(evidence.contains("ci/python"), "{evidence}");
@@ -13170,6 +13170,26 @@ fn r61_read_interval_55min_and_killed_pass_repeats_identically() {
         "{v2}"
     );
     assert_eq!(ci_actions_calls(&f).len(), 0);
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_future_read_at_is_due_immediately() {
+    let mut f = F::quiet();
+    let (repo, t) = ("example-owner/app", f.now() - 1000);
+    ci_set_repo_policy(&mut f, &[repo]);
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now() + 86_400, vec![]));
+    let runs = json!([{"id": 202, "run_attempt": 1, "created_at": utc(t), "name": "ci"}]);
+    let jobs = json!([{"name": "python", "conclusion": "success", "started_at": utc(t), "completed_at": utc(t + 180)}]);
+    f.gh_actions_runs
+        .insert(repo.into(), json_reply(true, &runs));
+    f.gh_run_jobs
+        .insert((repo.into(), 202), json_reply(true, &jobs));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["ci"], json!({"state": "ok", "signals": 0}));
+    assert_eq!(ci_actions_calls(&f).len(), 2);
+    let lv = ci_read_levels(&f);
+    assert_eq!(lv["repositories"][repo]["read_at"], utc(f.now()));
 }
 
 // spec: specs/ap/watch.md#R61
