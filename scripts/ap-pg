@@ -74,6 +74,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -872,7 +873,7 @@ class _SnapshotError(Exception):
 def snapshot_timeout():
     raw = os.environ.get("AP_PG_SNAPSHOT_TIMEOUT", str(SNAPSHOT_TIMEOUT))
     try:
-        return max(0.0, float(raw))
+        return max(0.0, value) if math.isfinite(value := float(raw)) else float(SNAPSHOT_TIMEOUT)
     except ValueError:
         return float(SNAPSHOT_TIMEOUT)
 
@@ -981,21 +982,26 @@ def _snapshot_session(db, excluded_schemas):
     buf = b""
     ok = False
 
-    def send(sql):
-        if proc.poll() is not None:
-            raise _SnapshotError("ended early")
-        try:
-            proc.stdin.write(sql.encode("utf-8"))
-            proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            raise _SnapshotError("ended early") from None
+    def send(sql, deadline):
+        fd, view = proc.stdin.fileno(), memoryview(sql.encode("utf-8"))
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_WRITE)
+            while view:
+                if proc.poll() is not None or (left := deadline - time.monotonic()) <= 0 or not sel.select(timeout=left):
+                    raise _SnapshotError("timed out" if proc.poll() is None else "ended early")
+                try:
+                    view = view[os.write(fd, view):]
+                except OSError as exc:
+                    if not isinstance(exc, BlockingIOError):
+                        raise _SnapshotError("ended early") from None
 
     snap_id = None
     try:
         try:
             export_deadline = time.monotonic() + timeout
-            send("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n")
-            send("SELECT pg_export_snapshot();\n")
+            send("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n", export_deadline)
+            send("SELECT pg_export_snapshot();\n", export_deadline)
             line, buf = _read_snapshot_line(proc, buf, export_deadline)
             if SNAPSHOT_ID.fullmatch(line):
                 snap_id = line
@@ -1019,7 +1025,7 @@ def _snapshot_session(db, excluded_schemas):
                     "SELECT coalesce(json_agg(json_build_array(n.nspname, c.relname) ORDER BY n.nspname, c.relname),"
                     " '[]'::json)::text "
                     "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                    f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip});\n"
+                    f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip});\n", count_deadline
                 )
                 line, buf = _read_snapshot_line(proc, buf, count_deadline)
                 tables = json.loads(line)
@@ -1040,7 +1046,7 @@ def _snapshot_session(db, excluded_schemas):
                     )
                     send(
                         "SELECT coalesce(json_agg(json_build_array(s, t, n) ORDER BY s, t), '[]'::json)::text"
-                        f" FROM ({parts_sql}) AS _cnt;\n"
+                        f" FROM ({parts_sql}) AS _cnt;\n", count_deadline
                     )
                     line, buf = _read_snapshot_line(proc, buf, count_deadline)
                     rows = json.loads(line)
@@ -1062,6 +1068,7 @@ def _snapshot_session(db, excluded_schemas):
             except (_SnapshotError, ValueError, TypeError, OSError):
                 return None
 
+        read_counts.proc = proc
         yield snap_id, read_counts
     finally:
         if proc is not None:
@@ -1103,6 +1110,11 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
                     dump_argv.extend(["-U", "postgres", "-d", name])
                     with open(part, "wb") as fh:
                         cp = run(dump_argv, stdout=fh, timeout=3000)
+                    if cp.returncode != 0 and snap_id is not None and (p := getattr(read_counts, "proc", None)) is not None and p.poll() is not None:
+                        dump_argv.remove(f"--snapshot={snap_id}")
+                        snap_id = None
+                        with open(part, "wb") as fh:
+                            cp = run(dump_argv, stdout=fh, timeout=3000)
                     if cp.returncode != 0:
                         raise Fail("pg_dump_failed", f"{name}: exit status {cp.returncode}")
                     counts = read_counts() if snap_id is not None else None

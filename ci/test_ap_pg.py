@@ -94,6 +94,11 @@ if argv[:1] == ["exec"]:
         sys.exit(2)
     if cmd[0] == "pg_dump":
         db = cmd[cmd.index("-d") + 1]
+        if env("FAKE_SNAPSHOT_MODE") == "die_after_export" and any(a.startswith("--snapshot=") for a in cmd):
+            sys.stdout.buffer.write(b"stale partial")
+            sys.stdout.buffer.flush()
+            sys.stderr.write("pg_dump: error: could not import the requested snapshot\n")
+            sys.exit(1)
         sys.stdout.buffer.write(b"PGDMP fake archive of " + db.encode())
         sys.exit(int(env("FAKE_DUMP_RC", "0")))
     if cmd[0] == "pg_restore":
@@ -183,6 +188,10 @@ if argv[:1] == ["exec"]:
                                 continue
                             chosen.append([s, t])
                         print(json.dumps(chosen), flush=True)
+                        if mode == "stall_stdin_on_count":
+                            import time
+                            time.sleep(30)
+                            sys.exit(0)
                     elif "json_agg(json_build_array(" in q:
                         _log({"prog": "docker-snap-sql", "argv": argv, "stdin": q})
                         if mode == "lock_timeout":
@@ -833,6 +842,8 @@ class Dump(Bed):
         dumps = self.pg / "dumps"
         code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1", FAKE_DATABASES="corpus")
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(len(dumped), 1, dumped)
         self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
         self.assertEqual(len(self.calls("docker-snap-open")), 1)
         self.assertEqual(len(self.calls("docker-snap-closed")), 1)
@@ -842,6 +853,43 @@ class Dump(Bed):
         self.ap_pg("prepare")
         code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="die_after_export", FAKE_DATABASES="corpus")
         self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(dumped, [
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "--snapshot=snap-corpus-1", "-U", "postgres",
+             "-d", "corpus"],
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", "corpus"],
+        ])
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_snapshot_timeout_non_finite_uses_default(self):
+        default = float(appg.SNAPSHOT_TIMEOUT)
+        for bad in ("inf", "-inf", "Inf", "INFINITY", "nan", "NaN", "-nan", "abc"):
+            with mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": bad}):
+                self.assertEqual(appg.snapshot_timeout(), default, bad)
+        for raw, expected in (("0", 0.0), ("-5", 0.0), ("12.5", 12.5)):
+            with mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": raw}):
+                self.assertEqual(appg.snapshot_timeout(), expected, raw)
+
+    def test_dump_keeps_backup_when_snapshot_write_stalls(self):
+        # spec: specs/ap/archive.md#R62
+        import time
+        self.ap_pg("prepare")
+        tables = [["work", f"t_{i:04d}", 1] for i in range(2500)]
+        t0 = time.monotonic()
+        cp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "dump"],
+            capture_output=True, text=True, timeout=6,
+            env={**self.env, "FAKE_SNAPSHOT_MODE": "stall_stdin_on_count",
+                 "AP_PG_SNAPSHOT_TIMEOUT": "1", "FAKE_DATABASES": "corpus",
+                 "FAKE_TABLES_JSON": json.dumps(tables)},
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(cp.returncode, 0, (cp.stdout, cp.stderr))
+        out = json.loads(cp.stdout)
+        self.assertEqual((out["ok"], out.get("counts_missing")), (True, ["corpus"]), out)
+        self.assertLess(elapsed, 5.5, elapsed)
         with tarfile.open(out["file"]) as tar:
             self.assertEqual(tar.getnames(), ["corpus.dump"])
             self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
