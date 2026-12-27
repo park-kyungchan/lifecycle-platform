@@ -656,7 +656,7 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
         if isinstance(it, dict) and (pa := norm_ts(it.get("at"))) and is_num(up := it.get("used_pct")) and up >= 0:
             g_at, g_pct, gl_ok = pa, up, True
     except (OSError, ValueError): pass
-    rc, out = run_cmd(["systemctl", "show", "-p", "Result", "cloud-cost-gate.service"])
+    rc, out = run_cmd(["systemctl", "show", "-p", "Result", "ap-cloud-cost.service"])
     if rc == 0 and out:
         for ln in out.decode("utf-8", errors="replace").splitlines():
             if ln.startswith("Result=") and (val := ln[7:].strip()):

@@ -1093,6 +1093,9 @@ class TestCliAndSafety(ObservatoryTestBase):
             self.assertEqual(call["argv"][:2], ["agent", "list"])
         for call in systemctl_calls:
             self.assertEqual(call["argv"][0], "show")
+        result_calls = [c["argv"] for c in systemctl_calls if "Result" in c["argv"]]
+        self.assertEqual(result_calls, [["show", "-p", "Result", "ap-cloud-cost.service"]])
+        self.assertTrue((REPO_ROOT / "deploy" / result_calls[0][-1]).is_file())
         for call in git_calls:
             self.assertEqual(call["argv"][0], "-C")
             self.assertIn("diff", call["argv"])
