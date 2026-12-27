@@ -66,6 +66,7 @@ LEFT_OUT_ON_PURPOSE = {
     "specs/ap/archive.md": "spec doc cited in scripts/ap-auto-prune, not a check",
     "specs/ap/batch-runners.md": "spec doc cited in scripts/ap-batch-vertex comments, not a check",
     "specs/ap/ci.md": "spec doc cited in ci/check-spec-trace.py, ci/test_check_jobs.py, ci/test_check_tail_timeout.py, ci/test_ci_lists.py, and ci/test_scope_conflict.py, not in units.approval.guarded",
+    "specs/ap/expect.md": "spec doc cited in ci/test_expect.py, not a check",
     "specs/ap/hygiene.md": "spec doc cited in ci/test_tmpfiles_rule.py, not a check",
     "specs/ap/measure.md": "spec doc cited in ci/test_load_series.py, not a check",
     "specs/ap/watch.md": "spec doc checked to document scripts/ap-bypass-audit in ci/test_bypass_audit.py and cited in ci/test_systemd_timers.py, not a check",
