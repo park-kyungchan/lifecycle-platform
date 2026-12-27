@@ -196,7 +196,7 @@ pub(crate) fn stage_token(
 /// Calls `gh` using the host's `gh` login config directory without depending on `$HOME` and
 /// without injecting `GH_TOKEN` from `units.github.stage_tokens`.
 ///
-/// Reserved for `Actions: write` rerun endpoints (`gh run rerun` / `rerun-failed-jobs`) because
+/// Used for `Actions: write` rerun endpoints (`gh run rerun` / `rerun-failed-jobs`) and `watch::ci` reads because
 /// fine-grained `stage_tokens` have `Actions: read-only` (`github/README.md`). Resolves
 /// `GH_CONFIG_DIR` from a non-empty `GH_CONFIG_DIR` in `s.environment()`, else
 /// `s.home().join(".config/gh")` (from `/etc/passwd`, independent of `$HOME`), else
