@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Open an interactive AGY Lead (Neon high planner, Helium high executor) in its own Herdr tab.
+
+Refuses before creating a tab when not inside Herdr, on invalid arguments/settings, when available
+memory is below 1,500 MB, when free disk on / is below 12,000 MB, when four AGY Leads already run,
+or when a tab/pane already carries the same name. Answers the folder trust prompt only for the
+target directory and only in the pane created by this call, and reports "working" only after
+reading confirmation from both the pane screen and herdr pane list.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MIN_AVAILABLE_MB = 1500
+MIN_FREE_DISK_MB = 12000
+MAX_AGY_LEADS = 4
+DEFAULT_TIMEOUT = 90.0
+DEFAULT_POLL = 0.5
+NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+TRUST_RE = re.compile(r"do you trust the contents|trust this folder|trust the contents", re.I)
+WORKING_RE = re.compile(r"\bworking\b|\bthinking\b|Orchestrator\s*·\s*Gemini\s+Neon", re.I)
+PATH_RE = re.compile(r"(/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)")
+DEFAULT_GUIDE = "/root/.agents/skills/lead/references/agy-lead.md"
+
+
+def emit(obj, code):
+    print(json.dumps(obj, ensure_ascii=False))
+    raise SystemExit(code)
+
+
+def refuse(code, detail, **extra):
+    payload = {"status": "refused", "code": code, "detail": detail}
+    payload.update(extra)
+    emit(payload, 2)
+
+
+def read_available_mb(meminfo_path):
+    try:
+        text = Path(meminfo_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        refuse("meminfo_unreadable", f"cannot read {meminfo_path}: {exc}")
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+    refuse("meminfo_unreadable", f"MemAvailable missing in {meminfo_path}")
+
+
+def read_free_disk_mb():
+    override = os.environ.get("OPEN_AGY_LEAD_DISK_MB")
+    if override is not None:
+        try:
+            val = int(override)
+        except ValueError:
+            refuse("disk_unreadable", f"invalid OPEN_AGY_LEAD_DISK_MB: {override!r}")
+        if val < 0:
+            refuse("disk_unreadable", f"negative OPEN_AGY_LEAD_DISK_MB: {val}")
+        return val
+    try:
+        st = os.statvfs("/")
+        return (st.f_bavail * st.f_frsize) // (1024 * 1024)
+    except OSError as exc:
+        refuse("disk_unreadable", f"statvfs(/) failed: {exc}")
+
+
+def load_settings(settings_path):
+    p = Path(settings_path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        refuse("settings_invalid", f"cannot read settings {p}: {exc}")
+    orch = data.get("orchestrator") if isinstance(data, dict) else None
+    planner = orch.get("planner") if isinstance(orch, dict) else None
+    executor = orch.get("executor") if isinstance(orch, dict) else None
+    if not (isinstance(planner, str) and planner.strip() and isinstance(executor, str) and executor.strip()):
+        refuse("settings_invalid", f"{p} must define non-empty orchestrator.planner and orchestrator.executor")
+    return str(p.resolve()), planner.strip(), executor.strip()
+
+
+def run_herdr(herdr_bin, args):
+    try:
+        proc = subprocess.run([herdr_bin, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        refuse("herdr_failed", f"herdr {' '.join(args[:2])} failed: {exc}")
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()[:300]
+        refuse("herdr_failed", f"herdr {' '.join(args[:2])} exited {proc.returncode}: {msg}")
+    return proc.stdout
+
+
+def herdr_json(herdr_bin, args):
+    raw = run_herdr(herdr_bin, args)
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        refuse("herdr_bad_json", f"herdr {' '.join(args[:2])} returned invalid JSON: {exc}")
+
+
+def extract_items(doc, key):
+    res = doc.get("result") if isinstance(doc, dict) else None
+    items = res.get(key) if isinstance(res, dict) else None
+    if not isinstance(items, list):
+        refuse("herdr_bad_json", f"herdr response missing result.{key} list")
+    return items
+
+
+def extract_created_ids(doc):
+    res = doc.get("result") if isinstance(doc, dict) else {}
+    if not isinstance(res, dict):
+        res = {}
+    tab = res.get("tab") if isinstance(res.get("tab"), dict) else {}
+    pane = res.get("pane") if isinstance(res.get("pane"), dict) else {}
+    pane_id = pane.get("pane_id") or res.get("pane_id") or tab.get("pane_id")
+    tab_id = tab.get("tab_id") or res.get("tab_id") or pane.get("tab_id")
+    if not isinstance(pane_id, str) or not pane_id:
+        refuse("herdr_bad_json", "herdr tab create did not return pane_id")
+    return pane_id, tab_id if isinstance(tab_id, str) else None
+
+
+def extract_screen_text(raw):
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except ValueError:
+            return raw
+        res = doc.get("result") if isinstance(doc, dict) else None
+        if isinstance(res, dict):
+            for field in ("text", "output", "content"):
+                if isinstance(res.get(field), str):
+                    return res[field]
+    return raw
+
+
+def trust_matches_target(screen, directory):
+    target_norm = os.path.normpath(directory)
+    target_real = os.path.realpath(directory)
+    found_paths = [os.path.normpath(m.group(1)) for m in PATH_RE.finditer(screen)]
+    if found_paths:
+        return any(p == target_norm or p == target_real for p in found_paths)
+    base = os.path.basename(target_norm)
+    return bool(base) and base in screen
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(description="Open an AGY Lead in its own Herdr tab.")
+    p.add_argument("name", help="Tab/agent name ([a-z][a-z0-9_-]{0,31}).")
+    p.add_argument("directory", help="Absolute existing directory for the session.")
+    p.add_argument("order_file", help="Existing order file the session reads first.")
+    p.add_argument("--settings", default=None, help="Path to agy-orchestrator.json.")
+    p.add_argument("--workspace", default=None, help="Optional Herdr workspace id.")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Seconds to wait for working state.")
+    p.add_argument("--poll", type=float, default=DEFAULT_POLL, help="Seconds between screen checks.")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if os.environ.get("HERDR_ENV") != "1":
+        refuse("not_in_herdr", "HERDR_ENV must be 1 to control Herdr")
+    if not NAME_RE.match(args.name):
+        refuse("invalid_name", f"name {args.name!r} must match {NAME_RE.pattern}")
+    if not os.path.isabs(args.directory) or not os.path.isdir(args.directory):
+        refuse("directory_missing", f"directory does not exist or is not absolute: {args.directory}")
+    if not os.path.isfile(args.order_file):
+        refuse("order_file_missing", f"order file does not exist: {args.order_file}")
+    if args.timeout <= 0 or args.poll <= 0:
+        refuse("invalid_timing", "timeout and poll must be positive")
+
+    default_settings = Path(__file__).resolve().parent.parent / "assets" / "agy-orchestrator.json"
+    settings_in = args.settings or os.environ.get("OPEN_AGY_LEAD_SETTINGS") or str(default_settings)
+    settings_path, planner, executor = load_settings(settings_in)
+
+    meminfo_path = os.environ.get("OPEN_AGY_LEAD_MEMINFO", "/proc/meminfo")
+    available_mb = read_available_mb(meminfo_path)
+    if available_mb < MIN_AVAILABLE_MB:
+        refuse(
+            "memory_low",
+            f"available memory {available_mb} MB is below {MIN_AVAILABLE_MB} MB",
+            available_mb=available_mb,
+            min_mb=MIN_AVAILABLE_MB,
+        )
+
+    free_disk_mb = read_free_disk_mb()
+    if free_disk_mb < MIN_FREE_DISK_MB:
+        refuse(
+            "disk_low",
+            f"free disk {free_disk_mb} MB is below {MIN_FREE_DISK_MB} MB",
+            free_disk_mb=free_disk_mb,
+            min_mb=MIN_FREE_DISK_MB,
+        )
+
+    herdr_bin = os.environ.get("OPEN_AGY_LEAD_HERDR", "herdr")
+    tabs = extract_items(herdr_json(herdr_bin, ["tab", "list"]), "tabs")
+    panes = extract_items(herdr_json(herdr_bin, ["pane", "list"]), "panes")
+
+    for tab in tabs:
+        if isinstance(tab, dict) and tab.get("label") == args.name:
+            refuse("duplicate_name", f"tab with label {args.name!r} already exists", name=args.name)
+    for pane in panes:
+        if isinstance(pane, dict) and args.name in (pane.get("name"), pane.get("terminal_title_stripped")):
+            refuse("duplicate_name", f"pane named {args.name!r} already exists", name=args.name)
+
+    running_agy = sum(1 for pane in panes if isinstance(pane, dict) and pane.get("agent") == "agy")
+    if running_agy >= MAX_AGY_LEADS:
+        refuse(
+            "agy_lead_limit",
+            f"{running_agy} AGY Leads are already running (max {MAX_AGY_LEADS})",
+            running=running_agy,
+            max=MAX_AGY_LEADS,
+        )
+
+    create_args = ["tab", "create"]
+    if args.workspace:
+        create_args.extend(["--workspace", args.workspace])
+    create_args.extend(["--cwd", args.directory, "--label", args.name, "--no-focus"])
+    pane_id, tab_id = extract_created_ids(herdr_json(herdr_bin, create_args))
+
+    order_abs = str(Path(args.order_file).resolve())
+    prompt = (
+        f"ORCH from the Lead of the whole, not the owner. You are {args.name}. "
+        f"Read {DEFAULT_GUIDE} and {order_abs} whole, then begin and carry the work on to its first use without waiting."
+    )
+    launch_cmd = (
+        f"agy-a --dangerously-skip-permissions --settings {shlex.quote(settings_path)} "
+        f"--model gemini-pro-orchestrator-neon -i {shlex.quote(prompt)}"
+    )
+    run_herdr(herdr_bin, ["pane", "run", pane_id, launch_cmd])
+
+    trust_answered = False
+    deadline = time.monotonic() + args.timeout
+    while True:
+        screen = extract_screen_text(
+            run_herdr(herdr_bin, ["pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "40"])
+        )
+        if TRUST_RE.search(screen):
+            if not trust_matches_target(screen, args.directory):
+                refuse(
+                    "trust_directory_mismatch",
+                    f"trust prompt in {pane_id} does not match {args.directory}",
+                    pane_id=pane_id,
+                    directory=args.directory,
+                )
+            if not trust_answered:
+                run_herdr(herdr_bin, ["pane", "send-keys", pane_id, "Enter"])
+                trust_answered = True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(args.poll)
+            continue
+
+        if WORKING_RE.search(screen):
+            live_panes = extract_items(herdr_json(herdr_bin, ["pane", "list"]), "panes")
+            match = next((p for p in live_panes if isinstance(p, dict) and p.get("pane_id") == pane_id), None)
+            if match and match.get("agent") == "agy" and match.get("agent_status") == "working":
+                emit(
+                    {
+                        "status": "working",
+                        "name": args.name,
+                        "pane_id": pane_id,
+                        "tab_id": tab_id,
+                        "directory": args.directory,
+                        "order_file": order_abs,
+                        "planner": planner,
+                        "executor": executor,
+                        "trust_answered": trust_answered,
+                        "available_mb": available_mb,
+                        "free_disk_mb": free_disk_mb,
+                        "running_agy_before": running_agy,
+                    },
+                    0,
+                )
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(args.poll)
+
+    emit(
+        {
+            "status": "failed",
+            "code": "never_started",
+            "pane_id": pane_id,
+            "tab_id": tab_id,
+            "trust_answered": trust_answered,
+            "detail": f"pane {pane_id} did not reach working state within {args.timeout}s",
+        },
+        1,
+    )
+
+
+if __name__ == "__main__":
+    main()

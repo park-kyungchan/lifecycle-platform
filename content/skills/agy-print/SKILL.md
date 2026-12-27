@@ -5,11 +5,11 @@ description: "One headless Antigravity run (\"agy로\", \"helium에게 시켜\",
 
 # agy-print
 
-One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have Helium read, extract and check facts in bulk. Counsel over a work comes from a fresh Opus (skill [claude-print](../claude-print/SKILL.md)), and nothing that a person sees or handles is designed, proposed, repaired or judged here (skill [front-end](../front-end/SKILL.md)). [forms.md](../lead/references/forms.md) says what each form needs in its prompt, and which way to take for work that writes files or takes many steps. This page holds only how to run it.
+One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have Helium read, extract and check facts in bulk. Counsel over a work comes from a fresh Opus (skill [claude-print](../claude-print/SKILL.md)), and nothing that a person sees or handles is designed, proposed, repaired or judged here (skill [front-end](../front-end/SKILL.md)). For interactive AGY Leads (not headless `agy-print`), see [agy-lead.md](../lead/references/agy-lead.md) (`act-rq-1573c8f8d965fdf110c89186ec2b1e3f`, until `2026-12-29T15:00Z`). [forms.md](../lead/references/forms.md) says what each form needs in its prompt, and which way to take for work that writes files or takes many steps. This page holds only how to run it.
 
 ## Choose the model and the account
 
-`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium; reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
+`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium; headless `agy-print` handles only lookups, extractions and fact checks — reviews go only to a fresh Opus 5.6 run, and no design proposal or counsel goes to headless Gemini (skill [lead](../lead/SKILL.md); interactive AGY Leads follow [agy-lead.md](../lead/references/agy-lead.md)). `--family helium|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
 
 ## Run it
 
