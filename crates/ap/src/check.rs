@@ -1658,6 +1658,8 @@ pub enum Place {
     },
     Cloud {
         probe: Probe,
+        /// The PC's probe readings when the PC answered before fallback to `cloud` (R15).
+        pc_probe: Option<Probe>,
         head: Option<String>,
         reason: &'static str,
     },
@@ -1977,6 +1979,7 @@ fn place_after_pc_detailed(
         (
             Place::Cloud {
                 probe: mut cloud_probe,
+                pc_probe: _,
                 head,
                 reason,
             },
@@ -1986,6 +1989,7 @@ fn place_after_pc_detailed(
             (
                 Place::Cloud {
                     probe: cloud_probe,
+                    pc_probe: probe,
                     head,
                     reason,
                 },
@@ -3187,6 +3191,7 @@ fn place_cloud<S: System>(
     } else {
         Place::Cloud {
             probe: ans.probe,
+            pc_probe: None,
             head: ans.head,
             reason: pc_reason,
         }
@@ -4550,6 +4555,26 @@ fn skipped_ids(rest: &[u8]) -> Named {
     }
 }
 
+const DEFAULT_POLICY_FILE: &str = "/etc/agent-platform/policy.json";
+
+/// Returns `path` as a UTF-8 string when it is present, non-empty, and differs from the default policy path.
+fn non_default_policy_path(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && p != DEFAULT_POLICY_FILE)
+}
+
+/// Serializes the PC's probe readings preserved across a cloud fallback (R15).
+fn probe_json(p: &Probe) -> Value {
+    json!({
+        "cpus": p.cpus,
+        "load": p.load_value(),
+        "wsl_available_mb": p.wsl_mb,
+        "windows_available_mb": p.windows_mb,
+        "windows_unknown": p.windows_unknown,
+        "available_mb": p.available_mb(),
+    })
+}
+
 /// The record line (R15); a write that fails is said on standard error and changes no exit status.
 /// A row the door appends for a call the PC ran has `door`: the stage's run record and the head
 /// the stage sent, its `run` and `head_reported`.
@@ -4568,6 +4593,8 @@ fn record(
     call: &Call,
     exit: i32,
     probe: Option<&Probe>,
+    pc_probe: Option<&Probe>,
+    policy_file: Option<&Path>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
     failed: Option<Vec<String>>,
@@ -4597,6 +4624,14 @@ fn record(
         "lock_wait_seconds": lock_wait,
         "failed_tests": failed,
     });
+    if host == "cloud"
+        && let Some(pc) = pc_probe
+    {
+        line["pc_probe"] = probe_json(pc);
+    }
+    if let Some(pf) = non_default_policy_path(policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4634,6 +4669,8 @@ pub(crate) struct Reported<'a> {
     /// What the door's probe read for the `check` request that gave the call, None where it was
     /// not probed or the probe did not answer.
     pub probe: Option<&'a Probe>,
+    /// The policy file the door actually loaded (`System::policy_file`), None when using default.
+    pub policy_file: Option<&'a Path>,
 }
 /// The row of a call the door left to the stage, appended by the door from the stage's report (R15):
 /// host `local`, or `not_run` when the command did not start, what the door's probe read,
@@ -4669,6 +4706,9 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(pf) = non_default_policy_path(r.policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = r.cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4986,6 +5026,7 @@ pub(crate) fn for_door(
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None, None),
     };
+    let policy_file = policy.clone();
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
@@ -5042,6 +5083,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             probe,
+                            None,
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5096,6 +5139,8 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             None,
+                            policy_file.as_deref(),
+                            None,
                             None,
                             Some(failed),
                             Some(door),
@@ -5108,6 +5153,7 @@ pub(crate) fn for_door(
         }
         Place::Cloud {
             probe,
+            pc_probe,
             head,
             reason: pc_reason,
         } => {
@@ -5131,6 +5177,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5162,6 +5210,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             None,
                             None,
                             Some(failed),
@@ -5602,98 +5652,133 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
-    let (probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) = match &configured {
-        _ if call.here => (None, None, None, local("here_asked")),
-        None => (None, None, None, local("no_pc_in_policy")),
-        Some(configured) => {
-            let pin = worktree_engine(&ctx, &tree.dir);
-            let store_req = json!({});
-            let scratch = ctx.temp_dir();
-            let placement = Placement {
-                key: &key,
-                pin: pin.as_deref(),
-                repository: &tree.repository,
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            };
-            let (placed, cloud_reason, ran) =
-                place_and_run(&ctx, configured, &placement, &call, &tree);
-            match placed {
-                Place::Here(reason, probe) => (probe, None, cloud_reason, fallback(reason)),
-                Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
-                    Ok((exit, low, _, failed)) => {
-                        let reason = (exit == 124).then_some("pc_cmd_timeout");
-                        (Some(probe), low, None, ("pc", reason, exit, None, failed))
+    let (probe, pc_probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) =
+        match &configured {
+            _ if call.here => (None, None, None, None, local("here_asked")),
+            None => (None, None, None, None, local("no_pc_in_policy")),
+            Some(configured) => {
+                let pin = worktree_engine(&ctx, &tree.dir);
+                let store_req = json!({});
+                let scratch = ctx.temp_dir();
+                let placement = Placement {
+                    key: &key,
+                    pin: pin.as_deref(),
+                    repository: &tree.repository,
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                };
+                let (placed, cloud_reason, ran) =
+                    place_and_run(&ctx, configured, &placement, &call, &tree);
+                match placed {
+                    Place::Here(reason, probe) => {
+                        (probe, None, None, cloud_reason, fallback(reason))
                     }
-                    Err(PcErr::Lost) => (Some(probe), None, cloud_reason, fallback("pc_lost")),
-                    Err(PcErr::QueueTimeout) => (
-                        Some(probe),
-                        None,
-                        cloud_reason,
-                        fallback("pc_queue_timeout"),
-                    ),
-                    Err(PcErr::Dropped { exit, failed }) => {
-                        ctx.say(&format!(
-                            "check: pc: pc_ssh_dropped ({} failed tests seen)",
-                            failed.len()
-                        ));
-                        (
+                    Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
+                        Ok((exit, low, _, failed)) => {
+                            let reason = (exit == 124).then_some("pc_cmd_timeout");
+                            (
+                                Some(probe),
+                                None,
+                                low,
+                                None,
+                                ("pc", reason, exit, None, failed),
+                            )
+                        }
+                        Err(PcErr::Lost) => {
+                            (Some(probe), None, None, cloud_reason, fallback("pc_lost"))
+                        }
+                        Err(PcErr::QueueTimeout) => (
                             Some(probe),
                             None,
                             None,
-                            ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
-                        )
-                    }
-                },
-                Place::Cloud {
-                    probe,
-                    head,
-                    reason: pc_reason,
-                } => {
-                    if let Some(cloud) = &configured.cloud {
-                        let cloud_pc = cloud.as_pc();
-                        say(&on_host_line("cloud", &probe));
-                        match on_pc(
-                            &ctx,
-                            &cloud_pc,
-                            &call,
-                            &tree,
-                            &key,
-                            head.as_deref(),
-                            deadline,
-                        ) {
-                            Ok((exit, low, _, failed)) => (
+                            cloud_reason,
+                            fallback("pc_queue_timeout"),
+                        ),
+                        Err(PcErr::Dropped { exit, failed }) => {
+                            ctx.say(&format!(
+                                "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                                failed.len()
+                            ));
+                            (
                                 Some(probe),
-                                low,
                                 None,
-                                ("cloud", Some(pc_reason), exit, None, failed),
-                            ),
-                            Err(PcErr::Lost) => (Some(probe), None, None, fallback("cloud_lost")),
-                            Err(PcErr::QueueTimeout) => {
-                                (Some(probe), None, None, fallback("cloud_queue_timeout"))
-                            }
-                            Err(PcErr::Dropped { exit, failed }) => {
-                                ctx.say(&format!(
-                                    "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
-                                    failed.len()
-                                ));
-                                (
-                                    Some(probe),
-                                    None,
-                                    None,
-                                    ("cloud", Some("cloud_ssh_dropped"), exit, None, Some(failed)),
-                                )
-                            }
+                                None,
+                                None,
+                                ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
+                            )
                         }
-                    } else {
-                        (Some(probe), None, None, fallback("cloud_unreachable"))
+                    },
+                    Place::Cloud {
+                        probe,
+                        pc_probe,
+                        head,
+                        reason: pc_reason,
+                    } => {
+                        if let Some(cloud) = &configured.cloud {
+                            let cloud_pc = cloud.as_pc();
+                            say(&on_host_line("cloud", &probe));
+                            match on_pc(
+                                &ctx,
+                                &cloud_pc,
+                                &call,
+                                &tree,
+                                &key,
+                                head.as_deref(),
+                                deadline,
+                            ) {
+                                Ok((exit, low, _, failed)) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    low,
+                                    None,
+                                    ("cloud", Some(pc_reason), exit, None, failed),
+                                ),
+                                Err(PcErr::Lost) => {
+                                    (Some(probe), pc_probe, None, None, fallback("cloud_lost"))
+                                }
+                                Err(PcErr::QueueTimeout) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    None,
+                                    None,
+                                    fallback("cloud_queue_timeout"),
+                                ),
+                                Err(PcErr::Dropped { exit, failed }) => {
+                                    ctx.say(&format!(
+                                        "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
+                                        failed.len()
+                                    ));
+                                    (
+                                        Some(probe),
+                                        pc_probe,
+                                        None,
+                                        None,
+                                        (
+                                            "cloud",
+                                            Some("cloud_ssh_dropped"),
+                                            exit,
+                                            None,
+                                            Some(failed),
+                                        ),
+                                    )
+                                }
+                            }
+                        } else {
+                            (
+                                Some(probe),
+                                pc_probe,
+                                None,
+                                None,
+                                fallback("cloud_unreachable"),
+                            )
+                        }
                     }
                 }
             }
-        }
-    };
+        };
     let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
+    let direct_policy = ctx.var("AP_POLICY_FILE").map(PathBuf::from);
     record(
         &ctx,
         start,
@@ -5705,6 +5790,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         &call,
         exit,
         probe.as_ref(),
+        pc_probe.as_ref(),
+        direct_policy.as_deref(),
         low,
         lock_wait,
         failed,
@@ -7471,6 +7558,7 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
@@ -7709,6 +7797,7 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
@@ -10605,5 +10694,378 @@ exec /usr/bin/git "$@"
             "must not ping or ssh PC: {:?}",
             sys.launches
         );
+    }
+
+    fn temp_log_ctx(log_path: &Path, policy_file: Option<&str>) -> Ctx {
+        struct Sink;
+        impl Io for Sink {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, _bytes: &[u8]) {}
+        }
+        let mut vars = vec![(
+            "AP_CHECKS_LOG".to_owned(),
+            log_path.to_string_lossy().into_owned(),
+        )];
+        if let Some(pf) = policy_file {
+            vars.push(("AP_POLICY_FILE".to_owned(), pf.to_owned()));
+        }
+        Ctx::of(Arc::new(vars), Arc::new(Sink))
+    }
+
+    fn sample_tree_call() -> (Tree, Call) {
+        (
+            Tree {
+                dir: "/tmp/repo".into(),
+                repository: "example/repo".into(),
+                head: "a".repeat(40),
+                dirty: false,
+                worktree_tree: None,
+            },
+            Call {
+                dir: "/tmp/repo".into(),
+                timeout: 60,
+                command: vec!["true".into()],
+                here: false,
+                no_wait: false,
+                cloud_only: false,
+                reason: None,
+            },
+        )
+    }
+
+    fn sample_reported(end: SystemTime, policy_file: Option<&'static Path>) -> Reported<'static> {
+        Reported {
+            end,
+            seconds: 0.25,
+            reason: "here_asked",
+            cloud_reason: None,
+            dir: "/tmp/repo",
+            head: Some("a".repeat(40)),
+            repository: Some("example/repo".into()),
+            command: &[],
+            exit: Some(0),
+            lock_wait: None,
+            run: "/tmp/run.json",
+            head_reported: None,
+            probe: None,
+            policy_file,
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_default_policy_omits_policy_file() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-default-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        for pf in [None, Some(""), Some("/etc/agent-platform/policy.json")] {
+            let ctx = temp_log_ctx(&log, None);
+            let policy_path = pf.map(Path::new);
+            record(
+                &ctx,
+                now,
+                0.1,
+                "local",
+                Some("here_asked"),
+                None,
+                &tree,
+                &call,
+                0,
+                None,
+                None,
+                policy_path,
+                None,
+                None,
+                None,
+                None,
+            );
+            record_reported(&ctx, &sample_reported(now, policy_path));
+        }
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert!(row.get("policy_file").is_none(), "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_non_default_policy_file_recorded() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nondefault-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        // Leave AP_POLICY_FILE unset in ctx to prove record/record_reported read the passed policy path.
+        let ctx = temp_log_ctx(&log, None);
+        let policy_path = Some(Path::new("/tmp/custom-policy.json"));
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.1,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            None,
+            None,
+            policy_path,
+            None,
+            None,
+            None,
+            None,
+        );
+        record_reported(&ctx, &sample_reported(now, policy_path));
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["policy_file"], "/tmp/custom-policy.json", "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_fallback_preserves_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let pc_p = Probe {
+            cpus: 22,
+            load: "0.50".into(),
+            wsl_mb: 12000,
+            windows_mb: Some(1200),
+            windows_unknown: None,
+        };
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (placed, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_memory_low", Some(pc_p.clone())),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe,
+            reason,
+            ..
+        } = placed
+        else {
+            panic!("expected Place::Cloud, got {placed:?}");
+        };
+        assert_eq!(reason, "pc_memory_low");
+        assert_eq!(cloud_p.cpus, 12);
+        assert_eq!(pc_probe.as_ref(), Some(&pc_p));
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-pcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.5,
+            "cloud",
+            Some(reason),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        // Non-cloud rows must never emit pc_probe even if Some is passed.
+        record(
+            &ctx,
+            now,
+            0.5,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            None,
+            None,
+            Some(vec![]),
+            None,
+        );
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pc_cpus"], 12);
+        assert_eq!(rows[0]["pc_available_mb"], 24576);
+        assert_eq!(rows[0]["pc_windows_available_mb"], Value::Null);
+        assert_eq!(
+            rows[0]["pc_probe"],
+            json!({
+                "cpus": 22,
+                "load": 0.5,
+                "wsl_available_mb": 12000,
+                "windows_available_mb": 1200,
+                "windows_unknown": Value::Null,
+                "available_mb": 12000,
+            })
+        );
+        assert!(rows[1].get("pc_probe").is_none(), "{}", rows[1]);
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_only_and_pc_unreachable_omit_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let cloud = hosts.cloud.as_ref().unwrap();
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p_only = place_cloud_only_noted(
+            &mut sys,
+            cloud,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe: pc_only,
+            ..
+        } = p_only
+        else {
+            panic!("expected Place::Cloud for cloud_only, got {p_only:?}");
+        };
+        assert_eq!(pc_only, None);
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (p_unreach, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_unreachable", None),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            pc_probe: pc_unreach,
+            ..
+        } = p_unreach
+        else {
+            panic!("expected Place::Cloud for pc_unreachable, got {p_unreach:?}");
+        };
+        assert_eq!(pc_unreach, None);
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nopcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        record(
+            &ctx,
+            SystemTime::now(),
+            0.5,
+            "cloud",
+            Some("pc_unreachable"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_unreach.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        let row: Value = serde_json::from_str(fs::read_to_string(&log).unwrap().trim()).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(row.get("pc_probe").is_none(), "{row}");
     }
 }

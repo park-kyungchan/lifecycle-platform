@@ -2422,6 +2422,7 @@ fn r15_each_call_appends_one_record_line() {
         "pc_windows_available_mb",
         "pc_windows_unknown",
         "pc_wsl_available_mb",
+        "policy_file",
         "reason",
         "repository",
         "scope",
@@ -2432,6 +2433,10 @@ fn r15_each_call_appends_one_record_line() {
     for v in &r {
         assert_eq!(keys(v), want);
         assert_eq!(v["dir"], d.as_str());
+        assert_eq!(
+            v["policy_file"],
+            w.p("policy.json").to_string_lossy().as_ref()
+        );
         assert_eq!(v["repository"], "example/repo");
         assert_eq!(v["head"], head.as_str());
         assert!(v["seconds"].as_f64().unwrap() >= 0.0);
@@ -6903,6 +6908,7 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert_eq!(r["pc_probe"]["windows_available_mb"], 500);
 
     // PC answers with null Windows reading and low Linux memory -> cloud takes it, keeping pc_windows_unknown.
     meminfo(&w, 1_048_576);
@@ -6914,6 +6920,8 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["wsl_available_mb"], 1024);
     assert!(
         lines(&out.stderr).iter().any(|l| {
             l == "check: the free memory of Windows is unknown (null); its floor was not applied"
