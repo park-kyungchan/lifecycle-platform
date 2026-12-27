@@ -988,6 +988,7 @@ class ApAutoPruneTest(unittest.TestCase):
         cs2 = out2["classes"]["agy-sessions"]
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
         self.assertEqual((out2["status"], out2["reason"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", "pruned", None, 2, 0))
+        self.assertEqual(out2["freed_bytes"], 200)
         log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual(log_by_id["r1"]["state"], "closed")
         self.assertEqual(log_by_id["r2"]["state"], "closed")

@@ -965,9 +965,15 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                         st = rec.get("state")
                         if st in ("uploaded", "verified"):
                             return ("W1.4", f"starvation: {rid} still in state={st} while begun archive failed")
-                    # With a begun pruned one, or with two that fail always, a healthy begun one may remain.
-                    if all(final_log[rid].get("state") == "restorable" for rid in begun_at_end) and len(begun_at_end & perm_bad) == 1 and len(begun_at_end) > 1:
-                        return ("W1.4", f"starvation: healthy begun archive left behind {sorted(begun_at_end & perm_bad)}: {sorted(begun_at_end)}")
+                    # With two or more failing always, a healthy begun one may remain.
+                    # With one failing always (F), a healthy begun one (H) may remain only if F is pruned and H is restorable.
+                    if len(begun_at_end & perm_bad) == 1:
+                        f_rid = next(iter(begun_at_end & perm_bad))
+                        f_state = final_log[f_rid].get("state")
+                        for h_rid in sorted(begun_at_end - perm_bad):
+                            h_state = final_log[h_rid].get("state")
+                            if not (f_state == "pruned" and h_state == "restorable"):
+                                return ("W1.4", f"starvation: healthy begun archive {h_rid} (state={h_state}) left behind {f_rid} (state={f_state})")
                     # Phase B: the cause is mended by a person; remove permanent failures of begun archives and settle again
                     met_phase_b = True
                     max_rounds = len(final_log)
@@ -1245,6 +1251,7 @@ def _run_walk2(ap, scenario, events, stats=None):
         deleted_events = []  # list of dict(path, ino, size, mtime_ns, ctime_ns, bytes, open_scan_idx, ...)
         unlink_failed_events = []
         w2_7_err = [None]
+        w2_5_err = [None]
         event_reasons = set()
 
         class SimulatedKill(BaseException):
@@ -1574,8 +1581,27 @@ def _run_walk2(ap, scenario, events, stats=None):
                 last_err = None
                 break
             except SimulatedKill:
+                dropped = kill_drop_writes[0]
                 kill_drop_writes[0] = False
                 _check_post_run_mark(run_del_before, run_fail_before, start_rec, "SimulatedKill")
+                if not dropped and deleted_events and w2_5_err[0] is None:
+                    after_rec = read_last_record()
+                    want_del = len(deleted_events)
+                    want_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
+                    got_del = after_rec.get("deleted") if isinstance(after_rec, dict) else None
+                    got_bytes = after_rec.get("bytes_freed") if isinstance(after_rec, dict) else None
+                    if (
+                        not isinstance(after_rec, dict)
+                        or "deleted" not in after_rec
+                        or "bytes_freed" not in after_rec
+                        or got_del != want_del
+                        or got_bytes != want_bytes
+                    ):
+                        w2_5_err[0] = (
+                            "W2.5",
+                            f"the save after a signal: deleted={got_del!r} bytes_freed={got_bytes!r} "
+                            f"!= actual deleted={want_del} bytes={want_bytes}",
+                        )
                 last_err = "killed"
                 continue
             except ap.Stop as s:
@@ -1671,6 +1697,8 @@ def _run_walk2(ap, scenario, events, stats=None):
 
         # Invariant 5: per-run (deleted - prior_del) + kept_* + already_absent == manifest files;
         # cumulative deleted == len(deleted_events) and bytes_freed == sum of deleted sizes.
+        if w2_5_err[0] is not None:
+            return w2_5_err[0]
         final_rec = read_log()
         total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
         if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
