@@ -1434,12 +1434,12 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             if include_counts:
                 if counts_bytes is None:
                     tbl = counts if counts is not None else {
-                        "work.heads": 3,
-                        "work.history": 5,
-                        "work.action_log": 4,
-                        "academy_memory.heads": 2,
-                        "academy_memory.history": 1,
-                        "academy_memory.action_log": 0,
+                        '"work"."heads"': 3,
+                        '"work"."history"': 5,
+                        '"work"."action_log"': 4,
+                        '"academy_memory"."heads"': 2,
+                        '"academy_memory"."history"': 1,
+                        '"academy_memory"."action_log"': 0,
                     }
                     counts_bytes = json.dumps(
                         {"schema": 1, "database": dbname, "tables": tbl},
@@ -1822,8 +1822,8 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
 
     def test_pg_restored_counts_one_row_less_in_other_table(self) -> None:
         # spec: specs/ap/archive.md#R62
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "work.notes": 10,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4, '"work"."notes"': 10,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "notes", 9],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
@@ -1831,12 +1831,12 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
-        self.assertEqual(summary["count_differences"], [{"table": "work.notes", "dumped": 10, "restored": 9}])
+        self.assertEqual(summary["count_differences"], [{"table": '"work"."notes"', "dumped": 10, "restored": 9}])
         self.assertEqual(summary["count_differences_total"], 1)
 
     def test_pg_restored_counts_one_row_more_in_copy(self) -> None:
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "work.notes": 10,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4, '"work"."notes"': 10,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "notes", 11],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
@@ -1844,13 +1844,13 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
-        self.assertEqual(summary["count_differences"], [{"table": "work.notes", "dumped": 10, "restored": 11}])
+        self.assertEqual(summary["count_differences"], [{"table": '"work"."notes"', "dumped": 10, "restored": 11}])
         self.assertEqual(summary["count_differences_total"], 1)
 
     def test_pg_restored_counts_missing_and_extra_table(self) -> None:
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "work.only_dump": 2,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
-        restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work.x".split(".")[0], "only_copy", 7],
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4, '"work"."only_dump"': 2,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
+        restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "only_copy", 7],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
         self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
@@ -1858,14 +1858,14 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
         self.assertEqual(summary["count_differences"], [
-            {"table": "work.only_copy", "dumped": None, "restored": 7},
-            {"table": "work.only_dump", "dumped": 2, "restored": None},
+            {"table": '"work"."only_copy"', "dumped": None, "restored": 7},
+            {"table": '"work"."only_dump"', "dumped": 2, "restored": None},
         ])
         self.assertEqual(summary["count_differences_total"], 2)
 
     def test_pg_restored_counts_two_tables_differ(self) -> None:
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "work.t1": 1, "work.t2": 2,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4, '"work"."t1"': 1, '"work"."t2"': 2,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "t1", 10], ["work", "t2", 20],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
@@ -1875,17 +1875,17 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         )
         self.assertEqual(summary["count_differences_total"], 2)
         self.assertEqual(summary["count_differences"], [
-            {"table": "work.t1", "dumped": 1, "restored": 10},
-            {"table": "work.t2", "dumped": 2, "restored": 20},
+            {"table": '"work"."t1"', "dumped": 1, "restored": 10},
+            {"table": '"work"."t2"', "dumped": 2, "restored": 20},
         ])
 
     def test_pg_restored_counts_twelve_tables_capped_at_ten(self) -> None:
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         for i in range(12):
-            dumped[f"work.t{i:02d}"] = i
+            dumped[f'"work"."t{i:02d}"'] = i
             restored.append(["work", f"t{i:02d}", i + 1])
         tar_path = self.make_pg_tar(counts=dumped)
         self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
@@ -1894,11 +1894,11 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         )
         self.assertEqual(summary["count_differences_total"], 12)
         self.assertEqual(len(summary["count_differences"]), 10)
-        self.assertEqual([d["table"] for d in summary["count_differences"]], [f"work.t{i:02d}" for i in range(10)])
+        self.assertEqual([d["table"] for d in summary["count_differences"]], [f'"work"."t{i:02d}"' for i in range(10)])
 
     def test_pg_restored_counts_quoted_table_name(self) -> None:
-        dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "My Schema.Odd Table": 5,
-                  "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
+        dumped = {'"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4, '"My Schema"."Odd Table"': 5,
+                  '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["My Schema", "Odd Table", 5],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
@@ -1907,6 +1907,26 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
         summary = json.loads(proc.stdout.strip())
         self.assertEqual(summary["count_differences"], [])
+
+    def test_pg_restored_counts_dot_in_schema_and_table_name(self) -> None:
+        # spec: specs/ap/archive.md#R62
+        dumped = {
+            '"work"."heads"': 3, '"work"."history"': 5, '"work"."action_log"': 4,
+            '"a.b"."c"': 1, '"a"."b.c"': 2,
+            '"academy_memory"."heads"': 2, '"academy_memory"."history"': 1, '"academy_memory"."action_log"': 0,
+        }
+        restored = [
+            ["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4],
+            ["a.b", "c", 1], ["a", "b.c", 99],
+            ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0],
+        ]
+        tar_path = self.make_pg_tar(counts=dumped)
+        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        summary = self.assert_red_drill(
+            self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
+        )
+        self.assertEqual(summary["count_differences"], [{"table": '"a"."b.c"', "dumped": 2, "restored": 99}])
+        self.assertEqual(summary["count_differences_total"], 1)
 
     def test_pg_dump_counts_missing_fails_cleanly(self) -> None:
         tar_path = self.make_pg_tar(include_counts=False)

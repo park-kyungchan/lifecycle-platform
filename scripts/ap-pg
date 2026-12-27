@@ -31,13 +31,16 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
   private-check                 reads that back and tries the doors on the socket: its role enters this database and no
                                 other one, ont_engine does not enter it; ok only when every fact holds. Changes nothing
   dump                          pg_dump -Fc of every database but the private one and the scratch ones into
-                                dumps/ap-pg-<UTC stamp>.dump, each beside <database>.counts.json of the same snapshot;
-                                keeps the newest 3
+                                dumps/ap-pg-<UTC stamp>.dump, each followed by <database>.counts.json counted from the
+                                same exported snapshot after pg_dump succeeds (omitted and listed in counts_missing
+                                if export or counting fails); keeps the newest 3
   dump-hot                      pg_dump -Fc -N public of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
-                                beside <database>.counts.json (public excluded); tiered retention: newest 8 dumps, plus
+                                followed by <database>.counts.json (public excluded; omitted and listed in
+                                counts_missing if export or counting fails); tiered retention: newest 8 dumps, plus
                                 newest 1 per UTC hour (24 hours), plus newest 1 per UTC day (3 days)
   dump-private                  pg_dump -Fc of the private database alone into dumps-<database>/ap-pg-<database>-<UTC
-                                stamp>.dump, beside <database>.counts.json, read back with pg_restore --list; the
+                                stamp>.dump, followed by <database>.counts.json (omitted and listed in counts_missing
+                                if export or counting fails), read back with pg_restore --list; the
                                 retention of dump-hot
   restore --file F --database D --into N
                                 the archive of database D in the dump file F (of dump, dump-hot or dump-private) into N,
@@ -54,7 +57,7 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
 
 Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
 (systemd's, default /run/ap-pg: where the bootstrap password and the socket directory lie), AP_PG_WAIT (seconds roles
-waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (seconds the counts of a dump may take, default 120),
+waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (seconds export or post-dump counting may take, default 120),
 AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl are found on PATH.
 
 psql and pg_dump run in the container as its OS user postgres, admitted by peer on its local socket.
@@ -856,9 +859,14 @@ def _cleanup_stale_temps(dumps, prefix):
                 pass
 
 
-SNAPSHOT_TIMEOUT = 120  # seconds a dump's snapshot psql session waits for an answer
+SNAPSHOT_TIMEOUT = 120  # seconds a dump's snapshot export or post-dump count waits for an answer
+SNAPSHOT_COMMIT_WAIT = 10.0  # seconds to wait for psql to exit after COMMIT before killing it
 SNAPSHOT_ID = re.compile(r"^[A-Za-z0-9_.:-]+$")
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
+
+
+class _SnapshotError(Exception):
+    pass
 
 
 def snapshot_timeout():
@@ -871,6 +879,10 @@ def snapshot_timeout():
 
 def _pg_ident(name):
     return '"' + name.replace('"', '""') + '"'
+
+
+def _table_key(schema, table):
+    return f"{_pg_ident(schema)}.{_pg_ident(table)}"
 
 
 def _pg_lit(value):
@@ -897,7 +909,7 @@ def _excluded_schemas(pg_dump_extra):
     return out
 
 
-def _read_snapshot_line(proc, buf, deadline, label):
+def _read_snapshot_line(proc, buf, deadline):
     """Read one non-empty line from proc.stdout before deadline; never blocks indefinitely."""
     fd = proc.stdout.fileno()
     sel = selectors.DefaultSelector()
@@ -911,16 +923,16 @@ def _read_snapshot_line(proc, buf, deadline, label):
                     return text, buf
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Fail("dump_counts_failed", f"{label}: snapshot session timed out")
+                raise _SnapshotError("timed out")
             events = sel.select(timeout=remaining)
             if not events:
-                raise Fail("dump_counts_failed", f"{label}: snapshot session timed out")
+                raise _SnapshotError("timed out")
             chunk = os.read(fd, 4096)
             if not chunk:
                 text = buf.decode("utf-8", "replace").strip()
                 if text:
                     return text, b""
-                raise Fail("dump_counts_failed", f"{label}: snapshot session ended early")
+                raise _SnapshotError("ended early")
             buf += chunk
     finally:
         sel.close()
@@ -951,9 +963,15 @@ def _close_snapshot_proc(proc, end_sql, wait_limit):
 
 @contextlib.contextmanager
 def _snapshot_session(db, excluded_schemas):
-    """Hold one REPEATABLE READ READ ONLY psql session open while counting tables and running pg_dump."""
+    """Export one REPEATABLE READ READ ONLY snapshot without touching user tables, then count after pg_dump exits 0.
+
+    Yields (snap_id, read_counts). If export fails, snap_id is None (caller runs pg_dump without --snapshot).
+    read_counts() returns a sorted dict of quoted table keys to row counts, or None on any count failure.
+    Never fails the backup for snapshot/count errors.
+    """
     timeout = snapshot_timeout()
-    deadline = time.monotonic() + timeout
+    stmt_ms = max(1, int(timeout * 900))
+    abort_wait = min(2.0, max(0.5, timeout))
     argv = ["docker", "exec", "-i", "--user", "postgres", container(),
             "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", db]
     try:
@@ -962,75 +980,95 @@ def _snapshot_session(db, excluded_schemas):
         raise Fail("docker_missing") from None
     buf = b""
     ok = False
-    try:
-        def send(sql):
-            if proc.poll() is not None:
-                raise Fail("dump_counts_failed", f"{db}: snapshot session ended early")
-            try:
-                proc.stdin.write(sql.encode("utf-8"))
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                raise Fail("dump_counts_failed", f"{db}: snapshot session ended early") from None
 
-        send("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n")
-        skip = ", ".join(_pg_lit(s) for s in (*SYSTEM_SCHEMAS, *excluded_schemas))
-        meta_sql = (
-            "SELECT json_build_object("
-            "'snapshot', pg_export_snapshot(), "
-            "'tables', coalesce((SELECT json_agg(json_build_array(n.nspname, c.relname) ORDER BY n.nspname, c.relname) "
-            "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip})), '[]'::json))::text;\n"
-        )
-        send(meta_sql)
-        line, buf = _read_snapshot_line(proc, buf, deadline, db)
-        try:
-            meta = json.loads(line)
-        except ValueError:
-            raise Fail("dump_counts_failed", f"{db}: invalid snapshot metadata") from None
-        if not isinstance(meta, dict):
-            raise Fail("dump_counts_failed", f"{db}: invalid snapshot metadata")
-        snap_id = meta.get("snapshot")
-        tables = meta.get("tables")
-        if not isinstance(snap_id, str) or not SNAPSHOT_ID.fullmatch(snap_id):
-            raise Fail("dump_counts_failed", f"{db}: missing or invalid snapshot id")
-        if not isinstance(tables, list) or any(
-            not (isinstance(t, list) and len(t) == 2 and isinstance(t[0], str) and isinstance(t[1], str))
-            for t in tables
-        ):
-            raise Fail("dump_counts_failed", f"{db}: invalid table list")
-
-        counts = {}
-        if tables:
-            parts_sql = " UNION ALL ".join(
-                f"SELECT {_pg_lit(s)} AS s, {_pg_lit(t)} AS t, count(*)::bigint AS n FROM {_pg_ident(s)}.{_pg_ident(t)}"
-                for s, t in tables
-            )
-            send(f"SELECT coalesce(json_agg(json_build_array(s, t, n) ORDER BY s, t), '[]'::json)::text FROM ({parts_sql}) AS _cnt;\n")
-            line, buf = _read_snapshot_line(proc, buf, deadline, db)
-            try:
-                rows = json.loads(line)
-            except ValueError:
-                raise Fail("dump_counts_failed", f"{db}: invalid row counts answer") from None
-            if not isinstance(rows, list):
-                raise Fail("dump_counts_failed", f"{db}: invalid row counts answer")
-            for row in rows:
-                if (not isinstance(row, list) or len(row) != 3
-                        or not isinstance(row[0], str) or not isinstance(row[1], str)
-                        or type(row[2]) is not int or row[2] < 0):
-                    raise Fail("dump_counts_failed", f"{db}: invalid row count entry")
-                counts[f"{row[0]}.{row[1]}"] = row[2]
-            expected_keys = {f"{s}.{t}" for s, t in tables}
-            if set(counts.keys()) != expected_keys:
-                raise Fail("dump_counts_failed", f"{db}: incomplete row counts answer")
-
-        yield snap_id, dict(sorted(counts.items()))
+    def send(sql):
         if proc.poll() is not None:
-            raise Fail("dump_counts_failed", f"{db}: snapshot session ended before pg_dump finished")
-        ok = True
+            raise _SnapshotError("ended early")
+        try:
+            proc.stdin.write(sql.encode("utf-8"))
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            raise _SnapshotError("ended early") from None
+
+    snap_id = None
+    try:
+        try:
+            export_deadline = time.monotonic() + timeout
+            send("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n")
+            send("SELECT pg_export_snapshot();\n")
+            line, buf = _read_snapshot_line(proc, buf, export_deadline)
+            if SNAPSHOT_ID.fullmatch(line):
+                snap_id = line
+        except (_SnapshotError, OSError, ValueError):
+            snap_id = None
+
+        if snap_id is None:
+            _close_snapshot_proc(proc, "ROLLBACK;\n\\q\n", abort_wait)
+            proc = None
+            yield None, lambda: None
+            return
+
+        def read_counts():
+            nonlocal buf, ok
+            try:
+                count_deadline = time.monotonic() + timeout
+                skip = ", ".join(_pg_lit(s) for s in (*SYSTEM_SCHEMAS, *excluded_schemas))
+                send(
+                    "SET LOCAL lock_timeout = '5s';\n"
+                    f"SET LOCAL statement_timeout = '{stmt_ms}ms';\n"
+                    "SELECT coalesce(json_agg(json_build_array(n.nspname, c.relname) ORDER BY n.nspname, c.relname),"
+                    " '[]'::json)::text "
+                    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip});\n"
+                )
+                line, buf = _read_snapshot_line(proc, buf, count_deadline)
+                tables = json.loads(line)
+                if not isinstance(tables, list) or any(
+                    not (isinstance(t, list) and len(t) == 2 and isinstance(t[0], str) and isinstance(t[1], str))
+                    for t in tables
+                ):
+                    return None
+                expected_keys = {_table_key(s, t) for s, t in tables}
+                if len(expected_keys) != len(tables):
+                    return None
+                counts = {}
+                if tables:
+                    parts_sql = " UNION ALL ".join(
+                        f"SELECT {_pg_lit(s)} AS s, {_pg_lit(t)} AS t, count(*)::bigint AS n"
+                        f" FROM {_pg_ident(s)}.{_pg_ident(t)}"
+                        for s, t in tables
+                    )
+                    send(
+                        "SELECT coalesce(json_agg(json_build_array(s, t, n) ORDER BY s, t), '[]'::json)::text"
+                        f" FROM ({parts_sql}) AS _cnt;\n"
+                    )
+                    line, buf = _read_snapshot_line(proc, buf, count_deadline)
+                    rows = json.loads(line)
+                    if not isinstance(rows, list):
+                        return None
+                    for row in rows:
+                        if (not isinstance(row, list) or len(row) != 3
+                                or not isinstance(row[0], str) or not isinstance(row[1], str)
+                                or type(row[2]) is not int or row[2] < 0):
+                            return None
+                        key = _table_key(row[0], row[1])
+                        if key in counts:
+                            return None
+                        counts[key] = row[2]
+                    if set(counts.keys()) != expected_keys:
+                        return None
+                ok = True
+                return dict(sorted(counts.items()))
+            except (_SnapshotError, ValueError, TypeError, OSError):
+                return None
+
+        yield snap_id, read_counts
     finally:
-        _close_snapshot_proc(proc, "COMMIT;\n\\q\n" if ok else "ROLLBACK;\n\\q\n", max(2.0, min(10.0, timeout)))
-    if ok and proc.returncode != 0:
-        raise Fail("dump_counts_failed", f"{db}: snapshot session exited {proc.returncode}")
+        if proc is not None:
+            _close_snapshot_proc(
+                proc, "COMMIT;\n\\q\n" if ok else "ROLLBACK;\n\\q\n",
+                SNAPSHOT_COMMIT_WAIT if ok else abort_wait,
+            )
 
 
 def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
@@ -1047,23 +1085,27 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
     pid = os.getpid()
     tmp = f"{final}.partial.{pid}"
     parts = []
+    counts_missing = []
     excluded = _excluded_schemas(pg_dump_extra)
     try:
-        # pg_dump -Fc holds one database: the file of a stamp is a tar of one -Fc archive and one .counts.json
-        # per database, both taken from the same exported snapshot.
+        # pg_dump -Fc holds one database: the file of a stamp is a tar of one -Fc archive and, when export and
+        # post-dump counting succeed, one .counts.json per database from the same exported snapshot.
         # Include PID in temp filenames so concurrent runs never clobber each other's temp files;
         # final link uses os.link() (never overwriting an existing archive).
         with tarfile.open(tmp, "w") as tar:
             for name in names:
                 part = os.path.join(dumps, f".{prefix}-{stamp}.{pid}.{name}.part")
                 parts.append(part)
-                with _snapshot_session(name, excluded) as (snap_id, counts):
+                with _snapshot_session(name, excluded) as (snap_id, read_counts):
+                    dump_argv = ["docker", "exec", "--user", "postgres", container(), "pg_dump", "-Fc", *pg_dump_extra]
+                    if snap_id is not None:
+                        dump_argv.append(f"--snapshot={snap_id}")
+                    dump_argv.extend(["-U", "postgres", "-d", name])
                     with open(part, "wb") as fh:
-                        cp = run(["docker", "exec", "--user", "postgres", container(),
-                                  "pg_dump", "-Fc", *pg_dump_extra, f"--snapshot={snap_id}", "-U", "postgres",
-                                  "-d", name], stdout=fh, timeout=3000)
+                        cp = run(dump_argv, stdout=fh, timeout=3000)
                     if cp.returncode != 0:
                         raise Fail("pg_dump_failed", f"{name}: exit status {cp.returncode}")
+                    counts = read_counts() if snap_id is not None else None
                 if verify:
                     with open(part, "rb") as fh:
                         cp = subprocess.run(["docker", "exec", "-i", "--user", "postgres", container(), "pg_restore",
@@ -1073,15 +1115,18 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
                         raise Fail("dump_unreadable", f"{name}: pg_restore --list exit status {cp.returncode}")
                 tar.add(part, arcname=f"{name}.dump", recursive=False)
                 os.unlink(part)
-                counts_bytes = (
-                    json.dumps({"schema": 1, "database": name, "tables": counts},
-                               sort_keys=True, separators=(",", ":")) + "\n"
-                ).encode("utf-8")
-                info = tarfile.TarInfo(name=f"{name}.counts.json")
-                info.size = len(counts_bytes)
-                info.mode = 0o600
-                info.mtime = int(time.time())
-                tar.addfile(info, io.BytesIO(counts_bytes))
+                if counts is not None:
+                    counts_bytes = (
+                        json.dumps({"schema": 1, "database": name, "tables": counts},
+                                   sort_keys=True, separators=(",", ":")) + "\n"
+                    ).encode("utf-8")
+                    info = tarfile.TarInfo(name=f"{name}.counts.json")
+                    info.size = len(counts_bytes)
+                    info.mode = 0o600
+                    info.mtime = int(time.time())
+                    tar.addfile(info, io.BytesIO(counts_bytes))
+                else:
+                    counts_missing.append(name)
         os.chmod(tmp, 0o600)
         try:
             os.link(tmp, final)
@@ -1094,7 +1139,7 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
                 os.unlink(p)
             except FileNotFoundError:
                 pass
-    return final
+    return final, counts_missing
 
 
 def database_names():
@@ -1123,13 +1168,16 @@ def dump(_args):
     with dump_daily_lock(dumps):
         check_disk_free(dumps)
         names = shared_dump_names()
-        final = _write_dump_archive(dumps, names, "ap-pg")
+        final, counts_missing = _write_dump_archive(dumps, names, "ap-pg")
         kept = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
         removed = kept[:-KEEP] if len(kept) > KEEP else []
         for n in removed:
             os.unlink(os.path.join(dumps, n))
-    emit({"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
-          "removed": removed})
+    payload = {"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
+               "removed": removed}
+    if counts_missing:
+        payload["counts_missing"] = counts_missing
+    emit(payload)
     return 0
 
 
@@ -1139,13 +1187,16 @@ def _tiered_dump(verb, dumps, names, prefix, pattern, extra=(), verify=False):
         _cleanup_stale_temps(dumps, prefix)
         check_disk_free(dumps)
         names = names()
-        final = _write_dump_archive(dumps, names, prefix, pg_dump_extra=extra, verify=verify)
+        final, counts_missing = _write_dump_archive(dumps, names, prefix, pg_dump_extra=extra, verify=verify)
         found = sorted(n for n in os.listdir(dumps) if pattern.match(n))
         kept, removed = prune_plan(found)
         for n in removed:
             os.unlink(os.path.join(dumps, n))
-    emit({"ok": True, "verb": verb, "file": final, "databases": names, "bytes": os.path.getsize(final),
-          "kept": len(kept), "removed": removed})
+    payload = {"ok": True, "verb": verb, "file": final, "databases": names, "bytes": os.path.getsize(final),
+               "kept": len(kept), "removed": removed}
+    if counts_missing:
+        payload["counts_missing"] = counts_missing
+    emit(payload)
     return 0
 
 

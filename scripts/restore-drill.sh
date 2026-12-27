@@ -506,6 +506,10 @@ schemas = [s for s in schemas_csv.split(",") if s]
 def pg_ident(name):
     return '"' + name.replace('"', '""') + '"'
 
+
+def table_key(schema, table):
+    return f"{pg_ident(schema)}.{pg_ident(table)}"
+
 def pg_lit(value):
     return "'" + value.replace("'", "''") + "'"
 
@@ -594,7 +598,7 @@ if table_list:
         rows = json.loads(cnt_proc.stdout.strip() or "[]")
         assert isinstance(rows, list)
         for s, t, n in rows:
-            restored_tables[f"{s}.{t}"] = int(n)
+            restored_tables[table_key(s, t)] = int(n)
     except Exception:
         print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "bad_counts_list", "counts": counts}))
         sys.exit(0)
@@ -603,7 +607,7 @@ local_counts = {}
 for s in schemas:
     entry = {}
     for t in TABLES:
-        val = dumped_tables.get(f"{s}.{t}")
+        val = dumped_tables.get(table_key(s, t))
         if val is not None:
             entry[t] = val
     if entry:

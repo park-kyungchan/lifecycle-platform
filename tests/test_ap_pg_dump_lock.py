@@ -107,7 +107,7 @@ class ApPgDumpLockTests(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_snap(_db, _excluded):
-            yield "snap-1", {"work.heads": 1}
+            yield "snap-1", lambda: {'"work"."heads"': 1}
 
         orig_run = self.pg.run
         orig_container = self.pg.container
