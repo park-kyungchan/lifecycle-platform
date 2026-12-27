@@ -94,7 +94,7 @@ if argv[:1] == ["exec"]:
         sys.exit(2)
     if cmd[0] == "pg_dump":
         db = cmd[cmd.index("-d") + 1]
-        if env("FAKE_SNAPSHOT_MODE") == "die_after_export" and any(a.startswith("--snapshot=") for a in cmd):
+        if env("FAKE_SNAPSHOT_MODE") in ("die_after_export", "session_lives_after_export") and any(a.startswith("--snapshot=") for a in cmd):
             sys.stdout.buffer.write(b"stale partial")
             sys.stdout.buffer.flush()
             sys.stderr.write("pg_dump: error: could not import the requested snapshot\n")
@@ -843,7 +843,7 @@ class Dump(Bed):
         code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1", FAKE_DATABASES="corpus")
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
-        self.assertEqual(len(dumped), 1, dumped)
+        self.assertEqual(len(dumped), 2, dumped)
         self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
         self.assertEqual(len(self.calls("docker-snap-open")), 1)
         self.assertEqual(len(self.calls("docker-snap-closed")), 1)
@@ -862,6 +862,46 @@ class Dump(Bed):
         with tarfile.open(out["file"]) as tar:
             self.assertEqual(tar.getnames(), ["corpus.dump"])
             self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_dump_keeps_backup_when_session_lives_after_pg_dump_fails(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="session_lives_after_export", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+        entries = [json.loads(l) for l in self.log.read_text().splitlines() if l]
+        dumped = [e["argv"] for e in entries if e["prog"] == "docker" and "pg_dump" in e["argv"]]
+        self.assertEqual(dumped, [
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "--snapshot=snap-corpus-1", "-U", "postgres",
+             "-d", "corpus"],
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", "corpus"],
+        ])
+        dump_idx = [i for i, e in enumerate(entries) if e["prog"] == "docker" and "pg_dump" in e["argv"]]
+        closed_idx = [i for i, e in enumerate(entries) if e["prog"] == "docker-snap-closed"]
+        self.assertEqual(len(closed_idx), 1, entries)
+        self.assertLess(dump_idx[1], closed_idx[0], "session was still alive during retry")
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_snapshot_timeout_huge_values_capped(self):
+        # spec: specs/ap/archive.md#R62
+        for raw in ("1e10", "1e300"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": raw}):
+                self.assertEqual(appg.snapshot_timeout(), 3600.0, raw)
+
+    def test_dump_with_huge_snapshot_timeout_succeeds_with_counts(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        code, out, cp = self.ap_pg("dump", AP_PG_SNAPSHOT_TIMEOUT="1e300", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"]), (0, True), (out, cp.stderr))
+        self.assertNotIn("counts_missing", out)
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json"])
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+        self.assertEqual(
+            c_counts["tables"],
+            {'"public"."docs"': 10, '"work"."action_log"': 4, '"work"."heads"': 3, '"work"."history"': 5},
+        )
 
     def test_snapshot_timeout_non_finite_uses_default(self):
         default = float(appg.SNAPSHOT_TIMEOUT)

@@ -32,8 +32,8 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 other one, ont_engine does not enter it; ok only when every fact holds. Changes nothing
   dump                          pg_dump -Fc of every database but the private one and the scratch ones into
                                 dumps/ap-pg-<UTC stamp>.dump, each followed by <database>.counts.json counted from the
-                                same exported snapshot after pg_dump succeeds (omitted and listed in counts_missing
-                                if export or counting fails); keeps the newest 3
+                                same snapshot (retry once without --snapshot if it fails; omit, list in
+                                counts_missing on snapshot/count fail); keeps the newest 3
   dump-hot                      pg_dump -Fc -N public of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
                                 followed by <database>.counts.json (public excluded; omitted and listed in
                                 counts_missing if export or counting fails); tiered retention: newest 8 dumps, plus
@@ -57,7 +57,7 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
 
 Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
 (systemd's, default /run/ap-pg: where the bootstrap password and the socket directory lie), AP_PG_WAIT (seconds roles
-waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (seconds export or post-dump counting may take, default 120),
+waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (export/count limit in s, default 120, max 3600),
 AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl are found on PATH.
 
 psql and pg_dump run in the container as its OS user postgres, admitted by peer on its local socket.
@@ -873,7 +873,7 @@ class _SnapshotError(Exception):
 def snapshot_timeout():
     raw = os.environ.get("AP_PG_SNAPSHOT_TIMEOUT", str(SNAPSHOT_TIMEOUT))
     try:
-        return max(0.0, value) if math.isfinite(value := float(raw)) else float(SNAPSHOT_TIMEOUT)
+        return min(3600.0, max(0.0, value)) if math.isfinite(value := float(raw)) else float(SNAPSHOT_TIMEOUT)
     except ValueError:
         return float(SNAPSHOT_TIMEOUT)
 
@@ -1068,7 +1068,6 @@ def _snapshot_session(db, excluded_schemas):
             except (_SnapshotError, ValueError, TypeError, OSError):
                 return None
 
-        read_counts.proc = proc
         yield snap_id, read_counts
     finally:
         if proc is not None:
@@ -1110,7 +1109,7 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
                     dump_argv.extend(["-U", "postgres", "-d", name])
                     with open(part, "wb") as fh:
                         cp = run(dump_argv, stdout=fh, timeout=3000)
-                    if cp.returncode != 0 and snap_id is not None and (p := getattr(read_counts, "proc", None)) is not None and p.poll() is not None:
+                    if cp.returncode != 0 and snap_id is not None:
                         dump_argv.remove(f"--snapshot={snap_id}")
                         snap_id = None
                         with open(part, "wb") as fh:
