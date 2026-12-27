@@ -512,6 +512,20 @@ fn every_service_names_its_role() {
             .lines()
             .filter(|l| l.starts_with("Environment=ONT_ROLE="))
             .collect();
+        if service == "ap-observatory-page" {
+            assert!(lines.is_empty(), "{service}");
+            assert!(!text.lines().any(|l| l.contains("ONT_ROLE")), "{service}");
+            let af: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("RestrictAddressFamilies="))
+                .collect();
+            assert_eq!(af, ["RestrictAddressFamilies=AF_UNIX"], "{service}");
+            assert!(
+                text.lines().any(|l| l == "InaccessiblePaths=-/run/ap-pg"),
+                "{service}"
+            );
+            continue;
+        }
         if matches!(
             service,
             "ont-backup"
@@ -526,7 +540,6 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
                 | "ap-door"
-                | "ap-observatory-page"
                 | "ap-dashboard-feed"
         ) {
             assert!(lines.is_empty(), "{service}");

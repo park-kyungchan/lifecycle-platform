@@ -486,6 +486,9 @@ class ObservatoryPageServerTest(unittest.TestCase):
             "/%2E%2E/outside.html",
             "/escape.html",
             "/meta.html",
+            "/release.json",
+            "/release.json/x.html",
+            "/release.json/a/b.js",
             "/.secret.html",
             "/notes.txt",
             "/dir//index.html",
@@ -495,6 +498,14 @@ class ObservatoryPageServerTest(unittest.TestCase):
                 st, hdrs, body = _http_req(self.fx.sock_path, bad_path)
                 self.assertEqual((st, body), (404, b""))
                 self.fx.assert_sec_headers(hdrs, self)
+
+        # File over 4,194,304 bytes is 404
+        oversized = self.fx.rel_v1 / "site" / "oversized.png"
+        with oversized.open("wb") as fh:
+            fh.truncate(4 * 1024 * 1024 + 1)
+        st, hdrs, body = _http_req(self.fx.sock_path, "/oversized.png")
+        self.assertEqual((st, body), (404, b""))
+        self.fx.assert_sec_headers(hdrs, self)
 
         # Valid release v1
         st, hdrs, body = _http_req(self.fx.sock_path, "/")
@@ -651,9 +662,10 @@ class ObservatoryPageServerTest(unittest.TestCase):
         starts = [c for c in self.fx.ctl_calls() if c[0] == "start"]
         self.assertEqual(starts, [["start", "--no-block", "ap-observatory-record.service"]])
 
-        # Second GET within 60s does NOT start again
+        # Second GET within 60s does NOT start again, and within 2s still reports X-Observatory: writing
         st, hdrs, _ = _http_req(self.fx.sock_path, "/record.json")
         self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-observatory"), "writing")
         starts = [c for c in self.fx.ctl_calls() if c[0] == "start"]
         self.assertEqual(len(starts), 1)
 
@@ -762,7 +774,67 @@ class ObservatoryPageServerTest(unittest.TestCase):
             b.close()
         finally:
             mod.SOCKET_TIMEOUT = orig_timeout
-        self.assertEqual(mod.MAX_CONCURRENT, 16)
+        # Show with real connections that the 17th waits while 16 silent connections occupy all slots,
+        # and is served once one slot frees up.
+        self.fx.start()
+        held: list[socket.socket] = []
+        s17: socket.socket | None = None
+        done_evt = threading.Event()
+        result: dict[str, object] = {}
+        try:
+            for _ in range(16):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
+                sock.connect(str(self.fx.sock_path))
+                held.append(sock)
+            time.sleep(0.15)
+
+            s17 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s17.settimeout(5.0)
+            s17.connect(str(self.fx.sock_path))
+            req17 = (
+                f"GET / HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: {FAKE_LOGIN}\r\n\r\n"
+            ).encode("latin-1")
+            s17.sendall(req17)
+
+            def _read_17() -> None:
+                assert s17 is not None
+                chunks: list[bytes] = []
+                try:
+                    while True:
+                        data = s17.recv(65536)
+                        if not data:
+                            break
+                        chunks.append(data)
+                except OSError as exc:
+                    result["err"] = repr(exc)
+                result["raw"] = b"".join(chunks)
+                done_evt.set()
+
+            reader = threading.Thread(target=_read_17, daemon=True)
+            reader.start()
+            self.assertFalse(done_evt.wait(timeout=0.4), "17th connection must wait while 16 are held")
+
+            # Close one silent connection -> 17th must now be served.
+            first = held.pop(0)
+            first.close()
+            self.assertTrue(done_evt.wait(timeout=3.0), "17th connection was not served after a slot freed")
+            reader.join(timeout=2.0)
+            self.assertNotIn("err", result)
+            st, _, body = _parse_http_response(result["raw"])  # type: ignore[arg-type]
+            self.assertEqual(st, 200)
+            self.assertIn(b"v1", body)
+        finally:
+            if s17 is not None:
+                try:
+                    s17.close()
+                except OSError:
+                    pass
+            for sock in held:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 class ObservatoryWordsCliTest(unittest.TestCase):
@@ -821,6 +893,7 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         )
         lines = res.stdout.splitlines()
         self.assertEqual(len(lines), 1, f"expected one JSON line, got stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertNotIn("Traceback", res.stderr)
         return res.returncode, json.loads(lines[0]), res.stdout
 
     # spec: specs/ap/observatory-page.md#R12
@@ -861,73 +934,81 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(target.exists())
 
-        # Dropping missing exits 1
-        rc, out, _ = self._run_words(["drop", "q-wait-1", "--words", str(self.words_dir)])
+        # Dropping missing exits 1 and never echoes the caller's id
+        missing_id = "q-missing-caller-text"
+        rc, out, raw_out = self._run_words(["drop", missing_id, "--words", str(self.words_dir)])
         self.assertEqual(rc, 1)
-        self.assertEqual(out["ok"], False)
+        self.assertEqual(out, {"ok": False, "code": "not_found"})
+        self.assertNotIn(missing_id, raw_out)
 
     # spec: specs/ap/observatory-page.md#R12
     def test_words_put_r12_refusals_write_nothing(self) -> None:
-        bad_cases: list[tuple[str, dict[str, object], str]] = [
-            ("bad_id", self._valid_word(id="../bad"), "id"),
-            ("extra_key", self._valid_word(extra="nope"), "extra"),
-            ("missing_title", {k: v for k, v in self._valid_word().items() if k != "title"}, "title"),
-            ("empty_short", self._valid_word(short="   "), "short"),
-            ("long_title", self._valid_word(title="x" * 121), "title"),
-            ("long_short", self._valid_word(short="x" * 41), "short"),
-            ("long_what", self._valid_word(what="x" * 1201), "what"),
-            ("ctrl_char", self._valid_word(what="line1\nline2"), "what"),
-            ("bad_to", self._valid_word(to="not-a-lead"), "to"),
-            ("bad_link", self._valid_word(link="http://example.invalid/x"), "link"),
-            ("no_answers_no_link", self._valid_word(answers=[]), "answers"),
+        bad_cases: list[tuple[str, dict[str, object], str, str | None]] = [
+            ("bad_id", self._valid_word(id="../bad"), "id", "../bad"),
+            ("extra_key", self._valid_word(secret_extra="nope"), "$", "secret_extra"),
+            ("missing_title", {k: v for k, v in self._valid_word().items() if k != "title"}, "title", None),
+            ("empty_short", self._valid_word(short="   "), "short", None),
+            ("long_title", self._valid_word(title="x" * 121), "title", None),
+            ("long_short", self._valid_word(short="x" * 41), "short", None),
+            ("long_what", self._valid_word(what="x" * 1201), "what", None),
+            ("ctrl_char", self._valid_word(what="line1\nline2"), "what", None),
+            ("surrogate_what", self._valid_word(what="bad \ud800 text"), "what", "\ud800"),
+            ("surrogate_link", self._valid_word(link="https://example.invalid/\ud800"), "link", "\ud800"),
+            ("surrogate_key", {**self._valid_word(), "\ud800key": "v"}, "$", "key"),
+            (
+                "surrogate_answer",
+                self._valid_word(answers=[{"label": "a", "paste": "p\ud800", "then": "c"}]),
+                "answers[0].paste",
+                "\ud800",
+            ),
+            ("bad_to", self._valid_word(to="not-a-lead"), "to", None),
+            ("bad_link", self._valid_word(link="http://example.invalid/x"), "link", None),
+            ("no_answers_no_link", self._valid_word(answers=[]), "answers", None),
             (
                 "four_answers",
                 self._valid_word(answers=[{"label": "a", "paste": "b", "then": "c"}] * 4),
                 "answers",
+                None,
             ),
             (
                 "answer_extra_key",
-                self._valid_word(answers=[{"label": "a", "paste": "b", "then": "c", "x": "1"}]),
-                "answers[0].x",
+                self._valid_word(answers=[{"label": "a", "paste": "b", "then": "c", "secret_ans": "1"}]),
+                "answers[0]",
+                "secret_ans",
             ),
         ]
-        mod = _load_page_module()
-        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
-        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
-        try:
-            for idx, (label, obj, exp_field) in enumerate(bad_cases):
-                with self.subTest(label=label):
-                    if idx < 2:
-                        rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], json.dumps(obj))
-                    else:
-                        buf = io.StringIO()
-                        res_clean, _, err = mod.validate_word_object(obj)
-                        self.assertIsNone(res_clean)
-                        self.assertIsNotNone(err)
-                        assert err is not None
-                        out = {"ok": False, "code": err[0], "field": err[1]}
-                        rc = 1
-                        buf.write(json.dumps(out))
-                    self.assertEqual(rc, 1)
-                    self.assertEqual(out.get("code"), "invalid_words")
-                    self.assertEqual(out.get("field"), exp_field)
-        finally:
-            if old_root is None:
-                os.environ.pop("AP_OBSERVATORY_ROOT", None)
-            else:
-                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+        for label, obj, exp_field, forbid in bad_cases:
+            with self.subTest(label=label):
+                rc, out, raw_out = self._run_words(
+                    ["put", "--words", str(self.words_dir)],
+                    json.dumps(obj, ensure_ascii=True),
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, {"ok": False, "code": "invalid_words", "field": exp_field})
+                if forbid is not None:
+                    self.assertNotIn(forbid, raw_out)
         self.assertFalse(self.words_dir.exists())
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_refusals_never_repeat_found_text(self) -> None:
-        # Construct synthetic secrets dynamically so static scanners do not flag test literals.
+        # Construct synthetic secrets and numbers dynamically so static scanners do not flag test literals.
         fake_gh = "ghp_" + ("Ab12" * 9)
         fake_sk = "sk-" + ("z9" * 18)
         fake_pem = "-----BEGIN " + "RSA PRIVATE KEY-----"
         fake_ts = "tskey-" + ("a1" * 12)
         fake_assigned = "api_key=" + ("a1b2" * 9)
         fake_jwt = "eyJ" + ("a" * 14) + ".eyJ" + ("b" * 14) + ".sig"
+        fake_bearer = "Bearer " + "syn-" + ("b1" * 10)
+        fake_mobile = "-".join(("010", "0000", "0000"))
+        # _RRN_RE requires [1-4] as the 7th digit after the hyphen, so 000000-1000000 is the nearest synthetic form.
+        fake_rrn = "-".join(("000000", "1000000"))
         money_krw_sign = "1,200\uc6d0"
+        money_30manwon = "30\ub9cc\uc6d0"
+        money_30man_won = "30\ub9cc \uc6d0"
+        money_5cheonwon = "5\ucc9c\uc6d0"
+        money_1eok_won = "1\uc5b5 \uc6d0"
+        money_3man_5cheonwon = "3\ub9cc 5\ucc9c\uc6d0"
+        money_1eok_2000man_won = "1\uc5b5 2,000\ub9cc \uc6d0"
         money_won_symbol = "\u20a9 5000"
 
         bad_cases: list[tuple[str, str, str, str]] = [
@@ -940,15 +1021,36 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             ("cred_ts", "what", f"key {fake_ts}", fake_ts),
             ("cred_assigned", "what", fake_assigned, fake_assigned),
             ("cred_jwt", "what", fake_jwt, fake_jwt),
+            ("cred_bearer", "what", f"auth {fake_bearer}", fake_bearer),
+            ("person_mobile", "what", f"call {fake_mobile} ok", fake_mobile),
+            ("person_rrn", "what", f"id {fake_rrn} ok", fake_rrn),
             ("money_korean_unit", "what", f"cost {money_krw_sign}", money_krw_sign),
+            ("money_30manwon", "what", f"cost {money_30manwon}", money_30manwon),
+            ("money_30man_won", "what", f"cost {money_30man_won}", money_30man_won),
+            ("money_5cheonwon", "what", f"cost {money_5cheonwon}", money_5cheonwon),
+            ("money_1eok_won", "what", f"cost {money_1eok_won}", money_1eok_won),
+            ("money_3man_5cheonwon", "what", f"cost {money_3man_5cheonwon}", money_3man_5cheonwon),
+            ("money_1eok_2000man_won", "what", f"cost {money_1eok_2000man_won}", money_1eok_2000man_won),
             ("money_krw", "what", "cost 5000 KRW", "5000 KRW"),
             ("money_won_sym", "what", f"cost {money_won_symbol}", money_won_symbol),
             ("money_usd", "what", "cost $12.50", "$12.50"),
             ("addr_email", "what", "mail owner@example.com now", "owner@example.com"),
             ("addr_ipv4", "what", "host 192.0.2.10 here", "192.0.2.10"),
+            ("addr_ipv4_period", "what", "host 192.0.2.10.", "192.0.2.10"),
+            ("addr_ipv4_comma", "what", "host 192.0.2.10, next", "192.0.2.10"),
+            ("addr_ipv4_end", "what", "host 192.0.2.10", "192.0.2.10"),
         ]
         # Exercise one CLI subprocess per refusal code and all variants via the real module scanner.
-        cli_labels = {"first_roster_name", "cred_gh", "money_korean_unit", "addr_email"}
+        cli_labels = {
+            "first_roster_name",
+            "cred_gh",
+            "cred_bearer",
+            "person_mobile",
+            "person_rrn",
+            "money_korean_unit",
+            "addr_email",
+            "addr_ipv4_period",
+        }
         mod = _load_page_module()
         old_root = os.environ.get("AP_OBSERVATORY_ROOT")
         os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
@@ -960,6 +1062,8 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                         if label.startswith(("first_roster", "second_roster"))
                         else "credential"
                         if label.startswith("cred_")
+                        else "person_number"
+                        if label.startswith("person_")
                         else "money"
                         if label.startswith("money_")
                         else "address"
@@ -980,6 +1084,11 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                     self.assertEqual(out.get("code"), exp_code)
                     self.assertEqual(out.get("field"), field)
                     self.assertNotIn(needle, raw_out)
+            # 1,200 digits and spaces must finish quickly without backtracking
+            digits_and_spaces = "1 " * 600
+            t0 = time.monotonic()
+            self.assertIsNone(mod.scan_word_texts([("what", digits_and_spaces)]))
+            self.assertLess(time.monotonic() - t0, 1.0)
         finally:
             if old_root is None:
                 os.environ.pop("AP_OBSERVATORY_ROOT", None)
@@ -994,6 +1103,20 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0, out)
 
+        # Standalone Korean won character without a leading number and a version like 1.2.3 are allowed
+        rc, out, _ = self._run_words(
+            ["put", "--words", str(self.words_dir)],
+            json.dumps(self._valid_word(id="q-won-word-ver", what="\uc6d0\uc778 1. \uc6d0\uc778 version 1.2.3 ok")),
+        )
+        self.assertEqual(rc, 0, out)
+
+        # 1,200 digits and spaces also accepted through the CLI
+        rc, out, _ = self._run_words(
+            ["put", "--words", str(self.words_dir)],
+            json.dumps(self._valid_word(id="q-digits-spaces", what="1 " * 600)),
+        )
+        self.assertEqual(rc, 0, out)
+
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_roster_unreadable_refuses(self) -> None:
         self.roster_path.unlink()
@@ -1004,6 +1127,18 @@ class ObservatoryWordsCliTest(unittest.TestCase):
 
         # Broken JSON first roster
         self.roster_path.write_text("{broken", encoding="utf-8")
+        rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], json.dumps(self._valid_word()))
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.get("code"), "roster_unreadable")
+
+        # Empty first roster (holds no term)
+        self.roster_path.write_text("[]", encoding="utf-8")
+        rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], json.dumps(self._valid_word()))
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.get("code"), "roster_unreadable")
+
+        # First roster with entry holding no usable term
+        self.roster_path.write_text(json.dumps([{"student_name": ""}]), encoding="utf-8")
         rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], json.dumps(self._valid_word()))
         self.assertEqual(rc, 1)
         self.assertEqual(out.get("code"), "roster_unreadable")
@@ -1023,6 +1158,9 @@ class ObservatoryPageUnitTest(unittest.TestCase):
         rec_svc = RECORD_SERVICE_FILE.read_text(encoding="utf-8").splitlines()
 
         for required in (
+            "ConditionPathExists=/usr/local/bin/ap-observatory-page",
+            "ConditionPathExists=/opt/observatory/current/release.json",
+            "ConditionPathExists=/etc/agent-platform/observatory-allow.json",
             "Type=simple",
             "Restart=on-failure",
             "WantedBy=multi-user.target",
@@ -1033,10 +1171,15 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "RestrictAddressFamilies=AF_UNIX",
+            "InaccessiblePaths=-/run/ap-pg",
             "CPUQuota=20%",
             "MemoryMax=96M",
         ):
             self.assertIn(required, svc)
+        self.assertEqual(
+            [ln for ln in svc if ln.startswith("RestrictAddressFamilies=")],
+            ["RestrictAddressFamilies=AF_UNIX"],
+        )
 
         exec_lines = [ln for ln in svc if ln.startswith("ExecStart=")]
         self.assertEqual(len(exec_lines), 1)

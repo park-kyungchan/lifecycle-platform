@@ -2,6 +2,9 @@
 Description=Serve the observatory page over a Unix socket behind tailscale serve
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/observatory-page.md
 After=local-fs.target
+ConditionPathExists=/usr/local/bin/ap-observatory-page
+ConditionPathExists=/opt/observatory/current/release.json
+ConditionPathExists=/etc/agent-platform/observatory-allow.json
 
 [Service]
 Type=simple
@@ -29,6 +32,7 @@ SystemCallArchitectures=native
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/run/ap-pg
 
 [Install]
 WantedBy=multi-user.target

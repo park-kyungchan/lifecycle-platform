@@ -88,15 +88,14 @@ ROLE_RE = re.compile(r"^lead-[a-z0-9-]{1,60}$")
 DID_WORD_RE = re.compile(r"^[a-z]{1,16}$")
 DIGITS_RE = re.compile(r"^[0-9]+$")
 INT_1_20000_RE = re.compile(r"^[0-9]{1,5}$")
-# R13 money: number before KRW or U+C6D0, or U+20A9 or $ before number.
-MONEY_RE = re.compile(
-    r"(?<![0-9])[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:\uc6d0|KRW(?![A-Za-z]))"
-    r"|[\u20a9$]\s*[0-9][0-9,]*(?:\.[0-9]+)?",
-    re.IGNORECASE,
-)
+_MONEY_UNITS = "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870"
+_MONEY_END_CHARS = frozenset("0123456789" + _MONEY_UNITS)
+_MONEY_BODY_CHARS = frozenset("0123456789,." + _MONEY_UNITS)
+_MONEY_UNIT_END_RE = re.compile(r"\uc6d0|KRW(?![A-Za-z])", re.IGNORECASE)
+_MONEY_SYMBOL_RE = re.compile(r"[\u20a9$]\s*[0-9][0-9,]*(?:\.[0-9]+)?")
 IPV4_RE = re.compile(
     r"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
-    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9.])"
+    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])"
 )
 # Credential-only entries reused from scripts/ap-dashboard-feed TRIPWIRE_PATTERNS.
 DASHBOARD_CRED_NAMES = frozenset(
@@ -105,10 +104,12 @@ DASHBOARD_CRED_NAMES = frozenset(
         "google_api_key",
         "github_token",
         "tailscale_key",
+        "bearer_header",
         "private_key",
         "jwt",
     )
 )
+PERSON_NUMBER_FORMS = frozenset(("kr_mobile", "rrn"))
 
 WORD_REQUIRED_LIMITS = {
     "title": 120,
@@ -440,32 +441,42 @@ class ObservatoryPageApp:
             return "login_refused"
         return None
 
-    def _resolve_release_file(self, rel_parts: tuple[str, ...]) -> tuple[str | None, str | None]:
-        """Resolve a path inside the current release directory without escaping via symlinks."""
+    def _resolve_release_meta(self) -> str | None:
+        """Resolve release.json inside the current release directory without escaping via symlinks."""
         try:
             release_real = os.path.realpath(self.release)
             if not os.path.isdir(release_real):
-                return None, None
-            if rel_parts[0] == "release.json":
-                candidate = os.path.join(release_real, "release.json")
-                target_real = os.path.realpath(candidate)
-                if not target_real.startswith(release_real + os.sep):
-                    return None, None
-                return target_real, release_real
+                return None
+            candidate = os.path.join(release_real, "release.json")
+            target_real = os.path.realpath(candidate)
+            if not target_real.startswith(release_real + os.sep):
+                return None
+            return target_real
+        except OSError:
+            return None
+
+    def _resolve_site_file(self, rel_parts: tuple[str, ...]) -> str | None:
+        """Resolve a request path strictly inside site/ of the current release without escaping via symlinks."""
+        if not rel_parts:
+            return None
+        try:
+            release_real = os.path.realpath(self.release)
+            if not os.path.isdir(release_real):
+                return None
             site_dir = os.path.join(release_real, "site")
             site_real = os.path.realpath(site_dir)
             if not site_real.startswith(release_real + os.sep) or not os.path.isdir(site_real):
-                return None, None
+                return None
             candidate = os.path.join(site_dir, *rel_parts)
             target_real = os.path.realpath(candidate)
             if not target_real.startswith(site_real + os.sep):
-                return None, None
-            return target_real, site_real
+                return None
+            return target_real
         except OSError:
-            return None, None
+            return None
 
     def _read_release_forms(self) -> set[str] | None:
-        target_real, _ = self._resolve_release_file(("release.json",))
+        target_real = self._resolve_release_meta()
         if target_real is None:
             return None
         try:
@@ -600,7 +611,13 @@ class ObservatoryPageApp:
                 shell=False,
                 timeout=SYSTEMCTL_TIMEOUT,
             )
-            return (proc.returncode == 0), (proc.returncode != 0)
+            if proc.returncode == 0:
+                # R10: void the cached pre-start unit reading so answers say writing until the next show.
+                with self._lock:
+                    self._last_show_mono = time.monotonic()
+                    self._last_show_state = ("activating", "", "", False)
+                return True, False
+            return False, True
         except (OSError, subprocess.TimeoutExpired):
             return False, True
 
@@ -783,7 +800,7 @@ class ObservatoryPageApp:
                 return self._make_response(404, is_head=is_head)
             rel_parts = tuple(segs)
 
-        target_real, _ = self._resolve_release_file(rel_parts)
+        target_real = self._resolve_site_file(rel_parts)
         if target_real is None:
             return self._make_response(404, is_head=is_head)
         try:
@@ -1012,12 +1029,32 @@ def serve_forever(args: argparse.Namespace) -> int:
     return 0
 
 
-def _has_control_char(text: str) -> bool:
-    return any(unicodedata.category(ch) == "Cc" for ch in text)
+def _has_bad_char(text: str) -> bool:
+    return any(unicodedata.category(ch) in ("Cc", "Cs") for ch in text)
+
+
+def has_money(text: str) -> bool:
+    """R13 money check in linear time without slow backtracking."""
+    if _MONEY_SYMBOL_RE.search(text):
+        return True
+    for m in _MONEY_UNIT_END_RE.finditer(text):
+        i = m.start() - 1
+        while i >= 0 and text[i].isspace():
+            i -= 1
+        if i < 0 or text[i] not in _MONEY_END_CHARS:
+            continue
+        saw_digit = False
+        while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
+            if "0" <= text[i] <= "9":
+                saw_digit = True
+            i -= 1
+        if saw_digit:
+            return True
+    return False
 
 
 def _check_text_field(val: object, field: str, max_len: int) -> tuple[str | None, tuple[str, str] | None]:
-    if not isinstance(val, str) or not val or not val.strip() or len(val) > max_len or _has_control_char(val):
+    if not isinstance(val, str) or not val or not val.strip() or len(val) > max_len or _has_bad_char(val):
         return None, ("invalid_words", field)
     return val, None
 
@@ -1028,7 +1065,7 @@ def validate_word_object(data: object) -> tuple[dict[str, object] | None, list[t
         return None, [], ("invalid_words", "$")
     for k in data:
         if k not in WORD_ALLOWED_KEYS:
-            return None, [], ("invalid_words", k)
+            return None, [], ("invalid_words", "$")
 
     wid = data.get("id")
     if not isinstance(wid, str) or not WAIT_ID_RE.fullmatch(wid):
@@ -1071,7 +1108,7 @@ def validate_word_object(data: object) -> tuple[dict[str, object] | None, list[t
             or not link_val.startswith("https://")
             or len(link_val) <= len("https://")
             or len(link_val) > 2000
-            or _has_control_char(link_val)
+            or _has_bad_char(link_val)
             or any(ch.isspace() for ch in link_val)
         ):
             return None, [], ("invalid_words", "link")
@@ -1089,7 +1126,7 @@ def validate_word_object(data: object) -> tuple[dict[str, object] | None, list[t
                 return None, [], ("invalid_words", f"answers[{idx}]")
             for ak in ans:
                 if ak not in ANSWER_KEYS:
-                    return None, [], ("invalid_words", f"answers[{idx}].{ak}")
+                    return None, [], ("invalid_words", f"answers[{idx}]")
             ans_clean: dict[str, str] = {}
             for ak, limit in ANSWER_LIMITS.items():
                 if ak not in ans:
@@ -1133,11 +1170,13 @@ def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
             return None
     t1_bytes = tuple(t.encode("utf-8") for t in sorted(terms1) if t and "\n" not in t and "\x00" not in t)
     t2_bytes = tuple(t.encode("utf-8") for t in sorted(terms2) if t and "\n" not in t and "\x00" not in t)
+    if not t1_bytes:
+        return None
     return t1_bytes, t2_bytes
 
 
 def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | None:
-    """R13: check rosters, credentials, money, email, and IPv4. Never returns matched text."""
+    """R13: check rosters, credentials, person numbers, money, email, and IPv4. Never returns matched text."""
     rosters = _load_rosters()
     if rosters is None:
         return ("roster_unreadable", None)
@@ -1166,7 +1205,9 @@ def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | No
             return ("credential", field)
         if any(pat.search(text) for pat in dash_cred_res):
             return ("credential", field)
-        if MONEY_RE.search(text):
+        if hit in PERSON_NUMBER_FORMS:
+            return ("person_number", field)
+        if has_money(text):
             return ("money", field)
         if batch_claude._EMAIL_RE.search(text) or IPV4_RE.search(text):
             return ("address", field)
@@ -1219,15 +1260,15 @@ def cmd_words_drop(wid: str, words_dir: str) -> int:
     try:
         st = os.lstat(target)
     except FileNotFoundError:
-        return _emit_json({"ok": False, "code": "not_found", "id": wid}, 1)
+        return _emit_json({"ok": False, "code": "not_found"}, 1)
     except OSError:
-        return _emit_json({"ok": False, "code": "drop_failed", "id": wid}, 1)
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return _emit_json({"ok": False, "code": "drop_failed", "id": wid}, 1)
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
     try:
         os.unlink(target)
     except OSError:
-        return _emit_json({"ok": False, "code": "drop_failed", "id": wid}, 1)
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
     return _emit_json({"ok": True, "id": wid}, 0)
 
 
