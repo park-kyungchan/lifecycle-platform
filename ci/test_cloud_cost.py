@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zoneinfo
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +22,14 @@ CAPS_PY = CC_DIR / "caps.py"
 def _load_ledger():
     loader = importlib.machinery.SourceFileLoader("cc_ledger", str(CC_DIR / "ledger.py"))
     spec = importlib.util.spec_from_loader("cc_ledger", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_caps():
+    loader = importlib.machinery.SourceFileLoader("cc_caps", str(CAPS_PY))
+    spec = importlib.util.spec_from_loader("cc_caps", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
@@ -373,14 +382,46 @@ else:
             self.assertEqual(findings[0]["body"]["parameters"]["finding"]["native_key"], f"cloud-cost-disks-{expected_day}")
 
     def test_caps_dry_uses_config(self) -> None:
+        import contextlib
+        import io
+        la = zoneinfo.ZoneInfo("America/Los_Angeles")
+        caps = _load_caps()
         with tempfile.TemporaryDirectory() as tmp:
-            env, _, _, _ = self._make_env(Path(tmp), trial_used=300000.0, gross=5000.0)
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=300000.0, gross=5000.0)
+            t0 = dt.datetime.now(la)
             r = subprocess.run([sys.executable, "-I", "-B", str(CAPS_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+            t1 = dt.datetime.now(la)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             out = json.loads(r.stdout)
             self.assertEqual(out["caps"]["cap-gemini-api"], 1000)
-            self.assertGreaterEqual(out["caps"]["cap-vertex"], 70000)
             self.assertEqual(out["caps"]["cap-vertex"] % 1000, 0)
+            in0, in1 = caps.in_month_end_window(t0), caps.in_month_end_window(t1)
+            if in0 and in1:
+                self.assertEqual(out["caps"]["cap-vertex"], 69000)
+            elif not in0 and not in1:
+                self.assertGreaterEqual(out["caps"]["cap-vertex"], 70000)
+            else:
+                self.assertIn(out["caps"]["cap-vertex"], range(69000, 75000, 1000))
+
+            saved_env = {k: os.environ.get(k) for k in ("AP_CLOUD_COST_CONFIG", "AP_CLOUD_COST_STATE_DIR", "AP_CREDIT_FEED_PATH", "AP_CLOUD_USAGE_PATH", "PATH")}
+            try:
+                for k in saved_env:
+                    os.environ[k] = env[k]
+                buf_before, buf_in = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf_before):
+                    rc_before = caps.main(["--dry", "--config", env["AP_CLOUD_COST_CONFIG"], "--state-dir", str(state_dir)], now=dt.datetime(2026, 12, 31, 20, 59, tzinfo=la))
+                with contextlib.redirect_stdout(buf_in):
+                    rc_in = caps.main(["--dry", "--config", env["AP_CLOUD_COST_CONFIG"], "--state-dir", str(state_dir)], now=dt.datetime(2026, 12, 31, 21, 0, tzinfo=la))
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            self.assertEqual(rc_before, 0)
+            self.assertGreaterEqual(json.loads(buf_before.getvalue())["caps"]["cap-vertex"], 70000)
+            self.assertEqual(rc_in, 0)
+            self.assertEqual(json.loads(buf_in.getvalue())["caps"]["cap-vertex"], 69000)
 
     def test_billed_fixed_daily_includes_nat_in_state_projection_and_finding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -964,6 +1005,160 @@ else:
             calls = self._read_calls(call_log)
             self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
             self.assertTrue(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in calls), calls)
+
+    def _add_monthly_credit(self, env, tmp: Path, *, monthly_used: float, trial_expires_h: float, monthly_expires_h: float, now: float) -> None:
+        cfg_path = Path(env["AP_CLOUD_COST_CONFIG"])
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["credits"]["trial"]["expires_at"] = _iso(now + trial_expires_h * 3600)
+        cfg["credits"]["monthly"] = {
+            "pool": "gcp-gdp-monthly",
+            "original_krw": 100000,
+            "expires_at": _iso(now + monthly_expires_h * 3600),
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        store_path = tmp / "store_state.json"
+        st_data = json.loads(store_path.read_text(encoding="utf-8"))
+        st_data["floors"]["gcp-gdp-monthly"] = 10000000
+        store_path.write_text(json.dumps(st_data), encoding="utf-8")
+        feed_path = Path(env["AP_CREDIT_FEED_PATH"])
+        feed_path.write_text(
+            feed_path.read_text(encoding="utf-8").replace('"monthly": 0.0', f'"monthly": {monthly_used!r}'),
+            encoding="utf-8",
+        )
+
+    def _set_feed_403(self, env) -> None:
+        feed_path = Path(env["AP_CREDIT_FEED_PATH"])
+        feed_path.write_text(
+            feed_path.read_text(encoding="utf-8").replace("if 'ok' == \"403\":", 'if True:').replace('if "ok" == "403":', "if True:").replace("if 'ok' == '403':", "if True:"),
+            encoding="utf-8",
+        )
+
+    def test_projected_credits_per_expiry_and_legacy_fallback(self) -> None:
+        # (a) trial within 24 h (expired soon), monthly with money left and use < 90%: 403 must NOT close.
+        with self.subTest(case="a_trial_expiring_monthly_good"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, state_dir, call_log, now = self._make_env(tmp, trial_used=380000.0)
+            self._add_monthly_credit(env, tmp, monthly_used=10000.0, trial_expires_h=12.0, monthly_expires_h=30 * 24.0, now=now)
+            r_live = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            out_live = json.loads(r_live.stdout.splitlines()[0])
+            self.assertEqual(out_live["closes_now"], [], out_live)
+
+            self._set_feed_403(env)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out.get("projected"), out)
+            self.assertEqual(out["closes_now"], [], out)
+            calls = self._read_calls(call_log)
+            self.assertFalse(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
+            self.assertFalse(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in calls), calls)
+
+        # (b) both credits within 24 h: 403 closes and stops VM as today.
+        with self.subTest(case="b_both_expiring"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _, call_log, now = self._make_env(tmp, trial_used=380000.0)
+            self._add_monthly_credit(env, tmp, monthly_used=10000.0, trial_expires_h=12.0, monthly_expires_h=18.0, now=now)
+            r_live = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            self._set_feed_403(env)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out.get("projected"), out)
+            self.assertIn("100", out["closes_now"], out)
+            calls = self._read_calls(call_log)
+            self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
+            self.assertTrue(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in calls), calls)
+
+        # (c) legacy last_good without "credits": keeps careful rule and closes on earliest_expires_ts < now + 86400.
+        with self.subTest(case="c_legacy_state_no_credits"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            now = time.time()
+            lg = {
+                "at_ts": now - 3600,
+                "through": now - 3600,
+                "left_billed": 90000.0,
+                "size": 500000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 12 * 3600,
+                "earliest_expires_iso": _iso(now + 12 * 3600),
+            }
+            env, _, call_log, _ = self._make_env(tmp, bq_mode="403", last_good=lg)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out.get("projected"), out)
+            self.assertIn("100", out["closes_now"], out)
+            calls = self._read_calls(call_log)
+            self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
+
+    def test_caps_amount_month_end_boundaries(self) -> None:
+        caps = _load_caps()
+        la = zoneinfo.ZoneInfo("America/Los_Angeles")
+        self.assertEqual(caps.cap_amount(dt.datetime(2026, 12, 31, 20, 59, tzinfo=la), 200000.0, 5000.0, 150000.0, 30000.0), 325000.0)
+        self.assertEqual(caps.cap_amount(dt.datetime(2026, 12, 31, 21, 0, tzinfo=la), 200000.0, 5000.0, 150000.0, 30000.0), 120000.0)
+        self.assertEqual(caps.cap_amount(dt.datetime(2027, 1, 1, 0, 0, tzinfo=la), 200000.0, 5000.0, 150000.0, 30000.0), 320000.0)
+
+    def test_caps_enforced_cases(self) -> None:
+        import contextlib
+        import io
+        caps = _load_caps()
+        la = zoneinfo.ZoneInfo("America/Los_Angeles")
+        cases = [
+            ("dyn_in_window", dt.datetime(2026, 12, 31, 21, 30, tzinfo=la), 300000.0, "ENFORCED", "CONFIGURED", 0, "expected", False),
+            ("fixed_enforced", dt.datetime(2026, 12, 15, 12, 0, tzinfo=la), 300000.0, "CONFIGURED", "ENFORCED", 0, "ENFORCED", False),
+            ("dyn_out_window_credit_left", dt.datetime(2026, 12, 15, 12, 0, tzinfo=la), 300000.0, "ENFORCED", "CONFIGURED", 1, "WRONG", True),
+            ("dyn_out_window_low_credit", dt.datetime(2026, 12, 15, 12, 0, tzinfo=la), 380000.0, "ENFORCED", "CONFIGURED", 0, "expected", False),
+        ]
+        for label, when, trial_used, dyn_state, fixed_state, want_rc, want_text, want_wrong in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                env, state_dir, _, _ = self._make_env(tmp, trial_used=trial_used, gross=5000.0)
+                saved_env = {k: os.environ.get(k) for k in ("AP_CLOUD_COST_CONFIG", "AP_CLOUD_COST_STATE_DIR", "AP_CREDIT_FEED_PATH", "AP_CLOUD_USAGE_PATH", "PATH")}
+                orig_g, orig_call = caps.g, caps.call
+                try:
+                    for k in saved_env:
+                        os.environ[k] = env[k]
+                    caps.g = lambda *a: "billingAccounts/FAKE" if a[:2] == ("billing", "projects") else ("111" if a[-1] == "--format=value(projectNumber)" and "example-main-proj" in a else ("222" if a[-1] == "--format=value(projectNumber)" else "fake-token"))
+                    caps.call = lambda method, path, token, proj, body=None, _ds=dyn_state, _fs=fixed_state: (
+                        {"amount": body["amount"], "spendCap": {"outputState": "CONFIGURED"}}
+                        if method == "PATCH"
+                        else {
+                            "budgets": [
+                                {
+                                    "name": "billingAccounts/FAKE/budgets/1",
+                                    "etag": "e1",
+                                    "displayName": "cap-vertex",
+                                    "budgetFilter": {"projects": ["projects/111"], "services": ["services/C7E2-9256-1C43"], "calendarPeriod": "MONTH"},
+                                    "amount": {"specifiedAmount": {"units": "1000"}},
+                                    "spendCap": {"outputState": _ds},
+                                },
+                                {
+                                    "name": "billingAccounts/FAKE/budgets/2",
+                                    "etag": "e2",
+                                    "displayName": "cap-gemini-api",
+                                    "budgetFilter": {"projects": ["projects/222"], "services": ["services/AEFD-7695-64FA"], "calendarPeriod": "MONTH"},
+                                    "amount": {"specifiedAmount": {"units": "1000"}},
+                                    "spendCap": {"outputState": _fs},
+                                },
+                            ]
+                        }
+                    )
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = caps.main(["--config", env["AP_CLOUD_COST_CONFIG"], "--state-dir", str(state_dir)], now=when)
+                finally:
+                    caps.g, caps.call = orig_g, orig_call
+                    for k, v in saved_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+                out = buf.getvalue()
+                self.assertEqual(rc, want_rc, (label, out))
+                self.assertIn(want_text, out, (label, out))
+                self.assertEqual("WRONG" in out, want_wrong, (label, out))
 
 
 if __name__ == "__main__":

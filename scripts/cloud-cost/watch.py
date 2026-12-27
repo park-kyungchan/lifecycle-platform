@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import subprocess
 import sys
@@ -162,7 +163,7 @@ def compute_live(cfg, state_dir, now, prev=None):
     use_monthly = "monthly" in credits and used_by_credit.get("monthly", 0.0) > 0
     active_keys = ("trial", "monthly") if use_monthly else ("trial",)
     size, left = 0.0, 0.0
-    exp_times = []
+    exp_times, credits_state = [], {}
     for k in active_keys:
         c = credits[k]
         orig = float(c["original_krw"])
@@ -170,6 +171,7 @@ def compute_live(cfg, state_dir, now, prev=None):
         have = max(0.0, orig - used_c)
         exp_ts = parse_ts(c["expires_at"])
         exp_times.append((exp_ts, c["expires_at"]))
+        credits_state[k] = {"left": have, "expires_ts": exp_ts}
         if exp_ts < now + 86400:
             have = 0.0
         size += orig
@@ -194,6 +196,7 @@ def compute_live(cfg, state_dir, now, prev=None):
         "earliest_expires_iso": earliest_iso,
         "fixed_daily_krw": fixed_daily,
         "used_by_credit": used_by_credit,
+        "credits": credits_state,
     }
     return {
         "size": size,
@@ -215,6 +218,19 @@ def compute_live(cfg, state_dir, now, prev=None):
     }
 
 
+def _projected_left_billed(lg, now, earliest_exp):
+    raw = lg.get("credits")
+    if isinstance(raw, dict) and raw:
+        ok = all(
+            isinstance(e, dict)
+            and all(isinstance(e.get(f), (int, float)) and not isinstance(e.get(f), bool) and math.isfinite(e[f]) for f in ("left", "expires_ts"))
+            for e in raw.values()
+        )
+        if ok:
+            return sum(max(0.0, float(e["left"])) for e in raw.values() if float(e["expires_ts"]) >= now + 86400)
+    return 0.0 if earliest_exp < now + 86400 else float(lg["left_billed"])
+
+
 def compute_projected(cfg, state, state_dir, now, err):
     lg = state.get("last_good")
     if not isinstance(lg, dict):
@@ -228,7 +244,7 @@ def compute_projected(cfg, state, state_dir, now, err):
     through = float(lg["through"])
     earliest_exp = float(lg["earliest_expires_ts"])
     earliest_iso = lg.get("earliest_expires_iso") or dt.datetime.fromtimestamp(earliest_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    left_billed = 0.0 if earliest_exp < now + 86400 else float(lg["left_billed"])
+    left_billed = _projected_left_billed(lg, now, earliest_exp)
     elapsed = max(0.0, now - through)
     vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
     fixed_daily = max(cfg_fixed_daily(cfg), float(lg.get("fixed_daily_krw") or 0.0))
