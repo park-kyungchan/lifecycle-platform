@@ -294,6 +294,47 @@ class AfterRepairTest(unittest.TestCase):
             timeout=15,
         )
 
+    def _quick_review_time(self):
+        with tempfile.TemporaryDirectory() as qdir:
+            qroot = Path(qdir)
+            qstate = qroot / "fake.json"
+            qlog = qroot / "calls.jsonl"
+            qmemo = qroot / "after-repair.json"
+            qshown = qroot / "after-repair-shown.jsonl"
+            qcfg = {
+                **self.cfg,
+                "reviews": [],
+                "ont_rc": 0,
+                "ont_raw": None,
+                "ont_sleep": 0,
+                "ont_spawn_file": None,
+                "ont_pages": None,
+                "git_slow_after": None,
+            }
+            qstate.write_text(json.dumps(qcfg), encoding="utf-8")
+            t0 = time.monotonic()
+            r = self._run_review(extra={
+                "FAKE_STATE": str(qstate),
+                "FAKE_LOG": str(qlog),
+                "AFTER_REPAIR_MEMO": str(qmemo),
+                "LEAD_AFTER_REPAIR_LOG": str(qshown),
+            })
+            elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 1, ("quick", r.stderr))
+        self.assertIn(ADVICE, r.stdout, ("quick", r.stdout))
+        return elapsed
+
+    def _run_review_timed(self, drop_ont=False):
+        before = self._quick_review_time()
+        t0 = time.monotonic()
+        r = self._run_review(drop_ont=drop_ont)
+        elapsed = time.monotonic() - t0
+        slow = before
+        if elapsed > 6.5:
+            slow = max(before, self._quick_review_time())
+        bound = 6.5 + 2.0 * max(0.0, slow - 1.0)
+        return r, elapsed, bound
+
     def _run_after(self, args, extra=None, drop_ont=False):
         return subprocess.run(
             [sys.executable, str(AFTER_REPAIR), *args],
@@ -349,14 +390,12 @@ class AfterRepairTest(unittest.TestCase):
             self.log.unlink(missing_ok=True)
             self.cfg.update({"ont_rc": 0, "ont_raw": None, "ont_sleep": 0, **patch})
             self._save()
-            r = self._run_review(drop_ont=drop_ont)
-            t1 = time.monotonic()
+            r, elapsed, bound = self._run_review_timed(drop_ont=drop_ont)
             self.assertEqual(r.returncode, 1, (label, r.stderr))
+            self.assertLess(elapsed, bound, (label, elapsed, bound))
+            self.assertNotIn(ADVICE, r.stdout, label)
             closes = [c for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
             self.assertTrue(closes, label)
-            elapsed = t1 - closes[0]["ts"]
-            self.assertLess(elapsed, 10.0, (label, elapsed))
-            self.assertNotIn(ADVICE, r.stdout, label)
             self.assertEqual(r.stdout.strip(), f"Verdict: repair\n{HEAD}\n\nx.py:1: fix me", label)
 
     def test_04_no_child_processes_left_when_bound_reached(self):
@@ -367,28 +406,54 @@ class AfterRepairTest(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name == "show_after_repair"
         ]
         self.assertEqual(len(funcs), 1, "expected one show_after_repair function")
-        calls = [
-            node for node in ast.walk(funcs[0])
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "communicate"
+        all_calls = [node for node in ast.walk(funcs[0]) if isinstance(node, ast.Call)]
+
+        def call_name(node):
+            if isinstance(node.func, ast.Attribute):
+                return node.func.attr
+            if isinstance(node.func, ast.Name):
+                return node.func.id
+            return None
+
+        sleep_calls = [node for node in all_calls if call_name(node) == "sleep"]
+        self.assertEqual(sleep_calls, [], "unexpected sleep call in show_after_repair")
+        timed_or_wait = [
+            node for node in all_calls
+            if any(kw.arg == "timeout" for kw in node.keywords)
+            or call_name(node) == "communicate"
+            or (call_name(node) is not None and "wait" in call_name(node).lower())
         ]
-        self.assertEqual(len(calls), 1, "expected one communicate call in show_after_repair")
-        kws = [kw.value for kw in calls[0].keywords if kw.arg == "timeout"]
-        self.assertEqual(len(kws), 1, "expected timeout keyword on communicate call")
-        self.assertIsInstance(kws[0], ast.Constant)
-        self.assertIs(type(kws[0].value), int)
-        self.assertEqual(kws[0].value, 5)
+        self.assertEqual(len(timed_or_wait), 2, "expected only communicate and wait calls in show_after_repair")
+        comm_calls = [
+            node for node in timed_or_wait
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "communicate"
+        ]
+        wait_calls = [
+            node for node in timed_or_wait
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "wait"
+        ]
+        self.assertEqual(len(comm_calls), 1, "expected one communicate call in show_after_repair")
+        self.assertEqual(len(wait_calls), 1, "expected one wait call in show_after_repair")
+        self.assertEqual(comm_calls[0].args, [], "unexpected positional args on communicate call")
+        self.assertEqual([kw.arg for kw in comm_calls[0].keywords], ["timeout"], "expected only timeout keyword on communicate call")
+        comm_to = comm_calls[0].keywords[0].value
+        self.assertIsInstance(comm_to, ast.Constant)
+        self.assertIs(type(comm_to.value), int)
+        self.assertEqual(comm_to.value, 5)
+        self.assertEqual(wait_calls[0].args, [], "unexpected positional args on wait call")
+        self.assertEqual([kw.arg for kw in wait_calls[0].keywords], ["timeout"], "expected only timeout keyword on wait call")
+        wait_to = wait_calls[0].keywords[0].value
+        self.assertIsInstance(wait_to, ast.Constant)
+        self.assertIs(type(wait_to.value), float)
+        self.assertEqual(wait_to.value, 1.0)
         pid_file = self.root / "child.pid"
         self.cfg["ont_spawn_file"] = str(pid_file)
         self._save()
-        r = self._run_review()
-        t1 = time.monotonic()
+        r, elapsed, bound = self._run_review_timed()
         self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertLess(elapsed, bound, (elapsed, bound))
         closes = [c for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertTrue(closes)
-        elapsed = t1 - closes[0]["ts"]
-        self.assertLess(elapsed, 10.0, elapsed)
         self.assertTrue(pid_file.is_file(), "fake ont did not spawn child")
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         deadline = time.monotonic() + 1.0
