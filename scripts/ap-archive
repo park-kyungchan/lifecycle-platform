@@ -2053,6 +2053,8 @@ def _extract_proto_file_uris(raw):
 
 def _decode_file_uri(raw_uri):
     """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
+    if "#" in raw_uri or "?" in raw_uri:
+        return None
     try:
         parsed = urllib.parse.urlsplit(raw_uri)
     except ValueError:
@@ -3649,7 +3651,7 @@ def _put_pos(d, **kw):
 
 
 def archive_bounds():
-    return 2_000_000_000, 40_000
+    return 1_000_000_000, 40_000
 
 
 def _cut_units(units, max_bytes, max_files):
@@ -3724,8 +3726,15 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
             return "active"
         if not rows:
             return "empty"
-        uc = cache if isinstance(cache, dict) else {}
-        uc.setdefault("parents", {})
+        if any(not isinstance(r, dict) or not isinstance(r.get("path"), str) or not r["path"] for r in rows):
+            return "bad_unit"
+        if name_protected(key) or any(name_protected(r["path"]) for r in rows):
+            return "protected_name"
+        uc = _init_held_cache(cache if isinstance(cache, dict) else {}, held)
+        if held and (_path_matches_held(key, held, uc) or any(
+            isinstance(r, dict) and _path_matches_held(r.get("path"), held, uc) for r in rows
+        )):
+            return "held"
         if _agy_session_held(key, rows, db_rel, held, uc, allow_absent=False):
             return "held"
         db_rel = db_rel or f"{key.rsplit('/', 1)[0]}/conversations/{sid.lower()}.db"
@@ -3734,14 +3743,18 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
             return "uri_unreadable"
         if any(_cwd_protected_cached(p, uc) for p in paths):
             return "protected_cwd"
-        if isinstance(brain_dir, str) and brain_dir:
+        bpref = f"{key.rsplit('/', 1)[0]}/brain/"
+        bdirs = {brain_dir} if isinstance(brain_dir, str) and brain_dir else set()
+        bdirs.update("/" + bpref + r["path"][len(bpref):].split("/", 1)[0]
+                     for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"].startswith(bpref))
+        for bd in sorted(bdirs):
             try:
-                bst = os.lstat(brain_dir)
+                bst = os.lstat(bd)
             except FileNotFoundError:
                 bst = None
             if bst is not None and (stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode)):
                 return "not_regular"
-            if bst is not None and dir_has_repo(brain_dir):
+            if bst is not None and dir_has_repo(bd):
                 return "repo"
         for r in rows:
             rp = r.get("path") if isinstance(r, dict) else None

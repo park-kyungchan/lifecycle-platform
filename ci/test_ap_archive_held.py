@@ -380,6 +380,14 @@ class HeldPathsTest(unittest.TestCase):
         agy_plan = json.loads(out)
         self.assertEqual(agy_plan["sessions"], 1)
         self.assertEqual(agy_plan["kept_judged"], 1)
+        # Same agy units with held_dir removed from the held list: both are sent.
+        _set_held(self.state, {"schema_version": 1, "held": []})
+        rc, out, err = self._cli("plan", "agy-sessions")
+        self.assertEqual(rc, 0, err)
+        agy_plan_open = json.loads(out)
+        self.assertEqual(agy_plan_open["sessions"], 2)
+        self.assertNotIn("kept_judged", agy_plan_open)
+        self.assertNotIn("kept_held", agy_plan_open)
 
     # spec: specs/ap/archive.md#R60
     def test_rule4_task_dirs_subpath_held_keeps_whole_dir(self):
