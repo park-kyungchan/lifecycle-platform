@@ -204,6 +204,7 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "share",
             "sql_archives_pending_prune",
+            "sql_builder_outcomes",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",

@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 62,
+ "version": 63,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -21601,6 +21601,31 @@
    "sql": "SELECT\n  i._key AS intent_key,\n  i.status AS status,\n  substr(coalesce(i.outcome, ''), 1, 160) AS outcome,\n  coalesce(uc.units_merged, 0) AS units_merged,\n  coalesce(uc.units_draft, 0) AS units_draft,\n  coalesce(uc.units_owing_use, 0) AS units_owing_use,\n  coalesce(hc.active_holds, 0) AS active_holds,\n  coalesce(fc.open_findings, 0) AS open_findings,\n  coalesce(cp.top_credit_pool, '') AS top_credit_pool\nFROM object_intent AS i\nLEFT JOIN (\n  SELECT\n    json_extract(u.intent, '$.native_key') AS intent_key,\n    SUM(CASE WHEN u.state = 'merged' THEN 1 ELSE 0 END) AS units_merged,\n    SUM(CASE WHEN u.state = 'draft' THEN 1 ELSE 0 END) AS units_draft,\n    MAX(coalesce(u.used_at, u.merged_at, u.amended_at, u.added_at)) AS at,\n    SUM(\n      CASE\n        WHEN u.state = 'merged'\n          AND u.use IS NOT NULL\n          AND u.use != ''\n          AND u.use NOT LIKE 'none:%'\n          AND u.used_at IS NULL\n        THEN 1\n        ELSE 0\n      END\n    ) AS units_owing_use\n  FROM object_unit AS u\n  WHERE u.state IN ('merged', 'draft')\n    AND u.intent IS NOT NULL\n  GROUP BY json_extract(u.intent, '$.native_key')\n) AS uc ON uc.intent_key = i._key\nLEFT JOIN (\n  SELECT count(*) AS active_holds\n  FROM object_hold AS h\n  WHERE h.status = 'active'\n) AS hc ON 1 = 1\nLEFT JOIN (\n  SELECT count(*) AS open_findings\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n) AS fc ON 1 = 1\nLEFT JOIN (\n  SELECT p._key AS top_credit_pool\n  FROM object_credit_pool AS p\n  ORDER BY\n    CASE\n      WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1\n      WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2\n      WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3\n      ELSE 4\n    END ASC,\n    CASE\n      WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z')\n      ELSE '9999-12-31T23:59:59Z'\n    END ASC,\n    p.priority ASC,\n    coalesce(p.remaining_pct, 100) DESC,\n    p._key ASC\n  LIMIT 1\n) AS cp ON 1 = 1\nWHERE i.status IN ('draft', 'assumed', 'confirmed')\nORDER BY max(i.amended_at, coalesce(i.confirmed_at, ''), coalesce(i.noted_at, ''), coalesce(uc.at, '')) DESC, i._key ASC",
    "answer_bytes": 65536
   },
+  "sql_builder_outcomes": {
+   "kind": "sql",
+   "description": "First closed non-carried review with an author_run per unit (or repository and pull_request) starting at or after since, joined to its run for normalized model and effort, with accept, repair and landed counts. At most 12 rows.",
+   "parameters": {
+    "since": {
+     "type": "string",
+     "required": true,
+     "description": "UTC timestamp lower bound (inclusive) for the subject's first qualifying review."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "model": "string",
+      "effort": "string",
+      "first_looks": "integer",
+      "accepted": "integer",
+      "repair": "integer",
+      "landed": "integer"
+     }
+    }
+   },
+   "answer_bytes": 4096,
+   "sql": "SELECT\n  s.model AS model,\n  s.effort AS effort,\n  count(*) AS first_looks,\n  sum(CASE WHEN s.verdict = 'accept' THEN 1 ELSE 0 END) AS accepted,\n  sum(CASE WHEN s.verdict = 'repair' THEN 1 ELSE 0 END) AS repair,\n  sum(s.landed) AS landed\nFROM (\n  SELECT\n    CASE\n      WHEN coalesce(rn.model, '') = 'opus' OR coalesce(rn.model, '') LIKE '%claude-opus%' THEN 'opus'\n      WHEN coalesce(rn.model, '') = 'sonnet' OR coalesce(rn.model, '') LIKE '%claude-sonnet%' THEN 'sonnet'\n      WHEN coalesce(rn.model, '') = 'haiku' OR coalesce(rn.model, '') LIKE '%claude-haiku%' THEN 'haiku'\n      WHEN coalesce(rn.model, '') LIKE '%-high' THEN substr(rn.model, 1, length(rn.model) - 5)\n      WHEN coalesce(rn.model, '') LIKE '%-medium' THEN substr(rn.model, 1, length(rn.model) - 7)\n      WHEN coalesce(rn.model, '') LIKE '%-low' THEN substr(rn.model, 1, length(rn.model) - 4)\n      ELSE coalesce(rn.model, '')\n    END AS model,\n    coalesce(rn.effort, '') AS effort,\n    r.verdict AS verdict,\n    CASE WHEN EXISTS (\n      SELECT 1 FROM object_merge AS mg\n      WHERE mg.merged_commit IS NOT NULL\n        AND (\n          (r.unit IS NOT NULL AND json_extract(mg.unit, '$.native_key') = json_extract(r.unit, '$.native_key'))\n          OR (\n            r.repository IS NOT NULL\n            AND r.pull_request IS NOT NULL\n            AND mg.repository = r.repository\n            AND mg.pull_request = r.pull_request\n          )\n        )\n    ) THEN 1 ELSE 0 END AS landed\n  FROM object_review AS r\n  LEFT JOIN object_run AS rn ON rn._key = json_extract(r.author_run, '$.native_key')\n  WHERE r.author_run IS NOT NULL\n    AND r.carried_from IS NULL\n    AND r.status = 'closed'\n    AND r.verdict IN ('accept', 'repair')\n    AND r.started_at >= :since\n    AND (r.unit IS NOT NULL OR (r.repository IS NOT NULL AND r.pull_request IS NOT NULL))\n    AND NOT EXISTS (\n      SELECT 1 FROM object_review AS r2\n      WHERE r2.author_run IS NOT NULL\n        AND r2.carried_from IS NULL\n        AND r2.status = 'closed'\n        AND r2.verdict IN ('accept', 'repair')\n        AND (\n          (r.unit IS NOT NULL AND json_extract(r2.unit, '$.native_key') = json_extract(r.unit, '$.native_key'))\n          OR (\n            r.unit IS NULL\n            AND r2.unit IS NULL\n            AND r2.repository = r.repository\n            AND r2.pull_request = r.pull_request\n          )\n        )\n        AND (\n          r2.started_at < r.started_at\n          OR (r2.started_at = r.started_at AND r2._key < r._key)\n        )\n    )\n) AS s\nGROUP BY s.model, s.effort\nORDER BY first_looks DESC, model ASC, effort ASC\nLIMIT 12"
+  },
   "sql_front_door": {
    "kind": "sql",
    "description": "What do I do next, and what waits for the owner: rows in print order by section (intent, owner, broken, hold, more). A text is at most 200 bytes; more counts what was left out.",
@@ -22953,6 +22978,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -23165,6 +23191,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -23465,6 +23492,7 @@
     "cost",
     "share",
     "sql_archives_pending_prune",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_forest_brief",
     "sql_merge_clearance",
@@ -23654,6 +23682,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",

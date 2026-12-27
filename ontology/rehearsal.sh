@@ -3107,6 +3107,58 @@ assert w62_gate(wt_day, bf=950) == "bytes_day_exceeded"  # 600 + 950 = 1550 > 15
 w62_ok("revoke_standing_prune_policy", "w62-rev-v3", {"policy": P_V3, "revoke_reason": "done"}, role="prune_runner", now=W62_T_GATE)
 assert w62_gate(wt_day, bf=500) == "policy_not_active"
 
+# 37. work@63: sql_builder_outcomes.
+w63_store = STORE.parent / "store-w63"
+w63_store.mkdir(parents=True, exist_ok=True)
+(w63_store / "roles.json").write_bytes((STORE.parent / "store" / "roles.json").read_bytes())
+rc, out = ont_at(w63_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out.get("status") == "ok", f"w63 install: rc={rc} out={out}"
+
+
+def w63_fn(since, role="watch"):
+    rc, ans = ont_at(w63_store, ["fn", "sql_builder_outcomes"], {"parameters": {"since": since}}, now=NOW, role_env=role)
+    assert rc == 0 and ans.get("function") == "sql_builder_outcomes", f"w63 fn: rc={rc} ans={ans}"
+    return ans["answer"]
+
+
+assert w63_fn("2026-11-01T00:00:00Z") == []
+w63_db = sqlite3.connect(str(w63_store / "work.sqlite"))
+w63_ref = lambda t, k: oid(t, k)
+w63_sha = lambda tag: hashlib.sha256(tag.encode()).hexdigest()
+# Runs: alias `opus` + full name `claude-opus-4-6` (both high), sonnet alias, gemini-helium-high, run without effort.
+ins_head(w63_db, "run", "w63-r-opus-alias", {"role": "implementer", "runtime": "claude", "model": "opus", "effort": "high", "status": "closed", "state": "done", "started_at": "2026-11-01T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-opus-full", {"role": "implementer", "runtime": "claude", "model": "claude-opus-4-6", "effort": "high", "status": "closed", "state": "done", "started_at": "2026-11-02T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-sonnet", {"role": "implementer", "runtime": "claude", "model": "claude-sonnet-4-6", "effort": "medium", "status": "closed", "state": "done", "started_at": "2026-11-03T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-gemini", {"role": "implementer", "runtime": "agy", "model": "gemini-helium-high", "status": "closed", "state": "done", "started_at": "2026-11-04T10:00:00Z"})
+# Unit u1: first look repair (opus alias), then accept (opus full) -> 1 first look, 1 repair, 0 accepted; 2 merges with merged_commit -> landed 1.
+ins_head(w63_db, "review", "w63-rv-u1-1", {"kind": "packet", "unit": w63_ref("unit", "u1"), "author_run": w63_ref("run", "w63-r-opus-alias"), "status": "closed", "verdict": "repair", "started_at": "2026-11-10T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u1-2", {"kind": "packet", "unit": w63_ref("unit", "u1"), "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T12:00:00Z"})
+ins_head(w63_db, "merge", "w63-m-u1-a", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m1")[:40]})
+ins_head(w63_db, "merge", "w63-m-u1-b", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m2")[:40]})
+# PR-only subject (no unit): review without author_run does not count or block; later accept (claude-opus-4-6) counts and joins alias row; not landed.
+ins_head(w63_db, "review", "w63-rv-pr1-noauth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "status": "closed", "verdict": "repair", "started_at": "2026-11-09T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-pr1-auth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-11T10:00:00Z"})
+# Unit u2: first look before :since (repair), second look after :since (accept) -> excluded entirely when :since = 2026-11-10T00:00:00Z.
+ins_head(w63_db, "review", "w63-rv-u2-early", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-05T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u2-late", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-12T10:00:00Z"})
+# Unit u3: absent effort, trailing -high stripped, carried_from review ignored.
+ins_head(w63_db, "review", "w63-rv-u3-carried", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "carried_from": w63_ref("review", "w63-rv-u1-2"), "status": "closed", "verdict": "repair", "started_at": "2026-11-10T08:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u3-first", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T09:00:00Z"})
+w63_db.commit()
+w63_db.close()
+
+w63_rows = w63_fn("2026-11-10T00:00:00Z", role="watch")
+assert w63_rows == [
+    {"model": "opus", "effort": "high", "first_looks": 2, "accepted": 1, "repair": 1, "landed": 1},
+    {"model": "gemini-helium", "effort": "", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 0},
+], w63_rows
+# Default grant (no role), lead, and rule can also call it.
+for r in (None, "lead", "rule"):
+    assert w63_fn("2026-11-10T00:00:00Z", role=r) == w63_rows, r
+# Including the early review brings u2 (sonnet) in.
+w63_all = w63_fn("2026-11-01T00:00:00Z", role="watch")
+assert len(w63_all) == 3 and w63_all[2] == {"model": "sonnet", "effort": "medium", "first_looks": 1, "accepted": 0, "repair": 1, "landed": 0}, w63_all
+
 print("work schema rehearsal: ok")
 
 PY

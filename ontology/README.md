@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 62).
+`ontology/work.schema.json` (version 63).
 
-In `work@62`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@63`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -67,7 +67,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@62` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@63` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -926,3 +926,12 @@ Additive and not breaking.
 - `sql_policy_burnin_ready` drops the 72h wait for `v3_host_restore`: requires `>= min_passes` passes of `ap-disk-auto-prune.service` since `granted_at` with `outcome = 'ok'` and a member for the policy with `member_result = 'ok'` and `reason_code = 'dry_run_eligible'`, and the newest pass since `granted_at` is such a one.
 - `sql_policy_word_target` appends `:` and the sorted comma-joined native keys of `disregarded_holds` for `v3_host_restore`; `v1_ciphertext_proof` and `v2_pc_decrypt_attest` are byte for byte identical to 61. `answer_bytes` stays `300`, refusing longer targets without cutting.
 - `ontology/migrate` carries nothing for the pair `61 62`.
+
+## Version 63: builder outcomes
+
+Additive and not breaking.
+
+- Adds read-only SQL function `sql_builder_outcomes(since)` returning up to 12 rows of `{model, effort, first_looks, accepted, repair, landed}` ordered by `first_looks` descending, `model`, `effort` (`answer_bytes` `4096`).
+- Considers closed, non-carried reviews with `author_run` and verdict `accept` or `repair`, taking each subject's (`unit`, else `repository` and `pull_request`) first such review of all time by `(started_at, _key)` and keeping those with `started_at >= :since`; joins `author_run` for `model` and `effort` (`''` when absent), joins `opus`/`sonnet`/`haiku` aliases and `claude-opus`/`claude-sonnet`/`claude-haiku` names and strips trailing `-high`/`-medium`/`-low` on other names, and counts a subject as `landed` once when any `merge` of the same unit or repository and pull request holds `merged_commit`.
+- Added to `grants[0]`, `lead`, `watch` and `rule`.
+- `ontology/migrate` carries nothing for the pair `62 63`.

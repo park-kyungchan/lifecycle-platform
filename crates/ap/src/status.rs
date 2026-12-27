@@ -1149,10 +1149,64 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let (builders, builders_left) = builders_line(s, store, now);
+    if let Some(code) = builders_left {
+        rows.push(more_row("builders", &code));
+    }
     let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
     let extra = form.into_iter().chain(parked).collect();
-    brief.extend(front_lines(&rows, now, own, extra, installed));
+    brief.extend(front_lines(&rows, now, own, builders, extra, installed));
     Ok(json!({"brief": brief}))
+}
+/// One line of `sql_builder_outcomes` over the last 14 days (R63), or a `left out` entry on a
+/// refusal other than `unknown_function`. `unknown_function` is silent.
+fn builders_line(
+    s: &mut impl System,
+    store: Option<&str>,
+    now: u64,
+) -> (Option<String>, Option<String>) {
+    let since = utc(now.saturating_sub(14 * DAY));
+    let answer = match store::function_with_default_role(
+        s,
+        store,
+        "sql_builder_outcomes",
+        &json!({ "since": since }),
+        "watch",
+    ) {
+        Ok(v) => v,
+        Err(f) if store::code(&f) == "unknown_function" => return (None, None),
+        Err(f) => return (None, Some(store::code(&f).to_owned())),
+    };
+    let Some(rows) = answer.as_array() else {
+        return (None, Some("unreadable".to_owned()));
+    };
+    let items: Vec<String> = rows
+        .iter()
+        .filter(|r| r["first_looks"].as_u64().unwrap_or(0) >= 5)
+        .take(4)
+        .map(|r| {
+            let model = one(text(&r["model"]));
+            let effort = one(text(&r["effort"]));
+            let repair = r["repair"].as_u64().unwrap_or(0);
+            let first = r["first_looks"].as_u64().unwrap_or(0);
+            if effort.is_empty() {
+                format!("{model} {repair} of {first}")
+            } else {
+                format!("{model} {effort} {repair} of {first}")
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        (None, None)
+    } else {
+        (
+            Some(format!(
+                "builders, first looks in 14 days sent to repair (not corrected for size): {}",
+                items.join(", ")
+            )),
+            None,
+        )
+    }
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.
@@ -1424,6 +1478,7 @@ fn front_lines(
     rows: &[Value],
     now: u64,
     own: bool,
+    mut builders: Option<String>,
     extra: Vec<String>,
     installed: String,
 ) -> Vec<String> {
@@ -1486,12 +1541,16 @@ fn front_lines(
             .collect();
         let fixed: usize = heads
             .iter()
+            .chain(builders.iter())
             .chain(&extra)
             .chain([&installed, &last])
             .map(|l| l.len() + 1)
             .sum();
         let used = fixed + share.iter().flatten().sum::<usize>();
         if used > FRONT_BYTES {
+            if builders.take().is_some() {
+                continue;
+            }
             let long = |n: &usize| lines[*n].len() > FRONT_KEPT;
             let most = [0, 1, 2]
                 .into_iter()
@@ -1519,6 +1578,9 @@ fn front_lines(
                     false => format!("{}...", cut(l, width.saturating_sub(4)).0),
                 });
             }
+        }
+        if let Some(b) = builders {
+            all.push(b);
         }
         all.extend(extra);
         all.extend([installed, last]);

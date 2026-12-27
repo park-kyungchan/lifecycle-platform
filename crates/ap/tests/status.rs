@@ -1000,7 +1000,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 62);
+    assert_eq!(v["schema"], 63);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1737,7 +1737,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@62
+status 2026-11-17T12:00:00Z schema work@63
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1868,7 +1868,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@62")
+        Some("status 2026-11-17T12:00:00Z schema work@63")
     );
 }
 
@@ -7189,4 +7189,135 @@ fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
         strs(&column(&new_v["requests"], "request")),
         ["q-routed", "q-sub"]
     );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
+    // Normal line: >= 5 first looks, at most 4 rows, after sections and before `installed:`.
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5},
+            {"model": "gpt-5", "effort": "high", "first_looks": 5, "accepted": 4, "repair": 1, "landed": 4},
+            {"model": "tiny", "effort": "low", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium 1 of 6";
+    let bi = lines
+        .iter()
+        .position(|l| l == want)
+        .unwrap_or_else(|| panic!("missing builders line in {lines:#?}"));
+    let ii = lines
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    let hi = lines
+        .iter()
+        .position(|l| l.starts_with("active holds:"))
+        .unwrap();
+    assert!(hi < bi && bi < ii, "{lines:#?}");
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-11-03T12:00:00Z"}})
+    );
+
+    // Fewer than 5 first looks: no line.
+    let mut small = fixture();
+    small.objects.retain(|(t, _), _| t != "unit");
+    small.cwd = Some("/w/one".into());
+    small.fns.insert("sql_front_door".into(), json!([]));
+    small.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let slines = brief_of(&mut small, &Call::Open(None));
+    assert!(
+        !slines.iter().any(|l| l.starts_with("builders,")),
+        "{slines:#?}"
+    );
+    assert!(!slines.last().unwrap().contains("builders"), "{slines:#?}");
+
+    // unknown_function: no line and no word about it.
+    let mut missing = fixture();
+    missing.objects.retain(|(t, _), _| t != "unit");
+    missing.cwd = Some("/w/one".into());
+    missing.fns.insert("sql_front_door".into(), json!([]));
+    let mlines = brief_of(&mut missing, &Call::Open(None));
+    assert!(
+        !mlines.iter().any(|l| l.starts_with("builders,")),
+        "{mlines:#?}"
+    );
+    assert!(!mlines.last().unwrap().contains("builders"), "{mlines:#?}");
+
+    // Any other refusal: no line, no failure, and one entry in `left out`.
+    let mut refu = fixture();
+    refu.objects.retain(|(t, _), _| t != "unit");
+    refu.cwd = Some("/w/one".into());
+    refu.fns.insert("sql_front_door".into(), json!([]));
+    refu.fn_refusals.insert(
+        "sql_builder_outcomes".into(),
+        json!({"code": "not_granted"}),
+    );
+    let rlines = brief_of(&mut refu, &Call::Open(None));
+    assert!(
+        !rlines.iter().any(|l| l.starts_with("builders,")),
+        "{rlines:#?}"
+    );
+    assert!(
+        rlines.last().unwrap().contains("builders: not_granted"),
+        "{rlines:#?}"
+    );
+
+    // Under the 2,048-byte limit, the builders line is counted and dropped before section rows.
+    let mut tight = fixture();
+    tight.objects.retain(|(t, _), _| t != "unit");
+    tight.cwd = Some("/w/one".into());
+    let mut heavy = Vec::new();
+    for i in 0..12 {
+        heavy.push(front_row(
+            "intent",
+            &format!("intent-{i}"),
+            &"x".repeat(90),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..12 {
+        heavy.push(front_row(
+            "owner",
+            &format!("owner-{i}"),
+            &"y".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    tight.fns.insert("sql_front_door".into(), json!(heavy));
+    let t_without = brief_of(&mut tight, &Call::Open(None));
+    tight.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let t_with = brief_of(&mut tight, &Call::Open(None));
+    assert!(bytes_of(&t_with) <= 2048, "{}", bytes_of(&t_with));
+    assert!(
+        !t_with.iter().any(|l| l.starts_with("builders,")),
+        "builders line should be dropped first: {t_with:#?}"
+    );
+    assert_eq!(t_with, t_without);
 }
