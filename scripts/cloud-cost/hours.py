@@ -91,7 +91,7 @@ def spans(vm_name, state_dir, allow_fail=False):
     try:
         query.atomic_write_json(cache, out)
     except OSError as exc:  # the cache only saves a call
-        print(f"cloud hours: cache not written: {exc}", file=sys.stderr)
+        query.say(f"cloud hours: cache not written: {exc}", file=sys.stderr)
     return out
 
 
@@ -128,13 +128,13 @@ def main(argv=None):
     m = seconds(sp, month_start(now), now, now=now) / 3600
     if args.guard:
         if d >= vm["day_hours"]:
-            print(f"cloud limit: {d:.1f} of {vm['day_hours']} hours of today are used", file=sys.stderr)
+            query.say(f"cloud limit: {d:.1f} of {vm['day_hours']} hours of today are used", file=sys.stderr)
             return 75
         if m >= vm["month_hours"]:
-            print(f"cloud limit: {m:.1f} of {vm['month_hours']} hours of this month are used", file=sys.stderr)
+            query.say(f"cloud limit: {m:.1f} of {vm['month_hours']} hours of this month are used", file=sys.stderr)
             return 75
     else:
-        print(json.dumps({"day_hours": round(d, 2), "month_hours": round(m, 2), "spans": len(sp), "running": bool(sp and sp[-1][1] is None)}))
+        query.say(json.dumps({"day_hours": round(d, 2), "month_hours": round(m, 2), "spans": len(sp), "running": bool(sp and sp[-1][1] is None)}))
     return 0
 
 

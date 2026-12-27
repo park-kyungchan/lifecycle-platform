@@ -756,6 +756,50 @@ else:
             out = json.loads(r.stdout.splitlines()[0])
             self.assertLess(out["not_billed_yet"], 500)
 
+    def test_m1_devfull_stdout_stderr_and_gate_close_direct(self) -> None:
+        # Three cases from devfull.py: stdout/stderr on /dev/full must not block VM stop or hold set.
+        for name, target, broken in (
+            ("pipe_broken", None, True),
+            ("devfull_broken", "/dev/full", True),
+            ("devfull_fine", "/dev/full", False),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                env, state_dir, call_log, _ = self._make_env(Path(tmp), trial_used=396000.0)  # 99%
+                if broken:
+                    for n in ("watch.lock", "watch.log", "events.json", "gate.lock", "watch-state.json"):
+                        (state_dir / n).mkdir()
+                if target:
+                    with open(target, "a") as out_fh:
+                        r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, stdout=out_fh, stderr=out_fh, timeout=20)
+                else:
+                    r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                calls = self._read_calls(call_log)
+                self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), (name, r.returncode))
+                self.assertTrue(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in calls), (name, r.returncode))
+                if broken:
+                    self.assertNotEqual(r.returncode, 0, name)
+                    self.assertNotEqual(r.returncode, 120, name)
+                else:
+                    self.assertEqual(r.returncode, 0, name)
+
+        # gate.py close run directly with stdout/stderr on /dev/full.
+        gate_py = CC_DIR / "gate.py"
+        for lock_broken in (True, False):
+            with self.subTest(gate_lock_broken=lock_broken), tempfile.TemporaryDirectory() as tmp:
+                env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=396000.0)
+                if lock_broken:
+                    (state_dir / "gate.lock").mkdir()
+                with open("/dev/full", "a") as out_fh:
+                    r = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "close"], env=env, stdout=out_fh, stderr=out_fh, timeout=20)
+                store = json.loads((Path(tmp) / "store_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(store["holds"]), 1, (lock_broken, r.returncode))
+                self.assertEqual(store["floors"]["gcp-free-trial"], 1_000_000_000, (lock_broken, r.returncode))
+                if lock_broken:
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertNotEqual(r.returncode, 120)
+                else:
+                    self.assertEqual(r.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

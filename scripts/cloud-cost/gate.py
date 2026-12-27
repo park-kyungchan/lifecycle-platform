@@ -106,7 +106,7 @@ def main(argv=None):
             if lock_fh is not None:
                 lock_fh.close()
                 lock_fh = None
-            print(f"gate: lock unavailable: {exc}", file=sys.stderr)
+            query.say(f"gate: lock unavailable: {exc}", file=sys.stderr)
     try:
         if cmd == "close":
             if not hold():
@@ -122,7 +122,7 @@ def main(argv=None):
                 )
             floors(SHUT, pools)
             ok = closed(pools)
-            print("closed" if ok else "half closed")
+            query.say("closed" if ok else "half closed")
             return 0 if (ok and lock_ok) else 1
         elif cmd == "open":
             holds = active_holds()
@@ -148,12 +148,12 @@ def main(argv=None):
                 os.replace(tmp, opened)
             except OSError as exc:
                 lock_ok = False
-                print(f"gate: opened marker not written: {exc}", file=sys.stderr)
+                query.say(f"gate: opened marker not written: {exc}", file=sys.stderr)
             ok = is_open(pools)
-            print("open" if ok else "half closed")
+            query.say("open" if ok else "half closed")
             return 0 if (ok and lock_ok) else 1
         else:
-            print("closed" if closed(pools) else "open" if is_open(pools) else "half closed")
+            query.say("closed" if closed(pools) else "open" if is_open(pools) else "half closed")
             return 0
     finally:
         if lock_fh is not None:

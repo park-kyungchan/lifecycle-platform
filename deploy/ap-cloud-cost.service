@@ -9,7 +9,9 @@ Type=oneshot
 StateDirectory=agent-platform/cloud-cost
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/agent-platform/cloud-cost
-ExecStart=/bin/bash -c 'timeout -k 10 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/watch.py >> watch-run.txt 2>&1; a=$$?; /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/caps.py >> caps-run.txt 2>&1; b=$$?; exit $$((a | b))'
+StandardOutput=journal
+StandardError=journal
+ExecStart=/bin/bash -c 'timeout -k 10 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/watch.py; a=$$?; /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/caps.py; b=$$?; exit $$((a | b))'
 Nice=10
 TimeoutStartSec=1200
 Environment=TZ=UTC

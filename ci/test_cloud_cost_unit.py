@@ -64,8 +64,7 @@ class CloudCostUnitTest(unittest.TestCase):
                 r = subprocess.run(["bash", "-c", script], cwd=d, capture_output=True, text=True)
                 self.assertEqual(r.returncode == 0, (rc_w, rc_c) == (0, 0), (rc_w, rc_c, r.returncode))
                 self.assertEqual((d / "order").read_text(), "wc")
-                self.assertEqual((d / "watch-run.txt").read_text(), "watch\n")
-                self.assertEqual((d / "caps-run.txt").read_text(), "caps\n")
+                self.assertEqual(r.stdout, "watch\ncaps\n")
 
     def test_unit_settings(self) -> None:
         svc_text = SVC.read_text(encoding="utf-8")
@@ -75,6 +74,10 @@ class CloudCostUnitTest(unittest.TestCase):
         self.assertIn("StateDirectory=agent-platform/cloud-cost", svc)
         self.assertIn("StateDirectoryMode=0700", svc)
         self.assertIn("ReadWritePaths=/var/lib/agent-platform/cloud-cost", svc)
+        self.assertIn("StandardOutput=journal", svc)
+        self.assertIn("StandardError=journal", svc)
+        self.assertNotIn("watch-run.txt", svc_text)
+        self.assertNotIn("caps-run.txt", svc_text)
         self.assertEqual([l for l in svc if l.startswith("Environment=ONT_ROLE=")], ["Environment=ONT_ROLE=watch"])
         self.assertFalse(any(l.startswith("Slice=") for l in svc), "Slice=agents.slice must be removed")
         self.assertFalse(any(l.startswith("CPUQuota=") for l in svc), "CPUQuota= must be removed")
@@ -108,7 +111,7 @@ class CloudCostUnitTest(unittest.TestCase):
                 f"-k 10 900 /usr/bin/python3 -I -B {installed / 'watch.py'}\n",
             )
             self.assertEqual((d / "order").read_text(), "c")
-            self.assertEqual((d / "caps-run.txt").read_text(), "caps\n")
+            self.assertEqual(r.stdout, "caps\n")
             self.assertEqual(r.returncode, 124)
 
     def test_no_project_ids_or_amounts_in_scripts_or_deploy(self) -> None:

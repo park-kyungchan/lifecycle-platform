@@ -42,7 +42,7 @@ def read_vertex_unbilled(cfg, through, now):
             micros, unread, unpriced = ledger.open_micros(lf, through - 86400, now)
         return micros / 1e6 * float(cfg["krw_per_usd"]), unread, unpriced
     except OSError as exc:
-        print(f"vertex ledger unreadable: {exc}", file=sys.stderr)
+        query.say(f"vertex ledger unreadable: {exc}", file=sys.stderr)
         return 0.0, -1, 0
 
 
@@ -58,9 +58,9 @@ def vm_stop(vm):
         r = vm_cmd(vm, "stop", "--quiet", timeout=180)
         if r.returncode != 0:
             msg = (r.stderr or r.stdout).strip().replace("\n", " ")[:240]
-            print(f"vm stop failed (exit {r.returncode}): {msg}")
+            query.say(f"vm stop failed (exit {r.returncode}): {msg}")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"vm stop error: {exc}")
+        query.say(f"vm stop error: {exc}")
 
 
 def vm_status(vm):
@@ -68,7 +68,7 @@ def vm_status(vm):
         r = vm_cmd(vm, "describe", "--format=value(status)", timeout=60)
         return r.stdout.strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"vm describe error: {exc}")
+        query.say(f"vm describe error: {exc}")
         return ""
 
 
@@ -83,13 +83,13 @@ def gate_close(cfg_path, state_dir):
             [sys.executable, "-I", "-B", gate_py, "close"],
             capture_output=True, text=True, timeout=timeout, env=env,
         )
-        print(r.stdout + r.stderr, end="")
+        query.say(r.stdout + r.stderr, end="")
         return r.returncode == 0
     except subprocess.TimeoutExpired:
-        print(f"gate: close timed out after {timeout}s")
+        query.say(f"gate: close timed out after {timeout}s")
         return False
     except OSError as exc:
-        print(f"gate: close error: {exc}")
+        query.say(f"gate: close error: {exc}")
         return False
 
 
@@ -114,9 +114,9 @@ def open_disk_finding(disk_day, disk_krw_per_day, used_pct, expires_iso):
     try:
         r = subprocess.run(["ont", "action", "apply"], input=json.dumps(body), capture_output=True, text=True, timeout=60, env=env)
         if r.returncode != 0 and "revision_conflict" not in (r.stdout + r.stderr):
-            print(f"disk finding refused: {(r.stdout or r.stderr)[:300]}")
+            query.say(f"disk finding refused: {(r.stdout or r.stderr)[:300]}")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"disk finding error: {exc}")
+        query.say(f"disk finding error: {exc}")
 
 
 def cfg_fixed_daily(cfg):
@@ -289,7 +289,7 @@ def main(argv=None):
             if lock_fh is not None:
                 lock_fh.close()
                 lock_fh = None
-            print(f"watch: lock unavailable: {exc}", file=sys.stderr)
+            query.say(f"watch: lock unavailable: {exc}", file=sys.stderr)
     try:
         return _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=lock_ok)
     finally:
@@ -304,7 +304,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
     except Exception as exc:
         res = compute_projected(cfg, state, state_dir, now, exc)
         if res is None:
-            print(f"watch: billing read failed and no last_good state exists: {str(exc)[:240]}", file=sys.stderr)
+            query.say(f"watch: billing read failed and no last_good state exists: {str(exc)[:240]}", file=sys.stderr)
             return 1
     used = res["used"]
     net = res["net"]
@@ -348,7 +348,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
     if res["projected"]:
         out["projected"] = True
         out["billing_error"] = res["billing_error"]
-    print(json.dumps(out))
+    query.say(json.dumps(out))
     if args.dry:
         return 1 if res["projected"] or res["unread"] < 0 else 0
 
@@ -362,7 +362,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
             query.atomic_write_json(state_file, state)
     except OSError as exc:
         wrote = False
-        print(f"watch: state not written: {exc}", file=sys.stderr)
+        query.say(f"watch: state not written: {exc}", file=sys.stderr)
     if steps:
         if {"100", "card"} & set(steps):
             # Stop the VM FIRST so a hanging store/gate never leaves compute running.
@@ -373,7 +373,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
             if status != "TERMINATED":
                 vm_stop(cfg["vm"])
                 status = vm_status(cfg["vm"])
-            print("vm", status or "not read")
+            query.say("vm", status or "not read")
             ok = gate_ok and (status == "TERMINATED")
         else:
             ok = gate_close(cfg_p, state_dir)
@@ -400,7 +400,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
             query.atomic_write_json(state_file, state)
         except OSError as exc:
             wrote = False
-            print(f"watch: state not written: {exc}", file=sys.stderr)
+            query.say(f"watch: state not written: {exc}", file=sys.stderr)
     return (0 if (ok and wrote) else 1) if not res["projected"] else 1
 
 

@@ -49,6 +49,28 @@ def load_config(path=None):
     return cfg
 
 
+def say(*args, file=None, end="\n"):
+    """Write a message directly to the underlying fd, swallowing OSError so a full disk never aborts a run or exits 120."""
+    stream = sys.stdout if file is None else file
+    text = " ".join(str(a) for a in args) + end
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            stream.write(text)
+            stream.flush()
+        except OSError:
+            pass
+        return
+    try:
+        view = memoryview(text.encode("utf-8", errors="replace"))
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+    except OSError:
+        pass
+
+
 def atomic_write_json(path, data):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -76,4 +98,4 @@ def run(sql):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(sys.argv[1]), ensure_ascii=False, default=str))
+    say(json.dumps(run(sys.argv[1]), ensure_ascii=False, default=str))
