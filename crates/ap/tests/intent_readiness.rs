@@ -41,6 +41,8 @@ struct Fake {
     action_log: Vec<(String, String, String)>,
     last_validate_body: Option<Value>,
     ungranted_agents: Vec<String>,
+    calls: Vec<(Vec<String>, Value)>,
+    read_override: Option<(bool, Vec<u8>)>,
 }
 
 impl Fake {
@@ -53,6 +55,8 @@ impl Fake {
             action_log: vec![],
             last_validate_body: None,
             ungranted_agents: vec!["ungranted-bot".into()],
+            calls: vec![],
+            read_override: None,
         };
         f.put(
             "q-old",
@@ -221,10 +225,111 @@ impl Fake {
             }
         }
     }
+    fn fields(o: &Value) -> Value {
+        o.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| *k != "object_type")
+            .map(|(k, v)| {
+                let wrapped = if v.is_object() && v.get("kind").and_then(Value::as_str).is_some() {
+                    v.clone()
+                } else {
+                    json!({"kind": "value", "value": v})
+                };
+                (k.clone(), wrapped)
+            })
+            .collect()
+    }
+    fn search_with(&self, body: &Value, r11: bool) -> Answer {
+        let otype = body["object_type"].as_str().unwrap_or("");
+        let all = body["where"]["all"].as_array().cloned().unwrap_or_default();
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap();
+        let props = &schema["object_types"][otype]["properties"];
+        let mut qualified = true;
+        let mut rows = vec![];
+        for (k, o) in &self.objects {
+            if o["object_type"] != otype {
+                continue;
+            }
+            let mut verdict = 2u8;
+            for cond in &all {
+                if let Some(eq) = cond["eq"].as_array() {
+                    let field = eq[0].as_str().unwrap_or("");
+                    let raw = o.as_object().and_then(|m| m.get(field));
+                    let v = if raw.is_some_and(|x| {
+                        x.is_object()
+                            && x.get("kind")
+                                .and_then(Value::as_str)
+                                .is_some_and(|kind| kind != "value")
+                    }) {
+                        1
+                    } else if raw.is_none() {
+                        if props[field]["required"] == true {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if raw.unwrap() == &eq[1] {
+                        2
+                    } else {
+                        0
+                    };
+                    if v == 0 {
+                        verdict = 0;
+                        break;
+                    }
+                    if v == 1 {
+                        verdict = 1;
+                    }
+                }
+            }
+            if r11 && verdict == 1 {
+                qualified = false;
+            }
+            if verdict == 2 {
+                let mut fields = Self::fields(o);
+                if let Some(sel) = body.get("select").and_then(Value::as_array)
+                    && let Some(map) = fields.as_object_mut()
+                {
+                    let keep: Vec<&str> = sel.iter().filter_map(Value::as_str).collect();
+                    map.retain(|k, _| keep.contains(&k.as_str()));
+                }
+                rows.push(json!({"id": oid(otype, k), "head": {"fields": fields}}));
+            }
+        }
+        ok(json!({"basis":{"qualified":qualified},"objects":rows,"continuation":null}))
+    }
+    fn read_list(&self, body: &Value) -> Answer {
+        if let Some((success, bytes)) = &self.read_override {
+            return Ok(Reply {
+                success: *success,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        assert_eq!(body["domain"], "work");
+        let reads = body["reads"].as_array().unwrap();
+        let answers: Vec<Value> = reads
+            .iter()
+            .map(|item| {
+                let ans = match item["op"].as_str().unwrap() {
+                    "search" => self.search_with(&item["request"], true),
+                    other => panic!("unexpected ont read item: {other}"),
+                }
+                .unwrap();
+                let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                json!({"exit": if ans.success { 0 } else { 2 }, "answer": parsed})
+            })
+            .collect();
+        reply(true, json!({"status": "ok", "answers": answers}))
+    }
 }
 
 impl System for Fake {
     fn call(&mut self, _program: &str, args: &[String], body: &Value, _ms: u64) -> Answer {
+        self.calls.push((args.to_vec(), body.clone()));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match refs.as_slice() {
             ["get", ..] => {
@@ -232,13 +337,7 @@ impl System for Fake {
                 match self.objects.get(key) {
                     Some(o) => {
                         let rev = format!("r#{}", self.revisions.get(key).copied().unwrap_or(1));
-                        let fields: Value = o
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .filter(|(k, _)| *k != "object_type")
-                            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
-                            .collect();
+                        let fields = Self::fields(o);
                         ok(json!({
                             "objects": [{
                                 "id": oid(o["object_type"].as_str().unwrap(), key),
@@ -254,36 +353,8 @@ impl System for Fake {
                 true,
                 json!({"status":"ok","truncated":false,"rows":0,"markdown":"| Key |\n| --- |\n"}),
             ),
-            ["search", ..] => {
-                let otype = body["object_type"].as_str().unwrap_or("");
-                let all = body["where"]["all"].as_array().cloned().unwrap_or_default();
-                let mut rows = vec![];
-                for (k, o) in &self.objects {
-                    if o["object_type"] != otype {
-                        continue;
-                    }
-                    let mut keep = true;
-                    for cond in &all {
-                        if let Some(eq) = cond["eq"].as_array() {
-                            let field = eq[0].as_str().unwrap_or("");
-                            if o[field] != eq[1] {
-                                keep = false;
-                            }
-                        }
-                    }
-                    if keep {
-                        let fields: Value = o
-                            .as_object()
-                            .unwrap()
-                            .iter()
-                            .filter(|(k, _)| *k != "object_type")
-                            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
-                            .collect();
-                        rows.push(json!({"id": oid(otype, k), "head": {"fields": fields}}));
-                    }
-                }
-                ok(json!({"basis":{"qualified":true},"objects":rows,"continuation":null}))
-            }
+            ["search", ..] => self.search_with(body, false),
+            ["read", ..] => self.read_list(body),
             ["log", ..] => ok(json!({"rows":[],"continuation":null})),
             ["action", "validate", ..] => self.handle_validate(body),
             ["action", "apply", ..] => self.handle_apply(body),
@@ -740,4 +811,43 @@ fn r32_readiness_blocks_a_confirmation_on_the_first_use_alone() {
     );
     f.add_criterion("c2", "demo", "open");
     assert_parity(f, ask, confirm, true, &[]);
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r27_readiness_close_read_list_matches_old_way_in_one_call() {
+    let setup = || {
+        let mut f = Fake::new();
+        f.add_intent("demo", json!({"status": "confirmed"}));
+        f.add_criterion("c1", "demo", "pass");
+        f.add_criterion("c2", "demo", "waived");
+        f.put(
+            "q-sub",
+            json!({"object_type":"request","kind":"order","said_at":"2026-11-17T12:06:00Z","status":"current","route":"subject","subject":oid("intent","demo"),"topic":"t","words_verified":true}),
+        );
+        f.put(
+            "q-aside",
+            json!({"object_type":"request","kind":"order","said_at":"2026-11-17T12:07:00Z","status":"set_aside","route":"intent","intent":oid("intent","demo"),"topic":"t","words_verified":true}),
+        );
+        f.put(
+            "q-miss",
+            json!({"object_type":"request","kind":"order","said_at":"2026-11-17T12:08:00Z","status":"set_aside","route":"intent","intent":{"kind":"missing"},"topic":"t","words_verified":true}),
+        );
+        f
+    };
+    let ask = json!({"op":"readiness","intent":"demo","for":"close","agent":"agy","session":"lead-s1","reason":"done"});
+    let mut old_f = setup();
+    old_f.read_override = Some((
+        false,
+        serde_json::to_vec(&json!({"status": "refused", "code": "invalid_argument"})).unwrap(),
+    ));
+    let old_v = execute(&mut old_f, None, &ask).unwrap();
+    let mut new_f = setup();
+    let new_v = execute(&mut new_f, None, &ask).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
+    );
+    assert_eq!(new_f.calls.iter().filter(|c| c.0[0] == "read").count(), 1);
+    assert_eq!(new_f.calls.iter().filter(|c| c.0[0] == "search").count(), 0);
 }

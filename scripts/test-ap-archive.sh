@@ -278,9 +278,8 @@ for args in "" "frobnicate" "restore x --key-file $key" "restore x --into $t/i -
   "prune --owner-word k --client c --agent a --session s" "prune x --owner-word k --client c --agent a --session s --into d" \
   "prune x --owner-word --client c --agent a --session s" "close x --owner-word k --client c --agent a --session s" \
   "close x --client c --agent a" "close x y --client c --agent a --session s" "close --client c --agent a --session s" \
-  "plan" "plan session-records extra" "plan session-records --x y" "plan-rebuildable extra" "plan-rebuildable --x y" "upload" \
-  "prune-rebuildable" "prune-rebuildable x --owner-word k --client c --agent a" "prune-rebuildable x --owner-word k --client c --agent a --session s --into d" \
-  "prune-rebuildable --owner-word k --client c --agent a --session s" \
+  "plan" "plan session-records extra" "plan session-records --x y" "plan-rebuildable" "upload" \
+  "prune-rebuildable" "prune-rebuildable x --owner-word k --client c --agent a --session s" \
   "upload --verify" "upload session-records --verify x" "upload --verify a --verify b" "check-restore x" \
   "check-restore x --key-file" "check-restore x --key-file $key --key-file $key" "check-restore x y --key-file $key" \
   "check-restore x --other v --key-file $key" "check-restore --key-file=$key x" \
@@ -526,7 +525,8 @@ pr() { run prune "$rid" --owner-word "$1" --client lead-cli --agent lead-agent -
 snap() { (cd "$1" && find . -exec stat -c '%n %F %s %Y' {} + | sort; find . -type f -exec sha256sum {} + | sort); }
 states_of() { python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]))' "$state/log.jsonl" "$1"; }
 counts() { js "$1" '" ".join(str(r[k]) for k in ("deleted", "kept_changed", "kept_open", "kept_with_session", "already_absent", "bytes_freed"))'; }
-two_files() { mk "$P/s1.jsonl" '{"s":1}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2}' "$old"; }
+plain_cwd=$t/plain-cwd; mkdir -p "$plain_cwd"
+two_files() { mk "$P/s1.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2,"cwd":"'"$plain_cwd"'"}' "$old"; }
 
 # spec: specs/ap/archive.md#R25
 test_prune_refuses_a_record_that_is_not_restorable() {
@@ -585,11 +585,11 @@ test_prune_refuses_a_word_the_store_would_refuse() {
 # spec: specs/ap/archive.md#R37
 test_prune_keeps_a_changed_file_and_an_open_file() {
   mkone() {
-    mk "$P/sa.jsonl" '{"s":"a"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
-    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
-    mk "$P/sb.jsonl" '{"s":"b"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
-    mk "$P/sc.jsonl" '{"s":"c"}' "$old"
-    mk "$P/sd.jsonl" '{"s":"d"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
+    mk "$P/sa.jsonl" '{"s":"a","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
+    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
+    mk "$P/sb.jsonl" '{"s":"b","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
+    mk "$P/sc.jsonl" '{"s":"c","cwd":"'"$plain_cwd"'"}' "$old"
+    mk "$P/sd.jsonl" '{"s":"d","cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
   }
   record mixed mkone
   word w-mixed granted deletion "ap-archive:session-records:$rid"
@@ -630,7 +630,7 @@ test_prune_keeps_a_changed_file_and_an_open_file() {
 
 # spec: specs/ap/archive.md#R26
 test_prune_keeps_a_session_whole_when_one_file_changed() {
-  mkwhole() { mk "$P/w.jsonl" '{"w":1}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
+  mkwhole() { mk "$P/w.jsonl" '{"w":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
   record whole mkwhole
   word w-whole granted deletion "ap-archive:session-records:$rid"
   printf 'more\n' >> "$P/w/b.txt"; touch -d "@$old" "$P/w/b.txt"   # the same mtime, another size
@@ -642,7 +642,7 @@ test_prune_keeps_a_session_whole_when_one_file_changed() {
 
 # spec: specs/ap/archive.md#R26
 test_a_session_changed_during_its_deletes_stops_and_counts() {
-  mkduring() { mk "$P/s.jsonl" '{"s":1}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
+  mkduring() { mk "$P/s.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
   record during mkduring
   word w-during granted deletion "ap-archive:session-records:$rid"
   # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
@@ -1062,9 +1062,10 @@ json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_
   word w-td-re granted deletion "ap-archive:task-dirs:$re_id"
   reset
   AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run prune "$re_id" --owner-word w-td-re --client lead-cli --agent lead-agent --session sess-re
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" -gt 0 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 2 ] \
+    && [ "$(js "$(out)" 'r["kept_protected"]')" -gt 0 ] \
     && [ -f "$work_re/recheck-intent/a.txt" ] && [ -f "$work_re/recheck-cwd/a.txt" ] && [ -f "$work_re/recheck-git/wt/a.txt" ]; } \
-    && ok "task-dirs prune: re-checks open intent, /proc cwd and dirty git worktree; preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: re-checks open intent, /proc cwd (kept_with_session=2) and repo rule G (kept_protected>0); preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
   cp "$t/store.saved" "$t/store.json"
   # P2 regression: another class's uploading record is NOT abandoned when upload task-dirs runs
   python3 -I -c '
@@ -1075,14 +1076,14 @@ open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/lo
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
-    && [ "$(js "$(out)" 'r["deleted"]')" = 30 ] \
-    && [ ! -e "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
-    && [ -z "$(find "$work/eligible-git" "$work/eligible-old" -type f)" ] \
+    && [ "$(js "$(out)" 'r["deleted"]')" = 1 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 29 ] \
+    && [ -f "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
+    && [ -z "$(find "$work/eligible-old" -type f)" ] \
     && [ -d "$work/edu-lessons" ] && [ -d "$work/recent-dir" ] && [ -d "$work/open-intent-dir" ] \
     && [ -d "$work/held-unit-dir" ] && [ -d "$work/effect-protected" ] && [ -L "$work/symlink-dir" ] \
     && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
     && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
-    && ok "task-dirs prune: all 30 manifest files removed, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: eligible-old removed (1 file), eligible-git kept whole by rule G (29 kept_protected), eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state AP_ARCHIVE_NOW=2026-12-11T14:25:00Z run upload task-dirs
   local other_state
@@ -1218,9 +1219,9 @@ WRAP
   { [ "$rc" -eq 0 ] && [ "$(js "$pg_out" 'r["state"]')" = closed ] \
     && [ "$(js "$pg_out" 'r["deleted"]')" = 0 ] \
     && [ "$(js "$pg_out" 'r["already_absent"]')" = 2 ] \
-    && [ "$(js "$pg_out" 'r["kept_with_session"]')" = "$want_kept" ] \
+    && [ "$(js "$pg_out" 'r["kept_protected"]')" = "$want_kept" ] \
     && [ -f "$work_pg/partial-git/wt/b.txt" ] && [ -d "$work_pg/partial-git/wt/.git" ]; } \
-    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_with_session; closed" \
+    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_protected; closed" \
     || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
   # P2 regression (r3): rmdir of an empty dir-a (0 files deleted) still counts as an effect, so dir-b guard failure exits 3
   local work_rm=$t/work-mid-rmdir td_state_rm=$t/state-td-rm proc_rm=$t/proc-td-rm
@@ -1269,310 +1270,30 @@ test_a_session_changed_during_its_deletes_stops_and_counts
 test_close_applies_the_use_once_after_a_cut_prune
 test_restore_refuses_an_unsafe_member_and_compares_sha256
 test_no_gpg_agent_outlives_the_verb
-# spec: specs/ap/archive.md#R41
 # spec: specs/ap/archive.md#R3
 # spec: specs/ap/archive.md#R4
 # spec: specs/ap/archive.md#R32
-test_rebuildable_plan_and_prune() {
-  local old4=$(( $(ep 2026-12-11T14:00:00Z) - 4 * 86400 ))
-  local new1=$(( $(ep 2026-12-11T14:00:00Z) - 1 * 86400 ))
-  local work_rb=$t/work-rb rb_state=$t/state-rb proc_rb=$t/proc-rb block=$t/build.lock
-  mkdir -p "$work_rb" "$proc_rb" "$t/git-remotes-rb"; seed_held "$rb_state"
-  cp "$t/store.json" "$t/store.rb-saved"
-
-  # 1. Empty work_root returns count=0 and writes no record/manifest.
-  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+test_legacy_rebuildable_log_line_and_hook() {
+  local rb_state=$t/state-rb-legacy
+  mkdir -m 0700 -p "$rb_state"
+  seed_held "$rb_state"
+  printf '{"id":"rebuildable-older-3d-20261201T000000Z-deadbeef","class":"rebuildable","cutoff":"2026-11-28T00:00:00Z","work_root":"%s","dirs":[],"count":0,"files":0,"bytes":0,"links_skipped":0,"unresolved_holds":[],"sha256":"%s","state":"planned"}\n' \
+    "$t/work-rb" "$(printf '0%.0s' {1..64})" > "$rb_state/log.jsonl"
   reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:00:00Z run plan-rebuildable
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["count"]')" = 0 ] && [ "$(js "$(out)" 'r["files"]')" = 0 ] \
-    && [ ! -e "$rb_state/log.jsonl" ]; } \
-    && ok "rebuildable plan: empty work_root returns count=0 and writes no record" \
-    || bad "rebuildable empty plan rc=$rc $(out) $(cat "$t/err")"
-
-  # 2. Build fixture tree covering every R41 inclusion and exclusion.
-  # Eligible: outside-git target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
-  mk "$work_rb/ws-outside/wt/app/target/debug/bin.o" 'obj' "$old4"
-  mk "$work_rb/ws-outside/wt/app/target/sub/node_modules/pkg/index.js" 'js' "$old4"
-  ln -s /etc/hostname "$work_rb/ws-outside/wt/app/target/ext-link"
-  mk "$work_rb/ws-outside/web/node_modules/a/index.js" 'nm' "$old4"
-  mk "$work_rb/ws-outside/py/.venv/lib/mod.py" 'py' "$old4"
-  find "$work_rb/ws-outside" -exec touch -h -d "@$old4" {} +
-
-  # Eligible: git-ignored target/ with zero tracked files
-  mkdir -p "$work_rb/ws-git-ok/wt/repo"
-  git init -q -b main "$work_rb/ws-git-ok/wt/repo"
-  git -C "$work_rb/ws-git-ok/wt/repo" config user.email t@example.com
-  git -C "$work_rb/ws-git-ok/wt/repo" config user.name t
-  mk "$work_rb/ws-git-ok/wt/repo/.gitignore" 'target/' "$old4"
-  mk "$work_rb/ws-git-ok/wt/repo/src/main.rs" 'fn main(){}' "$old4"
-  git -C "$work_rb/ws-git-ok/wt/repo" add .gitignore src/main.rs
-  git -C "$work_rb/ws-git-ok/wt/repo" commit -q -m init
-  mk "$work_rb/ws-git-ok/wt/repo/target/debug/app" 'bin' "$old4"
-  find "$work_rb/ws-git-ok" -exec touch -h -d "@$old4" {} +
-
-  # Excluded: non-ignored target/ inside git repo
-  mkdir -p "$work_rb/ws-git-noign/wt/repo"
-  git init -q -b main "$work_rb/ws-git-noign/wt/repo"
-  git -C "$work_rb/ws-git-noign/wt/repo" config user.email t@example.com
-  git -C "$work_rb/ws-git-noign/wt/repo" config user.name t
-  mk "$work_rb/ws-git-noign/wt/repo/src/main.rs" 'fn main(){}' "$old4"
-  git -C "$work_rb/ws-git-noign/wt/repo" add src/main.rs
-  git -C "$work_rb/ws-git-noign/wt/repo" commit -q -m init
-  mk "$work_rb/ws-git-noign/wt/repo/target/debug/app" 'bin' "$old4"
-  find "$work_rb/ws-git-noign" -exec touch -h -d "@$old4" {} +
-
-  # Excluded: git-ignored target/ that still holds a tracked file
-  mkdir -p "$work_rb/ws-git-tracked/wt/repo"
-  git init -q -b main "$work_rb/ws-git-tracked/wt/repo"
-  git -C "$work_rb/ws-git-tracked/wt/repo" config user.email t@example.com
-  git -C "$work_rb/ws-git-tracked/wt/repo" config user.name t
-  mk "$work_rb/ws-git-tracked/wt/repo/.gitignore" 'target/' "$old4"
-  mk "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" 'tracked' "$old4"
-  git -C "$work_rb/ws-git-tracked/wt/repo" add -f target/kept.txt
-  git -C "$work_rb/ws-git-tracked/wt/repo" add .gitignore
-  git -C "$work_rb/ws-git-tracked/wt/repo" commit -q -m init
-  find "$work_rb/ws-git-tracked" -exec touch -h -d "@$old4" {} +
-
-  # Excluded: target/ containing .git itself, nested .git (e.g. .venv/src/pkg/.git), and orphaned worktree (.git file -> missing gitdir)
-  mkdir -p "$work_rb/ws-git-inside/target/.git"
-  mk "$work_rb/ws-git-inside/target/a.txt" 'x' "$old4"
-  mkdir -p "$work_rb/ws-nested-git/py/.venv/src/pkg/.git"
-  mk "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" 'nested' "$old4"
-  mkdir -p "$work_rb/ws-orphan-wt/wt/repo/target/debug"
-  mk "$work_rb/ws-orphan-wt/wt/repo/.git" 'gitdir: /nonexistent/path/to/gitdir' "$old4"
-  mk "$work_rb/ws-orphan-wt/wt/repo/target/debug/app" 'orphan' "$old4"
-  find "$work_rb/ws-git-inside" "$work_rb/ws-nested-git" "$work_rb/ws-orphan-wt" -exec touch -h -d "@$old4" {} +
-
-  # Excluded: edu-lessons, recent (<=3d), symlink target dir, open intent, active hold (unit subject + effect text), cwd busy, open fd
-  mk "$work_rb/edu-lessons/wt/target/a.o" 'edu' "$old4"
-  mk "$work_rb/ws-recent/wt/target/old.o" 'old' "$old4"
-  mk "$work_rb/ws-recent/wt/target/new.o" 'new' "$new1"
-  mkdir -p "$work_rb/ws-symlink/wt" "$t/rb-ext-target"
-  mk "$t/rb-ext-target/ext.o" 'ext' "$old4"
-  ln -s "$t/rb-ext-target" "$work_rb/ws-symlink/wt/target"
-  mk "$work_rb/ws-open-intent/wt/target/a.o" 'oi' "$old4"
-  mk "$work_rb/ws-held-unit/wt/target/a.o" 'hu' "$old4"
-  mk "$work_rb/ws-effect/wt/target/a.o" 'ef' "$old4"
-  mk "$work_rb/ws-cwd/wt/target/a.o" 'cwd' "$old4"
-  mk "$work_rb/ws-open-fd/wt/target/a.o" 'fd' "$old4"
-  # Also ensure generic word "target" in hold effect text does NOT falsely exclude unrelated ws-outside
-  find "$work_rb/edu-lessons" "$work_rb/ws-open-intent" "$work_rb/ws-held-unit" "$work_rb/ws-effect" \
-    "$work_rb/ws-cwd" "$work_rb/ws-open-fd" -exec touch -h -d "@$old4" {} +
-
-  mkdir -p "$proc_rb/101" "$proc_rb/102/fd"
-  ln -s "$work_rb/ws-cwd/wt/target/sub" "$proc_rb/101/cwd"
-  ln -s "$work_rb/ws-open-fd/wt/target/a.o" "$proc_rb/102/fd/3"
-
-  python3 -I -c '
-import json, sys
-p, w = sys.argv[1], sys.argv[2]
-NS = {"instance": "vps://palantirkc", "account": "root"}
-v = lambda x: {"kind": "value", "value": x}
-ref = lambda ot, k: v({"object_type": ot, "namespace": NS, "native_key": k})
-json.dump({
-  "intent": [
-    {"id": {"object_type": "intent", "namespace": NS, "native_key": "i-open"},
-     "head": {"revision": "r1", "fields": {"status": v("confirmed"), "directory": v(w + "/ws-open-intent")}}},
-    {"id": {"object_type": "intent", "namespace": NS, "native_key": "i-held"},
-     "head": {"revision": "r1", "fields": {"status": v("met"), "directory": v(w + "/ws-held-unit")}}},
-  ],
-  "unit": [
-    {"id": {"object_type": "unit", "namespace": NS, "native_key": "u-held"},
-     "head": {"revision": "r1", "fields": {"intent": ref("intent", "i-held")}}},
-  ],
-  "hold": [
-    {"id": {"object_type": "hold", "namespace": NS, "native_key": "h-unit"},
-     "head": {"revision": "r1", "fields": {"status": v("active"), "subject": ref("unit", "u-held"), "effect": v("blocks target dir")}}},
-    {"id": {"object_type": "hold", "namespace": NS, "native_key": "h-eff"},
-     "head": {"revision": "r1", "fields": {"status": v("active"), "subject": ref("intent", "i-open"), "effect": v("protect ws-effect while checking target")}}},
-  ],
-}, open(p, "w"))' "$t/store.json" "$work_rb"
-
-  # Store unqualified and proc unreadable refused exit 2
+  AP_ARCHIVE_STATE=$rb_state run plan session-records
+  { [ "$rc" -eq 0 ] && [ ! -s "$t/err" ]; } \
+    && ok "legacy rebuildable log line: plan succeeds without fault" \
+    || bad "legacy rebuildable plan rc=$rc $(cat "$t/err")"
   reset
-  FAKE_UNQUALIFIED=1 AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:00:00Z run plan-rebuildable
-  { [ "$rc" -eq 2 ] && err_is store_unqualified; } \
-    && ok "rebuildable plan: unqualified store refused exit 2" || bad "rebuildable unqualified rc=$rc $(cat "$t/err")"
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$t/no-such-proc AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:00:00Z run plan-rebuildable
-  { [ "$rc" -eq 2 ] && err_is proc_unreadable; } \
-    && ok "rebuildable plan: unreadable /proc refused exit 2" || bad "rebuildable proc_unreadable rc=$rc $(cat "$t/err")"
-
-  # Real plan-rebuildable
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:00:00Z run plan-rebuildable
-  local rb_out rb_id
-  rb_out=$(out)
-  rb_id=$(js "$rb_out" 'r["id"]')
-  { [ "$rc" -eq 0 ] && [ "$(js "$rb_out" 'r["state"]')" = planned ] \
-    && [ "$(js "$rb_out" 'r["class"]')" = rebuildable ] \
-    && [ "$(js "$rb_out" 'r["count"]')" = 4 ] \
-    && [ "$(js "$rb_out" 'r["files"]')" = 5 ] \
-    && [ "$(js "$rb_out" 'r["links_skipped"]')" = 1 ] \
-    && [ "$(js "$rb_out" 'r["unresolved_holds"]')" = '[]' ]; } \
-    && ok "rebuildable plan: selects exactly 4 dirs (5 files, 1 symlink skipped), ignores generic 'target' in hold effect" \
-    || bad "rebuildable plan rc=$rc $rb_out $(cat "$t/err")"
-
-  # Upload/check-restore/restore refuse a rebuildable record id
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state run upload --verify "$rb_id"
+  AP_ARCHIVE_STATE=$rb_state run upload --verify rebuildable-older-3d-20261201T000000Z-deadbeef
   { [ "$rc" -eq 2 ] && err_is record_not_uploaded; } \
-    && ok "rebuildable: upload --verify refused exit 2" || bad "rebuildable verify rc=$rc $(cat "$t/err")"
+    && ok "legacy rebuildable log line: upload --verify refused cleanly exit 2" \
+    || bad "legacy rebuildable verify rc=$rc $(cat "$t/err")"
   reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state run prune "$rb_id" --owner-word w-none --client c --agent a --session s
+  AP_ARCHIVE_STATE=$rb_state run prune rebuildable-older-3d-20261201T000000Z-deadbeef --owner-word w --client c --agent a --session s
   { [ "$rc" -eq 2 ] && err_is record_not_restorable; } \
-    && ok "rebuildable: regular prune refused exit 2 record_not_restorable" || bad "rebuildable regular prune rc=$rc $(cat "$t/err")"
-
-  # Refusals before any effect: unknown_record, wrong word target, work_root_differs, build_busy, build_lock_unavailable
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    run prune-rebuildable no-such-id --owner-word w-none --client c --agent a --session s
-  { [ "$rc" -eq 2 ] && err_is unknown_record; } \
-    && ok "rebuildable prune: unknown_record refused exit 2" || bad "rb unknown_record rc=$rc $(cat "$t/err")"
-  word w-rb-bad granted deletion "ap-archive:task-dirs:$rb_id"
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rb_id" --owner-word w-rb-bad --client c --agent a --session s
-  { [ "$rc" -eq 2 ] && err_is word_other_target && [ -f "$work_rb/ws-outside/wt/app/target/debug/bin.o" ]; } \
-    && ok "rebuildable prune: wrong owner_word target refused exit 2, nothing deleted" || bad "rb wrong target rc=$rc $(cat "$t/err")"
-  word w-rb granted deletion "ap-archive:rebuildable:$rb_id"
-  reset
-  AP_ARCHIVE_WORK=$t/other-work AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rb_id" --owner-word w-rb --client c --agent a --session s
-  { [ "$rc" -eq 2 ] && err_is work_root_differs; } \
-    && ok "rebuildable prune: work_root_differs refused exit 2" || bad "rb work_root_differs rc=$rc $(cat "$t/err")"
-
-  # build_lock_unavailable (missing lock file must NOT be created per R38)
-  local missing_lock=$t/does-not-exist.lock
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$missing_lock \
-    run prune-rebuildable "$rb_id" --owner-word w-rb --client c --agent a --session s
-  { [ "$rc" -eq 2 ] && err_is build_lock_unavailable && [ ! -e "$missing_lock" ] \
-    && [ -f "$work_rb/ws-outside/wt/app/target/debug/bin.o" ]; } \
-    && ok "rebuildable prune: missing lock file refused exit 2 build_lock_unavailable and not created (R38)" \
-    || bad "rb missing lock rc=$rc exists=$(test -e "$missing_lock" && echo yes || echo no) $(cat "$t/err")"
-
-  # build_lock_unavailable (missing parent dir)
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$t/missing-dir/build.lock \
-    run prune-rebuildable "$rb_id" --owner-word w-rb --client c --agent a --session s
-  { [ "$rc" -eq 2 ] && err_is build_lock_unavailable && [ -f "$work_rb/ws-outside/wt/app/target/debug/bin.o" ]; } \
-    && ok "rebuildable prune: missing lock parent refused exit 2 build_lock_unavailable" || bad "rb lock_unavail rc=$rc $(cat "$t/err")"
-
-  # build_busy (another process holds flock on AP_BUILD_LOCK)
-  python3 -I -c '
-import fcntl, os, sys, time
-p, ready = sys.argv[1], sys.argv[2]
-fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-open(ready, "w").close()
-time.sleep(10)' "$block" "$t/lock-ready" &
-  local lock_pid=$!
-  while [ ! -e "$t/lock-ready" ]; do sleep 0.05; done
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rb_id" --owner-word w-rb --client c --agent a --session s
-  kill "$lock_pid" 2>/dev/null; wait "$lock_pid" 2>/dev/null || true
-  rm -f "$t/lock-ready"
-  { [ "$rc" -eq 2 ] && err_is build_busy && [ "$(word_status w-rb)" = granted ] \
-    && [ -f "$work_rb/ws-outside/wt/app/target/debug/bin.o" ]; } \
-    && ok "rebuildable prune: build_busy refused exit 2 when AP_BUILD_LOCK held, word stays granted" \
-    || bad "rb build_busy rc=$rc word=$(word_status w-rb) $(cat "$t/err")"
-
-  # Happy path prune-rebuildable
-  reset
-  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rb_id" --owner-word w-rb --client lead-cli --agent lead-agent --session sess-rb
-  rb_out=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$rb_out" 'r["state"]')" = closed ] \
-    && [ "$(js "$rb_out" 'r["deleted"]')" = 5 ] \
-    && [ "$(word_status w-rb)" = used ] \
-    && [ ! -e "$work_rb/ws-outside/wt/app/target/debug/bin.o" ] \
-    && [ ! -e "$work_rb/ws-outside/wt/app/target/sub/node_modules/pkg/index.js" ] \
-    && [ -L "$work_rb/ws-outside/wt/app/target/ext-link" ] \
-    && [ ! -e "$work_rb/ws-outside/web/node_modules" ] \
-    && [ ! -e "$work_rb/ws-outside/py/.venv" ] \
-    && [ ! -e "$work_rb/ws-git-ok/wt/repo/target" ] \
-    && [ -f "$work_rb/ws-git-noign/wt/repo/target/debug/app" ] \
-    && [ -f "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" ] \
-    && [ -f "$work_rb/ws-git-inside/target/a.txt" ] \
-    && [ -f "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" ] \
-    && [ -f "$work_rb/ws-orphan-wt/wt/repo/target/debug/app" ] \
-    && [ -f "$work_rb/edu-lessons/wt/target/a.o" ] \
-    && [ -f "$work_rb/ws-recent/wt/target/new.o" ] \
-    && [ -L "$work_rb/ws-symlink/wt/target" ] \
-    && [ -f "$work_rb/ws-open-intent/wt/target/a.o" ] \
-    && [ -f "$work_rb/ws-held-unit/wt/target/a.o" ] \
-    && [ -f "$work_rb/ws-effect/wt/target/a.o" ] \
-    && [ -f "$work_rb/ws-cwd/wt/target/a.o" ] \
-    && [ -f "$work_rb/ws-open-fd/wt/target/a.o" ]; } \
-    && ok "rebuildable prune: deleted 5 files, removed 3 emptied dirs, left internal symlink and all excluded dirs intact; closed" \
-    || bad "rb prune rc=$rc $rb_out $(cat "$t/err")"
-
-  # Mid-prune store failure (after dir-a deleted) exits 3, leaves state=planned and word granted; retry completes and closes
-  local work_rbm=$t/work-rb-mid rb_state_m=$t/state-rb-mid proc_rbm=$t/proc-rb-mid
-  mkdir -p "$work_rbm" "$proc_rbm" "$t/bin-rb-mid"
-  mk "$work_rbm/ws-a/target/a.o" 'aaa' "$old4"
-  mk "$work_rbm/ws-b/target/b.o" 'bbb' "$old4"
-  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
-  reset
-  AP_ARCHIVE_WORK=$work_rbm AP_ARCHIVE_PROC=$proc_rbm AP_ARCHIVE_STATE=$rb_state_m AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:10:00Z run plan-rebuildable
-  local rbm_id; rbm_id=$(js "$(out)" 'r["id"]')
-  word w-rbm granted deletion "ap-archive:rebuildable:$rbm_id"
-  cat > "$t/bin-rb-mid/ont" <<'WRAP'
-#!/usr/bin/env bash
-if [ ! -e "$MID_A" ]; then
-  export FAKE_UNQUALIFIED=1
-fi
-exec "$FAKE_BIN/ont" "$@"
-WRAP
-  chmod +x "$t/bin-rb-mid/ont"
-  local P0=$PATH
-  reset
-  PATH="$t/bin-rb-mid:$PATH" FAKE_BIN="$fake" MID_A="$work_rbm/ws-a/target/a.o" \
-    AP_ARCHIVE_WORK=$work_rbm AP_ARCHIVE_PROC=$proc_rbm AP_ARCHIVE_STATE=$rb_state_m AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rbm_id" --owner-word w-rbm --client lead-cli --agent lead-agent --session sess-rbm
-  PATH=$P0
-  local rbm_state
-  rbm_state=$(python3 -I -c 'import json, sys; recs = {}; [recs.__setitem__(r["id"], r) for r in (json.loads(l) for l in open(sys.argv[1]))]; print(recs[sys.argv[2]]["state"])' "$rb_state_m/log.jsonl" "$rbm_id")
-  { [ "$rc" -eq 3 ] && err_is store_unqualified && [ "$rbm_state" = planned ] \
-    && [ "$(word_status w-rbm)" = granted ] && [ ! -e "$work_rbm/ws-a/target/a.o" ] && [ -f "$work_rbm/ws-b/target/b.o" ]; } \
-    && ok "rebuildable prune: mid-prune store_unqualified exits 3, leaves state=planned and word granted, keeps ws-b" \
-    || bad "rb mid-fail rc=$rc state=$rbm_state word=$(word_status w-rbm) $(cat "$t/err")"
-  reset
-  AP_ARCHIVE_WORK=$work_rbm AP_ARCHIVE_PROC=$proc_rbm AP_ARCHIVE_STATE=$rb_state_m AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rbm_id" --owner-word w-rbm --client lead-cli --agent lead-agent --session sess-rbm
-  local rbm_out; rbm_out=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$rbm_out" 'r["state"]')" = closed ] \
-    && [ "$(js "$rbm_out" 'r["already_absent"]')" = 1 ] && [ "$(js "$rbm_out" 'r["deleted"]')" = 1 ] \
-    && [ ! -e "$work_rbm/ws-b/target" ]; } \
-    && ok "rebuildable prune: retry after mid-prune failure counts ws-a already_absent and deletes ws-b" \
-    || bad "rb mid-retry rc=$rc $rbm_out $(cat "$t/err")"
-
-  # Nested .git added between plan-rebuildable and prune-rebuildable protects the whole dir
-  local work_rbn=$t/work-rb-nested rb_state_n=$t/state-rb-nested proc_rbn=$t/proc-rb-nested
-  mkdir -p "$work_rbn" "$proc_rbn"
-  mk "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" 'mod' "$old4"
-  find "$work_rbn" -exec touch -h -d "@$old4" {} +
-  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
-  reset
-  AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:15:00Z run plan-rebuildable
-  local rbn_id; rbn_id=$(js "$(out)" 'r["id"]')
-  mkdir -p "$work_rbn/ws-n/py/.venv/src/pkg/.git"
-  word w-rbn granted deletion "ap-archive:rebuildable:$rbn_id"
-  reset
-  AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
-    run prune-rebuildable "$rbn_id" --owner-word w-rbn --client lead-cli --agent lead-agent --session sess-rbn
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 1 ] \
-    && [ -f "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" ]; } \
-    && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted)" \
-    || bad "rb nested-git recheck rc=$rc $(out) $(cat "$t/err")"
+    && ok "legacy rebuildable log line: prune refused cleanly exit 2" \
+    || bad "legacy rebuildable prune rc=$rc $(cat "$t/err")"
 
   # Executable behavioral tests for scripts/ap-disk-archive-hook and deploy/ap-disk-series.service
   local repo_root hook_script svc_file hdir
@@ -1679,67 +1400,6 @@ STUB
     && grep -q '^plan task-dirs$' "$hdir/calls.log" && grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
     && ok "hook: timeout sends SIGTERM to session-records and still plans/uploads task-dirs (>= 1 GiB)" \
     || bad "hook SIGTERM/continue check failed: marker=$(cat "$hdir/term-marker" 2>/dev/null) calls=$(cat "$hdir/calls.log")"
-
-  cp "$t/store.rb-saved" "$t/store.json"
-}
-
-test_rebuildable_proc_scan_is_batched_and_lock_released() {
-  local old4=$(( $(date -u -d 2026-12-11T14:20:00Z +%s) - 4 * 86400 ))
-  local block=$t/batch-build.lock
-  : > "$block"
-  local wt_dir=$t/work-rb-batch st_dir=$t/state-rb-batch pr_dir=$t/proc-rb-batch
-  mkdir -p "$wt_dir/ws-big/wt/node_modules" "$pr_dir"
-  local i
-  for i in $(seq 1 40); do
-    printf 'x' > "$wt_dir/ws-big/wt/node_modules/f${i}.js"
-    touch -h -d "@$old4" "$wt_dir/ws-big/wt/node_modules/f${i}.js"
-  done
-  find "$wt_dir" -exec touch -h -d "@$old4" {} +
-  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
-  reset
-  AP_ARCHIVE_WORK=$wt_dir AP_ARCHIVE_PROC=$pr_dir AP_ARCHIVE_STATE=$st_dir AP_BUILD_LOCK=$block \
-    AP_ARCHIVE_NOW=2026-12-11T14:20:00Z run plan-rebuildable
-  local rid; rid=$(js "$(out)" 'r["id"]')
-  word w-rbb granted deletion "ap-archive:rebuildable:$rid"
-  local count_log=$t/proc-scan-count.txt
-  python3 -I -c '
-import importlib.machinery, importlib.util, json, os, sys
-tool, wt, st, pr, blk, rid, clog = sys.argv[1:8]
-os.environ.update({"AP_ARCHIVE_WORK": wt, "AP_ARCHIVE_STATE": st, "AP_ARCHIVE_PROC": pr, "AP_BUILD_LOCK": blk})
-loader = importlib.machinery.SourceFileLoader("ap_archive", tool)
-spec = importlib.util.spec_from_loader("ap_archive", loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-calls = [0]
-lock_held_at_unlink = [False]
-orig_open = mod.open_inodes
-orig_probe = mod.probe
-def counted_open():
-    calls[0] += 1
-    return orig_open()
-def checked_probe(row, held, delete=False):
-    if delete:
-        import fcntl
-        fd = os.open(blk, os.O_RDWR)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except BlockingIOError:
-            lock_held_at_unlink[0] = True
-        finally:
-            os.close(fd)
-    return orig_probe(row, held, delete=delete)
-mod.open_inodes = counted_open
-mod.probe = checked_probe
-res = mod.do_prune_rebuildable(rid, {"--owner-word": "w-rbb", "--client": "c", "--agent": "a", "--session": "s"})
-with open(clog, "w") as f:
-    json.dump({"calls": calls[0], "lock_held_at_unlink": lock_held_at_unlink[0], "deleted": res["deleted"], "state": res["state"]}, f)
-' "$tool" "$wt_dir" "$st_dir" "$pr_dir" "$block" "$rid" "$count_log"
-  local ok_res
-  ok_res=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(int(d["calls"] <= 3 and not d["lock_held_at_unlink"] and d["deleted"] == 40 and d["state"] == "closed"))' "$count_log")
-  [ "$ok_res" = 1 ] \
-    && ok "rebuildable prune: 40 files scanned with <=3 open_inodes() calls and build.lock released before unlink" \
-    || bad "rebuildable batch check failed: $(cat "$count_log")"
 }
 
 test_w5_rclone_config_hook_and_cold_classes() {
@@ -2046,8 +1706,7 @@ test_prove_fetches_pinned_key_and_cleans_up() {
 test_prove_fetches_pinned_key_and_cleans_up
 test_task_dirs_plan_upload_verify_and_prune
 test_task_dirs_mid_prune_recheck_and_partial_git_retry
-test_rebuildable_plan_and_prune
-test_rebuildable_proc_scan_is_batched_and_lock_released
+test_legacy_rebuildable_log_line_and_hook
 test_w5_rclone_config_hook_and_cold_classes
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 

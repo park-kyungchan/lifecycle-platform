@@ -2395,11 +2395,14 @@ fn check_pc_author_worktree(
         cwd,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
     )
-    .ok()
-    .filter(|r| r.success)
-    .and_then(|r| crate::check::line(r.stdout));
+    .map_err(|f| worktree_unreadable_git(&f))?;
+    if !head.success {
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+    }
+    let head = crate::check::line(head.stdout)
+        .ok_or_else(|| fail("worktree_unreadable", "cwd", json!("git_failed")))?;
     if let Some(want) = expected_head
-        && head.as_deref() != Some(want)
+        && head != want
     {
         return Err(fail(
             "worktree_dirty",
@@ -2407,7 +2410,7 @@ fn check_pc_author_worktree(
             json!({"hint": "HEAD changed while waiting for a place on the pc"}),
         ));
     }
-    Ok(head)
+    Ok(Some(head))
 }
 /// The checks of admission on a resumed record (`specs/ap/run.md` R10, `specs/ap/run-limits.md` R14), in
 /// their order: the record, its runtime, its session and account, its `cwd`, its role, the end of its

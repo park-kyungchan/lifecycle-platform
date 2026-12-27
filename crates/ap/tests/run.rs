@@ -23097,3 +23097,109 @@ fn r93_ok_run_has_null_cause_and_old_record_without_cause_resumes() {
     assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
     assert!(v2["cause"].is_null(), "{v2}");
 }
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_unreadable_places_dir_is_unreachable() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    // A regular file where pc-places belongs makes read_dir fail with NotADirectory (not NotFound).
+    std::fs::write(f.p("pc-places"), "not a directory").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (&json!("local"), &json!("pc_unreachable"), &Value::Null),
+        "{v}"
+    );
+    assert!(f.here_ran() && f.ts_launches().is_empty(), "{v}");
+    assert!(
+        f.ts_call("ap-stage-probe").is_empty(),
+        "must not send probe when pc-places cannot be read: {v}"
+    );
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_unreadable_head_at_admission_refuses() {
+    // 1. A Git repository with no commit yet refuses worktree_unreadable@cwd.
+    let mut f = Fake::new();
+    f.pc();
+    let empty_repo = f.p("empty-repo");
+    std::fs::create_dir_all(&empty_repo).unwrap();
+    let init = Command::new("git")
+        .args(["-C", &empty_repo, "init", "-q", "-b", "main"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let mut r = f.pc_author("implementer", "x.md");
+    r["cwd"] = json!(empty_repo);
+    assert_eq!(code(f.run(&r)), "worktree_unreadable@cwd", "{r}");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
+
+    // 2. A failing rev-parse HEAD^{commit} call refuses with git_timeout after one retry.
+    struct HeadTimeoutSpy {
+        inner: Fake,
+        head_calls: usize,
+    }
+    impl System for HeadTimeoutSpy {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+        ) -> ap::host::Answer {
+            self.inner.call(program, args, input, ms)
+        }
+        fn call_limit(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+            out_limit: u64,
+        ) -> ap::host::Answer {
+            if program == "env" && args.iter().any(|a| a == "HEAD^{commit}") {
+                self.head_calls += 1;
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "env".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call_limit(program, args, input, ms, out_limit)
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<std::process::Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut spy = HeadTimeoutSpy {
+        inner: Fake::new(),
+        head_calls: 0,
+    };
+    spy.inner.pc();
+    let r = spy.inner.pc_author("implementer", "t.md");
+    let err = ap::run::execute(&mut spy, &r).unwrap_err();
+    assert_eq!(err.code, "worktree_unreadable");
+    assert_eq!(err.field, "cwd");
+    assert_eq!(err.detail, json!("git_timeout"));
+    assert_eq!(spy.head_calls, 2, "timeout must retry once");
+}
