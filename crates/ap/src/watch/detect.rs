@@ -45,6 +45,7 @@ pub const TIMERS: [(&str, u64); 21] = [
     ("ap-quota-feed", 3_600),
     ("ap-storage-check", 86_400),
     ("ap-disk-series", 86_400),
+    ("ap-disk-auto-prune", 7_200),
     ("ap-restore-drill", 2_678_400),
     ("ap-restore-drill-academy", 2_678_400),
     ("ap-pg-dump", 86_400),
@@ -58,7 +59,6 @@ pub const TIMERS: [(&str, u64); 21] = [
     ("ap-live-copy", 86_400),
     ("ap-record-triage", 3_600),
     ("ap-pupil-terms", 86_400),
-    ("ap-observatory-record", 300),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
