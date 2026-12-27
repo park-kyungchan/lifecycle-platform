@@ -62,7 +62,7 @@ const MEMBERS: [&str; 19] = [
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
-const LIMITS_HINT: &str = r#"add limits: "host":"vps" with {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer) on this server, {"scratch": <new directory>} for a reviewer (no host needed) or "host":"pc""#;
+const LIMITS_HINT: &str = r#"add limits: "host":"vps" with {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer) on this server, {"scratch": <new directory>} for a reviewer (no host needed) or "host":"pc" for a fresh run (an author's from a clean Git worktree)"#;
 /// The detail line of the refusal `host_unnamed` (`specs/ap/run.md` R94).
 const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; run its builds through ap check)"#;
 /// The machine a request names in `host` (`specs/ap/run.md` R57).
@@ -1651,7 +1651,7 @@ pub(crate) struct Policy {
     key_accounts: Vec<(String, String)>,
     /// The string `api.key_file`, when the policy has one.
     batch_key_file: Option<String>,
-    /// `hosts.pc`, read only for a request with `host` (`specs/ap/run.md` R57, R78).
+    /// `hosts.pc`, read only for a request with `host` `pc` (`specs/ap/run.md` R57, R78).
     pc: Option<crate::check::Pc>,
     /// `stage_tokens`: the token ceiling of a stage's role (`specs/ap/policy.md` R29).
     stage_tokens: Vec<(String, u64)>,
@@ -1688,7 +1688,7 @@ fn names(
 pub(crate) fn policy(s: &impl System) -> Result<Option<Policy>, Failure> {
     policy_for(s, false)
 }
-/// The policy, with `hosts.pc` read by the reader of `ap check` when the request has `host`.
+/// The policy, with `hosts.pc` read by the reader of `ap check` when the request has `host` `pc`.
 fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
     let Some(file) = s.policy_file() else {
         return Ok(None);
@@ -2143,8 +2143,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             .chain(limits.over.iter().map(|(_, target)| target))
             .any(|w| Path::new(&cwd).starts_with(w));
         if !held {
-            let hint = if named_host.is_none() {
-                r#"add cwd to limits.write and "host": "vps", or name "host": "pc" (limits of scratch and read_only)"#
+            let hint = if resume.is_none() && named_host.is_none() {
+                r#"add cwd to limits.write and "host": "vps", or, from a clean Git worktree, name "host": "pc" (limits of scratch and read_only)"#
             } else {
                 "add cwd to limits.write"
             };
