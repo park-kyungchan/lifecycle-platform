@@ -35,7 +35,7 @@ MAX_BYTES, MAX_PAGES, DISK_LINE_GB, GATE_PCT = 400_000, 100, 15, 90
 PC_STALE, GATE_STALE, RUN_WIN, CLOSED_KEEP, LOG_OVERLAP, WIN_DAYS = 900, 7200, 10800, 259200, 300, 14
 MAX_WORKS, MAX_LEADS, MAX_EVENTS, MAX_WAITS, MAX_DISK, MAX_SRV_ALERTS, MAX_GH_ALERTS = 16, 24, 600, 32, 30, 32, 8
 EXPLAIN_VERSION, LEVELS_VERSION = "observatory-sources/v1", 1
-LEVELS_REPO, LEVELS_JOB_PREFIX, LEVELS_MIN_RUNS, LEVELS_MAX_RUNS = "park-kyungchan/lifecycle-platform", "CI/", 5, 20
+LEVELS_REPO, LEVELS_JOB_PREFIX, LEVELS_MIN_RUNS, LEVELS_MAX_RUNS, LEVELS_MAX_SECONDS = "park-kyungchan/lifecycle-platform", "CI/", 5, 20, 604_800
 EXPLAIN_ROOTS = ("/root/.agents", "/root/workspace/platforms/lifecycle-platform")
 EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
@@ -763,7 +763,7 @@ def collect_levels(path: str | None) -> dict | None:
         if not is_int(rid) or rid < 0 or row_dt is None or not isinstance(jobs, dict): return None
         ci_max: int | None = None
         for jname, secs in jobs.items():
-            if not isinstance(jname, str) or not is_int(secs) or secs <= 0: return None
+            if not isinstance(jname, str) or not is_int(secs) or not (1 <= secs <= LEVELS_MAX_SECONDS): return None
             if jname.startswith(LEVELS_JOB_PREFIX) and len(jname) > len(LEVELS_JOB_PREFIX):
                 if ci_max is None or secs > ci_max: ci_max = secs
         if ci_max is not None: ci_runs.append((row_dt, rid, ci_max))
@@ -1287,7 +1287,7 @@ def project_inputs(inputs: dict) -> dict:
     if isinstance(lv_in, dict):
         lv_dt = parse_ts(lv_in.get("at"))
         raw_cs = lv_in.get("check_s")
-        if lv_dt is not None and 0 <= (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
+        if lv_dt is not None and 0 <= (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and 1 <= raw_cs <= LEVELS_MAX_SECONDS:
             check_s = raw_cs
     first_looks = [e for e in events if e["what"] == "review" and e["end_at"] is not None and e["verdict"] is not None and e["round"] == 1][-MAX_LOOKS:]
     looks_n = len(first_looks) if first_looks else None

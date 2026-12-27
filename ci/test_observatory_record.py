@@ -4936,6 +4936,76 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
                 rec = json.loads(out_p.read_text(encoding="utf-8"))
                 self.assertEqual(rec["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None}, label)
 
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_job_time_bound(self) -> None:
+        repo_key = "park-kyungchan/lifecycle-platform"
+        base_ts = "2026-12-25T10:00:00Z"
+        ok_read_at = at_offset(READ_AT, minutes=-10)
+
+        def levels_body(runs: list[dict]) -> str:
+            return json.dumps({
+                "version": 1,
+                "repositories": {
+                    repo_key: {
+                        "read_at": ok_read_at,
+                        "generation": 1,
+                        "asked": False,
+                        "runs": runs,
+                        "levels": {},
+                    }
+                },
+            })
+
+        def five_rows(secs: int, job: str = "CI/a") -> list[dict]:
+            return [{"run": i + 1, "at": at_offset(base_ts, minutes=i), "jobs": {job: secs}} for i in range(5)]
+
+        def five_ci_plus_other(secs: int) -> list[dict]:
+            return five_rows(100) + [{"run": 99, "at": at_offset(base_ts, minutes=10), "jobs": {"Other/x": secs}}]
+
+        cases = (
+            ("huge-10e400", five_rows(10**400), None),
+            ("over-max-604801", five_rows(604_801), None),
+            ("at-max-604800", five_rows(604_800), 604_800),
+            ("other-over-max-604801", five_ci_plus_other(604_801), None),
+            ("other-huge-10e400", five_ci_plus_other(10**400), None),
+        )
+        for label, runs, exp in cases:
+            with self.subTest(case=label):
+                lv_path = self.root / f"levels-bound-{label}.json"
+                lv_path.write_text(levels_body(runs), encoding="utf-8")
+                st = self.root / f"st-bound-{label}"
+                res_c = self.run_cli(["collect", "--state", str(st), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_c.returncode, res_c.stderr), (0, ""), label)
+                inp = json.loads(res_c.stdout)
+                if exp is None:
+                    self.assertIsNone(inp["levels"], label)
+                else:
+                    self.assertEqual(inp["levels"], {"at": ok_read_at, "check_s": exp, "check_since": None}, label)
+
+                out_p = self.out_dir / f"record-bound-{label}.json"
+                res_r = self.run_cli(["run", "--state", str(st), "--out", str(out_p), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_r.returncode, res_r.stderr), (0, ""), label)
+                rec = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(rec["road"], {"check_s": exp, "check_since": None, "looks": None, "repairs": None}, label)
+
+        for label, raw_cs, exp in (
+            ("zero", 0, None),
+            ("huge-10e400", 10**400, None),
+            ("over-max-604801", 604_801, None),
+            ("at-max-604800", 604_800, 604_800),
+            ("min-1", 1, 1),
+        ):
+            with self.subTest(project_check_s=label):
+                inp_p = self.root / f"inputs-check-s-{label}.json"
+                inp_p.write_text(
+                    json.dumps(make_inputs(levels={"at": ok_read_at, "check_s": raw_cs, "check_since": None})),
+                    encoding="utf-8",
+                )
+                res_p = self.run_cli(["project", "--inputs", str(inp_p)])
+                self.assertEqual((res_p.returncode, res_p.stderr), (0, ""), label)
+                rec_p = json.loads(res_p.stdout)
+                self.assertEqual(rec_p["road"]["check_s"], exp, label)
+
 
 class TestTimerRest(ObservatoryTestBase):
     _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
