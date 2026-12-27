@@ -2768,6 +2768,7 @@ fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
 fn r11_new_timers_are_read_once_installed() {
     let cases = [
         ("ap-credit-feed", 3_600),
+        ("ap-cloud-cost", 3_600),
         ("ap-merge", 60),
         ("ap-measure-sessions", 14_400),
         ("ap-load-series", 60),

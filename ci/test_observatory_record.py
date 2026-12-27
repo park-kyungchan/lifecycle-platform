@@ -697,9 +697,10 @@ class ObservatoryTestBase(unittest.TestCase):
             + "\n",
         )
         self._write_host_file(
-            "root/workspace/work/ws-opus56-brain/cloud-cost/watch.log",
+            "var/lib/agent-platform/cloud-cost/watch.log",
             json.dumps({"at": at_offset(READ_AT, minutes=-10), "used_pct": 12.5, "usd": 99.99}) + "\n",
         )
+        (self.fs_root / "root/workspace/work").mkdir(parents=True, exist_ok=True)
         (self.fs_root / "root/workspace/platforms/lifecycle-platform").mkdir(parents=True, exist_ok=True)
 
     def _install_fakes(self) -> None:
@@ -1093,6 +1094,9 @@ class TestCliAndSafety(ObservatoryTestBase):
             self.assertEqual(call["argv"][:2], ["agent", "list"])
         for call in systemctl_calls:
             self.assertEqual(call["argv"][0], "show")
+        result_calls = [c["argv"] for c in systemctl_calls if "Result" in c["argv"]]
+        self.assertEqual(result_calls, [["show", "-p", "Result", "ap-cloud-cost.service"]])
+        self.assertTrue((REPO_ROOT / "deploy" / result_calls[0][-1]).is_file())
         for call in git_calls:
             self.assertEqual(call["argv"][0], "-C")
             self.assertIn("diff", call["argv"])
@@ -2589,7 +2593,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     "etc/agent-platform/policy.json",
                     json.dumps({"hosts": {"pc": {"windows": {"target": phrase, "min_free_mb": phrase}}, "cloud": {"monthly_hours": phrase}}, "note": phrase}) + "\n",
                 )
-                self._write_host_file("root/workspace/work/ws-opus56-brain/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
+                self._write_host_file("var/lib/agent-platform/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
 
             self.set_ont_fixture(ont_data)
 
@@ -3578,7 +3582,7 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
         self.assertEqual(rec_g1["gate"]["service"], "unknown")
 
         self._install_fakes()
-        (self.fs_root / "root/workspace/work/ws-opus56-brain/cloud-cost/watch.log").unlink()
+        (self.fs_root / "var/lib/agent-platform/cloud-cost/watch.log").unlink()
         res_g2 = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
         self.assertEqual(res_g2.returncode, 0, res_g2.stderr)
         rec_g2 = json.loads(self.out.read_text(encoding="utf-8"))
