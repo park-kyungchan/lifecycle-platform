@@ -15,7 +15,7 @@ pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Pl
 pub use read::{
     ActionLogQuery, AppliedAction, CandidatePushdown, DomainRead, HEADS_BY_KEYS_MAX, Head,
     HeadAccess, HeadWithRow, HistoryRow, InstallProvenance, LoggedAction, ObjectViewRow,
-    PushdownForm, RefusedAction, RefusedActionsQuery, Snapshot, fold,
+    PushdownForm, PushdownTerm, RefusedAction, RefusedActionsQuery, Snapshot, fold,
 };
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,

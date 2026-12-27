@@ -190,6 +190,10 @@ struct F {
     gh_runs: BTreeMap<String, Answer>,
     /// `gh api repos/<repo>/dependabot/alerts...` answers per repository.
     gh_alerts: BTreeMap<String, Answer>,
+    /// `gh api repos/<repo>/actions/runs?event=pull_request&status=success&per_page=100` answers.
+    gh_actions_runs: BTreeMap<String, Answer>,
+    /// `gh api repos/<repo>/actions/runs/<id>/jobs?per_page=100` answers.
+    gh_run_jobs: BTreeMap<(String, u64), Answer>,
     /// `gh api --include /rate_limit` answers keyed by the `GH_TOKEN` value (in-memory only).
     gh_rate_limit: BTreeMap<String, Answer>,
     /// `python3 -I -B GITHUB_APPLY --check ...` answer.
@@ -311,6 +315,8 @@ impl F {
             runs: BTreeMap::new(),
             gh_runs: BTreeMap::new(),
             gh_alerts: BTreeMap::new(),
+            gh_actions_runs: BTreeMap::new(),
+            gh_run_jobs: BTreeMap::new(),
             gh_rate_limit: BTreeMap::new(),
             apply_check: json_reply(true, &json!({"mode": "check", "repositories": []})),
             settings: Some(json!({
@@ -682,9 +688,14 @@ impl F {
                 if let Some(code) = self.refuse.get("get") {
                     return json_reply(false, &json!({"status": "refused", "code": code}));
                 }
-                assert_eq!(input["id"]["object_type"], "credit_pool");
+                let kind = input["id"]["object_type"].as_str().unwrap();
                 let k = input["id"]["native_key"].as_str().unwrap();
-                match self.credit_pools.get(k) {
+                let found = match kind {
+                    "credit_pool" => self.credit_pools.get(k),
+                    "finding" => self.findings.get(k),
+                    other => panic!("unexpected ont get object_type {other}"),
+                };
+                match found {
                     Some(fields) => json_reply(
                         true,
                         &json!({"status": "ok", "now": self.now(), "result": {"objects": [{
@@ -1362,11 +1373,59 @@ impl System for F {
                 return self.gh_runs.get(&args[3]).map_or_else(|| ok("[]"), dup);
             }
             if args.first().map(String::as_str) == Some("api") {
-                let rest = args[1]
+                if let Some(rest) = args[1]
                     .strip_prefix("repos/")
                     .and_then(|r| r.strip_suffix("/dependabot/alerts?state=open&per_page=100"))
-                    .unwrap_or_else(|| panic!("unexpected gh api {args:?}"));
-                return self.gh_alerts.get(rest).map_or_else(|| ok("[]"), dup);
+                {
+                    return self.gh_alerts.get(rest).map_or_else(|| ok("[]"), dup);
+                }
+                if let Some(repo) = args[1].strip_prefix("repos/").and_then(|r| {
+                    r.strip_suffix("/actions/runs?event=pull_request&status=success&per_page=100")
+                }) {
+                    assert_eq!(
+                        &args[2..],
+                        [
+                            "--jq",
+                            "[.workflow_runs[] | {id, run_attempt, created_at, name}]"
+                        ]
+                    );
+                    assert!(
+                        env.iter().any(|(k, _)| *k == "GH_CONFIG_DIR"),
+                        "ci gh call must use GH_CONFIG_DIR: {env:?}"
+                    );
+                    assert!(
+                        !env.iter().any(|(k, _)| *k == "GH_TOKEN"),
+                        "ci gh call must never inject GH_TOKEN: {env:?}"
+                    );
+                    return self.gh_actions_runs.get(repo).map_or_else(|| ok("[]"), dup);
+                }
+                if let Some(rest) = args[1]
+                    .strip_prefix("repos/")
+                    .and_then(|r| r.strip_suffix("/jobs?per_page=100"))
+                    && let Some((repo, id_str)) = rest.rsplit_once("/actions/runs/")
+                    && let Ok(run_id) = id_str.parse::<u64>()
+                {
+                    assert_eq!(
+                        &args[2..],
+                        [
+                            "--jq",
+                            "[.jobs[] | {name, conclusion, started_at, completed_at}]"
+                        ]
+                    );
+                    assert!(
+                        env.iter().any(|(k, _)| *k == "GH_CONFIG_DIR"),
+                        "ci gh call must use GH_CONFIG_DIR: {env:?}"
+                    );
+                    assert!(
+                        !env.iter().any(|(k, _)| *k == "GH_TOKEN"),
+                        "ci gh call must never inject GH_TOKEN: {env:?}"
+                    );
+                    return self
+                        .gh_run_jobs
+                        .get(&(repo.to_owned(), run_id))
+                        .map_or_else(|| ok("[]"), dup);
+                }
+                panic!("unexpected gh api {args:?}");
             }
         }
         panic!("unexpected call_env {program} {args:?}")
@@ -3426,7 +3485,8 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
+    assert_eq!(v["detectors"]["ci"], json!({"state": "ok", "signals": 0}));
     assert_eq!(
         v["detectors"]["sessions"],
         json!({"state": "ok", "signals": 0})
@@ -3467,7 +3527,7 @@ fn r17_the_answer_and_the_exits() {
     let (v, exit) = f.run(&[]);
     assert_eq!(exit, 1);
     assert_eq!(v["failed"][0]["key"], "watch:delivery");
-    assert_eq!(v["failed"].as_array().unwrap().len(), 13);
+    assert_eq!(v["failed"].as_array().unwrap().len(), 14);
     assert!(f.dir.join("state.json").exists());
 }
 
@@ -3684,7 +3744,13 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
     files.sort();
     assert_eq!(
         files,
-        ["alerts.json", "login.json", "pass.lock", "state.json"]
+        [
+            "alerts.json",
+            "ci-levels.json",
+            "login.json",
+            "pass.lock",
+            "state.json"
+        ]
     );
 }
 
@@ -4725,11 +4791,9 @@ fn r24_checks_dependabot_alerts_off_vs_open_vs_other_403() {
     assert!(ev.contains('2') && ev.contains("critical"), "{ev}");
     assert!(!ev.contains("SECRET_ADVISORY_TEXT") && !ev.contains("OTHER_ADVISORY_TEXT"));
     // r3 was not queried for dependabot alerts.
-    assert!(
-        !f.programs()
-            .iter()
-            .any(|(p, a)| p == "gh" && a[0] == "api" && a[1].contains(r3))
-    );
+    assert!(!f.programs().iter().any(|(p, a)| {
+        p == "gh" && a[0] == "api" && a[1].contains(r3) && a[1].contains("dependabot")
+    }));
     // r2 returning 404 -> unreadable (strict R24: ONLY HTTP 403 disabled message is off).
     f.gh_alerts.insert(
         r2.into(),
@@ -10347,9 +10411,10 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R10
 // spec: specs/ap/watch.md#R13
 #[test]
-fn pass_order_stays_fourteen_and_pass_family_registered_on_delivery_and_records() {
-    assert_eq!(ap::watch::PASS_ORDER.len(), 14);
+fn pass_order_stays_fifteen_and_pass_family_registered_on_delivery_and_records() {
+    assert_eq!(ap::watch::PASS_ORDER.len(), 15);
     assert!(ap::watch::PASS_ORDER.contains(&"holds"));
+    assert_eq!(ap::watch::PASS_ORDER.last(), Some(&"ci"));
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
         family("delivery", "pass roles roles_install_failed").as_deref(),
@@ -12347,4 +12412,1469 @@ fn r60_restricted_effect_never_reaches_summary_or_evidence() {
         "{unscoped_evidence}"
     );
     assert!(unscoped_evidence.contains("ont get"), "{unscoped_evidence}");
+}
+
+// ---- ci (R61)
+
+fn ci_run_row(run: u64, at_secs: u64, jobs: &[(&str, u64)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (name, secs) in jobs {
+        map.insert((*name).to_owned(), json!(*secs));
+    }
+    json!({"run": run, "at": utc(at_secs), "jobs": map})
+}
+
+fn ci_write_levels(f: &F, v: &Value) {
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let path = f.dir.join("ci-levels.json");
+    std::fs::write(&path, format!("{v}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn ci_read_levels(f: &F) -> Value {
+    let b = std::fs::read(f.dir.join("ci-levels.json")).unwrap();
+    serde_json::from_slice(&b).unwrap()
+}
+
+fn ci_levels_with_runs(repo: &str, read_at: u64, runs: Vec<Value>) -> Value {
+    json!({
+        "version": 1,
+        "repositories": {
+            repo: {
+                "read_at": utc(read_at),
+                "generation": 1,
+                "runs": runs,
+                "levels": {}
+            }
+        }
+    })
+}
+
+fn ci_spread_secs(base: u64, i: usize) -> u64 {
+    // Spread of +/- 8 % across a repeating 8-step cycle.
+    const OFFSETS: [i64; 8] = [-8, -5, -2, 0, 2, 5, 8, 0];
+    let pct = OFFSETS[i % OFFSETS.len()];
+    ((base as i64 * (100 + pct)) / 100) as u64
+}
+
+fn ci_actions_calls(f: &F) -> Vec<Vec<String>> {
+    f.calls
+        .borrow()
+        .iter()
+        .filter(|(prog, args, _)| {
+            prog == "gh"
+                && args.first().map(String::as_str) == Some("api")
+                && args.get(1).is_some_and(|e| e.contains("/actions/runs"))
+        })
+        .map(|(_, args, _)| args.clone())
+        .collect()
+}
+
+fn ci_set_repo_policy(f: &mut F, repos: &[&str]) {
+    let mut map = serde_json::Map::new();
+    for r in repos {
+        map.insert((*r).to_owned(), json!({"clone": format!("/invented/{r}")}));
+    }
+    set_policy(f, json!({"repositories": map}));
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_unchanged_runs_with_8pct_spread_open_no_finding() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let mut runs = Vec::new();
+    let t0 = f.now() - 300 * 60;
+    for i in 0..60 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", ci_spread_secs(200, i))],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v}"
+    );
+    assert_eq!(v["opened"], json!([]), "{v}");
+    assert_eq!(ci_actions_calls(&f).len(), 0);
+
+    // Feed 220 more unchanged runs (11 batches of 20) within the 55-minute read window.
+    for batch in 0..11 {
+        let mut levels = ci_read_levels(&f);
+        let arr = levels["repositories"][repo]["runs"].as_array_mut().unwrap();
+        for j in 0..20 {
+            let i = 60 + batch * 20 + j;
+            arr.push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", ci_spread_secs(200, i))],
+            ));
+        }
+        if arr.len() > 200 {
+            let drop = arr.len() - 200;
+            arr.drain(..drop);
+        }
+        ci_write_levels(&f, &levels);
+        let v = f.pass();
+        assert_eq!(
+            v["detectors"]["ci"],
+            json!({"state": "ok", "signals": 0}),
+            "{v}"
+        );
+        assert_eq!(v["opened"], json!([]), "{v}");
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_runs_25pct_slower_open_one_finding_within_20_runs() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..60 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", ci_spread_secs(200, i))],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let v0 = f.pass();
+    assert_eq!(
+        v0["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v0}"
+    );
+
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let mut opened_at = None;
+    for j in 0..20 {
+        let i = 60 + j;
+        let mut levels = ci_read_levels(&f);
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", 250)],
+            ));
+        ci_write_levels(&f, &levels);
+        let v = f.pass();
+        if !v["opened"].as_array().unwrap().is_empty() {
+            assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
+            opened_at = Some(j + 1);
+            break;
+        }
+    }
+    assert!(
+        opened_at.is_some(),
+        "finding did not open within 20 slower runs"
+    );
+    let found = f.finding(&fk).clone();
+    assert_eq!(found["detector"], "watch:ci");
+    assert_eq!(found["kind"], "incident");
+    assert_eq!(found["severity"], "act");
+    assert_eq!(found["state"], "open");
+    let summary = found["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with(&format!("ci level {repo} #1: ci/python 200 s to ")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("(+") && summary.contains(" %)"),
+        "{summary}"
+    );
+    let evidence = found["evidence"].as_str().unwrap();
+    assert!(
+        evidence.contains("to accept the new level dismiss this finding with the reason; to undo it, change the job: the finding closes by itself"),
+        "{evidence}"
+    );
+    assert!(evidence.contains("ci/python"), "{evidence}");
+
+    // Next pass opens no second finding.
+    let v_next = f.pass();
+    assert_eq!(v_next["opened"], json!([]), "{v_next}");
+    assert_eq!(
+        v_next["detectors"]["ci"],
+        json!({"state": "ok", "signals": 1}),
+        "{v_next}"
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_two_jobs_over_emit_one_finding_naming_both() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..60 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 200), ("ci/rust", 300)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 60 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 260), ("ci/rust", 450)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["ci"],
+        json!({"state": "ok", "signals": 1}),
+        "{v}"
+    );
+    assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
+    let summary = f.finding(&fk)["summary"].as_str().unwrap();
+    // Largest rise first: ci/rust +50 %, ci/python +30 %.
+    let p_rust = summary
+        .find("ci/rust 300 s to 450 s (+50 %)")
+        .unwrap_or_else(|| panic!("{summary}"));
+    let p_py = summary
+        .find("ci/python 200 s to 260 s (+30 %)")
+        .unwrap_or_else(|| panic!("{summary}"));
+    assert!(p_rust < p_py, "expected largest rise first: {summary}");
+    let evidence = f.finding(&fk)["evidence"].as_str().unwrap();
+    assert!(
+        evidence.contains("ci/rust") && evidence.contains("ci/python"),
+        "{evidence}"
+    );
+    assert!(
+        evidence.contains("78") && evidence.contains("79") && evidence.contains("80"),
+        "{evidence}"
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_hysteresis_between_1_1_and_1_2_and_closes_under_1_1() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..60 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 200)],
+        ));
+    }
+    // Not over, m20 = 230 (between 1.1x = 220 and 1.2x = 240): stays not over.
+    for j in 0..20 {
+        let i = 60 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 230)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v1}"
+    );
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
+        false
+    );
+
+    // Go over: m20 = 250 (>= 1.2x = 240, diff >= 30, q25 > 1.05x = 210).
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 80 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", 250)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let v2 = f.pass();
+    assert_eq!(v2["opened"], json!([fk.clone()]), "{v2}");
+
+    // Drop to 230 (between 1.1x = 220 and 1.2x = 240): stays over.
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 100 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", 230)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v3 = f.pass();
+    assert_eq!(
+        v3["detectors"]["ci"],
+        json!({"state": "ok", "signals": 1}),
+        "{v3}"
+    );
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
+        true
+    );
+    assert_eq!(f.finding(&fk)["state"], "open");
+
+    // Drop to 219 (< 1.1x = 220): ends and closes after 2 clean passes (R56).
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 120 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", 219)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v4 = f.pass_close2();
+    assert_eq!(v4["closed"], json!([fk.clone()]), "{v4}");
+    assert_eq!(f.finding(&fk)["state"], "closed");
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
+        false
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_dismissed_finding_accepts_new_base_and_bumps_generation() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 260)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Dismiss #1: no signal, base becomes 260, over becomes false, generation becomes 2.
+    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    let after = ci_read_levels(&f);
+    assert_eq!(after["repositories"][repo]["generation"], 2);
+    assert_eq!(
+        after["repositories"][repo]["levels"]["ci/python"]["base"],
+        260
+    );
+    assert_eq!(
+        after["repositories"][repo]["levels"]["ci/python"]["over"],
+        false
+    );
+
+    // Repeating the pass on the same rows keeps the accepted level (no regression back to 200).
+    let v2b = f.pass();
+    assert_eq!(
+        v2b["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2b}"
+    );
+    let after2 = ci_read_levels(&f);
+    assert_eq!(after2["repositories"][repo]["generation"], 2);
+    assert_eq!(
+        after2["repositories"][repo]["levels"]["ci/python"]["base"],
+        260
+    );
+    assert_eq!(
+        after2["repositories"][repo]["levels"]["ci/python"]["over"],
+        false
+    );
+
+    // Further 25 % rise (260 -> 325): opens a new finding #2.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python", 325)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk2 = k("ci", &format!("ci level {repo} #2"));
+    let v3 = f.pass();
+    assert_eq!(v3["opened"], json!([fk2.clone()]), "{v3}");
+    assert!(
+        f.finding(&fk2)["summary"]
+            .as_str()
+            .unwrap()
+            .contains("260 s to 325 s (+25 %)")
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_dismissed_after_job_falls_back_bumps_generation_for_next_job() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Job A falls back under 1.1 x base before #1 is dismissed: A.over turns false.
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/a"]["over"],
+        false
+    );
+
+    // Owner dismisses #1 while no job is over.
+    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
+    let v3 = f.pass();
+    assert_eq!(
+        v3["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v3}"
+    );
+    let after = ci_read_levels(&f);
+    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
+
+    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 80 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk2 = k("ci", &format!("ci level {repo} #2"));
+    let v4 = f.pass();
+    assert_eq!(v4["opened"], json!([fk2.clone()]), "{v4}");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+    assert_eq!(f.finding(&fk1)["state"], "dismissed");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_dismissed_after_job_leaves_40_rows_bumps_generation_for_next_job() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Owner dismisses #1 and 40 rows arrive without job A before the next pass.
+    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
+    let mut levels = ci_read_levels(&f);
+    for j in 0..40 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    let after = ci_read_levels(&f);
+    assert!(
+        after["repositories"][repo]["levels"].get("ci/a").is_none(),
+        "{after}"
+    );
+    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
+
+    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 100 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk2 = k("ci", &format!("ci level {repo} #2"));
+    let v3 = f.pass();
+    assert_eq!(v3["opened"], json!([fk2.clone()]), "{v3}");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+    assert_eq!(f.finding(&fk1)["state"], "dismissed");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_half_of_longest_rule_suppresses_small_job() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/small", 40), ("ci/big", 300)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/small", 80), ("ci/big", 300)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v}"
+    );
+    assert_eq!(v["opened"], json!([]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_renamed_job_drops_old_level_and_closes_finding() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 260)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk.clone()]), "{v1}");
+
+    // 40 new runs with only `ci/python (1)`: old level drops, finding closes.
+    let mut levels = ci_read_levels(&f);
+    for j in 0..40 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/python (1)", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass_close2();
+    assert_eq!(v2["closed"], json!([fk.clone()]), "{v2}");
+    let after = ci_read_levels(&f);
+    assert!(
+        after["repositories"][repo]["levels"]
+            .get("ci/python")
+            .is_none(),
+        "{after}"
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_read_interval_55min_and_killed_pass_repeats_identically() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let run_at = f.now() - 1000;
+    f.gh_actions_runs.insert(
+        repo.into(),
+        json_reply(
+            true,
+            &json!([{"id": 101, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
+        ),
+    );
+    f.gh_run_jobs.insert(
+        (repo.into(), 101),
+        json_reply(
+            true,
+            &json!([{"name": "python", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 180)}]),
+        ),
+    );
+
+    // Simulate a write failure (pass killed before replacing ci-levels.json).
+    std::fs::create_dir_all(f.dir.join(".ci-levels.json.tmp")).unwrap();
+    let v_fail = f.pass();
+    assert_eq!(
+        v_fail["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v_fail}"
+    );
+    assert!(!f.dir.join("ci-levels.json").exists());
+    let calls_first = ci_actions_calls(&f);
+    assert_eq!(calls_first.len(), 2, "{calls_first:?}");
+
+    // Remove blocker and repeat: reads the exact same gh calls and writes ci-levels.json (0600).
+    std::fs::remove_dir_all(f.dir.join(".ci-levels.json.tmp")).unwrap();
+    f.reset();
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v1}"
+    );
+    let calls_retry = ci_actions_calls(&f);
+    assert_eq!(calls_retry, calls_first);
+    let mode = std::fs::metadata(f.dir.join("ci-levels.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["runs"][0]["jobs"]["ci/python"],
+        180
+    );
+
+    // Second pass 54 minutes later: NO gh call.
+    f.reset();
+    f.at(54);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    assert_eq!(ci_actions_calls(&f).len(), 0);
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
+    let repo_a = "example-owner/aaa";
+    let repo_b = "example-owner/bbb";
+
+    // 1. Two due repositories: pass 1 reads repo_a, pass 2 (300 s later) fails on repo_b
+    // while keeping what pass 1 read for repo_a and leaving repo_b untouched.
+    let mut f = F::quiet();
+    ci_set_repo_policy(&mut f, &[repo_a, repo_b]);
+    let old_read = f.now() - 3600;
+    let run_a_at = f.now() - 300;
+    let initial = json!({
+        "version": 1,
+        "repositories": {
+            repo_a: {"read_at": utc(old_read), "generation": 1, "runs": [], "levels": {}},
+            repo_b: {"read_at": utc(old_read), "generation": 1, "runs": [ci_run_row(7, old_read - 60, &[("ci/x", 100)])], "levels": {"ci/x": {"base": 100, "since": utc(old_read - 60), "over": false}}}
+        }
+    });
+    ci_write_levels(&f, &initial);
+    f.gh_actions_runs.insert(
+        repo_a.into(),
+        json_reply(
+            true,
+            &json!([{"id": 11, "run_attempt": 1, "created_at": utc(run_a_at), "name": "ci"}]),
+        ),
+    );
+    f.gh_run_jobs.insert(
+        (repo_a.into(), 11),
+        json_reply(true, &json!([{"name": "okjob", "conclusion": "success", "started_at": utc(run_a_at), "completed_at": utc(run_a_at + 90)}])),
+    );
+    f.gh_actions_runs
+        .insert(repo_b.into(), exited(1, "", "boom"));
+    let v0 = f.pass();
+    assert_eq!(
+        v0["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v0}"
+    );
+    let read_a_at = utc(f.now());
+    let saved_a = ci_read_levels(&f);
+    assert_eq!(
+        saved_a["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
+        90
+    );
+    assert_eq!(saved_a["repositories"][repo_a]["read_at"], read_a_at);
+    let mut expected_b = initial["repositories"][repo_b].clone();
+    expected_b["asked"] = json!(false);
+    assert_eq!(saved_a["repositories"][repo_b], expected_b);
+
+    f.at(5);
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v1}"
+    );
+    let fu = k("ci", "unreadable");
+    let ev = f.finding(&fu)["evidence"].as_str().unwrap();
+    assert!(ev.contains(&format!("repos/{repo_b}/actions/runs")), "{ev}");
+    assert!(ev.contains("exit 1"), "{ev}");
+    let saved = ci_read_levels(&f);
+    assert_eq!(
+        saved["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
+        90
+    );
+    assert_eq!(saved["repositories"][repo_a]["read_at"], read_a_at);
+    assert_eq!(saved["repositories"][repo_b], expected_b);
+
+    // 2. gh answers malformed JSON for the second repository.
+    f.gh_actions_runs.insert(repo_b.into(), ok("{not-array"));
+    f.at(10);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v2}"
+    );
+    assert_eq!(ci_read_levels(&f)["repositories"][repo_b], expected_b);
+
+    // 3. File is garbage: not overwritten, byte for byte identical.
+    let garbage = b"{not valid json at all";
+    std::fs::write(f.dir.join("ci-levels.json"), garbage).unwrap();
+    f.at(15);
+    let v3 = f.pass();
+    assert_eq!(
+        v3["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v3}"
+    );
+    assert_eq!(
+        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
+        garbage
+    );
+
+    // 4. File version is 2: not overwritten, byte for byte identical.
+    let v2_bytes = b"{\"version\":2,\"repositories\":{}}\n";
+    std::fs::write(f.dir.join("ci-levels.json"), v2_bytes).unwrap();
+    f.at(20);
+    let v4 = f.pass();
+    assert_eq!(
+        v4["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v4}"
+    );
+    assert_eq!(
+        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
+        v2_bytes
+    );
+
+    // 5. Store cannot be read while a job is over: unreadable, file bytes unchanged.
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/python", 260)],
+        ));
+    }
+    let over_file = json!({
+        "version": 1,
+        "repositories": {
+            repo_a: {
+                "read_at": utc(f.now()),
+                "generation": 1,
+                "runs": runs,
+                "levels": {"ci/python": {"base": 200, "since": utc(t0 + 39 * 60), "over": true}}
+            }
+        }
+    });
+    ci_set_repo_policy(&mut f, &[repo_a]);
+    let over_bytes = format!("{over_file}\n").into_bytes();
+    std::fs::write(f.dir.join("ci-levels.json"), &over_bytes).unwrap();
+    f.refuse.insert("get".into(), "store_down".into());
+    f.at(25);
+    let v5 = f.pass();
+    assert_eq!(
+        v5["detectors"]["ci"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v5}"
+    );
+    assert_eq!(
+        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
+        over_bytes
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_filters_attempts_and_jobs_caps_15_per_pass_and_keeps_200_rows() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 500 * 60;
+
+    // 19 runs with run_attempt 1 + 1 run with run_attempt 2.
+    let mut list = Vec::new();
+    for i in 1..=19u64 {
+        list.push(json!({"id": i, "run_attempt": 1, "created_at": utc(t0 + i * 60), "name": "ci"}));
+        let jobs = if i == 1 {
+            json!([
+                {"name": "good", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 120)},
+                {"name": "skip", "conclusion": "skipped", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 5)},
+                {"name": "fail", "conclusion": "failure", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 30)},
+                {"name": "zero", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60)},
+                {"name": "back", "conclusion": "success", "started_at": utc(t0 + i * 60 + 10), "completed_at": utc(t0 + i * 60)}
+            ])
+        } else if i == 2 {
+            // Only non-counting jobs: row kept with empty jobs object.
+            json!([{"name": "skip", "conclusion": "skipped", "started_at": null, "completed_at": null}])
+        } else {
+            json!([{"name": "good", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 100)}])
+        };
+        f.gh_run_jobs
+            .insert((repo.into(), i), json_reply(true, &jobs));
+    }
+    list.push(json!({"id": 999, "run_attempt": 2, "created_at": utc(t0 + 25 * 60), "name": "ci"}));
+    f.gh_actions_runs
+        .insert(repo.into(), json_reply(true, &Value::Array(list)));
+
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v1}"
+    );
+    let job_calls: Vec<String> = ci_actions_calls(&f)
+        .into_iter()
+        .filter(|a| a[1].contains("/jobs?"))
+        .map(|a| a[1].clone())
+        .collect();
+    assert_eq!(job_calls.len(), 15, "{job_calls:?}");
+    assert!(
+        job_calls.iter().all(|c| !c.contains("/999/")),
+        "{job_calls:?}"
+    );
+    let saved = ci_read_levels(&f);
+    assert_eq!(saved["repositories"][repo]["read_at"], utc(f.now()));
+    let runs = saved["repositories"][repo]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 15);
+    assert_eq!(runs[0]["jobs"], json!({"ci/good": 120}));
+    assert_eq!(runs[1]["jobs"], json!({}));
+
+    // 200 rows cap and skipping runs older than the oldest row.
+    let mut full_runs = Vec::new();
+    for i in 100..300u64 {
+        full_runs.push(ci_run_row(i, t0 + i * 60, &[("ci/good", 100)]));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now() - 3600, full_runs));
+    f.gh_actions_runs.insert(
+        repo.into(),
+        json_reply(
+            true,
+            &json!([
+                {"id": 50, "run_attempt": 1, "created_at": utc(t0 + 50 * 60), "name": "ci"},
+                {"id": 300, "run_attempt": 1, "created_at": utc(t0 + 300 * 60), "name": "ci"}
+            ]),
+        ),
+    );
+    f.gh_run_jobs.insert(
+        (repo.into(), 300),
+        json_reply(
+            true,
+            &json!([{"name": "good", "conclusion": "success", "started_at": utc(t0 + 300 * 60), "completed_at": utc(t0 + 300 * 60 + 105)}]),
+        ),
+    );
+    f.reset();
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    let job_calls2: Vec<String> = ci_actions_calls(&f)
+        .into_iter()
+        .filter(|a| a[1].contains("/jobs?"))
+        .map(|a| a[1].clone())
+        .collect();
+    assert_eq!(job_calls2.len(), 1, "{job_calls2:?}");
+    assert!(job_calls2[0].contains("/300/"), "{job_calls2:?}");
+    let runs2 = ci_read_levels(&f)["repositories"][repo]["runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(runs2.len(), 200);
+    assert_eq!(runs2[0]["run"], 101);
+    assert_eq!(runs2[199]["run"], 300);
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_one_repo_per_pass_four_due_read_in_four_passes() {
+    let mut f = F::quiet();
+    let repos = [
+        "example-owner/r0",
+        "example-owner/r1",
+        "example-owner/r2",
+        "example-owner/r3",
+    ];
+    ci_set_repo_policy(&mut f, &repos);
+    let run_at = f.now() - 1000;
+    for (i, repo) in repos.iter().enumerate() {
+        let id = 100 + i as u64;
+        f.gh_actions_runs.insert(
+            (*repo).into(),
+            json_reply(
+                true,
+                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
+            ),
+        );
+        f.gh_run_jobs.insert(
+            ((*repo).into(), id),
+            json_reply(
+                true,
+                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 60)}]),
+            ),
+        );
+    }
+
+    let mut read_order = Vec::new();
+    for step in 0..4u64 {
+        f.reset();
+        f.at(step * 5); // 300 s apart
+        let v = f.pass();
+        assert_eq!(
+            v["detectors"]["ci"],
+            json!({"state": "ok", "signals": 0}),
+            "step {step}: {v}"
+        );
+        let calls = ci_actions_calls(&f);
+        let queried: BTreeSet<String> = calls
+            .iter()
+            .filter_map(|a| {
+                a[1].strip_prefix("repos/")
+                    .and_then(|rest| rest.split_once("/actions/runs"))
+                    .map(|(r, _)| r.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            queried.len(),
+            1,
+            "step {step}: expected exactly 1 repo queried, got {queried:?} ({calls:?})"
+        );
+        read_order.extend(queried);
+    }
+    let unique: BTreeSet<&str> = read_order.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), 4, "expected all 4 repos read: {read_order:?}");
+    let saved = ci_read_levels(&f);
+    for repo in repos {
+        assert_eq!(
+            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 60,
+            "missing repo {repo}: {saved}"
+        );
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_failing_repo_does_not_starve_other_three() {
+    let mut f = F::quiet();
+    let bad = "example-owner/r0";
+    let good = ["example-owner/r1", "example-owner/r2", "example-owner/r3"];
+    let all = [bad, good[0], good[1], good[2]];
+    ci_set_repo_policy(&mut f, &all);
+
+    let old_read = f.now() - 3600;
+    let initial = json!({
+        "version": 1,
+        "repositories": {
+            bad: {
+                "read_at": utc(old_read),
+                "generation": 1,
+                "runs": [ci_run_row(7, old_read - 60, &[("ci/old", 90)])],
+                "levels": {"ci/old": {"base": 90, "since": utc(old_read - 60), "over": false}}
+            }
+        }
+    });
+    ci_write_levels(&f, &initial);
+
+    let run_at = f.now() - 1000;
+    f.gh_actions_runs.insert(bad.into(), exited(1, "", "boom"));
+    for (i, repo) in good.iter().enumerate() {
+        let id = 200 + i as u64;
+        f.gh_actions_runs.insert(
+            (*repo).into(),
+            json_reply(
+                true,
+                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
+            ),
+        );
+        f.gh_run_jobs.insert(
+            ((*repo).into(), id),
+            json_reply(
+                true,
+                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 75)}]),
+            ),
+        );
+    }
+
+    // With 4 due repos and 1 always failing, slot rotation reads all 3 healthy repos within 6 passes.
+    let mut bad_failures = 0;
+    for step in 0..6u64 {
+        f.reset();
+        f.at(step * 5);
+        let v = f.pass();
+        if v["detectors"]["ci"]["state"] == "unreadable" {
+            bad_failures += 1;
+        }
+        let calls = ci_actions_calls(&f);
+        let queried: BTreeSet<String> = calls
+            .iter()
+            .filter_map(|a| {
+                a[1].strip_prefix("repos/")
+                    .and_then(|rest| rest.split_once("/actions/runs"))
+                    .map(|(r, _)| r.to_owned())
+            })
+            .collect();
+        assert_eq!(
+            queried.len(),
+            1,
+            "step {step}: expected 1 repo queried, got {queried:?}"
+        );
+    }
+    assert!(bad_failures >= 1, "expected failing repo to be attempted");
+
+    let saved = ci_read_levels(&f);
+    for repo in good {
+        assert_eq!(
+            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 75,
+            "healthy repo {repo} was not read: {saved}"
+        );
+    }
+    let mut expected_bad = initial["repositories"][bad].clone();
+    expected_bad["asked"] = json!(false);
+    assert_eq!(
+        saved["repositories"][bad], expected_bad,
+        "failing repo state must stay untouched"
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_self_closed_finding_reopens_same_generation() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Job A falls back and #1 closes by itself (not dismissed).
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass_close2();
+    assert_eq!(v2["closed"], json!([fk1.clone()]), "{v2}");
+    assert_eq!(f.finding(&fk1)["state"], "closed");
+    let after = ci_read_levels(&f);
+    assert_eq!(after["repositories"][repo]["generation"], 1, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], true, "{after}");
+
+    // Job B later grows: #1 is emitted again and reopened, as before.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 80 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v3 = f.pass();
+    assert_eq!(v3["reopened"], json!([fk1.clone()]), "{v3}");
+    assert_eq!(f.finding(&fk1)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_open_finding_stays_open_when_ci_fails_while_others_open_and_close() {
+    let repo = "example-owner/app";
+    for case in ["broken_file", "gh_fails", "ont_get_fails"] {
+        let mut f = F::quiet();
+        ci_set_repo_policy(&mut f, &[repo]);
+        let t0 = f.now() - 300 * 60;
+        let mut runs = Vec::new();
+        for i in 0..40 {
+            runs.push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200)],
+            ));
+        }
+        for j in 0..20 {
+            let i = 40 + j;
+            runs.push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 260)],
+            ));
+        }
+        ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+        let fk_ci = k("ci", &format!("ci level {repo} #1"));
+
+        // Open another detector's finding (`services`) and `ci level` (`services` runs before `ci`).
+        probe(&mut f, "closing.service");
+        let fk_close = k("services", "failed closing.service");
+        let v1 = f.pass();
+        assert_eq!(
+            v1["opened"],
+            json!([fk_close.clone(), fk_ci.clone()]),
+            "{case}: {v1}"
+        );
+
+        // Clear `closing.service` and run one clean pass so the next pass closes it (R56).
+        f.failed_units.clear();
+        let v2 = f.pass();
+        assert_eq!(v2["closed"], json!([]), "{case}: {v2}");
+        assert_eq!(f.finding(&fk_close)["state"], "open", "{case}");
+        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
+
+        // Introduce the `ci` failure and a new `services` failure for the same pass.
+        probe(&mut f, "opening.service");
+        let fk_open = k("services", "failed opening.service");
+        match case {
+            "broken_file" => {
+                std::fs::write(f.dir.join("ci-levels.json"), b"{not valid json").unwrap();
+            }
+            "gh_fails" => {
+                f.gh_actions_runs.insert(repo.into(), exited(1, "", "boom"));
+                f.at(60);
+            }
+            "ont_get_fails" => {
+                f.refuse.insert("get".into(), "store_down".into());
+            }
+            _ => unreachable!(),
+        }
+
+        let v3 = f.pass();
+        assert_eq!(
+            v3["detectors"]["ci"],
+            json!({"state": "unreadable", "signals": 1}),
+            "{case}: {v3}"
+        );
+        let opened = v3["opened"].as_array().unwrap();
+        let closed = v3["closed"].as_array().unwrap();
+        assert!(
+            opened.contains(&json!(fk_open.clone())),
+            "{case}: other finding did not open: {v3}"
+        );
+        assert_eq!(f.finding(&fk_open)["state"], "open", "{case}");
+        assert_eq!(
+            closed,
+            &vec![json!(fk_close.clone())],
+            "{case}: expected only {fk_close} to close: {v3}"
+        );
+        assert_eq!(f.finding(&fk_close)["state"], "closed", "{case}");
+        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
+    }
+}
+
+fn ci_seed_over(repo: &str) -> (F, Value) {
+    let mut f = F::quiet();
+    ci_set_repo_policy(&mut f, &[repo]);
+    let (now, t0) = (f.now(), f.now() - 18_000);
+    let runs = (0..60)
+        .map(|i| {
+            ci_run_row(
+                i + 1,
+                t0 + i * 60,
+                &[("ci/a", if i < 40 { 200 } else { 260 })],
+            )
+        })
+        .collect();
+    let lv = ci_levels_with_runs(repo, now, runs);
+    ci_write_levels(&f, &lv);
+    (f, lv)
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_lost_file_skips_dismissed_generations_and_keeps_base() {
+    let repo = "example-owner/app";
+    let fk = |g| k("ci", &format!("ci level {repo} #{g}"));
+    let rec = |g, st, now| json!({"detector": "watch:ci", "kind": "incident", "severity": "act", "state": st, "summary": format!("ci level {repo} #{g}: ci/a 200 s to 260 s (+30 %)"), "evidence": "old", "last_seen_at": utc(now - 86400)});
+    let lvl = |f: &F| ci_read_levels(f)["repositories"][repo]["levels"]["ci/a"]["base"].clone();
+    let (mut f, _) = ci_seed_over(repo);
+    for g in [1, 2] {
+        f.plant(&fk(g), rec(g, "dismissed", f.now()));
+    }
+    assert_eq!(f.pass()["opened"], json!([fk(3)]));
+    assert_eq!(lvl(&f), 200);
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.finding(&fk(3))["state"], "open");
+    assert_eq!(lvl(&f), 200);
+    f.findings.get_mut(&fk(3)).unwrap()["state"] = json!("dismissed");
+    assert_eq!(f.pass()["detectors"]["ci"]["state"], "ok");
+    assert_eq!(lvl(&f), 260);
+    let (mut fc, _) = ci_seed_over(repo);
+    fc.plant(&fk(1), rec(1, "closed", fc.now()));
+    assert_eq!(fc.pass()["reopened"], json!([fk(1)]));
+    assert_eq!(fc.finding(&fk(1))["state"], "open");
+    let (mut fl, lv) = ci_seed_over(repo);
+    (1..=101).for_each(|g| fl.plant(&fk(g), rec(g, "dismissed", fl.now())));
+    std::fs::write(fl.dir.join("ci-levels.json"), format!("{lv}\n")).unwrap();
+    assert_eq!(fl.pass()["opened"], json!([]));
+    assert_eq!(ci_read_levels(&fl)["repositories"][repo]["generation"], 101);
+    assert_eq!(fl.pass()["opened"], json!([fk(102)]));
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_missing_policy_or_repositories_keeps_open_finding() {
+    let repo = "example-owner/app";
+    for has_policy in [false, true] {
+        let (mut f, _) = ci_seed_over(repo);
+        let fk = k("ci", &format!("ci level {repo} #1"));
+        assert_eq!(f.pass()["opened"], json!([fk.clone()]));
+        if has_policy {
+            set_policy(&mut f, json!({}));
+        } else {
+            f.policy = None;
+        }
+        for _ in 0..2 {
+            assert_eq!(f.pass()["closed"], json!([]));
+            assert_eq!(f.finding(&fk)["state"], "open");
+        }
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_missing_levels_and_short_over_keep_finding_open() {
+    let (a, b) = ("example-owner/a", "example-owner/b");
+    let fk = |r| k("ci", &format!("ci level {r} #1"));
+    let empty = || json_reply(true, &json!([]));
+    let (mut f, _) = ci_seed_over(a);
+    let t0 = f.now() - 18_000;
+    let runs = |n, s| {
+        (0..n)
+            .map(|i: u64| ci_run_row(i + 1, t0 + i * 60, &[("ci/a", s)]))
+            .collect::<Vec<_>>()
+    };
+    f.gh_actions_runs.insert(a.into(), empty());
+    assert_eq!(f.pass()["opened"], json!([fk(a)]));
+    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
+    for _ in 0..5 {
+        assert_eq!(f.pass()["closed"], json!([]));
+        assert_eq!(f.finding(&fk(a))["state"], "open");
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(a, f.now(), runs(40, 200)));
+    assert_eq!(f.pass_close2()["closed"], json!([fk(a)]));
+    let (mut f2, mut lv) = ci_seed_over(a);
+    lv["repositories"][b] = lv["repositories"][a].clone();
+    ci_set_repo_policy(&mut f2, &[a, b]);
+    ci_write_levels(&f2, &lv);
+    assert_eq!(f2.pass()["opened"].as_array().unwrap().len(), 2);
+    lv = ci_read_levels(&f2);
+    lv["repositories"][a]["runs"] = json!(runs(40, 200));
+    lv["repositories"].as_object_mut().unwrap().remove(b);
+    f2.gh_actions_runs.insert(b.into(), empty());
+    ci_write_levels(&f2, &lv);
+    assert_eq!(f2.pass_close2()["closed"], json!([fk(a)]));
+    assert_eq!(f2.finding(&fk(b))["state"], "open");
+    let (mut f3, _) = ci_seed_over(a);
+    assert_eq!(f3.pass()["opened"], json!([fk(a)]));
+    let mut lv3 = ci_read_levels(&f3);
+    lv3["repositories"][a]["runs"] = json!(runs(19, 200));
+    ci_write_levels(&f3, &lv3);
+    for _ in 0..2 {
+        assert_eq!(f3.pass()["closed"], json!([]));
+        assert_eq!(f3.finding(&fk(a))["state"], "open");
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_new_job_without_level_keeps_finding_open_under_200_rows() {
+    let repo = "example-owner/app";
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let (mut f, _) = ci_seed_over(repo);
+    let t0 = f.now() - 18_000;
+    let ab = [("ci/a", 260), ("ci/b", 200)];
+    let rare = [("ci/b", 200), ("ci/rare", 200)];
+    let row = |i: u64, j: &[(&str, u64)]| ci_run_row(i + 1, t0 + i * 60, j);
+    assert_eq!(f.pass()["opened"], json!([fk.clone()]));
+    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
+    let mut rows: Vec<_> = (0..40)
+        .map(|i| row(i, if i == 0 { &ab[1..] } else { &ab }))
+        .collect();
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows.clone()));
+    for _ in 0..2 {
+        assert_eq!(f.pass()["closed"], json!([]));
+        assert_eq!(f.finding(&fk)["state"], "open");
+    }
+    rows.push(row(40, &ab));
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows));
+    assert_eq!(f.pass_close2()["closed"], json!([fk.clone()]));
+    let (mut f2, _) = ci_seed_over(repo);
+    assert_eq!(f2.pass()["opened"], json!([fk.clone()]));
+    let r200 = (0..200)
+        .map(|i| row(i, if i == 199 { &rare } else { &ab[1..] }))
+        .collect();
+    ci_write_levels(&f2, &ci_levels_with_runs(repo, f2.now(), r200));
+    assert_eq!(f2.pass_close2()["closed"], json!([fk]));
 }
