@@ -500,26 +500,37 @@ class SecondPassTest(unittest.TestCase):
             p = self._run_pr(env_extra={"AP_POLICY_FILE": str(self.root / "missing.json" if body is None else pf)})
             self.assertEqual((p.returncode, len(p.stderr.strip().splitlines()), any(e["cmd"] == "ap" for e in self._events())), (1, 1, False), repr(body))
 
-    def test_tracked_sensitive_data_vs_code_and_test_exempt(self):
+    def test_changed_sensitive_data_vs_code(self):
         def add(rels, msg):
             for r in rels:
                 (self.wt / r).parent.mkdir(parents=True, exist_ok=True); (self.wt / r).write_text(f"{msg}\n", encoding="utf-8")
             _git(self.wt, "add", "."); _git(self.wt, "commit", "-qm", msg)
             return _git(self.wt, "rev-parse", "HEAD")
-        _git(self.wt, "checkout", "-q", "main")
-        _git(self.wt, "update-ref", "refs/remotes/origin/main", add(("fixtures/pupil.csv", "test/student.txt", "tests/private.json"), "t"))
-        _git(self.wt, "checkout", "-qb", "code-ok")
+        _git(self.wt, "checkout", "-qb", "code-ok", "origin/main")
         self.assertEqual(self._run_pr(add(("src/student-view.ts", "private_notes.py"), "c")).returncode, 0)
         self.out.unlink(); Path(f"{self.out}.prompt.md").unlink()
         for bad in ("docs/student_list.CSV", "src/private.json", "tests/private.json"):
             _git(self.wt, "checkout", "-qb", f"b-{bad.replace('/', '-')}", "origin/main")
             p = self._run_pr(add((bad,), bad))
             self.assertEqual((p.returncode, bad in p.stderr), (1, True), bad)
+
+    def test_unchanged_tracked_sensitive_passes_changed_refuses(self):
+        def add(rels, msg):
+            for r in rels:
+                (self.wt / r).parent.mkdir(parents=True, exist_ok=True); (self.wt / r).write_text(f"{msg}\n", encoding="utf-8")
+            _git(self.wt, "add", "."); _git(self.wt, "commit", "-qm", msg)
+            return _git(self.wt, "rev-parse", "HEAD")
         _git(self.wt, "checkout", "-q", "main")
-        _git(self.wt, "update-ref", "refs/remotes/origin/main", add(("data/students.xlsx",), "d"))
-        _git(self.wt, "checkout", "-qb", "u")
-        p = self._run_pr(add(("a.txt",), "u"))
-        self.assertEqual((p.returncode, "data/students.xlsx" in p.stderr), (1, True))
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", add(("private-database.json", "docs/student-schema.json"), "base-data"))
+        _git(self.wt, "checkout", "-qb", "other", "origin/main")
+        p_ok = self._run_pr(add(("a.txt",), "other"))
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertTrue(any(e["cmd"] == "ap" for e in self._events()))
+        self.out.unlink(); Path(f"{self.out}.prompt.md").unlink()
+        _git(self.wt, "checkout", "-qb", "touch-schema", "origin/main")
+        p_bad = self._run_pr(add(("docs/student-schema.json",), "edit-schema"))
+        self.assertEqual((p_bad.returncode, "docs/student-schema.json" in p_bad.stderr), (1, True))
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
 
     def test_answer_completeness_and_fault_count(self):
         for ans in ("none for 1, 2, 3, 5, 6: ok\nfaults: 0\nnone against.\n", "FAULT 1 (question 1): a.py:1\nnone for 2, 3, 4, 5, 6: ok\nfaults: 2\nnone against.\n", "none for 1, 2, 3, 4, 5, 6: ok\nfaults: 0\n   \n", "none for 1, 2, 3, 4, 5, 6: ok\nfaults: 0\nfaults: 0\nok\n"):

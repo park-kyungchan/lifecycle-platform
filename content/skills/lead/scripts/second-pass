@@ -19,7 +19,6 @@ HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
 IGNORED_BUILD_DIRS = frozenset({"node_modules", "target", ".venv", "__pycache__", ".git"})
 DATA_EXTS = frozenset("csv tsv xls xlsx json jsonl ndjson txt pdf hwp hwpx doc docx db sqlite sqlite3 parquet zip png jpg jpeg webp heic mp3 m4a mp4 wav".split())
-EXEMPT_TRACKED_DIRS = frozenset({"tests", "test", "fixtures"})
 FAULTS_LINE_RE = re.compile(r"^faults: ([0-9]+)$")
 FAULT_LINE_RE = re.compile(r"^FAULT [0-9]+ \(question ([0-9]+)\)")
 NONE_FOR_RE = re.compile(r"^none for ([1-6](?:\s*,\s*(?:and\s+)?[1-6]|\s+and\s+[1-6])*)(?=$|[:.\s*(])")
@@ -134,7 +133,7 @@ def load_fe(git):
     raise ValueError(f"no valid front_end.paths in {qpath(policy_path)} and no {FE_LIST}")
 
 
-def is_sensitive_tracked(path):
+def is_sensitive_changed(path):
     parts = [p for p in path.split("/") if p]
     if not parts:
         return False
@@ -142,17 +141,6 @@ def is_sensitive_tracked(path):
         return True
     _, ext = os.path.splitext(parts[-1])
     return ext.lstrip(".").lower() in DATA_EXTS and any(SENSITIVE_WORD_RE.search(p) for p in parts)
-
-
-def find_sensitive_tracked(git, changed_set):
-    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-z"])
-    if proc.returncode != 0:
-        raise RuntimeError("git ls-files tracked check failed")
-    return [
-        p for raw in proc.stdout.split(b"\0") if raw
-        for p in (raw.decode("utf-8", "surrogateescape"),)
-        if p not in changed_set and is_sensitive_tracked(p) and not (set(p.split("/")[:-1]) & EXEMPT_TRACKED_DIRS)
-    ]
 
 
 def find_sensitive_ignored(git):
@@ -317,16 +305,13 @@ def main(argv):
     if diff.returncode != 0:
         return die("git diff --name-only failed")
     changed = [x.decode("utf-8", "surrogateescape") for x in diff.stdout.split(b"\0") if x]
-    private_hits = [p for p in changed if is_sensitive_tracked(p)]
+    private_hits = [p for p in changed if is_sensitive_changed(p)]
     if private_hits:
         return die(f"private path in change: {', '.join(qpath(p) for p in private_hits[:5])}")
     try:
-        tracked_hits = find_sensitive_tracked(git, set(changed))
         ignored_hits = find_sensitive_ignored(git)
     except RuntimeError as exc:
         return die(str(exc))
-    if tracked_hits:
-        return die(f"tracked path may hold pupil data: {', '.join(qpath(p) for p in tracked_hits[:5])}")
     if ignored_hits:
         return die(f"ignored path may hold pupil data: {', '.join(qpath(p) for p in ignored_hits[:5])}")
     try:
