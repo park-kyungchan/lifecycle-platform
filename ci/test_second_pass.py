@@ -11,6 +11,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "content/skills/lead/scripts/second-pass"
+REAL_TEMPLATE = REPO / "content/skills/lead/assets/second-pass.md"
 
 FAKE_CLI = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -42,7 +43,7 @@ elif cmd == "ap":
         sys.stderr.write(state["ap_stderr"])
     if state.get("ap_rc") == 2:
         sys.exit(2)
-    out_text = state.get("ap_answer", "second pass answer\n")
+    out_text = state.get("ap_answer", "second pass answer\nfaults: 0\n")
     rec = state.get("ap_record", {"state": "ok", "cause": None, "unmet": None})
     if rec.get("state") == "ok":
         with open(req["out"], "w", encoding="utf-8") as fh:
@@ -147,12 +148,27 @@ class SecondPassTest(unittest.TestCase):
 
     def test_request_members_default_high_and_output(self):
         before = _snapshot(self.wt)
+        record = {
+            "state": "ok",
+            "cause": None,
+            "unmet": None,
+            "start": "2026-12-27T08:00:00Z",
+            "end": "2026-12-27T08:01:23Z",
+            "turns": 3,
+            "tokens": {"input": 1000, "output": 250, "cache_read": 400, "cache_creation": 0},
+        }
         p = self._run(
             ["42", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
-            {"pr_head": self.head, "ap_answer": "Finding 1\n"},
+            {"pr_head": self.head, "ap_answer": "Finding 1\nfaults: 1\n", "ap_record": record},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, "Finding 1\n")
+        self.assertEqual(p.stdout, "Finding 1\nfaults: 1\n")
+        self.assertIn("83s", p.stderr)
+        self.assertIn("input=1000", p.stderr)
+        self.assertIn("output=250", p.stderr)
+        self.assertIn("cache_read=400", p.stderr)
+        self.assertIn("cache_creation=0", p.stderr)
+        self.assertIn("turns=3", p.stderr)
         self.assertEqual(_snapshot(self.wt), before)
 
         events = self._events()
@@ -326,6 +342,128 @@ class SecondPassTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("second-pass.md", p.stderr)
         self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+    def test_real_template_placeholders_once(self):
+        text = REAL_TEMPLATE.read_text(encoding="utf-8")
+        for placeholder in ("{{base}}", "{{head}}", "{{goal}}"):
+            self.assertEqual(text.count(placeholder), 1, placeholder)
+
+    def test_private_changed_path_refused(self):
+        (self.wt / "private").mkdir()
+        (self.wt / "private/note.txt").write_text("x\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "private-exact")
+        head_exact = _git(self.wt, "rev-parse", "HEAD")
+        p_exact = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head_exact},
+        )
+        self.assertEqual(p_exact.returncode, 1)
+        self.assertIn("private/note.txt", p_exact.stderr)
+        self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+        for i in range(1, 7):
+            d = self.wt / f"private-{i}"
+            d.mkdir()
+            (d / "note.txt").write_text("x\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "private-dirs")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 1)
+        listed = p.stderr.strip().split(": ", 2)[-1].split(", ")
+        self.assertEqual(len(listed), 5)
+        self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+    def test_ignored_sensitive_path_refused(self):
+        (self.wt / ".gitignore").write_text("ignored-*/\n*.csv\n", encoding="utf-8")
+        _git(self.wt, "add", ".gitignore")
+        _git(self.wt, "commit", "-qm", "gitignore")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        (self.wt / "ignored-a").mkdir()
+        (self.wt / "ignored-a/pupil-list.txt").write_text("x\n", encoding="utf-8")
+        (self.wt / "ignored-students").mkdir()
+        (self.wt / "ignored-students/x.txt").write_text("x\n", encoding="utf-8")
+        (self.wt / "ignored-private").mkdir()
+        (self.wt / "ignored-private/x.txt").write_text("x\n", encoding="utf-8")
+        (self.wt / "foo_student.csv").write_text("x\n", encoding="utf-8")
+        (self.wt / "bar.pupils.csv").write_text("x\n", encoding="utf-8")
+        (self.wt / "z_private.csv").write_text("x\n", encoding="utf-8")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("ignored path", p.stderr)
+        self.assertEqual(len(p.stderr.strip().splitlines()), 1)
+        # At most five paths listed.
+        listed = p.stderr.strip().split(": ", 2)[-1].split(", ")
+        self.assertLessEqual(len(listed), 5)
+        self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+    def test_ignored_target_and_node_modules_pass(self):
+        (self.wt / ".gitignore").write_text("target/\nnode_modules/\n", encoding="utf-8")
+        _git(self.wt, "add", ".gitignore")
+        _git(self.wt, "commit", "-qm", "gitignore-deps")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        (self.wt / "target/debug").mkdir(parents=True)
+        (self.wt / "target/debug/app").write_text("bin\n", encoding="utf-8")
+        (self.wt / "node_modules/pkg").mkdir(parents=True)
+        (self.wt / "node_modules/pkg/index.js").write_text("ok\n", encoding="utf-8")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_newline_in_path_refused(self):
+        (self.wt / ".gitignore").write_text("*.csv\n", encoding="utf-8")
+        _git(self.wt, "add", ".gitignore")
+        _git(self.wt, "commit", "-qm", "gitignore-nl")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        (self.wt / "line1\nline2_students.csv").write_text("x\n", encoding="utf-8")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(p.stderr.strip().splitlines()), 1)
+        self.assertIn("line1\\nline2_students.csv", p.stderr)
+        self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+    def test_answer_empty_refused(self):
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_answer": ""},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("not looked at:", p.stderr)
+
+    def test_answer_cut_before_faults_line_refused(self):
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_answer": "none for 1: looked at main\n"},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("not looked at:", p.stderr)
+
+    def test_answer_whole_accepted(self):
+        body = "none for 1: looked at main\nfaults: 0\nnone against.\n"
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_answer": body},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, body)
 
 
 if __name__ == "__main__":

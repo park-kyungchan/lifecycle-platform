@@ -1,118 +1,346 @@
 #!/usr/bin/env python3
 """Run a fresh Gemini second pass on a PR worktree before lead-review (advice only)."""
-import argparse, json, os, re, shutil, subprocess, sys, tempfile
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 FE_LIST = "ci/front-end.json"
-REPO_RE, URL_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+URL_REPO_RE = re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
 HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
+FAULTS_LINE_RE = re.compile(r"^faults: [0-9]+$")
+TOKEN_KEYS = ("input", "output", "cache_read", "cache_creation")
+PLACEHOLDERS = ("{{base}}", "{{head}}", "{{goal}}")
 TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "second-pass.md"
 
-def die(msg): print(f"second-pass: {msg}", file=sys.stderr); return 1
-def run(argv, **kw): return subprocess.run(argv, capture_output=True, text=True, errors="replace", **kw)
+
+def die(msg):
+    print(f"second-pass: {msg}", file=sys.stderr)
+    return 1
+
+
+def fmt_path(path):
+    clean = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return clean.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, errors="replace", **kw)
+
+
+def run_bytes(argv):
+    return subprocess.run(argv, capture_output=True)
+
 
 def seg_match(pat, text):
-    pi = ti = mark = 0; star = None
+    pi = 0
+    ti = 0
+    mark = 0
+    star = None
     while ti < len(text):
-        if pi < len(pat) and pat[pi] == "*": star, mark, pi = pi, ti, pi + 1
-        elif pi < len(pat) and pat[pi] == text[ti]: pi, ti = pi + 1, ti + 1
-        elif star is not None: mark, pi, ti = mark + 1, star + 1, mark + 1
-        else: return False
-    while pi < len(pat) and pat[pi] == "*": pi += 1
+        if pi < len(pat) and pat[pi] == "*":
+            star = pi
+            mark = ti
+            pi += 1
+        elif pi < len(pat) and pat[pi] == text[ti]:
+            pi += 1
+            ti += 1
+        elif star is not None:
+            mark += 1
+            pi = star + 1
+            ti = mark
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
     return pi == len(pat)
 
+
 def fe_match(pattern, path):
-    if not path or path.startswith("/"): return False
-    ps, ts = pattern.split("/"), path.split("/")
-    n, m = len(ps), len(ts); dp = [[False] * (m + 1) for _ in range(n + 1)]; dp[n][m] = True
+    if not path or path.startswith("/"):
+        return False
+    ps = pattern.split("/")
+    ts = path.split("/")
+    n = len(ps)
+    m = len(ts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[n][m] = True
     for i in range(n - 1, -1, -1):
         if ps[i] == "**":
-            for j in range(m, -1, -1): dp[i][j] = (j < m) if i == n - 1 else (dp[i + 1][j] or (j < m and dp[i][j + 1]))
+            for j in range(m, -1, -1):
+                if i == n - 1:
+                    dp[i][j] = j < m
+                else:
+                    dp[i][j] = dp[i + 1][j] or (j < m and dp[i][j + 1])
         else:
-            for j in range(m - 1, -1, -1): dp[i][j] = seg_match(ps[i], ts[j]) and dp[i + 1][j + 1]
+            for j in range(m - 1, -1, -1):
+                dp[i][j] = seg_match(ps[i], ts[j]) and dp[i + 1][j + 1]
     return dp[0][0]
 
+
 def load_fe(git):
-    revs = ["HEAD"] + (["refs/remotes/origin/main"] if run([*git, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).returncode == 0 else [])
+    revs = ["HEAD"]
+    if run([*git, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).returncode == 0:
+        revs.append("refs/remotes/origin/main")
     docs = []
     for rev in revs:
-        if run([*git, "cat-file", "-e", f"{rev}:{FE_LIST}"]).returncode != 0: continue
-        p = run([*git, "show", f"{rev}:{FE_LIST}"])
-        if p.returncode != 0: raise ValueError(f"cannot read {FE_LIST} at {rev}")
-        d = json.loads(p.stdout)
-        if not isinstance(d, dict) or not isinstance(d.get("paths"), list) or not all(isinstance(x, str) for x in d["paths"]):
+        if run([*git, "cat-file", "-e", f"{rev}:{FE_LIST}"]).returncode != 0:
+            continue
+        proc = run([*git, "show", f"{rev}:{FE_LIST}"])
+        if proc.returncode != 0:
+            raise ValueError(f"cannot read {FE_LIST} at {rev}")
+        data = json.loads(proc.stdout)
+        paths_ok = isinstance(data, dict) and isinstance(data.get("paths"), list)
+        if not paths_ok or not all(isinstance(x, str) for x in data["paths"]):
             raise ValueError(f"invalid {FE_LIST} at {rev}")
-        nt = d.get("not")
+        nt = data.get("not")
         if nt is not None and (not isinstance(nt, list) or not all(isinstance(x, str) for x in nt)):
             raise ValueError(f"invalid {FE_LIST} `not` at {rev}")
-        docs.append((d["paths"], nt))
+        docs.append((data["paths"], nt))
     if docs:
         paths = list(dict.fromkeys([*(x for ps, _ in docs for x in ps), FE_LIST]))
-        nots = list(set.intersection(*(set(nt) for _, nt in docs))) if all(nt is not None for _, nt in docs) else []
+        if all(nt is not None for _, nt in docs):
+            nots = list(set.intersection(*(set(nt) for _, nt in docs)))
+        else:
+            nots = []
         return paths, nots
-    try: fe = json.loads(Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json").read_text(encoding="utf-8")).get("front_end")
-    except OSError: return [], []
-    return (list(fe["paths"]), []) if isinstance(fe, dict) and isinstance(fe.get("paths"), list) and all(isinstance(x, str) for x in fe["paths"]) else ([], [])
+    policy_path = Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json")
+    try:
+        fe = json.loads(policy_path.read_text(encoding="utf-8")).get("front_end")
+    except OSError:
+        return [], []
+    if isinstance(fe, dict) and isinstance(fe.get("paths"), list) and all(isinstance(x, str) for x in fe["paths"]):
+        return list(fe["paths"]), []
+    return [], []
+
+
+def find_private_changed(changed):
+    hits = []
+    for path in changed:
+        dirs = path.split("/")[:-1]
+        if any(d.lower() == "private" or d.lower().startswith("private-") for d in dirs):
+            hits.append(path)
+    return hits
+
+
+def find_sensitive_ignored(git):
+    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"])
+    if proc.returncode != 0:
+        raise RuntimeError("git ls-files ignored check failed")
+    hits = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        path = raw.decode("utf-8", "surrogateescape")
+        parts = [p for p in path.rstrip("/").split("/") if p]
+        if any(SENSITIVE_WORD_RE.search(part) for part in parts):
+            hits.append(path)
+    return hits
+
 
 def render(template, values):
-    out, i = [], 0
+    out = []
+    i = 0
     while i < len(template):
         hit = next(((k, v) for k, v in values.items() if template.startswith(k, i)), None)
-        if hit: out.append(hit[1]); i += len(hit[0])
-        else: out.append(template[i]); i += 1
+        if hit:
+            out.append(hit[1])
+            i += len(hit[0])
+        else:
+            out.append(template[i])
+            i += 1
     return "".join(out)
 
+
+def parse_rfc3339(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def elapsed_seconds(rec):
+    start = parse_rfc3339(rec.get("start"))
+    end = parse_rfc3339(rec.get("end"))
+    if start is None or end is None:
+        return None
+    return max(0, int((end - start).total_seconds()))
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def format_usage(rec):
+    secs = elapsed_seconds(rec)
+    secs_txt = f"{secs}s" if secs is not None else "seconds=unknown"
+    parts = [secs_txt]
+    tokens = rec.get("tokens")
+    if isinstance(tokens, dict):
+        tok_parts = [f"{k}={tokens[k]}" for k in TOKEN_KEYS if is_int(tokens.get(k))]
+        if tok_parts:
+            parts.append("tokens " + " ".join(tok_parts))
+        else:
+            parts.append("tokens=unknown")
+    else:
+        parts.append("tokens=unknown")
+    turns = rec.get("turns")
+    if is_int(turns):
+        parts.append(f"turns={turns}")
+    return ", ".join(parts)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Run a fresh Gemini second pass on a PR worktree.")
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--goal-file", required=True)
+    parser.add_argument("--worktree", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--effort", choices=("medium", "high"), default="high")
+    return parser.parse_args(argv)
+
+
 def main(argv):
-    ap = argparse.ArgumentParser(description="Run a fresh Gemini second pass on a PR worktree.")
-    ap.add_argument("pr", type=int); ap.add_argument("--repo", default=""); ap.add_argument("--goal-file", required=True)
-    ap.add_argument("--worktree", required=True); ap.add_argument("--out", required=True); ap.add_argument("--effort", choices=("medium", "high"), default="high")
-    args = ap.parse_args(argv)
-    if args.pr < 1: return die("pull request number must be positive")
-    wt, out_path = os.path.abspath(args.worktree), os.path.abspath(args.out)
+    args = parse_args(argv)
+    if args.pr < 1:
+        return die("pull request number must be positive")
+    wt = os.path.abspath(args.worktree)
+    out_path = os.path.abspath(args.out)
     prompt_path = f"{out_path}.prompt.md"
-    if not os.path.isdir(wt): return die(f"worktree does not exist: {wt}")
+    if not os.path.isdir(wt):
+        return die(f"worktree does not exist: {wt}")
     git = ["git", "--no-optional-locks", "-C", wt]
     st = run([*git, "status", "--porcelain", "--ignore-submodules=all"])
-    if st.returncode != 0: return die(f"cannot read worktree: run git -C {wt} status")
-    if st.stdout: return die(f"worktree is dirty: run git -C {wt} status and commit or stash changes")
-    hd = run([*git, "rev-parse", "--verify", "HEAD"]); head = hd.stdout.strip()
-    if hd.returncode != 0 or not HEX_RE.match(head): return die(f"cannot read HEAD: run git -C {wt} status")
-    repo = args.repo or (m.group(1) if (m := URL_REPO_RE.search(run([*git, "config", "--get", "remote.origin.url"]).stdout.strip())) else "")
-    if not REPO_RE.match(repo) or any(s in (".", "..") for s in repo.split("/")): return die("cannot determine --repo owner/name")
+    if st.returncode != 0:
+        return die(f"cannot read worktree: run git -C {wt} status")
+    if st.stdout:
+        return die(f"worktree is dirty: run git -C {wt} status and commit or stash changes")
+    hd = run([*git, "rev-parse", "--verify", "HEAD"])
+    head = hd.stdout.strip()
+    if hd.returncode != 0 or not HEX_RE.match(head):
+        return die(f"cannot read HEAD: run git -C {wt} status")
+    repo = args.repo
+    if not repo:
+        origin = run([*git, "config", "--get", "remote.origin.url"])
+        if origin.returncode != 0:
+            return die("cannot determine --repo owner/name")
+        match = URL_REPO_RE.search(origin.stdout.strip())
+        repo = match.group(1) if match else ""
+    if not REPO_RE.match(repo) or any(s in (".", "..") for s in repo.split("/")):
+        return die("cannot determine --repo owner/name")
     gh = run(["gh", "pr", "view", str(args.pr), "-R", repo, "--json", "headRefOid"])
-    if gh.returncode != 0: return die(f"gh pr view failed: {((gh.stderr or gh.stdout).strip().splitlines() or [f'exit {gh.returncode}'])[0]}")
-    try: pr_head = json.loads(gh.stdout).get("headRefOid", "")
-    except ValueError: return die("gh pr view returned invalid JSON")
-    if not isinstance(pr_head, str) or not HEX_RE.match(pr_head): return die("gh pr view returned no headRefOid")
-    if head != pr_head: return die(f"HEAD {head[:12]} != PR #{args.pr} head {pr_head[:12]}: run git -C {wt} fetch origin pull/{args.pr}/head && git -C {wt} checkout --detach FETCH_HEAD")
-    mb = run([*git, "merge-base", "origin/main", "HEAD"]); base = mb.stdout.strip()
-    if mb.returncode != 0 or not HEX_RE.match(base): return die(f"cannot compute merge-base with origin/main: run git -C {wt} fetch origin main")
-    try: fe_paths, fe_not = load_fe(git)
-    except (OSError, ValueError) as exc: return die(str(exc))
-    diff = subprocess.run([*git, "-c", "core.quotePath=false", "diff", "--name-only", "-z", base, head], capture_output=True)
-    if diff.returncode != 0: return die("git diff --name-only failed")
+    if gh.returncode != 0:
+        lines = (gh.stderr or gh.stdout).strip().splitlines()
+        reason = lines[0] if lines else f"exit {gh.returncode}"
+        return die(f"gh pr view failed: {reason}")
+    try:
+        pr_head = json.loads(gh.stdout).get("headRefOid", "")
+    except ValueError:
+        return die("gh pr view returned invalid JSON")
+    if not isinstance(pr_head, str) or not HEX_RE.match(pr_head):
+        return die("gh pr view returned no headRefOid")
+    if head != pr_head:
+        hint = f"git -C {wt} fetch origin pull/{args.pr}/head && git -C {wt} checkout --detach FETCH_HEAD"
+        return die(f"HEAD {head[:12]} != PR #{args.pr} head {pr_head[:12]}: run {hint}")
+    mb = run([*git, "merge-base", "origin/main", "HEAD"])
+    base = mb.stdout.strip()
+    if mb.returncode != 0 or not HEX_RE.match(base):
+        return die(f"cannot compute merge-base with origin/main: run git -C {wt} fetch origin main")
+    diff = run_bytes([*git, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head])
+    if diff.returncode != 0:
+        return die("git diff --name-only failed")
     changed = [x.decode("utf-8", "surrogateescape") for x in diff.stdout.split(b"\0") if x]
+    private_hits = find_private_changed(changed)
+    if private_hits:
+        shown = ", ".join(fmt_path(p) for p in private_hits[:5])
+        return die(f"private path in change: {shown}")
+    try:
+        ignored_hits = find_sensitive_ignored(git)
+    except RuntimeError as exc:
+        return die(str(exc))
+    if ignored_hits:
+        shown = ", ".join(fmt_path(p) for p in ignored_hits[:5])
+        return die(f"ignored path may hold pupil data: {shown}")
+    try:
+        fe_paths, fe_not = load_fe(git)
+    except (OSError, ValueError) as exc:
+        return die(str(exc))
     fe_hits = [f for f in changed if any(fe_match(p, f) for p in fe_paths) and not any(fe_match(p, f) for p in fe_not)]
-    if fe_hits: return die(f"front-end change gets no Gemini second pass: {', '.join(fe_hits[:5])}")
-    try: tmpl, goal = TEMPLATE.read_text(encoding="utf-8"), Path(args.goal_file).read_text(encoding="utf-8")
-    except OSError as exc: return die(str(exc))
-    if not all(k in tmpl for k in ("{{base}}", "{{head}}", "{{goal}}")): return die(f"template missing placeholder: {TEMPLATE}")
+    if fe_hits:
+        shown = ", ".join(fmt_path(p) for p in fe_hits[:5])
+        return die(f"front-end change gets no Gemini second pass: {shown}")
+    try:
+        tmpl = TEMPLATE.read_text(encoding="utf-8")
+        goal = Path(args.goal_file).read_text(encoding="utf-8")
+    except OSError as exc:
+        return die(str(exc))
+    if not all(k in tmpl for k in PLACEHOLDERS):
+        return die(f"template missing placeholder: {TEMPLATE}")
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(prompt_path).write_text(render(tmpl, {"{{base}}": base, "{{head}}": head, "{{goal}}": goal}), encoding="utf-8")
+    rendered = render(tmpl, {"{{base}}": base, "{{head}}": head, "{{goal}}": goal})
+    Path(prompt_path).write_text(rendered, encoding="utf-8")
     tmp = tempfile.mkdtemp(prefix="second-pass-")
     try:
-        req = {"role": "reviewer", "runtime": "agy", "model": f"gemini-helium-{args.effort}", "effort": args.effort, "host": "pc", "account": "/root/.agy-accounts/a", "cwd": wt, "prompt": prompt_path, "out": out_path, "timeout_seconds": 1500, "place_wait_seconds": 3600, "limits": {"scratch": os.path.join(os.path.realpath(tmp), "scratch")}}
-        try: proc = run(["ap", "run"], input=json.dumps(req))
-        except OSError as exc: return die(f"cannot start ap run: {exc}")
-    finally: shutil.rmtree(tmp, ignore_errors=True)
-    try: rec = json.loads(proc.stdout) if proc.stdout.strip() else None
-    except ValueError: rec = None
-    if isinstance(rec, dict) and rec.get("state") == "ok" and proc.returncode == 0:
-        sys.stdout.write(Path(out_path).read_text(encoding="utf-8")); return 0
-    if isinstance(rec, dict):
+        req = {
+            "role": "reviewer",
+            "runtime": "agy",
+            "model": f"gemini-helium-{args.effort}",
+            "effort": args.effort,
+            "host": "pc",
+            "account": "/root/.agy-accounts/a",
+            "cwd": wt,
+            "prompt": prompt_path,
+            "out": out_path,
+            "timeout_seconds": 1500,
+            "place_wait_seconds": 3600,
+            "limits": {"scratch": os.path.join(os.path.realpath(tmp), "scratch")},
+        }
+        try:
+            proc = run(["ap", "run"], input=json.dumps(req))
+        except OSError as exc:
+            return die(f"not looked at: cannot start ap run: {exc}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        rec = json.loads(proc.stdout) if proc.stdout.strip() else None
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        lines = proc.stderr.strip().splitlines()
+        reason = lines[0] if lines else f"ap run exit {proc.returncode}"
+        return die(f"not looked at: {reason}")
+    if rec.get("state") != "ok" or proc.returncode != 0:
         cause = rec.get("cause") or rec.get("unmet") or rec.get("host_reason") or ""
-        c_txt = f"{cause.get('code')} ({cause.get('at')})" if isinstance(cause, dict) else str(cause)
-        return die(f"{rec.get('state', 'unknown')}: {c_txt}" if c_txt else str(rec.get("state", "unknown")))
-    return die((proc.stderr.strip().splitlines() or [f"ap run exit {proc.returncode}"])[0])
+        if isinstance(cause, dict):
+            c_txt = f"{cause.get('code')} ({cause.get('at')})"
+        else:
+            c_txt = str(cause)
+        state_txt = str(rec.get("state", "unknown"))
+        detail = f"{state_txt}: {c_txt}" if c_txt else state_txt
+        return die(f"not looked at: {detail}")
+    try:
+        answer = Path(out_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        return die(f"not looked at: {exc}")
+    if not answer.strip():
+        return die("not looked at: empty answer")
+    if not any(FAULTS_LINE_RE.fullmatch(line.rstrip()) for line in answer.splitlines()):
+        return die("not looked at: answer missing 'faults: <number>' line")
+    print(f"second-pass: {format_usage(rec)}", file=sys.stderr)
+    sys.stdout.write(answer)
+    return 0
 
-if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
