@@ -237,7 +237,7 @@ def main(argv):
         first_enforced = bool(policy and policy["mode"] == "enforce" and not any(r.get("prune_policy_id") == policy["key"] for r in load_log(dir_fd).values()))
         failed, arch_failed, failed_ids, ok_ids, stop_all, attempted, streak = [], [], set(), set(), None, set(), 0
         invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
-        new_stats = lambda: {"verified": 0, "proved": 0, "uploaded": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "gate": {}, "failed_archives": 0, "failed_archives_more": 0, "skipped_busy": False, "error": None}
+        new_stats = lambda: {"verified": 0, "proved": 0, "uploaded": 0, "begun": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "gate": {}, "failed_archives": 0, "failed_archives_more": 0, "skipped_busy": False, "error": None}
         stopped = lambda: stop_reason(dir_fd)
         def block_gate(st, code): st["gate_blocked"] += 1; st["gate"][code] = st["gate"].get(code, 0) + 1
         def fail_arch(st, rid, code):
@@ -278,7 +278,7 @@ def main(argv):
             pol = read_active_v3_policy(args.ont, env, current_epoch())
             if pol is None or cls not in pol["classes"]: return True
             if pol["key"] != pol_obj["key"]: stop_all = "policy_changed"; return False
-            if (rid := rec["id"]) in attempted or rid in failed_ids or (not (dry := pol["mode"] == "dry_run") and first_enforced and st["pruned"] >= 1): return True
+            if (rid := rec["id"]) in attempted or rid in failed_ids or (not (dry := pol["mode"] == "dry_run") and first_enforced and st["begun"] >= 1): return True
             if (rest := rec.get("state") == "restorable") and type(b := rec.get("bytes")) is int and b >= 0:
                 ask_gate = lambda: ont_call(args.ont, ["fn", "sql_auto_prune_gate_ok"], {"parameters": {"policy_key": pol["key"], "archive_word_target": f"ap-archive:{cls}:{rid}", "bytes_freed": b}}, env)
                 kind, data = ask_gate()
@@ -298,6 +298,7 @@ def main(argv):
             before = rec_freed(load_log(dir_fd).get(rid))
             rc, _, err = invoke(["prune", rid, "--policy", pol["key"], "--client", args.client, "--agent", args.agent, "--session", args.session])
             summary["freed_bytes"] += max(0, rec_freed(load_log(dir_fd).get(rid)) - before)
+            if rc != 2: st["begun"] += 1  # exit 2 is a refusal before any delete; everything else may have deleted
             if rc == 2 and err == "busy": st["skipped_busy"] = True; return False
             if rc == 2 and err in GATE_CODES: block_gate(st, err); return True
             if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_"))):
@@ -319,7 +320,7 @@ def main(argv):
             seen = set()
             while not st["error"] and not st["skipped_busy"] and not stop_all:
                 if r := stopped(): stop_all = r; break
-                if first_enforced and st["pruned"] >= 1: break
+                if first_enforced and st["begun"] >= 1: break
                 ok, plan = step(["plan", cls], st, "plan_failed")
                 if not ok or int((plan or {}).get("files") or 0) <= 0: break
                 room = wait_for_host_room(args.load_wait, args.load_poll, dir_fd)

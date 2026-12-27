@@ -810,6 +810,24 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 2, 1))
         self.assertEqual(out["failed_ids"], [f"b{i}" for i in range(6)])
 
+        # 5a) First enforced pass: a prune that began and then failed is the one; no second archive is touched, none is sent
+        for code, rc in (("delete_failed", 3), ("stream_failed", 3), ("delete_failed", 143)):
+            with self.subTest(first=code, rc=rc):
+                self.clear_logs()
+                self.seed_log([make_rec("g1", state="restorable", size=10), make_rec("g2", state="restorable", size=20)])
+                self.set_archive_cfg({"refuse_prune": {"g1": [rc, code]}, "uploads": {"agy-sessions": [make_rec("n4", state="verified", size=40)]}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
+                self.assertEqual((out["status"], cs["pruned"], cs["begun"], cs["uploaded"], cs["failed_archives"]), ("degraded", 0, 1, 0, 1))
+        # ... and one that was refused before any delete is not the one.
+        self.clear_logs()
+        self.seed_log([make_rec("g1", state="restorable", size=10), make_rec("g2", state="restorable", size=20), make_rec("g3", state="restorable", size=20)])
+        self.set_archive_cfg({"refuse_prune": {"g1": [2, "readback_mismatch"]}})
+        cs = self.run_runner()["classes"]["agy-sessions"]
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1", "g2"])
+        self.assertEqual((cs["pruned"], cs["begun"], cs["failed_archives"]), (1, 1, 1))
+
         # 6) Over 20 failed archives: at most 20 archive:<id> members and counts say how many more
         self.clear_logs()
         recs = [make_rec("old", state="closed", prune_policy_id="pol-v3-1")]
