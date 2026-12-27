@@ -363,6 +363,38 @@ class ObservatoryPageServerTest(unittest.TestCase):
         )
         self.assertEqual(res2.returncode, 2)
 
+    def test_fixture_waits_for_listen_not_socket_file_existence(self) -> None:
+        fake_server = self.root / "slow_listen_server.py"
+        fake_server.write_text(
+            "import signal, socket, sys, time\n"
+            "sock_path = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "srv.bind(sock_path)\n"
+            "time.sleep(0.25)\n"
+            "srv.listen(8)\n"
+            "srv.settimeout(0.1)\n"
+            "stop = False\n"
+            "def _stop(*_args):\n"
+            "    global stop\n"
+            "    stop = True\n"
+            "signal.signal(signal.SIGTERM, _stop)\n"
+            "while not stop:\n"
+            "    try:\n"
+            "        conn, _ = srv.accept()\n"
+            "        conn.close()\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "srv.close()\n",
+            encoding="utf-8",
+        )
+        fx = ServerFixture(self.root / "slow-listen")
+        self.addCleanup(fx.stop)
+        with mock.patch.object(sys.modules[__name__], "SCRIPT", fake_server):
+            fx.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1.0)
+            client.connect(str(fx.sock_path))
+
     # spec: specs/ap/observatory-page.md#R2
     # spec: specs/ap/observatory-page.md#R15
     def test_foreign_peer_gets_zero_bytes_and_is_logged(self) -> None:
