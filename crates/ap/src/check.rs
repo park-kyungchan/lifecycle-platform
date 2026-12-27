@@ -4480,10 +4480,10 @@ fn skipped_ids(rest: &[u8]) -> Named {
 
 const DEFAULT_POLICY_FILE: &str = "/etc/agent-platform/policy.json";
 
-/// Returns `AP_POLICY_FILE` when it is set, non-empty, and differs from the default policy path.
-fn non_default_policy_file(ctx: &Ctx) -> Option<String> {
-    ctx.var("AP_POLICY_FILE")
-        .filter(|p| p != DEFAULT_POLICY_FILE)
+/// Returns `path` as a UTF-8 string when it is present, non-empty, and differs from the default policy path.
+fn non_default_policy_path(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && p != DEFAULT_POLICY_FILE)
 }
 
 /// Serializes the PC's probe readings preserved across a cloud fallback (R15).
@@ -4517,6 +4517,7 @@ fn record(
     exit: i32,
     probe: Option<&Probe>,
     pc_probe: Option<&Probe>,
+    policy_file: Option<&Path>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
     failed: Option<Vec<String>>,
@@ -4551,7 +4552,7 @@ fn record(
     {
         line["pc_probe"] = probe_json(pc);
     }
-    if let Some(pf) = non_default_policy_file(ctx) {
+    if let Some(pf) = non_default_policy_path(policy_file) {
         line["policy_file"] = json!(pf);
     }
     if let Some(cloud_reason) = cloud_reason {
@@ -4591,6 +4592,8 @@ pub(crate) struct Reported<'a> {
     /// What the door's probe read for the `check` request that gave the call, None where it was
     /// not probed or the probe did not answer.
     pub probe: Option<&'a Probe>,
+    /// The policy file the door actually loaded (`System::policy_file`), None when using default.
+    pub policy_file: Option<&'a Path>,
 }
 /// The row of a call the door left to the stage, appended by the door from the stage's report (R15):
 /// host `local`, or `not_run` when the command did not start, what the door's probe read,
@@ -4626,7 +4629,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
-    if let Some(pf) = non_default_policy_file(ctx) {
+    if let Some(pf) = non_default_policy_path(r.policy_file) {
         line["policy_file"] = json!(pf);
     }
     if let Some(cloud_reason) = r.cloud_reason {
@@ -4946,6 +4949,7 @@ pub(crate) fn for_door(
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None, None),
     };
+    let policy_file = policy.clone();
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
@@ -5003,6 +5007,7 @@ pub(crate) fn for_door(
                             exit,
                             probe,
                             None,
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5057,6 +5062,7 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             None,
+                            policy_file.as_deref(),
                             None,
                             None,
                             Some(failed),
@@ -5095,6 +5101,7 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5127,6 +5134,7 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             None,
                             None,
                             Some(failed),
@@ -5693,6 +5701,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             }
         };
     let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
+    let direct_policy = ctx.var("AP_POLICY_FILE").map(PathBuf::from);
     record(
         &ctx,
         start,
@@ -5705,6 +5714,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         exit,
         probe.as_ref(),
         pc_probe.as_ref(),
+        direct_policy.as_deref(),
         low,
         lock_wait,
         failed,
@@ -10646,7 +10656,7 @@ exec /usr/bin/git "$@"
         )
     }
 
-    fn sample_reported(end: SystemTime) -> Reported<'static> {
+    fn sample_reported(end: SystemTime, policy_file: Option<&'static Path>) -> Reported<'static> {
         Reported {
             end,
             seconds: 0.25,
@@ -10661,6 +10671,7 @@ exec /usr/bin/git "$@"
             run: "/tmp/run.json",
             head_reported: None,
             probe: None,
+            policy_file,
         }
     }
 
@@ -10680,7 +10691,8 @@ exec /usr/bin/git "$@"
         let (tree, call) = sample_tree_call();
         let now = SystemTime::now();
         for pf in [None, Some(""), Some("/etc/agent-platform/policy.json")] {
-            let ctx = temp_log_ctx(&log, pf);
+            let ctx = temp_log_ctx(&log, None);
+            let policy_path = pf.map(Path::new);
             record(
                 &ctx,
                 now,
@@ -10693,12 +10705,13 @@ exec /usr/bin/git "$@"
                 0,
                 None,
                 None,
+                policy_path,
                 None,
                 None,
                 None,
                 None,
             );
-            record_reported(&ctx, &sample_reported(now));
+            record_reported(&ctx, &sample_reported(now, policy_path));
         }
         let rows: Vec<Value> = fs::read_to_string(&log)
             .unwrap()
@@ -10725,7 +10738,9 @@ exec /usr/bin/git "$@"
         ));
         fs::create_dir_all(&root).unwrap();
         let log = root.join("checks.jsonl");
-        let ctx = temp_log_ctx(&log, Some("/tmp/custom-policy.json"));
+        // Leave AP_POLICY_FILE unset in ctx to prove record/record_reported read the passed policy path.
+        let ctx = temp_log_ctx(&log, None);
+        let policy_path = Some(Path::new("/tmp/custom-policy.json"));
         let (tree, call) = sample_tree_call();
         let now = SystemTime::now();
         record(
@@ -10740,12 +10755,13 @@ exec /usr/bin/git "$@"
             0,
             None,
             None,
+            policy_path,
             None,
             None,
             None,
             None,
         );
-        record_reported(&ctx, &sample_reported(now));
+        record_reported(&ctx, &sample_reported(now, policy_path));
         let rows: Vec<Value> = fs::read_to_string(&log)
             .unwrap()
             .lines()
@@ -10828,6 +10844,7 @@ exec /usr/bin/git "$@"
             0,
             Some(&cloud_p),
             pc_probe.as_ref(),
+            None,
             Some(20000),
             None,
             Some(vec![]),
@@ -10846,6 +10863,7 @@ exec /usr/bin/git "$@"
             0,
             Some(&cloud_p),
             pc_probe.as_ref(),
+            None,
             None,
             None,
             Some(vec![]),
@@ -10963,6 +10981,7 @@ exec /usr/bin/git "$@"
             0,
             Some(&cloud_p),
             pc_unreach.as_ref(),
+            None,
             Some(20000),
             None,
             Some(vec![]),
