@@ -12,6 +12,7 @@ balance checks before upload. Rules: specs/ap/batch-runners.md.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import datetime as dt
 import fcntl
@@ -22,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,7 +43,47 @@ DEFAULT_BUCKET = "ap-vertex-batch-7a7ef156"
 
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_LEDGER_PATH = "/var/lib/agent-platform/api/vertex-ledger.jsonl"
+DEFAULT_WATCH_LOG_PATH = "/root/workspace/work/ws-opus56-brain/cloud-cost/watch.log"
+DEFAULT_RESERVE_FLOOR_KRW = 30000
+MAX_WATCH_AGE_SECONDS = 2 * 3600
+WATCH_RESTART_HINT = (
+    "restart cloud-cost watch timer (systemctl --user restart cloud-cost-gate.timer or run cloud-cost/watch.py)"
+)
 LIFECYCLE_REPO_KEY = "park-kyungchan/lifecycle-platform"
+
+TRANSCRIBE_SOURCE = "ap-yt-transcribe"
+TRANSCRIBE_MIN_SEC = 120
+TRANSCRIBE_MAX_SEC = 3600
+TRANSCRIBE_DEFAULT_CHUNK_SEC = 600
+TRANSCRIBE_MIN_CHUNK_SEC = 60
+TRANSCRIBE_ORPHAN_SECONDS = 3600
+TRANSCRIBE_EST_VIDEO_TOK_PER_SEC_AT_02FPS = 50
+TRANSCRIBE_EST_PROMPT_TOKENS = 1000
+TRANSCRIBE_RESOLUTIONS = {
+    "low": "MEDIA_RESOLUTION_LOW",
+    "medium": "MEDIA_RESOLUTION_MEDIUM",
+    "high": "MEDIA_RESOLUTION_HIGH",
+}
+YOUTUBE_URL_RE = re.compile(
+    r"^https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|live/|shorts/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})(?:[&#/?].*)?$"
+)
+TRANSCRIBE_STAMP_RE = re.compile(r"\[(?:VISUAL\s*@\s*)?(?:(\d+):)?(\d{1,2}):(\d{2})\]")
+TRANSCRIBE_PROMPT_TEMPLATE = (
+    "Transcribe this clip (from {start_stamp} to {end_stamp} of the full video) into Markdown.\n\n"
+    "Rules:\n"
+    "1. Preserve spoken content faithfully in English with `[MM:SS]` (or `[H:MM:SS]`) timestamps "
+    "relative to the FULL video timeline ({start_stamp} through {end_stamp}), every 30-60 seconds "
+    "and at every topic or slide change.\n"
+    "2. Whenever a slide, architecture diagram, code snippet, benchmark table, or formula appears, "
+    "insert a visual block on its own line starting EXACTLY with `[VISUAL @ MM:SS]` (or `[VISUAL @ H:MM:SS]`) "
+    "— NO leading `>`, NO `**` bold wrapper, and a SINGLE timestamp (never a range) — capturing visible "
+    "text, labels, relationships, numbers, or code verbatim.\n"
+    "3. Put a separate timestamp on the final spoken sentence, then end with the exact line: "
+    "`{end_stamp} End of clip`.\n"
+    "4. Do not invent facts not spoken or shown. Mark unclear terms with `[unclear]`.\n"
+    "5. Output clean Markdown body only (no YAML front matter)."
+)
+TRANSCRIBE_PROMPT_VERSION = "yt-v2-" + hashlib.sha256(TRANSCRIBE_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()[:8]
 
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
 MAX_OUTPUT_TOKENS_CAP = 32768
@@ -296,6 +338,140 @@ def policy_path() -> Path:
 def ledger_path() -> Path:
     env = os.environ.get("AP_VERTEX_BATCH_LEDGER", "").strip()
     return Path(env) if env else Path(DEFAULT_LEDGER_PATH)
+
+
+def watch_log_path() -> Path:
+    env = os.environ.get("AP_CLOUD_COST_WATCH_LOG", "").strip()
+    return Path(env) if env else Path(DEFAULT_WATCH_LOG_PATH)
+
+
+def reserve_floor_krw() -> int:
+    env = os.environ.get("AP_CLOUD_COST_RESERVE_FLOOR_KRW", "").strip()
+    if env:
+        try:
+            val = int(env)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_RESERVE_FLOOR_KRW
+
+
+def ledger_committed_by_rid(
+    rows: list[dict[str, Any]], as_of: dt.datetime | None = None
+) -> dict[str, int]:
+    """Committed USD micros per reservation id (or orphan job) up to `as_of` (inclusive).
+
+    Skips `release` events and falls back to the reserved amount if a `settle` row carries
+    `usd_micros: null`, matching Rule 6.1 and preventing Watch crash / double counting across `watch.at`.
+    """
+    reserved: dict[str, int] = {}
+    committed: dict[str, int] = {}
+    job_to_key: dict[str, str] = {}
+
+    for row in rows:
+        if as_of is not None:
+            rt = parse_utc_time(str(row.get("at", "")))
+            if rt is None or rt > as_of:
+                continue
+        event = row.get("event")
+        rid = row.get("rid")
+        job = row.get("job")
+        if event == "reserve" and isinstance(rid, str) and rid:
+            amt = int(row.get("usd_micros") or 0)
+            reserved[rid] = amt
+            if bool(row.get("priced", True)):
+                committed[rid] = amt
+        elif event == "submitted" and isinstance(rid, str) and rid and isinstance(job, str) and job:
+            job_to_key[job] = rid
+        elif event == "release" and isinstance(rid, str) and rid:
+            committed.pop(rid, None)
+        elif event == "settle":
+            key: str | None = None
+            if isinstance(rid, str) and rid:
+                key = rid
+            elif isinstance(job, str) and job:
+                key = job_to_key.get(job, f"job:{job}")
+            if key is None:
+                continue
+            if isinstance(job, str) and job:
+                job_to_key[job] = key
+            raw_micros = row.get("usd_micros")
+            priced = bool(row.get("priced", False))
+            if raw_micros is None:
+                if key in reserved:
+                    committed[key] = reserved[key]
+            elif priced:
+                committed[key] = int(raw_micros)
+            elif key in reserved:
+                committed[key] = reserved[key]
+    return committed
+
+
+def micros_to_krw_ceil(micros: int) -> int:
+    return int((Decimal(micros) * Decimal(KRW_PER_USD) / Decimal(1_000_000)).to_integral_value(rounding=ROUND_CEILING))
+
+
+def check_watch_rule(
+    now: dt.datetime, ledger_rows: list[dict[str, Any]], estimate_micros: int
+) -> dict[str, Any]:
+    """Shared Rule 6.1 check for both `submit` and `transcribe` (no fallback on stale/missing watch.log)."""
+    wp = watch_log_path()
+    if not wp.is_file():
+        fail("balance_unknown", f"watch.log missing ({wp}); {WATCH_RESTART_HINT}")
+    try:
+        lines = [ln.strip() for ln in wp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError as exc:
+        fail("balance_unknown", f"watch.log unreadable ({exc}); {WATCH_RESTART_HINT}")
+    if not lines:
+        fail("balance_unknown", f"watch.log empty ({wp}); {WATCH_RESTART_HINT}")
+    try:
+        snap = json.loads(lines[-1])
+    except ValueError as exc:
+        fail("balance_unknown", f"watch.log invalid JSON ({exc}); {WATCH_RESTART_HINT}")
+    if not isinstance(snap, dict):
+        fail("balance_unknown", f"watch.log latest line is not an object; {WATCH_RESTART_HINT}")
+    watch_at_raw = snap.get("at")
+    until_90 = snap.get("until_90_krw")
+    if not isinstance(watch_at_raw, str) or isinstance(until_90, bool) or not isinstance(until_90, (int, float)):
+        fail("balance_unknown", f"watch.log missing at/until_90_krw; {WATCH_RESTART_HINT}")
+    watch_at = parse_utc_time(watch_at_raw)
+    if watch_at is None:
+        fail("balance_unknown", f"watch.log invalid at timestamp; {WATCH_RESTART_HINT}")
+    if (now - watch_at).total_seconds() > MAX_WATCH_AGE_SECONDS:
+        fail("balance_unknown", f"watch.log stale ({watch_at_raw}); {WATCH_RESTART_HINT}")
+    closes_now = snap.get("closes_now")
+    if isinstance(closes_now, list) and closes_now:
+        fail("gate_closed", {"closes_now": closes_now})
+
+    now_map = ledger_committed_by_rid(ledger_rows, as_of=None)
+    at_map = ledger_committed_by_rid(ledger_rows, as_of=watch_at)
+    delta_micros = sum(now_map.values()) - sum(at_map.values())
+    delta_krw = micros_to_krw_ceil(delta_micros)
+    est_krw = micros_to_krw_ceil(estimate_micros)
+    floor = reserve_floor_krw()
+    until_90_krw = int(until_90)
+    after_krw = until_90_krw - delta_krw - est_krw
+    if after_krw < floor:
+        fail(
+            "reserve_floor_exceeded",
+            {
+                "until_90_krw": until_90_krw,
+                "delta_krw": delta_krw,
+                "estimate_krw": est_krw,
+                "after_reserve_krw": after_krw,
+                "floor_krw": floor,
+                "watch_at": watch_at_raw,
+            },
+        )
+    return {
+        "watch_at": watch_at_raw,
+        "until_90_krw": until_90_krw,
+        "delta_krw": delta_krw,
+        "estimate_krw": est_krw,
+        "after_reserve_krw": after_krw,
+        "floor_krw": floor,
+    }
 
 
 def load_vertex_policy() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1131,6 +1307,7 @@ def check_submit_caps(
     ledger_state: dict[str, Any],
     day_cap_micros: int,
     estimate_micros: int,
+    ledger_rows: list[dict[str, Any]] | None = None,
 ) -> int:
     if ledger_state["day_spent_micros"] + estimate_micros >= day_cap_micros:
         fail(
@@ -1153,6 +1330,7 @@ def check_submit_caps(
         fail("floor_invalid", {"pool": invalid})
     if named and left_micros - estimate_micros < total_floor:
         fail("budget_floor", {"floors": named})
+    check_watch_rule(now, ledger_rows if ledger_rows is not None else [], estimate_micros)
     return left_micros
 
 
@@ -1218,7 +1396,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         estimate_micros, basis, samples = compute_reservation(
             state, now, short_model, display, count, worst_case_micros
         )
-        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros, ledger_rows=rows)
         dry_out: dict[str, Any] = {
             "status": "ok",
             "dry_run": True,
@@ -1243,7 +1421,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         estimate_micros, basis, samples = compute_reservation(
             state, now, short_model, display, count, worst_case_micros
         )
-        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros, ledger_rows=rows)
         reserve_row: dict[str, Any] = {
             "event": "reserve",
             "at": format_utc(now),
@@ -1727,6 +1905,417 @@ def cmd_describe(_args: argparse.Namespace) -> None:
     emit(describe_runner())
 
 
+def parse_youtube_id(url: str) -> str | None:
+    m = YOUTUBE_URL_RE.match((url or "").strip())
+    return m.group(1) if m else None
+
+
+def fmt_stamp(seconds: int) -> str:
+    s = max(0, int(seconds))
+    h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+    return f"[{h}:{m:02d}:{sec:02d}]" if h else f"[{m:02d}:{sec:02d}]"
+
+
+def plan_chunks(duration: int, max_chunk_sec: int = TRANSCRIBE_DEFAULT_CHUNK_SEC) -> list[tuple[int, int]]:
+    """Split duration into equal chunks each <= max_chunk_sec (F3)."""
+    n = max(1, math.ceil(duration / max_chunk_sec))
+    base, rem = divmod(duration, n)
+    out: list[tuple[int, int]] = []
+    cur = 0
+    for i in range(n):
+        sz = base + (1 if i < rem else 0)
+        out.append((cur, cur + sz))
+        cur += sz
+    return out
+
+
+def estimate_transcribe_micros(
+    seconds: int, fps: float, max_output_tokens: int, price_row: dict[str, Decimal]
+) -> tuple[int, int]:
+    """Conservative worst-case ONLINE (100% full list rate, no / 2 discount) cost estimate in USD micros."""
+    est_in = int(math.ceil(seconds * TRANSCRIBE_EST_VIDEO_TOK_PER_SEC_AT_02FPS * (fps / 0.2))) + TRANSCRIBE_EST_PROMPT_TOKENS
+    in_rate = price_row["input"]
+    out_rate = price_row.get("output", Decimal(0))
+    raw_micros = Decimal(est_in) * in_rate + Decimal(max_output_tokens) * out_rate
+    return est_in, int(raw_micros.to_integral_value(rounding=ROUND_CEILING))
+
+
+def actual_online_micros(tokens: dict[str, int], price_row: dict[str, Decimal]) -> int:
+    """Actual ONLINE (100% full list rate, no / 2 discount) cost in USD micros."""
+    in_rate = price_row["input"]
+    out_rate = price_row.get("output", Decimal(0))
+    cache_rate = price_row.get("cache_read", Decimal(0))
+    raw = (
+        Decimal(tokens["input"]) * in_rate
+        + Decimal(tokens["output"]) * out_rate
+        + Decimal(tokens["cache_read"]) * cache_rate
+    )
+    return int(raw.to_integral_value(rounding=ROUND_CEILING))
+
+
+def has_repetition_loop(text: str) -> bool:
+    if len(text) < 2000:
+        return False
+    return len(set(text[-2000:].lower().split())) < 25
+
+
+def check_chunk_timestamps(text: str, start: int, end: int, tolerance: int = 15) -> tuple[bool, str | None]:
+    """Reject a chunk whose timestamps fall outside [max(0, start - tolerance), end + tolerance] (F5)."""
+    lo, hi = max(0, start - tolerance), end + tolerance
+    for m in TRANSCRIBE_STAMP_RE.finditer(text):
+        h = int(m.group(1) or 0)
+        mm = int(m.group(2))
+        ss = int(m.group(3))
+        t = h * 3600 + mm * 60 + ss
+        if t < lo or t > hi:
+            return False, f"timestamp {m.group(0)} out of range [{lo}s, {hi}s]"
+    return True, None
+
+
+def settle_own_orphans(lp: Path, now: dt.datetime) -> list[str]:
+    """On startup, settle any of ap-yt-transcribe's own open reserves older than 1h as outcome='unknown' (F4)."""
+    settled: list[str] = []
+    with locked_ledger_rw(lp) as ledger:
+        rows = ledger.read_rows()
+        open_by_rid: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            ev = row.get("event")
+            rid = row.get("rid")
+            if ev == "reserve" and isinstance(rid, str) and rid and row.get("source") == TRANSCRIBE_SOURCE:
+                open_by_rid[rid] = row
+            elif ev in ("settle", "release") and isinstance(rid, str) and rid in open_by_rid:
+                open_by_rid.pop(rid, None)
+        for rid, res_row in sorted(open_by_rid.items()):
+            rt = parse_utc_time(str(res_row.get("at", "")))
+            if rt is None or (now - rt).total_seconds() <= TRANSCRIBE_ORPHAN_SECONDS:
+                continue
+            amt = int(res_row.get("usd_micros") or 0)
+            ledger.append(
+                {
+                    "event": "settle",
+                    "at": format_utc(now),
+                    "rid": rid,
+                    "source": TRANSCRIBE_SOURCE,
+                    "model": str(res_row.get("model", "")),
+                    "location": str(res_row.get("location", "")),
+                    "requests": 1,
+                    "usd_micros": amt,
+                    "priced": True,
+                    "outcome": "unknown",
+                    "reason": "orphan_over_1h",
+                }
+            )
+            settled.append(rid)
+    return settled
+
+
+def _settle_unknown(
+    lp: Path, rid: str, short_model: str, location: str, reserved_micros: int, reason: str
+) -> None:
+    with locked_ledger_rw(lp) as ledger:
+        ledger.append(
+            {
+                "event": "settle",
+                "at": format_utc(utc_now()),
+                "rid": rid,
+                "source": TRANSCRIBE_SOURCE,
+                "model": short_model,
+                "location": location,
+                "requests": 1,
+                "usd_micros": reserved_micros,
+                "priced": True,
+                "outcome": "unknown",
+                "reason": reason,
+            }
+        )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def cmd_transcribe(args: argparse.Namespace) -> None:
+    check_no_project_or_bucket_override(args)
+    vid = parse_youtube_id(args.url)
+    if vid is None:
+        fail("invalid_url", f"not a supported YouTube URL: {args.url}")
+    duration = args.duration
+    if duration <= 0:
+        fail("invalid_duration", "--duration must be a positive integer (seconds)")
+    if duration < TRANSCRIBE_MIN_SEC and not args.allow_short:
+        fail("video_too_short", f"duration={duration}s < {TRANSCRIBE_MIN_SEC}s; pass --allow-short for named videos")
+    if duration > TRANSCRIBE_MAX_SEC and not args.allow_long:
+        fail("video_too_long", f"duration={duration}s > {TRANSCRIBE_MAX_SEC}s; use free captions or pass --allow-long")
+    if args.chunk_sec < TRANSCRIBE_MIN_CHUNK_SEC or args.chunk_sec > TRANSCRIBE_DEFAULT_CHUNK_SEC:
+        fail("usage", f"--chunk-sec must be between {TRANSCRIBE_MIN_CHUNK_SEC} and {TRANSCRIBE_DEFAULT_CHUNK_SEC}")
+    if args.concurrency < 1 or args.concurrency > 8:
+        fail("usage", "--concurrency must be between 1 and 8")
+    if args.max_output_tokens < 1 or args.max_output_tokens > MAX_OUTPUT_TOKENS_CAP:
+        fail("usage", f"--max-output-tokens must be between 1 and {MAX_OUTPUT_TOKENS_CAP}")
+    if args.fps <= 0 or not math.isfinite(args.fps):
+        fail("usage", "--fps must be a positive finite number")
+
+    policy_data, vertex_cfg = load_vertex_policy()
+    model_res = resolve_model_resource(args.model, vertex_cfg["models"])
+    short_model = short_model_name(model_res)
+    if is_embedding_model(model_res):
+        fail("unsupported_model", f"embedding model cannot transcribe: {short_model}")
+    location = resolve_submit_location(args.location, model_res)
+    prices_file = resolve_prices_path(policy_data)
+    if prices_file is None:
+        fail("prices_not_found", "no evals/prices.tsv found")
+    rates = load_prices(prices_file)
+    price_row = lookup_price_row(rates, short_model, location, False)
+    if price_row is None:
+        fail("unpriced_model", f"no price row for {short_model}@{location}")
+
+    chunks = plan_chunks(duration, args.chunk_sec)
+    total_est_in = 0
+    total_est_micros = 0
+    for s, e in chunks:
+        ein, em = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row)
+        total_est_in += ein
+        total_est_micros += em
+
+    now = utc_now()
+    lp = ledger_path()
+    out_path = Path(args.out)
+    outdir = Path(args.outdir) if args.outdir else out_path.with_suffix(out_path.suffix + ".chunks")
+    recipe = {
+        "prompt_version": TRANSCRIBE_PROMPT_VERSION,
+        "fps": f"{args.fps:g}",
+        "resolution": args.resolution,
+        "chunk_seconds": str(args.chunk_sec),
+        "covered_seconds": str(duration),
+    }
+
+    if args.dry_run:
+        rows = read_ledger_readonly(lp)
+        lstate = reconcile_ledger(rows, now)
+        check_submit_caps(now, lstate, vertex_cfg["day_cap_micros"], total_est_micros, ledger_rows=rows)
+        emit(
+            {
+                "status": "ok",
+                "dry_run": True,
+                "url": args.url,
+                "video_id": vid,
+                "model": short_model,
+                "location": location,
+                "duration": duration,
+                "chunks": [[s, e] for s, e in chunks],
+                "est_input_tokens": total_est_in,
+                "estimate_usd_micros": total_est_micros,
+                "estimate_krw": micros_to_krw_ceil(total_est_micros),
+                "out": str(out_path),
+                "outdir": str(outdir),
+                **recipe,
+            }
+        )
+
+    settled_orphans = settle_own_orphans(lp, now)
+    # Whole-video Rule 6.1 check once upfront before starting any calls (F2 / counsel correction).
+    upfront_rows = read_ledger_readonly(lp)
+    upfront_state = reconcile_ledger(upfront_rows, now)
+    check_submit_caps(now, upfront_state, vertex_cfg["day_cap_micros"], total_est_micros, ledger_rows=upfront_rows)
+
+    try:
+        token = adc_token()
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
+
+    res_enum = TRANSCRIBE_RESOLUTIONS[args.resolution]
+    ep = vertex_endpoint(location)
+    endpoint_url = f"{ep}/projects/{DEFAULT_PROJECT}/locations/{location}/publishers/google/models/{short_model}:generateContent"
+    stats_lock = threading.Lock()
+    totals = {"input": 0, "output": 0, "cache_read": 0}
+    total_micros = 0
+    rids: list[str] = []
+    calls = 0
+
+    def record_call(rid: str, tok: dict[str, int] | None, micros: int) -> None:
+        nonlocal total_micros, calls
+        with stats_lock:
+            rids.append(rid)
+            calls += 1
+            total_micros += micros
+            if tok:
+                for k in ("input", "output", "cache_read"):
+                    totals[k] += tok.get(k, 0)
+
+    def run_chunk_range(s: int, e: int) -> list[tuple[int, int, str]]:
+        cached = outdir / f"{s}-{e}.md"
+        if cached.is_file():
+            body = cached.read_text(encoding="utf-8").strip()
+            if body:
+                return [(s, e, body)]
+
+        cnow = utc_now()
+        rid = f"{cnow.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
+        est_in, est_micros = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row)
+        display = f"{TRANSCRIBE_SOURCE}-{vid}-{s}-{e}"
+
+        with locked_ledger_rw(lp) as ledger:
+            lrows = ledger.read_rows()
+            lstate = reconcile_ledger(lrows, cnow)
+            check_submit_caps(cnow, lstate, vertex_cfg["day_cap_micros"], est_micros, ledger_rows=lrows)
+            ledger.append(
+                {
+                    "event": "reserve",
+                    "at": format_utc(cnow),
+                    "rid": rid,
+                    "source": TRANSCRIBE_SOURCE,
+                    "display_name": display,
+                    "model": short_model,
+                    "location": location,
+                    "requests": 1,
+                    "est_input_tokens": est_in,
+                    "max_output_tokens": args.max_output_tokens,
+                    "usd_micros": est_micros,
+                    "worst_case_usd_micros": est_micros,
+                    "basis": "worst_case",
+                    "priced": True,
+                }
+            )
+
+        prompt_text = TRANSCRIBE_PROMPT_TEMPLATE.format(start_stamp=fmt_stamp(s), end_stamp=fmt_stamp(e))
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "fileData": {"mimeType": "video/mp4", "fileUri": args.url},
+                            "videoMetadata": {
+                                "fps": args.fps,
+                                "startOffset": f"{s}s",
+                                "endOffset": f"{e}s",
+                            },
+                        },
+                        {"text": prompt_text},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 1.0,
+                "mediaResolution": res_enum,
+                "maxOutputTokens": args.max_output_tokens,
+            },
+        }
+        try:
+            code, raw = http_json("POST", endpoint_url, token, DEFAULT_PROJECT, body=payload, timeout=args.timeout)
+        except RunnerError as exc:
+            _settle_unknown(lp, rid, short_model, location, est_micros, exc.code)
+            record_call(rid, None, est_micros)
+            raise
+
+        if code in (400, 403, 404, 429):
+            release_reservation(lp, rid, f"vertex_http_{code}")
+            raise RunnerError("vertex_transcribe_failed", f"HTTP {code} on {s}-{e}s: {raw.decode('utf-8', 'replace')}", exit_code=3)
+        if code != 200:
+            _settle_unknown(lp, rid, short_model, location, est_micros, f"vertex_http_{code}")
+            record_call(rid, None, est_micros)
+            raise RunnerError("vertex_transcribe_failed", f"HTTP {code} on {s}-{e}s: {raw.decode('utf-8', 'replace')}", exit_code=3)
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            _settle_unknown(lp, rid, short_model, location, est_micros, "invalid_json")
+            record_call(rid, None, est_micros)
+            raise RunnerError("vertex_transcribe_failed", f"invalid JSON on {s}-{e}s: {exc}", exit_code=3) from exc
+
+        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        prompt_tok = parse_nonneg_int(usage.get("promptTokenCount"))
+        cached_tok = parse_nonneg_int(usage.get("cachedContentTokenCount"))
+        cand_tok = parse_nonneg_int(usage.get("candidatesTokenCount"))
+        thoughts_tok = parse_nonneg_int(usage.get("thoughtsTokenCount"))
+        tok = {
+            "input": max(0, prompt_tok - cached_tok),
+            "output": cand_tok + thoughts_tok,
+            "cache_read": cached_tok,
+        }
+        usd_micros = actual_online_micros(tok, price_row)
+        with locked_ledger_rw(lp) as ledger:
+            ledger.append(
+                {
+                    "event": "settle",
+                    "at": format_utc(utc_now()),
+                    "rid": rid,
+                    "source": TRANSCRIBE_SOURCE,
+                    "model": short_model,
+                    "location": location,
+                    "requests": 1,
+                    "tokens": tok,
+                    "usd_micros": usd_micros,
+                    "priced": True,
+                }
+            )
+        record_call(rid, tok, usd_micros)
+
+        cands = data.get("candidates") or []
+        finish = cands[0].get("finishReason") if cands and isinstance(cands[0], dict) else None
+        text = ""
+        if cands and isinstance(cands[0], dict):
+            parts = ((cands[0].get("content") or {}).get("parts")) or []
+            text = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")).strip()
+
+        ts_ok, ts_err = check_chunk_timestamps(text, s, e) if text else (False, "empty output")
+        needs_split = (
+            finish in ("MAX_TOKENS", "MALFORMED_RESPONSE")
+            or not text
+            or has_repetition_loop(text)
+            or not ts_ok
+        )
+        if needs_split:
+            if e - s >= 2 * TRANSCRIBE_MIN_CHUNK_SEC:
+                mid = (s + e) // 2
+                return run_chunk_range(s, mid) + run_chunk_range(mid, e)
+            why = ts_err or f"finishReason={finish}"
+            raise RunnerError("chunk_failed", f"chunk {s}-{e}s failed validation ({why})", exit_code=1)
+
+        _atomic_write_text(cached, text + "\n")
+        return [(s, e, text)]
+
+    all_parts: list[tuple[int, int, str]] = []
+    try:
+        if args.concurrency == 1 or len(chunks) == 1:
+            for s, e in chunks:
+                all_parts.extend(run_chunk_range(s, e))
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                futs = [pool.submit(run_chunk_range, s, e) for s, e in chunks]
+                for fut in futs:
+                    all_parts.extend(fut.result())
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
+
+    all_parts.sort(key=lambda item: (item[0], item[1]))
+    merged = "\n\n".join(part[2] for part in all_parts) + "\n"
+    _atomic_write_text(out_path, merged)
+    emit(
+        {
+            "status": "ok",
+            "url": args.url,
+            "video_id": vid,
+            "model": short_model,
+            "location": location,
+            "duration": duration,
+            "chunks": [[s, e] for s, e, _ in all_parts],
+            "calls": calls,
+            "tokens": totals,
+            "usd_micros": total_micros,
+            "krw": round(total_micros * KRW_PER_USD / 1_000_000, 1),
+            "rids": rids,
+            "settled_orphans": settled_orphans,
+            "out": str(out_path),
+            "outdir": str(outdir),
+            **recipe,
+        }
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ap-batch-vertex",
@@ -1766,6 +2355,24 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--wait", action="store_true")
     pc.add_argument("--poll-seconds", type=int, default=20)
     pc.set_defaults(func=cmd_collect)
+
+    pt = sub.add_parser("transcribe", help="Transcribe a YouTube video via Vertex AI multimodal (Rule 6.1, 100% online rate)")
+    pt.add_argument("--url", required=True, help="Public YouTube watch/youtu.be URL")
+    pt.add_argument("--duration", required=True, type=int, help="Video duration in seconds (mandatory)")
+    pt.add_argument("--out", required=True, help="Output merged Markdown path")
+    pt.add_argument("--outdir", default=None, help="Resumable chunk cache directory (default: <out>.chunks)")
+    pt.add_argument("--model", default="gemini-helium", help="Admitted generative model short name (default: gemini-helium)")
+    pt.add_argument("--fps", type=float, default=0.2, help="Video frame rate (default: 0.2)")
+    pt.add_argument("--resolution", choices=tuple(TRANSCRIBE_RESOLUTIONS), default="medium")
+    pt.add_argument("--chunk-sec", type=int, default=TRANSCRIBE_DEFAULT_CHUNK_SEC, help="Max chunk length in seconds (60..600)")
+    pt.add_argument("--concurrency", type=int, default=4, help="Parallel chunk workers (1..8)")
+    pt.add_argument("--max-output-tokens", type=int, default=MAX_OUTPUT_TOKENS_CAP)
+    pt.add_argument("--timeout", type=int, default=600)
+    pt.add_argument("--allow-short", action="store_true", help="Allow videos shorter than 120s")
+    pt.add_argument("--allow-long", action="store_true", help="Allow videos longer than 3600s (60 min)")
+    pt.add_argument("--json", action="store_true", help="Output JSON summary (default behavior)")
+    pt.add_argument("--dry-run", action="store_true", help="Verify Rule 6.1 and print chunk plan with zero API/ledger writes")
+    pt.set_defaults(func=cmd_transcribe)
     return p
 
 
