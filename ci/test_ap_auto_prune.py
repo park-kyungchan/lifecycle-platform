@@ -92,6 +92,11 @@ FAKE_ARCHIVE = textwrap.dedent("""\
             oc.get("gate_answers", {}).pop("ap-archive:agy-sessions:" + rid, None)
             json.dump(oc, open(ont_p, "w"))
         rec = dict(read_log()[rid], state="restorable")
+        if cfg.get("promote_after_prove") == rid:
+            ont_p = os.path.join(state, "fake_ont.json")
+            oc = json.load(open(ont_p))
+            for p in oc.get("policies", []): p["head"]["fields"]["mode"]["value"] = "enforce"
+            json.dump(oc, open(ont_p, "w"))
         append_log(rec); print(json.dumps(rec))
     elif verb == "prune" and len(args) >= 2:
         rid = args[1]
@@ -154,6 +159,14 @@ FAKE_ONT = textwrap.dedent("""\
     if args == ["search"]:
         objs = cfg.get("policies", []) if body.get("object_type") == "standing_prune_policy" else []
         print(json.dumps({"status": "ok", "result": {"objects": objs, "continuation": None}}))
+        n_s = cfg.get("_search_calls", 0) + 1
+        cfg["_search_calls"] = n_s
+        if cfg.get("stop_on_search") == n_s:
+            open(os.path.join(state, "STOP"), "w").close()
+        if cfg.get("clock_on_search") == n_s:
+            open(os.path.join(state, "fake_clock"), "w").write(cfg["clock_on_search_iso"])
+        if cfg.get("stop_on_search") or cfg.get("clock_on_search"):
+            json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
     elif args == ["fn", "sql_auto_prune_gate_ok"]:
         if cfg.get("gate_error"):
             print(json.dumps({"error": {"code": cfg["gate_error"]}})); sys.exit(2)
@@ -167,6 +180,9 @@ FAKE_ONT = textwrap.dedent("""\
             print(json.dumps({"domain": "work", "function": "sql_auto_prune_gate_ok"}))
         else:
             print(json.dumps({"answer": ans, "domain": "work", "function": "sql_auto_prune_gate_ok"}))
+        if cfg.get("add_policy_on_gate"):
+            cfg.setdefault("policies", []).append(cfg.pop("add_policy_on_gate"))
+            json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
     elif args[:2] == ["action", "apply"]:
         if cfg.get("record_pass_unreadable"):
             sys.stdout.write("not json"); sys.exit(0)
@@ -423,6 +439,19 @@ class ApAutoPruneTest(unittest.TestCase):
         self.set_archive_cfg({"mutate_policy_after_prune": "g1", "replace_policy_key": "pol-v3-2"})
         out3 = self.run_runner()
         self.assertEqual((out3["status"], out3["reason"]), ("ok", "policy_changed"))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
+
+    # spec: specs/ap/archive.md#R65
+    def test_policy_promoted_during_a_pass_ends_it_and_the_next_pass_is_the_first(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="dry_run")]})
+        self.seed_log([make_rec("g1", state="restorable", size=10), make_rec("g2", state="restorable", size=10),
+                       make_rec("g3", state="verified", size=10)])
+        self.set_archive_cfg({"promote_after_prove": "g3"})
+        out = self.run_runner()
+        self.assertEqual((out["status"], out["reason"], out["policy"]["mode"]), ("ok", "policy_changed", "dry_run"))
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        out = self.run_runner()
+        self.assertEqual((out["policy"]["mode"], out["classes"]["agy-sessions"]["pruned"]), ("enforce", 1))
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
 
     # spec: specs/ap/archive.md#R65
@@ -810,7 +839,8 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 2, 1))
         self.assertEqual(out["failed_ids"], [f"b{i}" for i in range(6)])
 
-        # 5a) First enforced pass: a prune that began and then failed is the one; no second archive is touched, none is sent
+        # 5a) First enforced pass: a prune that began and then failed is the one: no second archive is pruned.
+        # Sending goes on, else one archive that always fails would keep every new one on this disk (walk, seed 5724).
         for code, rc in (("delete_failed", 3), ("stream_failed", 3), ("delete_failed", 143)):
             with self.subTest(first=code, rc=rc):
                 self.clear_logs()
@@ -819,7 +849,7 @@ class ApAutoPruneTest(unittest.TestCase):
                 out = self.run_runner()
                 cs = out["classes"]["agy-sessions"]
                 self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
-                self.assertEqual((out["status"], cs["pruned"], cs["begun"], cs["uploaded"], cs["failed_archives"]), ("degraded", 0, 1, 0, 1))
+                self.assertEqual((out["status"], cs["pruned"], cs["begun"], cs["uploaded"], cs["failed_archives"]), ("degraded", 0, 1, 1, 1))
         # ... and one that was refused before any delete is not the one.
         self.clear_logs()
         self.seed_log([make_rec("g1", state="restorable", size=10), make_rec("g2", state="restorable", size=20), make_rec("g3", state="restorable", size=20)])
@@ -916,6 +946,28 @@ class ApAutoPruneTest(unittest.TestCase):
         out3 = self.run_runner()
         self.assertEqual(out3["classes"]["agy-sessions"]["pruned"], 2)
         self.assertEqual(out3["classes"]["session-records"]["pruned"], 1)
+
+    # spec: specs/ap/archive.md#R65
+    def test_second_policy_during_gate_stops_prune(self):
+        # Order G Walk 1 seed=649: shrunk=[{"pass_idx": 1, "at_call": 2, "kind": "other_policy", "k": 4}]
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("g1", state="restorable", size=500)])
+        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")],
+                          "add_policy_on_gate": make_policy(key="pol-extra-2", mode="enforce")})
+        out = self.run_runner()
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        self.assertEqual(out["classes"]["agy-sessions"]["pruned"], 0)
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_stop_during_final_policy_recheck_stops_prune(self):
+        # Order G Walk 1 seed=11780: shrunk=[{"pass_idx": 0, "at_call": 3, "kind": "stop", "k": 4}]
+        # search 1: pass start; search 2: handle_restorable start; search 3: after wait_for_host_room.
+        self.seed_log([make_rec("p1", state="pruned", size=380, prune_policy_id="pol-v3-1")])
+        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")], "stop_on_search": 3})
+        out = self.run_runner()
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        self.assertEqual(out["reason"], "stopped")
 
 
 if __name__ == "__main__":
