@@ -587,6 +587,9 @@ for name in items:
   for t in "${shard_tests[@]}"; do
     test_args+=(--test "$t")
   done
+  # The tests of the shard `run` mostly wait for processes they started: more of them at once on GitHub's runner of
+  # four processors (specs/ap/ci.md R2). Everywhere else the count stays what it was.
+  if [ "$shard" = run ] && [ "${CI:-}" = true ]; then export RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}"; fi
   cargo test --locked -p ap "${test_args[@]}"
   say_skips
   echo "check: ok (test $shard)"
