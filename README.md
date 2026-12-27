@@ -37,3 +37,5 @@ Public runtime references and the generic skill bundles are tracked in
 host, and `ap deliver` calls it; readers use `content/SHA256SUMS` when a commit
 holds it, or compute the same sorted list from the commit's Git tree of
 `content/`.
+
+<!-- probe of a run without Rust; never merged -->
