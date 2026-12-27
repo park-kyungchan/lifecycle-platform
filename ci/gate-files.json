@@ -12,6 +12,7 @@
     "ci/test_gate_files.py",
     "clippy.toml",
     "content/AGENTS.md",
+    "content/skills/lead/assets/agy-orchestrator.json",
     "content/skills/lead/assets/second-pass.md",
     "content/skills/lead/scripts/**",
     "content/skills/report/scripts/width.py",
