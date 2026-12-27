@@ -1435,7 +1435,20 @@ test_w5_rclone_config_hook_and_cold_classes() {
   printf 'hot' > "$w5/pg/ap-pg-hot-20261201T034500Z.dump"
   printf 'part' > "$w5/pg/ap-pg-20261201T034000Z.dump.partial.1"
   printf 's1' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt"
-  printf 's1c' > "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb"
+  mkdir -p "$w5/agy-neutral"
+  python3 -I -c '
+import sqlite3, sys
+neutral = sys.argv[1]
+u = ("file://" + neutral).encode("utf-8")
+for db in sys.argv[2:]:
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+    c.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (bytes([len(u)]) + u,))
+    c.commit(); c.close()
+' "$w5/agy-neutral" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/22222222-2222-2222-2222-222222222222.db" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/33333333-3333-3333-3333-333333333333.db"
   printf 's2' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt"
   printf 's3' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt"
   printf 'tok' > "$w5/agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -1458,6 +1471,7 @@ import os, sys
 w5 = sys.argv[1]
 old_ts = 1795564800  # 2026-11-25T00:00:00Z
 new_ts = 1796860800  # 2026-12-10T00:00:00Z
+fresh_agy_ts = 1797249600  # 2026-12-14T12:00:00Z (< 1d before 2026-12-15T00:00:00Z)
 d1_ts, d2_ts, d3_ts = 1796096400, 1796182800, 1796269200
 for p in [
     "evals/intake/old-run/a.json", "evals/intake/old-run",
@@ -1475,9 +1489,10 @@ for p in [
     "pg/ap-pg-20261201T034000Z.dump.partial.1",
     "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111",
-    "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb",
+    "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222",
+    "agy/acct-a/.gemini/antigravity-cli/conversations/22222222-2222-2222-2222-222222222222.db",
     "agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid/f",
     "agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid",
     "agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token",
@@ -1487,10 +1502,14 @@ for p in [
     "evals/intake/new-run/a.json", "evals/intake/new-run",
     "units/u-merged-new/a.txt", "units/u-merged-new",
     "arch/work-20261210/f", "arch/work-20261210",
-    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt",
-    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333",
 ]:
     os.utime(os.path.join(w5, p), (new_ts, new_ts))
+for p in [
+    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt",
+    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333",
+    "agy/acct-a/.gemini/antigravity-cli/conversations/33333333-3333-3333-3333-333333333333.db",
+]:
+    os.utime(os.path.join(w5, p), (fresh_agy_ts, fresh_agy_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261201T034000Z.dump"), (d1_ts, d1_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261202T034000Z.dump"), (d2_ts, d2_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261203T034000Z.dump"), (d3_ts, d3_ts))
@@ -1538,8 +1557,9 @@ assert mod.do_plan("archive-cold", now)["files"] == 1
 assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
 assert mod.do_plan("pg-dumps-old", now)["files"] == 1
 assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
-assert mod.do_plan("agy-sessions", now)["files"] == 2
-assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # UUID 1111... only (excludes active 2222, new 3333, not-a-uuid, token)
+agy_plan = mod.do_plan("agy-sessions", now)
+assert agy_plan["files"] == 2 and agy_plan["kept_judged"] == 1, agy_plan  # 1111 sent; 2222 kept only as active; 3333 out only as <1d
+assert agy_plan["bytes"] == 2 + os.path.getsize(os.path.join(w5, "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db")), agy_plan
 
 # Corpus lock held -> corpus_busy; missing current.json -> corpus_current_unreadable.
 cfd = os.open(os.path.join(w5, "corpus", ".build.lock"), os.O_RDWR)
@@ -1693,12 +1713,12 @@ test_prove_fetches_pinned_key_and_cleans_up() {
     && [ "$gc" = "gcloud secrets versions access 1 --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46" ] \
     && [ "$(calls 'rclone cat ')" -eq 1 ] && [ "$(calls 'gpgconf ')" -ge 1 ] && [ -z "$(ls -A "$pshm")" ] && homes_gone; } \
     && ok "prove: fetches pinned version 1, verifies archive to restorable, kills gpg-agent and cleans /dev/shm" || bad "prove ok rc=$rc gc=[$gc] shm=[$(ls -A "$pshm")]"
-  # Already restorable or unknown id refuses before gcloud.
+  # Restorable without a readable store record refuses store_unreadable; unknown id refuses unknown_record (both before gcloud).
   reset; AP_DRILL_SHM_BASE=$pshm run prove "$pid"; local r1=$rc e1=$(cat "$t/err")
   run prove no-such-id
-  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"record_not_verified"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record \
+  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"store_unreadable"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record \
     && [ "$(calls 'gcloud ')" -eq 0 ] && [ -z "$(ls -A "$pshm")" ]; } \
-    && ok "prove refuses restorable (record_not_verified) and unknown id (unknown_record) without calling gcloud" || bad "prove refusals $r1 $rc"
+    && ok "prove refuses restorable without store record (store_unreadable) and unknown id (unknown_record) without calling gcloud" || bad "prove refusals $r1 $e1 $rc"
   rmdir -- "$pshm"
   state=$saved; export AP_ARCHIVE_STATE=$state
 }

@@ -23,6 +23,7 @@ pub(crate) use count::policy_domain_clis;
 pub use count::{
     Counts, DomainCli, DomainClis, of_bash, of_bash_with, of_tool, of_tool_with, refusals,
 };
+pub(crate) use sessions::intent_of;
 pub use sessions::{STAGE_DIRS, academy};
 
 /// The usage of every pass (R1).

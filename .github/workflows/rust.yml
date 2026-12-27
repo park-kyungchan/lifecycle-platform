@@ -196,9 +196,13 @@ jobs:
   python:
     name: python
     needs: scope
-    if: needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -217,8 +221,9 @@ jobs:
             exit 1
           fi
       - name: Python checks and unit tests
-        run: ./check python
+        run: ./check python --part ${{ matrix.part }}/2
       - name: Ontology Gates 1-3 (fail-closed)
+        if: needs.scope.outputs.run_rust == 'true' && matrix.part == 1
         shell: bash
         env:
           BASE_SHA: ${{ needs.scope.outputs.base_sha }}
@@ -350,7 +355,7 @@ jobs:
           fi
       - name: Check without a Rust build
         if: needs.scope.outputs.run_rust == 'false'
-        run: ./check content --jobs 4
+        run: ./check shell --jobs 4
       - name: Install repository-pinned Rust
         if: needs.scope.outputs.run_rust == 'true'
         shell: bash
@@ -682,7 +687,7 @@ jobs:
             *) exit 1 ;;
           esac
           expect engine-tree "$ENGINE_TREE_RESULT" "$rust_result"
-          expect python "$PYTHON_RESULT" "$rust_result"
+          expect python "$PYTHON_RESULT" success
           expect python-pg "$PYTHON_PG_RESULT" "$rust_result"
           expect lint "$LINT_RESULT" success
           expect test "$TEST_RESULT" "$rust_result"

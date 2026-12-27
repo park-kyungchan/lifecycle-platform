@@ -1,6 +1,12 @@
 {
   "run": [
-    "run",
+    "run"
+  ],
+  "unit-run": [
+    "routing",
+    "gate",
+    "deliver",
+    "deliver_atomic_marker",
     "version",
     "host",
     "help",
@@ -15,12 +21,6 @@
     "review",
     "pc_author_view"
   ],
-  "unit-run": [
-    "routing",
-    "gate",
-    "deliver",
-    "deliver_atomic_marker"
-  ],
   "check": [
     "check",
     "watch",
@@ -30,6 +30,7 @@
     "work57",
     "work58",
     "work59",
+    "work63",
     "merge",
     "measure",
     "measure_telemetry",
