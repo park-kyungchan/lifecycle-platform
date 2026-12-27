@@ -277,7 +277,7 @@ def main(argv):
             if r := stopped(): stop_all = r; return False
             pol = read_active_v3_policy(args.ont, env, current_epoch())
             if pol is None or cls not in pol["classes"]: return True
-            if pol["key"] != pol_obj["key"]: stop_all = "policy_changed"; return False
+            if (pol["key"], pol["mode"]) != (pol_obj["key"], pol_obj["mode"]): stop_all = "policy_changed"; return False
             if (rid := rec["id"]) in attempted or rid in failed_ids or (not (dry := pol["mode"] == "dry_run") and first_enforced and st["begun"] >= 1): return True
             if (rest := rec.get("state") == "restorable") and type(b := rec.get("bytes")) is int and b >= 0:
                 ask_gate = lambda: ont_call(args.ont, ["fn", "sql_auto_prune_gate_ok"], {"parameters": {"policy_key": pol["key"], "archive_word_target": f"ap-archive:{cls}:{rid}", "bytes_freed": b}}, env)

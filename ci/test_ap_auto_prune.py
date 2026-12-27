@@ -92,6 +92,11 @@ FAKE_ARCHIVE = textwrap.dedent("""\
             oc.get("gate_answers", {}).pop("ap-archive:agy-sessions:" + rid, None)
             json.dump(oc, open(ont_p, "w"))
         rec = dict(read_log()[rid], state="restorable")
+        if cfg.get("promote_after_prove") == rid:
+            ont_p = os.path.join(state, "fake_ont.json")
+            oc = json.load(open(ont_p))
+            for p in oc.get("policies", []): p["head"]["fields"]["mode"]["value"] = "enforce"
+            json.dump(oc, open(ont_p, "w"))
         append_log(rec); print(json.dumps(rec))
     elif verb == "prune" and len(args) >= 2:
         rid = args[1]
@@ -423,6 +428,19 @@ class ApAutoPruneTest(unittest.TestCase):
         self.set_archive_cfg({"mutate_policy_after_prune": "g1", "replace_policy_key": "pol-v3-2"})
         out3 = self.run_runner()
         self.assertEqual((out3["status"], out3["reason"]), ("ok", "policy_changed"))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
+
+    # spec: specs/ap/archive.md#R65
+    def test_policy_promoted_during_a_pass_ends_it_and_the_next_pass_is_the_first(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="dry_run")]})
+        self.seed_log([make_rec("g1", state="restorable", size=10), make_rec("g2", state="restorable", size=10),
+                       make_rec("g3", state="verified", size=10)])
+        self.set_archive_cfg({"promote_after_prove": "g3"})
+        out = self.run_runner()
+        self.assertEqual((out["status"], out["reason"], out["policy"]["mode"]), ("ok", "policy_changed", "dry_run"))
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        out = self.run_runner()
+        self.assertEqual((out["policy"]["mode"], out["classes"]["agy-sessions"]["pruned"]), ("enforce", 1))
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
 
     # spec: specs/ap/archive.md#R65
