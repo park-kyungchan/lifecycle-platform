@@ -12,7 +12,6 @@ import importlib.util
 import io
 import json
 import os
-import re
 import shutil
 import socket
 import stat
@@ -29,7 +28,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "ap-observatory-page"
-SPEC_FILE = REPO_ROOT / "specs" / "ap" / "observatory-page.md"
 SERVICE_FILE = REPO_ROOT / "deploy" / "ap-observatory-page.service"
 RECORD_SERVICE_FILE = REPO_ROOT / "deploy" / "ap-observatory-record.service"
 
@@ -2111,24 +2109,6 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
-    def test_words_put_r13_won_exception_words_match_spec(self) -> None:
-        mod = _load_page_module()
-        self.assertFalse(hasattr(mod, "_WON_FOLLOW_CHARS"))
-        self.assertFalse(hasattr(mod, "_DOLLAR_FOLLOW_CHARS"))
-        spec_text = SPEC_FILE.read_text(encoding="utf-8")
-        r13_lines = [ln for ln in spec_text.splitlines() if ln.startswith("- R13:")]
-        self.assertEqual(len(r13_lines), 1)
-        m = re.search(r"begins one of the words (.*?) \(original", r13_lines[0])
-        self.assertIsNotNone(m)
-        assert m is not None
-        spec_words = re.findall(r"`([^`]+)`", m.group(1))
-        self.assertTrue(spec_words)
-        self.assertEqual(list(mod._WON_NOT_MONEY_WORDS), spec_words)
-        for word in spec_words:
-            with self.subTest(word=word):
-                self.assertFalse(mod.has_money(f"5\ub9cc {word}"))
-
-    # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_plus82_money_variants_and_nfc(self) -> None:
         mod = _load_page_module()
         old_root = os.environ.get("AP_OBSERVATORY_ROOT")
@@ -2306,6 +2286,25 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 with self.subTest(sentence=sentence):
                     self.assertEqual(mod.scan_word_texts([("what", sentence)]), ("money", "what"))
 
+            # R13: no exception list after a space before won; number words with a unit also match.
+            for sentence in (
+                "\uc6d4 5\ub9cc \uc6d0\uc778\ub370 \uacb0\uc81c\ud560\uae4c\uc694?",
+                "\uc6d4 30\ub9cc \uc6d0\uc778 \uc694\uae08\uc81c",
+                "5\ub9cc \uc6d0\uc5b4\uce58 \uc0c0\uc2b5\ub2c8\ub2e4",
+                "5\ub9cc \uc6d0\uc0c1\ub2f9\uc758 \uc7a5\ube44",
+                "5\ub9cc \uc6d0\uc778\uc9c0 \ud655\uc778",
+                "5\ub9cc \uc6d0\uac00\ub7c9",
+                "5\ub9cc \uc6d0\ub300 \uc694\uae08",
+                "5,000 \uc6d0\uc5b4\uce58",
+                "3 \uc6d0\uce59",
+                "PR 1201 \uc6d0\uaca9 \ube0c\ub79c\uce58",
+                "\uc774 \ud30c\uc77c\uc740 3 \uc6d0\ubcf8\ub300\ub85c",
+                # R13: "\uad6c\uc870" (gu-jo: nine + trillion) is Korean number syllables with a unit before "\uc6d0" (won).
+                "\uad6c\uc870 \uc6d0\uce59",
+            ):
+                with self.subTest(refused_sentence=sentence):
+                    self.assertEqual(mod.scan_word_texts([("what", sentence)]), ("money", "what"))
+
             # Allowed non-money words, ordinary Korean sentences, contractions, and shell variables
             for safe in (
                 "he won the race",
@@ -2318,13 +2317,13 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 "12 dollar\u2019s worth",
                 "echo 5 $_VAR",
                 "echo 5 $(cmd)",
+                "\uc6d0\uce59 3",
+                "PR 1201\uc758 \uc6d0\uaca9 \ube0c\ub79c\uce58",
                 "\ube4c\ub4dc\ub294 \ud1b5\uacfc\ud588\uc9c0\ub9cc \uc6d0\uc778\uc740 \uc544\uc9c1 \ubaa8\ub985\ub2c8\ub2e4.",
                 "\ud558\uc9c0\ub9cc \uc6d0\ub798 \uadf8\ub807\uc2b5\ub2c8\ub2e4",
                 "\uc774 \ud30c\uc77c\ub9cc \uc6d0\ubcf8\ub300\ub85c \ub450\uae30",
                 "\ucc38\uc870 \uc6d0\ubcf8",
-                "\uad6c\uc870 \uc6d0\uce59",
-                "PR 1201 \uc6d0\uaca9 \ube0c\ub79c\uce58",
-                "3 \uc6d0\uce59",
+                "\uc6d0\uc778 2\uac00\uc9c0",
                 "Wave 2 won't start until you answer.",
                 "PR 1201 won\u2019t merge.",
                 "kill -9 $PID",
