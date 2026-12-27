@@ -678,6 +678,7 @@ class AgySendTableTest(unittest.TestCase):
             ("second_dir_symlink", False),
             ("hard_link", False),
             ("unreadable_dir", False),
+            ("held_empty_dir", False),
         )
         for cls in ("agy-sessions", "session-records"):
             for shape, want_go in shapes:
@@ -692,6 +693,8 @@ class AgySendTableTest(unittest.TestCase):
                     os.makedirs(ext_dir, exist_ok=True)
                     sock = None
                     unreadable_path = None
+                    held_list = ()
+                    held_empty = None
                     if cls == "agy-sessions":
                         files = _make_unit(agy, UUID_S, [f"file://{neutral}"], ts=OLD_TS, body=b"ok\n")
                         last_f, unit_dir = _unit_paths(agy, UUID_S)
@@ -739,6 +742,13 @@ class AgySendTableTest(unittest.TestCase):
                         unreadable_path = os.path.join(unit_dir, "locked")
                         os.makedirs(unreadable_path)
                         os.utime(unreadable_path, (OLD_TS, OLD_TS))
+                    elif shape == "held_empty_dir":
+                        held_empty = os.path.join(unit_dir, "empty-sub")
+                        os.makedirs(held_empty)
+                        os.utime(held_empty, (OLD_TS, OLD_TS))
+                        _set_held(st, [held_empty])
+                        with mock.patch.dict(os.environ, env, clear=True):
+                            held_list = ap.load_held_paths(ap.State())
                     os.utime(unit_dir, (OLD_TS, OLD_TS))
 
                     orig_lsdir = ap.lsdir
@@ -754,10 +764,10 @@ class AgySendTableTest(unittest.TestCase):
                          mock.patch.object(ap, "lsdir", side_effect=fake_lsdir):
                         selected = ap.select_agy_sessions(cutoff_ns) if cls == "agy-sessions" else ap.select(cutoff_ns)
                         filt = ap._filter_agy_units if cls == "agy-sessions" else ap._filter_session_units
-                        go, _cov, kept, _ls, _lb = filt(selected, (), set(), {"parents": {}})
+                        go, _cov, kept, _ls, _lb = filt(selected, held_list, set(), {"parents": {}})
                         if shape == "unreadable_dir":
                             self.assertEqual(len(go), 0, f"{cls}/{shape}: must not be sent")
-                            go2, _, kept2, _, _ = filt(pre_selected, (), set(), {"parents": {}})
+                            go2, _, kept2, _, _ = filt(pre_selected, held_list, set(), {"parents": {}})
                             self.assertEqual((len(go2), kept2), (0, 1), f"{cls}/{shape}: expected kept_judged")
                         elif want_go:
                             self.assertEqual((len(go), kept), (1, 0), f"{cls}/{shape}: expected sent")
@@ -824,6 +834,22 @@ class AgySendTableTest(unittest.TestCase):
                         else:
                             self.assertEqual(out["deleted"], 0, f"{cls}/{shape}: kept unit was deleted")
                             self.assertTrue(os.path.lexists(last_f), f"{cls}/{shape}: last file deleted on kept unit")
+                        if shape == "held_empty_dir":
+                            for p in files:
+                                os.unlink(p)
+                            with open(os.path.join(st, "log.jsonl"), "w", encoding="utf-8") as f:
+                                f.write(json.dumps(rec) + "\n")
+                            with mock.patch.object(ap, "ont_raw_envelope", side_effect=fake_env), \
+                                 mock.patch.object(ap, "ont_fn", return_value=("ok", "ok")), \
+                                 mock.patch.object(ap, "ont", return_value=("ok", {"outcome": "applied"})), \
+                                 mock.patch.object(ap, "list_remote", return_value=[{"Name": f"{rid}.tar.zst.gpg", "ID": "id-1", "Size": 100, "Hashes": {"md5": "0123456789abcdef0123456789abcdef"}}]), \
+                                 mock.patch.object(ap.State, "lock", track_lock):
+                                try:
+                                    out2 = ap.do_prune_policy(rid, {"--policy": "p1", "--client": "c", "--agent": "a", "--session": "s"})
+                                finally:
+                                    for s in saved_states: s.unlock()
+                            self.assertEqual(out2["deleted"], 0, f"{cls}/{shape}: after manual delete")
+                            self.assertTrue(os.path.isdir(held_empty), f"{cls}/{shape}: held empty dir was removed")
 
 
 if __name__ == "__main__":
