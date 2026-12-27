@@ -3107,6 +3107,180 @@ assert w62_gate(wt_day, bf=950) == "bytes_day_exceeded"  # 600 + 950 = 1550 > 15
 w62_ok("revoke_standing_prune_policy", "w62-rev-v3", {"policy": P_V3, "revoke_reason": "done"}, role="prune_runner", now=W62_T_GATE)
 assert w62_gate(wt_day, bf=500) == "policy_not_active"
 
+# 37. work@63: sql_builder_outcomes.
+w63_store = STORE.parent / "store-w63"
+w63_store.mkdir(parents=True, exist_ok=True)
+(w63_store / "roles.json").write_bytes((STORE.parent / "store" / "roles.json").read_bytes())
+rc, out = ont_at(w63_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out.get("status") == "ok", f"w63 install: rc={rc} out={out}"
+
+
+def w63_fn(since, role="watch"):
+    rc, ans = ont_at(w63_store, ["fn", "sql_builder_outcomes"], {"parameters": {"since": since}}, now=NOW, role_env=role)
+    assert rc == 0 and ans.get("function") == "sql_builder_outcomes", f"w63 fn: rc={rc} ans={ans}"
+    return ans["answer"]
+
+
+assert w63_fn("2026-11-01T00:00:00Z") == []
+w63_db = sqlite3.connect(str(w63_store / "work.sqlite"))
+w63_ref = lambda t, k: oid(t, k)
+w63_sha = lambda tag: hashlib.sha256(tag.encode()).hexdigest()
+# Runs: alias `opus` + full name `claude-opus-4-6` (both high), sonnet alias, gemini-helium-high, run without effort.
+ins_head(w63_db, "run", "w63-r-opus-alias", {"role": "implementer", "runtime": "claude", "model": "opus", "effort": "high", "status": "closed", "state": "done", "started_at": "2026-11-01T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-opus-full", {"role": "implementer", "runtime": "claude", "model": "claude-opus-4-6", "effort": "high", "status": "closed", "state": "done", "started_at": "2026-11-02T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-sonnet", {"role": "implementer", "runtime": "claude", "model": "claude-sonnet-4-6", "effort": "medium", "status": "closed", "state": "done", "started_at": "2026-11-03T10:00:00Z"})
+ins_head(w63_db, "run", "w63-r-gemini", {"role": "implementer", "runtime": "agy", "model": "gemini-helium-high", "status": "closed", "state": "done", "started_at": "2026-11-04T10:00:00Z"})
+# Unit u1: first look repair (opus alias), then accept (opus full) -> 1 first look, 1 repair, 0 accepted; 2 merges with merged_commit -> landed 1.
+ins_head(w63_db, "review", "w63-rv-u1-1", {"kind": "packet", "unit": w63_ref("unit", "u1"), "author_run": w63_ref("run", "w63-r-opus-alias"), "status": "closed", "verdict": "repair", "started_at": "2026-11-10T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u1-2", {"kind": "packet", "unit": w63_ref("unit", "u1"), "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T12:00:00Z"})
+ins_head(w63_db, "merge", "w63-m-u1-a", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m1")[:40]})
+ins_head(w63_db, "merge", "w63-m-u1-b", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m2")[:40]})
+# PR-only subject (no unit): earlier review without author_run IS the first look, so later accept (claude-opus-4-6) is not counted.
+ins_head(w63_db, "review", "w63-rv-pr1-noauth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "status": "closed", "verdict": "repair", "started_at": "2026-11-09T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-pr1-auth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-11T10:00:00Z"})
+# PR-only subject (no unit): first look has full model name (claude-opus-4-6), joins alias row; not landed.
+ins_head(w63_db, "review", "w63-rv-pr2-auth", {"kind": "packet", "repository": "o/r", "pull_request": 203, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-11T12:00:00Z"})
+# Unit u2: first look before :since (repair), second look after :since (accept) -> excluded entirely when :since = 2026-11-10T00:00:00Z.
+ins_head(w63_db, "review", "w63-rv-u2-early", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-05T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u2-late", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-12T10:00:00Z"})
+# Unit u3: absent effort derives trailing -high, carried_from review ignored.
+ins_head(w63_db, "review", "w63-rv-u3-carried", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "carried_from": w63_ref("review", "w63-rv-u1-2"), "status": "closed", "verdict": "repair", "started_at": "2026-11-10T08:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u3-first", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T09:00:00Z"})
+w63_db.commit()
+w63_db.close()
+
+w63_rows = w63_fn("2026-11-10T00:00:00Z", role="watch")
+assert w63_rows == [
+    {"model": "opus", "effort": "high", "first_looks": 2, "accepted": 1, "repair": 1, "landed": 1},
+    {"model": "gemini-helium", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 0},
+], w63_rows
+# Default grant (no role), lead, and rule can also call it.
+for r in (None, "lead", "rule"):
+    assert w63_fn("2026-11-10T00:00:00Z", role=r) == w63_rows, r
+# Including the early review brings u2 (sonnet) in.
+w63_all = w63_fn("2026-11-01T00:00:00Z", role="watch")
+assert len(w63_all) == 3 and w63_all[2] == {"model": "sonnet", "effort": "medium", "first_looks": 1, "accepted": 0, "repair": 1, "landed": 0}, w63_all
+
+# Extra key/tie/landing checks: look-alike unit key vs PR key, same started_at tie-break, unit review landed by PR-only merge.
+w63_db = sqlite3.connect(str(w63_store / "work.sqlite"))
+# Look-alike unit key ("o/r:303") and PR-only review (o/r #303) must stay distinct.
+ins_head(w63_db, "review", "w63-rv-like-u", {"kind": "packet", "unit": w63_ref("unit", "o/r:303"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-like-pr", {"kind": "packet", "repository": "o/r", "pull_request": 303, "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T11:00:00Z"})
+# Unit key with ASCII unit separator ("o/r\x1f304") and PR-only review (o/r #304) must stay distinct.
+ins_head(w63_db, "review", "w63-rv-sep-u", {"kind": "packet", "unit": w63_ref("unit", "o/r\x1f304"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T10:10:00Z"})
+ins_head(w63_db, "review", "w63-rv-sep-pr", {"kind": "packet", "repository": "o/r", "pull_request": 304, "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T11:10:00Z"})
+# Same started_at tie-break by _key ASC picks w63-rv-u4-a (gemini, repair) over w63-rv-u4-b (sonnet, accept).
+ins_head(w63_db, "review", "w63-rv-u4-a", {"kind": "packet", "unit": w63_ref("unit", "u4"), "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T12:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u4-b", {"kind": "packet", "unit": w63_ref("unit", "u4"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T12:00:00Z"})
+# Review with unit + repo/pr landed by merge with only repo/pr (no unit).
+ins_head(w63_db, "review", "w63-rv-u5-1", {"kind": "packet", "unit": w63_ref("unit", "u5"), "repository": "o/r", "pull_request": 505, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T13:00:00Z"})
+ins_head(w63_db, "merge", "w63-m-u5-pronly", {"repository": "o/r", "pull_request": 505, "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m5")[:40]})
+w63_db.commit()
+w63_db.close()
+
+w63_edge = w63_fn("2026-11-20T00:00:00Z", role="watch")
+assert w63_edge == [
+    {"model": "gemini-helium", "effort": "high", "first_looks": 3, "accepted": 2, "repair": 1, "landed": 0},
+    {"model": "sonnet", "effort": "medium", "first_looks": 2, "accepted": 0, "repair": 2, "landed": 0},
+    {"model": "opus", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 1},
+], w63_edge
+
+# work@63 policy classes through the engine: v3_host_restore accepts units-closed-gt7d and deliver-reviews-gt7d;
+# v1_ciphertext_proof still refuses deliver-reviews-gt7d.
+def w63_apply(action, rid, params, role="lead", now=NOW):
+    return ont_at(w63_store, ["action", "apply"], {
+        "action_type": action, "request_id": rid, "agent": "rehearsal-w63",
+        "session": "rehearsal-w63", "role": role, "parameters": params,
+    }, now=now, role_env=None)
+
+def w63_ok(action, rid, params, role="lead", now=NOW):
+    rc, ans = w63_apply(action, rid, params, role=role, now=now)
+    assert rc == 0 and ans.get("status") == "ok", (action, rid, rc, ans)
+    return ans["result"]
+
+def w63_refuse(action, rid, params, role="lead", now=NOW, want_failed=None):
+    rc, ans = w63_apply(action, rid, params, role=role, now=now)
+    assert rc == 2 and ans.get("status") == "refused", (action, rid, rc, ans)
+    if want_failed is not None:
+        assert want_failed in (ans.get("failed") or []), (action, rid, want_failed, ans)
+    return ans
+
+def w63_make_word(tag, act_class, target, now=NOW):
+    rec = w63_ok("record_request", f"w63-rq-{tag}", {
+        "words": f"owner approves {tag}", "words_verified": True, "record": f"rec-{tag}",
+        "reading": f"reading {tag}", "kind": "order", "topic": "w63", "said_at": utc(now),
+    }, role="lead", now=now)
+    req_id = next(e["id"] for e in rec["edits"] if e["id"]["object_type"] == "request")
+    gw = w63_ok("grant_owner_word", f"w63-gw-{tag}", {
+        "request": req_id, "act_class": act_class, "target": target,
+    }, role="lead", now=now)
+    return next(e["id"] for e in gw["edits"] if e["id"]["object_type"] == "owner_word")
+
+def w63_gate(pk, wt, bf=400, now=NOW):
+    rc, ans = ont_at(w63_store, ["fn", "sql_auto_prune_gate_ok"], {
+        "parameters": {"policy_key": pk, "archive_word_target": wt, "bytes_freed": bf},
+    }, now=now, role_env="lead")
+    assert rc == 0 and "answer" in ans, (pk, wt, rc, ans)
+    return ans["answer"]
+
+W63_T0 = NOW
+W63_EXP = utc(W63_T0 + 30 * 86400)
+W63_HOST = oid("host", "local")
+W63_CLASSES = ["units-closed-gt7d", "deliver-reviews-gt7d"]
+w63_ok("declare_host", "w63-dh", {"host": W63_HOST, "machine": "local-vps", "node": "local"}, now=W63_T0)
+
+# v1_ciphertext_proof still refuses deliver-reviews-gt7d through the engine.
+w63_v1_word = w63_make_word("g-v1dr", "standing_policy_grant", w62_target("polv1dr", ["deliver-reviews-gt7d"], "v1_ciphertext_proof", 7, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "grant"), now=W63_T0)
+w63_refuse("grant_standing_prune_policy", "w63-g-v1dr", {
+    "policy": oid("standing_prune_policy", "polv1dr"), "policy_id": "polv1dr",
+    "classes": ["deliver-reviews-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W63_EXP, "owner_word": w63_v1_word,
+}, now=W63_T0, want_failed="policy_scope_invalid")
+
+# Grant and promote v3_host_restore naming units-closed-gt7d and deliver-reviews-gt7d.
+P_W63_ID = "polv3w63"
+P_W63 = oid("standing_prune_policy", P_W63_ID)
+w63_g_word = w63_make_word("g-v3w63", "standing_policy_grant", w62_target(P_W63_ID, W63_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "grant"), now=W63_T0 + 10)
+w63_ok("grant_standing_prune_policy", "w63-g-v3w63", {
+    "policy": P_W63, "policy_id": P_W63_ID,
+    "classes": W63_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W63_EXP, "owner_word": w63_g_word,
+}, now=W63_T0 + 10)
+w63_ok("record_service_pass", "w63-sp-clean", {
+    "service": "ap-disk-auto-prune.service", "host": W63_HOST, "trigger": "manual",
+    "started_at": utc(W63_T0 + 20), "ended_at": utc(W63_T0 + 25),
+    "next_due_by": utc(W63_T0 + 3600), "outcome": "ok",
+    "members": [{"member": P_W63_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+}, role="prune_runner", now=W63_T0 + 25)
+w63_e_word = w63_make_word("e-v3w63", "standing_policy_enforce", w62_target(P_W63_ID, W63_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "enforce"), now=W63_T0 + 30)
+w63_ok("promote_standing_prune_policy", "w63-p-v3w63", {"policy": P_W63, "policy_id": P_W63_ID, "owner_word": w63_e_word}, now=W63_T0 + 35)
+
+# auto_prune_offload_archive: refused with one proof missing, admitted only with every proof in place.
+W63_T_ARCH = W63_T0 + 200
+W63_T_GATE = W63_T_ARCH + 86400 + 10
+w63_ok("record_offload_archive", "w63-ra-dr-nosha", {
+    "archive": oid("offload_archive", "dr-nosha"), "archive_class": "deliver-reviews-gt7d", "state": "restorable",
+    "word_target": "ap-archive:deliver-reviews-gt7d:dr-nosha", "bytes": 400, "files": 3,
+    "remote_id": "rem-1", "md5": MD5_1, "remote_bytes": 500,
+}, role="watch", now=W63_T_ARCH)
+assert w63_gate(P_W63_ID, "ap-archive:deliver-reviews-gt7d:dr-nosha", bf=400, now=W63_T_GATE) == "archive_proof_incomplete"
+w63_refuse("auto_prune_offload_archive", "w63-ap-dr-nosha", {
+    "archive": oid("offload_archive", "dr-nosha"), "policy": P_W63, "policy_key": P_W63_ID, "deleted": 3, "bytes_freed": 400,
+}, role="prune_runner", now=W63_T_GATE, want_failed="auto_prune_gate_refused")
+for aid, cls in (("dr-ok", "deliver-reviews-gt7d"), ("uc-ok", "units-closed-gt7d")):
+    w63_ok("record_offload_archive", f"w63-ra-{aid}", {
+        "archive": oid("offload_archive", aid), "archive_class": cls, "state": "restorable",
+        "word_target": f"ap-archive:{cls}:{aid}", "bytes": 400, "files": 3,
+        "sha256": SHA_M1, "remote_id": "rem-1", "md5": MD5_1, "remote_bytes": 500,
+    }, role="watch", now=W63_T_ARCH)
+    w63_ok("auto_prune_offload_archive", f"w63-ap-{aid}", {
+        "archive": oid("offload_archive", aid), "policy": P_W63, "policy_key": P_W63_ID, "deleted": 3, "bytes_freed": 400,
+    }, role="prune_runner", now=W63_T_GATE)
+
 print("work schema rehearsal: ok")
 
 PY
