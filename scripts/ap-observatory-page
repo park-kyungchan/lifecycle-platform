@@ -103,7 +103,7 @@ _MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
 _MONEY_SCALE_WORDS = ("hundred", "thousand", "million", "billion", "trillion")
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
 _MONEY_AFTER_RE = re.compile(
-    r"(?:(?:(?<![A-Za-z])|(?<=[0-9][kmb])|(?<=[0-9]bn))(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{(]))",
+    r"(?:(?:(?<![A-Za-z])|(?<=[0-9][kmb])|(?<=[0-9]bn))(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{]|\([A-Za-z]))",
     re.IGNORECASE,
 )
 _MONEY_SYMBOL_RE = re.compile(
@@ -111,7 +111,7 @@ _MONEY_SYMBOL_RE = re.compile(
     re.IGNORECASE,
 )
 KR_MOBILE_INTL_RE = re.compile(
-    r"(?<![0-9])(?:\+82|\(\+82\))[- ]?(?:0|\(0\))?1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
+    r"(?<![0-9])(?:(?:\+82|\(\+82\))[ .-]*(?:(?:0|\(0\))[ .-]*)?|0)1[016789][ .-]*[0-9]{3,4}[ .-]*[0-9]{4}(?![0-9])"
 )
 AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 IPV4_RE = re.compile(
@@ -1306,8 +1306,12 @@ def _has_number_before(text: str, pos: int, *, allow_scale: bool = False) -> boo
         j = i
         if j >= 1 and text[j - 1 : j + 1].lower() == "bn":
             j -= 2
+            while j >= 0 and text[j].isspace():
+                j -= 1
         elif text[j].lower() in ("k", "m", "b"):
             j -= 1
+            while j >= 0 and text[j].isspace():
+                j -= 1
         else:
             matched_word = False
             while j >= 0:
@@ -1381,11 +1385,23 @@ def has_money(text: str) -> bool:
         return True
     for m in _MONEY_AFTER_RE.finditer(text):
         token = m.group(0)
-        is_latin = token.lower() in ("won", "dollar", "dollars")
+        token_low = token.lower()
+        is_latin = token_low in ("won", "dollar", "dollars")
         i = _skip_yeo_before(text, m.start())
         if is_latin and i >= 0 and text[i] == "-":
             i -= 1
-        if i >= 0 and _has_number_before(text, i + 1, allow_scale=is_latin):
+        saw_us = False
+        if (
+            token_low in ("$", "dollar", "dollars")
+            and i >= 1
+            and text[i - 1 : i + 1].lower() == "us"
+            and (i < 2 or not text[i - 2].isalpha())
+        ):
+            saw_us = True
+            i -= 2
+            while i >= 0 and text[i].isspace():
+                i -= 1
+        if i >= 0 and _has_number_before(text, i + 1, allow_scale=is_latin or saw_us):
             return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
         token = m.group(0)
@@ -1532,17 +1548,40 @@ def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
             terms2 = pupil_terms.extract_roster_terms(data2)
         except (OSError, ValueError, TypeError):
             return None
-    t1_bytes = tuple(t.encode("utf-8") for t in sorted(terms1) if t and "\n" not in t and "\x00" not in t)
-    t2_bytes = tuple(t.encode("utf-8") for t in sorted(terms2) if t and "\n" not in t and "\x00" not in t)
+    expanded1 = {form for t in terms1 for form in (t, unicodedata.normalize("NFC", t))}
+    expanded2 = {form for t in terms2 for form in (t, unicodedata.normalize("NFC", t))}
+    t1_bytes = tuple(t.encode("utf-8") for t in sorted(expanded1) if t and "\n" not in t and "\x00" not in t)
+    t2_bytes = tuple(t.encode("utf-8") for t in sorted(expanded2) if t and "\n" not in t and "\x00" not in t)
     if not t1_bytes:
         return None
     return t1_bytes, t2_bytes
 
 
 def _text_variants(field: str, text: str) -> list[str]:
-    base = [text]
+    base: list[str] = []
+    base_seen: set[str] = set()
+
+    def _add(s: str) -> None:
+        if s not in base_seen:
+            base_seen.add(s)
+            base.append(s)
+
+    _add(text)
     if field == "link":
-        base.append(urllib.parse.unquote(text, errors="replace"))
+        starts = [text]
+        if "+" in text:
+            plus_text = text.replace("+", " ")
+            _add(plus_text)
+            starts.append(plus_text)
+        for cur in starts:
+            for _ in range(len(text)):
+                nxt = urllib.parse.unquote(cur, errors="replace")
+                if nxt == cur:
+                    break
+                _add(nxt)
+                if "+" in nxt:
+                    _add(nxt.replace("+", " "))
+                cur = nxt
     out: list[str] = []
     seen: set[str] = set()
     for item in base:

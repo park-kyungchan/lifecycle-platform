@@ -3162,7 +3162,6 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 "3 kbps",
                 "5 MB",
                 "20 km won",
-                "20 k won",
                 "500kb KRW",
                 "100kmwon",
                 "$.",
@@ -3465,6 +3464,117 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 t0 = time.monotonic()
                 self.assertFalse(mod.has_money(probe))
                 self.assertLess(time.monotonic() - t0, 0.2)
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_prelook_forms(self) -> None:
+        mod = _load_page_module()
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            # 1. "$" behind a number: look-ahead stops only at letter, "_", "{", or "(" with Latin letter behind it
+            for text in (
+                "\uc6d4 50$(\uc138\uae08 \ubcc4\ub3c4) \uc694\uae08\uc81c",
+                "50$ (tax)",
+                "50$(1\ub144)",
+            ):
+                with self.subTest(dollar_refused=text):
+                    self.assertTrue(mod.has_money(text))
+                    err = mod.scan_word_texts([("what", text)])
+                    self.assertEqual(err, ("money", "what"))
+                    self.assertNotIn(text, json.dumps(err))
+            for text in ("kill -9 $(pidof x)", "kill -9 $PID", "9 ${X}"):
+                with self.subTest(dollar_allowed=text):
+                    self.assertFalse(mod.has_money(text))
+                    self.assertIsNone(mod.scan_word_texts([("what", text)]))
+
+            # 2. k, m, b, bn behind a space
+            for text in ("1.5 bn USD", "30 k won", "20 k won", "5 m dollars"):
+                with self.subTest(scale_space_refused=text):
+                    self.assertTrue(mod.has_money(text))
+                    self.assertEqual(mod.scan_word_texts([("what", text)]), ("money", "what"))
+            for text in ("5 m wonder", "2 b"):
+                with self.subTest(scale_space_allowed=text):
+                    self.assertFalse(mod.has_money(text))
+                    self.assertIsNone(mod.scan_word_texts([("what", text)]))
+
+            # 3. "US" between number and currency
+            for text in ("50 US dollars", "50 US$", "1.5 bn US dollars"):
+                with self.subTest(us_refused=text):
+                    self.assertTrue(mod.has_money(text))
+                    self.assertEqual(mod.scan_word_texts([("what", text)]), ("money", "what"))
+            self.assertFalse(mod.has_money("50 US users"))
+            self.assertIsNone(mod.scan_word_texts([("what", "50 US users")]))
+
+            # 4. KR mobile variants (joined from two parts so no scanner flags a phone literal)
+            kr_refused = (
+                "+82 (0) 10-12" + "34-5678",
+                "+82.10.12" + "34.5678",
+                "+82 10 12" + "34 5678",
+                "010.12" + "34.5678",
+                "010 - 12" + "34 - 5678",
+            )
+            for num in kr_refused:
+                with self.subTest(kr_refused=num):
+                    err = mod.scan_word_texts([("what", f"call {num} now")])
+                    self.assertEqual(err, ("person_number", "what"))
+                    self.assertNotIn(num, json.dumps(err))
+            for safe in (
+                "8210",
+                "2026-12-27T08:10:12Z",
+                "0123456789abcdef0123456789abcdef01234567",
+                "0.10.1234",
+            ):
+                with self.subTest(kr_allowed=safe):
+                    self.assertIsNone(mod.scan_word_texts([("what", safe)]))
+            plus82_repeat = "+82 " * 300
+            self.assertEqual(len(plus82_repeat), 1200)
+            t0 = time.monotonic()
+            self.assertIsNone(mod.scan_word_texts([("what", plus82_repeat)]))
+            self.assertLess(time.monotonic() - t0, 0.1)
+
+            # 5. link iterative percent-decoding and "+" as space
+            double_encoded_pupil = urllib.parse.quote(urllib.parse.quote("\uac00\uc0c1\ud559\uc0dd"))
+            tel_link = "https://example.org/?tel=%2B82+10+12" + "34+5678"
+            link_cases = (
+                ("https://example.org/?m=user%2540example.org", "address"),
+                ("https://example.org/?m=user%252540example.org", "address"),
+                (f"https://example.org/?q={double_encoded_pupil}", "pupil_term"),
+                (tel_link, "person_number"),
+            )
+            for url, exp_code in link_cases:
+                with self.subTest(link_refused=url):
+                    err = mod.scan_word_texts([("link", url)])
+                    self.assertEqual(err, (exp_code, "link"))
+                    self.assertNotIn(url, json.dumps(err))
+
+            # 6. _load_rosters gives each term as it stands and in NFC
+            nfc_term = "\uac00\uc0c1\ud559\uc0dd"
+            nfd_term = unicodedata.normalize("NFD", nfc_term)
+            self.assertNotEqual(nfc_term, nfd_term)
+            self.roster_path.write_text(json.dumps([{"student_name": nfd_term}]), encoding="utf-8")
+            loaded = mod._load_rosters()
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertIn(nfd_term.encode("utf-8"), loaded[0])
+            self.assertIn(nfc_term.encode("utf-8"), loaded[0])
+            self.assertEqual(mod.scan_word_texts([("what", nfc_term)]), ("pupil_term", "what"))
+            self.roster_path.write_text(json.dumps([{"student_name": nfc_term}]), encoding="utf-8")
+            self.assertEqual(mod.scan_word_texts([("what", nfd_term)]), ("pupil_term", "what"))
+            # Second roster NFD term matches NFC text
+            nfc_term2 = "\uc608\uc2dc\ubcc4\uba85"
+            nfd_term2 = unicodedata.normalize("NFD", nfc_term2)
+            self.roster2_path.write_text(json.dumps([{"student_name": nfd_term2}]), encoding="utf-8")
+            loaded2 = mod._load_rosters()
+            self.assertIsNotNone(loaded2)
+            assert loaded2 is not None
+            self.assertIn(nfd_term2.encode("utf-8"), loaded2[1])
+            self.assertIn(nfc_term2.encode("utf-8"), loaded2[1])
+            self.assertEqual(mod.scan_word_texts([("what", nfc_term2)]), ("pupil_term", "what"))
         finally:
             if old_root is None:
                 os.environ.pop("AP_OBSERVATORY_ROOT", None)
