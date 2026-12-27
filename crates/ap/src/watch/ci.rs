@@ -50,6 +50,8 @@ struct LevelsFile {
 struct RepoState {
     read_at: String,
     generation: u64,
+    #[serde(default)]
+    asked: bool,
     runs: Vec<RunRow>,
     levels: BTreeMap<String, Level>,
 }
@@ -363,6 +365,7 @@ where
     Ok(RepoState {
         read_at: utc(now),
         generation: existing.map_or(1, |r| r.generation),
+        asked: existing.is_some_and(|r| r.asked),
         runs: base_runs,
         levels: existing.map(|r| r.levels.clone()).unwrap_or_default(),
     })
@@ -426,25 +429,12 @@ fn judge_repo(
     ordered.sort_by_key(|r| (parse_ts(&r.at).unwrap_or(0), r.run));
     let runs_ordered: Vec<RunRow> = ordered.into_iter().cloned().collect();
 
-    // 1. A job that none of the newest 40 rows holds loses its level.
-    let recent40_start = runs_ordered.len().saturating_sub(40);
-    let present_in_40: BTreeSet<&str> = runs_ordered[recent40_start..]
-        .iter()
-        .flat_map(|r| r.jobs.keys().map(String::as_str))
-        .collect();
-    let before_len = state.levels.len();
-    state
-        .levels
-        .retain(|job, _| present_in_40.contains(job.as_str()));
-    if state.levels.len() != before_len {
-        changed = true;
-    }
-
     let series = collect_series(&runs_ordered);
 
-    // 2. Acceptance: before judging a repository with a job over, read its finding.
+    // 1. Acceptance: before dropping levels or judging, read the finding while `asked` is true or
+    // any job is over (keeps compatibility with files written without `asked`).
     let has_over = state.levels.values().any(|l| l.over);
-    if has_over {
+    if state.asked || has_over {
         let sig = format!("ci level {repo} #{}", state.generation);
         let fkey = key("ci", &sig);
         let found = store::get(s, None, "finding", &fkey)
@@ -471,8 +461,23 @@ fn judge_repo(
                 }
             }
             state.generation = state.generation.saturating_add(1);
+            state.asked = false;
             changed = true;
         }
+    }
+
+    // 2. A job that none of the newest 40 rows holds loses its level.
+    let recent40_start = runs_ordered.len().saturating_sub(40);
+    let present_in_40: BTreeSet<&str> = runs_ordered[recent40_start..]
+        .iter()
+        .flat_map(|r| r.jobs.keys().map(String::as_str))
+        .collect();
+    let before_len = state.levels.len();
+    state
+        .levels
+        .retain(|job, _| present_in_40.contains(job.as_str()));
+    if state.levels.len() != before_len {
+        changed = true;
     }
 
     // 3. Assign baseline to any job present in the newest 40 rows without a level once it has 40.
@@ -564,6 +569,10 @@ fn judge_repo(
         return Ok((None, changed));
     }
 
+    if !state.asked {
+        state.asked = true;
+        changed = true;
+    }
     over_jobs.sort_by(compare_over_desc);
     let signature = format!("ci level {repo} #{}", state.generation);
     let what = over_jobs
@@ -786,5 +795,38 @@ mod tests {
             "expected 10s gh deadline, got {:?}",
             fake.timeouts
         );
+    }
+
+    #[test]
+    fn repo_state_asked_defaults_false_and_survives_read_repo() {
+        let raw = r#"{"read_at":"2026-11-19T00:00:00Z","generation":1,"runs":[],"levels":{}}"#;
+        let parsed: RepoState = serde_json::from_str(raw).expect("deserialize without asked");
+        assert!(!parsed.asked);
+
+        let now = 1_795_046_400;
+        let existing = RepoState {
+            read_at: utc(now - 3600),
+            generation: 2,
+            asked: true,
+            runs: Vec::new(),
+            levels: BTreeMap::new(),
+        };
+        let mut fake = FakeGh {
+            runs_reply: serde_json::json!([]),
+            jobs_reply: serde_json::json!([]),
+            endpoints: Vec::new(),
+            timeouts: Vec::new(),
+        };
+        let updated = read_repo_with(
+            &mut fake,
+            "example-owner/r0",
+            now,
+            Some(&existing),
+            Duration::from_secs(45),
+            || Duration::ZERO,
+        )
+        .expect("read_repo_with ok");
+        assert!(updated.asked);
+        assert_eq!(updated.generation, 2);
     }
 }

@@ -12856,6 +12856,170 @@ fn r61_dismissed_finding_accepts_new_base_and_bumps_generation() {
 
 // spec: specs/ap/watch.md#R61
 #[test]
+fn r61_dismissed_after_job_falls_back_bumps_generation_for_next_job() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Job A falls back under 1.1 x base before #1 is dismissed: A.over turns false.
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    assert_eq!(
+        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/a"]["over"],
+        false
+    );
+
+    // Owner dismisses #1 while no job is over.
+    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
+    let v3 = f.pass();
+    assert_eq!(
+        v3["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v3}"
+    );
+    let after = ci_read_levels(&f);
+    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
+
+    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 80 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk2 = k("ci", &format!("ci level {repo} #2"));
+    let v4 = f.pass();
+    assert_eq!(v4["opened"], json!([fk2.clone()]), "{v4}");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+    assert_eq!(f.finding(&fk1)["state"], "dismissed");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_dismissed_after_job_leaves_40_rows_bumps_generation_for_next_job() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Owner dismisses #1 and 40 rows arrive without job A before the next pass.
+    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
+    let mut levels = ci_read_levels(&f);
+    for j in 0..40 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["ci"],
+        json!({"state": "ok", "signals": 0}),
+        "{v2}"
+    );
+    let after = ci_read_levels(&f);
+    assert!(
+        after["repositories"][repo]["levels"].get("ci/a").is_none(),
+        "{after}"
+    );
+    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
+
+    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 100 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let fk2 = k("ci", &format!("ci level {repo} #2"));
+    let v3 = f.pass();
+    assert_eq!(v3["opened"], json!([fk2.clone()]), "{v3}");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+    assert_eq!(f.finding(&fk1)["state"], "dismissed");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
 fn r61_half_of_longest_rule_suppresses_small_job() {
     let mut f = F::quiet();
     let repo = "example-owner/app";
@@ -13054,10 +13218,9 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
         90
     );
     assert_eq!(saved_a["repositories"][repo_a]["read_at"], read_a_at);
-    assert_eq!(
-        saved_a["repositories"][repo_b],
-        initial["repositories"][repo_b]
-    );
+    let mut expected_b = initial["repositories"][repo_b].clone();
+    expected_b["asked"] = json!(false);
+    assert_eq!(saved_a["repositories"][repo_b], expected_b);
 
     f.at(5);
     let v1 = f.pass();
@@ -13076,10 +13239,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
         90
     );
     assert_eq!(saved["repositories"][repo_a]["read_at"], read_a_at);
-    assert_eq!(
-        saved["repositories"][repo_b],
-        initial["repositories"][repo_b]
-    );
+    assert_eq!(saved["repositories"][repo_b], expected_b);
 
     // 2. gh answers malformed JSON for the second repository.
     f.gh_actions_runs.insert(repo_b.into(), ok("{not-array"));
@@ -13090,10 +13250,7 @@ fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
         json!({"state": "unreadable", "signals": 1}),
         "{v2}"
     );
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo_b],
-        initial["repositories"][repo_b]
-    );
+    assert_eq!(ci_read_levels(&f)["repositories"][repo_b], expected_b);
 
     // 3. File is garbage: not overwritten, byte for byte identical.
     let garbage = b"{not valid json at all";
@@ -13416,8 +13573,162 @@ fn r61_failing_repo_does_not_starve_other_three() {
             "healthy repo {repo} was not read: {saved}"
         );
     }
+    let mut expected_bad = initial["repositories"][bad].clone();
+    expected_bad["asked"] = json!(false);
     assert_eq!(
-        saved["repositories"][bad], initial["repositories"][bad],
+        saved["repositories"][bad], expected_bad,
         "failing repo state must stay untouched"
     );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_self_closed_finding_reopens_same_generation() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 300 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 200), ("ci/b", 200)],
+        ));
+    }
+    for j in 0..20 {
+        let i = 40 + j;
+        runs.push(ci_run_row(
+            i as u64 + 1,
+            t0 + i as u64 * 60,
+            &[("ci/a", 260), ("ci/b", 200)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk1 = k("ci", &format!("ci level {repo} #1"));
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
+
+    // Job A falls back and #1 closes by itself (not dismissed).
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 200)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v2 = f.pass_close2();
+    assert_eq!(v2["closed"], json!([fk1.clone()]), "{v2}");
+    assert_eq!(f.finding(&fk1)["state"], "closed");
+    let after = ci_read_levels(&f);
+    assert_eq!(after["repositories"][repo]["generation"], 1, "{after}");
+    assert_eq!(after["repositories"][repo]["asked"], true, "{after}");
+
+    // Job B later grows: #1 is emitted again and reopened, as before.
+    let mut levels = after;
+    for j in 0..20 {
+        let i = 80 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200), ("ci/b", 260)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    let v3 = f.pass();
+    assert_eq!(v3["reopened"], json!([fk1.clone()]), "{v3}");
+    assert_eq!(f.finding(&fk1)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_open_finding_stays_open_when_ci_fails_while_others_open_and_close() {
+    let repo = "example-owner/app";
+    for case in ["broken_file", "gh_fails", "ont_get_fails"] {
+        let mut f = F::quiet();
+        ci_set_repo_policy(&mut f, &[repo]);
+        let t0 = f.now() - 300 * 60;
+        let mut runs = Vec::new();
+        for i in 0..40 {
+            runs.push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 200)],
+            ));
+        }
+        for j in 0..20 {
+            let i = 40 + j;
+            runs.push(ci_run_row(
+                i as u64 + 1,
+                t0 + i as u64 * 60,
+                &[("ci/a", 260)],
+            ));
+        }
+        ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+        let fk_ci = k("ci", &format!("ci level {repo} #1"));
+
+        // Open another detector's finding (`services`) and `ci level` (`services` runs before `ci`).
+        probe(&mut f, "closing.service");
+        let fk_close = k("services", "failed closing.service");
+        let v1 = f.pass();
+        assert_eq!(
+            v1["opened"],
+            json!([fk_close.clone(), fk_ci.clone()]),
+            "{case}: {v1}"
+        );
+
+        // Clear `closing.service` and run one clean pass so the next pass closes it (R56).
+        f.failed_units.clear();
+        let v2 = f.pass();
+        assert_eq!(v2["closed"], json!([]), "{case}: {v2}");
+        assert_eq!(f.finding(&fk_close)["state"], "open", "{case}");
+        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
+
+        // Introduce the `ci` failure and a new `services` failure for the same pass.
+        probe(&mut f, "opening.service");
+        let fk_open = k("services", "failed opening.service");
+        match case {
+            "broken_file" => {
+                std::fs::write(f.dir.join("ci-levels.json"), b"{not valid json").unwrap();
+            }
+            "gh_fails" => {
+                f.gh_actions_runs.insert(repo.into(), exited(1, "", "boom"));
+                f.at(60);
+            }
+            "ont_get_fails" => {
+                f.refuse.insert("get".into(), "store_down".into());
+            }
+            _ => unreachable!(),
+        }
+
+        let v3 = f.pass();
+        assert_eq!(
+            v3["detectors"]["ci"],
+            json!({"state": "unreadable", "signals": 1}),
+            "{case}: {v3}"
+        );
+        let opened = v3["opened"].as_array().unwrap();
+        let closed = v3["closed"].as_array().unwrap();
+        assert!(
+            opened.contains(&json!(fk_open.clone())),
+            "{case}: other finding did not open: {v3}"
+        );
+        assert_eq!(f.finding(&fk_open)["state"], "open", "{case}");
+        assert_eq!(
+            closed,
+            &vec![json!(fk_close.clone())],
+            "{case}: expected only {fk_close} to close: {v3}"
+        );
+        assert_eq!(f.finding(&fk_close)["state"], "closed", "{case}");
+        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
+    }
 }
