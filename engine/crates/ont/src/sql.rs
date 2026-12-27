@@ -31,7 +31,9 @@ use ont_core::schema::{
     codes,
 };
 use ont_core::{Change, Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, StoreBackend};
+use ont_sql::{
+    DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, PushdownTerm, StoreBackend,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1335,10 +1337,15 @@ impl SqlRead<'_> {
             .map_err(store_refusal)
     }
 
-    /// Whether a live head is a candidate for `condition` (R6): it holds one
-    /// of the condition's values, or reading it can change more of the answer
-    /// than `scanned`. The schema version it was written under is not asked:
-    /// what that version could have changed shows in the values themselves.
+    /// Whether a live head is a candidate for `condition` (R6): `"$key"` matches
+    /// keys directly; a stale head is always kept; with `condition.narrow`
+    /// (`search` and `render`), a fresh head of complete coverage on which any
+    /// necessary `eq`/`in` leaf is definitely false (declared JSON type not
+    /// matching any value, or R11 null) is dropped; otherwise it is kept if it
+    /// holds one of the chosen condition's values, or if reading it can change
+    /// more of the answer than `scanned` (including `condition.fit` in
+    /// aggregate). The schema version it was written under is not asked: what
+    /// that version could have changed shows in the values themselves.
     fn candidate(
         &self,
         schema: &Schema,
@@ -1356,6 +1363,30 @@ impl SqlRead<'_> {
         if row.fresh_until < now {
             return true;
         }
+        let nulls = if self.null_rule {
+            search::null_properties(Some(ty), &row.fields)
+        } else {
+            BTreeSet::new()
+        };
+        if condition.narrow
+            && row.coverage == Coverage::Complete
+            && condition.necessary.iter().any(|(prop, values)| {
+                let Some(def) = ty.properties.get(prop) else {
+                    return false;
+                };
+                if nulls.contains(prop) {
+                    return true;
+                }
+                match row.fields.get(prop) {
+                    Some(Knowledge::Value(v)) => {
+                        has_declared_type(schema, def, v) && !values.contains(v)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return false;
+        }
         // The equality search judges by, so a head it would match is listed.
         if ty.properties.contains_key(&condition.property)
             && let Some(Knowledge::Value(v)) = row.fields.get(&condition.property)
@@ -1363,11 +1394,6 @@ impl SqlRead<'_> {
         {
             return true;
         }
-        let nulls = if self.null_rule {
-            search::null_properties(Some(ty), &row.fields)
-        } else {
-            BTreeSet::new()
-        };
         condition
             .used
             .iter()
@@ -1566,38 +1592,49 @@ impl SqlRead<'_> {
                     == search::Tri::False
             })
     }
-    /// Build a [`ont_sql::CandidatePushdown`] ONLY when `cond` is an `Eq`/`In`
-    /// condition on a property the PostgreSQL DDL indexes, the filter uses at
-    /// most 4 declared properties and contains no `unresolved` clause, and the
-    /// condition does not ask for whole declarations, which SQL does not judge
-    /// (`specs/ont/read-sql.md` R46).
+    /// Build a [`ont_sql::CandidatePushdown`] ONLY for narrowed `search` and
+    /// `render` reads (`cond.narrow` true) when `where` contains no `unresolved`
+    /// clause: keeps up to 4 necessary `eq`/`in` leaves in filter order,
+    /// dropping any leaf without a pushed form alone instead of the whole
+    /// pushdown (`specs/ont/read-sql.md` R46). `fit` is aggregate-only and never
+    /// set alongside `narrow` (checked by `debug_assert!`).
     fn build_candidate_pushdown(
         schema: &Schema,
         ty_def: &ObjectType,
         cond: &CandidateCondition,
         now: u64,
     ) -> Option<ont_sql::CandidatePushdown> {
-        if cond.has_unresolved || cond.fit {
+        if !cond.narrow || cond.has_unresolved {
             return None;
         }
-        let def = ty_def.properties.get(&cond.property)?;
-        let (form, values) = pushed_values(schema, &cond.property, &def.ty, &cond.values)?;
-        let mut names = cond.used.clone();
-        names.insert(cond.property.clone());
-        let used = names
-            .iter()
-            .filter_map(|p| ty_def.properties.get_key_value(p))
-            .map(|(p, def)| {
-                let json_type = schema.json_type(&def.ty)?;
-                ont_core::schema::valid_name(p).then(|| (p.clone(), json_type))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        (used.len() <= 4).then(|| ont_sql::CandidatePushdown {
-            property: cond.property.clone(),
-            form,
-            values,
+        debug_assert!(
+            !cond.fit,
+            "fit is aggregate-only and never paired with narrow"
+        );
+        let mut terms = Vec::new();
+        for (property, raw_values) in &cond.necessary {
+            if terms.len() == 4 {
+                break;
+            }
+            let Some(def) = ty_def.properties.get(property) else {
+                continue;
+            };
+            let Some(json_type) = schema.json_type(&def.ty) else {
+                continue;
+            };
+            let Some((form, values)) = pushed_values(schema, property, &def.ty, raw_values) else {
+                continue;
+            };
+            terms.push(PushdownTerm {
+                property: property.clone(),
+                json_type,
+                form,
+                values,
+            });
+        }
+        (!terms.is_empty()).then_some(ont_sql::CandidatePushdown {
             now_unix: now,
-            used,
+            terms,
         })
     }
 }
@@ -1757,7 +1794,7 @@ impl AroundSource for SqlRead<'_> {
         let Some(cond) = condition else {
             return Ok(None);
         };
-        if !self.null_rule || limit == 0 || cond.property == "$key" {
+        if !cond.narrow || limit == 0 || cond.property == "$key" {
             return Ok(None);
         }
         let mut all_props = used.clone();
@@ -2142,6 +2179,8 @@ fn file_linked(
         absent: false,
         has_unresolved: false,
         fit: false,
+        narrow: false,
+        necessary: Vec::new(),
     };
     read.candidate_access(ty, Some(&condition), now, limit, after, scopes)
         .map_err(store_err)
@@ -3100,19 +3139,26 @@ mod tests {
                 Some(Knowledge::Value(v)) => Some(v),
                 _ => None,
             };
-            let compared = value(&pd.property).and_then(|v| match pd.form {
-                PushdownForm::Ref => v.get("native_key")?.as_str().map(str::to_string),
-                PushdownForm::Text => v.as_str().map(str::to_string),
-                PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
-                PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
-            });
             row.coverage != Coverage::Complete
                 || row.fresh_until <= pd.now_unix
-                || pd
-                    .used
-                    .iter()
-                    .any(|(p, json_type)| value(p).map(JsonType::of) != Some(*json_type))
-                || compared.is_some_and(|v| pd.values.contains(&v))
+                || pd.terms.iter().all(|term| {
+                    let Some(v) = value(&term.property) else {
+                        return true;
+                    };
+                    if JsonType::of(v) != term.json_type {
+                        return true;
+                    }
+                    let compared = match term.form {
+                        PushdownForm::Ref => v
+                            .get("native_key")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        PushdownForm::Text => v.as_str().map(str::to_string),
+                        PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
+                        PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
+                    };
+                    compared.is_some_and(|s| term.values.contains(&s))
+                })
         }
     }
 
@@ -3665,7 +3711,7 @@ mod tests {
             (keys.iter().map(|k| k.to_string()).collect(), scanned, false)
         };
 
-        // Eligible: Eq on Ref, In on Ref, compound All with <= 4 declared props and no unresolved.
+        // Eligible: Eq on Ref, In on Ref, compound All with <= 4 pushed leaves and no unresolved.
         // Two matches, the partial, the stale and the missing head; not the
         // old version's other heads (k05, k11), whose `intent` is a value.
         assert_eq!(
@@ -3708,8 +3754,8 @@ mod tests {
             assert_eq!(run_diff(filter, true), found(&["k12_old_pin_match"], 2));
         }
 
-        // Ineligible: >4 declared props, unresolved clause (direct or nested), a scalar the DDL
-        // does not index, a value the index expression cannot hold, array-of-ref Eq.
+        // With R46 narrowing, unindexed leaves (owner, p3, p4) are skipped alone
+        // while indexed leaves (intent, status) are still pushed.
         run_diff(
             Filter::All(vec![
                 Filter::Eq("intent".into(), ref_id("int-1")),
@@ -3718,8 +3764,10 @@ mod tests {
                 Filter::Eq("p3".into(), json!("a")),
                 Filter::Eq("p4".into(), json!("b")),
             ]),
-            false,
+            true,
         );
+        // Ineligible: unresolved clause (direct or nested), a scalar the DDL
+        // does not index, a value the index expression cannot hold, array-of-ref Eq.
         run_diff(
             Filter::All(vec![
                 Filter::Eq("intent".into(), ref_id("int-1")),
@@ -3991,5 +4039,992 @@ mod tests {
         assert_eq!(keys(&r), ["r1_match"], "{r}");
         assert_eq!(r["basis"]["unresolved_excluded"], json!(1), "{r}");
         assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+    }
+
+    #[test]
+    fn narrow_pushdown_partial_skip_and_random_parity() {
+        // spec: specs/ont/read-sql.md#R5
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read-sql.md#R46
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let cur_pin = set.pin("work").unwrap().clone();
+        let old_pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: 1,
+            sha256: "c".repeat(64),
+        };
+        let ref_id = |instance: &str, ty: &str, nk: &str| {
+            json!({
+                "object_type": ty,
+                "namespace": {"instance": instance, "account": "root"},
+                "native_key": nk
+            })
+        };
+        let run_pair = |rows: &[(Head, ont_sql::HistoryRow)], filter: Filter, limit: u64| {
+            let ctx = Context::new(PathBuf::new(), 1000);
+            let principal = crate::principal::Principal::bind(&set).unwrap();
+            let req = SearchRequest {
+                op: None,
+                object_type: "request".into(),
+                filter: Some(filter),
+                limit: Some(limit),
+                continuation: None,
+            };
+            let unpushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: false,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let pushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let unpushed_rd = SqlRead {
+                set: &set,
+                source: Some((&unpushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let pushed_rd = SqlRead {
+                set: &set,
+                source: Some((&pushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let Answer::Enveloped { result: ru, .. } = search::read_search_selected(
+                &ctx,
+                &req,
+                None,
+                limit as usize,
+                SCAN_LIMIT,
+                &unpushed_rd,
+                &principal,
+            )
+            .unwrap() else {
+                panic!("expected enveloped answer");
+            };
+            let Answer::Enveloped { result: rp, .. } = search::read_search_selected(
+                &ctx,
+                &req,
+                None,
+                limit as usize,
+                SCAN_LIMIT,
+                &pushed_rd,
+                &principal,
+            )
+            .unwrap() else {
+                panic!("expected enveloped answer");
+            };
+            assert_eq!(rp, ru, "pushed vs unpushed mismatch for {:?}", req.filter);
+            let pd = pushed_spy
+                .seen_pushdowns
+                .borrow()
+                .first()
+                .cloned()
+                .flatten();
+            (rp, pd)
+        };
+
+        // Named rows: same-key different ns/type, fresh_until == now, u64, ruled out by 5th leaf.
+        let r1 = ref_id("test", "intent", "int-1");
+        let named_rows = vec![
+            spy_row(
+                1,
+                "k1_match",
+                "public",
+                Coverage::Complete,
+                1000, // fresh_until == now
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(r1.clone())),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("state".into(), Knowledge::Value(json!(7))),
+                    ("flag".into(), Knowledge::Value(json!(true))),
+                    ("owner".into(), Knowledge::Value(json!("alice"))),
+                ]),
+            ),
+            spy_row(
+                2,
+                "k2_other_ns",
+                "public",
+                Coverage::Complete,
+                2000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    (
+                        "intent".into(),
+                        Knowledge::Value(ref_id("other", "intent", "int-1")),
+                    ),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                3,
+                "k3_other_type",
+                "public",
+                Coverage::Complete,
+                2000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    (
+                        "intent".into(),
+                        Knowledge::Value(ref_id("test", "request", "int-1")),
+                    ),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                4,
+                "k4_ruled_out_by_owner",
+                "public",
+                Coverage::Complete,
+                1000, // fresh_until == now: SQL keeps, Rust drops!
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(r1.clone())),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("state".into(), Knowledge::Value(json!(7))),
+                    ("flag".into(), Knowledge::Value(json!(true))),
+                    ("owner".into(), Knowledge::Value(json!("bob"))),
+                ]),
+            ),
+        ];
+
+        // u64 leaf is left out alone while status is still pushed.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("state".into(), json!(u64::MAX)),
+                Filter::Eq("status".into(), json!("open")),
+            ]),
+            50,
+        );
+        let pd = pd.expect("status term must still be pushed");
+        assert_eq!(pd.terms.len(), 1);
+        assert_eq!(pd.terms[0].property, "status");
+        assert_eq!(res["basis"]["matched"], json!(0));
+        // k2, k3 have absent state (R11 null -> dropped); k1, k4 have state=7 != u64::MAX -> dropped.
+        assert_eq!(res["basis"]["scanned"], json!(0));
+
+        // Two leaves on one property are both pushed.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("status".into(), json!("closed")),
+            ]),
+            50,
+        );
+        let pd = pd.expect("both status terms must be pushed");
+        assert_eq!(pd.terms.len(), 2);
+        assert_eq!(pd.terms[0].property, "status");
+        assert_eq!(pd.terms[1].property, "status");
+        assert_eq!(res["basis"]["scanned"], json!(0));
+
+        // 5 leaves (4 indexed + 1 unindexed): pushdown caps at 4 terms, Rust still drops k4 by owner.
+        let (res, pd) = run_pair(
+            &named_rows,
+            Filter::All(vec![
+                Filter::Eq("intent".into(), r1.clone()),
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("state".into(), json!(7)),
+                Filter::Eq("flag".into(), json!(true)),
+                Filter::Eq("owner".into(), json!("alice")),
+            ]),
+            1,
+        );
+        let pd = pd.expect("first 4 indexed terms pushed");
+        assert_eq!(pd.terms.len(), 4);
+        assert_eq!(res["basis"]["matched"], json!(1));
+        assert_eq!(res["basis"]["scanned"], json!(1));
+        assert!(res["continuation"].is_null());
+
+        // Same-key refs with different namespace or object_type are dropped in Rust
+        // (and scanned matches pushed vs unpushed).
+        let (res, pd) = run_pair(&named_rows, Filter::Eq("intent".into(), r1), 50);
+        assert!(pd.is_some());
+        assert_eq!(res["basis"]["matched"], json!(2));
+        assert_eq!(res["basis"]["scanned"], json!(2));
+
+        // Deterministic PRNG property test: pushed == unpushed on random heads and filters.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut rand_rows = Vec::new();
+        for i in 0..32usize {
+            let tenant = if next().is_multiple_of(5) {
+                "private"
+            } else {
+                "public"
+            };
+            let cov = if next().is_multiple_of(4) {
+                Coverage::Partial
+            } else {
+                Coverage::Complete
+            };
+            let fresh = [999u64, 1000, 1001][(next() % 3) as usize];
+            let pin = if next().is_multiple_of(3) {
+                old_pin.clone()
+            } else {
+                cur_pin.clone()
+            };
+            let mut fields = BTreeMap::new();
+            for prop in ["intent", "status", "state", "flag", "owner"] {
+                match next() % 11 {
+                    0 => {} // absent
+                    1 => {
+                        fields.insert(prop.into(), Knowledge::Missing);
+                    }
+                    2 => {
+                        fields.insert(prop.into(), Knowledge::Null);
+                    }
+                    3 => {
+                        fields.insert(prop.into(), Knowledge::Blank);
+                    }
+                    4 => {
+                        fields.insert(prop.into(), Knowledge::Unknown);
+                    }
+                    5 => {
+                        fields.insert(prop.into(), Knowledge::NotPerformed);
+                    }
+                    6 if pin == old_pin => {
+                        // Wrong JSON type from an earlier schema version.
+                        let wrong = match prop {
+                            "state" => json!("not-an-int"),
+                            "flag" => json!("not-a-bool"),
+                            _ => json!(42),
+                        };
+                        fields.insert(prop.into(), Knowledge::Value(wrong));
+                    }
+                    _ => {
+                        let v = match prop {
+                            "intent" => match next() % 4 {
+                                0 => ref_id("test", "intent", "int-1"),
+                                1 => ref_id("test", "intent", "int-2"),
+                                2 => ref_id("other", "intent", "int-1"),
+                                _ => ref_id("test", "request", "int-1"),
+                            },
+                            "status" => json!(["open", "closed", "aside"][(next() % 3) as usize]),
+                            "state" => json!([1i64, 7, -3][(next() % 3) as usize]),
+                            "flag" => json!(next().is_multiple_of(2)),
+                            _ => json!(["alice", "bob"][(next() % 2) as usize]),
+                        };
+                        fields.insert(prop.into(), Knowledge::Value(v));
+                    }
+                }
+            }
+            rand_rows.push(spy_row(
+                (i + 1) as i64,
+                &format!("rk{i:02}"),
+                tenant,
+                cov,
+                fresh,
+                pin,
+                i == 31,
+                fields,
+            ));
+        }
+        fn build_f(next: &mut dyn FnMut() -> u64, depth: usize) -> Filter {
+            let ref_id = |instance: &str, nk: &str| {
+                json!({
+                    "object_type": "intent",
+                    "namespace": {"instance": instance, "account": "root"},
+                    "native_key": nk
+                })
+            };
+            if depth == 0 || (depth < 3 && next().is_multiple_of(3)) {
+                let props = ["intent", "status", "state", "flag", "owner"];
+                let p = props[(next() % props.len() as u64) as usize];
+                let mk_v = |next: &mut dyn FnMut() -> u64| match p {
+                    "intent" => match next() % 3 {
+                        0 => ref_id("test", "int-1"),
+                        1 => ref_id("test", "int-2"),
+                        _ => ref_id("other", "int-1"),
+                    },
+                    "status" => json!(["open", "closed", "aside"][(next() % 3) as usize]),
+                    "state" => match next() % 4 {
+                        0 => json!(1),
+                        1 => json!(7),
+                        2 => json!(-3),
+                        _ => json!(u64::MAX),
+                    },
+                    "flag" => json!(next().is_multiple_of(2)),
+                    _ => json!(["alice", "bob"][(next() % 2) as usize]),
+                };
+                return match next() % 6 {
+                    0 => Filter::Eq(p.into(), mk_v(next)),
+                    1 => Filter::Ne(p.into(), mk_v(next)),
+                    2 => {
+                        let n = (next() % 4) as usize;
+                        Filter::In(p.into(), (0..n).map(|_| mk_v(next)).collect())
+                    }
+                    3 if p == "status" || p == "state" || p == "owner" => {
+                        Filter::Lt(p.into(), mk_v(next))
+                    }
+                    4 => Filter::Unresolved(p.into()),
+                    _ => Filter::Eq(p.into(), mk_v(next)),
+                };
+            }
+            let n = 1 + (next() % 3) as usize;
+            let children: Vec<Filter> = (0..n).map(|_| build_f(next, depth - 1)).collect();
+            match next() % 3 {
+                0 => Filter::All(children),
+                1 => Filter::Any(children),
+                _ => Filter::NoneOf(children),
+            }
+        }
+        for _ in 0..100 {
+            let filter = build_f(&mut next, 3);
+            let limit = 1 + (next() % 10);
+            let _ = run_pair(&rand_rows, filter, limit);
+        }
+    }
+
+    fn render_pushdown_test_set() -> SchemaSet {
+        let raw = serde_json::to_vec(&json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": 1,
+            "namespace": {"instance": "test", "account": "root"},
+            "scope_keys": ["tenant"],
+            "object_types": {
+                "intent": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"title": {"type": "string", "required": true}}
+                },
+                "request": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {
+                        "intent": {"type": {"ref": "intent"}, "required": false},
+                        "status": {"type": "string", "required": true},
+                        "note": {"type": "string", "required": false}
+                    }
+                }
+            },
+            "link_types": {
+                "intent_link": {
+                    "from": "request",
+                    "via": "intent",
+                    "to": "intent",
+                    "cardinality": "many_to_one",
+                    "names": {"forward": "intent_target", "reverse": "requests"}
+                }
+            },
+            "views": {
+                "requests_of_intent": {
+                    "object_type": "request",
+                    "args": ["intent"],
+                    "filter": {"eq": ["intent", "$intent"]},
+                    "order": [{"property": "status", "direction": "asc"}],
+                    "columns": [
+                        {"header": "Key", "property": "$key"},
+                        {"header": "Status", "property": "status"}
+                    ]
+                },
+                "requests_conj": {
+                    "object_type": "request",
+                    "args": ["intent"],
+                    "filter": {"all": [
+                        {"eq": ["intent", "$intent"]},
+                        {"eq": ["status", "ready"]}
+                    ]},
+                    "order": [{"property": "status", "direction": "asc"}],
+                    "columns": [
+                        {"header": "Key", "property": "$key"},
+                        {"header": "Status", "property": "status"}
+                    ]
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {"tenant": "public"},
+                "read": ["intent", "request"],
+                "derive": ["intent", "request"],
+                "actions": []
+            }]
+        }))
+        .unwrap();
+        let checked = ont_core::schema::Schema::check_bytes(&raw, &BTreeSet::new()).unwrap();
+        SchemaSet::new(vec![checked]).unwrap()
+    }
+
+    #[test]
+    fn render_pushes_down_single_ref_eq_while_around_and_aggregate_do_not() {
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read-sql.md#R46
+        // spec: specs/ont/read.md#R32
+        let set = render_pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let pin = set.pin("work").unwrap().clone();
+        let ref_id = json!({
+            "object_type": "intent",
+            "namespace": {"instance": "test", "account": "root"},
+            "native_key": "int-1"
+        });
+        let rows = vec![spy_row(
+            1,
+            "r1",
+            "public",
+            Coverage::Complete,
+            5000,
+            pin,
+            false,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_id.clone())),
+                ("status".into(), Knowledge::Value(json!("ready"))),
+            ]),
+        )];
+        let ctx = Context::new(PathBuf::new(), 1000);
+        let principal = crate::principal::Principal::bind(&set).unwrap();
+
+        // render: must ask the store for a projected page WITH a 1-term pushdown on `intent`.
+        let render_spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let render_rd = SqlRead {
+            set: &set,
+            source: Some((&render_spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let render_req = RenderRequest::parse(
+            json!({"op": "render", "view": "requests_of_intent", "args": {"intent": "int-1"}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let Answer::Plain(r_ans) =
+            crate::render::read_render(&ctx, &render_req, &render_rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(r_ans["rows"], json!(1), "{r_ans}");
+        let render_pds = render_spy.seen_pushdowns.borrow();
+        let pd = render_pds
+            .first()
+            .and_then(Option::as_ref)
+            .expect("render must ask the store for a page WITH a pushdown");
+        assert_eq!(pd.terms.len(), 1, "{pd:?}");
+        assert_eq!(pd.terms[0].property, "intent");
+        assert_eq!(pd.terms[0].form, PushdownForm::Ref);
+        assert_eq!(pd.terms[0].values, vec!["int-1"]);
+
+        // around with the exact same filter: must ask without a pushdown.
+        let around_spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let around_rd = SqlRead {
+            set: &set,
+            source: Some((&around_spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let around_req = crate::around::AroundRequest::parse(
+            json!({
+                "op": "search_around",
+                "from": {"object_type": "request", "where": {"eq": ["intent", ref_id]}},
+                "path": ["intent_target"]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let _ = crate::around::read_around(&ctx, &around_req, &around_rd, &principal).unwrap();
+        assert!(
+            around_spy
+                .seen_pushdowns
+                .borrow()
+                .iter()
+                .all(Option::is_none),
+            "around must not push down: {:?}",
+            around_spy.seen_pushdowns.borrow()
+        );
+
+        // aggregate with the exact same filter: must ask without a pushdown.
+        let agg_spy = PushdownSpy {
+            rows,
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let agg_rd = SqlRead {
+            set: &set,
+            source: Some((&agg_spy, schema)),
+            null_rule: true,
+            window: 100,
+        };
+        let filter = Filter::Eq("intent".into(), ref_id);
+        let plan = crate::aggregate::Plan {
+            object_type: "request",
+            filter: Some(&filter),
+            group_by: Vec::new(),
+            metrics: vec![crate::aggregate::Metric::Count],
+            sql: true,
+        };
+        let _ = crate::aggregate::read_plan(&ctx, &plan, &agg_rd, &principal).unwrap();
+        assert!(
+            agg_spy.seen_pushdowns.borrow().iter().all(Option::is_none),
+            "aggregate must not push down: {:?}",
+            agg_spy.seen_pushdowns.borrow()
+        );
+    }
+
+    /// Test wrapper that disables `CandidateCondition::narrow` on candidate scans.
+    struct UnnarrowedRead<'a>(&'a SqlRead<'a>);
+
+    impl AroundSource for UnnarrowedRead<'_> {
+        fn schema_set(&self) -> &SchemaSet {
+            AroundSource::schema_set(self.0)
+        }
+        fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+            AroundSource::head_access(self.0, id)
+        }
+        fn candidate_access(
+            &self,
+            ty: &str,
+            condition: Option<&CandidateCondition>,
+            now: u64,
+            limit: usize,
+            after: Option<&Id>,
+            scopes: &[Scope],
+        ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+            let off = condition.map(|c| CandidateCondition {
+                property: c.property.clone(),
+                values: c.values.clone(),
+                used: c.used.clone(),
+                absent: c.absent,
+                has_unresolved: c.has_unresolved,
+                fit: c.fit,
+                narrow: false,
+                necessary: c.necessary.clone(),
+            });
+            self.0
+                .candidates(ty, off.as_ref(), now, limit, after, scopes, None)
+        }
+        fn head_after_access(
+            &self,
+            access: &HeadAccess,
+        ) -> Result<Option<SchemaHead>, StoreRefusal> {
+            self.0.head_after_access(access)
+        }
+        fn heads_after_access(
+            &self,
+            accesses: &[HeadAccess],
+        ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+            self.0.heads_after_access(accesses)
+        }
+        fn null_rule(&self) -> bool {
+            AroundSource::null_rule(self.0)
+        }
+    }
+
+    #[test]
+    fn render_narrow_equals_unnarrowed_across_head_kinds() {
+        // spec: specs/ont/read-sql.md#R5
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read.md#R32
+        let set = render_pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let cur_pin = set.pin("work").unwrap().clone();
+        let old_pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: 1,
+            sha256: "c".repeat(64),
+        };
+        let ref_id = |nk: &str| {
+            json!({
+                "object_type": "intent",
+                "namespace": {"instance": "test", "account": "root"},
+                "native_key": nk
+            })
+        };
+        let rows = vec![
+            // match
+            spy_row(
+                1,
+                "k1_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("ready"))),
+                ]),
+            ),
+            // no match (second leaf false, first leaf matches)
+            spy_row(
+                2,
+                "k2_no_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // no match (first leaf missing, second leaf false -> ruled out by narrow)
+            spy_row(
+                3,
+                "k3_missing_first_false_second",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Missing),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // explicit missing
+            spy_row(
+                4,
+                "k4_explicit_missing",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Missing),
+                    ("status".into(), Knowledge::Missing),
+                ]),
+            ),
+            // absent optional ref property (ontology-owned, null_rule=false in render)
+            spy_row(
+                5,
+                "k5_absent",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("ready")))]),
+            ),
+            // partial coverage
+            spy_row(
+                6,
+                "k6_partial",
+                "public",
+                Coverage::Partial,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // stale head
+            spy_row(
+                7,
+                "k7_stale",
+                "public",
+                Coverage::Complete,
+                999,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // value of another JSON type (earlier schema version)
+            spy_row(
+                8,
+                "k8_wrong_type",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(json!("not-a-ref"))),
+                    ("status".into(), Knowledge::Value(json!(42))),
+                ]),
+            ),
+            // corrupt ref value (malformed object without id fields)
+            spy_row(
+                9,
+                "k9_corrupt_value",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin,
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(json!({"bad": true}))),
+                    ("status".into(), Knowledge::Missing),
+                ]),
+            ),
+        ];
+
+        let ctx = Context::new(PathBuf::new(), 1000);
+        let principal = crate::principal::Principal::bind(&set).unwrap();
+        let req = RenderRequest::parse(
+            json!({"op": "render", "view": "requests_conj", "args": {"intent": "int-1"}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let rd = SqlRead {
+            set: &set,
+            source: Some((&spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let Answer::Plain(narrow_ans) =
+            crate::render::read_render(&ctx, &req, &rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        let Answer::Plain(off_ans) =
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&rd), &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(narrow_ans, off_ans);
+        assert_eq!(narrow_ans["rows"], json!(1));
+        assert_eq!(
+            narrow_ans["markdown"].as_str().unwrap(),
+            off_ans["markdown"].as_str().unwrap()
+        );
+        assert!(
+            spy.seen_pushdowns
+                .borrow()
+                .first()
+                .is_some_and(Option::is_some),
+            "render must push down conjunction terms"
+        );
+
+        // Also check corrupt payload (`head_row` fails `store_failure`):
+        // - on a non-false head, both narrow on and off fail `store_failure`.
+        // - on a definitely-false head, narrow on skips the payload read (R5).
+        struct CorruptRowSpy {
+            inner: PushdownSpy,
+            bad_seq: i64,
+        }
+        impl DomainRead for CorruptRowSpy {
+            fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, ont_sql::Refusal> {
+                self.inner.head(object_type, key)
+            }
+            fn history(
+                &self,
+                object_type: &str,
+                key: &str,
+            ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+                self.inner.history(object_type, key)
+            }
+            fn head_row(&self, head: &Head) -> Result<ont_sql::HistoryRow, ont_sql::Refusal> {
+                if head.sequence == self.bad_seq {
+                    return Err(ont_sql::Refusal {
+                        code: "store_failure",
+                        violations: Vec::new(),
+                    });
+                }
+                self.inner.head_row(head)
+            }
+            fn heads_by_keys(
+                &self,
+                keys: &[(&str, &str)],
+            ) -> Result<Vec<ont_sql::HeadWithRow>, ont_sql::Refusal> {
+                Ok(keys
+                    .iter()
+                    .map(|(ty, k)| match self.head(ty, k)? {
+                        Some(h) => Ok(Some((h.clone(), self.head_row(&h)?))),
+                        None => Ok(None),
+                    })
+                    .collect())
+            }
+            fn head_access(
+                &self,
+                object_type: &str,
+                key: &str,
+            ) -> Result<Option<ont_sql::HeadAccess>, ont_sql::Refusal> {
+                self.inner.head_access(object_type, key)
+            }
+            fn scan_heads(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::HeadAccess>, ont_sql::Refusal> {
+                self.inner.scan_heads(object_type, after_key, limit)
+            }
+            fn live_keys(
+                &self,
+                object_type: &str,
+                limit: usize,
+            ) -> Result<Vec<String>, ont_sql::Refusal> {
+                self.inner.live_keys(object_type, limit)
+            }
+            fn object_view_page(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<ObjectViewRow>, ont_sql::Refusal> {
+                self.inner.object_view_page(object_type, after_key, limit)
+            }
+            fn object_view_projected_page(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+                props: &[&str],
+                pushdown: Option<&ont_sql::CandidatePushdown>,
+            ) -> Result<Option<Vec<ObjectViewRow>>, ont_sql::Refusal> {
+                self.inner.object_view_projected_page(
+                    object_type,
+                    after_key,
+                    limit,
+                    props,
+                    pushdown,
+                )
+            }
+            fn latest_install_provenance(
+                &self,
+            ) -> Result<ont_sql::InstallProvenance, ont_sql::Refusal> {
+                self.inner.latest_install_provenance()
+            }
+            fn history_page(
+                &self,
+                before_seq: Option<i64>,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+                self.inner.history_page(before_seq, limit)
+            }
+            fn action_log_page(
+                &self,
+                query: &ont_sql::ActionLogQuery,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::AppliedAction>, ont_sql::Refusal> {
+                self.inner.action_log_page(query, limit)
+            }
+            fn refused_actions_page(
+                &self,
+                query: &ont_sql::RefusedActionsQuery,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::RefusedAction>, ont_sql::Refusal> {
+                self.inner.refused_actions_page(query, limit)
+            }
+            fn types_read(
+                &self,
+                schema: &Schema,
+                def: &FunctionDef,
+            ) -> Result<BTreeSet<String>, ont_sql::SelectRefusal> {
+                self.inner.types_read(schema, def)
+            }
+            fn run_select(
+                &self,
+                schema: &Schema,
+                def: &FunctionDef,
+                args: &BTreeMap<String, Value>,
+                now: u64,
+            ) -> Result<ont_sql::SelectRows, ont_sql::SelectRefusal> {
+                self.inner.run_select(schema, def, args, now)
+            }
+            fn action_count(&self) -> Result<usize, ont_sql::Refusal> {
+                self.inner.action_count()
+            }
+            fn find_action(
+                &self,
+                action_id: &str,
+            ) -> Result<Option<ont_sql::LoggedAction>, ont_sql::Refusal> {
+                self.inner.find_action(action_id)
+            }
+            fn last_applied_seq(&self) -> Result<Option<u64>, ont_sql::Refusal> {
+                self.inner.last_applied_seq()
+            }
+        }
+        let corrupt_match = CorruptRowSpy {
+            inner: PushdownSpy {
+                rows: rows.clone(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            },
+            bad_seq: 1, // k1_match
+        };
+        let cm_rd = SqlRead {
+            set: &set,
+            source: Some((&corrupt_match, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &cm_rd, &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&cm_rd), &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
+
+        let corrupt_false = CorruptRowSpy {
+            inner: PushdownSpy {
+                rows,
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            },
+            bad_seq: 3, // k3_missing_first_false_second
+        };
+        let cf_rd = SqlRead {
+            set: &set,
+            source: Some((&corrupt_false, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let Answer::Plain(cf_narrow) =
+            crate::render::read_render(&ctx, &req, &cf_rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(cf_narrow["markdown"], narrow_ans["markdown"]);
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&cf_rd), &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
     }
 }

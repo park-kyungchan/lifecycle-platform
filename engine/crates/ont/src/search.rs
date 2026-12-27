@@ -579,12 +579,16 @@ pub(crate) fn readable_implementers(
         .collect()
 }
 
-/// Select a necessary equality leaf (preferring `"$key"` for O(1) lookup,
-/// otherwise the first equality leaf); disjunction/negation cannot supply one.
-/// Tracks whether the root filter contains any `unresolved` clause.
+/// Build the candidate condition from `filter`: prefers a `"$key"` `eq`/`in`
+/// leaf reachable through `all` nodes, otherwise the first non-`"$key"` one;
+/// disjunction/negation cannot supply one. Collects all necessary non-`"$key"`
+/// `eq`/`in` leaves in filter order, tracks whether the root filter contains
+/// any `unresolved` clause, and enables `narrow` when requested (`search` and
+/// `render`) and the chosen property is not `"$key"`.
 pub(crate) fn candidate_condition(
     filter: Option<&Filter>,
     used: &BTreeSet<String>,
+    narrow: bool,
 ) -> Option<CandidateCondition> {
     let root = filter?;
     let has_unresolved = filter_has_unresolved(root);
@@ -596,15 +600,22 @@ pub(crate) fn candidate_condition(
             _ => None,
         }
     }
-    fn find_first_leaf(f: &Filter) -> Option<(String, Vec<Value>)> {
+    fn collect_necessary(f: &Filter, out: &mut Vec<(String, Vec<Value>)>) {
         match f {
-            Filter::Eq(p, v) => Some((p.clone(), vec![v.clone()])),
-            Filter::In(p, vs) => Some((p.clone(), vs.clone())),
-            Filter::All(fs) => fs.iter().find_map(find_first_leaf),
-            _ => None,
+            Filter::Eq(p, v) if p != "$key" => out.push((p.clone(), vec![v.clone()])),
+            Filter::In(p, vs) if p != "$key" => out.push((p.clone(), vs.clone())),
+            Filter::All(fs) => {
+                for child in fs {
+                    collect_necessary(child, out);
+                }
+            }
+            _ => {}
         }
     }
-    let (property, values) = find_key_leaf(root).or_else(|| find_first_leaf(root))?;
+    let mut necessary = Vec::new();
+    collect_necessary(root, &mut necessary);
+    let (property, values) = find_key_leaf(root).or_else(|| necessary.first().cloned())?;
+    let narrow = narrow && property != "$key";
     Some(CandidateCondition {
         property,
         values,
@@ -612,6 +623,8 @@ pub(crate) fn candidate_condition(
         absent: true,
         has_unresolved,
         fit: false,
+        narrow,
+        necessary,
     })
 }
 
@@ -710,7 +723,7 @@ pub(crate) fn read_search_selected(
             })
         }
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used);
+    let condition = candidate_condition(req.filter.as_ref(), &used, true);
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1284,7 +1297,7 @@ fn read_interface_search(
                 })?,
         ),
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used);
+    let condition = candidate_condition(req.filter.as_ref(), &used, true);
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1692,7 +1705,7 @@ mod tests {
         let admission = principal.authority().admit(principal.session()).unwrap();
         let filter = Filter::Eq("status".into(), json!("open"));
         let used = BTreeSet::from(["status".to_string()]);
-        let condition = candidate_condition(Some(&filter), &used);
+        let condition = candidate_condition(Some(&filter), &used, false);
         let ctx = probe_ctx();
         let mut page = Page {
             ctx: &ctx,
