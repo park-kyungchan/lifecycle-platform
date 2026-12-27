@@ -116,6 +116,22 @@ pub(crate) fn service_socket(s: &impl System) -> Option<String> {
         .ok()
         .map(|_| crate::door::DEFAULT_SERVICE_SOCKET.to_owned())
 }
+fn door_request(command: &[&str], body: &Value) -> Result<Value, Failure> {
+    match command {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
+            Ok(json!({ "door": 1, "verb": "read", "op": op, "input": body }))
+        }
+        ["action", op @ ("validate" | "apply"), ..] => {
+            Ok(json!({ "door": 1, "verb": "action", "op": op, "input": body }))
+        }
+        ["fn", name] => Ok(json!({ "door": 1, "verb": "fn", "name": name, "input": body })),
+        _ => Err(fail(
+            "not_admitted",
+            "verb",
+            json!(command.first().copied().unwrap_or("")),
+        )),
+    }
+}
 fn call_store(
     s: &mut impl System,
     store: Option<&str>,
@@ -137,24 +153,7 @@ fn call_store(
             None => ont_within(s, &ctx, command, body, ms),
         };
     };
-    let mut req = match command {
-        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
-            json!({ "door": 1, "verb": "read", "op": op, "input": body })
-        }
-        ["action", op @ ("validate" | "apply"), ..] => {
-            json!({ "door": 1, "verb": "action", "op": op, "input": body })
-        }
-        ["fn", name] => {
-            json!({ "door": 1, "verb": "fn", "name": name, "input": body })
-        }
-        _ => {
-            return Err(fail(
-                "not_admitted",
-                "verb",
-                json!(command.first().copied().unwrap_or("")),
-            ));
-        }
-    };
+    let mut req = door_request(command, body)?;
     let env = s.environment();
     let role = role_override.map(str::to_owned).or_else(|| {
         env.iter()
@@ -1357,53 +1356,125 @@ pub fn confirmed(v: &Value) -> &'static str {
         _ => "no",
     }
 }
-/// The intent `key`, whose fields `v` were read, as `ap intent show` prints it: with `intent`, its
-/// `criteria` (by `added_at`), the `requests` routed to it (by `said_at`) and `confirmed`.
-pub fn intent_shown(
+/// Parts read in one `ont read` list (`engine/specs/ont/read-sql.md` R48).
+pub(crate) struct IntentParts {
+    pub intent: Option<Value>,
+    pub criteria: Vec<Found>,
+    pub requests: Vec<Found>,
+    pub routed: Vec<Found>,
+    pub logged: Vec<String>,
+}
+/// Try one `ont read` over domain `work` (0 retries, 10 s bound); `None` means ask as before.
+pub(crate) fn read_intent_parts(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
+    with_intent: bool,
+) -> Option<IntentParts> {
+    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
+    let intent_id = id("intent", key);
+    let req_s = |field: &str| json!({"op": "search", "request": {"object_type": "request", "where": {"all": [eq(field, intent_id.clone()), eq("status", json!("current")), eq("route", json!(field))]}, "select": [field, "topic", "kind", "said_at", "words_verified"], "limit": BULK_PAGE}});
+    let mut reads = vec![
+        json!({"op": "search", "request": {"object_type": "criterion", "where": {"all": [eq("intent", intent_id.clone())]}, "limit": STATUS_PAGE}}),
+        req_s("intent"),
+        req_s("subject"),
+    ];
+    if with_intent {
+        reads.insert(0, json!({"op": "get", "request": {"id": intent_id}}));
+        reads.push(json!({"op": "log", "request": {"action_type": "add_criterion", "outcome": "applied", "parameters": true, "param_intent_key": key, "limit": 1000}}));
+    }
+    let body = json!({"domain": "work", "reads": reads});
+    let v = answer_in(s, store, &["read"], &body, (0, 10_000)).ok()?;
+    let answers = v["answers"].as_array().filter(|a| a.len() == reads.len())?;
+    fn ok_res(e: &Value) -> Option<&Value> {
+        (e["exit"].as_u64() == Some(0)
+            && e["answer"]["status"] == "ok"
+            && e["answer"]["result"].is_object())
+        .then_some(&e["answer"]["result"])
+    }
+    let read_search = |e: &Value, kind: &str| -> Option<Vec<Found>> {
+        let r = ok_res(e)?;
+        if r["basis"]["qualified"] != true || !r["continuation"].is_null() {
+            return None;
+        }
+        r["objects"]
+            .as_array()?
+            .iter()
+            .map(|o| {
+                let oid = o["id"].as_object()?;
+                let ot = oid.get("object_type").and_then(Value::as_str);
+                let k = oid
+                    .get("native_key")?
+                    .as_str()
+                    .filter(|_| ot == Some(kind))?;
+                Some((k.to_owned(), values(o["head"]["fields"].as_object()?)))
+            })
+            .collect()
+    };
+    let off = usize::from(with_intent);
+    let intent = if with_intent {
+        let [o] = ok_res(&answers[0])?["objects"].as_array()?.as_slice() else {
+            return None;
+        };
+        let head = o["head"].as_str().filter(|_| o["id"] == intent_id)?;
+        let obs = o["observations"]
+            .as_array()?
+            .iter()
+            .find(|ob| ob["revision"] == head)?;
+        Some(values(obs["fields"].as_object()?))
+    } else {
+        None
+    };
+    let criteria = read_search(&answers[off], "criterion")?;
+    let requests = read_search(&answers[off + 1], "request")?;
+    let routed = read_search(&answers[off + 2], "request")?;
+    let mut logged = vec![];
+    if with_intent && criteria.len() >= 2 {
+        let rows = ok_res(&answers[4])?["rows"].as_array()?;
+        'rows: for row in rows
+            .iter()
+            .filter(|r| r["parameters"]["intent"]["native_key"] == key)
+        {
+            for e in row["edits"].as_array().into_iter().flatten() {
+                if e["change"] == "initial"
+                    && e["id"]["object_type"] == "criterion"
+                    && let Some(k) = e["id"]["native_key"].as_str()
+                    && criteria.iter().any(|(ck, _)| ck == k)
+                    && !logged.iter().any(|lk| lk == k)
+                {
+                    logged.push(k.to_owned());
+                    if logged.len() == criteria.len() {
+                        break 'rows;
+                    }
+                }
+            }
+        }
+        if logged.len() != criteria.len() {
+            return None;
+        }
+        logged.reverse();
+    }
+    Some(IntentParts {
+        intent,
+        criteria,
+        requests,
+        routed,
+        logged,
+    })
+}
+/// Assemble the `ap intent show` object from already-read intent fields, criteria and requests.
+pub(crate) fn assemble_intent_shown(
+    key: &str,
     mut v: Value,
-) -> Result<Value, Failure> {
+    mut criteria: Vec<Found>,
+    mut requests: Vec<Found>,
+    mut routed: Vec<Found>,
+) -> Value {
     let by = |t: &'static str| {
         move |o: &Found| (o.1[t].as_str().unwrap_or_default().to_owned(), o.0.clone())
     };
-    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
-    let intent_id = id("intent", key);
-    let mut criteria = at(
-        search(s, store, "criterion", vec![eq("intent", intent_id)]),
-        "criteria",
-    )?;
     criteria.sort_by_key(by("added_at"));
-    let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
-    let mut requests = at(
-        search_selected(
-            s,
-            store,
-            "request",
-            all,
-            &["intent", "topic", "kind", "said_at", "words_verified"],
-            BULK_PAGE,
-        ),
-        "requests",
-    )?;
     requests.retain(|(_, f)| f["intent"]["native_key"] == key);
-    // Schema version 24 on: a request routed to the intent as its subject.
-    let all = vec![
-        eq("status", json!("current")),
-        eq("route", json!("subject")),
-    ];
-    let mut routed = at(
-        search_selected(
-            s,
-            store,
-            "request",
-            all,
-            &["subject", "topic", "kind", "said_at", "words_verified"],
-            BULK_PAGE,
-        ),
-        "requests",
-    )?;
     routed.retain(|(_, f)| {
         f["subject"]["object_type"] == "intent" && f["subject"]["native_key"] == key
     });
@@ -1421,7 +1492,65 @@ pub fn intent_shown(
     v["criteria"] = criteria.into_iter().map(criterion).collect();
     v["requests"] = requests.into_iter().map(request).collect();
     v["confirmed"] = json!(confirmed(&v));
-    Ok(v)
+    v
+}
+/// The intent `key`, whose fields `v` were read, as `ap intent show` prints it: with `intent`, its
+/// `criteria` (by `added_at`), the `requests` routed to it (by `said_at`) and `confirmed`.
+pub fn intent_shown(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    v: Value,
+) -> Result<Value, Failure> {
+    if let Some(p) = read_intent_parts(s, store, key, false) {
+        return Ok(assemble_intent_shown(
+            key, v, p.criteria, p.requests, p.routed,
+        ));
+    }
+    intent_shown_single(s, store, key, v)
+}
+/// Single-command path for `intent_shown` (used directly as fallback so no second `ont read` runs).
+pub(crate) fn intent_shown_single(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    v: Value,
+) -> Result<Value, Failure> {
+    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
+    let intent_id = id("intent", key);
+    let criteria = at(
+        search(s, store, "criterion", vec![eq("intent", intent_id)]),
+        "criteria",
+    )?;
+    let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
+    let requests = at(
+        search_selected(
+            s,
+            store,
+            "request",
+            all,
+            &["intent", "topic", "kind", "said_at", "words_verified"],
+            BULK_PAGE,
+        ),
+        "requests",
+    )?;
+    // Schema version 24 on: a request routed to the intent as its subject.
+    let all = vec![
+        eq("status", json!("current")),
+        eq("route", json!("subject")),
+    ];
+    let routed = at(
+        search_selected(
+            s,
+            store,
+            "request",
+            all,
+            &["subject", "topic", "kind", "said_at", "words_verified"],
+            BULK_PAGE,
+        ),
+        "requests",
+    )?;
+    Ok(assemble_intent_shown(key, v, criteria, requests, routed))
 }
 pub fn bad(f: &str) -> Failure {
     error("invalid_input", f)
@@ -1589,5 +1718,14 @@ mod tests {
         assert_eq!(Some(work::VERSION), schema["version"].as_u64());
         assert_eq!(work::SHA256, format!("{:x}", Sha256::digest(&bytes)));
         assert_eq!(work::DOMAIN, "work");
+    }
+
+    #[test]
+    fn door_client_refuses_unadmitted_read_without_connecting() {
+        let e = super::door_request(&["read"], &serde_json::json!({})).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            ("not_admitted", "verb", serde_json::json!("read"))
+        );
     }
 }

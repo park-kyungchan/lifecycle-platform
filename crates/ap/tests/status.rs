@@ -51,6 +51,7 @@ struct F {
     unqualified: Option<&'static str>,
     truncated: bool,
     refuse: Option<(&'static str, Value)>,
+    read_override: Option<(bool, Vec<u8>)>,
     /// A review the view lists and `get` does not know.
     ghost: Option<String>,
     /// The view states one row too many.
@@ -84,6 +85,8 @@ struct F {
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
     git_merged_prs: BTreeSet<(String, u64)>,
+    /// Current wall clock in seconds since the Unix epoch.
+    now: u64,
 }
 impl F {
     fn empty() -> Self {
@@ -97,6 +100,7 @@ impl F {
             unqualified: None,
             truncated: false,
             refuse: None,
+            read_override: None,
             ghost: None,
             skew: false,
             log: vec![],
@@ -113,6 +117,7 @@ impl F {
             installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
+            now: NOW,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -132,33 +137,90 @@ impl F {
     }
     fn fields(o: &Value) -> Value {
         let mine = o.as_object().unwrap().iter();
-        mine.map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
-            .collect()
+        mine.map(|(k, v)| {
+            let wrapped = if v.is_object() && v.get("kind").and_then(Value::as_str).is_some() {
+                v.clone()
+            } else {
+                json!({"kind": "value", "value": v})
+            };
+            (k.clone(), wrapped)
+        })
+        .collect()
     }
     fn search(&self, b: &Value) -> Answer {
+        self.search_with(b, false)
+    }
+    fn search_with(&self, b: &Value, r11: bool) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().unwrap();
         let props = &self.schema["object_types"][kind]["properties"];
         let mut qualified = self.unqualified != Some(kind);
         let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
-        for c in all {
-            // As on the engine: a filter on an optional property is not qualified.
-            qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+        if !r11 {
+            for c in all {
+                // As on the engine: a filter on an optional property is not qualified.
+                qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+            }
         }
-        let holds = |o: &Value| {
-            all.iter().all(|c| match (c.get("eq"), c.get("in")) {
-                (Some(e), _) => o[e[0].as_str().unwrap()] == e[1],
-                (_, Some(i)) => i[1]
-                    .as_array()
-                    .unwrap()
-                    .contains(&o[i[0].as_str().unwrap()]),
+        // 0 = false, 1 = unknown, 2 = true (engine/specs/ont/read-sql.md R11).
+        let eval_cond = |o: &Value, c: &Value| -> u8 {
+            let name = prop(c);
+            let name = name.as_str().unwrap();
+            let raw = o.as_object().and_then(|m| m.get(name));
+            let explicit_non_val = raw.is_some_and(|v| {
+                v.is_object()
+                    && v.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k != "value")
+            });
+            if explicit_non_val {
+                return 1;
+            }
+            if raw.is_none() {
+                return if props[name]["required"] == true {
+                    1
+                } else {
+                    0
+                };
+            }
+            let val = raw.unwrap();
+            let ok = match (c.get("eq"), c.get("in")) {
+                (Some(e), _) => val == &e[1],
+                (_, Some(i)) => i[1].as_array().unwrap().contains(val),
                 _ => panic!("filter {c}"),
-            })
+            };
+            if ok { 2 } else { 0 }
         };
-        let found: Vec<Value> = (self.objects.iter())
-            .filter(|((k, _), o)| k == kind && holds(o))
-            .map(|((k, key), o)| json!({"id": oid(k, key), "head": {"fields": Self::fields(o)}}))
-            .collect();
+        let mut found: Vec<Value> = vec![];
+        for ((k, key), o) in &self.objects {
+            if k != kind {
+                continue;
+            }
+            let mut verdict = 2u8;
+            for c in all {
+                let v = eval_cond(o, c);
+                if v == 0 {
+                    verdict = 0;
+                    break;
+                }
+                if v == 1 {
+                    verdict = 1;
+                }
+            }
+            if r11 && verdict == 1 {
+                qualified = false;
+            }
+            if verdict == 2 {
+                let mut fields = Self::fields(o);
+                if let Some(sel) = b.get("select").and_then(Value::as_array)
+                    && let Some(map) = fields.as_object_mut()
+                {
+                    let keep: Vec<&str> = sel.iter().filter_map(Value::as_str).collect();
+                    map.retain(|k, _| keep.contains(&k.as_str()));
+                }
+                found.push(json!({"id": oid(k, key), "head": {"fields": fields}}));
+            }
+        }
         let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
         let page = b["limit"].as_u64().unwrap() as usize;
         assert!((1..=1000).contains(&page), "a page of {page}");
@@ -167,6 +229,33 @@ impl F {
         self.ok(
             json!({"basis": {"qualified": qualified}, "objects": found[from..to], "continuation": next}),
         )
+    }
+    fn read_list(&self, b: &Value) -> Answer {
+        if let Some((success, bytes)) = &self.read_override {
+            return Ok(Reply {
+                success: *success,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        assert_eq!(b["domain"], "work");
+        let reads = b["reads"].as_array().unwrap();
+        let answers: Vec<Value> = reads
+            .iter()
+            .map(|item| {
+                let ans = match item["op"].as_str().unwrap() {
+                    "get" => self.get(&item["request"]),
+                    "search" => self.search_with(&item["request"], true),
+                    "log" => self.log(&item["request"]),
+                    other => panic!("ont read item {other}"),
+                }
+                .unwrap();
+                let body: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                json!({"exit": if ans.success { 0 } else { 2 }, "answer": body})
+            })
+            .collect();
+        reply(true, json!({"status": "ok", "answers": answers}))
     }
     fn get(&self, b: &Value) -> Answer {
         let (kind, key) = (
@@ -355,6 +444,7 @@ impl System for F {
         match args[0].as_str() {
             "get" => self.get(input),
             "search" => self.search(input),
+            "read" => self.read_list(input),
             "render" => self.render(input),
             "log" => self.log(input),
             "fn" => {
@@ -389,7 +479,7 @@ impl System for F {
         self.policy.as_ref().map(std::path::PathBuf::from)
     }
     fn wall(&self) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now)
     }
     fn work_root(&self) -> std::path::PathBuf {
         (self.work.clone()).unwrap_or_else(|| self.workspace_root().join("work"))
@@ -793,7 +883,7 @@ fn r2_the_verb_only_reads() {
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "render"].contains(n)),
+                .all(|n| ["get", "search", "read", "render"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
@@ -810,7 +900,7 @@ fn r2_the_verb_only_reads() {
 fn r2_the_log_is_read_by_the_indicators_only() {
     let mut f = indicator_store();
     indicators_of(&mut f, None);
-    let reads = ["get", "search", "render", "log"];
+    let reads = ["get", "search", "read", "render", "log"];
     assert!(
         f.names().iter().all(|n| reads.contains(n)),
         "{:?}",
@@ -913,7 +1003,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 62);
+    assert_eq!(v["schema"], 63);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1650,7 +1740,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@62
+status 2026-11-17T12:00:00Z schema work@63
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1781,7 +1871,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@62")
+        Some("status 2026-11-17T12:00:00Z schema work@63")
     );
 }
 
@@ -7041,4 +7131,418 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
     let last = erules.last().unwrap();
     assert!(last.starts_with("rules not shown: "), "{last}");
     assert!(last.ends_with("more)"), "{last}");
+}
+
+// spec: specs/ap/status.md#R3
+#[test]
+fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
+    let setup = || {
+        let mut f = fixture();
+        f.put(
+            "request",
+            "q-routed",
+            json!({"topic": "walk/one", "kind": "order", "said_at": "2026-11-17T08:30:00Z", "status": "current",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-sub",
+            json!({"topic": "walk/two", "kind": "order", "said_at": "2026-11-17T08:31:00Z", "status": "current",
+                "route": "subject", "subject": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-aside",
+            json!({"topic": "walk/three", "kind": "order", "said_at": "2026-11-17T08:32:00Z", "status": "set_aside",
+                "route": "intent", "intent": oid("intent", "alpha-report"), "words_verified": true}),
+        );
+        f.put(
+            "request",
+            "q-miss",
+            json!({"topic": "walk/four", "kind": "order", "said_at": "2026-11-17T08:33:00Z", "status": "set_aside",
+                "route": "intent", "intent": {"kind": "missing"}, "words_verified": true}),
+        );
+        f
+    };
+    let mut old_f = setup();
+    old_f.read_override = Some((
+        false,
+        serde_json::to_vec(&json!({"status": "refused", "code": "invalid_argument"})).unwrap(),
+    ));
+    let old_v = run(&mut old_f, &key("alpha-report"));
+    let mut new_f = setup();
+    let new_v = run(&mut new_f, &key("alpha-report"));
+    assert_eq!(
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
+    );
+    assert_eq!(new_f.names().iter().filter(|n| **n == "read").count(), 1);
+    assert_eq!(
+        new_f
+            .calls
+            .iter()
+            .filter(|c| c.0[0] == "search"
+                && matches!(c.1["object_type"].as_str(), Some("criterion" | "request")))
+            .count(),
+        0
+    );
+    let read_call = new_f.calls.iter().find(|c| c.0[0] == "read").unwrap();
+    assert_eq!(read_call.1["reads"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        strs(&column(&new_v["requests"], "request")),
+        ["q-routed", "q-sub"]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
+    // Normal line: >= 5 first looks, at most 4 rows, after sections and before `installed:`.
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5},
+            {"model": "gpt-5", "effort": "high", "first_looks": 5, "accepted": 4, "repair": 1, "landed": 4},
+            {"model": "tiny", "effort": "low", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium 1 of 6";
+    let bi = lines
+        .iter()
+        .position(|l| l == want)
+        .unwrap_or_else(|| panic!("missing builders line in {lines:#?}"));
+    let ii = lines
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    let hi = lines
+        .iter()
+        .position(|l| l.starts_with("active holds:"))
+        .unwrap();
+    assert!(hi < bi && bi < ii, "{lines:#?}");
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-12-27T01:23:00Z"}})
+    );
+
+    // Fewer than 5 first looks: no line.
+    let mut small = fixture();
+    small.objects.retain(|(t, _), _| t != "unit");
+    small.cwd = Some("/w/one".into());
+    small.fns.insert("sql_front_door".into(), json!([]));
+    small.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let slines = brief_of(&mut small, &Call::Open(None));
+    assert!(
+        !slines.iter().any(|l| l.starts_with("builders,")),
+        "{slines:#?}"
+    );
+    assert!(!slines.last().unwrap().contains("builders"), "{slines:#?}");
+
+    // unknown_function: no line and no word about it.
+    let mut missing = fixture();
+    missing.objects.retain(|(t, _), _| t != "unit");
+    missing.cwd = Some("/w/one".into());
+    missing.fns.insert("sql_front_door".into(), json!([]));
+    let mlines = brief_of(&mut missing, &Call::Open(None));
+    assert!(
+        !mlines.iter().any(|l| l.starts_with("builders,")),
+        "{mlines:#?}"
+    );
+    assert!(!mlines.last().unwrap().contains("builders"), "{mlines:#?}");
+
+    // Any other refusal: no line, no failure, and one entry in `left out`.
+    let mut refu = fixture();
+    refu.objects.retain(|(t, _), _| t != "unit");
+    refu.cwd = Some("/w/one".into());
+    refu.fns.insert("sql_front_door".into(), json!([]));
+    refu.fn_refusals.insert(
+        "sql_builder_outcomes".into(),
+        json!({"code": "not_granted"}),
+    );
+    let rlines = brief_of(&mut refu, &Call::Open(None));
+    assert!(
+        !rlines.iter().any(|l| l.starts_with("builders,")),
+        "{rlines:#?}"
+    );
+    assert!(
+        rlines.last().unwrap().contains("builders: not_granted"),
+        "{rlines:#?}"
+    );
+
+    // Under the 2,048-byte limit, the builders line is a fixed line: kept whole while section rows are left out.
+    let mut tight = fixture();
+    tight.objects.retain(|(t, _), _| t != "unit");
+    tight.cwd = Some("/w/one".into());
+    let mut heavy = Vec::new();
+    for i in 0..12 {
+        heavy.push(front_row(
+            "intent",
+            &format!("intent-{i}"),
+            &"x".repeat(90),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..12 {
+        heavy.push(front_row(
+            "owner",
+            &format!("owner-{i}"),
+            &"y".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    tight.fns.insert("sql_front_door".into(), json!(heavy));
+    tight.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let t_with = brief_of(&mut tight, &Call::Open(None));
+    let tight_want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(bytes_of(&t_with) <= 2048, "{}", bytes_of(&t_with));
+    assert!(
+        t_with.iter().any(|l| l == tight_want),
+        "builders line must stay whole under pressure: {t_with:#?}"
+    );
+    let ti = t_with.iter().position(|l| l == tight_want).unwrap();
+    let tii = t_with
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    assert!(ti < tii, "{t_with:#?}");
+
+    // Bound to 232 bytes: when four builders do not fit, name fewer.
+    let mut long_b = fixture();
+    long_b.objects.retain(|(t, _), _| t != "unit");
+    long_b.cwd = Some("/w/one".into());
+    long_b.fns.insert("sql_front_door".into(), json!([]));
+    long_b.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "model-alpha-with-a-very-long-name-01", "effort": "high", "first_looks": 80, "accepted": 70, "repair": 10, "landed": 60},
+            {"model": "model-beta-with-a-very-long-name-002", "effort": "high", "first_looks": 70, "accepted": 60, "repair": 10, "landed": 50},
+            {"model": "model-gamma-with-a-very-long-name-03", "effort": "high", "first_looks": 60, "accepted": 50, "repair": 10, "landed": 40},
+            {"model": "model-delta-with-a-very-long-name-04", "effort": "high", "first_looks": 50, "accepted": 40, "repair": 10, "landed": 30}
+        ]),
+    );
+    let blines = brief_of(&mut long_b, &Call::Open(None));
+    let bline = blines
+        .iter()
+        .find(|l| l.starts_with("builders,"))
+        .unwrap_or_else(|| panic!("missing bounded builders line in {blines:#?}"));
+    assert!(bline.len() <= 232, "len={}: {bline}", bline.len());
+    assert!(
+        bline.contains("model-alpha-with-a-very-long-name-01"),
+        "{bline}"
+    );
+    assert!(
+        bline.contains("model-beta-with-a-very-long-name-002"),
+        "{bline}"
+    );
+    assert!(
+        !bline.contains("model-gamma-with-a-very-long-name-03"),
+        "{bline}"
+    );
+    assert!(
+        !bline.contains("model-delta-with-a-very-long-name-04"),
+        "{bline}"
+    );
+
+    // 60 rows (own intents, owner's lines, broken, two holds): builders line whole, every hold present,
+    // total <= 2,048 bytes, and `left out:` counts the dropped rows.
+    let mut real = fixture();
+    real.objects.retain(|(t, _), _| t != "unit");
+    real.cwd = Some("/w/one".into());
+    real.work = Some("/w".into());
+    let mut sixty = Vec::new();
+    for i in 0..20 {
+        sixty.push(front_row(
+            "intent",
+            &format!("intent-{i:02}"),
+            &"i".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..20 {
+        sixty.push(front_row(
+            "owner",
+            &format!("owner-{i:02}"),
+            &"o".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..18 {
+        sixty.push(front_row(
+            "broken",
+            &format!("broken-{i:02}"),
+            &"b".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..2 {
+        sixty.push(front_row(
+            "hold",
+            &format!("hold-{i:02}"),
+            &format!("hold effect {i}"),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    assert_eq!(sixty.len(), 60);
+    real.fns.insert("sql_front_door".into(), json!(sixty));
+    real.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "high", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5}
+        ]),
+    );
+    let sixty_lines = brief_of(&mut real, &Call::Open(None));
+    let sixty_want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium high 1 of 6";
+    assert!(bytes_of(&sixty_lines) <= 2048, "{}", bytes_of(&sixty_lines));
+    assert!(
+        sixty_lines.iter().any(|l| l == sixty_want),
+        "missing whole builders line: {sixty_lines:#?}"
+    );
+    for hk in ["hold-00", "hold-01"] {
+        assert!(
+            sixty_lines.iter().any(|l| l.starts_with(hk)),
+            "missing hold {hk}: {sixty_lines:#?}"
+        );
+    }
+    let last = sixty_lines.last().unwrap();
+    assert!(last.starts_with("left out: "), "{last}");
+    let kept_intent = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("intent-"))
+        .count();
+    let kept_owner = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("owner-"))
+        .count();
+    let kept_broken = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("broken-"))
+        .count();
+    let dropped_intent = 20 - kept_intent;
+    let dropped_owner = 20 - kept_owner;
+    let dropped_broken = 18 - kept_broken;
+    assert!(
+        dropped_intent + dropped_owner + dropped_broken > 0,
+        "{sixty_lines:#?}"
+    );
+    for (name, dropped) in [
+        ("intent", dropped_intent),
+        ("owner", dropped_owner),
+        ("broken", dropped_broken),
+    ] {
+        if dropped > 0 {
+            let expected = format!("{name}: {dropped} not shown");
+            assert!(
+                last.contains(&expected),
+                "expected `{expected}` in `{last}`"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_reports_too_long_when_no_row_fits() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "m".repeat(160), "effort": "high", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("builders,")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.last().unwrap().contains("builders: too_long"),
+        "{lines:#?}"
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_since_uses_constant_before_2027_01_10() {
+    let mut f = fixture();
+    // 2027-01-10T01:22:59Z: one second before 14 days past 2026-12-27T01:23:00Z.
+    f.now = 1_799_544_179;
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-12-27T01:23:00Z"}})
+    );
+    let want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(lines.iter().any(|l| l == want), "{lines:#?}");
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_since_uses_14_days_after_2027_01_10() {
+    let mut f = fixture();
+    // 2027-01-11T12:00:00Z: more than 14 days past 2026-12-27T01:23:00Z.
+    f.now = 1_799_668_800;
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-12-28T12:00:00Z"}})
+    );
+    let want = "builders, first looks since 12-28 that name one, sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(lines.iter().any(|l| l == want), "{lines:#?}");
 }

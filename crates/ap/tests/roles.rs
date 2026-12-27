@@ -204,6 +204,7 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "share",
             "sql_archives_pending_prune",
+            "sql_builder_outcomes",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",
@@ -497,6 +498,8 @@ fn every_service_names_its_role() {
         ("ap-restore-drill", "measure"),
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
+        ("ap-observatory-record", "verifier"),
+        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
@@ -657,7 +660,7 @@ fn every_apply_of_ap_claims_its_role() {
     let table: [(&str, &[&str]); 8] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
-        ("review.rs", &["lead", "lead"]),
+        ("review.rs", &["lead", "lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
         ("deliver.rs", &["deliver"]),

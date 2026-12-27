@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Show outcomes of past repair-to-next-review mends (advice only, never a gate)."""
+import collections, concurrent.futures as cf, json, os, re, statistics as st, subprocess, sys, tempfile, time
+from datetime import datetime
+from pathlib import Path
+
+ADVICE = "Mend the named finding and its test, nothing else. If that needs over 150 lines, have the whole read once before the next review."
+SINCE = "2026-12-14T00:00:00Z"
+SELECT = ["repository", "pull_request", "head", "verdict", "started_at", "closed_at", "status"]
+REPO_RE, PR_RE, HEX_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), re.compile(r"^[1-9][0-9]*$"), re.compile(r"^[0-9a-f]{40}$")
+BUCKETS = ("up to 50 lines", "51 to 150", "over 150")
+
+def ts(s):
+    try: return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError): return None
+
+def valid_repo(r):
+    return isinstance(r, str) and bool(REPO_RE.match(r)) and not any(s in (".", "..") for s in r.split("/"))
+
+def load_memo(path):
+    try: d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError): return {}
+    return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0} if isinstance(d, dict) else {}
+
+def save_memo(path, data):
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".after-repair.", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh: json.dump(data, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path); tmp = None
+    except OSError: pass
+    finally:
+        if tmp:
+            try: os.unlink(tmp)
+            except OSError: pass
+
+def clone_map(target):
+    pol_path = Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json")
+    try: repos = json.loads(pol_path.read_text(encoding="utf-8")).get("repositories", {})
+    except (OSError, ValueError, AttributeError): repos = {}
+    pol = {k.lower(): v["clone"] for k, v in repos.items() if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("clone"), str)} if isinstance(repos, dict) else {}
+    def get(r):
+        if r == target.lower() and (ec := os.environ.get("LEAD_CLONE")) and os.path.isdir(ec): return ec
+        c = pol.get(r) or f"/root/workspace/platforms/{r.split('/', 1)[1]}"
+        return c if os.path.isdir(c) else None
+    return get
+
+def fetch_rows(fill):
+    q = {"object_type": "review", "where": {"all": [{"ge": ["started_at", SINCE]}, {"eq": ["kind", "packet"]}]}, "select": SELECT, "limit": 1000}
+    rows, seen = [], set()
+    for _ in range(50):
+        try: r = subprocess.run(["ont", "search"], input=json.dumps(q), capture_output=True, text=True, errors="replace", timeout=None if fill else 15)
+        except (OSError, subprocess.TimeoutExpired): return None
+        if r.returncode != 0: return None
+        try: data = json.loads(r.stdout)
+        except ValueError: return None
+        res = data.get("result") if isinstance(data, dict) and data.get("status") in (None, "ok") else None
+        objs = res.get("objects") if isinstance(res, dict) else None
+        if not isinstance(objs, list): return None
+        rows.extend({k: v.get("value") for k, v in (o.get("head") or {}).get("fields", {}).items() if isinstance(v, dict)} for o in objs)
+        cont = res.get("continuation")
+        if not cont or not isinstance(cont, str) or cont in seen: return rows
+        seen.add(cont); q["continuation"] = cont
+    return rows
+
+def diff_lines(job):
+    pkey, clone, a, b, deadline = job
+    base = ["git", "--no-optional-locks", "-C", clone]
+    for args in (("merge-base", "--is-ancestor", a, b), ("log", "--first-parent", "--no-merges", "--numstat", "--no-renames", "--format=", f"{a}..{b}")):
+        rem = None if deadline is None else deadline - time.monotonic()
+        if rem is not None and rem <= 0: return pkey, None
+        try: p = subprocess.run([*base, *args], capture_output=True, text=True, errors="replace", timeout=rem)
+        except (OSError, subprocess.TimeoutExpired): return pkey, None
+        if p.returncode != 0: return pkey, None
+    return pkey, sum(int(x) for ln in p.stdout.splitlines() for x in ln.split("\t")[:2] if x.isdigit())
+
+def main(argv):
+    fill, pos = "--fill" in argv, [x for x in argv if x != "--fill"]
+    if len(pos) != 2 or not valid_repo(pos[0]) or not PR_RE.match(pos[1]): return 2
+    repo, target_pr, deadline = pos[0], int(pos[1]), (None if fill else time.monotonic() + 4.0)
+    if (rows := fetch_rows(fill)) is None: return 1
+    looks = collections.defaultdict(list)
+    for a in sorted(rows, key=lambda a: a.get("started_at") or ""):
+        if a.get("status") == "revoked": continue
+        rn, pr, hd, v = a.get("repository"), a.get("pull_request"), a.get("head"), a.get("verdict")
+        if not (valid_repo(rn) and isinstance(pr, int) and not isinstance(pr, bool) and pr > 0 and isinstance(hd, str) and HEX_RE.match(hd) and v in ("accept", "repair")): continue
+        h = looks[(rn.lower(), pr)]
+        if not h or h[-1][0] != hd: h.append([hd, False, a.get("closed_at"), a.get("started_at")])
+        h[-1][1] |= v == "repair"
+    get_clone = clone_map(repo)
+    clones = {rn: get_clone(rn) for rn in {k[0] for k in looks}}
+    pairs = [(f"{h[i][0]}..{h[i+1][0]}", clones[k[0]], h[i][0], h[i+1][0], h[i+1][1], h[i][2], h[i+1][3]) for k, h in looks.items() if clones[k[0]] for i in range(len(h) - 1) if h[i][1]]
+    memo_path = Path(os.environ.get("AFTER_REPAIR_MEMO") or "/var/lib/agent-platform/after-repair.json")
+    memo, dirty, todo = load_memo(memo_path), False, {}
+    for pkey, cl, a, b, _ag, _c, _s in pairs:
+        if pkey not in memo: todo.setdefault(pkey, (pkey, cl, a, b, deadline))
+    if todo:
+        with cf.ThreadPoolExecutor(6) as ex:
+            for pkey, res in ex.map(diff_lines, todo.values()):
+                if isinstance(res, int): memo[pkey] = res; dirty = True
+    if dirty or (fill and not memo_path.exists()): save_memo(memo_path, memo)
+    if fill: return 0
+    total, groups = len(pairs), collections.defaultdict(list)
+    for pkey, _cl, _a, _b, again, c, s in pairs:
+        if (n := memo.get(pkey)) is None: continue
+        tc, t_s = ts(c), ts(s)
+        groups[0 if n <= 50 else 1 if n <= 150 else 2].append((again, (t_s - tc) / 60 if tc is not None and t_s is not None else None))
+    counted = sum(map(len, groups.values()))
+    if counted * 100 < total * 90: return 0
+    print(f"after a repair ({repo.split('/')[1]}#{target_pr}, repair {sum(h[1] for h in looks.get((repo.lower(), target_pr), ()))}): {counted} past mends since 12-14")
+    for i, name in enumerate(BUCKETS):
+        if not (v := groups[i]): continue
+        ok, ws = sum(not x[0] for x in v), [x[1] for x in v if x[1] is not None]
+        print(f"  mend of {name}: accepted at the next look {ok} of {len(v)} ({100 * ok // len(v)} %), median {f'{st.median(ws):.0f}' if ws else '?'} min")
+    print(ADVICE)
+    return 0
+
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

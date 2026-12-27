@@ -1149,10 +1149,73 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let (builders, builders_left) = builders_line(s, store, now);
+    if let Some(code) = builders_left {
+        rows.push(more_row("builders", &code));
+    }
     let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
-    let extra = form.into_iter().chain(parked).collect();
+    let extra = builders.into_iter().chain(form).chain(parked).collect();
     brief.extend(front_lines(&rows, now, own, extra, installed));
     Ok(json!({"brief": brief}))
+}
+/// Reviews that started before this moment, when the lineage of author runs was installed, seldom name their author run.
+const BUILDERS_NAMED_SINCE: &str = "2026-12-27T01:23:00Z";
+/// One fixed line of `sql_builder_outcomes` since the later of 14 days ago and
+/// `BUILDERS_NAMED_SINCE` (R63), bounded to `FRONT_WIDE` bytes by naming fewer than 4 rows when
+/// needed, or a `left out` entry on a refusal other than `unknown_function` or when no row fits
+/// (`too_long`). `unknown_function` is silent.
+fn builders_line(
+    s: &mut impl System,
+    store: Option<&str>,
+    now: u64,
+) -> (Option<String>, Option<String>) {
+    let since = utc(now.saturating_sub(14 * DAY)).max(BUILDERS_NAMED_SINCE.to_owned());
+    let answer = match store::function_with_default_role(
+        s,
+        store,
+        "sql_builder_outcomes",
+        &json!({ "since": since }),
+        "watch",
+    ) {
+        Ok(v) => v,
+        Err(f) if store::code(&f) == "unknown_function" => return (None, None),
+        Err(f) => return (None, Some(store::code(&f).to_owned())),
+    };
+    let Some(rows) = answer.as_array() else {
+        return (None, Some("unreadable".to_owned()));
+    };
+    let items: Vec<String> = rows
+        .iter()
+        .filter(|r| r["first_looks"].as_u64().unwrap_or(0) >= 5)
+        .take(4)
+        .map(|r| {
+            let model = one(text(&r["model"]));
+            let effort = one(text(&r["effort"]));
+            let repair = r["repair"].as_u64().unwrap_or(0);
+            let first = r["first_looks"].as_u64().unwrap_or(0);
+            if effort.is_empty() {
+                format!("{model} {repair} of {first}")
+            } else {
+                format!("{model} {effort} {repair} of {first}")
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return (None, None);
+    }
+    let day = &since[5..10];
+    let prefix = format!(
+        "builders, first looks since {day} that name one, sent to repair (not corrected for size): "
+    );
+    let mut shown = items.len();
+    while shown > 0 {
+        let line = format!("{prefix}{}", items[..shown].join(", "));
+        if line.len() <= FRONT_WIDE {
+            return (Some(line), None);
+        }
+        shown -= 1;
+    }
+    (None, Some("too_long".to_owned()))
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.

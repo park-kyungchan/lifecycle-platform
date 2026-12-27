@@ -1634,6 +1634,95 @@ fn r10_at_the_timeout_the_status_is_124_and_no_process_is_left() {
 }
 
 // spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_in_its_own_process_group() {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let token = "ap-check-timeout-nested-pg-e5";
+    let _cleanup = Cleanup(token.to_owned());
+    let started = w.p("nested-started");
+    let started_s = started.to_str().unwrap();
+    let script = w.p("nested-step.sh");
+    write(
+        &script,
+        "#!/usr/bin/env bash\ntimeout --kill-after=20s 30 sh -c 'touch \"$1\"; sleep 60' \"$1\" \"$2\"\n",
+        0o755,
+    );
+    let t = Instant::now();
+    let out = w.ap(&[
+        &d,
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "bash",
+        script.to_str().unwrap(),
+        token,
+        started_s,
+    ]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    assert!(started.exists(), "nested timeout child did not start");
+    assert!(
+        !running(token),
+        "a process in timeout's own process group survived the deadline"
+    );
+}
+
+// spec: specs/ap/check.md#R14
+#[test]
+fn r14_bad_interpreter_is_not_started() {
+    for (name, shebang) in [("missing", "#!/no/such\n"), ("passwd", "#!/etc/passwd\n")] {
+        let w = World::new();
+        w.no_policy();
+        let d = w.dir();
+        let script = w.repo.join(format!("bad-{name}"));
+        write(&script, shebang, 0o755);
+        let closing = serde_json::json!({"here": "no_pc_in_policy", "call": "d".repeat(32)});
+        let (door, lines_seen) = fake_door(&w, &format!("door-{name}"), &closing);
+        let out = door_client(&w, &door, &[&d, "--", &format!("./bad-{name}")]);
+        assert_eq!(out.status.code(), Some(127), "{name}: {out:?}");
+        assert!(
+            lines(&out.stderr)
+                .iter()
+                .any(|l| l == "check: the command could not be started"),
+            "{name}: {out:?}"
+        );
+        let sent = lines_seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{name}: {sent:?}");
+        assert_eq!(sent[1]["verb"], "checked", "{name}: {sent:?}");
+        assert!(sent[1]["exit"].is_null(), "{name}: {sent:?}");
+    }
+}
+
+// spec: specs/ap/check.md#R5
+#[test]
+fn r5_relative_path_entry_is_found_below_tree() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    write(
+        &w.repo.join("sub/rel-tool"),
+        "#!/bin/sh\necho from-rel-path\n",
+        0o755,
+    );
+    let path = format!("sub:{}", std::env::var("PATH").unwrap_or_default());
+    let mut c = w.command(&[&d, "--here", "--", "rel-tool"]);
+    let out = c.current_dir(&w.root).env("PATH", path).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from-rel-path");
+}
+
+// spec: specs/ap/check.md#R10
 // spec: specs/ap/check.md#R11
 #[test]
 fn r11_a_command_that_cannot_start_on_the_pc_ends_at_once_with_its_own_status() {
@@ -5414,6 +5503,66 @@ fn stage_shim_refuses_a_whole_suite() {
             false,
             true,
         ),
+        (&["ap", "check", "--cloud-only", "/x"], true, false),
+        (&["ap", "check", "/x", "--cloud-only"], true, false),
+        (
+            &[
+                "ap",
+                "check",
+                "--cloud-only",
+                "/x",
+                "--timeout",
+                "60",
+                "--reason",
+                "why",
+            ],
+            true,
+            false,
+        ),
+        (
+            &["ap", "check", "/x", "--no-wait", "--cloud-only"],
+            true,
+            false,
+        ),
+        (&["ap", "check", "/x", "--here"], true, false),
+        (
+            &["ap", "check", "/x", "--cloud-only", "--reason", "why"],
+            true,
+            false,
+        ),
+        (
+            &[
+                "ap",
+                "check",
+                "--cloud-only",
+                "/x",
+                "--",
+                "./check",
+                "content",
+            ],
+            false,
+            true,
+        ),
+        (
+            &[
+                "ap",
+                "check",
+                "/x",
+                "--cloud-only",
+                "--",
+                "./check",
+                "content",
+            ],
+            false,
+            true,
+        ),
+        (&["ap", "check", "--cloud-only"], false, true),
+        (
+            &["ap", "check", "--cloud-only", "--cloud-only", "/x"],
+            false,
+            true,
+        ),
+        (&["ap", "check", "/x", "--timeout"], false, true),
         // Extra quoting, whitespace/tabs, env-var prefixes, and shell-parsing edge cases.
         (&["bash", "-c", r#" './check' "#], true, false),
         (&["bash", "-c", r#" "./check" "all" "#], true, false),
@@ -6204,15 +6353,113 @@ fn r4_short_timeout_skips_stopped_cloud_host_and_says_so() {
             );
             let rec = w.records().pop().unwrap();
             assert_eq!(
-                (&rec["host"], &rec["reason"], &rec["exit"]),
+                (
+                    &rec["host"],
+                    &rec["reason"],
+                    &rec["cloud_reason"],
+                    &rec["exit"]
+                ),
                 (
                     &Value::from("not_run"),
                     &Value::from(pc_reason),
+                    &Value::from("cloud_short_timeout"),
                     &Value::from(75)
                 ),
                 "{pc_flag} {status}"
             );
         }
+    }
+
+    // RUNNING cloud VM whose engine differs on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_engine_differs"`.
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    write(
+        &w.p("cloud/bin/ont"),
+        &format!("#!/bin/sh\necho 'ont 0.1.0 {other}'\n"),
+        0o755,
+    );
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let _ = fs::remove_file(w.p("cloud/gcloud-calls"));
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} engine_differs: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} engine_differs: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} engine_differs"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_engine_differs"),
+                &Value::from(75)
+            ),
+            "{pc_flag} engine_differs"
+        );
+    }
+
+    // Failing `gcloud describe` on a short timeout keeps the PC's reason and records
+    // `cloud_reason: "cloud_start_failed"`.
+    write(&w.p("bin/gcloud"), "#!/bin/sh\nexit 1\n", 0o755);
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "{pc_flag} describe_fail: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{pc_flag} describe_fail: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: cloud not used (short_timeout)".to_owned(),
+                format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+            ],
+            "{pc_flag} describe_fail"
+        );
+        let rec = w.records().pop().unwrap();
+        assert_eq!(
+            (
+                &rec["host"],
+                &rec["reason"],
+                &rec["cloud_reason"],
+                &rec["exit"]
+            ),
+            (
+                &Value::from("not_run"),
+                &Value::from(pc_reason),
+                &Value::from("cloud_start_failed"),
+                &Value::from(75)
+            ),
+            "{pc_flag} describe_fail"
+        );
     }
 }
 
@@ -6555,5 +6802,177 @@ exit 2
         }),
         "{:?}",
         lines(&out.stderr)
+    );
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_cloud_only_never_probes_pc_and_records_cloud_busy() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    // Busy cloud: load 9.00 on 8 CPUs >= busy_load (1.0) * 8.
+    write(&w.p("cloud/loadavg"), "9.00 9.00 9.00 1/100 1\n", 0o644);
+
+    // Via CLI flag `--cloud-only` before `<dir>`.
+    let out = w.ap(&["--cloud-only", &d, "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let calls = fs::read_to_string(w.p("pc/calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("fake-pc"),
+        "PC must never be probed under --cloud-only: {calls}"
+    );
+    let err = lines(&out.stderr);
+    assert_eq!(
+        err,
+        ["check: not run (cloud_busy); push for hosted CI or pass --here"],
+        "{err:?}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "cloud_busy");
+    assert!(
+        rec.get("cloud_reason").is_none(),
+        "cloud_reason must be omitted under --cloud-only: {rec}"
+    );
+    assert_eq!(rec["exit"], 75);
+
+    // Via env var `AP_CHECK_CLOUD_ONLY=1`.
+    let _ = fs::remove_file(w.p("pc/calls"));
+    let out = w
+        .command(&[&d, "--", "sh", "-c", "echo never"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let calls = fs::read_to_string(w.p("pc/calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("fake-pc"),
+        "PC must never be probed under AP_CHECK_CLOUD_ONLY=1: {calls}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "cloud_busy");
+    assert!(rec.get("cloud_reason").is_none());
+
+    // When cloud takes the call under --cloud-only, reason is `cloud_only`.
+    write(&w.p("cloud/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
+    let out = w.ap(&["--cloud-only", &d, "--", "sh", "-c", "echo cloud-ok"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["cloud-ok"]);
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "cloud");
+    assert_eq!(rec["reason"], "cloud_only");
+    assert!(rec.get("cloud_reason").is_none());
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_pc_and_cloud_refused_record_both_reasons() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+    // PC answers with low memory; cloud answers busy.
+    write(
+        &w.p("pc/meminfo"),
+        "MemTotal:       16000000 kB\nMemAvailable:   1048576 kB\n",
+        0o644,
+    );
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    write(&w.p("cloud/loadavg"), "9.00 9.00 9.00 1/100 1\n", 0o644);
+
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let err = lines(&out.stderr);
+    assert_eq!(
+        err,
+        [
+            "check: cloud not used (cloud_busy)",
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+        ],
+        "{err:?}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(rec["host"], "not_run");
+    assert_eq!(rec["reason"], "pc_memory_low");
+    assert_eq!(rec["cloud_reason"], "cloud_busy");
+    assert_eq!(rec["exit"], 75);
+}
+
+// spec: specs/ap/check.md#R52
+#[test]
+fn r52_cloud_only_flags_and_env_refusals() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+
+    // `--cloud-only` with `--here` is refused before any effect.
+    let e = error(&w.ap(&["--cloud-only", &d, "--here", "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // `AP_CHECK_CLOUD_ONLY=1` with `--here` is refused before any effect.
+    let out = w
+        .command(&[&d, "--here", "--", "true"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    let e = error(&out);
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // `AP_CHECK_CLOUD_ONLY` with `0` or `yes` is refused before any effect.
+    for bad in ["0", "yes"] {
+        let out = w
+            .command(&[&d, "--", "true"])
+            .env("AP_CHECK_CLOUD_ONLY", bad)
+            .output()
+            .unwrap();
+        let e = error(&out);
+        assert_eq!(
+            (e["code"].as_str(), e["field"].as_str()),
+            (Some("invalid_input"), Some("cloud_only")),
+            "value={bad}"
+        );
+    }
+
+    // Without a configured `hosts.cloud`, `--cloud-only` and `AP_CHECK_CLOUD_ONLY=1` are refused.
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 1.0}}}}}}"#,
+        w.s("pc/work"),
+    ));
+    let e = error(&w.ap(&["--cloud-only", &d, "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+    let out = w
+        .command(&[&d, "--", "true"])
+        .env("AP_CHECK_CLOUD_ONLY", "1")
+        .output()
+        .unwrap();
+    let e = error(&out);
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    // No policy file at all is also refused under `--cloud-only`.
+    w.no_policy();
+    let e = error(&w.ap(&["--cloud-only", &d, "--", "true"]));
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("cloud_only"))
+    );
+
+    assert!(!w.p("checks.jsonl").exists(), "no record on refusals");
+    assert!(!w.p("pc/calls").exists(), "no PC call on refusals");
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "no gcloud call on refusals"
     );
 }

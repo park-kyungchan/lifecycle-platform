@@ -266,14 +266,13 @@ class HeldPathsTest(unittest.TestCase):
         ):
             rc, out, err = self._cli(*args)
             self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'), args)
-        # prove, upload --verify, check-restore, close, prune-rebuildable do not read held-paths.json.
+        # prove, upload --verify, check-restore, close do not read held-paths.json.
         key = _write_old(os.path.join(self.tmp, "key.asc"), b"KEY\n")
         for args in (
             ("prove", "no-such-id"),
             ("upload", "--verify", "no-such-id"),
             ("check-restore", "no-such-id", "--key-file", key),
             ("close", "no-such-id", "--client", "c", "--agent", "a", "--session", "s"),
-            ("prune-rebuildable", "no-such-id", "--owner-word", "w", "--client", "c", "--agent", "a", "--session", "s"),
         ):
             rc, _, err = self._cli(*args)
             self.assertNotEqual(err, '{"error":{"code":"held_paths_unreadable"}}', args)
@@ -328,12 +327,12 @@ class HeldPathsTest(unittest.TestCase):
     def test_rule2_session_coded_name_dash_vs_neighbour(self):
         neutral = os.path.join(self.tmp, "neutral-cwd")
         os.makedirs(neutral)
-        # Held entry "/w/studio-x" -> coded name "-w-studio-x".
+        # Held entry "/w/gamma-x" -> coded name "-w-gamma-x".
         line = json.dumps({"cwd": neutral}).encode() + b"\n"
-        _write_old(os.path.join(self.roots, "projects", "-w-studio-x", "s1.jsonl"), line)
-        _write_old(os.path.join(self.roots, "projects", "-w-studio-x-sub", "s2.jsonl"), line)
-        _write_old(os.path.join(self.roots, "projects", "-w-studio-xy", "s3.jsonl"), line)
-        _set_held(self.state, {"schema_version": 1, "held": ["/w/studio-x"]})
+        _write_old(os.path.join(self.roots, "projects", "-w-gamma-x", "s1.jsonl"), line)
+        _write_old(os.path.join(self.roots, "projects", "-w-gamma-x-sub", "s2.jsonl"), line)
+        _write_old(os.path.join(self.roots, "projects", "-w-gamma-xy", "s3.jsonl"), line)
+        _set_held(self.state, {"schema_version": 1, "held": ["/w/gamma-x"]})
         rc, out, err = self._cli("plan", "session-records")
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
@@ -347,8 +346,8 @@ class HeldPathsTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R60
     def test_rule3_session_cwd_and_agy_db_uri_and_unreadable_fallback(self):
-        held_dir = os.path.join(self.tmp, "w", "studio-x")
-        neighbour = os.path.join(self.tmp, "w", "studio-xy")
+        held_dir = os.path.join(self.tmp, "w", "gamma-x")
+        neighbour = os.path.join(self.tmp, "w", "gamma-xy")
         os.makedirs(os.path.join(held_dir, "sub"))
         os.makedirs(neighbour)
         # Another project dir whose .jsonl cwd lies below held_dir -> held; neighbour -> sent.
@@ -380,7 +379,15 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         agy_plan = json.loads(out)
         self.assertEqual(agy_plan["sessions"], 1)
-        self.assertEqual(agy_plan["kept_held"], 1)
+        self.assertEqual(agy_plan["kept_judged"], 1)
+        # Same agy units with held_dir removed from the held list: both are sent.
+        _set_held(self.state, {"schema_version": 1, "held": []})
+        rc, out, err = self._cli("plan", "agy-sessions")
+        self.assertEqual(rc, 0, err)
+        agy_plan_open = json.loads(out)
+        self.assertEqual(agy_plan_open["sessions"], 2)
+        self.assertNotIn("kept_judged", agy_plan_open)
+        self.assertNotIn("kept_held", agy_plan_open)
 
     # spec: specs/ap/archive.md#R60
     def test_rule4_task_dirs_subpath_held_keeps_whole_dir(self):
@@ -489,9 +496,9 @@ class HeldPathsTest(unittest.TestCase):
         neutral = os.path.join(self.tmp, "neutral-cwd")
         os.makedirs(neutral, exist_ok=True)
         line = json.dumps({"cwd": neutral}).encode() + b"\n"
-        j_held = _write_old(os.path.join(self.roots, "projects", "-w-studio-x", "s1.jsonl"), line)
-        f_held_sub = _write_old(os.path.join(self.roots, "projects", "-w-studio-x", "s1", "sub.txt"), b"sub")
-        j_ok = _write_old(os.path.join(self.roots, "projects", "-w-studio-xy", "s2.jsonl"), line)
+        j_held = _write_old(os.path.join(self.roots, "projects", "-w-gamma-x", "s1.jsonl"), line)
+        f_held_sub = _write_old(os.path.join(self.roots, "projects", "-w-gamma-x", "s1", "sub.txt"), b"sub")
+        j_ok = _write_old(os.path.join(self.roots, "projects", "-w-gamma-xy", "s2.jsonl"), line)
         _set_held(self.state, {"schema_version": 1, "held": []})
         rc, out, err = self._cli("upload", "session-records", extra_env=extra)
         self.assertEqual(rc, 0, err)
@@ -502,7 +509,7 @@ class HeldPathsTest(unittest.TestCase):
         with open(words_file, "w", encoding="utf-8") as f:
             json.dump([{"key": "w-sess", "status": "granted", "act_class": "deletion",
                         "target": f"ap-archive:session-records:{rid}"}], f)
-        _set_held(self.state, {"schema_version": 1, "held": ["/w/studio-x"]})
+        _set_held(self.state, {"schema_version": 1, "held": ["/w/gamma-x"]})
         rc, out, err = self._cli("prune", rid, "--owner-word", "w-sess",
                                  "--client", "c", "--agent", "a", "--session", "s", extra_env=extra)
         self.assertEqual(rc, 0, err)
@@ -632,8 +639,8 @@ class HeldPathsTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R60
     def test_session_raw_cwd_cases(self):
-        held_dir = os.path.join(self.tmp, "h", "studio-x")
-        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        held_dir = os.path.join(self.tmp, "h", "gamma-x")
+        other_dir = os.path.join(self.tmp, "h", "gamma-ok")
         link_to_held = os.path.join(self.tmp, "link-to-held")
         os.makedirs(os.path.join(held_dir, "sub"))
         os.makedirs(other_dir)
@@ -695,8 +702,8 @@ class HeldPathsTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R60
     def test_unreadable_jsonl_held_at_upload_and_kept_at_prune(self):
-        held_dir = os.path.join(self.tmp, "h", "studio-x")
-        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        held_dir = os.path.join(self.tmp, "h", "gamma-x")
+        other_dir = os.path.join(self.tmp, "h", "gamma-ok")
         os.makedirs(held_dir)
         os.makedirs(other_dir)
         words_file, key, extra = self._make_prune_env()
@@ -765,8 +772,8 @@ class HeldPathsTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R60
     def test_agy_malformed_beside_held_and_wal_only(self):
-        held_dir = os.path.join(self.tmp, "h", "studio-x")
-        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        held_dir = os.path.join(self.tmp, "h", "gamma-x")
+        other_dir = os.path.join(self.tmp, "h", "gamma-ok")
         os.makedirs(held_dir)
         os.makedirs(other_dir)
         cli = os.path.join(self.agy, "acct1", ".gemini", "antigravity-cli", "conversations")
@@ -798,7 +805,7 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 0)
-        self.assertEqual(plan["kept_held"], 2)
+        self.assertEqual(plan["kept_judged"], 2)
 
     # spec: specs/ap/archive.md#R60
     def test_default_hold_cases_and_empty_list_sends_all(self):
@@ -809,8 +816,8 @@ class HeldPathsTest(unittest.TestCase):
         uuid_corrupt = "77777777-7777-4777-8777-777777777777"
         uuid_bad_row = "88888888-8888-4888-8888-888888888888"
 
-        real_held = os.path.join(self.tmp, "real", "studio-x")
-        other_dir = os.path.join(self.tmp, "real", "studio-ok")
+        real_held = os.path.join(self.tmp, "real", "gamma-x")
+        other_dir = os.path.join(self.tmp, "real", "gamma-ok")
         link_to_held = os.path.join(self.tmp, "alias-held")
         os.makedirs(os.path.join(real_held, "sub"))
         os.makedirs(other_dir)
@@ -874,11 +881,11 @@ class HeldPathsTest(unittest.TestCase):
         # Hold via the symlink alias so rule 2 tests coded name of real path AND agy tests link in -wal.
         _set_held(self.state, {"schema_version": 1, "held": [link_to_held]})
 
-        # Non-empty held list: all 5 agy units held.
+        # Non-empty held list: all 5 agy units kept by verdict (R63).
         rc, out, err = self._cli("plan", "agy-sessions")
         self.assertEqual(rc, 0, err)
         agy_held = json.loads(out)
-        self.assertEqual((agy_held["sessions"], agy_held["kept_held"]), (0, 5), agy_held)
+        self.assertEqual((agy_held["sessions"], agy_held["kept_judged"]), (0, 5), agy_held)
 
         # Non-empty held list: bad rows in agy-sessions are held too.
         with mock.patch.dict(os.environ, self._env(), clear=True):
@@ -914,12 +921,12 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'))
         self.assertNotIn("Traceback", err)
 
-        # Empty list: every one of these units is sent as before (no kept_held).
+        # Empty list: agy-sessions still runs _agy_session_held via verdict (R63); session-records sends all.
         _set_held(self.state, {"schema_version": 1, "held": []})
         rc, out, err = self._cli("plan", "agy-sessions")
         self.assertEqual(rc, 0, err)
         agy_empty = json.loads(out)
-        self.assertEqual(agy_empty["sessions"], 5, agy_empty)
+        self.assertEqual((agy_empty["sessions"], agy_empty["kept_judged"]), (0, 5), agy_empty)
         self.assertNotIn("kept_held", agy_empty)
 
         rc, out, err = self._cli("plan", "session-records")
