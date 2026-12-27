@@ -526,6 +526,7 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
                 | "ap-door"
+                | "ap-observatory-page"
                 | "ap-dashboard-feed"
         ) {
             assert!(lines.is_empty(), "{service}");
