@@ -104,15 +104,11 @@ fn key_body(v: &[u8]) -> bool {
 fn keep(line: &[u8], s: scan::Span) -> bool {
     let v = &line[s.start..s.end];
     match s.form {
-        "github_token" if v.starts_with(b"github_pat_") => v.len() == 93,
+        "github_token" if v.starts_with(b"github_pat_") => v.len() >= 93,
         "github_token" => {
             v.len() > 40 || (v.len() == 40 && base62_6(crc32(&v[4..34])) == v[34..40])
         }
-        "model_key" if v.starts_with(b"AIza") => {
-            v.len() == 39
-                && (s.start == 0 || !b"+/".contains(&line[s.start - 1]))
-                && line.get(s.end).is_none_or(|b| !b"+/=".contains(b))
-        }
+        "model_key" if v.starts_with(b"AIza") => v.len() == 39,
         "model_key" => has_mixed_piece(&v[3..]),
         "assigned_value" => {
             let file = v.iter().rposition(|b| *b == b'.').is_some_and(|d| {

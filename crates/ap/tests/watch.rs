@@ -9046,7 +9046,11 @@ fn transcripts_record_forms_table() {
             Some("github_token"),
         ),
         ("pat 92 fail", format!("{pat}{}", "a".repeat(81)), None),
-        ("pat 94 fail", format!("{pat}{}", "a".repeat(83)), None),
+        (
+            "pat 94 pass",
+            format!("{pat}{}", "a".repeat(83)),
+            Some("github_token"),
+        ),
         ("ghp 40 valid crc pass", gh_ok.clone(), Some("github_token")),
         (
             "gho 40 zero-padded crc pass",
@@ -9066,16 +9070,36 @@ fn transcripts_record_forms_table() {
             Some("model_key"),
         ),
         ("AIza 40 fail", format!("\"{aiza}{aiza_body}Z\""), None),
-        ("AIza before + fail", format!("+{aiza}{aiza_body}\""), None),
-        ("AIza before / fail", format!("/{aiza}{aiza_body}\""), None),
+        (
+            "AIza before + pass",
+            format!("+{aiza}{aiza_body}\""),
+            Some("model_key"),
+        ),
+        (
+            "AIza before / pass",
+            format!("/{aiza}{aiza_body}\""),
+            Some("model_key"),
+        ),
         (
             "AIza before = pass",
             format!("?key={aiza}{aiza_body}\""),
             Some("model_key"),
         ),
-        ("AIza after + fail", format!("\"{aiza}{aiza_body}+"), None),
-        ("AIza after / fail", format!("\"{aiza}{aiza_body}/"), None),
-        ("AIza after = fail", format!("\"{aiza}{aiza_body}="), None),
+        (
+            "AIza after + pass",
+            format!("\"{aiza}{aiza_body}+"),
+            Some("model_key"),
+        ),
+        (
+            "AIza after / pass",
+            format!("\"{aiza}{aiza_body}/"),
+            Some("model_key"),
+        ),
+        (
+            "AIza after = pass",
+            format!("\"{aiza}{aiza_body}="),
+            Some("model_key"),
+        ),
         (
             "sk mixed pass",
             format!("{sk}proj-a1b2-{}-end", "c".repeat(24)),
