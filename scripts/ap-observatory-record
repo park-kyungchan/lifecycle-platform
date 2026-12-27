@@ -41,6 +41,8 @@ EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
 MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
 MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
 TIMER_UNIT, MAX_TIMER_REST = "ap-observatory-record.timer", 86_400
+TRIGGER_FILE, MAX_TRIGGER_BYTES = "last-trigger", 64
+TRIGGER_RE = re.compile(r"[1-9][0-9]{0,31}")
 
 # R7: allowlisted parameters per action type (never words, reading, statement, notes, text, evidence)
 ACTION_PARAMS = {
@@ -1346,9 +1348,21 @@ def check_record_bytes(raw: bytes, schema: dict) -> list[str]:
     faults: list[str] = []; _validate_node(data, schema, "", faults)
     return [f + "$" if f.endswith("@") else f for f in faults]
 
-def _timer_rest_not_due(out_path: str, schema_path: str, rest_s: int, now_dt: dt.datetime | None) -> bool:
-    # R29: skip only when timer-triggered, <out> passes check, and 0 <= age <= rest_s
+def _timer_rest_not_due(state_dir: str, out_path: str, schema_path: str, rest_s: int, now_dt: dt.datetime | None) -> bool:
+    # R29: skip only on a new timer start, valid <out>, and 0 <= age <= rest_s; save last-trigger first
     if os.environ.get("TRIGGER_UNIT") != TIMER_UNIT: return False
+    raw_trigger = os.environ.get("TRIGGER_TIMER_REALTIME_USEC")
+    if not isinstance(raw_trigger, str) or not TRIGGER_RE.fullmatch(raw_trigger): return False
+    trigger_path = os.path.join(state_dir, TRIGGER_FILE)
+    got_trig = _read_regular_bounded(trigger_path, MAX_TRIGGER_BYTES, nofollow=True)
+    prev_trigger = None
+    if got_trig is not None:
+        try: text = got_trig[0].decode("ascii").removesuffix("\n")
+        except UnicodeDecodeError: text = ""
+        if TRIGGER_RE.fullmatch(text): prev_trigger = text
+    if raw_trigger == prev_trigger: return False
+    try: write_atomic(trigger_path, (raw_trigger + "\n").encode("ascii"), mode=0o600)
+    except OSError: return False
     schema = load_json(schema_path)
     if not isinstance(schema, dict): return False
     got = _read_regular_bounded(out_path, MAX_BYTES)
@@ -1407,7 +1421,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc: return 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else fail(f"error: lock_failed ({type(exc).__name__})")
-        if timer_rest is not None and _timer_rest_not_due(args.out, args.schema, timer_rest, now_dt):
+        if timer_rest is not None and _timer_rest_not_due(args.state, args.out, args.schema, timer_rest, now_dt):
             print("not due"); return 0
         try:
             with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
