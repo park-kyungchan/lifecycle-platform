@@ -396,7 +396,7 @@ said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
   chmod 0755 "$t/bin/claude" "$t/bin/ont" "$t/bin/tailscale"
-  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"implementer","host":"vps","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$t/dcwd" "$t/prompt.md" "$t/door.md" "$t/scratch3" "$t/dcwd" "$t/bin" "$t/policy-door.json" "$ap" "$t/policy-door.json" \
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
@@ -474,7 +474,7 @@ said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns;
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
-  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"implementer","host":"vps","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$v/wt" "$t/prompt.md" "$t/view.md" "$t/scratchV" "$v/wt" "$v/bin" "$ap" "$v/policy.json" \
     | env -i PATH="$v/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$v/policy.json" \
       AP_DOOR_LOG="$t/door-view.jsonl" AP_CHECKS_LOG="$t/checks-view.jsonl" "$ap" run > "$t/view.out" 2> "$t/view.err"; rc=$?
