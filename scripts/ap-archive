@@ -74,7 +74,7 @@ _CLEANUP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(sign
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
-    "session-records": {"days": 7, "dir": "vps-session-records-enc"},
+    "session-records": {"days": 3, "dir": "vps-session-records-enc"},
     "task-dirs": {"days": 7, "dir": "vps-task-dirs-enc"},
     "evals-gt7d": {"days": 7, "dir": "vps-evals-enc", "upload_only": True},
     "units-closed-gt7d": {"days": 7, "dir": "vps-units-enc", "upload_only": True},
@@ -2362,11 +2362,12 @@ def do_upload(cls, now):
         covered, corrupt_manifests = load_covered_entries(state, cls) if use_delta else (set(), [])
         kept_judged, left_sessions, left_bytes, excluded_covered = 0, 0, 0, 0
         cutoff_read_ns = cutoff_ns
-        if cls == "agy-sessions":
-            selected, excluded_covered, kept_judged, left_sessions, left_bytes = _filter_agy_units(
-                selected, held, covered, real_cache
+        if cls in ("agy-sessions", "session-records"):
+            selected, excluded_covered, kept_judged, left_sessions, left_bytes = _filter_units(
+                cls, selected, held, covered, real_cache
             )
-            cutoff_read_ns = cutoff_ns + 1
+            if cls == "agy-sessions":
+                cutoff_read_ns = cutoff_ns + 1
         # S1: anchor FD-based (st_dev, mnt_id) against canonical class roots (never dirname(first_file)).
         root_mounts = _verify_selected_mounts(cls, selected, open_fds=open_fds)
         rows, metas, sessions, links, excluded_hl = [], {}, 0, 0, 0
@@ -3766,35 +3767,95 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
         return "unreadable"
 
 
-def _filter_agy_units(selected, held, covered, cache):
-    active_ids, open_inos = _active_agy_session_ids(), open_inodes()
-    if open_inos is None:
-        raise refuse("proc_unreadable")
+def _active_claude_session_ids():
+    """Living Claude session ids from `<root>/sessions/<pid>.json` and `claude` cmdlines; None if unreadable."""
+    active, proc_base = set(), os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    def _ticks(pid):
+        try:
+            with open(os.path.join(proc_base, str(pid), "stat"), "rb") as f: raw = f.read().decode("utf-8", "replace")
+        except (FileNotFoundError, ProcessLookupError): return None
+        except OSError: return "unknown"
+        rp = raw.rfind(")"); fs = raw[rp + 1:].split() if rp >= 0 else ()
+        return int(fs[19]) if len(fs) > 19 and fs[19].isdigit() else "unknown"
+    for root in roots():
+        sdir = os.path.join(root, "sessions")
+        try:
+            if not stat.S_ISDIR(os.lstat(sdir).st_mode): return None
+            with os.scandir(sdir) as it: entries = [e for e in it if e.name.endswith(".json")]
+        except FileNotFoundError: continue
+        except OSError: return None
+        for e in entries:
+            fd = None
+            try:
+                fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                if not stat.S_ISREG(os.fstat(fd).st_mode): return None
+                with os.fdopen(fd, "rb") as f: fd = None; obj = json.loads(f.read().decode("utf-8"))
+                sid = obj.get("sessionId") if isinstance(obj, dict) else None
+                if not isinstance(sid, str) or not sid: return None
+                pid, ps = obj.get("pid"), obj.get("procStart")
+                if type(pid) is int and pid > 0:
+                    if not os.path.lexists(os.path.join(proc_base, str(pid))): continue
+                    tk, pi = _ticks(pid), ps if type(ps) is int else (int(ps) if isinstance(ps, str) and ps.isdigit() else None)
+                    if isinstance(tk, int) and pi is not None and tk != pi: continue
+                active.add(sid.lower())
+            except (OSError, ValueError, UnicodeError): return None
+            finally:
+                if fd is not None: os.close(fd)
+    try: pids = [n for n in os.listdir(proc_base) if n.isdigit()]
+    except OSError: return None
+    for pid in pids:
+        try:
+            with open(os.path.join(proc_base, pid, "cmdline"), "rb") as f: args = [a for a in f.read().decode("utf-8", "replace").split("\x00") if a]
+        except (FileNotFoundError, ProcessLookupError): continue
+        except OSError: return None
+        b0 = os.path.basename(args[0]) if args else ""
+        if b0 != "claude" and not (len(args) > 1 and b0 in ("node", "bun", "deno") and os.path.basename(args[1]) == "claude"): continue
+        for i, a in enumerate(args):
+            if (v := args[i + 1] if a in ("--resume", "--session-id") and i + 1 < len(args) and not args[i + 1].startswith("-") else (a.split("=", 1)[1] if a.startswith(("--resume=", "--session-id=")) else "")): active.add(v.lower())
+    return active
+def session_unit_verdict(key, rows, held, active_ids, open_inos, cache, started_keys=None, skipped_out=None, stamps_out=None, skip_paths=()):
+    try:
+        if not isinstance(key, str) or not key or not rows or any(not isinstance(r, dict) or not isinstance(r.get("path"), str) or not r["path"] for r in rows): return "bad_unit"
+        if active_ids is None or open_inos is None: return "proc_unreadable"
+        if key.rsplit("/", 1)[-1].lower() in active_ids: return "active"
+        if unit_held("session-records", key, rows, held, cache=_init_held_cache(cache if isinstance(cache, dict) else {}, held), allow_absent=bool(started_keys and key in started_keys)): return "held"
+        if _dir_has_repo_if_present("/" + key): return "repo"
+        if name_protected(key) or any(name_protected(r["path"]) for r in rows): return "protected_name"
+        if (stamps := _judge_session(rows, key=key, started_keys=started_keys, skipped_out=skipped_out)) is None: return "protected_cwd"
+        if stamps_out is not None: stamps_out.update(stamps)
+        for r in rows:
+            if r["path"] in skip_paths: continue
+            fd, pfd = _open_abs_nofollow("/" + r["path"])
+            try: st = os.fstat(fd)
+            finally: os.close(fd); os.close(pfd)
+            if not stat.S_ISREG(st.st_mode): return "not_regular"
+            if st.st_nlink != 1: return "hardlink"
+            if (st.st_dev, st.st_ino) in open_inos: return "open"
+        return "go"
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError): return "unreadable"
+def _filter_units(cls, selected, held, covered, cache):
+    active_ids, open_inos = (_active_agy_session_ids() if cls == "agy-sessions" else _active_claude_session_ids()), open_inodes()
+    if open_inos is None: raise refuse("proc_unreadable")
     go, excluded_cov, kept_judged = [], 0, 0
     for files, nlinks in selected:
-        try:
-            sts = [os.lstat(p) for p, _ in files]
-        except OSError:
-            kept_judged += 1
-            continue
-        if covered and files and all(
-            stat.S_ISREG(st.st_mode) and (rel(p), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) in covered
-            for (p, _), st in zip(files, sts)
-        ):
-            excluded_cov += 1
-            continue
-        units, bad = agy_sessions_of([{"path": rel(p)} for p, _ in files])
-        if bad or len(units) != 1:
-            kept_judged += 1; continue
-        key, sid, db_rel, bdir, rs = units[0]
+        try: sts = [os.lstat(p) for p, _ in files]
+        except OSError: kept_judged += 1; continue
+        if covered and files and all(stat.S_ISREG(st.st_mode) and (rel(p), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) in covered for (p, _), st in zip(files, sts)): excluded_cov += 1; continue
+        frows = [{"path": rel(p)} for p, _ in files]
+        if cls == "agy-sessions":
+            units, bad = agy_sessions_of(frows)
+            if bad or len(units) != 1: kept_judged += 1; continue
+            key, sid, db_rel, bdir, rs = units[0]; udirs, vfn = _agy_brain_dirs(key, bdir, rs), lambda: agy_unit_verdict(key, sid, db_rel, bdir, rs, held, active_ids, open_inos, cache)
+        else:
+            units = sessions_of(frows)
+            if len(units) != 1: kept_judged += 1; continue
+            key, rs = units[0]; udirs, vfn = ["/" + key], lambda: session_unit_verdict(key, rs, held, active_ids, open_inos, cache)
         mpaths = {r["path"] for r in rs}
-        if any(not isinstance(_walk_unit_extra(bd, mpaths), list) for bd in _agy_brain_dirs(key, bdir, rs)) \
-                or agy_unit_verdict(key, sid, db_rel, bdir, rs, held, active_ids, open_inos, cache) != "go":
-            kept_judged += 1; continue
-        go.append((sum(s for _, s in files), len(files), max(st.st_mtime_ns for st in sts), units[0][0], files, nlinks))
-    go.sort(key=lambda u: (u[2], u[3]))
-    taken, left_s, left_b = _cut_units(go, *archive_bounds())
+        if any(not isinstance(_walk_unit_extra(bd, mpaths), list) for bd in udirs) or vfn() != "go": kept_judged += 1; continue
+        go.append((sum(s for _, s in files), len(files), max(st.st_mtime_ns for st in sts), key, files, nlinks))
+    go.sort(key=lambda u: (u[2], u[3])); taken, left_s, left_b = _cut_units(go, *archive_bounds())
     return [(u[4], u[5]) for u in taken], excluded_cov, kept_judged, left_s, left_b
+_filter_agy_units, _filter_session_units = (lambda s, h, c, ca: _filter_units("agy-sessions", s, h, c, ca)), (lambda s, h, c, ca: _filter_units("session-records", s, h, c, ca))
 
 
 def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
@@ -3893,6 +3954,20 @@ def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
         return None
 
 
+def _started_marks(state, rid, rec_fn, has_effect):
+    sk, rb = state.read_started(rid), []
+    def _do(fn, arg, upd):
+        try: res = fn(rid, arg)
+        except OSError: raise fail("state_write_failed", rec_fn()) if has_effect() else refuse("state_write_failed")
+        upd(res)
+    def _mark(k):
+        if sk is None or k not in sk: _do(state.append_started, k, lambda pos: ((sk is not None and sk.add(k)), (pos is not None and rb.append((k, pos)))))
+    def _undo():
+        while rb:
+            k, pos = rb.pop(); _do(state.truncate_started, pos, lambda _: sk is not None and sk.discard(k))
+    return sk, rb, _mark, _undo
+
+
 def do_prune(rid, opts):
     state = State()
     held = load_held_paths(state)
@@ -3961,35 +4036,8 @@ def do_prune(rid, opts):
             dirs_removed = prune_session(key, rs, counts)
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
-        started_keys = state.read_started(rid)
         effect_occurred = False
-        mark_rollback = []
-
-        def _mark_started(k):
-            if started_keys is not None and k in started_keys:
-                return
-            try:
-                pos = state.append_started(rid, k)
-            except OSError:
-                if effect_occurred:
-                    raise fail("state_write_failed", rec)
-                raise refuse("state_write_failed")
-            if started_keys is not None:
-                started_keys.add(k)
-            if pos is not None:
-                mark_rollback.append((k, pos))
-
-        def _undo_mark():
-            while mark_rollback:
-                k, pos = mark_rollback.pop()
-                try:
-                    state.truncate_started(rid, pos)
-                except OSError:
-                    if effect_occurred:
-                        raise fail("state_write_failed", rec)
-                    raise refuse("state_write_failed")
-                if started_keys is not None:
-                    started_keys.discard(k)
+        started_keys, mark_rollback, _mark_started, _undo_mark = _started_marks(state, rid, lambda: rec, lambda: effect_occurred)
 
         for key, rs in sessions_of(rows):
             mark_rollback.clear()
@@ -4151,7 +4199,9 @@ def finish_policy_prune(state, rec, policy_key, client, agent, session, precheck
                    _policy_action_body(at, suf, dict(rec, client=client), use_key, agent, session), role_env="prune_runner")
         if k != "ok" or g.get("outcome") not in ("applied", "already_applied"): raise fail("policy_apply_refused", rec)
     new = dict(rec, state="closed", prune_policy_id=use_key, client=client, agent=agent)
-    state.append(new); return new
+    state.append(new)
+    if os.path.lexists(state.started_path(rec["id"])): state.remove_started(rec["id"])
+    return new
 def _walk_unit_extra(unit_dir, manifest_paths):
     try: dst = os.lstat(unit_dir)
     except FileNotFoundError: return []
@@ -4170,13 +4220,25 @@ def _walk_unit_extra(unit_dir, manifest_paths):
             elif not stat.S_ISREG(est.st_mode) or rel(e.path) not in manifest_paths: return "extra_file"
     return dirs
 def _remove_dirs_list(dirs):
+    removed = 0
     for d in sorted(set(dirs), key=lambda x: (-x.count("/"), x)):
         got = walk_parent(d)
         if not isinstance(got, str):
             fd, name = got
-            try: os.rmdir(name, dir_fd=fd)
+            try: os.rmdir(name, dir_fd=fd); removed += 1
             except OSError: pass
             finally: os.close(fd)
+    return removed
+def _session_live_chk(u, stamps, skipped):
+    try:
+        if _dir_has_repo_if_present("/" + u[0]): return "repo"
+        disk = _session_disk_jsonls(u[0], u[4])
+        return "protected_cwd" if (disk is None or (stamps is not None and any(p not in stamps and not (p in skipped and file_absent({"path": p})) for p in disk))) else None
+    except Exception: return "repo"
+POLICY_PRUNE_CLASSES = {
+    "agy-sessions": (agy_sessions_of, lambda: _active_agy_session_ids(), lambda u: _agy_brain_dirs(u[0], u[3], u[4]), lambda u: u[2], lambda u, rows, todo, held, act, oi, c, sk, so, sto: agy_unit_verdict(u[0], u[1], u[2], u[3], todo, held, act, oi, c), lambda u, _st, _sk: None if _agy_conv_check(u[0], u[2]) == "ok" else "held", False),
+    "session-records": (lambda rows: ([(k, k.rsplit("/", 1)[-1], k + ".jsonl", None, rs) for k, rs in sessions_of(rows)], []), lambda: _active_claude_session_ids(), lambda u: ["/" + u[0]], lambda u: u[2], lambda u, rows, todo, held, act, oi, c, sk, so, sto: session_unit_verdict(u[0], rows, held, act, oi, c, started_keys=sk, skipped_out=so, stamps_out=sto, skip_paths={r["path"] for r in rows if r not in todo}), _session_live_chk, True),
+}
 def do_prune_policy(rid, opts):
     dry_run = bool(opts.get("--dry-run"))
     policy_key, client, agent, session = opts["--policy"], opts["--client"], opts["--agent"], opts["--session"]
@@ -4185,7 +4247,8 @@ def do_prune_policy(rid, opts):
     rec = state.records().get(rid)
     if rec is None: raise refuse("unknown_record")
     cls = rec.get("class")
-    if cls != "agy-sessions": raise refuse("upload_only_class")
+    if cls not in POLICY_PRUNE_CLASSES: raise refuse("upload_only_class")
+    units_fn, active_fn, dirs_fn, last_rel_fn, verdict_fn, live_chk_fn, use_marks = POLICY_PRUNE_CLASSES[cls]
     raw_now_env, start_now, start_mono = os.environ.get("AP_ARCHIVE_NOW", ""), now_utc(), time.monotonic()
     if start_now is None: raise refuse("usage")
     if rec.get("state") == "pruned" and rec.get("prune_policy_id"):
@@ -4201,8 +4264,8 @@ def do_prune_policy(rid, opts):
     prior_bytes = rec["bytes_freed"] if type(rec.get("bytes_freed")) is int and rec["bytes_freed"] >= 0 else 0
     counts = {"deleted": prior_del, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
               "kept_protected": 0, "already_absent": 0, "bytes_freed": prior_bytes}
-    kept_held, dry_units, dry_files, dry_bytes, reasons = 0, 0, 0, 0, {}
-    units, bad_rows = agy_sessions_of(rows)
+    kept_held, dry_units, dry_files, dry_bytes, reasons, dirs_effect = 0, 0, 0, 0, {}, False
+    units, bad_rows = units_fn(rows)
     stop_path, real_cache = os.path.join(state.dir, "STOP"), {"parents": {}}
     _add_r = lambda k, n: reasons.__setitem__(k, reasons.get(k, 0) + n) if n > 0 else None
     def _save_partial():
@@ -4219,12 +4282,15 @@ def do_prune_policy(rid, opts):
         if reason == "held": counts["kept_with_session"] += len(target); kept_held += len(target)
         else: counts["kept_open" if reason == "open" else "kept_protected"] += len(target)
         _add_r(reason, len(target))
-    def _live_block(key, sid, db_rel, open_inos):
-        try: act = _active_agy_session_ids()
+    def _live_block(u, open_inos, stamps=None, skipped=(), del_paths=()):
+        try: act = active_fn()
         except Stop: act = None
-        return "proc_unreadable" if (act is None or open_inos is None) else ("active" if sid.lower() in act else ("held" if _agy_conv_check(key, db_rel) != "ok" else None))
+        return "proc_unreadable" if (act is None or open_inos is None) else ("active" if u[1].lower() in act else (live_chk_fn(u, stamps, skipped) or ("protected_cwd" if (use_marks and stamps is not None and not _jsonl_stamps_ok(stamps, del_paths)) else None)))
+    started_keys, mark_rollback, mark_fn, undo_fn = _started_marks(state, rid, _save_partial, lambda: counts["deleted"] > prior_del or counts["bytes_freed"] > prior_bytes or dirs_effect) if (use_marks and not dry_run) else (state.read_started(rid) if use_marks else None, [], None, None)
     try:
-        for key, sid, db_rel, brain_dir, rs in units:
+        for u in units:
+            key, rs = u[0], u[4]
+            if use_marks: mark_rollback.clear()
             if os.path.lexists(stop_path):
                 raise refuse("stopped") if dry_run else fail("stopped", _save_partial())
             now_m = time.monotonic()
@@ -4233,45 +4299,51 @@ def do_prune_policy(rid, opts):
                 try: check_policy(policy_key, cls, now=cur_t)
                 except Stop as s: raise refuse(s.code) if dry_run else fail(s.code, _save_partial())
                 last_policy_check = now_m
-            try: active_ids = _active_agy_session_ids()
+            try: active_ids = active_fn()
             except Stop: active_ids = None
             open_inos = open_inodes()
             seen = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in rs]
             if any(s in ("changed", "open") for _, s in seen): _keep_seen(seen, True); continue
             absent_n = sum(1 for _, s in seen if s == "absent"); todo = [r for r, s in seen if s == "same"]
             counts["already_absent"] += absent_n; _add_r("already_absent", absent_n)
-            bdirs = _agy_brain_dirs(key, brain_dir, rs)
+            bdirs = dirs_fn(u)
             if not todo:
                 if not dry_run:
                     for bd in bdirs:
-                        if isinstance(ex := _walk_unit_extra(bd, set()), list): _remove_dirs_list(ex)
+                        if isinstance(ex := _walk_unit_extra(bd, set()), list): dirs_effect = bool(_remove_dirs_list(ex)) or dirs_effect
                 continue
             mpaths, extra = {r["path"] for r in rs}, []
             bad_ex = next((ex for bd in bdirs if not isinstance(ex := _walk_unit_extra(bd, mpaths), list) or (extra.extend(ex) and False)), None)
             if bad_ex is not None: counts["kept_protected"] += len(todo); _add_r(bad_ex, len(todo)); continue
-            verdict = agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
+            skipped, stamps = set(), {} if use_marks else None
+            verdict = verdict_fn(u, rs, todo, held, active_ids, open_inos, real_cache, started_keys, skipped, stamps)
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
             open_inos = open_inodes()
-            if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
+            if (blk := _live_block(u, open_inos, stamps, skipped)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
             if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
-            stopped, last_scan, per_file = False, time.monotonic(), len(todo) <= PRUNE_SESSION_PROC_BATCH
+            if use_marks: mark_fn(key)
+            stopped, last_scan, per_file, deleted_paths, last_rel = False, time.monotonic(), len(todo) <= PRUNE_SESSION_PROC_BATCH, set(), last_rel_fn(u)
+            def _stop_u(rsn, n):
+                if use_marks and not deleted_paths: undo_fn()
+                _keep_reason(rsn, todo[n:])
             for n, r in enumerate(todo):
-                is_db, now_m = r["path"] == db_rel, time.monotonic()
-                if is_db or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
+                is_last, now_m = r["path"] == last_rel, time.monotonic()
+                if is_last or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
                     open_inos, last_scan = open_inodes(), now_m
-                    if open_inos is None: _keep_reason("proc_unreadable", todo[n:]); stopped = True; break
-                if is_db and (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo[n:]); stopped = True; break
+                    if open_inos is None: _stop_u("proc_unreadable", n); stopped = True; break
+                blk = _live_block(u, open_inos, stamps, skipped, deleted_paths) if is_last else ("protected_cwd" if (use_marks and not _jsonl_stamps_ok(stamps, deleted_paths)) else None)
+                if blk: _stop_u(blk, n); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1
-                elif s == "deleted": counts["deleted"] += 1; counts["bytes_freed"] += r["size"]
+                elif s == "deleted": deleted_paths.add(r["path"]); counts["deleted"] += 1; counts["bytes_freed"] += r["size"]
                 else:
-                    counts["kept_changed" if s == "changed" else "kept_open"] += 1
-                    counts["kept_with_session"] += len(todo) - n - 1; stopped = True; break
-            if not stopped: _remove_dirs_list(extra)
+                    if use_marks and not deleted_paths: undo_fn()
+                    counts["kept_changed" if s == "changed" else "kept_open"] += 1; counts["kept_with_session"] += len(todo) - n - 1; stopped = True; break
+            if not stopped: dirs_effect = bool(_remove_dirs_list(extra)) or dirs_effect
     except Stop as s:
-        if s.line is not None or dry_run: raise
+        if s.line is not None or dry_run or (s.exit_code == 2 and s.code == "state_write_failed"): raise
         raise fail(s.code, _save_partial())
     except BaseException: _save_partial(); raise
     for r in bad_rows:
@@ -5352,10 +5424,10 @@ def do_plan(cls, now):
             out["kept_held"] = kept_held
         return out
     now_ns = int(now.timestamp()) * 10**9
-    if cls == "agy-sessions":
+    if cls in ("agy-sessions", "session-records"):
         covered, _ = load_covered_entries(State(), cls)
-        raw = select_agy_sessions(cutoff_ns + 1, keep_active=True)
-        sessions, _, kept_judged, left_sessions, left_bytes = _filter_agy_units(raw, held, covered, real_cache)
+        raw = select_agy_sessions(cutoff_ns + 1, keep_active=True) if cls == "agy-sessions" else select(cutoff_ns)
+        sessions, _, kept_judged, left_sessions, left_bytes = _filter_units(cls, raw, held, covered, real_cache)
         _verify_selected_mounts(cls, sessions)
         out = {
             "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),

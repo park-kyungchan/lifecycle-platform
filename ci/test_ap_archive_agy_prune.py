@@ -429,7 +429,7 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 self.assertEqual(self.ap.parse_args(argv), want)
 
     def test_non_agy_class_refused_and_pre_unlink_order(self):
-        non_agy = sorted(k for k in self.ap.CLASSES if k != "agy-sessions")
+        non_agy = sorted(k for k in self.ap.CLASSES if k not in self.ap.POLICY_PRUNE_CLASSES)
         self.assertGreaterEqual(len(non_agy), 10)
         for cls in non_agy:
             with self.subTest(cls=cls):

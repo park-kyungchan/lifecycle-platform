@@ -292,14 +292,14 @@ class ApAutoPruneTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R65
     def test_classes_and_policy_class_allowlist(self):
         mod = load_runner()
-        self.assertEqual(mod.CLASSES, ("agy-sessions",))
+        self.assertEqual(mod.CLASSES, ("agy-sessions", "session-records"))
         self.seed_log([make_rec("e1", cls="evals-gt7d", state="restorable"),
                        make_rec("t1", cls="task-dirs", state="restorable"),
                        make_rec("g1", cls="agy-sessions", state="restorable")])
         self.set_ont_cfg({"policies": [make_policy(mode="enforce", classes=["evals-gt7d"])]})
         self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("g2", state="verified")]}})
         out = self.run_runner()
-        self.assertEqual(list(out["classes"].keys()), ["agy-sessions"])
+        self.assertEqual(list(out["classes"].keys()), ["agy-sessions", "session-records"])
         self.assertEqual(out["classes"]["agy-sessions"]["proved"], 1)
         self.assertFalse(any(c[0] == "prune" for c in self.archive_calls()))
         # Opposite: policy names agy-sessions -> prunes both restorable records
@@ -870,6 +870,52 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["gate_blocked"]), ("degraded", None, 1, 0))
         self.assertEqual(len([c for c in self.archive_calls() if c == ["prove", "h2"]]), 1)
         self.assertTrue(any(m["member"] == "archive:h2" and m["reason_code"] == "archive_state_invalid" for m in self.passes()[-1]["parameters"]["members"]))
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_session_records_runs_after_class_one_failure_and_stops_on_host_or_drive_down(self):
+        mod = load_runner()
+        self.assertEqual(mod.CLASSES, ("agy-sessions", "session-records"))
+        # 1) Archive failure in class 1 does NOT block class 2
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce", classes=["agy-sessions", "session-records"])]})
+        self.seed_log([
+            make_rec("old-a", cls="agy-sessions", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("old-s", cls="session-records", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("a1", cls="agy-sessions", state="restorable", size=10),
+            make_rec("s1", cls="session-records", state="restorable", size=20),
+        ])
+        self.set_archive_cfg({"refuse_prune": {"a1": [2, "readback_mismatch"]}})
+        out = self.run_runner()
+        self.assertEqual(out["classes"]["session-records"]["pruned"], 1)
+        self.assertEqual(out["status"], "degraded")
+
+        # 2) Store/host/key stop code in class 1 stops class 2
+        self.clear_logs()
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce", classes=["agy-sessions", "session-records"])]})
+        self.seed_log([
+            make_rec("old-a", cls="agy-sessions", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("old-s", cls="session-records", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("a1", cls="agy-sessions", state="restorable", size=10),
+            make_rec("s1", cls="session-records", state="restorable", size=20),
+        ])
+        self.set_archive_cfg({"refuse_prune": {"a1": [2, "store_unreadable"]}})
+        out2 = self.run_runner()
+        self.assertNotIn("session-records", out2["classes"])
+
+        # 3) First enforced pass takes one archive PER CLASS independently
+        self.clear_logs()
+        self.set_archive_cfg({})
+        self.set_ont_cfg({"policies": [make_policy(key="pol-fresh", mode="enforce", classes=["agy-sessions", "session-records"])]})
+        self.seed_log([
+            make_rec("prev-a", cls="agy-sessions", state="closed", prune_policy_id="pol-fresh"),
+            make_rec("a1", cls="agy-sessions", state="restorable", size=10),
+            make_rec("a2", cls="agy-sessions", state="restorable", size=10),
+            make_rec("s1", cls="session-records", state="restorable", size=20),
+            make_rec("s2", cls="session-records", state="restorable", size=20),
+        ])
+        out3 = self.run_runner()
+        self.assertEqual(out3["classes"]["agy-sessions"]["pruned"], 2)
+        self.assertEqual(out3["classes"]["session-records"]["pruned"], 1)
 
 
 if __name__ == "__main__":

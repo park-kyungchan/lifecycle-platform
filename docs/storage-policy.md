@@ -5,8 +5,8 @@ This page is the written storage policy of the platform's host: for each kind of
 ## Disk: what stays, moves, goes
 
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
-2. Is it live (database, open file, worktree, session under 7 days except Gemini conversations 1 day after they ended (`agy-sessions`, R63), open unit, held path)? It stays.
-3. Everything else that is closed and over 7 days old (or 1 day after they ended for Gemini conversations, `agy-sessions`, R63) may move to Drive.
+2. Is it live (database, open file, worktree, Claude session under 3 days (`session-records`, R5/R63) or living process, Gemini conversation 1 day after it ended (`agy-sessions`, R63), open unit, held path)? It stays.
+3. Everything else that is closed and over 7 days old (or 3 days after they ended for Claude sessions, `session-records`, R5/R63; 1 day for Gemini conversations, `agy-sessions`, R63) may move to Drive.
 4. Move only through a class of `ap-archive`. No class: it stays; propose one.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
 6. `edu-*` and `phone-*` stay until the owner names them.
@@ -71,7 +71,7 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 ## Retention
 
 - **VPS `/` free-space floor:** target `>= 23 GiB` free on `/`, hard floor `>= 10 GiB` free. `ap-disk-series.service` runs `scripts/ap-disk-archive-hook` to perform non-destructive ciphertext offload (`upload --verify`, `plan`, `upload`) to `gdrive-lifecycle:` whenever `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB` (never `prune`; skips any class with an `uploaded`, `verified`, or `restorable` record).
-- Session records: archived after 7 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
+- Session records (Claude sessions): archived 3 days after they ended (living sessions stay regardless of age); local files are pruned afterwards either under an active `enforce` `v3_host_restore` standing policy (`specs/ap/archive.md` R64) or on the owner's word for that archive, one word an archive.
 - Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 7 days, then pruned on the owner's word.
 - Rebuildable build output (`target`, `node_modules`, `.venv`): nowhere; rebuilt by a build; whoever ended the work removes the worktree (`plan-rebuildable` and `prune-rebuildable` were retired, `specs/ap/archive.md` R41).
 - `[draft]` Store backups (`ont/v2/backup/`): target keeping newest 3 local hourly snapshots plus `work-install.sqlite` after Drive verification; remote keeps 24 hourly and 30 daily.

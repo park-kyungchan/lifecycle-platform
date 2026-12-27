@@ -337,12 +337,12 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 1)
-        self.assertEqual(plan["kept_held"], 2)
+        self.assertEqual(plan["kept_judged"], 2)
         rc, out, err = self._cli("upload", "session-records")
         self.assertEqual(rc, 0, err)
         rec = json.loads(out)
         self.assertEqual(rec["sessions"], 1)
-        self.assertEqual(rec["kept_held"], 2)
+        self.assertEqual(rec["kept_judged"], 2)
 
     # spec: specs/ap/archive.md#R60
     def test_rule3_session_cwd_and_agy_db_uri_and_unreadable_fallback(self):
@@ -362,13 +362,13 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 1)
-        self.assertEqual(plan["kept_held"], 2)
+        self.assertEqual(plan["kept_judged"], 2)
         # Point 3 cost guard: empty list never calls _session_cwds_held.
         _set_held(self.state, {"schema_version": 1, "held": []})
         with mock.patch.dict(os.environ, self._env(), clear=True), \
              mock.patch.object(ap, "_session_cwds_held", side_effect=AssertionError("must not read")):
             p = ap.do_plan("session-records", NOW)
-        self.assertEqual(p["sessions"], 3)
+        self.assertEqual((p["sessions"], p["kept_judged"]), (2, 1))
         self.assertNotIn("kept_held", p)
         # agy-sessions: DB address below held_dir is held; neighbour is sent.
         cli = os.path.join(self.agy, "acct1", ".gemini", "antigravity-cli")
@@ -698,7 +698,7 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 1)
-        self.assertEqual(plan["kept_held"], 5)
+        self.assertEqual(plan["kept_judged"], 5)
 
     # spec: specs/ap/archive.md#R60
     def test_unreadable_jsonl_held_at_upload_and_kept_at_prune(self):
@@ -728,9 +728,8 @@ class HeldPathsTest(unittest.TestCase):
             held = ap.load_held_paths(ap.State())
             self.assertTrue(ap.unit_held("session-records", ap.rel(os.path.join(proj, "unr")),
                                          [{"path": ap.rel(j_unr)}], held))
-            with self.assertRaises(ap.Stop) as ctx:
-                ap.do_upload("session-records", NOW)
-            self.assertEqual((ctx.exception.exit_code, ctx.exception.code), (2, "mount_root_unverified"))
+            rec0 = ap.do_upload("session-records", NOW)
+            self.assertEqual((rec0["sessions"], rec0["kept_judged"]), (1, 1))
 
         def deny_unr_in_held(path, flags, *args, **kwargs):
             if path == "unr.jsonl" and any(f.function == "_open_regular_nofollow" for f in inspect.stack()[1:5]):
@@ -743,9 +742,9 @@ class HeldPathsTest(unittest.TestCase):
         extra1 = dict(extra, AP_ARCHIVE_STATE=st1)
         with mock.patch.dict(os.environ, self._env(extra1), clear=True), \
              mock.patch("os.open", side_effect=deny_unr_in_held):
-            rec = ap.do_upload("session-records", NOW)
+            rec = ap.do_upload("session-records", NOW + datetime.timedelta(seconds=60))
         self.assertEqual(rec["sessions"], 1)
-        self.assertEqual(rec["kept_held"], 1)
+        self.assertEqual(rec["kept_judged"], 1)
 
         # Upload both with an empty held list, mark restorable, then set held list and fail os.open on unr.jsonl at prune.
         st2 = os.path.join(self.tmp, "state-unr-prune")
@@ -908,11 +907,11 @@ class HeldPathsTest(unittest.TestCase):
                 "agy-sessions", ap.rel(os.path.join(cli, uuid_pb)), left_rows, held,
                 db_rel=left_rows[0]["path"], allow_absent=True))
 
-        # Non-empty held list: cut cwd, no cwd (only escaped), and real-path slug are all held; esc-ok is sent.
+        # Non-empty held list: cut cwd, no cwd (only escaped), and real-path slug are all kept; esc-ok is sent.
         rc, out, err = self._cli("plan", "session-records")
         self.assertEqual(rc, 0, err)
         sess_held = json.loads(out)
-        self.assertEqual((sess_held["sessions"], sess_held["kept_held"]), (1, 3), sess_held)
+        self.assertEqual((sess_held["sessions"], sess_held["kept_judged"]), (1, 3), sess_held)
 
         # Non-empty held list with lone surrogate -> held_paths_unreadable (exit 2), no traceback.
         raw_surrogate = b'{"schema_version":1,"held":["/tmp/\\ud800x"]}'
@@ -921,7 +920,7 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'))
         self.assertNotIn("Traceback", err)
 
-        # Empty list: agy-sessions still runs _agy_session_held via verdict (R63); session-records sends all.
+        # Empty list: both agy-sessions and session-records still run verdict (R63).
         _set_held(self.state, {"schema_version": 1, "held": []})
         rc, out, err = self._cli("plan", "agy-sessions")
         self.assertEqual(rc, 0, err)
@@ -932,7 +931,7 @@ class HeldPathsTest(unittest.TestCase):
         rc, out, err = self._cli("plan", "session-records")
         self.assertEqual(rc, 0, err)
         sess_empty = json.loads(out)
-        self.assertEqual(sess_empty["sessions"], 4, sess_empty)
+        self.assertEqual((sess_empty["sessions"], sess_empty["kept_judged"]), (2, 2), sess_empty)
         self.assertNotIn("kept_held", sess_empty)
 
         # Confirm _held_raw_needles and held_raw_needles were removed.

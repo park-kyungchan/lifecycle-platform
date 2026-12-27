@@ -6,7 +6,7 @@ DEFAULT_STATE, DEFAULT_CONFIG = "/var/lib/agent-platform/archive", "/etc/agent-p
 DEFAULT_AP_ARCHIVE = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive"
 SERVICE_UNIT, DUMP_CLASS = "ap-disk-auto-prune.service", "pg-dumps-old"
 HOST_OID = {"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "local"}
-CLASSES = ("agy-sessions",)
+CLASSES = ("agy-sessions", "session-records")
 GATE_CODES = ("grace_not_elapsed", "bytes_day_exceeded", "bytes_cycle_exceeded", "files_cycle_exceeded", "active_hold_blocks_prune")
 # Codes that can only be the host's, the store's or the configuration's. A lost or broken object gives remote_failed or
 # stream_failed too, so those count for the archive; Drive away ends the class by the streak.
@@ -234,7 +234,8 @@ def main(argv):
         policy = read_active_v3_policy(args.ont, env, current_epoch())
         pol_obj = {k: policy[k] for k in ("key", "mode", "expires_at")} if policy else None
         summary["policy"] = pol_obj
-        first_enforced = bool(policy and policy["mode"] == "enforce" and not any(r.get("prune_policy_id") == policy["key"] for r in load_log(dir_fd).values()))
+        log_recs = load_log(dir_fd).values() if policy and policy["mode"] == "enforce" else ()
+        first_enforced = False
         failed, arch_failed, failed_ids, ok_ids, stop_all, attempted, streak = [], [], set(), set(), None, set(), 0
         invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
         new_stats = lambda: {"verified": 0, "proved": 0, "uploaded": 0, "begun": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "gate": {}, "failed_archives": 0, "failed_archives_more": 0, "skipped_busy": False, "error": None}
@@ -309,6 +310,7 @@ def main(argv):
 
         for cls in CLASSES:
             if stop_all or (r := stopped()): stop_all = stop_all or r; break
+            first_enforced = bool(policy and policy["mode"] == "enforce" and not any(r.get("class") == cls and r.get("prune_policy_id") == policy["key"] for r in log_recs))
             st = summary["classes"][cls] = new_stats()
             for want, verb, cnt in (("uploaded", ["upload", "--verify"], "verified"), ("verified", ["prove"], "proved")):
                 if not st["error"] and not st["skipped_busy"]:
@@ -340,7 +342,9 @@ def main(argv):
                         streak = 0; st[cnt] += 1; state = (res or {}).get("state") or nxt
                 if not st["error"] and not st["skipped_busy"] and state == "restorable":
                     handle_restorable(load_log(dir_fd).get(rid) or dict(up, id=rid, state="restorable"), cls, st)
-            if st["error"]: failed.append((cls, st["error"]))
+            if st["error"]:
+                failed.append((cls, st["error"]))
+                if st["error"] in CLASS_STOP_CODES or streak >= MAX_CONSECUTIVE_ARCHIVE_FAILURES: break
 
         if stop_all is None and not (stop_all := stopped()):
             recs = load_log(dir_fd)

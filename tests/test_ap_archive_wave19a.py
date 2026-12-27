@@ -65,12 +65,16 @@ class Wave19AArchiveTests(unittest.TestCase):
         roots = self.tmp / "roots"
         proj = roots / "projects" / "p1"
         proj.mkdir(parents=True)
+        neutral = self.tmp / "neutral-cwd"
+        neutral.mkdir()
+        proc_dir = self.tmp / "proc"
+        proc_dir.mkdir()
         hl_s = proj / "hl-session.jsonl"
         hl_other = self.tmp / "hl-target.jsonl"
-        hl_s.write_text('{"id":"hl"}\n')
+        hl_s.write_text(json.dumps({"id": "hl", "cwd": str(neutral)}) + "\n")
         os.link(hl_s, hl_other)
         clean_s = proj / "clean-session.jsonl"
-        clean_s.write_text('{"id":"clean"}\n')
+        clean_s.write_text(json.dumps({"id": "clean", "cwd": str(neutral)}) + "\n")
         old_t = self._old_time(10)
         os.utime(hl_s, (old_t, old_t))
         os.utime(clean_s, (old_t, old_t))
@@ -88,6 +92,7 @@ class Wave19AArchiveTests(unittest.TestCase):
         env = {
             "AP_ARCHIVE_ROOTS": str(roots),
             "AP_ARCHIVE_STATE": str(state_dir),
+            "AP_ARCHIVE_PROC": str(proc_dir),
             "AP_BACKUP_CONFIG": str(cfg),
             "AP_ARCHIVE_RECORD": "0",
         }
@@ -95,7 +100,7 @@ class Wave19AArchiveTests(unittest.TestCase):
             now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
             plan = self.mod.do_plan("session-records", now)
             self.assertEqual(plan["sessions"], 1)
-            self.assertEqual(plan["excluded_unsafe_hardlink"], 1)
+            self.assertEqual(plan["kept_judged"], 1)
 
             # Test upload excludes only hardlinked session and succeeds for clean session
             def fake_stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, open_fds=None, allow_unlinked=True):
@@ -122,7 +127,7 @@ class Wave19AArchiveTests(unittest.TestCase):
                 rec = self.mod.do_upload("session-records", now)
         self.assertEqual(rec["state"], "verified")
         self.assertEqual(rec["sessions"], 1)
-        self.assertEqual(rec["excluded_unsafe_hardlink"], 1)
+        self.assertEqual(rec["kept_judged"], 1)
         self.assertEqual(rec["ciphertext_sha256"], "a" * 64)
         # On work@59, RECORD_OFFLOAD_PARAMS forwards Wave 19A tee metadata to record_offload_archive
         params = self.mod.archive_params_from_rec(rec)

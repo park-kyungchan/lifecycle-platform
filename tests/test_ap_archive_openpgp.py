@@ -129,9 +129,13 @@ class ProveTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.roots = self.tmp / "roots"
+        self.neutral = self.tmp / "neutral-cwd"
+        self.neutral.mkdir()
+        self.proc = self.tmp / "proc"
+        self.proc.mkdir()
         sess = self.roots / "projects" / "p1" / "s1.jsonl"
         sess.parent.mkdir(parents=True)
-        sess.write_text('{"turn":1,"msg":"hello"}\n', encoding="utf-8")
+        sess.write_text(json.dumps({"turn": 1, "msg": "hello", "cwd": str(self.neutral)}) + "\n", encoding="utf-8")
         old = 1793491200  # 2026-11-01T00:00:00Z
         os.utime(sess, (old, old))
         self._install_fake_rclone()
@@ -236,6 +240,7 @@ cat -- "${{GCLOUD_KEY_PATH:-{self.secret_key}}}"
                 "AP_BACKUP_CONFIG": str(self.cfg),
                 "AP_ARCHIVE_STATE": str(self.state),
                 "AP_ARCHIVE_ROOTS": str(self.roots),
+                "AP_ARCHIVE_PROC": str(self.proc),
                 "AP_ARCHIVE_NOW": "2026-12-11T14:00:00Z",
                 "AP_ARCHIVE_RECORD": "0",
                 "AP_DRILL_SHM_BASE": str(self.shm),

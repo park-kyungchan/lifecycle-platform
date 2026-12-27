@@ -231,8 +231,12 @@ class ApArchiveWave12Tests(unittest.TestCase):
 
         root = workdir / "claude" / "projects" / "p1"
         root.mkdir(parents=True)
+        neutral = workdir / "neutral-cwd"
+        neutral.mkdir()
+        proc_dir = workdir / "proc"
+        proc_dir.mkdir()
         sf = root / "s1.jsonl"
-        sf.write_text('{"ok":1}\n')
+        sf.write_text(json.dumps({"ok": 1, "cwd": str(neutral)}) + "\n")
         old_ts = 1_700_000_000
         os.utime(sf, (old_ts, old_ts))
 
@@ -240,6 +244,7 @@ class ApArchiveWave12Tests(unittest.TestCase):
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
         env["AP_ARCHIVE_STATE"] = str(state_dir)
         env["AP_ARCHIVE_ROOTS"] = str(workdir / "claude")
+        env["AP_ARCHIVE_PROC"] = str(proc_dir)
         env["AP_ARCHIVE_RECORD"] = "0"
 
         fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)

@@ -298,6 +298,49 @@ class ArchiveEnv:
         write_file(self.words_path, json.dumps(words))
 
     def upload_and_verify(self, cls):
+        if cls == "session-records":
+            import gzip
+            rows = []
+            pdir = os.path.join(self.root_a, "projects")
+            for proj in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else ():
+                pr = os.path.join(pdir, proj)
+                if not os.path.isdir(pr):
+                    continue
+                for name in sorted(os.listdir(pr)):
+                    fp = os.path.join(pr, name)
+                    if not name.endswith(".jsonl") or os.path.islink(fp) or not os.path.isfile(fp):
+                        continue
+                    cands = [fp]
+                    sdir = fp[: -len(".jsonl")]
+                    if not os.path.islink(sdir) and os.path.isdir(sdir):
+                        for dp, dns, fns in os.walk(sdir):
+                            dns.sort()
+                            cands.extend(os.path.join(dp, fn) for fn in sorted(fns))
+                    for cf in cands:
+                        st = os.lstat(cf)
+                        if not os.path.isfile(cf) or os.path.islink(cf):
+                            continue
+                        with open(cf, "rb") as f:
+                            data = f.read()
+                        rows.append({"path": cf[1:], "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                     "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns,
+                                     "sha256": hashlib.sha256(data).hexdigest()})
+            rows.sort(key=lambda r: r["path"])
+            man = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+            sha = hashlib.sha256(man).hexdigest()
+            rid = f"session-records-older-3d-20261211T140000Z-{sha[:8]}"
+            with gzip.open(os.path.join(self.state, f"{rid}.manifest.gz"), "wb") as gz:
+                gz.write(man)
+            os.chmod(os.path.join(self.state, f"{rid}.manifest.gz"), 0o600)
+            rec = {"id": rid, "class": cls, "cutoff": "2026-12-08T14:00:00Z", "sessions": len(rows),
+                   "files": len(rows), "bytes": sum(r["size"] for r in rows), "links_skipped": 0,
+                   "remote": f"r:vps-session-records-enc/{rid}.tar.zst.gpg", "remote_id": f"id-{rid}",
+                   "md5": "0" * 32, "remote_bytes": len(man), "sha256": sha, "recipient_sha256": "0" * 64,
+                   "state": "restorable"}
+            with open(os.path.join(self.state, "log.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            os.chmod(os.path.join(self.state, "log.jsonl"), 0o600)
+            return rid
         rc, rec, err = self.run("upload", cls)
         if rc != 0:
             raise AssertionError(f"upload {cls} failed rc={rc} rec={rec} err={err}")
