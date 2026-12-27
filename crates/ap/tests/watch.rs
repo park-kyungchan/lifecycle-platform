@@ -13732,3 +13732,75 @@ fn r61_open_finding_stays_open_when_ci_fails_while_others_open_and_close() {
         assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
     }
 }
+
+fn ci_seed_over(repo: &str) -> (F, Value) {
+    let mut f = F::quiet();
+    ci_set_repo_policy(&mut f, &[repo]);
+    let (now, t0) = (f.now(), f.now() - 18_000);
+    let runs = (0..60)
+        .map(|i| {
+            ci_run_row(
+                i + 1,
+                t0 + i * 60,
+                &[("ci/a", if i < 40 { 200 } else { 260 })],
+            )
+        })
+        .collect();
+    let lv = ci_levels_with_runs(repo, now, runs);
+    ci_write_levels(&f, &lv);
+    (f, lv)
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_lost_file_skips_dismissed_generations_and_keeps_base() {
+    let repo = "example-owner/app";
+    let fk = |g| k("ci", &format!("ci level {repo} #{g}"));
+    let rec = |g, st, now| json!({"detector": "watch:ci", "kind": "incident", "severity": "act", "state": st, "summary": format!("ci level {repo} #{g}: ci/a 200 s to 260 s (+30 %)"), "evidence": "old", "last_seen_at": utc(now - 86400)});
+    let lvl = |f: &F| ci_read_levels(f)["repositories"][repo]["levels"]["ci/a"]["base"].clone();
+    let (mut f, _) = ci_seed_over(repo);
+    for g in [1, 2] {
+        f.plant(&fk(g), rec(g, "dismissed", f.now()));
+    }
+    assert_eq!(f.pass()["opened"], json!([fk(3)]));
+    assert_eq!(lvl(&f), 200);
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.finding(&fk(3))["state"], "open");
+    assert_eq!(lvl(&f), 200);
+    f.findings.get_mut(&fk(3)).unwrap()["state"] = json!("dismissed");
+    assert_eq!(f.pass()["detectors"]["ci"]["state"], "ok");
+    assert_eq!(lvl(&f), 260);
+    let (mut fc, _) = ci_seed_over(repo);
+    fc.plant(&fk(1), rec(1, "closed", fc.now()));
+    assert_eq!(fc.pass()["reopened"], json!([fk(1)]));
+    assert_eq!(fc.finding(&fk(1))["state"], "open");
+    let (mut fl, lv) = ci_seed_over(repo);
+    (1..=101).for_each(|g| fl.plant(&fk(g), rec(g, "dismissed", fl.now())));
+    let before = format!("{lv}\n");
+    std::fs::write(fl.dir.join("ci-levels.json"), &before).unwrap();
+    assert_eq!(fl.pass()["detectors"]["ci"]["state"], "unreadable");
+    assert_eq!(
+        std::fs::read_to_string(fl.dir.join("ci-levels.json")).unwrap(),
+        before
+    );
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_missing_policy_or_repositories_keeps_open_finding() {
+    let repo = "example-owner/app";
+    for has_policy in [false, true] {
+        let (mut f, _) = ci_seed_over(repo);
+        let fk = k("ci", &format!("ci level {repo} #1"));
+        assert_eq!(f.pass()["opened"], json!([fk.clone()]));
+        if has_policy {
+            set_policy(&mut f, json!({}));
+        } else {
+            f.policy = None;
+        }
+        for _ in 0..2 {
+            assert_eq!(f.pass()["closed"], json!([]));
+            assert_eq!(f.finding(&fk)["state"], "open");
+        }
+    }
+}

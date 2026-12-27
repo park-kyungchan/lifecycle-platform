@@ -37,6 +37,8 @@ const READ_BUDGET: Duration = Duration::from_secs(45);
 const RUNS_JQ: &str = "[.workflow_runs[] | {id, run_attempt, created_at, name}]";
 /// Required jq filter for one run's jobs list.
 const JOBS_JQ: &str = "[.jobs[] | {name, conclusion, started_at, completed_at}]";
+/// Maximum dismissed generations skipped before a generation's first signal in one pass.
+const MAX_GEN_STEPS: usize = 100;
 /// Fixed guidance sentence included in every finding's evidence (R61).
 const ACCEPT_GUIDANCE: &str = "to accept the new level dismiss this finding with the reason; to undo it, change the job: the finding closes by itself";
 
@@ -419,6 +421,18 @@ fn compare_over_desc(a: &OverJob<'_>, b: &OverJob<'_>) -> std::cmp::Ordering {
         .then_with(|| a.name.cmp(b.name))
 }
 
+fn finding_dismissed(s: &mut impl System, repo: &str, generation: u64) -> Result<bool, String> {
+    let sig = format!("ci level {repo} #{generation}");
+    let fkey = key("ci", &sig);
+    let found = store::get(s, None, "finding", &fkey)
+        .map_err(|f| format!("ont get finding {fkey} failed: {}", store::code(&f)))?;
+    Ok(found
+        .as_ref()
+        .and_then(|f| f.get("state"))
+        .and_then(Value::as_str)
+        == Some("dismissed"))
+}
+
 fn judge_repo(
     s: &mut impl System,
     repo: &str,
@@ -431,39 +445,26 @@ fn judge_repo(
 
     let series = collect_series(&runs_ordered);
 
-    // 1. Acceptance: before dropping levels or judging, read the finding while `asked` is true or
-    // any job is over (keeps compatibility with files written without `asked`).
-    let has_over = state.levels.values().any(|l| l.over);
-    if state.asked || has_over {
-        let sig = format!("ci level {repo} #{}", state.generation);
-        let fkey = key("ci", &sig);
-        let found = store::get(s, None, "finding", &fkey)
-            .map_err(|f| format!("ont get finding {fkey} failed: {}", store::code(&f)))?;
-        if found
-            .as_ref()
-            .and_then(|f| f.get("state"))
-            .and_then(Value::as_str)
-            == Some("dismissed")
-        {
-            for (job, level) in &mut state.levels {
-                if level.over
-                    && let Some(ser) = series.get(job)
-                {
-                    let len = ser.values.len();
-                    let new_base = if len >= 20 {
-                        median_lower(&ser.values[len - 20..])
-                    } else {
-                        median_lower(&ser.values)
-                    };
-                    level.base = new_base;
-                    level.since = ser.newest_at.to_owned();
-                    level.over = false;
-                }
+    // 1. Acceptance: a dismissal accepts only when `asked` was already true.
+    if state.asked && finding_dismissed(s, repo, state.generation)? {
+        for (job, level) in &mut state.levels {
+            if level.over
+                && let Some(ser) = series.get(job)
+            {
+                let len = ser.values.len();
+                let new_base = if len >= 20 {
+                    median_lower(&ser.values[len - 20..])
+                } else {
+                    median_lower(&ser.values)
+                };
+                level.base = new_base;
+                level.since = ser.newest_at.to_owned();
+                level.over = false;
             }
-            state.generation = state.generation.saturating_add(1);
-            state.asked = false;
-            changed = true;
         }
+        state.generation = state.generation.saturating_add(1);
+        state.asked = false;
+        changed = true;
     }
 
     // 2. A job that none of the newest 40 rows holds loses its level.
@@ -570,6 +571,14 @@ fn judge_repo(
     }
 
     if !state.asked {
+        let mut steps = 0;
+        while finding_dismissed(s, repo, state.generation)? {
+            if steps >= MAX_GEN_STEPS {
+                return Err("generation_skip_limit".to_owned());
+            }
+            state.generation = state.generation.saturating_add(1);
+            steps += 1;
+        }
         state.asked = true;
         changed = true;
     }
