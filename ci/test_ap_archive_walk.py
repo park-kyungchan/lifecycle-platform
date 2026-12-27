@@ -342,6 +342,20 @@ def _gen_runner_scenario(rng):
     }
 
 
+def _check_healthy_begun_left(final_log, begun_at_end, perm_bad):
+    """W1.4: a healthy begun archive may remain only if it is restorable and a failing begun one is pruned."""
+    failing = sorted(begun_at_end & perm_bad)
+    if not failing:
+        return None
+    has_pruned_bad = any(final_log[f_rid].get("state") == "pruned" for f_rid in failing)
+    for h_rid in sorted(begun_at_end - perm_bad):
+        h_state = final_log[h_rid].get("state")
+        if not (has_pruned_bad and h_state == "restorable"):
+            bad_desc = ", ".join(f"{f_rid} (state={final_log[f_rid].get('state')})" for f_rid in failing)
+            return ("W1.4", f"starvation: healthy begun archive {h_rid} (state={h_state}) left behind {bad_desc}")
+    return None
+
+
 def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
     """Execute Walk 1 scenario with given events. Returns (rule, detail) or None."""
     met_begun_non02 = False
@@ -965,15 +979,11 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                         st = rec.get("state")
                         if st in ("uploaded", "verified"):
                             return ("W1.4", f"starvation: {rid} still in state={st} while begun archive failed")
-                    # With two or more failing always, a healthy begun one may remain.
-                    # With one failing always (F), a healthy begun one (H) may remain only if F is pruned and H is restorable.
-                    if len(begun_at_end & perm_bad) == 1:
-                        f_rid = next(iter(begun_at_end & perm_bad))
-                        f_state = final_log[f_rid].get("state")
-                        for h_rid in sorted(begun_at_end - perm_bad):
-                            h_state = final_log[h_rid].get("state")
-                            if not (f_state == "pruned" and h_state == "restorable"):
-                                return ("W1.4", f"starvation: healthy begun archive {h_rid} (state={h_state}) left behind {f_rid} (state={f_state})")
+                    # A healthy begun archive (H) may remain only if H is restorable and at least one begun archive
+                    # failing always is pruned; with none failing always, the checks around this block apply as before.
+                    err = _check_healthy_begun_left(final_log, begun_at_end, perm_bad)
+                    if err is not None:
+                        return err
                     # Phase B: the cause is mended by a person; remove permanent failures of begun archives and settle again
                     met_phase_b = True
                     max_rounds = len(final_log)
@@ -2268,6 +2278,21 @@ class ApArchiveWalkTest(unittest.TestCase):
         self.assertEqual(caught.code, "delete_failed")
         self.assertEqual(unlinked, [])
         self.assertEqual(after_rec.get("prune_begun"), "pol-prev")
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_walk1_w14_healthy_begun_left_with_multiple_failing(self):
+        log = {"f1": {"state": "pruned"}, "f2": {"state": "pruned"}, "h": {"state": "pruned"}}
+        res = _check_healthy_begun_left(log, {"f1", "f2", "h"}, {"f1", "f2"})
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], "W1.4")
+        for needle in ("h (state=pruned)", "f1 (state=pruned)", "f2 (state=pruned)"):
+            self.assertIn(needle, res[1])
+        log_ok = {"f1": {"state": "pruned"}, "f2": {"state": "restorable"}, "h": {"state": "restorable"}}
+        self.assertIsNone(_check_healthy_begun_left(log_ok, {"f1", "f2", "h"}, {"f1", "f2"}))
+        log_bad = {"f1": {"state": "restorable"}, "f2": {"state": "restorable"}, "h": {"state": "restorable"}}
+        self.assertEqual(_check_healthy_begun_left(log_bad, {"f1", "f2", "h"}, {"f1", "f2"})[0], "W1.4")
+        self.assertIsNone(_check_healthy_begun_left(log, {"h"}, set()))
 
 
 if __name__ == "__main__":

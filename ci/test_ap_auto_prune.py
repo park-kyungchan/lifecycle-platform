@@ -497,7 +497,8 @@ class ApAutoPruneTest(unittest.TestCase):
                    AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS="0")
         proc = subprocess.Popen(
             [sys.executable, "-I", "-B", str(RUNNER), "--state", str(self.state), "--config", str(self.cfg_path),
-             "--ap-archive", str(self.fake_arch), "--ont", str(self.fake_ont), "--free-bytes", "10000000000", "--term-grace", "2"],
+             "--ap-archive", str(self.fake_arch), "--ont", str(self.fake_ont), "--free-bytes", "10000000000",
+             "--load-wait", "0.2", "--load-poll", "0.05", "--term-grace", "2"],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         calls_file = self.state / "archive_calls.jsonl"
@@ -1321,6 +1322,27 @@ class ApAutoPruneTest(unittest.TestCase):
                 members = self.passes()[-1]["parameters"]["members"]
                 self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": want_code, "detail": ""}, members)
                 self.assertFalse(any(m["member"] == "class:agy-sessions" for m in members))
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_two_failing_pruned_and_one_healthy_pruned_closes_healthy_and_keeps_failed_ids(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("f1", state="pruned", size=100, prune_policy_id="pol-v3-1"),
+                       make_rec("f2", state="pruned", size=100, prune_policy_id="pol-v3-1"),
+                       make_rec("h", state="pruned", size=100, prune_policy_id="pol-v3-1")])
+        self.set_archive_cfg({"fail_prune": ["f1", "f2"], "close_pruned": ["h"]})
+        results = []
+        for _ in range(3):
+            (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+            (self.state / "ont_calls.jsonl").unlink(missing_ok=True)
+            out = self.run_runner()
+            results.append((out, [c[1] for c in self.archive_calls() if c[0] == "prune"]))
+        (out1, p1), (out2, p2), (out3, p3) = results
+        self.assertEqual((p1, out1["failed_ids"]), (["f1"], ["f1"]))
+        self.assertEqual((p2, out2["failed_ids"]), (["f2"], ["f1", "f2"]))
+        self.assertEqual((p3, out3["failed_ids"]), (["h", "f1"], ["f1", "f2"]))
+        log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
+        self.assertEqual((log_by_id["f1"]["state"], log_by_id["f2"]["state"], log_by_id["h"]["state"]), ("pruned", "pruned", "closed"))
 
 
 if __name__ == "__main__":
