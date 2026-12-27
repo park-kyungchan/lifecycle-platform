@@ -820,4 +820,34 @@ git checkout -q "$c_nosums"
   && ok "rollback removes added STANDING-RULES.md" \
   || bad "STANDING-RULES.md rollback rc=$rc_srrb out=$(cat "$t/out") err=$(cat "$t/err")"
 
+# Long tar listing (>256 KB) must not lose a match to SIGPIPE/pipefail when grep -q exits early:
+# (a) foreign paths as the FIRST members (>256 KB), with SIGPIPE ignored (as on GitHub);
+# (b) .backup-requires-owned-before as the FIRST member with no .owned-before sidecar.
+big=$t/big-stage; mkdir -p "$big/skills/x"
+: > "$big/.backup-requires-owned-before"
+python3 -I -B - "$big/skills/x" <<'PY'
+import os, sys
+base = sys.argv[1]
+prefix = "a" * 190
+for i in range(1500):
+    open(os.path.join(base, f"{prefix}_{i:04d}"), "wb").close()
+PY
+tar -C "$big" -cf "$t/long-owned.tar" .backup-requires-owned-before skills/x
+(cd "$t" && sha256sum long-owned.tar > long-owned.tar.sha256)
+printf 'skills/x\n' > "$t/long-owned.tar.paths"
+AP_CONTENT_DST=$absent inst rollback-check "$t/long-owned.tar"
+rc_lo=$?; err_lo=$(cat "$t/err")
+{ [ "$rc_lo" -eq 2 ] && grep -q '^refuse: owned-before backup or \.owned-before\.sha256 missing$' "$t/err"; } \
+  && ok "long tar listing with .backup-requires-owned-before first member refused when .owned-before missing" \
+  || bad "long tar owned-before first member rc=$rc_lo err=$(printf '%s' "$err_lo" | tr '\n' ' ')"
+mv "$big/skills/x" "$big/foreign"
+tar -C "$big" -cf "$t/long-foreign.tar" foreign
+(cd "$t" && sha256sum long-foreign.tar > long-foreign.tar.sha256)
+printf 'skills/x\n' > "$t/long-foreign.tar.paths"
+(trap '' PIPE; AP_CONTENT_DST=$absent inst rollback-check "$t/long-foreign.tar")
+rc_lf=$?; err_lf=$(cat "$t/err")
+{ [ "$rc_lf" -eq 2 ] && grep -q '^refuse: the tarball lists a path that is not the installer'\''s$' "$t/err"; } \
+  && ok "long tar listing with foreign first member refused with SIGPIPE ignored" \
+  || bad "long tar foreign first member rc=$rc_lf err=$(printf '%s' "$err_lf" | tr '\n' ' ')"
+
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

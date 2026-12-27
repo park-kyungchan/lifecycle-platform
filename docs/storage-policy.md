@@ -5,8 +5,8 @@ This page is the written storage policy of the platform's host: for each kind of
 ## Disk: what stays, moves, goes
 
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
-2. Is it live (database, open file, worktree, session under 7 days, open unit, held path)? It stays.
-3. Everything else that is closed and over 7 days old may move to Drive.
+2. Is it live (database, open file, worktree, session under 7 days except Gemini conversations 1 day after they ended (`agy-sessions`, R63), open unit, held path)? It stays.
+3. Everything else that is closed and over 7 days old (or 1 day after they ended for Gemini conversations, `agy-sessions`, R63) may move to Drive.
 4. Move only through a class of `ap-archive`. No class: it stays; propose one.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
 6. `edu-*` and `phone-*` stay until the owner names them.

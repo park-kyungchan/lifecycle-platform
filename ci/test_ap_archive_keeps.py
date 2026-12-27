@@ -18,7 +18,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(REPO, "scripts", "ap-archive")
 NOW_ISO = "2026-12-11T14:00:00Z"
 OLD_TS = int(datetime.datetime(2026, 11, 1, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
-PROTECTED_WORDS = ("edu", "phone", "acad", "academy", "education")
+PROTECTED_WORDS = ("edu", "phone", "acad", "academy", "education", "studio", "music")
 PRUNE_56_KEYS = frozenset({
     "archive", "owner_word", "deleted", "bytes_freed", "kept_changed", "kept_open",
     "kept_with_session", "already_absent", "unresolved_hold_count", "client", "agent",
