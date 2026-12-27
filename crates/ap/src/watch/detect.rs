@@ -58,7 +58,7 @@ pub const TIMERS: [(&str, u64); 21] = [
     ("ap-live-copy", 86_400),
     ("ap-record-triage", 3_600),
     ("ap-pupil-terms", 86_400),
-    ("ap-observatory-record", 300),
+    ("ap-observatory-record", 3_600),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];

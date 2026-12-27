@@ -1,4 +1,4 @@
-"""Tests of scripts/ap-observatory-record against specs/ap/observatory.md (R1-R21, R23-R24).
+"""Tests of scripts/ap-observatory-record against specs/ap/observatory.md (R1-R21, R23-R28).
 
 Uses only Python's standard library, synthetic data, fake child binaries (ont, herdr, systemctl,
 git) first on PATH, and AP_OBSERVATORY_ROOT to isolate every host path. Never sleeps, calls the
@@ -4249,6 +4249,417 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
                 self.assertEqual(sl["ok"], exp_ok)
                 self.assertEqual(sl["read_at"], READ_AT if exp_ok else None)
                 self.assertEqual(sorted(r["id"] for r in inp["log"]), sorted(["am-1", hashlib.sha256(b"rq-1").hexdigest()[:32]]))
+
+
+class TestExplanationsAndRoad(ObservatoryTestBase):
+    def _write_explain_file(self, rel: str, content: bytes, mtime: str = "2026-12-25T12:00:00Z") -> tuple[Path, str]:
+        p = self.fs_root / rel.lstrip("/")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+        self._set_mtime(p, mtime)
+        return p, hashlib.sha256(content).hexdigest()
+
+    def _write_sources_json(self, path: Path, items: list[dict], *, units: list[str] | None = None, workflows: list[str] | None = None, checked_at: str = READ_AT) -> Path:
+        payload = {
+            "v": "observatory-sources/v1",
+            "checked_at": checked_at,
+            "items": items,
+            "known": {
+                "units": units if units is not None else [],
+                "workflows": workflows if workflows is not None else [],
+            },
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    # spec: specs/ap/observatory.md#R1
+    # spec: specs/ap/observatory.md#R25
+    # spec: specs/ap/observatory.md#R27
+    # spec: specs/ap/observatory.md#R28
+    def test_explanations_states_and_order_when_files_differ(self) -> None:
+        _, sha_same = self._write_explain_file(
+            "root/.agents/doc-same.md", b"alpha line\nbeta line\n", "2026-12-25T08:00:00Z"
+        )
+        _, _sha_kept = self._write_explain_file(
+            "root/workspace/platforms/lifecycle-platform/doc-kept.md", b"keep me\nextra edit\n", "2026-12-25T09:00:00Z"
+        )
+        _, sha_kept_newer = self._write_explain_file(
+            "root/.agents/doc-kept-newer.md", b"keep me too\nupdated\n", "2026-12-25T15:00:00Z"
+        )
+        _, _sha_changed = self._write_explain_file(
+            "root/.agents/doc-changed.md", b"new words only\n", "2026-12-25T10:00:00Z"
+        )
+        _, sha_changed_newer = self._write_explain_file(
+            "root/.agents/doc-changed-newer.md", b"other text\n", "2026-12-25T16:00:00Z"
+        )
+        big = self.fs_root / "root/.agents/too-big.md"
+        big.parent.mkdir(parents=True, exist_ok=True)
+        big.write_bytes(b"a" * 2_000_001)
+        sha_big = hashlib.sha256(b"a" * 10).hexdigest()
+        (self.fs_root / "root/.agents/a-dir").mkdir(parents=True, exist_ok=True)
+        _, sha_out = self._write_explain_file("etc/outside.md", b"outside\n", "2026-12-25T11:00:00Z")
+        wrong_sha = "f" * 64
+        items = [
+            {"id": "z-same", "files": [{"path": "/root/.agents/doc-same.md", "sha256": sha_same.upper(), "passages": ["alpha line"]}]},
+            {"id": "a-same-empty-passages", "files": [{"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": []}]},
+            {"id": "b-kept", "files": [{"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]}]},
+            {"id": "c-changed", "files": [{"path": "/root/.agents/doc-changed.md", "sha256": wrong_sha, "passages": ["old words"]}]},
+            {"id": "d-miss-absent", "files": [{"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []}]},
+            {"id": "e-miss-big", "files": [{"path": "/root/.agents/too-big.md", "sha256": sha_big, "passages": []}]},
+            {"id": "f-miss-dir", "files": [{"path": "/root/.agents/a-dir", "sha256": wrong_sha, "passages": []}]},
+            {"id": "g-miss-outside", "files": [{"path": "/etc/outside.md", "sha256": sha_out, "passages": ["outside"]}]},
+            {"id": "h-miss-rel", "files": [{"path": "root/.agents/doc-same.md", "sha256": sha_same, "passages": []}]},
+            {"id": "i-empty-files", "files": []},
+            # Precedence when files of one item differ: missing > changed > kept > same.
+            {
+                "id": "m-same-kept",
+                "files": [
+                    {"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": ["alpha line"]},
+                    {"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]},
+                ],
+            },
+            {
+                "id": "n-kept-changed-newer-kept",
+                "files": [
+                    {"path": "/root/.agents/doc-kept-newer.md", "sha256": wrong_sha, "passages": ["keep me too"]},
+                    {"path": "/root/.agents/doc-changed.md", "sha256": sha_kept_newer, "passages": ["old words"]},
+                ],
+            },
+            {
+                "id": "o-kept-changed-newer-changed",
+                "files": [
+                    {"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]},
+                    {"path": "/root/.agents/doc-changed-newer.md", "sha256": wrong_sha, "passages": ["missing text"]},
+                ],
+            },
+            {
+                "id": "p-missing-changed",
+                "files": [
+                    {"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []},
+                    {"path": "/root/.agents/doc-changed.md", "sha256": wrong_sha, "passages": ["old words"]},
+                ],
+            },
+            {
+                "id": "q-missing-same",
+                "files": [
+                    {"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []},
+                    {"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": ["alpha line"]},
+                ],
+            },
+        ]
+        all_units = sorted(p.name for p in (REPO_ROOT / "deploy").iterdir() if p.is_file() and p.name.endswith((".service", ".timer")))
+        all_wfs = sorted(p.name for p in (REPO_ROOT / ".github/workflows").iterdir() if p.is_file() and p.name.endswith(".yml"))
+        self.assertGreaterEqual(len(all_units), 2)
+        self.assertGreaterEqual(len(all_wfs), 1)
+        src_file = self._write_sources_json(
+            self.root / "sources.json",
+            items,
+            units=all_units[:-2] + ["not-a-real-unit.service"],
+            workflows=all_wfs[:-1] + ["extra.yml"],
+        )
+
+        # Without the options, neither file is read and both members are null.
+        res_none = self.run_cli(["collect", "--state", str(self.root / "st-none"), "--now", READ_AT])
+        self.assertEqual(res_none.returncode, 0, res_none.stderr)
+        inp_none = json.loads(res_none.stdout)
+        self.assertIsNone(inp_none["explanations"])
+        self.assertIsNone(inp_none["levels"])
+        _, rec_none = self.project(inp_none)
+        self.assertIsNone(rec_none["explained"])
+        self.assertIsNone(rec_none["unexplained"])
+        self.assertEqual(rec_none["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None})
+
+        # With --explanations, run writes a valid record with explained + unexplained.
+        res = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        rec = json.loads(self.out.read_text(encoding="utf-8"))
+        chk = self.run_cli(["check", str(self.out)])
+        self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+        got = {it["id"]: (it["state"], it["since"]) for it in rec["explained"]}
+        self.assertEqual([it["id"] for it in rec["explained"]], sorted(got))
+        self.assertNotIn("i-empty-files", got)
+        self.assertEqual(got["z-same"], ("same", None))
+        self.assertEqual(got["a-same-empty-passages"], ("same", None))
+        self.assertEqual(got["b-kept"], ("kept", "2026-12-25T09:00:00Z"))
+        self.assertEqual(got["c-changed"], ("changed", "2026-12-25T10:00:00Z"))
+        self.assertEqual(got["d-miss-absent"], ("missing", None))
+        self.assertEqual(got["e-miss-big"], ("missing", None))
+        self.assertEqual(got["f-miss-dir"], ("missing", None))
+        self.assertEqual(got["g-miss-outside"], ("missing", None))
+        self.assertEqual(got["h-miss-rel"], ("missing", None))
+        self.assertEqual(got["m-same-kept"], ("kept", "2026-12-25T09:00:00Z"))
+        self.assertEqual(got["n-kept-changed-newer-kept"], ("changed", "2026-12-25T15:00:00Z"))
+        self.assertEqual(got["o-kept-changed-newer-changed"], ("changed", "2026-12-25T16:00:00Z"))
+        self.assertEqual(got["p-missing-changed"], ("missing", "2026-12-25T10:00:00Z"))
+        self.assertEqual(got["q-missing-same"], ("missing", None))
+        self.assertEqual(rec["unexplained"], {"units": 2, "workflows": 1})
+
+    # spec: specs/ap/observatory.md#R25
+    def test_explanations_symlink_escape_and_cross_root(self) -> None:
+        outside_abs = self.root / "outside-secret.txt"
+        outside_abs.write_bytes(b"secret\n")
+        outside_rel, sha_rel = self._write_explain_file("etc/outside-rel.txt", b"rel\n")
+        _, sha_sib = self._write_explain_file("root/.agents-extra/sib.txt", b"sib\n")
+        inside_other, sha_other = self._write_explain_file(
+            "root/workspace/platforms/lifecycle-platform/real.md", b"ok content\n"
+        )
+        agents_dir = self.fs_root / "root/.agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        (agents_dir / "link-abs").symlink_to(outside_abs)
+        (agents_dir / "link-rel").symlink_to(os.path.relpath(outside_rel, agents_dir))
+        (agents_dir / "link-sib").symlink_to(self.fs_root / "root/.agents-extra/sib.txt")
+        (agents_dir / "link-cross").symlink_to(inside_other)
+        src_file = self._write_sources_json(
+            self.root / "sources-links.json",
+            [
+                {"id": "link-abs", "files": [{"path": "/root/.agents/link-abs", "sha256": hashlib.sha256(b"secret\n").hexdigest(), "passages": ["secret"]}]},
+                {"id": "link-rel", "files": [{"path": "/root/.agents/link-rel", "sha256": sha_rel, "passages": ["rel"]}]},
+                {"id": "link-sib", "files": [{"path": "/root/.agents/link-sib", "sha256": sha_sib, "passages": ["sib"]}]},
+                {"id": "link-cross", "files": [{"path": "/root/.agents/link-cross", "sha256": sha_other, "passages": ["ok content"]}]},
+            ],
+        )
+        res = self.run_cli([
+            "collect", "--state", str(self.state), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        _, rec = self.project(json.loads(res.stdout))
+        got = {it["id"]: (it["state"], it["since"]) for it in rec["explained"]}
+        self.assertEqual(got, {
+            "link-abs": ("missing", None),
+            "link-cross": ("same", None),
+            "link-rel": ("missing", None),
+            "link-sib": ("missing", None),
+        })
+
+    # spec: specs/ap/observatory.md#R25
+    # spec: specs/ap/observatory.md#R27
+    def test_explanations_oversize_and_invalid_forms_give_null(self) -> None:
+        _, sha_ok = self._write_explain_file("root/.agents/f.md", b"ok\n")
+        good_file = {"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": ["ok"]}
+        bad_cases: list[tuple[str, str]] = [
+            ("bad-json", "{nope"),
+            ("array", "[]"),
+            ("wrong-v", json.dumps({"v": "observatory-sources/v2", "checked_at": READ_AT, "items": [], "known": {"units": [], "workflows": []}})),
+            ("bad-time", json.dumps({"v": "observatory-sources/v1", "checked_at": "bad", "items": [], "known": {"units": [], "workflows": []}})),
+            ("extra-top", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [], "known": {"units": [], "workflows": []}, "extra": 1})),
+            ("bad-known", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [], "known": {"units": [1], "workflows": []}})),
+            ("61-items", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": f"i-{n}", "files": []} for n in range(61)], "known": {"units": [], "workflows": []}})),
+            ("21-files", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [good_file] * 21}], "known": {"units": [], "workflows": []}})),
+            ("11-passages", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": ["ok"] * 11}]}], "known": {"units": [], "workflows": []}})),
+            ("bad-id", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "Bad_ID", "files": [good_file]}], "known": {"units": [], "workflows": []}})),
+            ("dup-id", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "dup", "files": [good_file]}, {"id": "dup", "files": [good_file]}], "known": {"units": [], "workflows": []}})),
+            ("bad-sha", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": "abc", "passages": ["ok"]}]}], "known": {"units": [], "workflows": []}})),
+            ("bad-passage", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": [123]}]}], "known": {"units": [], "workflows": []}})),
+            ("oversize", "x" * 1_000_001),
+        ]
+        # Absent file.
+        res_abs = self.run_cli(["collect", "--state", str(self.root / "st-abs"), "--now", READ_AT, "--explanations", str(self.root / "missing.json")])
+        self.assertEqual((res_abs.returncode, res_abs.stderr), (0, ""))
+        _, rec_abs = self.project(json.loads(res_abs.stdout))
+        self.assertIsNone(rec_abs["explained"])
+        self.assertIsNone(rec_abs["unexplained"])
+
+        for label, body in bad_cases:
+            with self.subTest(case=label):
+                p = self.root / f"src-{label}.json"
+                p.write_text(body, encoding="utf-8")
+                res = self.run_cli(["collect", "--state", str(self.root / f"st-{label}"), "--now", READ_AT, "--explanations", str(p)])
+                self.assertEqual((res.returncode, res.stderr), (0, ""))
+                inp = json.loads(res.stdout)
+                self.assertIsNone(inp["explanations"], label)
+                _, rec = self.project(inp)
+                self.assertIsNone(rec["explained"], label)
+                self.assertIsNone(rec["unexplained"], label)
+
+        # Valid empty items list produces [] (not null) and real unexplained counts.
+        empty_p = self._write_sources_json(self.root / "src-empty.json", [])
+        res_e = self.run_cli(["collect", "--state", str(self.root / "st-empty"), "--now", READ_AT, "--explanations", str(empty_p)])
+        self.assertEqual((res_e.returncode, res_e.stderr), (0, ""))
+        _, rec_e = self.project(json.loads(res_e.stdout))
+        self.assertEqual(rec_e["explained"], [])
+        self.assertIsInstance(rec_e["unexplained"]["units"], int)
+        self.assertIsInstance(rec_e["unexplained"]["workflows"], int)
+
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_fresh_stale_27h_and_invalid(self) -> None:
+        since_ts = "2026-12-25T10:00:00Z"
+        lv_ok = self.root / "levels-ok.json"
+        lv_ok.write_text(json.dumps({
+            "at": at_offset(READ_AT, minutes=-10),
+            "steps": [
+                {"repository": "secret-repo", "step": "other_step", "n": 3, "median_s": 10, "level_s": 12, "level_since": since_ts},
+                {"repository": "secret-repo", "step": "ci_wall_rust_s", "n": 8, "median_s": 123.9, "level_s": 120, "level_since": since_ts},
+            ],
+        }), encoding="utf-8")
+        res = self.run_cli(["collect", "--state", str(self.state), "--now", READ_AT, "--levels", str(lv_ok)])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertNotIn("secret-repo", res.stdout)
+        _, rec = self.project(json.loads(res.stdout))
+        self.assertEqual(rec["road"], {"check_s": 123, "check_since": since_ts, "looks": None, "repairs": None})
+
+        # Exactly 26h old is kept; 27h old gives null for both check_s and check_since.
+        for label, hrs, exp in (("26h", -26, (123, since_ts)), ("27h", -27, (None, None))):
+            with self.subTest(age=label):
+                p = self.root / f"levels-{label}.json"
+                p.write_text(json.dumps({
+                    "at": at_offset(READ_AT, hours=hrs),
+                    "steps": [{"repository": "r", "step": "ci_wall_rust_s", "n": 5, "median_s": 123, "level_s": 120, "level_since": since_ts}],
+                }), encoding="utf-8")
+                r = self.run_cli(["collect", "--state", str(self.root / f"st-lv-{label}"), "--now", READ_AT, "--levels", str(p)])
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                inp = json.loads(r.stdout)
+                self.assertIsNotNone(inp["levels"])
+                _, rc = self.project(inp)
+                self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), exp)
+
+        # Absent, malformed, or missing step -> both null.
+        for label, body in (
+            ("absent", None),
+            ("bad-json", "{bad"),
+            ("no-step", json.dumps({"at": READ_AT, "steps": []})),
+            ("bad-median", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": "no", "level_since": since_ts}]})),
+            ("bad-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 10, "level_since": "nope"}]})),
+            ("null-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 55, "level_since": None}]})),
+        ):
+            with self.subTest(case=label):
+                p = self.root / f"lv-{label}.json"
+                if body is not None:
+                    p.write_text(body, encoding="utf-8")
+                r = self.run_cli(["collect", "--state", str(self.root / f"st-lvb-{label}"), "--now", READ_AT, "--levels", str(p)])
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                _, rc = self.project(json.loads(r.stdout))
+                if label == "null-since":
+                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (55, None))
+                else:
+                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (None, None))
+
+    # spec: specs/ap/observatory.md#R26
+    def test_road_41_first_looks_keeps_newest_40(self) -> None:
+        log = []
+        base = "2026-12-25T02:00:00Z"
+        # Oldest round-1 review (#0) is repair; among #1..#40 exactly 5 are repair.
+        repair_indices = {0, 2, 10, 20, 30, 40}
+        for i in range(41):
+            t_start = at_offset(base, minutes=i * 2)
+            t_end = at_offset(base, minutes=i * 2 + 1)
+            rk = f"rv-{i:02d}"
+            verdict = "repair" if i in repair_indices else ("abandoned" if i == 5 else "accept")
+            log.append(make_log_row(f"s-{i:02d}", t_start, "start_unit_review", keys={"review": rk}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": i + 1}))
+            log.append(make_log_row(f"c-{i:02d}", t_end, "close_unit_review", p={"review": rk, "verdict": verdict}))
+        # Round-2 repair, unfinished review, and review without PR must not count.
+        log.append(make_log_row("s-r2", at_offset(base, minutes=200), "start_unit_review", keys={"review": "rv-r2"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 1}))
+        log.append(make_log_row("c-r2", at_offset(base, minutes=201), "close_unit_review", p={"review": "rv-r2", "verdict": "repair"}))
+        log.append(make_log_row("s-open", at_offset(base, minutes=210), "start_unit_review", keys={"review": "rv-open"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 99}))
+        log.append(make_log_row("s-nopr", at_offset(base, minutes=220), "start_unit_review", keys={"review": "rv-nopr"}, p={"intent": "w1", "model": "opus", "repository": "o/r"}))
+        log.append(make_log_row("c-nopr", at_offset(base, minutes=221), "close_unit_review", p={"review": "rv-nopr", "verdict": "repair"}))
+        log.append(make_log_row("s-badv", at_offset(base, minutes=230), "start_unit_review", keys={"review": "rv-badv"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 100}))
+        log.append(make_log_row("c-badv", at_offset(base, minutes=231), "close_unit_review", p={"review": "rv-badv", "verdict": "other"}))
+
+        _, rec = self.project(make_inputs(intents=[make_intent("w1")], log=log))
+        self.assertEqual(rec["road"]["looks"], 40)
+        self.assertEqual(rec["road"]["repairs"], 5)
+
+    # spec: specs/ap/observatory.md#R28
+    # spec: specs/ap/observatory.md#R20
+    # spec: specs/ap/observatory.md#R2
+    def test_old_record_passes_check_and_new_members_enforce_schema_and_r20(self) -> None:
+        old_rec = make_valid_record()
+        for k in ("explained", "road", "unexplained"):
+            self.assertNotIn(k, old_rec)
+        old_p = self.root / "old-rec.json"
+        old_p.write_text(json.dumps(old_rec), encoding="utf-8")
+        chk = self.run_cli(["check", str(old_p)])
+        self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+        # Null values also pass check.
+        null_rec = {**old_rec, "explained": None, "road": None, "unexplained": None}
+        null_p = self.root / "null-rec.json"
+        null_p.write_text(json.dumps(null_rec), encoding="utf-8")
+        chk_n = self.run_cli(["check", str(null_p)])
+        self.assertEqual((chk_n.returncode, chk_n.stdout, chk_n.stderr), (0, "", ""))
+
+        # Closed objects reject extra properties; safety rules reject bad ids.
+        # Note: _validate_node reports `any_of@/<field>` when every branch of an `anyOf` fails.
+        mod = self._mod()
+        bad_cases = [
+            ("explained", {**old_rec, "explained": [{"id": "ok-1", "state": "same", "since": None, "extra": 1}]}, "any_of@/explained", "extra@/explained/0/extra"),
+            ("road", {**old_rec, "road": {"check_s": 1, "check_since": None, "looks": 1, "repairs": 0, "extra": 1}}, "any_of@/road", "extra@/road/extra"),
+            ("unexplained", {**old_rec, "unexplained": {"units": 0, "workflows": 0, "extra": 1}}, "any_of@/unexplained", "extra@/unexplained/extra"),
+            ("explained", {**old_rec, "explained": [{"id": SENTINEL_HEX40, "state": "same", "since": None}]}, "any_of@/explained", "hex_run@/explained/0/id"),
+            ("explained", {**old_rec, "explained": [{"id": "ok-1", "state": "unknown", "since": None}]}, "any_of@/explained", "enum@/explained/0/state"),
+            ("explained", {**old_rec, "explained": [{"id": f"i-{n}", "state": "same", "since": None} for n in range(61)]}, "any_of@/explained", "max_items@/explained"),
+        ]
+        for idx, (field, doc, exp_cli, exp_inner) in enumerate(bad_cases):
+            with self.subTest(fault=exp_inner):
+                bp = self.root / f"bad-{idx}.json"
+                bp.write_text(json.dumps(doc), encoding="utf-8")
+                r = self.run_cli(["check", str(bp)])
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr.strip(), exp_cli)
+                inner: list[str] = []
+                mod._validate_node(doc[field], self.schema_data["properties"][field]["anyOf"][0], f"/{field}", inner)
+                self.assertIn(exp_inner, inner)
+
+        # project filters out 40-hex id and ignores smuggled path/passage fields (R2, R20).
+        inp = make_inputs(
+            explanations={
+                "items": [
+                    {"id": SENTINEL_HEX40, "state": "changed", "since": READ_AT, "path": SENTINEL_PATH, "passages": [SENTINEL_SENTENCE]},
+                    {"id": "kept-item", "state": "same", "since": None, "path": SENTINEL_PATH},
+                ],
+                "unexplained": {"units": 1, "workflows": 2},
+            },
+            levels={"at": READ_AT, "check_s": 42, "check_since": READ_AT, "repository": SENTINEL_PATH},
+        )
+        raw, rec = self.project(inp)
+        self.assertEqual(rec["explained"], [{"id": "kept-item", "state": "same", "since": None}])
+        self.assertEqual(rec["unexplained"], {"units": 1, "workflows": 2})
+        self.assertEqual(rec["road"]["check_s"], 42)
+        self.assertNotIn(SENTINEL_PATH, raw.stdout)
+        self.assertNotIn(SENTINEL_SENTENCE, raw.stdout)
+        self.assertNotIn(SENTINEL_HEX40, raw.stdout)
+
+    # spec: specs/ap/observatory.md#R25
+    def test_no_path_hash_or_passage_reaches_inputs_record_or_stderr(self) -> None:
+        passage_secret = f"UNIQUE-PASSAGE-{SENTINEL_SENTENCE}-{SENTINEL_HANGUL}"
+        path_secret = "/root/.agents/unique-secret-dir/unique-secret-file.md"
+        _, real_sha = self._write_explain_file(
+            path_secret, f"different body {SENTINEL_EMAIL}\n".encode("utf-8"), "2026-12-25T12:00:00Z"
+        )
+        src_file = self._write_sources_json(
+            self.root / "sources-leak.json",
+            [
+                {"id": "check-changed", "files": [{"path": path_secret, "sha256": real_sha, "passages": [passage_secret]}]},
+                {"id": "check-missing", "files": [{"path": "/root/.agents/absent-secret-path.md", "sha256": "a" * 64, "passages": ["absent-passage-xyz"]}]},
+            ],
+        )
+        res_c = self.run_cli([
+            "collect", "--state", str(self.state), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual(res_c.returncode, 0)
+        res_r = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual(res_r.returncode, 0)
+        rec_raw = self.out.read_text(encoding="utf-8")
+        combined = res_c.stdout + res_c.stderr + res_r.stdout + res_r.stderr + rec_raw
+        for secret in (
+            passage_secret,
+            "UNIQUE-PASSAGE",
+            path_secret,
+            "unique-secret-dir",
+            "absent-secret-path.md",
+            "absent-passage-xyz",
+            real_sha,
+            "a" * 64,
+            SENTINEL_HANGUL,
+            SENTINEL_EMAIL,
+        ):
+            self.assertNotIn(secret, combined, f"leaked {secret!r}")
 
 
 if __name__ == "__main__":

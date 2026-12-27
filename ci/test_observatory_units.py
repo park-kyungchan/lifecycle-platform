@@ -12,7 +12,9 @@ EXPECTED_EXEC_START = (
     "ExecStart=/usr/bin/python3 -I -B "
     "/root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record "
     "run --state /var/lib/agent-platform/observatory "
-    "--out /var/lib/agent-platform/observatory/record.json"
+    "--out /var/lib/agent-platform/observatory/record.json "
+    "--explanations /opt/observatory/current/sources.json "
+    "--levels /var/lib/agent-platform/watch/ci-levels.json"
 )
 EXPECTED_CONFINEMENT = (
     "NoNewPrivileges=yes",
@@ -72,13 +74,13 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("ProtectHome=tmpfs") for line in svc))
 
     # spec: specs/ap/observatory.md#R22
-    def test_timer_unit_runs_every_five_minutes_at_minute_four_utc(self) -> None:
+    def test_timer_unit_runs_hourly_at_minute_four_utc(self) -> None:
         tmr = _lines(DEPLOY / "ap-observatory-record.timer")
         self.assertIn("[Unit]", tmr)
         self.assertIn("[Timer]", tmr)
         self.assertIn("[Install]", tmr)
         self.assertTrue(any(line.startswith("Description=") and line.removeprefix("Description=").strip() for line in tmr))
-        self.assertIn("OnCalendar=*-*-* *:04/5:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* *:04:00 UTC", tmr)
         self.assertIn("RandomizedDelaySec=0s", tmr)
         self.assertIn("AccuracySec=1s", tmr)
         self.assertIn("Persistent=false", tmr)
@@ -96,10 +98,10 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertNotIn('"ap-observatory-record":', timers_py)
 
         detect_rs = (REPO_ROOT / "crates" / "ap" / "src" / "watch" / "detect.rs").read_text(encoding="utf-8")
-        self.assertIn('("ap-observatory-record", 300)', detect_rs)
+        self.assertIn('("ap-observatory-record", 3_600)', detect_rs)
 
         watch_rs = (REPO_ROOT / "crates" / "ap" / "tests" / "watch.rs").read_text(encoding="utf-8")
-        self.assertIn('("ap-observatory-record", 300)', watch_rs)
+        self.assertIn('("ap-observatory-record", 3_600)', watch_rs)
 
         obs_md = (REPO_ROOT / "specs" / "ap" / "observatory.md").read_text(encoding="utf-8")
         self.assertIn("minute 4", obs_md)
@@ -110,7 +112,9 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("`ap-observatory-record.service`", readme)
         self.assertIn("`ap-observatory-record.timer`", readme)
         self.assertIn("`ap-observatory-record` `verifier`", readme)
-        self.assertIn("OnCalendar=*-*-* *:04/5:00 UTC", readme)
+        self.assertIn("OnCalendar=*-*-* *:04:00 UTC", readme)
+        self.assertIn("--explanations /opt/observatory/current/sources.json", readme)
+        self.assertIn("--levels /var/lib/agent-platform/watch/ci-levels.json", readme)
         self.assertIn("Undo: `systemctl disable --now ap-observatory-record.timer`", readme)
 
         cpu_readme = (REPO_ROOT / "host" / "deployments" / "cpu-ceiling" / "README.md").read_text(encoding="utf-8")
