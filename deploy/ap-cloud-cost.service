@@ -6,11 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=/root/workspace/work/ws-opus56-brain/cloud-cost
-ExecStart=/bin/bash -c 'timeout -k 10 900 python3 watch.py >> watch-run.txt 2>&1; a=$$?; python3 caps.py >> caps-run.txt 2>&1; b=$$?; exit $$((a | b))'
-Slice=agents.slice
+StateDirectory=agent-platform/cloud-cost
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/agent-platform/cloud-cost
+ExecStart=/bin/bash -c 'timeout -k 10 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/watch.py >> watch-run.txt 2>&1; a=$$?; /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/caps.py >> caps-run.txt 2>&1; b=$$?; exit $$((a | b))'
 Nice=10
-CPUQuota=50%
 TimeoutStartSec=1200
 Environment=TZ=UTC
 Environment=HOME=/root
@@ -27,3 +27,4 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 ProtectSystem=full
+ReadWritePaths=/var/lib/agent-platform/cloud-cost

@@ -1,0 +1,314 @@
+"""Hourly: closes the gate when about 90 per cent of the Google credits are used (the owner, 2026-12-25 11:25Z),
+and again at 98 per cent (stopping the VM first) or when Google bills money that no credit covers;
+it stays closed until he types his confirmation (gate.py open).
+watch.py [--dry] [--config PATH] [--state-dir PATH]"""
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hours
+import ledger
+import query
+
+NS = {"instance": "vps://palantirkc", "account": "root"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def parse_ts(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            data.setdefault("passed", [])
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"passed": []}
+
+
+def read_vertex_unbilled(cfg, through, now):
+    try:
+        with open(cfg["vertex_ledger"], encoding="utf-8") as lf:
+            micros, unread, unpriced = ledger.open_micros(lf, through - 86400, now)
+        return micros / 1e6 * float(cfg["krw_per_usd"]), unread, unpriced
+    except OSError:
+        return 0.0, 1, 0
+
+
+def vm_cmd(vm, *args, timeout=180):
+    return subprocess.run(
+        ["gcloud", "compute", "instances", *args, vm["name"], f"--zone={vm['zone']}"],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def vm_stop(vm):
+    try:
+        vm_cmd(vm, "stop", "--quiet", timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"vm stop error: {exc}")
+
+
+def vm_status(vm):
+    try:
+        r = vm_cmd(vm, "describe", "--format=value(status)", timeout=60)
+        return r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"vm describe error: {exc}")
+        return ""
+
+
+def gate_close(cfg_path, state_dir):
+    gate_py = os.path.join(HERE, "gate.py")
+    timeout = int(os.environ.get("AP_CLOUD_COST_GATE_TIMEOUT", "240"))
+    env = dict(os.environ)
+    env["AP_CLOUD_COST_CONFIG"] = cfg_path
+    env["AP_CLOUD_COST_STATE_DIR"] = state_dir
+    try:
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", gate_py, "close"],
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        print(r.stdout + r.stderr, end="")
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        print(f"gate: close timed out after {timeout}s")
+        return False
+    except OSError as exc:
+        print(f"gate: close error: {exc}")
+        return False
+
+
+def open_disk_finding(disk_day, disk_krw_per_day, used_pct, expires_iso):
+    key = f"cloud-cost-disks-{disk_day}"
+    body = {
+        "action_type": "open_finding",
+        "agent": "ap-cloud-cost",
+        "session": "ap-cloud-cost",
+        "role": "watch",
+        "request_id": f"cloud-cost-disk-day-{disk_day}",
+        "parameters": {
+            "finding": {"object_type": "finding", "namespace": NS, "native_key": key},
+            "kind": "incident",
+            "detector": "ap-cloud-cost",
+            "severity": "urgent",
+            "summary": f"Cloud VM disks begin costing ~{round(disk_krw_per_day)} KRW/day on {disk_day} UTC (used {used_pct:.1f}%, credit expires {expires_iso}).",
+            "subject": {"object_type": "host", "namespace": NS, "native_key": "cloud"},
+        },
+    }
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+    try:
+        r = subprocess.run(["ont", "action", "apply"], input=json.dumps(body), capture_output=True, text=True, timeout=60, env=env)
+        if r.returncode != 0 and "revision_conflict" not in (r.stdout + r.stderr):
+            print(f"disk finding refused: {(r.stdout or r.stderr)[:300]}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"disk finding error: {exc}")
+
+
+def compute_live(cfg, state_dir, now):
+    row = query.run(
+        "SELECT -SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.id LIKE 'FreeTrial%')) trial, "
+        "-SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.type='PROMOTION' AND c.id NOT LIKE 'FreeTrial%')) monthly, "
+        "SUM(cost)+SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c)) net, "
+        "UNIX_SECONDS(MAX(usage_end_time)) through FROM {t}"
+    )[0]
+    credits = cfg["credits"]
+    use_monthly = "monthly" in credits and float(row.get("monthly") or 0) > 0
+    active_keys = ("trial", "monthly") if use_monthly else ("trial",)
+    size, left = 0.0, 0.0
+    exp_times = []
+    for k in active_keys:
+        c = credits[k]
+        orig = float(c["original_krw"])
+        used_c = float(row.get(k) or 0)
+        have = max(0.0, orig - used_c)
+        exp_ts = parse_ts(c["expires_at"])
+        exp_times.append((exp_ts, c["expires_at"]))
+        if exp_ts < now + 86400:
+            have = 0.0
+        size += orig
+        left += have
+    through = int(float(row["through"]))
+    vm = cfg["vm"]
+    sp = hours.spans(vm["name"], state_dir, allow_fail=True)
+    if sp is None:
+        vm_krw = max(0.0, now - through) / 3600.0 * float(vm["krw_per_hour"])
+    else:
+        vm_krw = hours.seconds(sp, through, now, now=now) / 3600.0 * float(vm["krw_per_hour"])
+    disks_krw = max(0.0, now - through) / 86400.0 * float(vm["disk_krw_per_day"])
+    vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
+    left_now = left - vm_krw - disks_krw - vertex_krw
+    used = 1.0 - left_now / size
+    net = float(row.get("net") or 0)
+    earliest_exp, earliest_iso = min(exp_times, key=lambda x: x[0])
+    last_good = {
+        "at_ts": now,
+        "through": through,
+        "left_billed": left,
+        "size": size,
+        "net": net,
+        "earliest_expires_ts": earliest_exp,
+        "earliest_expires_iso": earliest_iso,
+    }
+    return {
+        "size": size,
+        "left_billed": left,
+        "left_now": left_now,
+        "vm_krw": vm_krw,
+        "disks_krw": disks_krw,
+        "vertex_krw": vertex_krw,
+        "used": used,
+        "net": net,
+        "unread": unread,
+        "unpriced": unpriced,
+        "earliest_exp": earliest_exp,
+        "earliest_iso": earliest_iso,
+        "last_good": last_good,
+        "projected": False,
+        "billing_error": None,
+    }
+
+
+def compute_projected(cfg, state, now, err):
+    lg = state.get("last_good")
+    if not isinstance(lg, dict) or not lg.get("size"):
+        return None
+    vm = cfg["vm"]
+    through = float(lg["through"])
+    size = float(lg["size"])
+    earliest_exp = float(lg["earliest_expires_ts"])
+    earliest_iso = lg.get("earliest_expires_iso") or dt.datetime.fromtimestamp(earliest_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    left_billed = 0.0 if earliest_exp < now + 86400 else float(lg["left_billed"])
+    elapsed = max(0.0, now - through)
+    vm_krw = elapsed / 3600.0 * float(vm["krw_per_hour"])
+    disks_krw = elapsed / 86400.0 * float(vm["disk_krw_per_day"])
+    vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
+    left_now = left_billed - vm_krw - disks_krw - vertex_krw
+    used = 1.0 - left_now / size
+    net = float(lg.get("net") or 0)
+    return {
+        "size": size,
+        "left_billed": left_billed,
+        "left_now": left_now,
+        "vm_krw": vm_krw,
+        "disks_krw": disks_krw,
+        "vertex_krw": vertex_krw,
+        "used": used,
+        "net": net,
+        "unread": unread,
+        "unpriced": unpriced,
+        "earliest_exp": earliest_exp,
+        "earliest_iso": earliest_iso,
+        "last_good": lg,
+        "projected": True,
+        "billing_error": str(err)[:200],
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Hourly cloud credit watch.")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--state-dir", default=None)
+    args = ap.parse_args(argv)
+    cfg_p = query.config_path(args.config)
+    state_dir = query.state_dir_path(args.state_dir)
+    try:
+        cfg = query.load_config(cfg_p)
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+    now = time.time()
+    state_file = os.path.join(state_dir, "watch-state.json")
+    state = read_state(state_file)
+    try:
+        res = compute_live(cfg, state_dir, now)
+    except Exception as exc:
+        res = compute_projected(cfg, state, now, exc)
+        if res is None:
+            print(f"watch: billing read failed and no last_good state exists: {str(exc)[:240]}", file=sys.stderr)
+            return 1
+    used = res["used"]
+    net = res["net"]
+    size = res["size"]
+    left_now = res["left_now"]
+    reserve = float(cfg["reserve_krw"])
+    steps = [
+        n for n, on in (
+            ("90", used >= 0.90),
+            ("100", used >= 0.98),
+            ("card", (not res["projected"]) and net > state.get("card_seen", 0) + 100),
+        )
+        if on and (n != "90" or n not in state.get("passed", []))
+    ]
+    out = {
+        "at": dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "credit_krw": round(size),
+        "until_90_krw": round(left_now - size * 0.1),
+        "left_billed": round(res["left_billed"]),
+        "not_billed_yet": round(res["vm_krw"] + res["disks_krw"] + res["vertex_krw"]),
+        "vertex_unbilled": round(res["vertex_krw"]),
+        "used_pct": round(used * 100, 1),
+        "card_krw": round(net),
+        "closes_now": steps,
+        "vertex_batches": (
+            f"no new ones: under {round(reserve):,} KRW before 90 per cent"
+            if left_now - size * 0.1 < reserve else "allowed"
+        ),
+        "ledger_unread": res["unread"],
+        "ledger_unpriced": res["unpriced"],
+    }
+    if res["projected"]:
+        out["projected"] = True
+        out["billing_error"] = res["billing_error"]
+    print(json.dumps(out))
+    if args.dry:
+        return 1 if res["projected"] else 0
+
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "watch.log"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(out) + "\n")
+
+    ok = True
+    if steps:
+        if {"100", "card"} & set(steps):
+            # Stop the VM FIRST so a hanging store/gate never leaves compute running.
+            vm_stop(cfg["vm"])
+            vm_status(cfg["vm"])
+            gate_ok = gate_close(cfg_p, state_dir)
+            # Re-read VM status after gate close; stop again if it is still not terminated.
+            status = vm_status(cfg["vm"])
+            if status != "TERMINATED":
+                vm_stop(cfg["vm"])
+                status = vm_status(cfg["vm"])
+            print("vm", status or "not read")
+            ok = gate_ok and (status == "TERMINATED")
+        else:
+            ok = gate_close(cfg_p, state_dir)
+
+    disk_rate = float(cfg["vm"]["disk_krw_per_day"])
+    if used >= 0.98 or (res["earliest_exp"] - now) <= 14 * 86400:
+        disk_day_ts = min(res["earliest_exp"], now + max(0.0, left_now) / disk_rate * 86400.0)
+        disk_day = dt.datetime.fromtimestamp(disk_day_ts, dt.timezone.utc).strftime("%Y-%m-%d")
+        open_disk_finding(disk_day, disk_rate, used * 100.0, res["earliest_iso"])
+
+    if not res["projected"]:
+        state["last_good"] = res["last_good"]
+        if ok and steps:
+            state["passed"] = sorted(set(state.get("passed", [])) | (set(steps) - {"100", "card"}))
+            state["card_seen"] = max(net, state.get("card_seen", 0))
+        query.atomic_write_json(state_file, state)
+        return 0 if ok else 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

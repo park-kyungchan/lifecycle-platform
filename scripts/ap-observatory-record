@@ -649,7 +649,7 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
     gl_ok, g_at, g_pct, gs_ok, g_res = False, None, None, False, None
     try:
         last = ""
-        with open(root_path(f"{WORK_PREFIX}/ws-opus56-brain/cloud-cost/watch.log"), encoding="utf-8") as fh:
+        with open(root_path("/var/lib/agent-platform/cloud-cost/watch.log"), encoding="utf-8") as fh:
             for raw in fh:
                 if raw.strip(): last = raw.strip()
         it = json.loads(last) if last else None
