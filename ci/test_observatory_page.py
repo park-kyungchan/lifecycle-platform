@@ -2309,6 +2309,54 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertTrue((real_dir / "q-existing.json").exists())
 
     # spec: specs/ap/observatory-page.md#R12
+    def test_words_dir_trailing_slash_and_dot_on_symlink_and_real_dir(self) -> None:
+        real_dir = self.root / "real-words-slash"
+        real_dir.mkdir(mode=0o700)
+        os.chmod(real_dir, 0o700)
+        existing = real_dir / "q-existing.json"
+        existing.write_text(
+            json.dumps({"id": "q-existing", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        os.chmod(existing, 0o600)
+        link_dir = self.root / "link-words-slash"
+        os.symlink(str(real_dir), str(link_dir))
+        dangling_link = self.root / "dangling-words-slash"
+        os.symlink(str(self.root / "no-such-dir-slash"), str(dangling_link))
+
+        # Symlink given with trailing "/", "/." or "//" -> words_unsafe for put, drop and list.
+        for label, base in (("symlink_dir", link_dir), ("dangling_symlink", dangling_link)):
+            for suffix in ("/", "/.", "//"):
+                bad_path = f"{base}{suffix}"
+                with self.subTest(kind=label, suffix=suffix):
+                    rc, out, _ = self._run_words(
+                        ["put", "--words", bad_path], json.dumps(self._valid_word(id="q-new"))
+                    )
+                    self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                    rc, out, _ = self._run_words(["drop", "q-existing", "--words", bad_path])
+                    self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                    rc, out, _ = self._run_words(["list", "--words", bad_path])
+                    self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+        self.assertFalse((real_dir / "q-new.json").exists())
+        self.assertTrue(existing.exists())
+
+        # Real 0700 directory given with trailing slash works for put, list and drop.
+        real_with_slash = f"{real_dir}/"
+        rc, out, _ = self._run_words(
+            ["put", "--words", real_with_slash], json.dumps(self._valid_word(id="q-slash-ok"))
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertTrue((real_dir / "q-slash-ok.json").exists())
+
+        rc, out, _ = self._run_words(["list", "--words", real_with_slash])
+        self.assertEqual(rc, 0, out)
+        ids = [item["id"] for item in out["words"]]  # type: ignore[index]
+        self.assertEqual(ids, ["q-existing", "q-slash-ok"])
+
+        rc, out, _ = self._run_words(["drop", "q-slash-ok", "--words", real_with_slash])
+        self.assertEqual((rc, out), (0, {"ok": True, "id": "q-slash-ok"}))
+        self.assertFalse((real_dir / "q-slash-ok.json").exists())
+
+    # spec: specs/ap/observatory-page.md#R12
     def test_words_list_at_requires_time_and_handles_surrogate_at(self) -> None:
         self.words_dir.mkdir(mode=0o700)
         os.chmod(self.words_dir, 0o700)
@@ -2964,6 +3012,93 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                     json.dumps(self._valid_word(id=f"q-known-pass-{idx}", what=sentence)),
                 )
                 self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_currency_marks_and_latin_hyphen(self) -> None:
+        mod = _load_page_module()
+        refused = (
+            "KRW-50000",
+            "USD-12.50 of 210",
+            "KRW: 50,000",
+            "USD=12",
+            "\u20a9-500",
+            "-$5",
+            "KRW+1000",
+            "USD: +9.99",
+            "\uffe6=5000",
+            "5-won",
+            "a 30-dollar plan",
+            "12-dollars",
+            "50-USD",
+            "50-KRW",
+            "500k-KRW",
+            "5 million-dollar plan",
+            "50 - USD",
+            "awk $1-style is not money",
+        )
+        allowed = (
+            "KRW-\uacc4\uc88c \ud655\uc778",
+            "USD: \ud658\uc728",
+            "3-\uc6d0\uce59",
+            "kill -9 $PID",
+            "2 won't start",
+            "PR-1201",
+            "50--USD",
+            "50-USDx",
+            "mykrw-100",
+            "2-won't start",
+        )
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            for text in refused:
+                with self.subTest(refused=text):
+                    self.assertTrue(mod.has_money(text))
+                    err = mod.scan_word_texts([("what", text)])
+                    self.assertEqual(err, ("money", "what"))
+                    self.assertNotIn(text, json.dumps(err))
+            for text in allowed:
+                with self.subTest(allowed=text):
+                    self.assertFalse(mod.has_money(text))
+                    self.assertIsNone(mod.scan_word_texts([("what", text)]))
+
+            # CLI refusal writes nothing and never echoes matched text.
+            for text in (
+                "KRW-50000",
+                "USD-12.50 of 210",
+                "KRW: 50,000",
+                "USD=12",
+                "\u20a9-500",
+                "-$5",
+                "5-won",
+                "a 30-dollar plan",
+                "50-USD",
+            ):
+                with self.subTest(cli_refused=text):
+                    rc, out, raw_out = self._run_words(
+                        ["put", "--words", str(self.words_dir)],
+                        json.dumps(self._valid_word(what=text)),
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out, {"ok": False, "code": "money", "field": "what"})
+                    self.assertNotIn(text, raw_out)
+            self.assertFalse(self.words_dir.exists())
+
+            # Linear time check on repeated separator marks and hyphens without digits.
+            for probe in (
+                "$" + ("-" * 1200) + "x",
+                ("$ " + "-+=:" * 5) * 80,
+                ("KRW" + "-" * 20) * 60,
+                "5" + ("-" * 1200) + "USD",
+            ):
+                t0 = time.monotonic()
+                self.assertFalse(mod.has_money(probe))
+                self.assertLess(time.monotonic() - t0, 0.2)
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_roster_unreadable_refuses(self) -> None:

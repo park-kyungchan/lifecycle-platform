@@ -107,7 +107,7 @@ _MONEY_AFTER_RE = re.compile(
     re.IGNORECASE,
 )
 _MONEY_SYMBOL_RE = re.compile(
-    r"(?:[\u20a9\uffe6$]\s*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)|(?<![A-Za-z])(?:KRW|USD)\s*[0-9][0-9,]*(?:\.[0-9]+)?)",
+    r"(?:[\u20a9\uffe6$][\s\-+:=]*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)|(?<![A-Za-z])(?:KRW|USD)[\s\-+:=]*[0-9][0-9,]*(?:\.[0-9]+)?)",
     re.IGNORECASE,
 )
 KR_MOBILE_INTL_RE = re.compile(
@@ -1349,10 +1349,11 @@ def has_money(text: str) -> bool:
         return True
     for m in _MONEY_AFTER_RE.finditer(text):
         token = m.group(0)
+        is_latin = token.lower() in ("won", "dollar", "dollars")
         i = _skip_yeo_before(text, m.start())
-        if i >= 0 and _has_number_before(
-            text, i + 1, allow_scale=token.lower() in ("won", "dollar", "dollars")
-        ):
+        if is_latin and i >= 0 and text[i] == "-":
+            i -= 1
+        if i >= 0 and _has_number_before(text, i + 1, allow_scale=is_latin):
             return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
         token = m.group(0)
@@ -1376,7 +1377,10 @@ def has_money(text: str) -> bool:
                         k -= 1
                     if _korean_num_word_before(text, k, require_unit=False):
                         return True
-        if _has_number_before(text, i + 1, allow_scale=token.lower() in ("krw", "usd")):
+        is_latin = token.lower() in ("krw", "usd")
+        if is_latin and text[i] == "-":
+            i -= 1
+        if _has_number_before(text, i + 1, allow_scale=is_latin):
             return True
     return False
 
@@ -1703,12 +1707,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "serve":
         return serve_forever(args)
+    words_dir = os.path.normpath(args.words)
     if args.words_cmd == "put":
-        return cmd_words_put(args.words)
+        return cmd_words_put(words_dir)
     if args.words_cmd == "drop":
-        return cmd_words_drop(args.id, args.words)
+        return cmd_words_drop(args.id, words_dir)
     if args.words_cmd == "list":
-        return cmd_words_list(args.words)
+        return cmd_words_list(words_dir)
     return 2
 
 
