@@ -96,9 +96,10 @@ USE_DIR_RE, DIR_RE = re.compile(r"^research/use-[^/]+/"), re.compile(r"^[A-Za-z0
 
 def parse_ts(v: object) -> dt.datetime | None:
     if not isinstance(v, str) or not v: return None
-    try: d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
-    except ValueError: return None
-    return d.astimezone(dt.timezone.utc).replace(microsecond=0) if d.tzinfo else None
+    try:
+        d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
+        return d.astimezone(dt.timezone.utc).replace(microsecond=0) if d.tzinfo else None
+    except (ValueError, OverflowError): return None
 
 def fmt_ts(d: dt.datetime) -> str: return d.astimezone(dt.timezone.utc).strftime(AT_FORMAT)
 def norm_ts(v: object) -> str | None: return fmt_ts(d) if (d := parse_ts(v)) is not None else None
@@ -191,7 +192,7 @@ def load_json_bounded(path: str, max_bytes: int) -> object | None:
     got = _read_regular_bounded(path, max_bytes)
     if got is None: return None
     try: return json.loads(got[0].decode("utf-8"), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
-    except (UnicodeDecodeError, ValueError): return None
+    except (UnicodeDecodeError, ValueError, RecursionError): return None
 
 def save_state(state_dir: str, name: str, data: object) -> None:
     write_atomic(os.path.join(state_dir, name), (json.dumps(data, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -1283,16 +1284,15 @@ def project_inputs(inputs: dict) -> dict:
 
     lv_in = inputs.get("levels")
     check_s: int | None = None
-    check_since: str | None = None
     if isinstance(lv_in, dict):
         lv_dt = parse_ts(lv_in.get("at"))
         raw_cs = lv_in.get("check_s")
         if lv_dt is not None and 0 <= (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
-            check_s, check_since = raw_cs, norm_ts(lv_in.get("check_since"))
+            check_s = raw_cs
     first_looks = [e for e in events if e["what"] == "review" and e["end_at"] is not None and e["verdict"] is not None and e["round"] == 1][-MAX_LOOKS:]
     looks_n = len(first_looks) if first_looks else None
     repairs_n = sum(1 for e in first_looks if e["verdict"] == "repair") if first_looks else None
-    road_o = {"check_s": check_s, "check_since": check_since, "looks": looks_n, "repairs": repairs_n}
+    road_o = {"check_s": check_s, "check_since": None, "looks": looks_n, "repairs": repairs_n}
 
     # R2, R23: totals and exact schema key order
     return {

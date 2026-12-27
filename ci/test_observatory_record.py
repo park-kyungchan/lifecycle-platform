@@ -4700,6 +4700,7 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         self.assertEqual(rec["road"]["repairs"], 5)
 
     # spec: specs/ap/observatory.md#R28
+    # spec: specs/ap/observatory.md#R26
     # spec: specs/ap/observatory.md#R20
     # spec: specs/ap/observatory.md#R2
     def test_old_record_passes_check_and_new_members_enforce_schema_and_r20(self) -> None:
@@ -4755,6 +4756,7 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         self.assertEqual(rec["explained"], [{"id": "kept-item", "state": "same", "since": None}])
         self.assertEqual(rec["unexplained"], {"units": 1, "workflows": 2})
         self.assertEqual(rec["road"]["check_s"], 42)
+        self.assertIsNone(rec["road"]["check_since"])
         self.assertNotIn(SENTINEL_PATH, raw.stdout)
         self.assertNotIn(SENTINEL_SENTENCE, raw.stdout)
         self.assertNotIn(SENTINEL_HEX40, raw.stdout)
@@ -4875,6 +4877,64 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         for bad_json_p in (str(exp_fifo), str(self.root / "bad\x00.json"), str(self.root / "bad\ud800.json"), str(self.root / "bad\udc80.json")):
             with self.subTest(json_path=repr(bad_json_p)):
                 self.assertIsNone(mod.load_json_bounded(bad_json_p, 1024))
+
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_overflow_timestamps_and_deep_nesting_give_null(self) -> None:
+        mod = self._mod()
+        overflow_hi = "9999-12-31T23:59:59-01:00"
+        overflow_lo = "0001-01-01T00:00:00+01:00"
+        for ts in (overflow_hi, overflow_lo):
+            with self.subTest(parse_ts=ts):
+                self.assertIsNone(mod.parse_ts(ts))
+
+        deep_path = self.root / "levels-deep.json"
+        deep_path.write_text("[" * 100_000, encoding="utf-8")
+        self.assertIsNone(mod.load_json_bounded(str(deep_path), mod.MAX_LEVELS_BYTES))
+
+        repo_key = "park-kyungchan/lifecycle-platform"
+        base_ts = "2026-12-25T10:00:00Z"
+        good_five = [{"run": i + 1, "at": at_offset(base_ts, minutes=i), "jobs": {"CI/a": 100}} for i in range(5)]
+
+        def levels_body(read_at: str, runs: list[dict]) -> str:
+            return json.dumps({
+                "version": 1,
+                "repositories": {
+                    repo_key: {
+                        "read_at": read_at,
+                        "generation": 1,
+                        "asked": False,
+                        "runs": runs,
+                        "levels": {},
+                    }
+                },
+            })
+
+        ok_read_at = at_offset(READ_AT, minutes=-10)
+        cases = (
+            ("read-at-overflow-hi", levels_body(overflow_hi, good_five)),
+            ("read-at-overflow-lo", levels_body(overflow_lo, good_five)),
+            ("run-at-overflow-hi", levels_body(ok_read_at, good_five + [{"run": 99, "at": overflow_hi, "jobs": {"CI/a": 10}}])),
+            ("run-at-overflow-lo", levels_body(ok_read_at, good_five + [{"run": 99, "at": overflow_lo, "jobs": {"CI/a": 10}}])),
+            ("deep-nesting", None),
+        )
+        for label, body in cases:
+            with self.subTest(case=label):
+                if body is None:
+                    lv_path = deep_path
+                else:
+                    lv_path = self.root / f"levels-{label}.json"
+                    lv_path.write_text(body, encoding="utf-8")
+                st = self.root / f"st-{label}"
+                res_c = self.run_cli(["collect", "--state", str(st), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_c.returncode, res_c.stderr), (0, ""), label)
+                inp = json.loads(res_c.stdout)
+                self.assertIsNone(inp["levels"], label)
+
+                out_p = self.out_dir / f"record-{label}.json"
+                res_r = self.run_cli(["run", "--state", str(st), "--out", str(out_p), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_r.returncode, res_r.stderr), (0, ""), label)
+                rec = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(rec["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None}, label)
 
 
 class TestTimerRest(ObservatoryTestBase):
