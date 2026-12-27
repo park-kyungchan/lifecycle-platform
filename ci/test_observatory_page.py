@@ -366,8 +366,9 @@ class ObservatoryPageServerTest(unittest.TestCase):
     def test_fixture_waits_for_listen_not_socket_file_existence(self) -> None:
         fake_server = self.root / "slow_listen_server.py"
         fake_server.write_text(
-            "import signal, socket, sys, time\n"
+            "import os, signal, socket, sys, time\n"
             "sock_path = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)\n"
             "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
             "srv.bind(sock_path)\n"
             "time.sleep(0.25)\n"
