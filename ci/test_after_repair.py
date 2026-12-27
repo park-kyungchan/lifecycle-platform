@@ -1,4 +1,5 @@
 """Tests of after-repair and its invocation from lead-review."""
+import ast
 import json
 import os
 import shutil
@@ -360,6 +361,24 @@ class AfterRepairTest(unittest.TestCase):
 
     def test_04_no_child_processes_left_when_bound_reached(self):
         self.assertTrue(AFTER_REPAIR.is_file(), "after-repair script missing")
+        tree = ast.parse(REVIEW.read_text(encoding="utf-8"), filename=str(REVIEW))
+        funcs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "show_after_repair"
+        ]
+        self.assertEqual(len(funcs), 1, "expected one show_after_repair function")
+        calls = [
+            node for node in ast.walk(funcs[0])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "communicate"
+        ]
+        self.assertEqual(len(calls), 1, "expected one communicate call in show_after_repair")
+        kws = [kw.value for kw in calls[0].keywords if kw.arg == "timeout"]
+        self.assertEqual(len(kws), 1, "expected timeout keyword on communicate call")
+        self.assertIsInstance(kws[0], ast.Constant)
+        self.assertIs(type(kws[0].value), int)
+        self.assertEqual(kws[0].value, 5)
         pid_file = self.root / "child.pid"
         self.cfg["ont_spawn_file"] = str(pid_file)
         self._save()
