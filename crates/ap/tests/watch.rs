@@ -9069,7 +9069,30 @@ fn transcripts_record_forms_table() {
             format!("\"{aiza}{aiza_body}\""),
             Some("model_key"),
         ),
-        ("AIza 40 fail", format!("\"{aiza}{aiza_body}Z\""), None),
+        (
+            "AIza with a letter glued to it pass",
+            format!("\"{aiza}{aiza_body}Z\""),
+            Some("model_key"),
+        ),
+        (
+            "AIza inside base64 fail",
+            format!(
+                "\"{}/{aiza}{aiza_body}+{}\"",
+                "Ab1+".repeat(10),
+                "Cd2/".repeat(10)
+            ),
+            None,
+        ),
+        (
+            "AIza after base64 only pass",
+            format!("\"{}/{aiza}{aiza_body}\"", "Ab1+".repeat(10)),
+            Some("model_key"),
+        ),
+        (
+            "AIza in an added line of a diff pass",
+            format!("\\n+{aiza}{aiza_body}\\n"),
+            Some("model_key"),
+        ),
         (
             "AIza before + pass",
             format!("+{aiza}{aiza_body}\""),
@@ -9106,14 +9129,9 @@ fn transcripts_record_forms_table() {
             Some("model_key"),
         ),
         (
-            "sk words and digits only fail",
+            "sk words and digits only pass",
             format!("{sk}alpha-beta-1234-gamma-5678-delta-9999"),
-            None,
-        ),
-        (
-            "sk separators only fail",
-            format!("{sk}{}", "-_".repeat(20)),
-            None,
+            Some("model_key"),
         ),
         // 3. assigned_value
         (
@@ -9147,6 +9165,11 @@ fn transcripts_record_forms_table() {
             Some("assigned_value"),
         ),
         (
+            "assigned .com pass",
+            format!("token = \"{}.com\"", "a1b2".repeat(8)),
+            Some("assigned_value"),
+        ),
+        (
             "assigned .c pass",
             format!("token = \"{}.c\"", "a1b2".repeat(8)),
             Some("assigned_value"),
@@ -9162,9 +9185,9 @@ fn transcripts_record_forms_table() {
             Some("assigned_value"),
         ),
         (
-            "assigned separate pieces fail",
+            "assigned passphrase pass",
             "token = \"alpha-1234-beta-5678-gamma-9012-delta\"".into(),
-            None,
+            Some("assigned_value"),
         ),
         // 4. private_key
         (

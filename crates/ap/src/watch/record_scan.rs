@@ -50,6 +50,10 @@ pub const FORMS: [&str; 7] = [
     ENCODED_TOKEN,
 ];
 const FORMS_VERSION: u64 = 2;
+/// An assigned value with one of these endings is the name of a file.
+const FILE_ENDINGS: [&[u8]; 10] = [
+    b".json", b".md", b".txt", b".log", b".lnk", b".py", b".rs", b".ts", b".sh", b".sql",
+];
 /// The members of a decoded token object that make it a secret.
 const TOKEN_MEMBERS: [&str; 4] = ["client_secret", "refresh_token", "access_token", "id_token"];
 
@@ -71,11 +75,6 @@ fn base62_6(mut n: u32) -> [u8; 6] {
         n /= 62;
     }
     out
-}
-fn has_mixed_piece(bytes: &[u8]) -> bool {
-    bytes
-        .split(|b| !b.is_ascii_alphanumeric())
-        .any(|p| p.iter().any(u8::is_ascii_alphabetic) && p.iter().any(u8::is_ascii_digit))
 }
 fn key_body(v: &[u8]) -> bool {
     let Some(close) = v
@@ -108,15 +107,13 @@ fn keep(line: &[u8], s: scan::Span) -> bool {
         "github_token" => {
             v.len() > 40 || (v.len() == 40 && base62_6(crc32(&v[4..34])) == v[34..40])
         }
-        "model_key" if v.starts_with(b"AIza") => v.len() == 39,
-        "model_key" => has_mixed_piece(&v[3..]),
-        "assigned_value" => {
-            let file = v.iter().rposition(|b| *b == b'.').is_some_and(|d| {
-                (2..=4).contains(&(v.len() - d - 1))
-                    && v[d + 1..].iter().all(u8::is_ascii_lowercase)
-            });
-            !file && has_mixed_piece(v)
+        // Inside a base64 text: at least 40 bytes of it on both sides.
+        "model_key" if v.starts_with(b"AIza") => {
+            let b64 = |b: &&u8| b.is_ascii_alphanumeric() || b"+/".contains(b);
+            line[..s.start].iter().rev().take_while(b64).count() < 40
+                || line[s.end..].iter().take_while(b64).count() < 40
         }
+        "assigned_value" => !FILE_ENDINGS.iter().any(|e| v.ends_with(e)),
         "private_key" => key_body(v),
         _ => true,
     }
