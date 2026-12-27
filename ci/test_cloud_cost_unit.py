@@ -42,7 +42,7 @@ class CloudCostUnitTest(unittest.TestCase):
             env = {**os.environ, "PATH": f"{d}:{os.environ.get('PATH', '')}"}
             r = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True)
             self.assertTrue((d / "timeout.args").exists(), "timeout was not invoked before watch.py")
-            self.assertEqual((d / "timeout.args").read_text(), "900 python3 watch.py\n")
+            self.assertEqual((d / "timeout.args").read_text(), "-k 10 900 python3 watch.py\n")
             self.assertEqual((d / "order").read_text(), "c")
             self.assertEqual((d / "caps-run.txt").read_text(), "caps\n")
             self.assertEqual(r.returncode, 124)
