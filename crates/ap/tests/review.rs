@@ -7782,7 +7782,7 @@ fn author_session_records_and_reuses_run_on_miss() {
     let intent_id = id_of("intent", "my-intent");
     let run_key = "act-rq-session-run-1";
     let run_id = id_of("run", run_key);
-    let (start_rid, close_rid) = author_req_ids(
+    let (start_rid, _) = author_req_ids(
         "owner/repo",
         branch,
         "lead-install-2",
@@ -7790,6 +7790,7 @@ fn author_session_records_and_reuses_run_on_miss() {
         Some("high"),
         Some("my-intent"),
     );
+    let close_rid = format!("rv-author-close-{}", &hash(run_key.as_bytes())[..40]);
 
     // 1. Lookup `none` with author_session: start_run and close_run sent once each with exact
     //    parameters and caller's role/agent/session; author_run in start_unit_review, why "session".
@@ -7902,8 +7903,8 @@ fn author_session_records_and_reuses_run_on_miss() {
     s.finish();
 
     // 3. Without effort and without intent: both omitted from start_run.
-    let (start_no_opt, close_no_opt) =
-        author_req_ids("owner/repo", branch, "lead-plain", "opus", None, None);
+    let (start_no_opt, _) = author_req_ids("owner/repo", branch, "lead-plain", "opus", None, None);
+    let close_no_opt = close_rid.clone();
     let mut req_no_opt = start_request();
     req_no_opt["author_session"] = json!({"session": "lead-plain", "model": "opus"});
     let mut s = Script::new(vec![
@@ -8148,7 +8149,8 @@ fn author_session_records_and_reuses_run_on_miss() {
     s.finish();
 
     // 6. start_run refused: review starts without author_run, why "session_refused".
-    let (sr_id, cr_id) = author_req_ids("owner/repo", branch, "lead-install-2", "opus", None, None);
+    let (sr_id, _) = author_req_ids("owner/repo", branch, "lead-install-2", "opus", None, None);
+    let cr_id = close_rid.clone();
     let mut start_refused = apply_with_actor(
         "start_run",
         sr_id.clone(),
@@ -8260,6 +8262,138 @@ fn author_session_records_and_reuses_run_on_miss() {
             json!({"found": null, "matched": 0, "why": "session_refused"}),
             "{bad}"
         );
+        s.finish();
+    }
+
+    // 9. Existing marker reuse (R23): earliest started_at (then key), closed or running.
+    let marker = |k: &str, started: &str, status: &str, rec: Option<&str>| {
+        let mut o = run_obj(k, trace, "lead", status, "ok", started, None);
+        let f = o["head"]["fields"].as_object_mut().unwrap();
+        f.insert(
+            "runtime".into(),
+            json!({"kind": "value", "value": "claude"}),
+        );
+        if status == "running" {
+            f.remove("state");
+        }
+        if let Some(p) = rec {
+            f.insert("record".into(), json!({"kind": "value", "value": p}));
+        }
+        o
+    };
+    let close_key = |k: &str| {
+        let rid = format!("rv-author-close-{}", &hash(k.as_bytes())[..40]);
+        let id = id_of("run", k);
+        apply_with_actor(
+            "close_run",
+            rid,
+            (None, None),
+            json!({"run": id, "state": "ok"}),
+            "applied",
+            json!([{"change": "update", "id": id}]),
+            Some(5_000),
+        )
+    };
+    let m1 = marker("marker-1", "2026-11-14T08:00:00Z", "closed", None);
+    let m2 = marker("marker-0", "2026-11-14T08:05:00Z", "closed", None);
+    let m_tie = marker("marker-a", "2026-11-14T08:00:00Z", "closed", None);
+    let m_run = marker("marker-run", "2026-11-14T08:00:00Z", "running", None);
+    let r_rec = marker(
+        "lead-rec",
+        "2026-11-14T08:00:00Z",
+        "closed",
+        Some("/tmp/lead.run.json"),
+    );
+    let r_impl = run_obj(
+        "r-impl-1",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let (sr_e, _) = author_req_ids("owner/repo", branch, "lead-2", "opus", Some("high"), None);
+    let new_id = id_of("run", "marker-new");
+    let start_e = apply_with_actor(
+        "start_run",
+        sr_e,
+        (None, None),
+        json!({"role": "lead", "runtime": "claude", "model": "opus", "effort": "high", "session": "lead-2", "trace_id": trace}),
+        "applied",
+        json!([{"change": "initial", "id": new_id}]),
+        Some(5_000),
+    );
+    let ses = |k: &str| json!({"found": k, "matched": 0, "why": "session"});
+    // (a) new head, other effort; (b) other session, tie-break; (c) running marker closed;
+    // (d) implementer wins; (e) lead run with record is ignored.
+    for (h, sess, eff, runs, extra, ar, want) in [
+        (
+            head2,
+            "lead-1",
+            "low",
+            vec![m2, m1.clone()],
+            vec![],
+            "marker-1",
+            ses("marker-1"),
+        ),
+        (
+            head2,
+            "lead-2",
+            "medium",
+            vec![m_tie, m1.clone()],
+            vec![],
+            "marker-1",
+            ses("marker-1"),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![m_run],
+            vec![close_key("marker-run")],
+            "marker-run",
+            ses("marker-run"),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![m1, r_impl],
+            vec![],
+            "r-impl-1",
+            json!({"found": "r-impl-1", "matched": 1, "why": null}),
+        ),
+        (
+            HEAD,
+            "lead-2",
+            "high",
+            vec![r_rec],
+            vec![start_e, close_key("marker-new")],
+            "marker-new",
+            ses("marker-new"),
+        ),
+    ] {
+        let mut r = start_request();
+        r["head"] = json!(h);
+        r["author_session"] = json!({"session": sess, "model": "opus", "effort": eff});
+        let mut steps = vec![
+            search_reviews(vec![]),
+            pr_branch(h, branch, false),
+            search_units(vec![]),
+            missing_derived_review_for(h, None, ""),
+            search_author_runs(trace, runs),
+        ];
+        steps.extend(extra);
+        steps.push(start_apply_for(
+            h,
+            None,
+            None,
+            json!({"author_run": id_of("run", ar)}),
+        ));
+        let mut s = Script::new(steps);
+        let (v, c) = execute(&mut s, "start", &r).unwrap();
+        assert_eq!((c, &v["author_run_search"]), (0, &want));
         s.finish();
     }
 }

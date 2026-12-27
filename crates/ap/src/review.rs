@@ -1132,11 +1132,67 @@ fn parse_author_session(raw: &Value) -> Option<AuthorSession<'_>> {
     })
 }
 
+fn close_author_marker(
+    s: &mut impl System,
+    r: &Value,
+    run_id: &Value,
+    deadline: std::time::Instant,
+) {
+    let ms = time_left(s, deadline);
+    if ms > 0
+        && let Some(key) = run_id["native_key"].as_str()
+    {
+        let rid = format!("rv-author-close-{}", &digest(key.as_bytes())[..40]);
+        let _ = apply_within(
+            s,
+            r,
+            "close_run",
+            rid,
+            json!({"run": run_id, "state": "ok"}),
+            ms,
+        );
+    }
+}
+
+fn pick_author_marker<'a>(objects: &'a [Value], trace_id: &str, now: u64) -> Option<&'a Value> {
+    let absent = |o: &Value, k: &str| match o["head"]["fields"].get(k) {
+        None => true,
+        Some(f) => f["kind"] == "missing" || (f["kind"] == "value" && f["value"].is_null()),
+    };
+    objects
+        .iter()
+        .filter_map(|o| {
+            let started = field(o, "started_at")
+                .as_str()
+                .and_then(crate::run::parse_rfc3339)?;
+            let status = field(o, "status");
+            (complete_id(&o["id"])
+                && o["id"]["object_type"] == "run"
+                && field(o, "trace_id").as_str() == Some(trace_id)
+                && field(o, "role") == "lead"
+                && field(o, "runtime") == "claude"
+                && absent(o, "record")
+                && absent(o, "unit")
+                && (status == "running" || (status == "closed" && field(o, "state") == "ok"))
+                && now <= started.saturating_add(AUTHOR_RUN_MAX_AGE_SECS))
+            .then_some((started, o))
+        })
+        .min_by_key(|(s, o)| {
+            (
+                *s,
+                field(o, "started_at").as_str().unwrap_or(""),
+                o["id"]["native_key"].as_str().unwrap_or(""),
+            )
+        })
+        .map(|(_, o)| o)
+}
+
 /// Records the caller-declared `author_session` as a closed `lead`/`claude` run marker with
-/// request ids derived from `(repository, branch, session, model, effort, intent)`
-/// (`specs/ap/review.md` R23). Both applies share `AUTHOR_SESSION_MS`. Never refuses the review:
-/// malformed input or a failed `start_run` returns `why: "session_refused"`; if `start_run`
-/// succeeded and `close_run` failed, the existing run is still named with `why: "session"`.
+/// `start_run`'s request id derived from `(repository, branch, session, model, effort, intent)`
+/// and `close_run`'s from the run's key (`specs/ap/review.md` R23). Both applies share
+/// `AUTHOR_SESSION_MS`. Never refuses the review: malformed input or a failed `start_run` returns
+/// `why: "session_refused"`; if `start_run` succeeded and `close_run` failed, the existing run is
+/// still named with `why: "session"`.
 fn record_author_session(
     s: &mut impl System,
     r: &Value,
@@ -1169,9 +1225,7 @@ fn record_author_session(
         intent_key,
     ])
     .to_string();
-    let h = &digest(key_input.as_bytes())[..40];
-    let start_req = format!("rv-author-start-{h}");
-    let close_req = format!("rv-author-close-{h}");
+    let start_req = format!("rv-author-start-{}", &digest(key_input.as_bytes())[..40]);
     let mut start_params = json!({
         "role": "lead",
         "runtime": "claude",
@@ -1205,11 +1259,7 @@ fn record_author_session(
     }
     let run_id = edits[0]["id"].clone();
     let run_key = run_id["native_key"].as_str().map(str::to_owned);
-    let close_ms = time_left(s, deadline);
-    if close_ms > 0 {
-        let close_params = json!({"run": run_id, "state": "ok"});
-        let _ = apply_within(s, r, "close_run", close_req, close_params, close_ms);
-    }
+    close_author_marker(s, r, &run_id, deadline);
     (
         Some(run_id),
         AuthorRunSearch {
@@ -1460,6 +1510,27 @@ fn resolve_author_run(
         .collect();
     let matched = matches.len();
     if matched == 0 {
+        if r.get("author_session")
+            .filter(|v| !v.is_null())
+            .and_then(parse_author_session)
+            .is_some()
+            && let Some(marker) = pick_author_marker(objects, &trace_id, now)
+        {
+            let run_id = marker["id"].clone();
+            let run_key = run_id["native_key"].as_str().map(str::to_owned);
+            if field(marker, "status") == "running" {
+                let close_deadline = s.now() + std::time::Duration::from_millis(AUTHOR_SESSION_MS);
+                close_author_marker(s, r, &run_id, close_deadline);
+            }
+            return (
+                Some(run_id),
+                AuthorRunSearch {
+                    found: run_key,
+                    matched: 0,
+                    why: Some("session"),
+                },
+            );
+        }
         return miss("none");
     }
     fn run_sort_key(o: &Value) -> (&str, &str, &str) {
