@@ -308,8 +308,9 @@ def main(argv):
             if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_") and err != "policy_apply_refused")):
                 stop_all = "stopped" if err == "stopped" else "policy_changed"; return False
             if rc != 0:
-                if err == "policy_apply_refused": fail_arch(st, rid, err); st["error"] = err; return False
-                return fail_arch(st, rid, err or "prune_failed")
+                c, after = err or "prune_failed", load_log(dir_fd).get(rid) or {}
+                if c == "policy_apply_refused" or (after.get("state") == "pruned" and after.get("prune_policy_id")): fail_arch(st, rid, c); st["error"] = c; return False
+                return fail_arch(st, rid, c)
             streak = 0; ok_ids.add(rid); attempted.add(rid); st["pruned"] += 1
             return True
 

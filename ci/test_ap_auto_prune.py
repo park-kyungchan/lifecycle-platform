@@ -118,7 +118,16 @@ FAKE_ARCHIVE = textwrap.dedent("""\
             prev_b, rem_b = cfg["prune_after_cut"].pop(rid); save_cfg()
             rec = dict(cur, state="pruned", bytes_freed=prev_b + rem_b, prune_policy_id=pol_key)
         elif rid in cfg.get("fail_after_pruned", {}):
-            rec = dict(cur, state="pruned", prune_policy_id=pol_key, bytes_freed=cfg["fail_after_pruned"][rid])
+            spec = cfg["fail_after_pruned"][rid]
+            if isinstance(spec, dict):
+                rec = dict(cur, state="pruned", prune_policy_id=pol_key, bytes_freed=spec.get("bytes_freed", 0))
+                append_log(rec)
+                if spec.get("sleep"):
+                    time.sleep(spec["sleep"])
+                if spec.get("no_err"):
+                    sys.exit(spec.get("rc", 1))
+                err(spec.get("rc", 3), spec.get("code", "policy_apply_refused"))
+            rec = dict(cur, state="pruned", prune_policy_id=pol_key, bytes_freed=spec)
             append_log(rec); err(3, "policy_apply_refused")
         elif rid in cfg.get("prune_stay_restorable", []):
             rec = dict(cur, state="restorable", bytes_freed=0)
@@ -927,7 +936,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual(out["reason"], "stopped")
 
     # spec: specs/ap/archive.md#R65
-    def test_policy_apply_refused_fails_archive_and_continues(self):
+    def test_policy_apply_refused_ends_the_class(self):
         # Cell 1: two restorable archives, store refuses the first -> one prune, no upload, degraded
         self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
         self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
@@ -974,6 +983,72 @@ class ApAutoPruneTest(unittest.TestCase):
         members3 = self.passes()[-1]["parameters"]["members"]
         self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "policy_apply_refused", "detail": ""}, members3)
         self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "policy_apply_refused", "detail": ""}, members3)
+
+    # spec: specs/ap/archive.md#R65
+    def test_prune_failed_after_log_pruned_ends_class(self):
+        # (a) two restorable archives, first ends with timeout after log says pruned -> one prune, no upload
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"fail_after_pruned": {"r1": {"bytes_freed": 700, "sleep": 10}},
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out_a = self.run_runner(extra=("--verb-timeout", "0.2", "--term-grace", "0.1"))
+        cs_a = out_a["classes"]["agy-sessions"]
+        self.assertEqual((out_a["status"], out_a["freed_bytes"]), ("degraded", 700))
+        self.assertEqual((cs_a["error"], cs_a["pruned"], cs_a["failed_archives"], cs_a["uploaded"]), ("timeout", 0, 1, 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        members_a = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "timeout", "detail": ""}, members_a)
+        self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "timeout", "detail": ""}, members_a)
+        saved_log_a = (self.state / "log.jsonl").read_text()
+        saved_last_a = (self.state / "auto-prune-last.json").read_text()
+
+        # (d) next pass after (a), store healthy -> first is finished first, then the second
+        self.clear_logs()
+        (self.state / "log.jsonl").write_text(saved_log_a)
+        (self.state / "auto-prune-last.json").write_text(saved_last_a)
+        self.set_archive_cfg({"close_pruned": ["r1"]})
+        out_d = self.run_runner()
+        cs_d = out_d["classes"]["agy-sessions"]
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+        self.assertEqual((out_d["status"], cs_d["error"], cs_d["pruned"], cs_d["failed_archives"]), ("ok", None, 2, 0))
+        log_d = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
+        self.assertEqual(log_d["r1"]["state"], "closed")
+        self.assertEqual(log_d["r2"]["state"], "pruned")
+
+        # (b) same as (a) with exit 1 and no error line -> one prune, no upload, exit_1
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"fail_after_pruned": {"r1": {"bytes_freed": 700, "rc": 1, "no_err": True}},
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out_b = self.run_runner()
+        cs_b = out_b["classes"]["agy-sessions"]
+        self.assertEqual((out_b["status"], out_b["freed_bytes"]), ("degraded", 700))
+        self.assertEqual((cs_b["error"], cs_b["pruned"], cs_b["failed_archives"], cs_b["uploaded"]), ("exit_1", 0, 1, 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        members_b = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "exit_1", "detail": ""}, members_b)
+        self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "exit_1", "detail": ""}, members_b)
+
+        # (c) first ends with exit 3 and record still restorable -> second has its turn
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"fail_prune": ["r1"],
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out_c = self.run_runner()
+        cs_c = out_c["classes"]["agy-sessions"]
+        self.assertEqual((out_c["status"], cs_c["error"], cs_c["pruned"], cs_c["failed_archives"], cs_c["uploaded"]), ("degraded", None, 2, 1, 1))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2", "n1"])
+        members_c = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "delete_failed", "detail": ""}, members_c)
+        self.assertFalse(any(m["member"] == "class:agy-sessions" for m in members_c))
 
 
 if __name__ == "__main__":

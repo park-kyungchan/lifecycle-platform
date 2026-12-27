@@ -87,6 +87,7 @@ REAL_ARCHIVE_CODES = (
     "archive_bytes_missing",
     "source_changed",
     "timeout",
+    "exit_1",
 )
 GATE_REFUSAL_CODES = (
     "grace_not_elapsed",
@@ -289,8 +290,14 @@ def _gen_runner_scenario(rng):
                 fail_rc = 2
             elif fail_code in GATE_REFUSAL_CODES:
                 fail_rc = 2
+            elif fail_code == "exit_1":
+                fail_rc = 1
             else:
                 fail_rc = rng.choice((2, 3))
+        after_pruned = bool(fail_code) and fail_rc != 2 and (
+            fail_code == "policy_apply_refused"
+            or (fail_code in ("timeout", "exit_1") and rng.random() < 0.5)
+        )
         archives.append({
             "id": rid,
             "state": st,
@@ -301,6 +308,7 @@ def _gen_runner_scenario(rng):
             "fail_code": fail_code,
             "fail_rc": fail_rc,
             "always_fail": bool(fail_code) and rng.random() < 0.6,
+            "after_pruned": after_pruned,
         })
     policy_kind = rng.choice(POLICY_KINDS)
     store_mode = rng.choice(STORE_MODES)
@@ -336,6 +344,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
         init_log = {}
         store_states = {}
         archive_fail = {}
+        archive_after_pruned = set()
         for a in scenario["archives"]:
             rec = {
                 "id": a["id"],
@@ -357,6 +366,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 store_states[a["id"]] = a["state"]
             if a["fail_code"]:
                 archive_fail[a["id"]] = (a["fail_rc"], a["fail_code"], a["always_fail"])
+                if a.get("after_pruned"):
+                    archive_after_pruned.add(a["id"])
 
         def write_log_line(rec):
             with open(log_path, "a", encoding="utf-8") as f:
@@ -382,6 +393,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
         busy_next = False
         drive_away_left = 0
         timeout_next = False
+        timeout_after_prune = False
         partial_prune_next = False
         ev_by_pass = {}
         for ev in events:
@@ -396,7 +408,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             }
 
         def apply_event(ev):
-            nonlocal policies, now_iso, busy_next, drive_away_left, timeout_next, partial_prune_next, upload_seq
+            nonlocal policies, now_iso, busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, upload_seq
             k = ev["kind"]
             if k == "promote":
                 if not policies:
@@ -425,6 +437,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 drive_away_left = ev.get("k", 2)
             elif k == "timeout_call":
                 timeout_next = True
+                timeout_after_prune = ev.get("k", 1) % 2 == 0
             elif k == "partial_prune":
                 partial_prune_next = True
             elif k == "new_conv":
@@ -458,7 +471,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 return self._out, self._err
 
         def run_one_pass(pass_idx, pass_events, calm=False):
-            nonlocal busy_next, drive_away_left, timeout_next, partial_prune_next, store_unreadable, now_iso, policies
+            nonlocal busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, store_unreadable, now_iso, policies
             runner_mod._TERM_REQUESTED = False
             runner_mod._ACTIVE_PGID = None
             os.environ["AP_ARCHIVE_NOW"] = now_iso
@@ -472,7 +485,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             begun_prunes = []
             pruned_this_pass = []
             failed_this_pass = set()
-            refused_store_write = None
+            unrecorded_prune = None
             recorded_passes = []
             events_pending = list(pass_events)
             violation = None
@@ -492,7 +505,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                     violation = (rule, detail)
 
             def fake_run_archive(cmd, env, timeout, grace):
-                nonlocal busy_next, drive_away_left, timeout_next, partial_prune_next, refused_store_write
+                nonlocal busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, unrecorded_prune
                 # cmd = [py, "-I", "-B", ap_archive, *args]
                 args = cmd[4:]
                 snap_before_events = snapshot_env()
@@ -515,18 +528,29 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                         fail_viol("W1.3", f"prune({rid}) on invalid log state={None if cur_rec is None else cur_rec.get('state')}")
                     if rid in failed_this_pass:
                         fail_viol("W1.3", f"prune({rid}) after it already failed in this pass")
-                    if refused_store_write is not None:
-                        fail_viol("W1.7", f"prune({rid}) called after policy_apply_refused on {refused_store_write} in the same pass")
+                    if unrecorded_prune is not None:
+                        fail_viol("W1.7", f"prune({rid}) called after failed prune {unrecorded_prune[1]} left {unrecorded_prune[0]} pruned in the same pass")
+
+                if verb == "upload" and len(args) == 2 and args[1] == "agy-sessions" and unrecorded_prune is not None:
+                    fail_viol("W1.7", f"upload({args[1]}) called after failed prune {unrecorded_prune[1]} left {unrecorded_prune[0]} pruned in the same pass")
 
                 if timeout_next:
+                    write_pruned = timeout_after_prune
                     timeout_next = False
+                    timeout_after_prune = False
                     if verb == "prune" and args[1] in read_log():
-                        if args[1] not in failed_this_pass:
-                            failed_this_pass.add(args[1])
+                        rid = args[1]
+                        if write_pruned:
+                            cur = read_log()[rid]
+                            write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key))
+                        if rid not in failed_this_pass:
+                            failed_this_pass.add(rid)
                         if pol_key not in already_enforced_keys:
-                            begun_prunes.append(args[1])
+                            begun_prunes.append(rid)
                             if len(begun_prunes) > 1:
                                 fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
+                        if unrecorded_prune is None and read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed":
+                            unrecorded_prune = (rid, "timeout", 3)
                     return 3, None, "timeout"
 
                 if busy_next:
@@ -539,10 +563,14 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                         rid = args[2] if args[:2] == ["upload", "--verify"] else (args[1] if verb != "upload" else None)
                         if rid:
                             failed_this_pass.add(rid)
-                    if verb == "prune" and pol_key not in already_enforced_keys:
-                        begun_prunes.append(args[1])
-                        if len(begun_prunes) > 1:
-                            fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
+                    if verb == "prune":
+                        rid = args[1]
+                        if pol_key not in already_enforced_keys:
+                            begun_prunes.append(rid)
+                            if len(begun_prunes) > 1:
+                                fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
+                        if unrecorded_prune is None and read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed":
+                            unrecorded_prune = (rid, "remote_failed", 3)
                     return 3, None, "remote_failed"
 
                 if verb == "plan":
@@ -606,13 +634,19 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                         if not always:
                             del archive_fail[rid]
                         if rc != 2:
+                            if rid in archive_after_pruned:
+                                cur = read_log()[rid]
+                                write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key))
                             if pol_key not in already_enforced_keys:
                                 begun_prunes.append(rid)
                                 if len(begun_prunes) > 1:
                                     fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
                         failed_this_pass.add(rid)
-                        if code == "policy_apply_refused" and refused_store_write is None:
-                            refused_store_write = rid
+                        if unrecorded_prune is None and (
+                            code == "policy_apply_refused"
+                            or (read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed")
+                        ):
+                            unrecorded_prune = (rid, code, rc)
                         return rc, None, code
                     if pol_key not in already_enforced_keys:
                         begun_prunes.append(rid)
@@ -746,11 +780,21 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 pruned_member = any(m.get("reason_code") == "pruned" for m in members)
                 if pruned_member and not pruned_this_pass:
                     return ("W1.5", f"reason_code=pruned but nothing pruned: {members}")
-                if refused_store_write is not None and not any(
-                    m["member"] == f"archive:{refused_store_write}" and m["member_result"] == "failed" and m["reason_code"] == "policy_apply_refused"
-                    for m in members
-                ):
-                    return ("W1.7", f"policy_apply_refused on {refused_store_write} not reported as archive failure: {members}")
+                if unrecorded_prune is not None:
+                    bad_rid, bad_code, bad_rc = unrecorded_prune
+                    if bad_rc == 2 and bad_code == "busy":
+                        pass
+                    elif bad_rc in (2, 3) and (bad_code == "stopped" or (isinstance(bad_code, str) and bad_code.startswith("policy_") and bad_code != "policy_apply_refused")):
+                        pass
+                    elif bad_code in runner_mod.CLASS_STOP_CODES:
+                        if not any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" and m["reason_code"] == bad_code for m in members):
+                            return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) did not fail class: {members}")
+                    else:
+                        if not (
+                            any(m["member"] == f"archive:{bad_rid}" and m["member_result"] == "failed" and m["reason_code"] == bad_code for m in members)
+                            and any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" and m["reason_code"] == bad_code for m in members)
+                        ):
+                            return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) not reported as archive+class failure: {members}")
 
             return None
 
