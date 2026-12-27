@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tests for scripts/ap-auto-prune and deploy/ap-disk-auto-prune.{service,timer}."""
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -92,6 +94,7 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         if rid in cfg.get("busy_prune", []): err(2, "busy")
         if rid in cfg.get("stop_prune", {}): err(cfg["stop_prune"][rid], "stopped")
         if rid in cfg.get("policy_prune", {}): err(*cfg["policy_prune"][rid])
+        if rid in cfg.get("refuse_prune", {}): err(*cfg["refuse_prune"][rid])
         if rid in cfg.get("fail_prune", []): err(3, "delete_failed")
         cur = read_log()[rid]
         pol_key = args[args.index("--policy") + 1] if "--policy" in args else ""
@@ -116,6 +119,8 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         append_log(rec)
         if cfg.get("stop_after_prune") == rid:
             open(os.path.join(state, "STOP"), "w").close()
+        if rid in cfg.get("clock_after_prune", {}):
+            open(os.path.join(state, "fake_clock"), "w").write(cfg["clock_after_prune"][rid])
         if cfg.get("mutate_policy_after_prune") == rid:
             ont_p = os.path.join(state, "fake_ont.json")
             oc = json.load(open(ont_p))
@@ -148,8 +153,15 @@ FAKE_ONT = textwrap.dedent("""\
         if cfg.get("gate_error"):
             print(json.dumps({"error": {"code": cfg["gate_error"]}})); sys.exit(2)
         wt = body["parameters"]["archive_word_target"]
-        ans = cfg.get("gate_answers", {}).get(wt, cfg.get("default_gate", "policy_not_enforced"))
-        print(json.dumps({"answer": ans, "domain": "work", "function": "sql_auto_prune_gate_ok"}))
+        pk = body["parameters"]["policy_key"]
+        pol = next((p for p in cfg.get("policies", []) if (p.get("id") or {}).get("native_key") == pk), None)
+        mode = (((pol or {}).get("head") or {}).get("fields") or {}).get("mode", {}).get("value")
+        fb = "ok" if mode == "enforce" else "policy_not_enforced"
+        ans = cfg.get("gate_answers", {}).get(wt, cfg.get("default_gate", fb))
+        if ans == "__missing__":
+            print(json.dumps({"domain": "work", "function": "sql_auto_prune_gate_ok"}))
+        else:
+            print(json.dumps({"answer": ans, "domain": "work", "function": "sql_auto_prune_gate_ok"}))
     elif args[:2] == ["action", "apply"]:
         if cfg.get("record_pass_unreadable"):
             sys.stdout.write("not json"); sys.exit(0)
@@ -434,13 +446,14 @@ class ApAutoPruneTest(unittest.TestCase):
         fd = mod.open_state_dir(str(self.state))
         try:
             seq = iter([(200, 100), (300, 160), (200, 100), (300, 198), (300, 198), (400, 296)])
-            with mock.patch.object(mod, "CPU_SAMPLE_SECONDS", 0.0), \
-                 mock.patch.object(mod, "mem_available_bytes", return_value=4_000_000_000), \
-                 mock.patch.object(mod, "read_proc_stat", side_effect=lambda _p: next(seq)):
-                self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "ok")
-                self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "host_busy")
-            with mock.patch.object(mod, "mem_available_bytes", return_value=100_000_000):
-                self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "host_busy")
+            with mock.patch.dict(os.environ, {"AP_ARCHIVE_NOW": NOW_ISO}):
+                with mock.patch.object(mod, "CPU_SAMPLE_SECONDS", 0.0), \
+                     mock.patch.object(mod, "mem_available_bytes", return_value=4_000_000_000), \
+                     mock.patch.object(mod, "read_proc_stat", side_effect=lambda _p: next(seq)):
+                    self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "ok")
+                    self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "host_busy")
+                with mock.patch.object(mod, "mem_available_bytes", return_value=100_000_000):
+                    self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "host_busy")
         finally:
             os.close(fd)
 
@@ -536,6 +549,172 @@ class ApAutoPruneTest(unittest.TestCase):
             self.assertIn(needle, svc)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("00/2:", tmr)
+
+    # spec: specs/ap/archive.md#R65
+    def test_enforce_gate_blocks_middle_record_counts_and_continues_uploads(self):
+        self.set_ont_cfg({
+            "policies": [make_policy(mode="enforce")],
+            "gate_answers": {"ap-archive:agy-sessions:g2": "grace_not_elapsed"},
+        })
+        self.seed_log([
+            make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("p1", state="pruned", size=50, bytes_freed=10, prune_policy_id="pol-v3-1"),
+            make_rec("g1", state="restorable", size=100),
+            make_rec("g2", state="restorable", size=200),
+            make_rec("g3", state="restorable", size=300),
+        ])
+        self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("u1", state="verified", size=400)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        pruned_ids = [c[1] for c in self.archive_calls() if c[0] == "prune"]
+        gate_targets = [c["body"]["parameters"]["archive_word_target"] for c in self.ont_calls() if c["args"] == ["fn", "sql_auto_prune_gate_ok"]]
+        self.assertEqual((out["status"], cs["error"]), ("ok", None))
+        self.assertEqual(pruned_ids, ["g1", "g3", "p1", "u1"])
+        self.assertEqual((cs["pruned"], cs["uploaded"], cs["gate_blocked"], cs["gate"]), (4, 1, 1, {"grace_not_elapsed": 1}))
+        self.assertNotIn("ap-archive:agy-sessions:p1", gate_targets)
+        self.assertIn("ap-archive:agy-sessions:g2", gate_targets)
+
+    # spec: specs/ap/archive.md#R65
+    def test_fresh_upload_blocked_by_grace_then_pruned_one_day_later(self):
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1")])
+        self.set_ont_cfg({
+            "policies": [make_policy(mode="enforce")],
+            "gate_answers": {"ap-archive:agy-sessions:u1": "grace_not_elapsed"},
+        })
+        self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("u1", state="verified", size=150)]}})
+        out1 = self.run_runner(now_iso="2026-12-26T08:00:00Z")
+        calls1 = self.archive_calls()
+        cs1 = out1["classes"]["agy-sessions"]
+        self.assertEqual((out1["status"], cs1["error"], cs1["uploaded"], cs1["proved"], cs1["pruned"]), ("ok", None, 1, 1, 0))
+        self.assertEqual((cs1["gate_blocked"], cs1["gate"]), (1, {"grace_not_elapsed": 1}))
+        self.assertFalse(any(c[0] == "prune" for c in calls1))
+        prove_idx = calls1.index(["prove", "u1"])
+        self.assertIn(["plan", "agy-sessions"], calls1[prove_idx + 1:])
+        # One day later: gate now answers ok -> pruned
+        self.clear_logs()
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        out2 = self.run_runner(now_iso="2026-12-27T08:00:00Z")
+        cs2 = out2["classes"]["agy-sessions"]
+        self.assertEqual((out2["status"], cs2["pruned"], cs2["gate_blocked"], cs2["gate"]), ("ok", 1, 0, {}))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["u1"])
+
+    # spec: specs/ap/archive.md#R65
+    def test_every_gate_code_from_gate_and_from_prune_exit2_not_failure(self):
+        mod = load_runner()
+        want = ("grace_not_elapsed", "bytes_day_exceeded", "bytes_cycle_exceeded", "files_cycle_exceeded", "active_hold_blocks_prune")
+        self.assertEqual(mod.GATE_CODES, want)
+        for code in want:
+            with self.subTest(source="gate", code=code):
+                self.clear_logs()
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               make_rec("g1", state="restorable", size=100), make_rec("g2", state="restorable", size=200)])
+                self.set_archive_cfg({})
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")], "gate_answers": {"ap-archive:agy-sessions:g1": code}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["gate_blocked"], cs["gate"]), ("ok", None, 1, 1, {code: 1}))
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g2"])
+            with self.subTest(source="prune_exit2", code=code):
+                self.clear_logs()
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               make_rec("g1", state="restorable", size=100), make_rec("g2", state="restorable", size=200)])
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                self.set_archive_cfg({"refuse_prune": {"g1": [2, code]}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["gate_blocked"], cs["gate"]), ("ok", None, 1, 1, {code: 1}))
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1", "g2"])
+        # policy_not_enforced in enforce is blocked (not ok)
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"), make_rec("g1", state="restorable", size=100)])
+        self.set_archive_cfg({})
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")], "gate_answers": {"ap-archive:agy-sessions:g1": "policy_not_enforced"}})
+        out_pne = self.run_runner()
+        cs_pne = out_pne["classes"]["agy-sessions"]
+        self.assertEqual((out_pne["status"], cs_pne["pruned"], cs_pne["gate"]), ("ok", 0, {"policy_not_enforced": 1}))
+        # Missing answer in enforce sets gate_unreadable
+        self.clear_logs()
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")], "gate_answers": {"ap-archive:agy-sessions:g1": "__missing__"}})
+        out_miss = self.run_runner()
+        self.assertEqual(out_miss["classes"]["agy-sessions"]["error"], "gate_unreadable")
+
+    # spec: specs/ap/archive.md#R65
+    def test_unknown_word_from_prune_and_exit3_gate_word_still_fail(self):
+        for rc, code in ((2, "weird_refusal"), (3, "grace_not_elapsed")):
+            with self.subTest(rc=rc, code=code):
+                self.clear_logs()
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"), make_rec("g1", state="restorable", size=100)])
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                self.set_archive_cfg({"refuse_prune": {"g1": [rc, code]}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["gate_blocked"], cs["gate"]), ("degraded", code, 0, {}))
+                self.assertTrue(any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" for m in self.passes()[-1]["parameters"]["members"]))
+
+    # spec: specs/ap/archive.md#R65
+    def test_first_enforced_pass_blocked_record_does_not_count_as_the_one(self):
+        for case, ont_extra, arch_cfg in (
+            ("blocked_by_gate", {"gate_answers": {"ap-archive:agy-sessions:g1": "grace_not_elapsed"}}, {}),
+            ("blocked_by_prune_exit2", {}, {"refuse_prune": {"g1": [2, "active_hold_blocks_prune"]}}),
+        ):
+            with self.subTest(case=case):
+                self.clear_logs()
+                self.set_ont_cfg(dict({"policies": [make_policy(key="pol-new", mode="enforce")]}, **ont_extra))
+                self.set_archive_cfg(arch_cfg)
+                self.seed_log([
+                    make_rec("g1", state="restorable", size=100),
+                    make_rec("g2", state="restorable", size=200),
+                    make_rec("g3", state="restorable", size=300),
+                ])
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["gate_blocked"]), ("ok", None, 1, 1))
+                self.assertEqual(out["freed_bytes"], 200)
+                self.assertNotIn(["prune", "g3"], [c[:2] for c in self.archive_calls()])
+
+    # spec: specs/ap/archive.md#R65
+    def test_lesson_hours_starts_mid_pass_stops_after_first_archive(self):
+        mod = load_runner()
+        self.seed_log([
+            make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+            make_rec("g1", state="restorable", size=100),
+            make_rec("g2", state="restorable", size=200),
+        ])
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.set_archive_cfg({"clock_after_prune": {"g1": "2026-12-28T05:00:05Z"}})
+        clock_file = self.state / "fake_clock"
+        def fake_epoch():
+            ts = clock_file.read_text(encoding="utf-8").strip() if clock_file.exists() else "2026-12-28T04:59:50Z"
+            return mod.parse_utc(ts)
+        old_term, old_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+        buf = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": str(self.state), "AP_BACKUP_CONFIG": str(self.cfg_path), "AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS": "0"}), \
+                 mock.patch.object(mod, "current_epoch", side_effect=fake_epoch), \
+                 contextlib.redirect_stdout(buf):
+                rc = mod.main(["--state", str(self.state), "--config", str(self.cfg_path),
+                               "--ap-archive", str(self.fake_arch), "--ont", str(self.fake_ont),
+                               "--free-bytes", "10000000000", "--load-wait", "0.2", "--load-poll", "0.05"])
+        finally:
+            mod._TERM_REQUESTED = False
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue().strip().splitlines()[-1])
+        self.assertEqual((out["status"], out["reason"], out["ended_at"]), ("ok", "lesson_hours", "2026-12-28T05:00:05Z"))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
+        # One function answers both stop and lesson hours, and wait_for_host_room uses it.
+        fd = mod.open_state_dir(str(self.state))
+        try:
+            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T05:00:05Z")):
+                self.assertEqual(mod.stop_reason(fd), "lesson_hours")
+                self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "lesson_hours")
+            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T04:59:50Z")):
+                self.assertIsNone(mod.stop_reason(fd))
+                (self.state / "STOP").write_text("", encoding="utf-8")
+                self.assertEqual(mod.stop_reason(fd), "stopped")
+        finally:
+            os.close(fd)
 
 
 if __name__ == "__main__":
