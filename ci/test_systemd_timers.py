@@ -29,6 +29,7 @@ RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
 # A timer that is not in TIMERS stands here with what tells of its silence instead.
 UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
+    "ap-observatory-record": "the record holds made_at (specs/ap/observatory.md R22), so its reader sees when it is silent",
     "ont-backup-academy": "hourly backup of the academy store; `records` finds its missing copy (specs/ap/watch.md R13, `backup copy stale academy`)",
 }
 

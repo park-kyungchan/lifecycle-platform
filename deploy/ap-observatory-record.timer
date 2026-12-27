@@ -1,0 +1,12 @@
+[Unit]
+Description=Write the observatory record every five minutes at minute 1
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/observatory.md
+
+[Timer]
+OnCalendar=*-*-* *:01/5:00 UTC
+RandomizedDelaySec=0s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
