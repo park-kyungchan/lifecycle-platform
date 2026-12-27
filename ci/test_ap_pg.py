@@ -916,6 +916,25 @@ class Dump(Bed):
         self.assertEqual(out.get("removed"), [old[0]], out)
         self.assertEqual(out["kept_not_on_drive"], old[1:5])
 
+    # spec: specs/ap/archive.md#R61, R62
+    def test_dump_dumps_not_on_drive_reports_counts_missing(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "state-missing-counts"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 7)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        code, out, _ = self.ap_pg(
+            "dump",
+            AP_ARCHIVE_STATE=str(state),
+            FAKE_DATABASES="corpus",
+            FAKE_SNAPSHOT_MODE="lock_timeout",
+        )
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        self.assertEqual(out.get("counts_missing"), ["corpus"], out)
+        self.assertTrue(Path(out["file"]).is_file(), out)
+        self.assertEqual(len([n for n in os.listdir(dumps) if appg.DUMP_NAME.match(n)]), 7)
+
     # spec: specs/ap/archive.md#R61
     def test_dump_low_disk_prunes_proved_dumps_first_and_rechecks(self):
         self.ap_pg("prepare")

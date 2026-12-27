@@ -1307,6 +1307,7 @@ def dump(_args):
             "dumps_not_on_drive",
             f"{remaining} full dumps remain (limit {KEEP + 3})" + (" archive_log=unreadable" if log_err else ""),
             file=final, removed=removed, kept_not_on_drive=kept_not_on_drive,
+            **({"counts_missing": counts_missing} if counts_missing else {}),
         )
     payload = {"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
                "removed": removed, "kept_not_on_drive": kept_not_on_drive}
