@@ -520,7 +520,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.clear_logs(); self.seed_log([make_rec("cut3", state="restorable", size=900)])
         self.set_archive_cfg({"fail_after_pruned": {"cut3": 700}})
         out3 = self.run_runner()
-        self.assertEqual((out3["reason"], out3["freed_bytes"]), ("policy_changed", 700))
+        self.assertEqual((out3["status"], out3["freed_bytes"], out3["classes"]["agy-sessions"]["failed_archives"]), ("degraded", 700, 1))
 
     # spec: specs/ap/archive.md#R65
     def test_busy_skips_class_and_error_records_failed_member(self):
@@ -946,6 +946,18 @@ class ApAutoPruneTest(unittest.TestCase):
         out3 = self.run_runner()
         self.assertEqual(out3["classes"]["agy-sessions"]["pruned"], 2)
         self.assertEqual(out3["classes"]["session-records"]["pruned"], 1)
+
+    # spec: specs/ap/archive.md#R65
+    def test_delete_that_the_store_did_not_record_names_the_archive(self):
+        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("u1", state="restorable", size=10), make_rec("u2", state="restorable", size=20)])
+        self.set_archive_cfg({"fail_after_pruned": {"u1": 10}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["failed_archives"], cs["pruned"]), ("degraded", 1, 1))
+        self.assertNotEqual(out["reason"], "policy_changed")
+        self.assertTrue(any(m["member"] == "archive:u1" and m["reason_code"] == "policy_apply_refused" for m in self.passes()[-1]["parameters"]["members"]))
 
     # spec: specs/ap/archive.md#R65
     def test_second_policy_during_gate_stops_prune(self):

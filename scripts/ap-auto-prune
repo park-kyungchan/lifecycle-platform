@@ -306,7 +306,7 @@ def main(argv):
             if rc != 2: st["begun"] += 1  # exit 2 is a refusal before any delete; everything else may have deleted
             if rc == 2 and err == "busy": st["skipped_busy"] = True; return False
             if rc == 2 and err in GATE_CODES: block_gate(st, err); return True
-            if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_"))):
+            if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_") and err != "policy_apply_refused")):
                 stop_all = "stopped" if err == "stopped" else "policy_changed"; return False
             if rc != 0: return fail_arch(st, rid, err or "prune_failed")
             streak = 0; ok_ids.add(rid); attempted.add(rid); st["pruned"] += 1
