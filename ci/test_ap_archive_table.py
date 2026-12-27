@@ -581,8 +581,10 @@ def _run_case(reason, cls, moment, expect, note, way="owner-word"):
                 mutate()
             return res
 
-        def hook_probe(row, held, delete=False, require_single_link=False):
-            res = orig_probe(row, held, delete=delete, require_single_link=require_single_link)
+        def hook_probe(row, held, delete=False, require_single_link=False,
+                       require_identity=False, expected_ctimes=None):
+            res = orig_probe(row, held, delete=delete, require_single_link=require_single_link,
+                             require_identity=require_identity, expected_ctimes=expected_ctimes)
             rp = row["path"]
             is_unit = rp.startswith(unit_rel + "/") or rp == unit_rel + ".jsonl"
             if moment == "m3" and delete and res == "deleted" and is_unit and not fired["done"]:

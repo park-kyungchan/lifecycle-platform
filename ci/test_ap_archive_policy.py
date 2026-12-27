@@ -238,6 +238,7 @@ class PolicyEnv:
             "mode": "enforce",
             "verification_profile": "v3_host_restore",
             "classes": list(POLICY_CLASSES),
+            "expires_at": "2027-01-01T00:00:00Z",
         }
         p.update(over)
         return p
@@ -830,6 +831,309 @@ class PolicyPruneTest(unittest.TestCase):
         self.assertEqual(out["deleted"], 1)
         self.assertFalse(os.path.exists(tf))
 
+    def test_policy_expiry_before_delete(self):
+        _, paths = self.e.make_session("-tmp-p", "s-exp", [{"cwd": self.e.neutral}])
+        rec = self.e.make_record("session-records", paths)
+        p_missing = self.e.default_policy()
+        del p_missing["expires_at"]
+        cases = (
+            ("already_expired_past", self.e.default_policy(expires_at="2026-12-20T07:59:59Z"), "policy_expired"),
+            ("already_expired_eq", self.e.default_policy(expires_at=NOW_ISO), "policy_expired"),
+            ("missing", p_missing, "policy_expiry_missing"),
+            ("text", self.e.default_policy(expires_at="not-a-timestamp"), "policy_expiry_invalid"),
+            ("int", self.e.default_policy(expires_at=1797753600), "policy_expiry_invalid"),
+        )
+        for label, pol, want in cases:
+            with self.subTest(case=label):
+                self.e.set_store({"policies": {"pol-1": pol}, "archives": {}})
+                rc, _, err = self.e.prune(rec["id"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(err, json.dumps({"error": {"code": want}}, separators=(",", ":")))
+                self.assertTrue(os.path.exists(paths[0]))
+
+    def test_policy_expires_after_first_of_three_then_closes_under_new_policy(self):
+        j1, p1 = self.e.make_session("-tmp-p", "s1", [{"cwd": self.e.neutral}], extra={"a.txt": "11111"})
+        j2, p2 = self.e.make_session("-tmp-p", "s2", [{"cwd": self.e.neutral}], extra={"b.txt": "2222222"})
+        j3, p3 = self.e.make_session("-tmp-p", "s3", [{"cwd": self.e.neutral}], extra={"c.txt": "333333333"})
+        rec = self.e.make_record("session-records", p1 + p2 + p3)
+        b1 = sum(os.lstat(p).st_size for p in p1)
+        b_all = sum(os.lstat(p).st_size for p in p1 + p2 + p3)
+        # Valid at start (NOW_ISO = 08:00:00Z), expires at 08:00:03Z; monotonic advances 6s after unit 1.
+        pol1 = self.e.default_policy(policy_key="pol-1", expires_at="2026-12-20T08:00:03Z")
+        pol2 = self.e.default_policy(policy_key="pol-2", expires_at="2027-01-01T00:00:00Z")
+        self.e.set_store({"policies": {"pol-1": pol1, "pol-2": pol2}, "archives": {}})
+        ap = _load_ap()
+        clock = {"t": 100.0}
+        orig_prune_session = ap.prune_session
+
+        def advance_after_first(*a, **kw):
+            r = orig_prune_session(*a, **kw)
+            clock["t"] += 6.0
+            return r
+
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap.time, "monotonic", side_effect=lambda: clock["t"]), \
+                 mock.patch.object(ap, "prune_session", side_effect=advance_after_first):
+                with self.assertRaises(ap.Stop) as ctx:
+                    ap.do_prune(rec["id"], {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertEqual((ctx.exception.exit_code, ctx.exception.code), (3, "policy_expired"))
+        self.assertFalse(os.path.exists(j1))
+        self.assertTrue(os.path.exists(j2))
+        self.assertTrue(os.path.exists(j3))
+        last = self.e.last_record(rec["id"])
+        self.assertEqual(last["state"], "restorable")
+        self.assertEqual(last["deleted"], len(p1))
+        self.assertEqual(last["bytes_freed"], b1)
+        self.assertEqual(ctx.exception.line["deleted"], len(p1))
+        self.assertEqual(ctx.exception.line["bytes_freed"], b1)
+
+        # Resume under a new valid policy pol-2: rest goes, closed, bytes_freed is the sum, none twice.
+        rc, out, err = self.e.prune(rec["id"], policy="pol-2")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["state"], "closed")
+        self.assertEqual(out["prune_policy_id"], "pol-2")
+        self.assertFalse(os.path.exists(j2))
+        self.assertFalse(os.path.exists(j3))
+        self.assertEqual(out["already_absent"], len(p1))
+        self.assertEqual(out["deleted"], len(p2) + len(p3))
+        self.assertEqual(out["bytes_freed"], b_all)
+        store_arch = self.e.get_store()["archives"][rec["id"]]
+        self.assertEqual(store_arch["state"], "closed")
+        self.assertEqual(store_arch["prune_policy_id"], "pol-2")
+        self.assertEqual(store_arch["bytes_freed"], b_all)
+
+    def _rewrite_in_place_same_meta(self, path):
+        import time as _t
+        st0 = os.lstat(path)
+        with open(path, "rb") as f:
+            old = f.read()
+        new = bytes((b ^ 0x01) for b in old)
+        self.assertEqual(len(new), len(old))
+        _t.sleep(0.01)
+        with open(path, "r+b") as f:
+            f.seek(0)
+            f.write(new)
+            f.flush()
+        os.utime(path, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        st1 = os.lstat(path)
+        self.assertEqual(st1.st_ino, st0.st_ino)
+        self.assertEqual(st1.st_size, st0.st_size)
+        self.assertEqual(st1.st_mtime_ns, st0.st_mtime_ns)
+        self.assertNotEqual(st1.st_ctime_ns, st0.st_ctime_ns)
+
+    def test_ctime_rewrite_between_upload_and_prune_keeps_unit_all_classes(self):
+        # Test across policy classes where rewriting a regular file in place is possible.
+        units = []
+        _, sr_p = self.e.make_session("-tmp-p", "s-ct", [{"cwd": self.e.neutral}], extra={"a.txt": "hello\n"})
+        units.append(("session-records", sr_p, sr_p[1]))
+        _, _, ag_p = self.e.make_agy("acct", UUID_A, [proto_uri_blob(f"file://{self.e.neutral}")], extra={"a.txt": "hello\n"})
+        units.append(("agy-sessions", ag_p, ag_p[-1]))
+        td_f = write_file(os.path.join(self.e.work, "ws-ct", "a.txt"), "hello\n")
+        units.append(("task-dirs", [td_f], td_f))
+        ev_f = write_file(os.path.join(self.e.evals, "suite", "run-ct", "a.txt"), "hello\n")
+        units.append(("evals-gt7d", [ev_f], ev_f))
+        un_f = write_file(os.path.join(self.e.units, "u-ct", "a.txt"), "hello\n")
+        units.append(("units-closed-gt7d", [un_f], un_f))
+        rv_f = write_file(os.path.join(self.e.reviews, f"{RQ_A}.md"), "hello\n")
+        units.append(("deliver-reviews-gt7d", [rv_f], rv_f))
+        write_file(os.path.join(self.e.corpus, "current.json"),
+                   json.dumps({"release_id": "rel-cur", "previous": "rel-prev"}))
+        cp_f = write_file(os.path.join(self.e.corpus, "rel-ct", "data.db"), "hello\n")
+        units.append(("corpus-releases-old", [cp_f], cp_f))
+
+        for cls, paths, target in units:
+            with self.subTest(cls=cls):
+                rec = self.e.make_record(cls, paths)
+                self._rewrite_in_place_same_meta(target)
+                rc_j, out_j, err_j = self.e.run("judge", rec["id"])
+                self.assertEqual(rc_j, 0, err_j)
+                with open(out_j["path"], encoding="utf-8") as jf:
+                    jrows = [json.loads(ln) for ln in jf if ln.strip()]
+                self.assertEqual(jrows[0]["decision"], "kept_changed")
+                self.assertEqual(jrows[0]["reason"], "changed")
+                rc_p, out_p, err_p = self.e.prune(rec["id"])
+                self.assertEqual(rc_p, 0, err_p)
+                self.assertEqual(out_p["deleted"], 0)
+                self.assertEqual(out_p["kept_changed"], 1)
+                for p in paths:
+                    self.assertTrue(os.path.exists(p), p)
+
+    def test_ctime_rewrite_after_judgement_before_unlink_keeps_file(self):
+        td_f = write_file(os.path.join(self.e.work, "ws-ct-race", "a.txt"), "hello\n")
+        rec = self.e.make_record("task-dirs", [td_f])
+        ap = _load_ap()
+        orig_probe = ap.probe
+        fired = {"done": False}
+
+        def hook_probe(row, held, delete=False, require_single_link=False,
+                       require_identity=False, expected_ctimes=None):
+            if delete and not fired["done"]:
+                fired["done"] = True
+                self._rewrite_in_place_same_meta(td_f)
+            return orig_probe(row, held, delete=delete, require_single_link=require_single_link,
+                              require_identity=require_identity, expected_ctimes=expected_ctimes)
+
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "probe", side_effect=hook_probe):
+                out = ap.do_prune(rec["id"], {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertTrue(fired["done"])
+        self.assertEqual(out["deleted"], 0)
+        self.assertEqual(out["kept_changed"], 1)
+        self.assertTrue(os.path.exists(td_f))
+
+    def test_hardlink_self_unlink_ctime_not_falsely_kept_but_later_rewrite_is(self):
+        # Two hard-linked files in one unit (units-closed-gt7d allows internal hardlinks).
+        a = write_file(os.path.join(self.e.units, "u-hl-ok", "a.txt"), "shared\n")
+        b = os.path.join(self.e.units, "u-hl-ok", "b.txt")
+        os.link(a, b)
+        rec_ok = self.e.make_record("units-closed-gt7d", [a, b])
+        rc_j, out_j, err_j = self.e.run("judge", rec_ok["id"])
+        self.assertEqual(rc_j, 0, err_j)
+        self.assertEqual(out_j["decisions"]["go"]["files"], 2)
+        rc_p, out_p, err_p = self.e.prune(rec_ok["id"])
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertEqual(out_p["deleted"], 2)
+        self.assertFalse(os.path.exists(a))
+        self.assertFalse(os.path.exists(b))
+
+        # If b is rewritten in place between unlink(a) and probe(b), b MUST stay.
+        c = write_file(os.path.join(self.e.units, "u-hl-rw", "a.txt"), "shared\n")
+        d = os.path.join(self.e.units, "u-hl-rw", "b.txt")
+        os.link(c, d)
+        rec_rw = self.e.make_record("units-closed-gt7d", [c, d],
+                                    rid="units-closed-gt7d-older-7d-20261226T080100Z-dddddddd")
+        ap = _load_ap()
+        orig_probe = ap.probe
+        fired = {"done": False}
+
+        def hook_probe(row, held, delete=False, require_single_link=False,
+                       require_identity=False, expected_ctimes=None):
+            res = orig_probe(row, held, delete=delete, require_single_link=require_single_link,
+                             require_identity=require_identity, expected_ctimes=expected_ctimes)
+            if delete and res == "deleted" and not fired["done"]:
+                fired["done"] = True
+                self._rewrite_in_place_same_meta(d)
+            return res
+
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env(), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "probe", side_effect=hook_probe):
+                out = ap.do_prune(rec_rw["id"], {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+        finally:
+            for s in held_states:
+                s.unlock()
+        self.assertTrue(fired["done"])
+        self.assertEqual(out["deleted"], 1)
+        self.assertEqual(out["kept_changed"], 1)
+        self.assertFalse(os.path.exists(c))
+        self.assertTrue(os.path.exists(d))
+
+    def test_missing_ino_or_ctime_keeps_under_policy_only(self):
+        for field, want_reason in (("st_ino", "missing_ino"), ("ctime_ns", "missing_ctime")):
+            with self.subTest(missing=field):
+                j, paths = self.e.make_session("-tmp-p", f"s-miss-{field}", [{"cwd": self.e.neutral}])
+                rec = self.e.make_record("session-records", paths)
+                mp = os.path.join(self.e.state, f"{rec['id']}.manifest.gz")
+                with open(mp, "rb") as mf:
+                    rows = [json.loads(ln) for ln in gzip.decompress(mf.read()).splitlines()]
+                for r in rows:
+                    del r[field]
+                manifest = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+                sha = hashlib.sha256(manifest).hexdigest()
+                with open(mp, "wb") as f:
+                    f.write(gzip.compress(manifest, mtime=0))
+                rec_m = dict(rec, sha256=sha)
+                with open(os.path.join(self.e.state, "log.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec_m, separators=(",", ":")) + "\n")
+
+                rc_j, out_j, err_j = self.e.run("judge", rec["id"])
+                self.assertEqual(rc_j, 0, err_j)
+                with open(out_j["path"], encoding="utf-8") as jf:
+                    jrows = [json.loads(ln) for ln in jf if ln.strip()]
+                self.assertEqual(jrows[0]["decision"], "kept_changed")
+                self.assertEqual(jrows[0]["reason"], want_reason)
+
+                rc_p, out_p, err_p = self.e.prune(rec["id"])
+                self.assertEqual(rc_p, 0, err_p)
+                self.assertEqual(out_p["deleted"], 0)
+                self.assertEqual(out_p["kept_changed"], len(paths))
+                self.assertTrue(os.path.exists(j))
+
+                # Under --owner-word nothing changes: file is still deleted.
+                ap = _load_ap()
+                with mock.patch.dict(os.environ, self.e.env(), clear=True):
+                    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
+                              "kept_protected": 0, "already_absent": 0, "bytes_freed": 0}
+                    ap.prune_session(ap.rel(j[:-len(".jsonl")]), rows, counts)
+                self.assertEqual(counts["deleted"], len(paths))
+                self.assertFalse(os.path.exists(j))
+
+    def test_agy_brain_transcript_full_jsonl_go_and_added_jsonl_stays(self):
+        # Unchanged brain/<sid>/.system_generated/logs/transcript_full.jsonl -> judge go, prune deletes whole.
+        db_ok, br_ok, p_ok = self.e.make_agy(
+            "acct", UUID_A, [proto_uri_blob(f"file://{self.e.neutral}")],
+            extra={".system_generated/logs/transcript_full.jsonl": '{"step":1}\n'},
+        )
+        # Same, with a second .jsonl added after upload -> judge kept_changed (extra_file), prune keeps whole.
+        db_add, br_add, p_add = self.e.make_agy(
+            "acct", UUID_B, [proto_uri_blob(f"file://{self.e.neutral}")],
+            extra={".system_generated/logs/transcript_full.jsonl": '{"step":1}\n'},
+        )
+        rec = self.e.make_record("agy-sessions", p_ok + p_add)
+        extra_j = write_file(os.path.join(br_add, ".system_generated/logs/transcript_extra.jsonl"), '{"step":2}\n')
+
+        rc_j, out_j, err_j = self.e.run("judge", rec["id"])
+        self.assertEqual(rc_j, 0, err_j)
+        jrows = [json.loads(ln) for ln in open(out_j["path"], encoding="utf-8") if ln.strip()]
+        by_sid = {os.path.basename(r["key"]): r for r in jrows}
+        self.assertEqual(by_sid[UUID_A]["decision"], "go")
+        self.assertEqual(by_sid[UUID_B]["decision"], "kept_changed")
+        self.assertEqual(by_sid[UUID_B]["reason"], "extra_file")
+
+        rc_p, out_p, err_p = self.e.prune(rec["id"])
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertEqual(out_p["deleted"], len(p_ok))
+        self.assertEqual(out_p["kept_changed"], len(p_add))
+        self.assertFalse(os.path.exists(db_ok))
+        self.assertFalse(os.path.exists(br_ok))
+        self.assertTrue(os.path.exists(db_add))
+        self.assertTrue(os.path.exists(extra_j))
+
 
 # spec: specs/ap/archive.md#R58
 class ClosedKeptBeforeTest(unittest.TestCase):
@@ -1074,6 +1378,29 @@ class JudgeVerbTest(unittest.TestCase):
                 self.assertEqual(d["kept_changed"]["files"], out_p["kept_changed"])
                 self.assertEqual(d["kept_open"]["files"], out_p["kept_open"])
                 self.assertEqual(d["kept_with_session"]["files"], out_p["kept_with_session"])
+                with open(out_j["path"], encoding="utf-8") as jf:
+                    junits = [json.loads(ln) for ln in jf if ln.strip()]
+                for ju in junits:
+                    kpath = "/" + ju["key"]
+                    if rec["class"] == "session-records":
+                        exists = os.path.exists(kpath + ".jsonl") or os.path.exists(kpath)
+                    elif rec["class"] == "agy-sessions":
+                        acct_base = os.path.dirname(kpath)
+                        sid_u = os.path.basename(kpath)
+                        exists = os.path.exists(os.path.join(acct_base, "conversations", f"{sid_u}.db")) \
+                            or os.path.exists(os.path.join(acct_base, "brain", sid_u))
+                    elif rec["class"] == "deliver-reviews-gt7d":
+                        rdir = os.path.dirname(kpath)
+                        rbase = os.path.basename(kpath)
+                        exists = os.path.exists(kpath) or (
+                            os.path.isdir(rdir) and any(n.startswith(rbase) for n in os.listdir(rdir))
+                        )
+                    else:
+                        exists = os.path.exists(kpath)
+                    if ju["decision"] == "go":
+                        self.assertFalse(exists, f"judge said go but still exists: {ju}")
+                    else:
+                        self.assertTrue(exists, f"judge said {ju['decision']} but gone: {ju}")
 
     # spec: specs/ap/archive.md#R5
     # spec: specs/ap/archive.md#R59

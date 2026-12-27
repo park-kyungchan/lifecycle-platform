@@ -230,6 +230,21 @@ def parse_args(argv):
     return None
 
 
+def _parse_utc_time(raw):
+    """Parse an RFC 3339 UTC timestamp string (ontology `utc_time`); None when unreadable."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:[Zz]|\+00:00)", raw)
+    if not m:
+        return None
+    try:
+        frac = m.group(3)
+        us = int((frac + "000000")[:6]) if frac else 0
+        return datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00").replace(microsecond=us)
+    except ValueError:
+        return None
+
+
 def now_utc():
     """Now, to the second, in UTC: AP_ARCHIVE_NOW (tests) or the clock. None when the variable is not RFC 3339 UTC."""
     raw = os.environ.get("AP_ARCHIVE_NOW", "")
@@ -3532,9 +3547,9 @@ def policy_oid(key):
             "native_key": key}
 
 
-def check_policy(policy_key, cls):
+def check_policy(policy_key, cls, now=None):
     """Read standing_prune_policy `policy_key`; refuse policy_<reason> unless active, enforce, v3_host_restore,
-    and listing `cls`."""
+    listing `cls`, and `expires_at` strictly later than `now`."""
     kind, env_v = ont_raw_envelope(["get"], {"id": policy_oid(policy_key)}, role_env="prune_runner")
     if kind == "refused":
         code = env_v.get("code")
@@ -3557,6 +3572,17 @@ def check_policy(policy_key, cls):
     classes = head_field(obj, "classes")
     if not isinstance(classes, list) or cls not in classes:
         raise refuse("policy_class_not_allowed")
+    cur_now = now_utc() if now is None else now
+    if cur_now is None:
+        raise refuse("usage")
+    exp = head_field(obj, "expires_at")
+    if exp is None:
+        raise refuse("policy_expiry_missing")
+    exp_dt = _parse_utc_time(exp)
+    if exp_dt is None:
+        raise refuse("policy_expiry_invalid")
+    if exp_dt <= cur_now:
+        raise refuse("policy_expired")
     return obj
 
 
@@ -3749,7 +3775,7 @@ def walk_parent(path):
     return fd, parts[-1]
 
 
-def probe(row, held, delete=False, require_single_link=False):
+def probe(row, held, delete=False, require_single_link=False, require_identity=False, expected_ctimes=None):
     """The state of one manifest file now: "absent", "changed", "open" or "same"; with `delete`, a file found "same"
     is deleted through the same descriptor of its directory, and "deleted" is answered."""
     got = walk_parent(row["path"])
@@ -3765,20 +3791,53 @@ def probe(row, held, delete=False, require_single_link=False):
             not stat.S_ISREG(st.st_mode)
             or st.st_size != row["size"]
             or st.st_mtime_ns != row["mtime_ns"]
-            or (row.get("st_ino") is not None and st.st_ino != row["st_ino"])
             or (require_single_link and st.st_nlink > 1)
         ):
+            return "changed"
+        if require_identity:
+            want_ino = row.get("st_ino")
+            want_ctime = row.get("ctime_ns")
+            if (
+                not isinstance(want_ino, int) or isinstance(want_ino, bool)
+                or not isinstance(want_ctime, int) or isinstance(want_ctime, bool)
+            ):
+                return "changed"
+            if expected_ctimes is not None and (st.st_dev, st.st_ino) in expected_ctimes:
+                want_ctime = expected_ctimes[(st.st_dev, st.st_ino)]
+            if st.st_ino != want_ino or st.st_ctime_ns != want_ctime:
+                return "changed"
+        elif row.get("st_ino") is not None and st.st_ino != row["st_ino"]:
             return "changed"
         if held is None or (st.st_dev, st.st_ino) in held:
             return "open"
         if not delete:
             return "same"
+        pfd = None
         try:
-            os.unlink(name, dir_fd=fd)
-        except FileNotFoundError:
-            return "absent"
-        except OSError:
-            raise fail("delete_failed")
+            if expected_ctimes is not None and st.st_nlink > 1:
+                try:
+                    pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                    fst = os.fstat(pfd)
+                    if (fst.st_dev, fst.st_ino, fst.st_ctime_ns) != (st.st_dev, st.st_ino, st.st_ctime_ns):
+                        return "changed"
+                except FileNotFoundError:
+                    return "absent"
+                except OSError:
+                    return "changed"
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                return "absent"
+            except OSError:
+                raise fail("delete_failed")
+            if pfd is not None:
+                try:
+                    expected_ctimes[(st.st_dev, st.st_ino)] = os.fstat(pfd).st_ctime_ns
+                except OSError:
+                    pass
+        finally:
+            if pfd is not None:
+                os.close(pfd)
         return "deleted"
     finally:
         os.close(fd)
@@ -3934,7 +3993,8 @@ def _walk_unit_extra(unit_dir, manifest_paths, links_budget):
 
 def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False,
                   require_single_link=False, extra_links=(), extra_dirs=None, rmdir_key=True,
-                  prechecked=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=()):
+                  prechecked=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=(),
+                  require_identity=False, check_session_jsonls=True):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
     the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds
@@ -3985,9 +4045,10 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
     per_file = (not proc_once_per_unit) and (len(todo) <= PRUNE_SESSION_PROC_BATCH)
     deleted_paths = set()
     started_marked = False
+    expected_ctimes = {} if require_identity else None
     for n, r in enumerate(todo):
         if not started_marked:
-            if jsonl_stamps is not None:
+            if jsonl_stamps is not None and check_session_jsonls:
                 disk = _session_disk_jsonls(key, rows)
                 if disk is None or any(
                     p not in jsonl_stamps and not (p in skipped_jsonls and file_absent({"path": p}))
@@ -4015,7 +4076,11 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
             for rem in todo[n:]:
                 counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
             return 0
-        s = probe(r, held, delete=True, require_single_link=True) if require_single_link else probe(r, held, delete=True)
+        if require_identity:
+            s = probe(r, held, delete=True, require_single_link=require_single_link,
+                      require_identity=True, expected_ctimes=expected_ctimes)
+        else:
+            s = probe(r, held, delete=True, require_single_link=True) if require_single_link else probe(r, held, delete=True)
         if s == "absent":
             counts["already_absent"] += 1
         elif s == "deleted":
@@ -4861,7 +4926,15 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
     held = open_inodes()
     if stamps is not None and not _jsonl_stamps_ok(stamps):
         return _verdict("kept_protected", "changed")
-    seen = [(r, probe(r, held, require_single_link=require_single_link)) for r in rs]
+    for r in rs:
+        if file_absent(r):
+            continue
+        ino, ctime = r.get("st_ino"), r.get("ctime_ns")
+        if not isinstance(ino, int) or isinstance(ino, bool):
+            return _verdict("kept_changed", "missing_ino")
+        if not isinstance(ctime, int) or isinstance(ctime, bool):
+            return _verdict("kept_changed", "missing_ctime")
+    seen = [(r, probe(r, held, require_single_link=require_single_link, require_identity=True)) for r in rs]
     if any(s in ("changed", "open") for _, s in seen):
         if any(s == "changed" for _, s in seen):
             return _verdict("kept_changed", "changed", seen=seen)
@@ -4928,6 +5001,8 @@ def _policy_prune_unit(cls, key, rs, counts, rec, links_budget, snap, effect_occ
             on_before_unlink=on_before_unlink,
             on_undo_mark=on_undo_mark,
             skipped_jsonls=verdict.get("skipped_jsonls", ()),
+            require_identity=True,
+            check_session_jsonls=(cls != "agy-sessions"),
         )
         if _kept_delta() == kb:
             links_budget -= len(extra_links)
@@ -5054,8 +5129,24 @@ def do_prune_policy(state, rec, opts, held=()):
         rec_work = rec.get("work_root")
         if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
             raise refuse("work_root_differs")
-    check_policy(policy_key, cls)
-    last_policy_check = time.monotonic()
+    raw_now_env = os.environ.get("AP_ARCHIVE_NOW", "")
+    start_now = now_utc()
+    if start_now is None:
+        raise refuse("usage")
+    start_mono = time.monotonic()
+
+    def _policy_now(now_m=None):
+        cur_env = os.environ.get("AP_ARCHIVE_NOW", "")
+        if cur_env != raw_now_env or not cur_env:
+            t = now_utc()
+            if t is None:
+                raise refuse("usage")
+            return t
+        cur_m = time.monotonic() if now_m is None else now_m
+        return start_now + datetime.timedelta(seconds=max(0.0, cur_m - start_mono))
+
+    check_policy(policy_key, cls, now=start_now)
+    last_policy_check = start_mono
     check_auto_prune_gate(policy_key, rec)
     _, remote = settings()
     if remote is None:
@@ -5111,7 +5202,9 @@ def do_prune_policy(state, rec, opts, held=()):
     def _flush_partial():
         nonlocal flushed_freed, rec
         if counts["bytes_freed"] > flushed_freed:
-            partial = dict(rec, bytes_freed=prev_freed + counts["bytes_freed"])
+            partial = dict(rec, **dict(counts, bytes_freed=prev_freed + counts["bytes_freed"]))
+            if kept_held:
+                partial["kept_held"] = kept_held
             try:
                 state.append(partial)
             except OSError:
@@ -5128,9 +5221,9 @@ def do_prune_policy(state, rec, opts, held=()):
             now_m = time.monotonic()
             if now_m - last_policy_check > POLICY_RECHECK_INTERVAL_S:
                 try:
-                    check_policy(policy_key, cls)
-                except Stop:
-                    raise fail("stopped", _flush_partial())
+                    check_policy(policy_key, cls, now=_policy_now(now_m))
+                except Stop as s:
+                    raise fail("policy_expired" if s.code == "policy_expired" else "stopped", _flush_partial())
                 last_policy_check = now_m
             snap = proc_snapshot()
             mark_cb = (lambda k=key: _mark_started(k)) if cls == "session-records" else None
