@@ -34,6 +34,7 @@
     "scripts/ap-expect",
     "scripts/ap-observatory-page",
     "scripts/ap-observatory-record",
+    "scripts/cloud-cost/**",
     "scripts/install-ap.sh",
     "scripts/install-content.sh",
     "scripts/test-ap-adhoc-run.py",
