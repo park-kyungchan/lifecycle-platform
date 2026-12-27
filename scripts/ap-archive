@@ -3768,8 +3768,9 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
 
 
 def _active_claude_session_ids():
-    """Living Claude session ids from `<root>/sessions/<pid>.json` and `claude` cmdlines; None if unreadable."""
-    active, proc_base = set(), os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    """Living Claude session ids from `<root>/sessions/<pid>.json` and `claude` cmdlines; None if unreadable
+    or if a running `claude` is named by neither (it has just started and its session is not known yet)."""
+    active, listed, proc_base = set(), set(), os.environ.get("AP_ARCHIVE_PROC") or "/proc"
     def _ticks(pid):
         try:
             with open(os.path.join(proc_base, str(pid), "stat"), "rb") as f: raw = f.read().decode("utf-8", "replace")
@@ -3797,7 +3798,7 @@ def _active_claude_session_ids():
                     if not os.path.lexists(os.path.join(proc_base, str(pid))): continue
                     tk, pi = _ticks(pid), ps if type(ps) is int else (int(ps) if isinstance(ps, str) and ps.isdigit() else None)
                     if isinstance(tk, int) and pi is not None and tk != pi: continue
-                active.add(sid.lower())
+                active.add(sid.lower()); listed.add(str(pid))
             except (OSError, ValueError, UnicodeError): return None
             finally:
                 if fd is not None: os.close(fd)
@@ -3810,8 +3811,10 @@ def _active_claude_session_ids():
         except OSError: return None
         b0 = os.path.basename(args[0]) if args else ""
         if b0 != "claude" and not (len(args) > 1 and b0 in ("node", "bun", "deno") and os.path.basename(args[1]) == "claude"): continue
+        named = pid in listed
         for i, a in enumerate(args):
-            if (v := args[i + 1] if a in ("--resume", "--session-id") and i + 1 < len(args) and not args[i + 1].startswith("-") else (a.split("=", 1)[1] if a.startswith(("--resume=", "--session-id=")) else "")): active.add(v.lower())
+            if (v := args[i + 1] if a in ("--resume", "--session-id") and i + 1 < len(args) and not args[i + 1].startswith("-") else (a.split("=", 1)[1] if a.startswith(("--resume=", "--session-id=")) else "")): active.add(v.lower()); named = True
+        if not named: return None
     return active
 def session_unit_verdict(key, rows, held, active_ids, open_inos, cache, started_keys=None, skipped_out=None, stamps_out=None, skip_paths=()):
     try:

@@ -306,6 +306,36 @@ class SessionVerdictAndSendTest(unittest.TestCase):
                 self.assertEqual((plan["sessions"], plan.get("kept_judged")), (1, 3))
 
     # spec: specs/ap/archive.md#R63
+    def test_claude_process_that_no_list_names_keeps_every_session(self):
+        # A process that has just started stands in /proc before its sessions file exists.
+        cases = (
+            ("just_started", ["claude", "--model", "opus"], None, True),
+            ("just_started_continue", ["claude", "--continue"], None, True),
+            ("just_started_by_node", ["node", "/opt/bin/claude", "-p"], None, True),
+            ("stale_file_of_reused_pid", ["claude"], {"pid": 77, "procStart": 5, "sessionId": "old"}, True),
+            ("file_of_another_pid", ["claude"], {"pid": 78, "procStart": 1000, "sessionId": "other"}, True),
+            ("listed", ["claude"], {"pid": 77, "procStart": 1000, "sessionId": "other"}, False),
+            ("named_on_its_line", ["claude", "--resume", "other"], None, False),
+            ("not_claude", ["python3", "claude-report.py"], None, False),
+        )
+        for name, cmdline, listed, keeps in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory(prefix="ap-sp-new-") as tmp:
+                e = SessionEnv(tmp)
+                _make_session(e.claude, "-root-w-ok", "sess-1", [{"cwd": e.neutral}])
+                _make_proc(e.proc, 77, comm="claude", starttime=1000, cmdline=cmdline)
+                if listed:
+                    _write_ts(os.path.join(e.claude, "sessions", f"{listed['pid']}.json"), json.dumps(listed))
+                with mock.patch.dict(os.environ, e.env(), clear=True):
+                    act = ap._active_claude_session_ids()
+                    plan = ap.do_plan("session-records", NOW)
+                if keeps:
+                    self.assertIsNone(act)
+                    self.assertEqual((plan["sessions"], plan.get("kept_judged")), (0, 1))
+                else:
+                    self.assertIsNotNone(act)
+                    self.assertEqual(plan["sessions"], 1)
+
+    # spec: specs/ap/archive.md#R63
     def test_subagent_protected_cwd_keeps_whole_session(self):
         with tempfile.TemporaryDirectory(prefix="ap-sp-sub-") as tmp:
             e = SessionEnv(tmp)
