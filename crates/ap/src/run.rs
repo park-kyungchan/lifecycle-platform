@@ -62,9 +62,9 @@ const MEMBERS: [&str; 19] = [
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
-const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer or host pc"#;
+const LIMITS_HINT: &str = r#"add limits: "host":"vps" with {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer) on this server, {"scratch": <new directory>} for a reviewer (no host needed) or "host":"pc""#;
 /// The detail line of the refusal `host_unnamed` (`specs/ap/run.md` R94).
-const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; run its builds through ap check)"#;
 /// The machine a request names in `host` (`specs/ap/run.md` R57).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Host {
@@ -2143,10 +2143,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             .chain(limits.over.iter().map(|(_, target)| target))
             .any(|w| Path::new(&cwd).starts_with(w));
         if !held {
+            let hint = if named_host.is_none() {
+                r#"add cwd to limits.write and "host": "vps", or name "host": "pc" (limits of scratch and read_only)"#
+            } else {
+                "add cwd to limits.write"
+            };
             return Err(fail(
                 "cwd_read_only",
                 "limits",
-                json!({"cwd": cwd, "hint": "add cwd to limits.write"}),
+                json!({"cwd": cwd, "hint": hint}),
             ));
         }
     }

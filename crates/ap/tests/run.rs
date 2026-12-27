@@ -1734,7 +1734,7 @@ fn author_whose_cwd_is_read_only_is_refused() {
     type LimitsOf = Box<dyn Fn(&Fake) -> Value>;
     type Admitted = (&'static str, String, LimitsOf);
     // The refusal: `cwd_read_only`, field `limits`, before any effect (nothing claimed, asked or launched).
-    fn refused(f: &mut Fake, r: &Value, what: &str) {
+    fn refused(f: &mut Fake, r: &Value, hint: &str, what: &str) {
         let e = f.run_exact(r).unwrap_err();
         assert_eq!(
             (e.code, e.field.as_str()),
@@ -1742,13 +1742,11 @@ fn author_whose_cwd_is_read_only_is_refused() {
             "{what}"
         );
         let cwd = r["cwd"].clone();
-        assert_eq!(
-            e.detail,
-            json!({"cwd": cwd, "hint": "add cwd to limits.write"}),
-            "{what}"
-        );
+        assert_eq!(e.detail, json!({"cwd": cwd, "hint": hint}), "{what}");
         f.untouched(r["out"].as_str().unwrap().rsplit('/').next().unwrap());
     }
+    const HINT_NO_HOST: &str = r#"add cwd to limits.write and "host": "vps", or name "host": "pc" (limits of scratch and read_only)"#;
+    const HINT_VPS: &str = "add cwd to limits.write";
     fn fresh() -> Fake {
         let f = Fake::new();
         for d in ["cwd/sub", "cwd2", "src", "dst"] {
@@ -1798,19 +1796,26 @@ fn author_whose_cwd_is_read_only_is_refused() {
             let mut r = f.limited("a.md");
             r["role"] = json!(role);
             r["limits"] = limits(&f);
-            refused(&mut f, &r, &format!("{role}: {what}"));
+            refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: {what}"));
         }
+        // With `host` `vps`, the hint stays `add cwd to limits.write`.
+        let mut f = fresh();
+        let mut r = f.limited("v.md");
+        r["role"] = json!(role);
+        r["host"] = json!("vps");
+        r["limits"] = json!({"scratch": f.p("scratch")});
+        refused(&mut f, &r, HINT_VPS, &format!("{role}: host vps"));
         // The same on the other runtimes with `limits`.
         let mut f = fresh();
         let mut r = f.agy("a.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch")});
-        refused(&mut f, &r, &format!("{role}: agy"));
+        refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: agy"));
         let mut f = fresh();
         let mut r = f.codex("a.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch"), "write": [f.p("cwd2")]});
-        refused(&mut f, &r, &format!("{role}: codex"));
+        refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: codex"));
         // `cwd` itself, a path that holds it, or an `over` target that is it: not refused.
         let admitted: Vec<Admitted> = vec![
             (
@@ -1911,7 +1916,9 @@ fn no_stage_without_limits() {
                     e.detail.as_object().is_some_and(|o| o.len() == 1)
                         && !hint.contains('\n')
                         && hint.contains(r#"{"scratch""#)
-                        && hint.contains(r#""write""#),
+                        && hint.contains(r#""write""#)
+                        && hint.contains(r#""host":"vps""#)
+                        && hint.contains(r#""host":"pc""#),
                     "{what}: {}",
                     e.detail
                 );
@@ -24151,7 +24158,7 @@ fn run_object_r8_lineage_branch_end_reports_changed_branch_only() {
     );
 }
 
-const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; run its builds through ap check)"#;
 
 fn init_plain_git_worktree(dir: &str) {
     let status = forks::forking(|| {
