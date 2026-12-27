@@ -35,9 +35,50 @@ if fx.get("raw_on") and argv[:1] == [fx["raw_on"]]:
 body = json.loads(raw) if raw else {}
 if argv == ["get"]:
     key = body["id"]["native_key"]
-    obj = fx.get("decisions", {}).get(key)
-    objs = [obj] if obj else []
-    print(json.dumps({"status": "ok", "result": {"objects": objs}}))
+    if "get_objects" in fx:
+        objs = fx["get_objects"]
+    else:
+        obj = fx.get("decisions", {}).get(key)
+        if obj is None:
+            objs = []
+        else:
+            raw_fields = obj["head"]["fields"]
+            decoy = {"expected": {"kind": "value", "value": "expect metric=bogus"}, "due_at": {"kind": "value", "value": "bad"}}
+            obs = [
+                {
+                    "revision": "r0",
+                    "source_revision": "s0",
+                    "observed_at": 1,
+                    "fresh_until": 100,
+                    "change": "initial",
+                    "supersedes": None,
+                    "coverage": "complete",
+                    "fields": decoy,
+                    "lineage": {"artifact_sha256": "a" * 64, "pointer": ""},
+                    "stale": False,
+                    "schema": {"domain": "work", "version": 1},
+                },
+                {
+                    "revision": "r1",
+                    "source_revision": "s1",
+                    "observed_at": 2,
+                    "fresh_until": 200,
+                    "change": "update",
+                    "supersedes": "r0",
+                    "coverage": "complete",
+                    "fields": raw_fields,
+                    "lineage": {"artifact_sha256": "b" * 64, "pointer": ""},
+                    "stale": False,
+                    "schema": {"domain": "work", "version": 1},
+                },
+            ]
+            objs = [{
+                "id": obj["id"],
+                "scope": {"instance": "vps://palantirkc", "account": "root", "domain": "work", "labels": {}},
+                "head": "r1",
+                "observations": obs,
+            }]
+    print(json.dumps({"status": "ok", "result": {"objects": objs, "basis": {"older_omitted": 0, "oversized_excluded": 0}}}))
 elif argv == ["search"]:
     ot = body.get("object_type")
     if ot == "decision":
@@ -51,7 +92,7 @@ elif argv == ["search"]:
             w = body.get("where") or {}
             if "eq" in w and w["eq"][0] == "intent":
                 want = w["eq"][1]["native_key"]
-                objs = [o for o in objs if (o["head"]["fields"].get("intent") or {}).get("value", {}).get("native_key") == want]
+                objs = [o for o in objs if isinstance(o, dict) and isinstance(o.get("head"), dict) and ((o["head"].get("fields", {}).get("intent") or {}).get("value") or {}).get("native_key") == want]
             print(json.dumps({"status": "ok", "result": {"objects": objs, "continuation": None}}))
     elif ot == "review":
         pages = fx.get("review_pages")
@@ -136,28 +177,28 @@ def write_exec(path: Path, text: str) -> None:
 
 
 def decision_obj(key, expected=None, due_at="2099-01-01T00:00:00Z", outcome=None, intent="ci-loop"):
-    fields = {"intent": {"value": {"object_type": "intent", "native_key": intent}}}
+    fields = {"intent": {"kind": "value", "value": {"object_type": "intent", "native_key": intent}}}
     if expected is not None:
-        fields["expected"] = {"value": expected}
+        fields["expected"] = {"kind": "value", "value": expected}
     if due_at is not None:
-        fields["due_at"] = {"value": due_at}
+        fields["due_at"] = {"kind": "value", "value": due_at}
     if outcome is not None:
-        fields["outcome"] = {"value": outcome}
+        fields["outcome"] = {"kind": "value", "value": outcome}
     return {"id": {"object_type": "decision", "native_key": key}, "head": {"fields": fields}}
 
 
 def review_obj(key, repo, pr, verdict, closed_at, model="m-a", status="closed", kind="packet", carried_from=None):
     fields = {
-        "repository": {"value": repo},
-        "pull_request": {"value": pr},
-        "verdict": {"value": verdict},
-        "closed_at": {"value": closed_at},
-        "model": {"value": model},
-        "status": {"value": status},
-        "kind": {"value": kind},
+        "repository": {"kind": "value", "value": repo},
+        "pull_request": {"kind": "value", "value": pr},
+        "verdict": {"kind": "value", "value": verdict},
+        "closed_at": {"kind": "value", "value": closed_at},
+        "model": {"kind": "value", "value": model},
+        "status": {"kind": "value", "value": status},
+        "kind": {"kind": "value", "value": kind},
     }
     if carried_from is not None:
-        fields["carried_from"] = {"value": carried_from}
+        fields["carried_from"] = {"kind": "value", "value": carried_from}
     return {"id": {"object_type": "review", "native_key": key}, "head": {"fields": fields}}
 
 
@@ -412,6 +453,9 @@ class ExpectTest(unittest.TestCase):
             review_obj("rev-2", "org/a", 2, "repair", "2026-12-10T02:00:00Z", "m-a"),
             review_obj("rev-rev", "org/a", 9, "repair", "2026-12-10T02:30:00Z", "m-a", status="revoked"),
         ]
+        # A packet review of a diff without a pull request (they stand in the store up to 2026-12-10) is passed over.
+        page1.append(review_obj("rev-no-pr", "org/a", 7, "repair", "2026-12-10T01:30:00Z", "m-a"))
+        del page1[-1]["head"]["fields"]["pull_request"]
         page2 = [
             review_obj("rev-3", "org/b", 3, "accept", "2026-12-10T03:00:00Z", "m-a"),
             review_obj("rev-4", "org/a", 4, "repair", "2026-12-10T04:00:00Z", "m-b"),
@@ -450,6 +494,7 @@ class ExpectTest(unittest.TestCase):
             "m-bad-runs": ("expect metric=ci_run_wall repo=org/a runs=dirty after=2026-12-01T00:00:00Z n=1 stat=median max=10s", "dirty"),
             "m-bad-stat": ("expect metric=ci_run_wall repo=org/a runs=clean-first-attempt,with-rust,pull_request after=2026-12-01T00:00:00Z n=1 stat=mean max=10s", "mean"),
             "m-bad-max": ("expect metric=ci_run_wall repo=org/a runs=clean-first-attempt,with-rust,pull_request after=2026-12-01T00:00:00Z n=1 stat=median max=10m", "10m"),
+            "m-huge-max": ("expect metric=ci_run_wall repo=org/a runs=clean-first-attempt,with-rust,pull_request after=2026-12-01T00:00:00Z n=1 stat=median max=" + "9" * 400 + "s", "999"),
             "m-bad-pct": ("expect metric=first_look_repair repo=org/a after=2026-12-01T00:00:00Z n=1 max=120%", "120%"),
             "m-bad-n": ("expect metric=first_look_repair repo=org/a after=2026-12-01T00:00:00Z n=0 max=10%", "0"),
             "m-no-eq": ("expect metric=first_look_repair oops", "oops"),
@@ -787,6 +832,212 @@ class ExpectTest(unittest.TestCase):
         by_key = {x["decision"]: x for x in json.loads(rj.stdout)}
         self.assertEqual(by_key["d-lf"]["state"], "held")
         self.assertEqual(by_key["d-crlf"]["state"], "held")
+        self.assert_read_only()
+
+    # spec: specs/ap/expect.md#R5
+    # spec: specs/ap/expect.md#R7
+    def test_ont_get_observation_head_form(self):
+        repo = "org/get"
+        after = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.set_ont({
+            "decisions": {
+                "d-get": decision_obj("d-get", f"expect metric=first_look_repair repo={repo} after={after} n=1 max=50%", intent="i-get"),
+            },
+            "reviews": [review_obj("rev-g", repo, 1, "accept", after)],
+        })
+        rj = self.run_cli("--decision", "d-get", "--intent", "i-get", "--json")
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        data = json.loads(rj.stdout)
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]["decision"], "d-get")
+        self.assertEqual(data[0]["state"], "held")
+        self.assertEqual(data[0]["due_at"], "2099-01-01T00:00:00Z")
+        self.assertNotIn("Traceback", rj.stderr)
+
+        # Missing matching observation for head revision, non-list observations, invalid head type.
+        for label, bad_obj in (
+            ("no-match", {"id": {"object_type": "decision", "native_key": "d-bad"}, "head": "r9", "observations": [{"revision": "r0", "fields": {}}]}),
+            ("obs-str", {"id": {"object_type": "decision", "native_key": "d-bad"}, "head": "r1", "observations": "oops"}),
+            ("head-int", {"id": {"object_type": "decision", "native_key": "d-bad"}, "head": 42, "observations": []}),
+            ("obs-no-fields", {"id": {"object_type": "decision", "native_key": "d-bad"}, "head": "r1", "observations": [{"revision": "r1", "fields": "nope"}]}),
+        ):
+            self.set_ont({"get_objects": [bad_obj]})
+            rb = self.run_cli("--decision", "d-bad", "--json")
+            self.assertEqual(rb.returncode, 1, label)
+            self.assertNotIn("Traceback", rb.stderr, label)
+            rows = json.loads(rb.stdout)
+            self.assertEqual(rows[0]["state"], "unreadable", label)
+        self.assert_read_only()
+
+    # spec: specs/ap/expect.md#R4
+    # spec: specs/ap/expect.md#R5
+    def test_knowledge_kinds_and_unknown_field_forms(self):
+        after = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        good_exp = f"expect metric=first_look_repair repo=org/ok after={after} n=1 max=50%"
+
+        def raw_dec(key, **fields):
+            base = {"intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "i1"}}, "due_at": {"kind": "value", "value": "2099-01-01T00:00:00Z"}}
+            base.update(fields)
+            return {"id": {"object_type": "decision", "native_key": key}, "head": {"fields": base}}
+
+        decisions = {
+            "d-exp-missing": raw_dec("d-exp-missing", expected={"kind": "missing"}),
+            "d-due-missing": raw_dec("d-due-missing", expected={"kind": "value", "value": good_exp}, due_at={"kind": "missing"}),
+            "d-out-missing": raw_dec("d-out-missing", expected={"kind": "value", "value": good_exp}, outcome={"kind": "missing"}),
+            "d-exp-unknown": raw_dec("d-exp-unknown", expected={"kind": "unknown"}),
+            "d-exp-null": raw_dec("d-exp-null", expected={"kind": "null"}),
+            "d-exp-blank": raw_dec("d-exp-blank", expected={"kind": "blank"}),
+            "d-exp-np": raw_dec("d-exp-np", expected={"kind": "not_performed"}),
+            "d-exp-nokind": raw_dec("d-exp-nokind", expected={"value": good_exp}),
+            "d-exp-badkind": raw_dec("d-exp-badkind", expected={"kind": "weird"}),
+            "d-exp-extra": raw_dec("d-exp-extra", expected={"kind": "missing", "value": "x"}),
+            "d-exp-noval": raw_dec("d-exp-noval", expected={"kind": "value"}),
+            "d-exp-valnull": raw_dec("d-exp-valnull", expected={"kind": "value", "value": None}),
+            "d-exp-str": raw_dec("d-exp-str", expected="bare"),
+            "d-due-unknown": raw_dec("d-due-unknown", expected={"kind": "value", "value": good_exp}, due_at={"kind": "unknown"}),
+            "d-out-unknown": raw_dec("d-out-unknown", expected={"kind": "value", "value": good_exp}, outcome={"kind": "unknown"}),
+            "d-out-nokind": raw_dec("d-out-nokind", expected={"kind": "value", "value": good_exp}, outcome={"value": "held"}),
+        }
+        self.set_ont({"decisions": decisions, "reviews": [review_obj("rev-ok", "org/ok", 1, "accept", after)]})
+        rj = self.run_cli("--intent", "i1", "--json")
+        self.assertEqual(rj.returncode, 1)
+        self.assertNotIn("Traceback", rj.stderr)
+        by_key = {x["decision"]: x for x in json.loads(rj.stdout)}
+        self.assertEqual(by_key["d-exp-missing"]["state"], "no expectation")
+        self.assertEqual(by_key["d-due-missing"]["state"], "held")
+        self.assertIsNone(by_key["d-due-missing"]["due_at"])
+        self.assertEqual(by_key["d-out-missing"]["state"], "held")
+        for k in ("d-exp-unknown", "d-exp-null", "d-exp-blank", "d-exp-np", "d-exp-nokind", "d-exp-badkind", "d-exp-extra", "d-exp-noval", "d-exp-valnull", "d-exp-str"):
+            self.assertEqual(by_key[k]["state"], "unreadable", k)
+            self.assertIn("expected", by_key[k]["reading"], k)
+        self.assertEqual(by_key["d-due-unknown"]["state"], "unreadable")
+        self.assertIn("due_at", by_key["d-due-unknown"]["reading"])
+        for k in ("d-out-unknown", "d-out-nokind"):
+            self.assertEqual(by_key[k]["state"], "unreadable", k)
+            self.assertIn("outcome", by_key[k]["reading"], k)
+
+        # Review deciding fields: status, kind, carried_from, repository, pull_request, verdict, closed_at, and model when asked.
+        for field in ("status", "kind", "carried_from", "repository", "pull_request", "verdict", "closed_at", "model"):
+            rv = review_obj("rev-x", "org/rv", 1, "accept", after)
+            rv["head"]["fields"][field] = {"kind": "unknown"}
+            self.set_ont({
+                "decisions": {
+                    "d-no-model": decision_obj("d-no-model", f"expect metric=first_look_repair repo=org/rv after={after} n=1 max=50%"),
+                    "d-with-model": decision_obj("d-with-model", f"expect metric=first_look_repair repo=org/rv after={after} n=1 max=50% model=m-a"),
+                },
+                "reviews": [rv],
+            })
+            rr = self.run_cli("--json")
+            self.assertEqual(rr.returncode, 1, field)
+            self.assertNotIn("Traceback", rr.stderr, field)
+            rby = {x["decision"]: x for x in json.loads(rr.stdout)}
+            self.assertEqual(rby["d-with-model"]["state"], "unreadable", field)
+            self.assertIn(field, rby["d-with-model"]["reading"], field)
+            if field == "model":
+                self.assertEqual(rby["d-no-model"]["state"], "held", field)
+            else:
+                self.assertEqual(rby["d-no-model"]["state"], "unreadable", field)
+                self.assertIn(field, rby["d-no-model"]["reading"], field)
+        self.assert_read_only()
+
+    # spec: specs/ap/expect.md#R5
+    def test_malformed_ont_and_gh_shapes_no_traceback(self):
+        after = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        good = decision_obj("d-good", f"expect metric=first_look_repair repo=org/sh after={after} n=1 max=50%")
+        bad_objs = [
+            "not-a-dict",
+            123,
+            None,
+            {"id": "not-a-dict", "head": {"fields": {}}},
+            {"id": {"object_type": "decision"}, "head": {"fields": {}}},
+            {"id": {"object_type": "decision", "native_key": ""}, "head": {"fields": {}}},
+            {"id": {"object_type": "decision", "native_key": 7}, "head": {"fields": {}}},
+            {"id": {"object_type": "decision", "native_key": "d-bad-head"}, "head": None},
+        ]
+        self.set_ont({
+            "decision_pages": {"__first__": {"objects": bad_objs + [good], "continuation": None}},
+            "reviews": [review_obj("rev-sh", "org/sh", 1, "accept", after)],
+        })
+        rj = self.run_cli("--json")
+        self.assertEqual(rj.returncode, 1)
+        self.assertNotIn("Traceback", rj.stderr)
+        rows = json.loads(rj.stdout)
+        good_rows = [x for x in rows if x["decision"] == "d-good"]
+        bad_rows = [x for x in rows if x["decision"] != "d-good"]
+        self.assertEqual(len(good_rows), 1)
+        self.assertEqual(good_rows[0]["state"], "held")
+        self.assertEqual(len(bad_rows), len(bad_objs))
+        self.assertTrue(all(x["state"] == "unreadable" for x in bad_rows))
+
+        # Invalid continuations: empty string, False, 0, [], {}.
+        for cont in ("", False, 0, [], {}):
+            self.set_ont({"decision_pages": {"__first__": {"objects": [good], "continuation": cont}}})
+            rc = self.run_cli("--json")
+            self.assertEqual(rc.returncode, 1, repr(cont))
+            self.assertNotIn("Traceback", rc.stderr, repr(cont))
+            crows = json.loads(rc.stdout)
+            self.assertEqual(crows[0]["state"], "unreadable", repr(cont))
+            self.assertIn("continuation", crows[0]["reading"], repr(cont))
+
+        # Unhashable conclusion from gh must not raise TypeError.
+        self.set_ont({"decisions": {"d-gh": decision_obj("d-gh", f"expect metric=ci_run_wall repo=org/uh runs=clean-first-attempt,with-rust,pull_request after={after} n=1 stat=median max=10s")}})
+        self.set_gh({
+            "runs": {"org/uh": [ci_run(701, after)]},
+            "jobs": {"org/uh:701": [job("test (run)", after, after, conclusion={"bad": 1})]},
+        })
+        rg = self.run_cli("--json")
+        self.assertNotIn("Traceback", rg.stderr)
+        self.assert_read_only()
+
+    # spec: specs/ap/expect.md#R1
+    # spec: specs/ap/expect.md#R2
+    # spec: specs/ap/expect.md#R4
+    def test_trailing_newline_rejected_by_patterns(self):
+        after = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.set_ont({
+            "decisions": {
+                "d-due-nl": decision_obj("d-due-nl", f"expect metric=first_look_repair repo=org/nl1 after={after} n=1 max=50%", due_at="2099-01-01T00:00:00Z\n"),
+                "d-rv-nl": decision_obj("d-rv-nl", f"expect metric=first_look_repair repo=org/nl2 after={after} n=1 max=50%"),
+                "d-ci-nl": decision_obj("d-ci-nl", f"expect metric=ci_run_wall repo=org/nl3 runs=clean-first-attempt,with-rust,pull_request after={after} n=1 stat=median max=10s"),
+                "d-job-nl": decision_obj("d-job-nl", f"expect metric=ci_job repo=org/nl4 runs=clean-first-attempt,with-rust,pull_request after={after} n=1 stat=median max=10s job=test"),
+            },
+            "reviews": [review_obj("rev-nl-bad", "org/nl2", 1, "accept", after + "\n")],
+        })
+        self.set_gh({
+            "runs": {
+                "org/nl3": [ci_run(801, after + "\n")],
+                "org/nl4": [ci_run(802, after)],
+            },
+            "jobs": {
+                "org/nl4:802": [job("test", after + "\n", after)],
+            },
+        })
+        rj = self.run_cli("--json")
+        self.assertEqual(rj.returncode, 1)
+        by_key = {x["decision"]: x for x in json.loads(rj.stdout)}
+        self.assertEqual(by_key["d-due-nl"]["state"], "malformed")
+        self.assertIn("due_at", by_key["d-due-nl"]["reading"])
+        self.assertEqual(by_key["d-rv-nl"]["state"], "unreadable")
+        self.assertIn("closed_at", by_key["d-rv-nl"]["reading"])
+        self.assertEqual(by_key["d-ci-nl"]["state"], "unreadable")
+        self.assertIn("created_at", by_key["d-ci-nl"]["reading"])
+        self.assertEqual(by_key["d-job-nl"]["state"], "unreadable")
+        self.assertIn("started_at", by_key["d-job-nl"]["reading"])
+
+        probe = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import importlib.machinery, importlib.util, sys; "
+             "ldr = importlib.machinery.SourceFileLoader('ap_expect', sys.argv[1]); "
+             "spec = importlib.util.spec_from_loader('ap_expect', ldr); "
+             "m = importlib.util.module_from_spec(spec); ldr.exec_module(m); "
+             "cases = [('REPO_RE', 'org/a\\n'), ('UTC_RE', '2026-12-01T00:00:00Z\\n'), ('TIME_RE', '2026-12-01T00:00:00Z\\n'), "
+             "('INT_RE', '1\\n'), ('SEC_RE', '10s\\n'), ('PCT_RE', '50%\\n'), ('SAFE_RE', 'abc\\n')]; "
+             "bad = [n for n, s in cases if getattr(m, n).match(s) is not None]; "
+             "assert not bad, bad",
+             str(SCRIPT)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assert_read_only()
 
 

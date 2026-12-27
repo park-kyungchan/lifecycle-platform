@@ -9,13 +9,14 @@ JUDGE_HINT = "ont action list judge_decision"
 RUNS_WITH = "clean-first-attempt,with-rust,pull_request"
 RUNS_WITHOUT = "clean-first-attempt,without-rust,pull_request"
 CLEAN = frozenset(("success", "skipped", "neutral"))
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-TIME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|\+00:00)$")
-INT_RE = re.compile(r"^[1-9][0-9]*$")
-SEC_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s$")
-PCT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%$")
-SAFE_RE = re.compile(r"^[\x21-\x7e]+$")
+UNREADABLE_KINDS = frozenset(("null", "blank", "unknown", "not_performed"))
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+TIME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|\+00:00)\Z")
+INT_RE = re.compile(r"^[1-9][0-9]{0,8}\Z")
+SEC_RE = re.compile(r"^([0-9]{1,9}(?:\.[0-9]{1,6})?)s\Z")
+PCT_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,6})?)%\Z")
+SAFE_RE = re.compile(r"^[\x21-\x7e]+\Z")
 CI_REQ = frozenset(("metric", "repo", "runs", "after", "n", "stat", "max"))
 METRICS = {
     "ci_run_wall": (CI_REQ, frozenset(("baseline",))),
@@ -35,7 +36,7 @@ def _pos_int(v):
 
 
 def parse_time(text):
-    if not isinstance(text, str) or not (m := TIME_RE.match(text)):
+    if not isinstance(text, str) or not (m := TIME_RE.fullmatch(text)):
         return None
     base, frac, _ = m.groups()
     try:
@@ -44,14 +45,14 @@ def parse_time(text):
         return None
 
 def parse_utc(text):
-    return parse_time(text) if isinstance(text, str) and UTC_RE.match(text) else None
+    return parse_time(text) if isinstance(text, str) and UTC_RE.fullmatch(text) else None
 
 def fmt_utc(ts):
     return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def valid_repo(repo):
-    return isinstance(repo, str) and bool(REPO_RE.match(repo)) and all(p not in (".", "..") for p in repo.split("/"))
+    return isinstance(repo, str) and bool(REPO_RE.fullmatch(repo)) and all(p not in (".", "..") for p in repo.split("/"))
 
 
 def fmt_num(val):
@@ -61,13 +62,49 @@ def fmt_num(val):
     return str(int(r)) if r == int(r) else f"{r:.1f}"
 
 
+def _base_row(key):
+    return {"decision": key, "due_at": None, "metric": None, "sample": [], "count": 0, "n": None, "value": None, "max": None, "baseline": None}
+
+
+def object_key(obj, call):
+    if not isinstance(obj, dict):
+        raise UnreadableError(call, "invalid object entry")
+    oid = obj.get("id")
+    key = oid.get("native_key") if isinstance(oid, dict) else None
+    if not isinstance(key, str) or not key:
+        raise UnreadableError(call, "invalid native_key")
+    return key
+
+
 def fields_of(obj):
-    raw = (obj.get("head") or {}).get("fields") if isinstance(obj, dict) else None
-    return {k: v.get("value") for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+    head = obj.get("head") if isinstance(obj, dict) else None
+    if isinstance(head, dict):
+        raw = head.get("fields")
+    elif isinstance(head, str) and head and isinstance(obs := obj.get("observations"), list):
+        match = next((x for x in obs if isinstance(x, dict) and x.get("revision") == head), None)
+        raw = match.get("fields") if match is not None else None
+    else:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def read_field(fields, name, call, key=None):
+    if name not in fields:
+        return None
+    entry = fields[name]
+    if isinstance(entry, dict):
+        kind = entry.get("kind")
+        if kind == "missing" and len(entry) == 1:
+            return None
+        if kind == "value" and "value" in entry and len(entry) == 2 and entry["value"] is not None:
+            return entry["value"]
+        if isinstance(kind, str) and kind in UNREADABLE_KINDS and len(entry) == 1:
+            raise UnreadableError(call, f"{key + ': ' if key else ''}{name} is {kind}")
+    raise UnreadableError(call, f"{key + ': ' if key else ''}unreadable {name}")
 
 
 def parse_num(pattern, val, pct=False):
-    m = pattern.match(val)
+    m = pattern.fullmatch(val)
     if not m:
         return None
     num = float(m.group(1))
@@ -112,7 +149,7 @@ def parse_expectation(text):
         return "malformed", f"missing key {miss}"
     if (after_ts := parse_utc(kv["after"])) is None:
         return "malformed", f"invalid after {kv['after']}"
-    if not INT_RE.match(kv["n"]):
+    if not INT_RE.fullmatch(kv["n"]):
         return "malformed", f"invalid n {kv['n']}"
     spec = {"metric": metric, "after": kv["after"], "after_ts": after_ts, "n": int(kv["n"]), "baseline": None}
     is_ci = metric in ("ci_run_wall", "ci_job")
@@ -130,14 +167,16 @@ def parse_expectation(text):
         if kv["stat"] != "median": return "malformed", f"invalid stat {kv['stat']}"
         spec.update(repo=kv["repo"], runs=kv["runs"], stat="median")
         if metric == "ci_job":
-            if not SAFE_RE.match(kv["job"]): return "malformed", f"invalid job {kv['job']}"
+            if not SAFE_RE.fullmatch(kv["job"]):
+                return "malformed", f"invalid job {kv['job']}"
             spec["job"] = kv["job"]
     else:
         repos = kv["repo"].split(",")
         if not repos or any(not valid_repo(r) for r in repos): return "malformed", f"invalid repo {kv['repo']}"
         spec.update(repos=[r.lower() for r in repos], model=None)
         if "model" in kv:
-            if not SAFE_RE.match(kv["model"]): return "malformed", f"invalid model {kv['model']}"
+            if not SAFE_RE.fullmatch(kv["model"]):
+                return "malformed", f"invalid model {kv['model']}"
             spec["model"] = kv["model"]
     return "spec", spec
 
@@ -175,9 +214,9 @@ def ont_search_all(query):
         res = ont_result(["ont", "search"], q)
         rows.extend(res["objects"])
         cont = res.get("continuation")
-        if not cont:
+        if cont is None:
             return rows
-        if not isinstance(cont, str) or cont in seen:
+        if not isinstance(cont, str) or not cont or cont in seen:
             raise UnreadableError("ont search", "invalid continuation")
         seen.add(cont)
         q["continuation"] = cont
@@ -210,7 +249,7 @@ def classify_jobs(jobs):
             raise UnreadableError("gh api", "invalid job entry")
         if j.get("status") != "completed":
             return "running"
-    if any(j.get("conclusion") not in CLEAN for j in jobs):
+    if any(not isinstance(c := j.get("conclusion"), str) or c not in CLEAN for j in jobs):
         return None
     if any(j.get("name") == "engine" and j.get("conclusion") not in (None, "skipped") for j in jobs):
         return None
@@ -315,19 +354,27 @@ class Reader:
     def eval_first_look(self, spec):
         repo_set, first = set(spec["repos"]), {}
         for o in self.fetch_reviews():
-            if not isinstance(o, dict):
-                raise UnreadableError("ont search", "invalid review entry")
-            key, f = str((o.get("id") or {}).get("native_key") or ""), fields_of(o)
-            if f.get("status") not in (None, "closed") or f.get("kind") not in (None, "packet") or f.get("carried_from") is not None:
+            key = object_key(o, "ont search")
+            if (f := fields_of(o)) is None:
+                raise UnreadableError("ont search", f"{key}: unexpected object shape")
+            if (status := read_field(f, "status", "ont search", key)) is not None and status != "closed":
                 continue
-            repo, verdict = f.get("repository"), f.get("verdict")
-            if not valid_repo(repo) or repo.lower() not in repo_set or verdict not in ("accept", "repair"):
+            if (rkind := read_field(f, "kind", "ont search", key)) is not None and rkind != "packet":
                 continue
-            if not _pos_int(pr := f.get("pull_request")):
-                raise UnreadableError("ont search", f"{key}: unreadable pull_request" if key else "unreadable pull_request")
-            if (cts := parse_time(f.get("closed_at"))) is None:
-                raise UnreadableError("ont search", f"{key}: unreadable closed_at" if key else "unreadable closed_at")
-            pkey, rec = (repo.lower(), pr), (cts, key, repo, pr, verdict, f.get("model"))
+            if read_field(f, "carried_from", "ont search", key) is not None:
+                continue
+            if not valid_repo(repo := read_field(f, "repository", "ont search", key)) or repo.lower() not in repo_set:
+                continue
+            if (verdict := read_field(f, "verdict", "ont search", key)) not in ("accept", "repair"):
+                continue
+            if (pr := read_field(f, "pull_request", "ont search", key)) is None:
+                continue
+            if not _pos_int(pr):
+                raise UnreadableError("ont search", f"{key}: unreadable pull_request")
+            if (cts := parse_time(read_field(f, "closed_at", "ont search", key))) is None:
+                raise UnreadableError("ont search", f"{key}: unreadable closed_at")
+            model = read_field(f, "model", "ont search", key) if spec["model"] is not None else None
+            pkey, rec = (repo.lower(), pr), (cts, key, repo, pr, verdict, model)
             if pkey not in first or (cts, key) < (first[pkey][0], first[pkey][1]):
                 first[pkey] = rec
         qual = sorted((r for r in first.values() if r[0] >= spec["after_ts"] and (spec["model"] is None or r[5] == spec["model"])), key=lambda r: (r[0], r[2].lower(), r[3]))
@@ -335,14 +382,19 @@ class Reader:
         repairs = sum(1 for r in picked if r[4] == "repair")
         return (100.0 * repairs / len(picked) if picked else None), repairs, [f"{r[2]}#{r[3]}" for r in picked]
 
-    def evaluate(self, key, f):
-        raw_due = f.get("due_at")
+    def evaluate(self, key, f, call="ont search"):
+        base = _base_row(key)
+        try:
+            raw_due = read_field(f, "due_at", call, key)
+            raw_expected = read_field(f, "expected", call, key)
+        except UnreadableError as exc:
+            return {**base, "state": "unreadable", "reading": f"{exc.call} ({exc.detail})"}
         due_at = raw_due if isinstance(raw_due, str) else None
+        base["due_at"] = due_at
         due_ts = parse_time(raw_due) if raw_due is not None else None
-        base = {"decision": key, "due_at": due_at, "metric": None, "sample": [], "count": 0, "n": None, "value": None, "max": None, "baseline": None}
         if raw_due is not None and due_ts is None:
             return {**base, "state": "malformed", "reading": f"invalid due_at {raw_due}" if isinstance(raw_due, str) else "invalid due_at"}
-        kind, payload = parse_expectation(f.get("expected"))
+        kind, payload = parse_expectation(raw_expected)
         if kind != "spec":
             return {**base, "state": {"none": "no expectation", "free": "free text", "malformed": "malformed"}[kind], "reading": payload if kind == "malformed" else "-"}
         spec = payload
@@ -401,14 +453,27 @@ def main(argv):
         err = {"decision": decision or "*", "state": "unreadable", "reading": f"{exc.call} ({exc.detail})", "due_at": None, "sample": []}
         print(json.dumps([err], indent=2) if as_json else f"{err['decision']}  unreadable  {err['reading']}  due none")
         return 1
+    call = "ont get" if decision is not None else "ont search"
     reader, results, n_free, n_none = Reader(datetime.now(timezone.utc).timestamp()), [], 0, 0
     for o in objs:
-        key, f = str((o.get("id") or {}).get("native_key") or ""), fields_of(o)
-        if not show_unparsed and f.get("outcome") is not None:
+        key = decision or "*"
+        try:
+            key = object_key(o, call)
+            f = fields_of(o)
+            if f is None:
+                raise UnreadableError(call, f"{key}: unexpected object shape")
+            outcome = read_field(f, "outcome", call, key)
+            if not show_unparsed and outcome is not None:
+                continue
+            if intent is not None and decision is not None:
+                d_intent = read_field(f, "intent", call, key)
+                d_key = d_intent.get("native_key") if isinstance(d_intent, dict) else d_intent
+                if d_key != intent:
+                    continue
+        except UnreadableError as exc:
+            results.append({**_base_row(key), "state": "unreadable", "reading": f"{exc.call} ({exc.detail})"})
             continue
-        if intent is not None and decision is not None and (f.get("intent").get("native_key") if isinstance(f.get("intent"), dict) else f.get("intent")) != intent:
-            continue
-        row = reader.evaluate(key, f)
+        row = reader.evaluate(key, f, call)
         if not show_unparsed and row["state"] in ("free text", "no expectation"):
             n_free, n_none = n_free + (row["state"] == "free text"), n_none + (row["state"] == "no expectation")
             continue
