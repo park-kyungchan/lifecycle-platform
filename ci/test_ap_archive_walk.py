@@ -686,7 +686,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                         cur = read_log()[rid]
                         prev_b = cur.get("bytes_freed") if type(cur.get("bytes_freed")) is int else 0
                         part = max(1, cur.get("bytes", 1) // 2)
-                        rec = dict(cur, state="restorable", bytes_freed=min(cur.get("bytes", part), prev_b + part), prune_policy_id=pol_key, prune_begun=cur.get("prune_begun") or pol_key)
+                        rec = dict(cur, state="restorable", bytes_freed=min(cur.get("bytes", part), prev_b + part), prune_begun=cur.get("prune_begun") or pol_key)
                         write_log_line(rec)
                         if pol_key not in already_enforced_keys:
                             begun_prunes.append(rid)
@@ -1584,7 +1584,7 @@ def _run_walk2(ap, scenario, events):
             sid = u["sid"]
             db_exists = os.path.lexists(u["db"])
             gone_files = [p for p in u["files"] if not os.path.lexists(p)]
-            if db_exists and gone_files and not (event_reasons & {"change_content", "grow", "replace_same_size_time", "become_symlink", "hard_link", "open_file", "new_file", "active_id", "wal_bytes", "stop", "policy_ends", "kill", "change_on_mark"}):
+            if db_exists and gone_files and not (event_reasons & {"change_content", "grow", "replace_same_size_time", "become_symlink", "hard_link", "open_file", "new_file", "active_id", "wal_bytes", "stop", "policy_ends", "kill"}):
                 return ("W2.3", f"unit {sid} has .db present without mid-delete event but {len(gone_files)} brain files gone: {gone_files[:2]}")
 
         # Invariant 5: per-run (deleted - prior_del) + kept_* + already_absent == manifest files;

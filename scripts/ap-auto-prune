@@ -291,10 +291,10 @@ def main(argv):
                 if ans == "archive_state_invalid":
                     rc, _, err = invoke(["prove", rid])
                     if rc == 2 and err == "busy": st["skipped_busy"] = True; return False
-                    if rc != 0: return fail_if_begun(st, rid, err or "prove_failed", is_begun(rec))
+                    if rc != 0: return fail_if_begun(st, rid, err or "prove_failed", not dry and is_begun(rec))
                     kind, data = ask_gate()
                     if kind != "ok" or not isinstance(ans := data.get("answer"), str) or not ans: st["error"] = "gate_unreadable"; return False
-                    if ans == "archive_state_invalid": return fail_if_begun(st, rid, ans, is_begun(rec))
+                    if ans == "archive_state_invalid": return fail_if_begun(st, rid, ans, not dry and is_begun(rec))
                 if ans != "ok" and not (dry and ans == "policy_not_enforced"):
                     block_gate(st, ans); return True if dry or not is_begun(rec) else fail_if_begun(st, rid, ans, True)
             elif rest and not dry and is_begun(rec): return fail_if_begun(st, rid, "archive_bytes_missing", True)
@@ -339,7 +339,7 @@ def main(argv):
             seen = set()
             while not st["error"] and not st["skipped_busy"] and not stop_all:
                 if r := stopped(): stop_all = r; break
-                if first_enforced and st["pruned"] >= 1: break  # after a failed first one only sending goes on: handle_restorable prunes no second
+                if first_enforced and st["pruned"] >= 1: break  # after a failed first one not left begun only sending goes on: handle_restorable prunes no second
                 ok, plan = step(["plan", cls], st, "plan_failed")
                 if not ok or int((plan or {}).get("files") or 0) <= 0: break
                 room = wait_for_host_room(args.load_wait, args.load_poll, dir_fd)

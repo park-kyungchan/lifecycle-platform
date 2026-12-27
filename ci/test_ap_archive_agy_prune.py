@@ -1820,9 +1820,21 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
         nd = os.path.join(r, "work", "plain")
         os.makedirs(nd, exist_ok=True)
         h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"orig")], state="restorable")
-        store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        brain = h.unit_files[UUID_1]["brain"]
         note = h.unit_files[UUID_1]["note"]
         db = h.unit_files[UUID_1]["db"]
+        first_file = _write_ts(os.path.join(brain, "aaa.txt"), b"first-before-note", ts=OLD_TS)
+        os.utime(brain, (OLD_TS, OLD_TS))
+        h.rows.append(_manifest_row(first_file))
+        h.rows.sort(key=lambda row: row["path"])
+        man_bytes = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in h.rows).encode()
+        h.sha = hashlib.sha256(man_bytes).hexdigest()
+        with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+            gz.write(man_bytes)
+        os.chmod(os.path.join(h.state, f"{h.rid}.manifest.gz"), 0o600)
+        h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
+        h.write_log([h.rec])
+        store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
         new_bytes = b"rewritten-much-longer-payload"
         fired = [False]
 
@@ -1836,6 +1848,7 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
         kind, out, _ = self._run_restorable(h, store, "pol-ok", append_hook=rewrite_on_mark)
         self.assertTrue(fired[0])
         self.assertEqual(kind, "ok")
+        self.assertTrue(os.path.exists(first_file))
         self.assertTrue(os.path.exists(note))
         with open(note, "rb") as f:
             self.assertEqual(f.read(), new_bytes)
@@ -1950,19 +1963,26 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
         self.assertEqual(out2["bytes_freed"], total2)
         self.assertEqual(out2["deleted"], 4)
 
-        # c3: BaseException kill with State.append failing (nothing saved after mark)
+        # c3: BaseException kill at second unlink with State.append failing in _save_partial
         h3, store3, total3 = setup_two("k8-cell-c3")
-        hit3 = []
+        hit3, append_failed3 = [], []
+        def kill_on_second(p):
+            hit3.append(p)
+            if len(hit3) == 2:
+                raise SilentKill("kill")
         def fail_append_after_mark(st_self, rec, orig_append):
             if hit3:
+                append_failed3.append(rec)
                 raise OSError(28, "no space")
             return orig_append(st_self, rec)
-        with self.assertRaises(SilentKill):
+        with self.assertRaises(OSError):
             run_raw_unlink(
                 h3, store3,
-                on_unlink=lambda p: (hit3.append(p), (_ for _ in ()).throw(SilentKill("kill"))) if not hit3 else None,
+                on_unlink=kill_on_second,
                 append_hook=fail_append_after_mark,
             )
+        self.assertEqual(len(hit3), 2)
+        self.assertEqual(len(append_failed3), 1)
         self.assertEqual(h3.last_rec().get("prune_begun"), "pol-ok")
         self.assertIsNone(h3.last_rec().get("bytes_freed"))
         out3 = run_raw_unlink(h3, store3)

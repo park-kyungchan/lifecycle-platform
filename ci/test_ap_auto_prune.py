@@ -127,7 +127,7 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         if rid in cfg.get("cut_partial_prune", {}):
             cut_b, rem_b = cfg["cut_partial_prune"].pop(rid)
             prev = cur.get("bytes_freed") if type(cur.get("bytes_freed")) is int else 0
-            rec = dict(cur, state="restorable", bytes_freed=prev + cut_b, prune_policy_id=pol_key)
+            rec = dict(cur, state="restorable", bytes_freed=prev + cut_b, prune_begun=cur.get("prune_begun") or pol_key)
             cfg.setdefault("prune_after_cut", {})[rid] = (prev + cut_b, rem_b)
             save_cfg(); append_log(rec); err(3, "stopped")
         elif rid in cfg.get("prune_after_cut", {}):
@@ -1016,7 +1016,7 @@ class ApAutoPruneTest(unittest.TestCase):
                        make_rec("r2", state="restorable", size=200)])
         self.set_archive_cfg({"fail_after_pruned": {"r1": {"bytes_freed": 700, "sleep": 10}},
                               "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
-        out_a = self.run_runner(extra=("--verb-timeout", "0.2", "--term-grace", "0.1"))
+        out_a = self.run_runner(extra=("--verb-timeout", "1.5", "--term-grace", "0.1"))
         cs_a = out_a["classes"]["agy-sessions"]
         self.assertEqual((out_a["status"], out_a["freed_bytes"]), ("degraded", 700))
         self.assertEqual((cs_a["error"], cs_a["pruned"], cs_a["failed_archives"], cs_a["uploaded"]), ("timeout", 0, 1, 0))
@@ -1129,7 +1129,7 @@ class ApAutoPruneTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R65
     def test_begun_archive_stops_class_and_runs_first_next_pass(self):
         cases = (
-            ("timeout_partial", {"fail_after_partial": {"r1": {"bytes_freed": 500, "sleep": 10}}}, "timeout", 500, ("--verb-timeout", "0.2", "--term-grace", "0.1")),
+            ("timeout_partial", {"fail_after_partial": {"r1": {"bytes_freed": 500, "sleep": 10}}}, "timeout", 500, ("--verb-timeout", "1.5", "--term-grace", "0.1")),
             ("kill_mark", {"fail_after_mark": {"r1": {"sigkill": True}}}, "exit_-9", 0, ()),
             ("exit1_mark", {"fail_after_mark": {"r1": {"rc": 1, "no_err": True}}}, "exit_1", 0, ()),
             ("exit3_mark", {"fail_after_mark": {"r1": {"rc": 3, "code": "delete_failed"}}}, "delete_failed", 0, ()),
@@ -1218,7 +1218,7 @@ class ApAutoPruneTest(unittest.TestCase):
         # Exit 3 and timeout without a mark: r2 has its turn and sending goes on
         for name, acfg, want_code, extra in (
             ("exit3_unmarked", {"fail_prune": ["r1"]}, "delete_failed", ()),
-            ("timeout_unmarked", {"timeout_no_mark": {"r1": 10}}, "timeout", ("--verb-timeout", "0.2", "--term-grace", "0.1")),
+            ("timeout_unmarked", {"timeout_no_mark": {"r1": 10}}, "timeout", ("--verb-timeout", "1.5", "--term-grace", "0.1")),
         ):
             with self.subTest(case=name):
                 self.clear_logs()
@@ -1254,6 +1254,38 @@ class ApAutoPruneTest(unittest.TestCase):
         members = self.passes()[-1]["parameters"]["members"]
         self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
         self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
+
+    # spec: specs/ap/archive.md#R65
+    def test_dry_run_begun_failing_prove_continues_and_uploads(self):
+        for name, arch_cfg, want_code in (
+            ("prove_fails", {"fail_prove": ["r1"], "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}}, "restore_mismatch"),
+            ("repeat_state_invalid", {"uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}}, "archive_state_invalid"),
+        ):
+            with self.subTest(case=name):
+                self.clear_logs()
+                self.set_ont_cfg({
+                    "policies": [make_policy(mode="dry_run")],
+                    "gate_answers": {
+                        "ap-archive:agy-sessions:r1": "archive_state_invalid",
+                        "ap-archive:agy-sessions:r2": "ok",
+                    },
+                })
+                self.seed_log([
+                    make_rec("r1", state="restorable", size=900, prune_begun="pol-v3-1"),
+                    make_rec("r2", state="restorable", size=200),
+                ])
+                self.set_archive_cfg(arch_cfg)
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual(out["status"], "degraded")
+                self.assertEqual((cs["error"], cs["failed_archives"], cs["dry_run_eligible"], cs["uploaded"]), (None, 1, 2, 1))
+                self.assertIn(["prove", "r1"], self.archive_calls())
+                self.assertIn(["upload", "agy-sessions"], self.archive_calls())
+                gate_targets = [c["body"]["parameters"]["archive_word_target"] for c in self.ont_calls() if c["args"] == ["fn", "sql_auto_prune_gate_ok"]]
+                self.assertIn("ap-archive:agy-sessions:r2", gate_targets)
+                members = self.passes()[-1]["parameters"]["members"]
+                self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": want_code, "detail": ""}, members)
+                self.assertFalse(any(m["member"] == "class:agy-sessions" for m in members))
 
 
 if __name__ == "__main__":
