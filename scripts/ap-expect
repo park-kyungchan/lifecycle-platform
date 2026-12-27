@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Read-only checker of what a decision promised (specs/ap/expect.md)."""
+import json, os, re, statistics, subprocess, sys
+from datetime import datetime, timezone
+
+NS = {"instance": "vps://palantirkc", "account": "root"}
+TIMEOUT_S, MAX_PAGES = 30, 50
+JUDGE_HINT = "ont action list judge_decision"
+RUNS_WITH = "clean-first-attempt,with-rust,pull_request"
+RUNS_WITHOUT = "clean-first-attempt,without-rust,pull_request"
+CLEAN = frozenset(("success", "skipped", "neutral"))
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+INT_RE = re.compile(r"^[1-9][0-9]*$")
+SEC_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s$")
+PCT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%$")
+SAFE_RE = re.compile(r"^[\x21-\x7e]+$")
+CI_REQ = frozenset(("metric", "repo", "runs", "after", "n", "stat", "max"))
+METRICS = {
+    "ci_run_wall": (CI_REQ, frozenset(("baseline",))),
+    "ci_job": (CI_REQ | {"job"}, frozenset(("baseline",))),
+    "first_look_repair": (frozenset(("metric", "repo", "after", "n", "max")), frozenset(("model", "baseline"))),
+}
+
+
+class UnreadableError(Exception):
+    def __init__(self, call, detail):
+        super().__init__(f"{call}: {detail}")
+        self.call, self.detail = call, detail
+
+
+def parse_utc(text):
+    if not isinstance(text, str) or not UTC_RE.match(text):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def valid_repo(repo):
+    return isinstance(repo, str) and bool(REPO_RE.match(repo)) and all(p not in (".", "..") for p in repo.split("/"))
+
+
+def fmt_num(val):
+    if val is None:
+        return "none"
+    r = round(float(val), 1)
+    return str(int(r)) if r == int(r) else f"{r:.1f}"
+
+
+def fields_of(obj):
+    raw = (obj.get("head") or {}).get("fields") if isinstance(obj, dict) else None
+    return {k: v.get("value") for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def parse_num(pattern, val, pct=False):
+    m = pattern.match(val)
+    if not m:
+        return None
+    num = float(m.group(1))
+    return None if pct and num > 100.0 else num
+
+
+def parse_expectation(text):
+    """Return (kind, spec_or_reason) with kind in none|free|malformed|spec."""
+    if text is None or (isinstance(text, str) and not text.strip()):
+        return "none", None
+    if not isinstance(text, str):
+        return "malformed", "expected"
+    if not text.startswith("expect "):
+        return "free", None
+    rest = text[len("expect "):]
+    if not rest:
+        return "malformed", "expect"
+    kv = {}
+    for raw_word in rest.split(" "):
+        if not raw_word:
+            return "malformed", "empty word (extra space)"
+        stop = raw_word.endswith(".")
+        word = raw_word[:-1] if stop else raw_word
+        key, sep, val = word.partition("=")
+        if not sep or not key or not val:
+            return "malformed", raw_word
+        if key in kv:
+            return "malformed", f"duplicate key {key}"
+        kv[key] = val
+        if stop:
+            break
+    metric = kv.get("metric")
+    if metric is None:
+        return "malformed", "missing key metric"
+    if metric not in METRICS:
+        return "malformed", f"unknown metric {metric}"
+    req, opt = METRICS[metric]
+    if extra := next((k for k in kv if k not in (req | opt)), None):
+        return "malformed", f"unknown key {extra}"
+    if miss := next((k for k in sorted(req) if k not in kv), None):
+        return "malformed", f"missing key {miss}"
+    if (after_ts := parse_utc(kv["after"])) is None:
+        return "malformed", f"invalid after {kv['after']}"
+    if not INT_RE.match(kv["n"]):
+        return "malformed", f"invalid n {kv['n']}"
+    spec = {"metric": metric, "after": kv["after"], "after_ts": after_ts, "n": int(kv["n"]), "baseline": None}
+    is_ci = metric in ("ci_run_wall", "ci_job")
+    pat, pct = (SEC_RE, False) if is_ci else (PCT_RE, True)
+    if (max_v := parse_num(pat, kv["max"], pct=pct)) is None:
+        return "malformed", f"invalid max {kv['max']}"
+    spec["max"] = max_v
+    if "baseline" in kv:
+        if (b := parse_num(pat, kv["baseline"], pct=pct)) is None:
+            return "malformed", f"invalid baseline {kv['baseline']}"
+        spec["baseline"] = b
+    if is_ci:
+        if not valid_repo(kv["repo"]):
+            return "malformed", f"invalid repo {kv['repo']}"
+        if kv["runs"] not in (RUNS_WITH, RUNS_WITHOUT):
+            return "malformed", f"invalid runs {kv['runs']}"
+        if kv["stat"] != "median":
+            return "malformed", f"invalid stat {kv['stat']}"
+        spec.update(repo=kv["repo"], runs=kv["runs"], stat="median")
+        if metric == "ci_job":
+            if not SAFE_RE.match(kv["job"]):
+                return "malformed", f"invalid job {kv['job']}"
+            spec["job"] = kv["job"].replace("_", " ")
+    else:
+        repos = kv["repo"].split(",")
+        if not repos or any(not valid_repo(r) for r in repos):
+            return "malformed", f"invalid repo {kv['repo']}"
+        spec.update(repos=[r.lower() for r in repos], model=None)
+        if "model" in kv:
+            if not SAFE_RE.match(kv["model"]):
+                return "malformed", f"invalid model {kv['model']}"
+            spec["model"] = kv["model"]
+    return "spec", spec
+
+
+def run_cmd(argv, stdin_text=None):
+    call = " ".join(argv[:2]) if len(argv) >= 2 else argv[0]
+    env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"} if argv[0] == "gh" else None
+    try:
+        proc = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, errors="replace", timeout=TIMEOUT_S, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UnreadableError(call, type(exc).__name__) from None
+    if proc.returncode != 0:
+        raise UnreadableError(call, f"exit {proc.returncode}")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise UnreadableError(call, "invalid json") from None
+
+
+def ont_result(argv, body):
+    data = run_cmd(argv, json.dumps(body))
+    res = data.get("result") if isinstance(data, dict) and data.get("status") in (None, "ok") else None
+    if not isinstance(res, dict) or not isinstance(res.get("objects"), list):
+        raise UnreadableError(" ".join(argv[:2]), "unexpected response shape")
+    return res
+
+
+def ont_get(object_type, key):
+    return ont_result(["ont", "get"], {"id": {"object_type": object_type, "namespace": NS, "native_key": key}})["objects"]
+
+
+def ont_search_all(query):
+    q, rows, seen = dict(query), [], set()
+    for _ in range(MAX_PAGES):
+        res = ont_result(["ont", "search"], q)
+        rows.extend(res["objects"])
+        cont = res.get("continuation")
+        if not cont:
+            return rows
+        if not isinstance(cont, str) or cont in seen:
+            raise UnreadableError("ont search", "invalid continuation")
+        seen.add(cont)
+        q["continuation"] = cont
+    raise UnreadableError("ont search", "page limit reached")
+
+
+def gh_paged(base_path, key):
+    items = []
+    for page in range(1, MAX_PAGES + 1):
+        data = run_cmd(["gh", "api", "-H", "Accept: application/vnd.github+json", f"{base_path}&page={page}"])
+        chunk = data.get(key) if isinstance(data, dict) else None
+        if not isinstance(chunk, list):
+            raise UnreadableError("gh api", f"missing {key}")
+        items.extend(chunk)
+        if len(chunk) < 100 or (isinstance(data.get("total_count"), int) and len(items) >= data["total_count"]):
+            return items
+    raise UnreadableError("gh api", f"{key} page limit reached")
+
+
+def classify_jobs(jobs):
+    """Return 'with-rust', 'without-rust', 'running', or None (not clean / engine)."""
+    if not isinstance(jobs, list) or not jobs:
+        return None
+    for j in jobs:
+        if not isinstance(j, dict):
+            raise UnreadableError("gh api", "invalid job entry")
+        if j.get("status") != "completed":
+            return "running"
+    if any(j.get("conclusion") not in CLEAN for j in jobs):
+        return None
+    if any(j.get("name") == "engine" and j.get("conclusion") not in (None, "skipped") for j in jobs):
+        return None
+    for j in jobs:
+        name = j.get("name")
+        is_rust = name in ("engine-tree", "python-pg", "test") or (isinstance(name, str) and name.startswith("test ("))
+        if is_rust and j.get("conclusion") not in (None, "skipped"):
+            return "with-rust"
+    return "without-rust"
+
+
+class Reader:
+    def __init__(self, now_ts):
+        self.now_ts, self.cache = now_ts, {}
+
+    def _cached(self, ckey, loader):
+        if ckey in self.cache:
+            if isinstance(val := self.cache[ckey], UnreadableError):
+                raise val
+            return val
+        try:
+            self.cache[ckey] = loader()
+            return self.cache[ckey]
+        except UnreadableError as exc:
+            self.cache[ckey] = exc
+            raise
+
+    def fetch_runs(self, repo, after):
+        def load():
+            after_ts, kept = parse_utc(after), []
+            for r in gh_paged(f"repos/{repo}/actions/runs?created=>={after}&per_page=100", "workflow_runs"):
+                if not isinstance(r, dict):
+                    raise UnreadableError("gh api", "invalid run entry")
+                cts = parse_utc(r.get("created_at"))
+                if r.get("name") == "CI" and r.get("event") == "pull_request" and cts is not None and cts >= after_ts and isinstance(r.get("id"), int):
+                    kept.append((cts, r["id"], r))
+            return sorted(kept, key=lambda x: (x[0], x[1]))
+        return self._cached(("runs", repo, after), load)
+
+    def fetch_jobs(self, repo, run_id):
+        return self._cached(("jobs", repo, run_id), lambda: gh_paged(f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs?per_page=100", "jobs"))
+
+    def fetch_reviews(self):
+        return self._cached(("reviews",), lambda: ont_search_all({
+            "object_type": "review",
+            "where": {"eq": ["status", "closed"]},
+            "select": ["repository", "pull_request", "verdict", "closed_at", "model", "status", "kind", "carried_from"],
+            "limit": 1000,
+        }))
+
+    def eval_ci(self, spec):
+        want = "with-rust" if spec["runs"] == RUNS_WITH else "without-rust"
+        vals, sample, blocked = [], [], None
+        for cts, rid, run in self.fetch_runs(spec["repo"], spec["after"]):
+            if run.get("status") != "completed":
+                blocked = rid
+                break
+            jobs = self.fetch_jobs(spec["repo"], rid)
+            if (jkind := classify_jobs(jobs)) == "running":
+                blocked = rid
+                break
+            if jkind != want:
+                continue
+            if spec["metric"] == "ci_run_wall":
+                ends = [t for j in jobs if (t := parse_utc(j.get("completed_at"))) is not None]
+                if not ends:
+                    continue
+                val = max(ends) - cts
+            else:
+                hit = next((j for j in jobs if j.get("name") == spec["job"] and j.get("conclusion") not in (None, "skipped")), None)
+                if not hit or (st := parse_utc(hit.get("started_at"))) is None or (en := parse_utc(hit.get("completed_at"))) is None:
+                    continue
+                val = en - st
+            vals.append(val)
+            sample.append(rid)
+            if len(sample) == spec["n"]:
+                break
+        return (statistics.median(vals) if vals else None), sample, blocked
+
+    def eval_first_look(self, spec):
+        repo_set, first = set(spec["repos"]), {}
+        for o in self.fetch_reviews():
+            key, f = str((o.get("id") or {}).get("native_key") or ""), fields_of(o)
+            if f.get("status") not in (None, "closed") or f.get("kind") not in (None, "packet") or f.get("carried_from") is not None:
+                continue
+            repo, pr, verdict, cts = f.get("repository"), f.get("pull_request"), f.get("verdict"), parse_utc(f.get("closed_at"))
+            if not valid_repo(repo) or repo.lower() not in repo_set or not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0 or verdict not in ("accept", "repair") or cts is None:
+                continue
+            pkey, rec = (repo.lower(), pr), (cts, key, repo, pr, verdict, f.get("model"))
+            if pkey not in first or (cts, key) < (first[pkey][0], first[pkey][1]):
+                first[pkey] = rec
+        qual = sorted((r for r in first.values() if r[0] >= spec["after_ts"] and (spec["model"] is None or r[5] == spec["model"])), key=lambda r: (r[0], r[2].lower(), r[3]))
+        picked = qual[:spec["n"]]
+        repairs = sum(1 for r in picked if r[4] == "repair")
+        return (100.0 * repairs / len(picked) if picked else None), repairs, [f"{r[2]}#{r[3]}" for r in picked]
+
+    def evaluate(self, key, f):
+        due_at = f.get("due_at") if isinstance(f.get("due_at"), str) else None
+        due_ts = parse_utc(due_at) if due_at else None
+        kind, payload = parse_expectation(f.get("expected"))
+        base = {"decision": key, "due_at": due_at, "metric": None, "sample": [], "count": 0, "n": None, "value": None, "max": None, "baseline": None}
+        if kind != "spec":
+            return {**base, "state": {"none": "no expectation", "free": "free text", "malformed": "malformed"}[kind], "reading": payload if kind == "malformed" else "-"}
+        spec = payload
+        base.update(metric=spec["metric"], n=spec["n"], max=spec["max"], baseline=spec["baseline"])
+        try:
+            if spec["metric"] in ("ci_run_wall", "ci_job"):
+                val, sample, blocked = self.eval_ci(spec)
+                unit, done_lbl, wait_lbl, val_str = "s", "median", "median so far", (f"{fmt_num(val)} s" if val is not None else "none")
+            else:
+                val, repairs, sample = self.eval_first_look(spec)
+                blocked, unit, done_lbl, wait_lbl, val_str = None, "%", "repair", "repair so far", (f"{repairs} ({fmt_num(val)} %)" if val is not None else "none")
+        except UnreadableError as exc:
+            return {**base, "state": "unreadable", "reading": f"{exc.call} ({exc.detail})"}
+        count = len(sample)
+        base.update(sample=sample, count=count, value=val, **({"blocked_by": blocked} if blocked is not None else {}))
+        if count >= spec["n"]:
+            reading = f"{count} of {spec['n']}, {done_lbl} {val_str}, max {fmt_num(spec['max'])} {unit}"
+            if spec["baseline"] is not None:
+                reading += f", baseline {fmt_num(spec['baseline'])} {unit}"
+            return {**base, "state": "held" if val <= spec["max"] else "missed", "reading": reading, "judge_hint": JUDGE_HINT}
+        state = "overdue" if due_ts is not None and due_ts < self.now_ts else "waiting"
+        reading = f"{count} of {spec['n']}, {wait_lbl} {val_str}, max {fmt_num(spec['max'])} {unit}" + (f" (stopped at running run {blocked})" if blocked is not None else "")
+        return {**base, "state": state, "reading": reading}
+
+
+def parse_args(argv):
+    intent = decision = None
+    as_json, i = False, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json" and not as_json:
+            as_json, i = True, i + 1
+        elif a in ("--intent", "--decision") and i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
+            if (a == "--intent" and intent is not None) or (a == "--decision" and decision is not None):
+                return None
+            if a == "--intent":
+                intent = argv[i + 1]
+            else:
+                decision = argv[i + 1]
+            i += 2
+        else:
+            return None
+    return intent, decision, as_json
+
+
+def main(argv):
+    if (parsed := parse_args(argv)) is None:
+        sys.stderr.write("usage: ap-expect [--intent <key>] [--decision <key>] [--json]\n")
+        return 2
+    intent, decision, as_json = parsed
+    show_unparsed = intent is not None or decision is not None
+    try:
+        if decision is not None:
+            objs = ont_get("decision", decision)
+            if not objs:
+                raise UnreadableError("ont get", f"decision {decision} not found")
+        else:
+            q = {"object_type": "decision", "select": ["intent", "expected", "due_at", "outcome"], "limit": 1000}
+            if intent is not None:
+                q["where"] = {"eq": ["intent", {"object_type": "intent", "namespace": NS, "native_key": intent}]}
+            objs = ont_search_all(q)
+    except UnreadableError as exc:
+        err = {"decision": decision or "*", "state": "unreadable", "reading": f"{exc.call} ({exc.detail})", "due_at": None, "sample": []}
+        print(json.dumps([err], indent=2) if as_json else f"{err['decision']}  unreadable  {err['reading']}  due none")
+        return 1
+    reader, results, n_free, n_none = Reader(datetime.now(timezone.utc).timestamp()), [], 0, 0
+    for o in objs:
+        key, f = str((o.get("id") or {}).get("native_key") or ""), fields_of(o)
+        if not show_unparsed and f.get("outcome") is not None:
+            continue
+        if intent is not None and decision is not None and (f.get("intent").get("native_key") if isinstance(f.get("intent"), dict) else f.get("intent")) != intent:
+            continue
+        row = reader.evaluate(key, f)
+        if not show_unparsed and row["state"] in ("free text", "no expectation"):
+            n_free += row["state"] == "free text"
+            n_none += row["state"] == "no expectation"
+            continue
+        results.append(row)
+    results.sort(key=lambda r: (parse_utc(r["due_at"]) is None, parse_utc(r["due_at"]) or 0.0, r["decision"]))
+    if as_json:
+        print(json.dumps(results, indent=2))
+    else:
+        for row in results:
+            print(f"{row['decision']}  {row['state']}  {row['reading']}  due {row['due_at'] or 'none'}")
+            if row["state"] in ("held", "missed"):
+                print(f"  {JUDGE_HINT}")
+        if not show_unparsed and (n_free or n_none):
+            print(f"skipped: {n_free} free text, {n_none} no expectation")
+    return 1 if any(r["state"] in ("malformed", "unreadable") for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

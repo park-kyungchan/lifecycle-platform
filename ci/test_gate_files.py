@@ -50,6 +50,7 @@ LEFT_OUT_ON_PURPOSE = {
     "scripts/ap-disk-archive-hook": "production script under test by scripts/test-ap-archive.sh, tests/test_ap_archive_wave14.py, tests/test_ap_archive_wave19a.py, and tests/test_ap_disk_archive_hook.py, not a check",
     "scripts/ap-disk-series": "production script under test by ci/test_ops_drill_disk.py, not a check",
     "scripts/ap-drive": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
+    "scripts/ap-expect": "production script under test by ci/test_expect.py, not a check",
     "scripts/ap-google-mcp-proxy": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
     "scripts/ap-live-copy": "production script under test by ci/test_live_copy.py, not a check",
     "scripts/ap-load-series": "production script under test by ci/test_load_series.py, not a check",

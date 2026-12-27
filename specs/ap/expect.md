@@ -1,0 +1,23 @@
+# Reader of what a decision promised: `scripts/ap-expect`
+
+Purpose: a decision's `expected` field may begin with one fixed-form line naming a metric, scope, sample size and limit. `scripts/ap-expect` reads those promises from the store, fetches the numbers read-only, and reports how each decision stands without judging or writing anything.
+
+## Requirements
+
+- R1: Fixed form and parser. When `expected` begins with `expect `, it holds single-space-separated `key=value` words up to the first word ending with `.` (excluded from the value) or the end of the text; text after that `.` is free text. Known metrics are `ci_run_wall`, `ci_job` and `first_look_repair`. An unknown metric, unknown key, duplicate key, missing required key, empty token or invalid value produces state `malformed` naming the offending word, never skipped silently. Absent or empty `expected` is `no expectation`; text not starting with `expect ` is `free text`.
+- R2: CI wall and job metrics. `ci_run_wall` requires `repo`, `runs` (`clean-first-attempt,with-rust,pull_request` or `clean-first-attempt,without-rust,pull_request`), `after` (UTC `YYYY-MM-DDTHH:MM:SSZ`), `n` (positive integer), `stat=median`, `max=<seconds>s` and optional `baseline=<seconds>s`. It reads workflow `CI` `pull_request` runs created at or after `after` and measures `max(job.completed_at) - run.created_at` in seconds across attempt-1 jobs. `ci_job` takes the same keys plus `job=<name>` (`_` stands for a space) and measures `completed_at - started_at` of that job in attempt 1. Median is the mean of the two middle values for an even count.
+- R3: Sample order and qualification. Runs are read oldest first by `(created_at, id)`, and attempt-1 jobs (`actions/runs/<id>/attempts/1/jobs?per_page=100`) are fetched lazily until `n` runs qualify. A run whose status is not `completed` (or whose attempt-1 job is not `completed`) stops the sample before it. A clean first attempt has non-empty attempt-1 jobs all completed with conclusion `success`, `skipped` or `neutral`; a run whose job `engine` ran belongs to neither `with-rust` nor `without-rust`. A run qualifies as `with-rust` when `engine-tree`, `python-pg`, `test` or `test (` ran; otherwise `without-rust`. One listing of `repos/<repo>/actions/runs?created=>=<after>&per_page=100` serves all decisions sharing `repo` and `after`, and attempt-1 jobs are cached per `(repo, run_id)`.
+- R4: First-look repair metric. `first_look_repair` requires `repo` (one or more comma-separated repository names), `after` (UTC), `n` (positive integer), `max=<percent>%` and optional `model` and `baseline=<percent>%`. It pages through closed `review` objects via `ont search`, keeps non-carried `packet` reviews with verdict `accept` or `repair`, picks each `(repository, pull_request)`'s earliest closed review, keeps those closed at or after `after` (matching `model` when given), takes the first `n` ordered by `(closed_at, repository, pull_request)`, and measures the percent whose verdict is `repair`.
+- R5: States, ordering and judge hint. Output lists one line per decision, oldest `due_at` first (`<key>  <state>  <reading>  due <due_at>`). States are `waiting` (fewer than `n` and `due_at` not past), `overdue` (fewer than `n` and `due_at` past), `held` (`n` reached and value `<= max`), `missed` (`n` reached and value `> max`), `malformed`, `unreadable` (a subprocess call failed or returned an unexpected shape, naming the call), `free text` and `no expectation`. One decision's failure never hides another. Below each `held` or `missed` line stands `ont action list judge_decision` and nothing that applies a judgement.
+- R6: Read-only calls and isolation. Only `ont search`, `ont get` and read-only `gh api` GET requests are invoked, always with argument lists (never a shell) and a timeout. `GH_TOKEN` is neither required nor printed.
+- R7: Interface and exit codes. `scripts/ap-expect [--intent <key>] [--decision <key>] [--json]`. Any other argument is a usage error on standard error with exit 2. Without `--intent` or `--decision`, only decisions with no `outcome` are read, and `free text` and `no expectation` decisions are counted in one closing line instead of listed. `--json` outputs one JSON array of decision objects containing sample ids (run ids or `repo#pr`). Exit is 0 when every decision was read, 1 when any decision is `malformed` or `unreadable`, and 2 on usage error.
+
+## Interface
+
+`scripts/ap-expect [--intent <key>] [--decision <key>] [--json]`.
+
+## Not included
+
+- No judgement or store write: the Lead runs `judge_decision`.
+- No third-party Python package: standard library only.
+- No daemon, cache file or credential handling.
