@@ -589,6 +589,79 @@ class AgySendTableTest(unittest.TestCase):
                     "repo",
                 )
 
+    # spec: specs/ap/archive.md#R63
+    def test_row_name_protected_and_bad_unit(self):
+        self.assertFalse(ap._has_protected_word("schedule.md"))
+        cells = (
+            ("row_protected_file", "studio_plan.md", "protected_name", 1, False),
+            ("row_protected_dir", os.path.join("edu", "lesson.md"), "protected_name", 1, False),
+            ("row_harmless_substring", "schedule.md", "go", 0, True),
+        )
+        for cname, rel_sub, want_verdict, want_kept, want_sent in cells:
+            with self.subTest(cell=cname), tempfile.TemporaryDirectory(prefix="ap-agy-name-") as tmp:
+                env, st, pr, agy, rem = self._make_env(tmp)
+                neutral = os.path.join(tmp, "neutral")
+                os.makedirs(neutral, exist_ok=True)
+                neutral_files = _make_unit(agy, UUID_N, [f"file://{neutral}"], ts=OLD_TS, body=b"n\n")
+                subj_files = _make_unit(agy, UUID_S, [f"file://{neutral}"], ts=OLD_TS, body=b"s\n")
+                db_s, brain_s = _unit_paths(agy, UUID_S)
+                extra = _write_ts(os.path.join(brain_s, rel_sub), b"x\n", OLD_TS)
+                cur = extra
+                while cur != brain_s:
+                    cur = os.path.dirname(cur)
+                    os.utime(cur, (OLD_TS, OLD_TS))
+                subj_files.append(extra)
+                rows = [{"path": ap.rel(p)} for p in subj_files]
+                units, bad = ap.agy_sessions_of(rows)
+                self.assertEqual(bad, [], cname)
+                key, sid, db_rel, brain_dir, rs = units[0]
+
+                with mock.patch.dict(os.environ, env, clear=True):
+                    if want_verdict != "go":
+                        with mock.patch.object(ap, "_agy_session_held", side_effect=AssertionError("must not open")), \
+                             mock.patch.object(ap, "_agy_db_uris", side_effect=AssertionError("must not open")), \
+                             mock.patch.object(ap, "_open_abs_nofollow", side_effect=AssertionError("must not open")):
+                            self.assertEqual(
+                                ap.agy_unit_verdict(key, sid, db_rel, brain_dir, rs, (), set(), set(), {}),
+                                want_verdict, cname,
+                            )
+                    else:
+                        self.assertEqual(
+                            ap.agy_unit_verdict(key, sid, db_rel, brain_dir, rs, (), set(), set(), {}),
+                            want_verdict, cname,
+                        )
+                    plan = ap.do_plan("agy-sessions", NOW)
+                    rec = self._upload("agy-sessions")
+
+                self.assertEqual(plan.get("kept_judged", 0), want_kept, (cname, plan))
+                self.assertEqual(rec.get("kept_judged", 0), want_kept, (cname, rec))
+                want_files = neutral_files + (subj_files if want_sent else [])
+                zstd_bin = shutil.which("zstd") or os.path.join(tmp, "bin", "zstd")
+                self.assertEqual(
+                    self._read_stream_members(rem, rec, zstd_bin=zstd_bin),
+                    sorted(ap.rel(p) for p in want_files),
+                    cname,
+                )
+
+        # Protected key and invalid row shapes are checked before anything is opened.
+        with tempfile.TemporaryDirectory(prefix="ap-agy-name-k-") as tmp:
+            env, st, pr, agy, rem = self._make_env(tmp)
+            neutral = os.path.join(tmp, "neutral")
+            os.makedirs(neutral, exist_ok=True)
+            key_ok = ap.rel(os.path.join(agy, "acct1", ".gemini", "antigravity-cli", UUID_S))
+            key_prot = ap.rel(os.path.join(agy, "acct-studio", ".gemini", "antigravity-cli", UUID_S))
+            good_row = {"path": ap.rel(os.path.join(agy, "acct1", ".gemini", "antigravity-cli", "brain", UUID_S, "ok.md"))}
+            prot_row = {"path": ap.rel(os.path.join(agy, "acct1", ".gemini", "antigravity-cli", "brain", UUID_S, "studio_plan.md"))}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(ap, "_agy_session_held", side_effect=AssertionError("must not open")), \
+                 mock.patch.object(ap, "_agy_db_uris", side_effect=AssertionError("must not open")), \
+                 mock.patch.object(ap, "_open_abs_nofollow", side_effect=AssertionError("must not open")):
+                self.assertEqual(ap.agy_unit_verdict(key_prot, UUID_S, None, None, [good_row], (), set(), set(), {}),
+                                 "protected_name")
+                for bad_rows in ([{}], [{"path": ""}], [{"path": 123}], ["not-a-dict"], [prot_row, {}]):
+                    self.assertEqual(ap.agy_unit_verdict(key_ok, UUID_S, None, None, bad_rows, (), set(), set(), {}),
+                                     "bad_unit", bad_rows)
+
 
 if __name__ == "__main__":
     unittest.main()
