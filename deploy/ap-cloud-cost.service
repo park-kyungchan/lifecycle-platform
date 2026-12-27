@@ -1,0 +1,29 @@
+[Unit]
+Description=ap-cloud-cost: hourly GCP credit watch and spend caps
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/workspace/work/ws-opus56-brain/cloud-cost
+ExecStart=/bin/bash -c 'python3 watch.py >> watch-run.txt 2>&1; a=$$?; python3 caps.py >> caps-run.txt 2>&1; b=$$?; exit $$((a | b))'
+Slice=agents.slice
+Nice=10
+CPUQuota=50%
+TimeoutStartSec=1200
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
