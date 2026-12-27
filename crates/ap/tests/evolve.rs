@@ -591,10 +591,77 @@ fn r6_record_uses_reported_model_and_whole_numbers() {
     assert_eq!(sent["role"], "measure");
     assert_eq!(sent["parameters"]["suite"], "v2-incidents");
     assert_eq!(sent["parameters"]["target_model"], "claude-test-1");
-    assert!(sent["parameters"]["passed"].is_u64());
-    assert!(sent["parameters"]["failed"].is_u64());
-    assert!(sent["parameters"]["score_bps"].is_u64());
-    assert!(sent["parameters"]["cost_usd_micros"].is_u64());
+    assert_eq!(sent["parameters"]["passed"], 39);
+    assert_eq!(sent["parameters"]["failed"], 1);
+    assert_eq!(sent["parameters"]["stopped"], 0);
+    assert_eq!(sent["parameters"]["score_bps"], 9750);
+    assert_eq!(sent["parameters"]["cost_usd_micros"], 20001);
+}
+
+// spec: specs/ap/evolve.md#R6
+#[test]
+fn r6_record_sums_two_runs_and_floors_score_bps() {
+    let s = Scratch::new("r6-floor");
+    let base = s.write(
+        "base.json",
+        r#"{"suite":"v2-incidents","model":"claude-test-1","passed":14,"total":20,"elapsed_ms":150,"cost_usd_micros":10000}"#,
+        false,
+    );
+    let cand = s.write(
+        "cand.json",
+        r#"[
+            {"suite":"v2-incidents","model":"claude-test-1","passed":15,"total":20,"elapsed_ms":140,"cost_usd_micros":10000},
+            {"suite":"v2-incidents","model":"claude-test-1","passed":16,"total":20,"elapsed_ms":141,"cost_usd_micros":10002}
+        ]"#,
+        false,
+    );
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let recorded_body_path = s.dir.join("recorded_body.json");
+    let fake_ont = s.write(
+        "fake-ont",
+        &format!(
+            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\"}}}}'\n",
+            recorded_body_path.display()
+        ),
+        true,
+    );
+
+    let out = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--candidate",
+            cand.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--record",
+            "--store",
+            "/tmp/fake-store",
+        ],
+        &[("ONT_BIN", fake_ont.to_str().unwrap())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proposal: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(proposal["recorded"]["status"], "ok");
+
+    let sent: Value =
+        serde_json::from_str(&fs::read_to_string(&recorded_body_path).unwrap()).unwrap();
+    assert_eq!(sent["action_type"], "record_eval_run");
+    assert_eq!(sent["role"], "measure");
+    assert_eq!(sent["parameters"]["suite"], "v2-incidents");
+    assert_eq!(sent["parameters"]["target_model"], "claude-test-1");
+    assert_eq!(sent["parameters"]["passed"], 31);
+    assert_eq!(sent["parameters"]["failed"], 9);
+    assert_eq!(sent["parameters"]["stopped"], 0);
+    assert_eq!(sent["parameters"]["score_bps"], 7750);
+    assert_eq!(sent["parameters"]["cost_usd_micros"], 20002);
 }
 
 // spec: specs/ap/evolve.md#R7

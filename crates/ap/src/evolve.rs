@@ -506,14 +506,18 @@ fn record_to_ont(
     cmd.args(["action", "apply", "--client", "ap"]);
     cmd.env_remove("ONT_AGENT").env_remove("ONT_ROLE");
 
-    let passed = metrics.passed.round() as u64;
-    let total = metrics.total.round() as u64;
-    let failed = total.saturating_sub(passed);
-    let score_bps = passed
+    let [r1, r2] = &metrics.runs;
+    let passed = r1.passed.saturating_add(r2.passed);
+    let failed = r1
+        .total
+        .saturating_sub(r1.passed)
+        .saturating_add(r2.total.saturating_sub(r2.passed));
+    let total = passed.saturating_add(failed);
+    let score_bps = u128::from(passed)
         .saturating_mul(10_000)
-        .checked_div(total)
-        .unwrap_or(0);
-    let cost_usd_micros = metrics.cost_usd_micros.round() as u64;
+        .checked_div(u128::from(total))
+        .unwrap_or(0) as u64;
+    let cost_usd_micros = r1.cost_usd_micros.saturating_add(r2.cost_usd_micros);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
