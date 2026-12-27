@@ -3161,6 +3161,30 @@ for r in (None, "lead", "rule"):
 w63_all = w63_fn("2026-11-01T00:00:00Z", role="watch")
 assert len(w63_all) == 3 and w63_all[2] == {"model": "sonnet", "effort": "medium", "first_looks": 1, "accepted": 0, "repair": 1, "landed": 0}, w63_all
 
+# Extra key/tie/landing checks: look-alike unit key vs PR key, same started_at tie-break, unit review landed by PR-only merge.
+w63_db = sqlite3.connect(str(w63_store / "work.sqlite"))
+# Look-alike unit key ("o/r:303") and PR-only review (o/r #303) must stay distinct.
+ins_head(w63_db, "review", "w63-rv-like-u", {"kind": "packet", "unit": w63_ref("unit", "o/r:303"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T10:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-like-pr", {"kind": "packet", "repository": "o/r", "pull_request": 303, "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T11:00:00Z"})
+# Unit key with ASCII unit separator ("o/r\x1f304") and PR-only review (o/r #304) must stay distinct.
+ins_head(w63_db, "review", "w63-rv-sep-u", {"kind": "packet", "unit": w63_ref("unit", "o/r\x1f304"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T10:10:00Z"})
+ins_head(w63_db, "review", "w63-rv-sep-pr", {"kind": "packet", "repository": "o/r", "pull_request": 304, "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T11:10:00Z"})
+# Same started_at tie-break by _key ASC picks w63-rv-u4-a (gemini, repair) over w63-rv-u4-b (sonnet, accept).
+ins_head(w63_db, "review", "w63-rv-u4-a", {"kind": "packet", "unit": w63_ref("unit", "u4"), "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "repair", "started_at": "2026-11-20T12:00:00Z"})
+ins_head(w63_db, "review", "w63-rv-u4-b", {"kind": "packet", "unit": w63_ref("unit", "u4"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T12:00:00Z"})
+# Review with unit + repo/pr landed by merge with only repo/pr (no unit).
+ins_head(w63_db, "review", "w63-rv-u5-1", {"kind": "packet", "unit": w63_ref("unit", "u5"), "repository": "o/r", "pull_request": 505, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-20T13:00:00Z"})
+ins_head(w63_db, "merge", "w63-m-u5-pronly", {"repository": "o/r", "pull_request": 505, "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m5")[:40]})
+w63_db.commit()
+w63_db.close()
+
+w63_edge = w63_fn("2026-11-20T00:00:00Z", role="watch")
+assert w63_edge == [
+    {"model": "gemini-helium", "effort": "", "first_looks": 3, "accepted": 2, "repair": 1, "landed": 0},
+    {"model": "sonnet", "effort": "medium", "first_looks": 2, "accepted": 0, "repair": 2, "landed": 0},
+    {"model": "opus", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 1},
+], w63_edge
+
 print("work schema rehearsal: ok")
 
 PY
