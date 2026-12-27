@@ -1000,7 +1000,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 62);
+    assert_eq!(v["schema"], 63);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1737,7 +1737,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@62
+status 2026-11-17T12:00:00Z schema work@63
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1868,7 +1868,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@62")
+        Some("status 2026-11-17T12:00:00Z schema work@63")
     );
 }
 
@@ -7188,5 +7188,300 @@ fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
     assert_eq!(
         strs(&column(&new_v["requests"], "request")),
         ["q-routed", "q-sub"]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
+    // Normal line: >= 5 first looks, at most 4 rows, after sections and before `installed:`.
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5},
+            {"model": "gpt-5", "effort": "high", "first_looks": 5, "accepted": 4, "repair": 1, "landed": 4},
+            {"model": "tiny", "effort": "low", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium 1 of 6";
+    let bi = lines
+        .iter()
+        .position(|l| l == want)
+        .unwrap_or_else(|| panic!("missing builders line in {lines:#?}"));
+    let ii = lines
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    let hi = lines
+        .iter()
+        .position(|l| l.starts_with("active holds:"))
+        .unwrap();
+    assert!(hi < bi && bi < ii, "{lines:#?}");
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-11-03T12:00:00Z"}})
+    );
+
+    // Fewer than 5 first looks: no line.
+    let mut small = fixture();
+    small.objects.retain(|(t, _), _| t != "unit");
+    small.cwd = Some("/w/one".into());
+    small.fns.insert("sql_front_door".into(), json!([]));
+    small.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 4, "accepted": 3, "repair": 1, "landed": 2}
+        ]),
+    );
+    let slines = brief_of(&mut small, &Call::Open(None));
+    assert!(
+        !slines.iter().any(|l| l.starts_with("builders,")),
+        "{slines:#?}"
+    );
+    assert!(!slines.last().unwrap().contains("builders"), "{slines:#?}");
+
+    // unknown_function: no line and no word about it.
+    let mut missing = fixture();
+    missing.objects.retain(|(t, _), _| t != "unit");
+    missing.cwd = Some("/w/one".into());
+    missing.fns.insert("sql_front_door".into(), json!([]));
+    let mlines = brief_of(&mut missing, &Call::Open(None));
+    assert!(
+        !mlines.iter().any(|l| l.starts_with("builders,")),
+        "{mlines:#?}"
+    );
+    assert!(!mlines.last().unwrap().contains("builders"), "{mlines:#?}");
+
+    // Any other refusal: no line, no failure, and one entry in `left out`.
+    let mut refu = fixture();
+    refu.objects.retain(|(t, _), _| t != "unit");
+    refu.cwd = Some("/w/one".into());
+    refu.fns.insert("sql_front_door".into(), json!([]));
+    refu.fn_refusals.insert(
+        "sql_builder_outcomes".into(),
+        json!({"code": "not_granted"}),
+    );
+    let rlines = brief_of(&mut refu, &Call::Open(None));
+    assert!(
+        !rlines.iter().any(|l| l.starts_with("builders,")),
+        "{rlines:#?}"
+    );
+    assert!(
+        rlines.last().unwrap().contains("builders: not_granted"),
+        "{rlines:#?}"
+    );
+
+    // Under the 2,048-byte limit, the builders line is a fixed line: kept whole while section rows are left out.
+    let mut tight = fixture();
+    tight.objects.retain(|(t, _), _| t != "unit");
+    tight.cwd = Some("/w/one".into());
+    let mut heavy = Vec::new();
+    for i in 0..12 {
+        heavy.push(front_row(
+            "intent",
+            &format!("intent-{i}"),
+            &"x".repeat(90),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..12 {
+        heavy.push(front_row(
+            "owner",
+            &format!("owner-{i}"),
+            &"y".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    tight.fns.insert("sql_front_door".into(), json!(heavy));
+    tight.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let t_with = brief_of(&mut tight, &Call::Open(None));
+    let tight_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(bytes_of(&t_with) <= 2048, "{}", bytes_of(&t_with));
+    assert!(
+        t_with.iter().any(|l| l == tight_want),
+        "builders line must stay whole under pressure: {t_with:#?}"
+    );
+    let ti = t_with.iter().position(|l| l == tight_want).unwrap();
+    let tii = t_with
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    assert!(ti < tii, "{t_with:#?}");
+
+    // Bound to 232 bytes: when four builders do not fit, name fewer.
+    let mut long_b = fixture();
+    long_b.objects.retain(|(t, _), _| t != "unit");
+    long_b.cwd = Some("/w/one".into());
+    long_b.fns.insert("sql_front_door".into(), json!([]));
+    long_b.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "model-alpha-with-a-very-long-name-01", "effort": "high", "first_looks": 80, "accepted": 70, "repair": 10, "landed": 60},
+            {"model": "model-beta-with-a-very-long-name-002", "effort": "high", "first_looks": 70, "accepted": 60, "repair": 10, "landed": 50},
+            {"model": "model-gamma-with-a-very-long-name-03", "effort": "high", "first_looks": 60, "accepted": 50, "repair": 10, "landed": 40},
+            {"model": "model-delta-with-a-very-long-name-04", "effort": "high", "first_looks": 50, "accepted": 40, "repair": 10, "landed": 30}
+        ]),
+    );
+    let blines = brief_of(&mut long_b, &Call::Open(None));
+    let bline = blines
+        .iter()
+        .find(|l| l.starts_with("builders,"))
+        .unwrap_or_else(|| panic!("missing bounded builders line in {blines:#?}"));
+    assert!(bline.len() <= 232, "len={}: {bline}", bline.len());
+    assert!(
+        bline.contains("model-alpha-with-a-very-long-name-01"),
+        "{bline}"
+    );
+    assert!(
+        bline.contains("model-beta-with-a-very-long-name-002"),
+        "{bline}"
+    );
+    assert!(
+        bline.contains("model-gamma-with-a-very-long-name-03"),
+        "{bline}"
+    );
+    assert!(
+        !bline.contains("model-delta-with-a-very-long-name-04"),
+        "{bline}"
+    );
+
+    // 60 rows (own intents, owner's lines, broken, two holds): builders line whole, every hold present,
+    // total <= 2,048 bytes, and `left out:` counts the dropped rows.
+    let mut real = fixture();
+    real.objects.retain(|(t, _), _| t != "unit");
+    real.cwd = Some("/w/one".into());
+    real.work = Some("/w".into());
+    let mut sixty = Vec::new();
+    for i in 0..20 {
+        sixty.push(front_row(
+            "intent",
+            &format!("intent-{i:02}"),
+            &"i".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..20 {
+        sixty.push(front_row(
+            "owner",
+            &format!("owner-{i:02}"),
+            &"o".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..18 {
+        sixty.push(front_row(
+            "broken",
+            &format!("broken-{i:02}"),
+            &"b".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..2 {
+        sixty.push(front_row(
+            "hold",
+            &format!("hold-{i:02}"),
+            &format!("hold effect {i}"),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    assert_eq!(sixty.len(), 60);
+    real.fns.insert("sql_front_door".into(), json!(sixty));
+    real.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "high", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5}
+        ]),
+    );
+    let sixty_lines = brief_of(&mut real, &Call::Open(None));
+    let sixty_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium high 1 of 6";
+    assert!(bytes_of(&sixty_lines) <= 2048, "{}", bytes_of(&sixty_lines));
+    assert!(
+        sixty_lines.iter().any(|l| l == sixty_want),
+        "missing whole builders line: {sixty_lines:#?}"
+    );
+    for hk in ["hold-00", "hold-01"] {
+        assert!(
+            sixty_lines.iter().any(|l| l.starts_with(hk)),
+            "missing hold {hk}: {sixty_lines:#?}"
+        );
+    }
+    let last = sixty_lines.last().unwrap();
+    assert!(last.starts_with("left out: "), "{last}");
+    let kept_intent = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("intent-"))
+        .count();
+    let kept_owner = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("owner-"))
+        .count();
+    let kept_broken = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("broken-"))
+        .count();
+    let dropped_intent = 20 - kept_intent;
+    let dropped_owner = 20 - kept_owner;
+    let dropped_broken = 18 - kept_broken;
+    assert!(
+        dropped_intent + dropped_owner + dropped_broken > 0,
+        "{sixty_lines:#?}"
+    );
+    for (name, dropped) in [
+        ("intent", dropped_intent),
+        ("owner", dropped_owner),
+        ("broken", dropped_broken),
+    ] {
+        if dropped > 0 {
+            let expected = format!("{name}: {dropped} not shown");
+            assert!(
+                last.contains(&expected),
+                "expected `{expected}` in `{last}`"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_reports_too_long_when_no_row_fits() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "m".repeat(160), "effort": "high", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("builders,")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.last().unwrap().contains("builders: too_long"),
+        "{lines:#?}"
     );
 }
