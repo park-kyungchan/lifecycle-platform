@@ -999,6 +999,57 @@ class AgyPrunePolicyTests(unittest.TestCase):
         self.assertGreater(out["reasons"].get("changed", 0), 0)
         self.assertGreater(out["reasons"].get("extra_file", 0), 0)
 
+    # spec: specs/ap/archive.md#R64
+    def test_resumed_after_second_delete_keeps_rest_and_db(self):
+        for kind in ("active_id", "wal_bytes"):
+            with self.subTest(kind=kind):
+                r = self._subroot(f"mid-res-{kind}")
+                nd = os.path.join(r, "work", "plain")
+                os.makedirs(nd, exist_ok=True)
+                h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"f0")])
+                brain = h.unit_files[UUID_1]["brain"]
+                db = h.unit_files[UUID_1]["db"]
+                extra_paths = [h.unit_files[UUID_1]["note"]]
+                for i in range(1, 6):
+                    fp = _write_ts(os.path.join(brain, "sub", f"f{i}.txt"), f"payload-{i}".encode())
+                    extra_paths.append(fp)
+                os.utime(os.path.join(brain, "sub"), (OLD_TS, OLD_TS))
+                os.utime(brain, (OLD_TS, OLD_TS))
+                extra_paths.sort()
+                h.rows = [_manifest_row(p) for p in extra_paths + [db]]
+                h.rows.sort(key=lambda row: row["path"])
+                man_bytes = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in h.rows).encode()
+                with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+                    gz.write(man_bytes)
+                h.rec["files"] = len(h.rows)
+                h.rec["bytes"] = sum(x["size"] for x in h.rows)
+                h.rec["sha256"] = hashlib.sha256(man_bytes).hexdigest()
+                h.write_log([h.rec])
+
+                orig_probe = self.ap.probe
+                deleted_n = [0]
+
+                def hook_probe(row, held, delete=False, **kw):
+                    res = orig_probe(row, held, delete=delete, **kw)
+                    if res == "deleted":
+                        deleted_n[0] += 1
+                        if deleted_n[0] == 2:
+                            self._apply_recheck_mutation(kind, h, UUID_1)
+                    return res
+
+                with mock.patch.object(self.ap, "probe", side_effect=hook_probe):
+                    out = h.run()
+                self.assertEqual(out["deleted"], 2)
+                if kind == "active_id":
+                    self.assertEqual(out["kept_protected"], 5)
+                else:
+                    self.assertEqual(out["kept_with_session"], 5)
+                    self.assertEqual(out["kept_held"], 5)
+                for p in extra_paths[:2]:
+                    self.assertFalse(os.path.lexists(p))
+                for p in extra_paths[2:] + [db]:
+                    self.assertTrue(os.path.lexists(p), f"resumed conversation ({kind}) lost {p}")
+
 
 import re as _re
 

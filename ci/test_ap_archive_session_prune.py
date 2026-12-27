@@ -570,6 +570,36 @@ class SessionPolicyPruneTest(unittest.TestCase):
             self.assertEqual((out["state"], out["prune_policy_id"]), ("closed", "pol-old"))
             self.assertFalse(os.path.lexists(os.path.join(e.state, f"{rid}.started.jsonl")))
 
+    # spec: specs/ap/archive.md#R64
+    def test_resumed_after_second_delete_keeps_rest_and_jsonl(self):
+        with tempfile.TemporaryDirectory(prefix="ap-sp-mid-") as tmp:
+            e = SessionEnv(tmp)
+            extras = {f"sub/f{i}.txt": f"payload-{i}" for i in range(6)}
+            jpath, sdir, files = _make_session(e.claude, "-p", "s-mid", [{"cwd": e.neutral}], extra_files=extras)
+            extra_paths = sorted(p for p in files if p != jpath)
+            rid, _, _ = e.seed_record(files)
+            orig_probe = ap.probe
+            deleted_n = [0]
+
+            def hook_probe(row, held, delete=False, **kw):
+                res = orig_probe(row, held, delete=delete, **kw)
+                if res == "deleted":
+                    deleted_n[0] += 1
+                    if deleted_n[0] == 2:
+                        _make_proc(e.proc, 901, comm="claude", starttime=77, cmdline=["claude", "--resume", "s-mid"])
+                        _write_ts(os.path.join(e.claude, "sessions", "901.json"),
+                                  json.dumps({"pid": 901, "procStart": 77, "sessionId": "s-mid"}))
+                return res
+
+            with mock.patch.object(ap, "probe", side_effect=hook_probe):
+                out = e.run_policy(rid)
+            self.assertEqual(out["deleted"], 2)
+            self.assertEqual(out["kept_protected"], 5)
+            for p in extra_paths[:2]:
+                self.assertFalse(os.path.lexists(p))
+            for p in extra_paths[2:] + [jpath]:
+                self.assertTrue(os.path.lexists(p), f"resumed session lost {p}")
+
 
 if __name__ == "__main__":
     unittest.main()

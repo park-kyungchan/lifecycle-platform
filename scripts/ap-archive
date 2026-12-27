@@ -4335,10 +4335,11 @@ def do_prune_policy(rid, opts):
                 _keep_reason(rsn, todo[n:])
             for n, r in enumerate(todo):
                 is_last, now_m = r["path"] == last_rel, time.monotonic()
-                if is_last or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
+                recheck = is_last or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S))
+                if recheck:
                     open_inos, last_scan = open_inodes(), now_m
                     if open_inos is None: _stop_u("proc_unreadable", n); stopped = True; break
-                blk = _live_block(u, open_inos, stamps, skipped, deleted_paths) if is_last else ("protected_cwd" if (use_marks and not _jsonl_stamps_ok(stamps, deleted_paths)) else None)
+                blk = _live_block(u, open_inos, stamps, skipped, deleted_paths) if recheck else ("protected_cwd" if (use_marks and not _jsonl_stamps_ok(stamps, deleted_paths)) else None)
                 if blk: _stop_u(blk, n); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1

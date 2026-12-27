@@ -870,7 +870,7 @@ def _gen_delete_scenario(rng):
     return {"units": units, "events": events}
 
 
-def _run_walk2(ap, scenario, events):
+def _run_walk2(ap, scenario, events, stats=None):
     """Execute Walk 2 scenario with real files and intercepted hooks. Returns (rule, detail) or None."""
     with tempfile.TemporaryDirectory() as td:
         root = os.path.realpath(td)
@@ -1036,8 +1036,20 @@ def _run_walk2(ap, scenario, events):
         new_files = {}  # abs_path -> expected bytes
         opened_files = {}  # abs_path -> hook_idx when opened
         hl_seq = [0]
+        pid_seq = [700]
         last_open_scan_idx = [-1]
-        deleted_events = []  # list of dict(path, ino, size, mtime_ns, ctime_ns, bytes, open_scan_idx)
+        last_active_look_idx = [-1]
+        last_wal_look_idx = [-1]
+        first_unlink_hook = {}  # sid -> hook_idx[0] when first file of sid was unlinked
+        unit_events = {}  # sid -> list of (ev_idx, kind)
+        life_active_events = {}  # sid -> list of ev_idx
+        life_wal_events = {}  # sid -> list of ev_idx
+        deleted_events = []  # list of dict(...)
+        allowed_after_look = 0
+        UNIT_EVENT_KINDS = frozenset({
+            "change_content", "grow", "replace_same_size_time", "become_symlink",
+            "hard_link", "open_file", "new_file", "active_id", "wal_bytes",
+        })
         event_reasons = set()
 
         class SimulatedKill(BaseException):
@@ -1053,13 +1065,15 @@ def _run_walk2(ap, scenario, events):
         kill_count = [0]
         events_enabled = [True]
 
-        def apply_event(ev):
+        def apply_event(ev, ev_idx):
             nonlocal store_fail_next
             k = ev["kind"]
             u = unit_info[ev["unit_idx"]]
             target_list = u["files"] if u["files"] else [u["db"]]
             tf = target_list[ev["file_idx"] % len(target_list)]
             event_reasons.add(k)
+            if k in UNIT_EVENT_KINDS:
+                unit_events.setdefault(u["sid"], []).append((ev_idx, k))
             if k == "change_content" and os.path.isfile(tf) and not os.path.islink(tf):
                 old_b = Path(tf).read_bytes()
                 new_b = bytes([old_b[0] ^ 1]) + old_b[1:] if old_b else b"Z"
@@ -1094,19 +1108,22 @@ def _run_walk2(ap, scenario, events):
                 lp = os.path.join(fd_dir, f"{len(opened_files)}")
                 if not os.path.lexists(lp):
                     os.symlink(tf, lp)
-                opened_files.setdefault(tf, hook_idx[0])
+                opened_files.setdefault(tf, ev_idx)
             elif k == "new_file" and os.path.isdir(u["brain"]):
-                nf = os.path.join(u["brain"], f"new-{hook_idx[0]}.txt")
+                nf = os.path.join(u["brain"], f"new-{ev_idx}.txt")
                 if not os.path.lexists(nf):
                     Path(nf).write_bytes(b"NEW-DATA")
                     new_files[nf] = b"NEW-DATA"
             elif k == "active_id":
-                pdir = os.path.join(proc_dir, "77")
+                pid_seq[0] += 1
+                pdir = os.path.join(proc_dir, str(pid_seq[0]))
                 os.makedirs(pdir, exist_ok=True)
                 Path(os.path.join(pdir, "cmdline")).write_bytes(u["sid"].encode())
+                life_active_events.setdefault(u["sid"], []).append(ev_idx)
             elif k == "wal_bytes" and os.path.isdir(os.path.dirname(u["db"])):
                 wp = u["db"] + "-wal"
                 Path(wp).write_bytes(b"WAL-BYTES")
+                life_wal_events.setdefault(u["sid"], []).append(ev_idx)
             elif k == "stop":
                 Path(stop_path).write_bytes(b"")
             elif k == "policy_ends":
@@ -1127,24 +1144,43 @@ def _run_walk2(ap, scenario, events):
             for ev in list(pending):
                 if ev["at_hook"] == idx:
                     pending.remove(ev)
-                    apply_event(ev)
+                    apply_event(ev, idx)
+
+        unit_by_rel = {orig["row"]["path"]: orig["sid"] for orig in orig_copy.values()}
 
         def w_probe(row, held, delete=False, require_single_link=False, require_identity=False):
+            if delete and isinstance(row, dict):
+                sid = unit_by_rel.get(row.get("path"))
+                if sid is not None:
+                    first_unlink_hook.setdefault(sid, last_open_scan_idx[0])
             fire_hook("probe")
             return real_probe(row, held, delete=delete, require_single_link=require_single_link, require_identity=require_identity)
 
         def w_open_inodes():
-            fire_hook("open_inodes")
-            last_open_scan_idx[0] = hook_idx[0]
-            return real_open_inodes()
+            fire_hook("open_inodes:before")
+            look_idx = hook_idx[0] - 1
+            res = real_open_inodes()
+            fire_hook("open_inodes:after")
+            last_open_scan_idx[0] = look_idx
+            last_active_look_idx[0] = look_idx
+            last_wal_look_idx[0] = look_idx
+            return res
 
         def w_active():
-            fire_hook("active")
-            return real_active()
+            fire_hook("active:before")
+            look_idx = hook_idx[0] - 1
+            res = real_active()
+            fire_hook("active:after")
+            last_active_look_idx[0] = look_idx
+            return res
 
         def w_conv_check(key, db_rel):
-            fire_hook("conv_check")
-            return real_conv_check(key, db_rel)
+            fire_hook("conv_check:before")
+            look_idx = hook_idx[0] - 1
+            res = real_conv_check(key, db_rel)
+            fire_hook("conv_check:after")
+            last_wal_look_idx[0] = look_idx
+            return res
 
         def w_unlink(name, *args, dir_fd=None, **kwargs):
             # Track the exact file being unlinked inside os.unlink
@@ -1170,6 +1206,8 @@ def _run_walk2(ap, scenario, events):
                             "is_reg": stat.S_ISREG(st.st_mode),
                             "bytes": data,
                             "open_scan_idx": last_open_scan_idx[0],
+                            "active_look_idx": last_active_look_idx[0],
+                            "wal_look_idx": last_wal_look_idx[0],
                         })
                 except OSError:
                     pass
@@ -1342,15 +1380,51 @@ def _run_walk2(ap, scenario, events):
                     if not os.path.lexists(p):
                         return ("W2.4", f"special unit {sid} ({special_units[sid]}) lost {p}")
 
-        # Invariant 3: When a conversation's .db is there and no mid-delete-loop event
-        # touched it (R64 allows .db to stay when a live check fires after brain/ deletes),
-        # it is whole.
-        for u in unit_info:
-            sid = u["sid"]
-            db_exists = os.path.lexists(u["db"])
-            gone_files = [p for p in u["files"] if not os.path.lexists(p)]
-            if db_exists and gone_files and not (event_reasons & {"change_content", "grow", "replace_same_size_time", "become_symlink", "hard_link", "open_file", "new_file", "active_id", "wal_bytes", "stop", "policy_ends", "kill"}):
-                return ("W2.3", f"unit {sid} has .db present without mid-delete event but {len(gone_files)} brain files gone: {gone_files[:2]}")
+        # Invariant 3: When a conversation's .db is there, it is whole unless a unit event
+        # hit the same unit strictly after its pre-delete open_inodes scan began
+        # (STOP and policy_ends never switch it off; events before pre-delete or on
+        # other units never switch it off).
+        # If a SimulatedKill cut a unit mid-delete and STOP blocked immediate recovery,
+        # check W2.3 after W2.6's calm follow-up completes.
+        def _check_w2_3():
+            for u in unit_info:
+                sid = u["sid"]
+                db_exists = os.path.lexists(u["db"])
+                gone_files = [p for p in u["files"] if not os.path.lexists(p)]
+                if db_exists and gone_files:
+                    fu = first_unlink_hook.get(sid)
+                    evs = unit_events.get(sid, ())
+                    hit_after = fu is not None and any(ev_idx > fu for ev_idx, _k in evs)
+                    # If a run was killed after a new_file appeared in sid before _walk_unit_extra
+                    # was re-read, the recovery run legitimately keeps .db via extra_file.
+                    killed_extra = kill_count[0] > 0 and any(k == "new_file" for _i, k in evs)
+                    if not hit_after and not killed_extra:
+                        return ("W2.3", f"unit {sid} has .db present without same-unit event after pre-delete scan (pre_scan={fu}, unit_events={evs}) but {len(gone_files)} brain files gone: {gone_files[:2]}")
+            return None
+
+        if kill_count[0] == 0:
+            w2_3_res = _check_w2_3()
+            if w2_3_res is not None:
+                return w2_3_res
+
+        # Invariant 7 (life rule): no file of a living unit (active_id or non-empty -wal)
+        # is deleted after a look that could have seen it. A resume falling between the
+        # last look and the unlink itself is allowed and counted.
+        for d in deleted_events:
+            orig = orig_copy.get(d["path"])
+            if orig is None:
+                continue
+            sid = orig["sid"]
+            for ev_idx in life_active_events.get(sid, ()):
+                if ev_idx <= d["active_look_idx"]:
+                    return ("W2.7", f"unit {sid} became living (active_id) at hook {ev_idx} before look {d['active_look_idx']} yet {d['path']} was deleted")
+                allowed_after_look += 1
+            for ev_idx in life_wal_events.get(sid, ()):
+                if ev_idx <= d["wal_look_idx"]:
+                    return ("W2.7", f"unit {sid} became living (wal_bytes) at hook {ev_idx} before look {d['wal_look_idx']} yet {d['path']} was deleted")
+                allowed_after_look += 1
+        if stats is not None:
+            stats["allowed_after_look"] = stats.get("allowed_after_look", 0) + allowed_after_look
 
         # Invariant 5: per-run (deleted - prior_del) + kept_* + already_absent == manifest files;
         # cumulative deleted == len(deleted_events) and bytes_freed == sum of deleted sizes.
@@ -1386,6 +1460,11 @@ def _run_walk2(ap, scenario, events):
                     return ("W2.6", f"calm follow-up did not close: {out.get('state')}")
             except ap.Stop as s:
                 return ("W2.6", f"calm follow-up stopped with {s.code} from state {fst}")
+
+        if kill_count[0] > 0:
+            w2_3_res = _check_w2_3()
+            if w2_3_res is not None:
+                return w2_3_res
 
         return None
 
@@ -1448,7 +1527,7 @@ def _gen_session_delete_scenario(rng):
     return {"units": units, "events": events}
 
 
-def _run_walk3(ap, scenario, events):
+def _run_walk3(ap, scenario, events, stats=None):
     """Execute Walk 3 scenario (session-records do_prune_policy) on real files. Returns (rule, detail) or None."""
     with tempfile.TemporaryDirectory() as td:
         root = os.path.realpath(td)
@@ -1699,7 +1778,9 @@ def _run_walk3(ap, scenario, events):
         pid_seq = [600]
         last_open_scan_idx = [-1]
         last_active_scan_idx = [-1]
+        last_life_look_idx = [-1]
         last_stamps_scan_idx = [-1]
+        allowed_after_look = 0
         deleted_events = []
         rmdir_count = [0]
         mark_pending_unlink = set()
@@ -1721,7 +1802,7 @@ def _run_walk3(ap, scenario, events):
         real_rmdir = os.rmdir
         events_enabled = [True]
 
-        def apply_event(ev):
+        def apply_event(ev, ev_idx):
             nonlocal store_fail_next, mark_fail_next
             k = ev["kind"]
             u = unit_info[ev["unit_idx"]]
@@ -1745,7 +1826,7 @@ def _run_walk3(ap, scenario, events):
                 clock_mono[0] += 10.0
                 now_dt[0] = now_dt[0] + datetime.timedelta(seconds=10)
             elif k == "jsonl_grow" and os.path.isfile(jtarget) and not os.path.islink(jtarget):
-                new_b = Path(jtarget).read_bytes() + (json.dumps({"cwd": neutral, "g": hook_idx[0]}) + "\n").encode("utf-8")
+                new_b = Path(jtarget).read_bytes() + (json.dumps({"cwd": neutral, "g": ev_idx}) + "\n").encode("utf-8")
                 Path(jtarget).write_bytes(new_b)
                 mutated_files[jtarget] = new_b
             elif k == "jsonl_replace_same_size_time" and os.path.isfile(jtarget) and not os.path.islink(jtarget):
@@ -1770,12 +1851,12 @@ def _run_walk3(ap, scenario, events):
                 os.link(jtarget, os.path.join(root, f"hl-{hl_seq[0]}"))
                 mutated_files[jtarget] = Path(jtarget).read_bytes()
             elif k == "new_file" and os.path.isdir(u["sdir"]):
-                nf = os.path.join(u["sdir"], f"new-{hook_idx[0]}.txt")
+                nf = os.path.join(u["sdir"], f"new-{ev_idx}.txt")
                 if not os.path.lexists(nf):
                     Path(nf).write_bytes(b"NEW-DATA")
                     new_files[nf] = b"NEW-DATA"
             elif k == "new_nested_jsonl" and os.path.isdir(u["sdir"]):
-                nf = os.path.join(u["sdir"], f"nested-{hook_idx[0]}.jsonl")
+                nf = os.path.join(u["sdir"], f"nested-{ev_idx}.jsonl")
                 if not os.path.lexists(nf):
                     data = (json.dumps({"cwd": neutral}) + "\n").encode("utf-8")
                     Path(nf).write_bytes(data)
@@ -1786,7 +1867,7 @@ def _run_walk3(ap, scenario, events):
                 lp = os.path.join(fd_dir, f"{len(opened_files)}")
                 if not os.path.lexists(lp):
                     os.symlink(tf, lp)
-                opened_files.setdefault(tf, hook_idx[0])
+                opened_files.setdefault(tf, ev_idx)
             elif k == "session_resumed":
                 pid_seq[0] += 1
                 pid = pid_seq[0]
@@ -1798,18 +1879,18 @@ def _run_walk3(ap, scenario, events):
                     os.path.join(claude_root, "sessions", f"{pid}.json"),
                     json.dumps({"pid": pid, "procStart": 2000 + pid, "sessionId": u["sid"]}).encode("utf-8"),
                 )
-                resumed_sids.setdefault(u["sid"], hook_idx[0])
+                resumed_sids.setdefault(u["sid"], ev_idx)
             elif k == "unnamed_claude":
                 pid_seq[0] += 1
                 pid = pid_seq[0]
                 _write_proc_stat(proc_dir, pid, comm="claude", starttime=3000 + pid)
                 _write_proc_cmdline(proc_dir, pid, ["claude", "--model", "opus"])
                 if unnamed_claude_idx[0] is None:
-                    unnamed_claude_idx[0] = hook_idx[0]
+                    unnamed_claude_idx[0] = ev_idx
             elif k == "half_sessions_file":
                 write_file(os.path.join(claude_root, "sessions", "999.json"), b'{"pid": 999, "sess')
                 if half_sessions_idx[0] is None:
-                    half_sessions_idx[0] = hook_idx[0]
+                    half_sessions_idx[0] = ev_idx
             elif k == "pid_reused":
                 pid_seq[0] += 1
                 pid = pid_seq[0]
@@ -1820,7 +1901,7 @@ def _run_walk3(ap, scenario, events):
                     _write_proc_stat(proc_dir, pid, comm="claude", starttime=9999)
                     _write_proc_cmdline(proc_dir, pid, ["claude"])
                     if unnamed_claude_idx[0] is None:
-                        unnamed_claude_idx[0] = hook_idx[0]
+                        unnamed_claude_idx[0] = ev_idx
                 write_file(
                     os.path.join(claude_root, "sessions", f"{pid}.json"),
                     json.dumps({"pid": pid, "procStart": 1000, "sessionId": u["sid"]}).encode("utf-8"),
@@ -1835,7 +1916,7 @@ def _run_walk3(ap, scenario, events):
                 new_b = Path(jtarget).read_bytes() + (json.dumps({"cwd": protected_cwd_dir}) + "\n").encode("utf-8")
                 Path(jtarget).write_bytes(new_b)
                 mutated_files[jtarget] = new_b
-                protected_cwd_sids.setdefault(u["sid"], hook_idx[0])
+                protected_cwd_sids.setdefault(u["sid"], ev_idx)
             elif k == "mark_fail":
                 mark_fail_next = True
             elif k == "store_fail":
@@ -1853,26 +1934,37 @@ def _run_walk3(ap, scenario, events):
             for ev in list(pending):
                 if ev["at_hook"] == idx:
                     pending.remove(ev)
-                    apply_event(ev)
+                    apply_event(ev, idx)
 
         def w_probe(row, held, delete=False, require_single_link=False, require_identity=False):
             fire_hook("probe")
             return real_probe(row, held, delete=delete, require_single_link=require_single_link, require_identity=require_identity)
 
         def w_open_inodes():
-            fire_hook("open_inodes")
-            last_open_scan_idx[0] = hook_idx[0]
-            return real_open_inodes()
+            fire_hook("open_inodes:before")
+            look_idx = hook_idx[0] - 1
+            res = real_open_inodes()
+            fire_hook("open_inodes:after")
+            last_open_scan_idx[0] = look_idx
+            last_life_look_idx[0] = look_idx
+            return res
 
         def w_active():
-            fire_hook("active")
-            last_active_scan_idx[0] = hook_idx[0]
-            return real_active()
+            fire_hook("active:before")
+            look_idx = hook_idx[0] - 1
+            res = real_active()
+            fire_hook("active:after")
+            last_active_scan_idx[0] = look_idx
+            last_life_look_idx[0] = look_idx
+            return res
 
         def w_stamps_ok(stamps, skip=()):
-            fire_hook("stamps")
-            last_stamps_scan_idx[0] = hook_idx[0]
-            return real_stamps_ok(stamps, skip=skip)
+            fire_hook("stamps:before")
+            look_idx = hook_idx[0] - 1
+            res = real_stamps_ok(stamps, skip=skip)
+            fire_hook("stamps:after")
+            last_stamps_scan_idx[0] = look_idx
+            return res
 
         def w_append_started(self_st, r_id, key):
             nonlocal mark_fail_next
@@ -1917,6 +2009,7 @@ def _run_walk3(ap, scenario, events):
                             "bytes": data,
                             "open_scan_idx": last_open_scan_idx[0],
                             "active_scan_idx": last_active_scan_idx[0],
+                            "life_look_idx": last_life_look_idx[0],
                             "stamps_scan_idx": last_stamps_scan_idx[0],
                             "run_idx": current_run_idx[0],
                         })
@@ -2123,6 +2216,24 @@ def _run_walk3(ap, scenario, events):
                 return ("W3.2", f"session {sid} got protected cwd before stamps scan yet {d['path']} was deleted")
             if sid in run_held_sids.get(d["run_idx"], set()):
                 return ("W3.2", f"session {sid} held before run {d['run_idx']} yet {d['path']} was deleted")
+
+        # Rule 8 (life rule): no file of a living session (sessions/<pid>.json with living process,
+        # --resume on cmdline, or unnamed claude process) is deleted after a look (open_inodes or
+        # _active_claude_session_ids) that could have seen it. A resume falling between the last look
+        # and the unlink itself is allowed and counted.
+        for d in deleted_events:
+            orig = orig_copy[d["path"]]
+            sid = orig["sid"]
+            if sid in resumed_sids:
+                if resumed_sids[sid] <= d["life_look_idx"]:
+                    return ("W3.8", f"session {sid} became living (session_resumed) at hook {resumed_sids[sid]} before look {d['life_look_idx']} yet {d['path']} was deleted")
+                allowed_after_look += 1
+            if unnamed_claude_idx[0] is not None:
+                if unnamed_claude_idx[0] <= d["life_look_idx"]:
+                    return ("W3.8", f"unnamed claude appeared at hook {unnamed_claude_idx[0]} before look {d['life_look_idx']} yet {d['path']} was deleted")
+                allowed_after_look += 1
+        if stats is not None:
+            stats["allowed_after_look"] = stats.get("allowed_after_look", 0) + allowed_after_look
 
         # Rule 3: The session's own <key>.jsonl goes last
         for u in unit_info:
