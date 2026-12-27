@@ -44,6 +44,9 @@ class ApPgDumpLockTests(unittest.TestCase):
         self.assertEqual(self.pg.KEEP_RECENT, 8)
         self.assertEqual(self.pg.KEEP_HOURLY, 24)
         self.assertEqual(self.pg.KEEP_DAILY, 3)
+        self.assertEqual(self.pg.HOT_KEEP_RECENT, 4)
+        self.assertEqual(self.pg.HOT_KEEP_HOURLY, 6)
+        self.assertEqual(self.pg.HOT_KEEP_DAILY, 2)
 
     # F5: daily dump lock and hot dump lock are separate (daily dump never blocks dump-hot)
     def test_f5_daily_and_hot_locks_do_not_block_each_other(self):

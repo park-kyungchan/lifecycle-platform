@@ -1710,6 +1710,53 @@ class UnitFiles(unittest.TestCase):
             self.assertIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", removed)
             self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", removed)
 
+    def test_dump_hot_tiered_retention_4_6_2(self):
+        import importlib.machinery, importlib.util
+        spec = importlib.util.spec_from_loader(
+            "ap_pg_mod_hot",
+            importlib.machinery.SourceFileLoader("ap_pg_mod_hot", str(Path(__file__).resolve().parents[1] / "scripts" / "ap-pg")),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        names = []
+        for day in range(1, 10):
+            for hour in (0, 12):
+                names.append(f"ap-pg-hot-202612{day:02d}T{hour:02d}0000Z.dump")
+        for hour in range(0, 24):
+            mins = (0, 15, 30, 45) if hour >= 20 else (0,)
+            for m in mins:
+                names.append(f"ap-pg-hot-20261210T{hour:02d}{m:02d}00Z.dump")
+        kept, removed = mod.prune_plan(
+            names,
+            keep_recent=mod.HOT_KEEP_RECENT,
+            keep_hourly=mod.HOT_KEEP_HOURLY,
+            keep_daily=mod.HOT_KEEP_DAILY,
+        )
+        # Newest 4 (day 10, hour 23:00..23:45 = 1h at 15m granularity)
+        for m in (0, 15, 30, 45):
+            self.assertIn(f"ap-pg-hot-20261210T23{m:02d}00Z.dump", kept)
+        # Earlier 15m points in hour 22 (1-2h ago) are dropped except newest (:45)
+        for m in (0, 15, 30):
+            self.assertIn(f"ap-pg-hot-20261210T22{m:02d}00Z.dump", removed)
+        # Newest 1 per hour for 6 distinct UTC hours (hours 18..23 on day 10)
+        self.assertIn("ap-pg-hot-20261210T224500Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T214500Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T204500Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T190000Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T180000Z.dump", kept)
+        # Hours 00..17 on day 10 are removed (6-24h ago)
+        for hour in range(0, 18):
+            self.assertIn(f"ap-pg-hot-20261210T{hour:02d}0000Z.dump", removed)
+        # Newest 1 per UTC day for 2 days (days 9 and 10); day 8 and earlier removed
+        self.assertIn("ap-pg-hot-20261209T120000Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261209T000000Z.dump", removed)
+        for day in range(1, 9):
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", removed)
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", removed)
+        # dump-private (academy) defaults stay 8/24/3
+        self.assertEqual((mod.KEEP_RECENT, mod.KEEP_HOURLY, mod.KEEP_DAILY), (8, 24, 3))
+        self.assertEqual((mod.HOT_KEEP_RECENT, mod.HOT_KEEP_HOURLY, mod.HOT_KEEP_DAILY), (4, 6, 2))
+
     def test_each_service_carries_the_r52_lines_in_service(self):
         for name in ("ap-pg.service", "ap-pg-dump.service", "ap-pg-dump-hot.service"):
             section, service = "", []

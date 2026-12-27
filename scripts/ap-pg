@@ -36,12 +36,12 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 counts_missing on snapshot/count fail); keeps the newest 3
   dump-hot                      pg_dump -Fc -N public of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
                                 followed by <database>.counts.json (public excluded; omitted and listed in
-                                counts_missing if export or counting fails); tiered retention: newest 8 dumps, plus
-                                newest 1 per UTC hour (24 hours), plus newest 1 per UTC day (3 days)
+                                counts_missing if export or counting fails); tiered retention: newest 4 dumps, plus
+                                newest 1 per UTC hour (6 hours), plus newest 1 per UTC day (2 days)
   dump-private                  pg_dump -Fc of the private database alone into dumps-<database>/ap-pg-<database>-<UTC
                                 stamp>.dump, followed by <database>.counts.json (omitted and listed in counts_missing
-                                if export or counting fails), read back with pg_restore --list; the
-                                retention of dump-hot
+                                if export or counting fails), read back with pg_restore --list; tiered retention:
+                                newest 8 dumps, plus newest 1 per UTC hour (24 hours), plus newest 1 per UTC day (3 days)
   restore --file F --database D --into N
                                 the archive of database D in the dump file F (of dump, dump-hot or dump-private) into N,
                                 in one transaction: a scratch name that does not exist yet (made here), or D itself
@@ -146,6 +146,9 @@ KEEP = 3
 KEEP_RECENT = 8
 KEEP_HOURLY = 24
 KEEP_DAILY = 3
+HOT_KEEP_RECENT = 4
+HOT_KEEP_HOURLY = 6
+HOT_KEEP_DAILY = 2
 MIN_FREE_BYTES = 10 * 1024**3  # refuse to write dumps when free space on dumps/ is below 10 GiB
 RELOAD_WAIT = 60  # seconds private-create waits until the server has read a new pg_hba.conf
 PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector images
@@ -1192,7 +1195,8 @@ def dump(_args):
     return 0
 
 
-def _tiered_dump(verb, dumps, names, prefix, pattern, extra=(), verify=False):
+def _tiered_dump(verb, dumps, names, prefix, pattern, extra=(), verify=False,
+                 keep_recent=KEEP_RECENT, keep_hourly=KEEP_HOURLY, keep_daily=KEEP_DAILY):
     """One archive of `names` in `dumps` under its lock, then the tiered retention over the files of `pattern`."""
     with dump_hot_lock(dumps):
         _cleanup_stale_temps(dumps, prefix)
@@ -1200,7 +1204,7 @@ def _tiered_dump(verb, dumps, names, prefix, pattern, extra=(), verify=False):
         names = names()
         final, counts_missing = _write_dump_archive(dumps, names, prefix, pg_dump_extra=extra, verify=verify)
         found = sorted(n for n in os.listdir(dumps) if pattern.match(n))
-        kept, removed = prune_plan(found)
+        kept, removed = prune_plan(found, keep_recent=keep_recent, keep_hourly=keep_hourly, keep_daily=keep_daily)
         for n in removed:
             os.unlink(os.path.join(dumps, n))
     payload = {"ok": True, "verb": verb, "file": final, "databases": names, "bytes": os.path.getsize(final),
@@ -1215,7 +1219,8 @@ def dump_hot(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
-    return _tiered_dump("dump-hot", dumps, shared_dump_names, "ap-pg-hot", HOT_DUMP_NAME, ("-N", "public"))
+    return _tiered_dump("dump-hot", dumps, shared_dump_names, "ap-pg-hot", HOT_DUMP_NAME, ("-N", "public"),
+                        keep_recent=HOT_KEEP_RECENT, keep_hourly=HOT_KEEP_HOURLY, keep_daily=HOT_KEEP_DAILY)
 
 
 def private_dumps_dir():
