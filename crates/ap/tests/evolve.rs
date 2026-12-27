@@ -608,12 +608,26 @@ fn r7_help_and_readme_document_evolve() {
         "--goal",
         "--suite",
         "--candidate",
-        "--max-iterations",
         "--record",
         "--store",
     ] {
         assert!(text.contains(flag), "missing {flag} in help: {text}");
     }
+    assert!(
+        !text.contains("--max-iterations"),
+        "unexpected --max-iterations in ap evolve --help: {text}"
+    );
+    let top = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(top.status.code(), Some(0));
+    let top_text = String::from_utf8(top.stdout).unwrap();
+    assert!(
+        !top_text.contains("--max-iterations"),
+        "unexpected --max-iterations in ap --help: {top_text}"
+    );
     let readme =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
     assert!(readme.contains("## Evolve"));
