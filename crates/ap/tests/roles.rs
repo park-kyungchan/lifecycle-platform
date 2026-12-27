@@ -204,6 +204,7 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "share",
             "sql_archives_pending_prune",
+            "sql_builder_outcomes",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",
@@ -499,6 +500,7 @@ fn every_service_names_its_role() {
         ("ap-storage-check", "verifier"),
         ("ap-observatory-record", "verifier"),
         ("ap-observatory-page", "none"),
+        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);

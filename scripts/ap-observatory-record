@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build and validate the observatory record (specs/ap/observatory.md R1-R24, except R22).
+"""Build and validate the observatory record (specs/ap/observatory.md R1-R29, except R22).
 
-  python3 -I -B scripts/ap-observatory-record collect --state <dir> [--now <time>]
+  python3 -I -B scripts/ap-observatory-record collect --state <dir> [--now <time>] [--explanations <file>] [--levels <file>]
   python3 -I -B scripts/ap-observatory-record project --inputs <file>
   python3 -I -B scripts/ap-observatory-record check <file> [--schema <file>]
-  python3 -I -B scripts/ap-observatory-record run --state <dir> --out <file> [--schema <file>] [--now <time>]
+  python3 -I -B scripts/ap-observatory-record run --state <dir> --out <file> [--schema <file>] [--now <time>] [--explanations <file>] [--levels <file>] [--timer-rest <seconds>]
 
 Reads host paths under AP_OBSERVATORY_ROOT (default "/"). Standard library only.
 """
@@ -34,6 +34,13 @@ SKIP_DIRS = frozenset(("wt", "node_modules", ".git", "__pycache__", "target", "r
 MAX_BYTES, MAX_PAGES, DISK_LINE_GB, GATE_PCT = 400_000, 100, 15, 90
 PC_STALE, GATE_STALE, RUN_WIN, CLOSED_KEEP, LOG_OVERLAP, WIN_DAYS = 900, 7200, 10800, 259200, 300, 14
 MAX_WORKS, MAX_LEADS, MAX_EVENTS, MAX_WAITS, MAX_DISK, MAX_SRV_ALERTS, MAX_GH_ALERTS = 16, 24, 600, 32, 30, 32, 8
+EXPLAIN_VERSION, LEVEL_STEP_NAME = "observatory-sources/v1", "ci_wall_rust_s"
+EXPLAIN_ROOTS = ("/root/.agents", "/root/workspace/platforms/lifecycle-platform")
+EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
+EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
+MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
+MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
+TIMER_UNIT, MAX_TIMER_REST = "ap-observatory-record.timer", 86_400
 
 # R7: allowlisted parameters per action type (never words, reading, statement, notes, text, evidence)
 ACTION_PARAMS = {
@@ -67,11 +74,13 @@ GET_SPECS = (
 GET_FIELDS = {ot: fs for ot, _, _, fs in GET_SPECS}
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
+EXPLAIN_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 LEAD_RE = re.compile(r"^lead-[a-z0-9-]{1,48}$")
 LEAD_NUM_RE = re.compile(r"^(lead-[a-z0-9-]+)-([0-9]+)$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._-]{1,64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX40_ANY_RE = re.compile(r"[0-9a-fA-F]{40,}")
+HEX64_ANY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 HANGUL_RE = re.compile("[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7af\ud7b0-\ud7ff\uffa0-\uffdc]")
 UNIT_PATH_RE = re.compile(r"^/alerts/server/[0-9]+/unit$")
 FAILED_UNIT_RE = re.compile(r"failed ([A-Za-z0-9@._-]+\.service)(?![A-Za-z0-9@._-])")
@@ -154,6 +163,31 @@ def load_json(path: str) -> object | None:
     try:
         with open(path, encoding="utf-8") as fh: return json.loads(fh.read())
     except (OSError, ValueError): return None
+
+def _read_regular_bounded(path: str, max_bytes: int, *, nofollow: bool = False) -> tuple[bytes, int] | None:
+    # R25, R26: open non-blocking and verify regular file on the open descriptor
+    if "\x00" in path: return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes: return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1; raw = fh.read(max_bytes + 1)
+        return None if len(raw) > max_bytes else (raw, int(st.st_mtime))
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            try: os.close(fd)
+            except OSError: pass
+
+def load_json_bounded(path: str, max_bytes: int) -> object | None:
+    got = _read_regular_bounded(path, max_bytes)
+    if got is None: return None
+    try: return json.loads(got[0].decode("utf-8"), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
+    except (UnicodeDecodeError, ValueError): return None
 
 def save_state(state_dir: str, name: str, data: object) -> None:
     write_atomic(os.path.join(state_dir, name), (json.dumps(data, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -626,7 +660,105 @@ def collect_host(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple[dict[s
     gate_d = None if (not gl_ok and not gs_ok) else {"used_pct": g_pct, "at": g_at, "result": g_res}
     return {"server": s_ok, "pc": pc_ok, "cloud": cl_ok, "gate": gl_ok and gs_ok}, {"server": srv_d, "pc": pc_d, "cloud": cl_d, "gate": gate_d}
 
-def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict, bool]:
+def count_unexplained(known_units: set[str], known_workflows: set[str]) -> dict[str, int] | None:
+    # R27: count deploy/*.{service,timer} and .github/workflows/*.yml of this checkout not in known
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def count_dir(rel: str, exts: tuple[str, ...], known: set[str]) -> int:
+        n = 0
+        with os.scandir(os.path.join(root, rel)) as it:
+            for e in it:
+                if e.name.endswith(exts) and e.is_file(follow_symlinks=False) and e.name not in known:
+                    n += 1
+        return n
+    try:
+        return {
+            "units": count_dir("deploy", (".service", ".timer"), known_units),
+            "workflows": count_dir(os.path.join(".github", "workflows"), (".yml",), known_workflows),
+        }
+    except OSError:
+        return None
+
+def _read_explained_file(fp: str, real_roots: tuple[str, ...]) -> tuple[bytes, int] | None:
+    if "\x00" in fp or not os.path.isabs(fp): return None
+    try: fp.encode("utf-8")
+    except UnicodeEncodeError: return None
+    try: rp = os.path.realpath(root_path(fp))
+    except (OSError, ValueError): return None
+    if not any(rp.startswith(rr + os.sep) for rr in real_roots): return None
+    return _read_regular_bounded(rp, MAX_EXPLAIN_FILE_BYTES, nofollow=True)
+
+def collect_explanations(path: str | None) -> dict | None:
+    # R25, R27: validate observatory-sources/v1; keep only id, state, since, and unexplained counts
+    if not path: return None
+    data = load_json_bounded(path, MAX_EXPLAIN_BYTES)
+    if not isinstance(data, dict) or set(data.keys()) != {"v", "checked_at", "items", "known"}: return None
+    if data.get("v") != EXPLAIN_VERSION or parse_ts(data.get("checked_at")) is None: return None
+    raw_items, known = data.get("items"), data.get("known")
+    if not isinstance(raw_items, list) or len(raw_items) > MAX_EXPLAINED: return None
+    if not isinstance(known, dict) or set(known.keys()) != {"units", "workflows"}: return None
+    k_units, k_wfs = known.get("units"), known.get("workflows")
+    if not (isinstance(k_units, list) and all(isinstance(x, str) for x in k_units)): return None
+    if not (isinstance(k_wfs, list) and all(isinstance(x, str) for x in k_wfs)): return None
+    parsed_items: list[tuple[str, list[tuple[str, str, list[bytes]]]]] = []
+    seen_ids: set[str] = set()
+    for it in raw_items:
+        if not isinstance(it, dict) or set(it.keys()) != {"id", "files"}: return None
+        iid, raw_files = it.get("id"), it.get("files")
+        if not isinstance(iid, str) or not EXPLAIN_ID_RE.fullmatch(iid) or iid in seen_ids: return None
+        if not isinstance(raw_files, list) or len(raw_files) > MAX_EXPLAIN_FILES: return None
+        seen_ids.add(iid)
+        p_files: list[tuple[str, str, list[bytes]]] = []
+        for fe in raw_files:
+            if not isinstance(fe, dict) or set(fe.keys()) != {"path", "sha256", "passages"}: return None
+            fp, sha, passages = fe.get("path"), fe.get("sha256"), fe.get("passages")
+            if not ne_str(fp) or not isinstance(sha, str) or not HEX64_ANY_RE.fullmatch(sha): return None
+            if not isinstance(passages, list) or len(passages) > MAX_EXPLAIN_PASSAGES or not all(isinstance(p, str) for p in passages): return None
+            try: p_bytes = [p.encode("utf-8") for p in passages]
+            except UnicodeEncodeError: return None
+            p_files.append((fp, sha.lower(), p_bytes))
+        parsed_items.append((iid, p_files))
+    real_roots = tuple(os.path.realpath(root_path(r)) for r in EXPLAIN_ROOTS)
+    out_items: list[dict] = []
+    for iid, p_files in parsed_items:
+        if not p_files or HEX40_ANY_RE.search(iid): continue
+        best_state, since_mt = "same", None
+        for fp, sha_low, p_bytes in p_files:
+            res = _read_explained_file(fp, real_roots)
+            if res is None:
+                f_state, f_mt = "missing", None
+            else:
+                raw, mt = res
+                if any(pb not in raw for pb in p_bytes): f_state, f_mt = "changed", mt
+                elif hashlib.sha256(raw).hexdigest() != sha_low: f_state, f_mt = "kept", mt
+                else: f_state, f_mt = "same", None
+            if EXPLAIN_STATE_ORDER[f_state] < EXPLAIN_STATE_ORDER[best_state]: best_state = f_state
+            if f_mt is not None and (since_mt is None or f_mt > since_mt): since_mt = f_mt
+        since_str = None
+        if since_mt is not None:
+            try: since_str = fmt_ts(dt.datetime.fromtimestamp(since_mt, tz=dt.timezone.utc))
+            except (OSError, OverflowError, ValueError): since_str = None
+        out_items.append({"id": iid, "state": best_state, "since": since_str})
+    out_items.sort(key=lambda x: x["id"])
+    return {"items": out_items, "unexplained": count_unexplained(set(k_units), set(k_wfs))}
+
+def collect_levels(path: str | None) -> dict | None:
+    # R26: read ci-levels.json; keep only at, check_s, check_since
+    if not path: return None
+    data = load_json_bounded(path, MAX_LEVELS_BYTES)
+    if not isinstance(data, dict): return None
+    at_str, steps = norm_ts(data.get("at")), data.get("steps")
+    if at_str is None or not isinstance(steps, list): return None
+    found = None
+    for s in steps:
+        if not isinstance(s, dict) or not isinstance(s.get("step"), str): return None
+        if found is None and s["step"] == LEVEL_STEP_NAME: found = s
+    if found is None: return None
+    ms, raw_ls = found.get("median_s"), found.get("level_since")
+    if not is_num(ms) or ms < 0: return None
+    if raw_ls is not None and norm_ts(raw_ls) is None: return None
+    return {"at": at_str, "check_s": int(ms), "check_since": norm_ts(raw_ls)}
+
+def do_collect(state_dir: str, now_dt: dt.datetime | None = None, explanations_path: str | None = None, levels_path: str | None = None) -> tuple[dict, bool]:
     ensure_state_dir(state_dir)
     read_at_dt = now_dt.astimezone(dt.timezone.utc).replace(microsecond=0) if now_dt else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     read_at_str = fmt_ts(read_at_dt)
@@ -751,6 +883,8 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
     save_state(state_dir, "merged_commits.json", rem_commits)
 
     h_ok, host_data = collect_host(win_from, read_at_dt)
+    explanations_data = collect_explanations(explanations_path)
+    levels_data = collect_levels(levels_path)
     store_log_ok = log_read_ok and log_rows_ok and get_ok and spec_get_ok
     smap = {"store_log": store_log_ok, "store_heads": heads_ok, "panes": panes_ok, "files": files_ok, **h_ok, "alerts": alerts_ok}
     upd_src = {sid: (read_at_str if smap[sid] else prior_sources.get(sid)) for sid in SOURCE_IDS}
@@ -761,6 +895,7 @@ def do_collect(state_dir: str, now_dt: dt.datetime | None = None) -> tuple[dict,
         "log": kept, "intents": intents, "questions": questions, "holds": holds, "findings": findings,
         "panes": panes, "names": names, "files": files_list or [], "rounds": rounds_list or [],
         "specs": specs_list, "host": host_data,
+        "explanations": explanations_data, "levels": levels_data,
     }, (not log_read_ok and not had_log)
 
 def project_inputs(inputs: dict) -> dict:
@@ -1114,6 +1249,38 @@ def project_inputs(inputs: dict) -> dict:
         }
     else: alerts_o = {"server": None, "github": None, "pc": None, "cloud": None}
 
+    # R25-R28: explained, road, unexplained (always written by project, never a path/hash/passage)
+    exp_in = inputs.get("explanations")
+    if isinstance(exp_in, dict) and isinstance(exp_in.get("items"), list):
+        exp_items: dict[str, dict] = {}
+        for it in exp_in["items"]:
+            if not isinstance(it, dict): continue
+            iid, st = it.get("id"), it.get("state")
+            if not (isinstance(iid, str) and EXPLAIN_ID_RE.fullmatch(iid) and not HEX40_ANY_RE.search(iid)) or st not in EXPLAIN_STATES:
+                continue
+            exp_items[iid] = {"id": iid, "state": st, "since": norm_ts(it.get("since"))}
+        explained_o: list[dict] | None = [exp_items[k] for k in sorted(exp_items)][:MAX_EXPLAINED]
+        ux_in = exp_in.get("unexplained")
+        if isinstance(ux_in, dict) and is_int(uu := ux_in.get("units")) and uu >= 0 and is_int(uw := ux_in.get("workflows")) and uw >= 0:
+            unexplained_o: dict | None = {"units": uu, "workflows": uw}
+        else:
+            unexplained_o = None
+    else:
+        explained_o, unexplained_o = None, None
+
+    lv_in = inputs.get("levels")
+    check_s: int | None = None
+    check_since: str | None = None
+    if isinstance(lv_in, dict):
+        lv_dt = parse_ts(lv_in.get("at"))
+        raw_cs = lv_in.get("check_s")
+        if lv_dt is not None and (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
+            check_s, check_since = raw_cs, norm_ts(lv_in.get("check_since"))
+    first_looks = [e for e in events if e["what"] == "review" and e["end_at"] is not None and e["verdict"] is not None and e["round"] == 1][-MAX_LOOKS:]
+    looks_n = len(first_looks) if first_looks else None
+    repairs_n = sum(1 for e in first_looks if e["verdict"] == "repair") if first_looks else None
+    road_o = {"check_s": check_s, "check_since": check_since, "looks": looks_n, "repairs": repairs_n}
+
     # R2, R23: totals and exact schema key order
     return {
         "v": RECORD_VERSION, "made_at": fmt_ts(read_at_dt),
@@ -1123,6 +1290,7 @@ def project_inputs(inputs: dict) -> dict:
         "waits": waits, "gate": gate_o,
         "hosts": {"server": srv_o, "pc": pc_o, "cloud": cl_o}, "alerts": alerts_o,
         "totals": {"words": len(valid_reqs), "words_without_work": sum(1 for ik in valid_reqs if ik is None), "runs": len(runs), "reviews": t_rev, "merges": t_mer, "installs": t_inst, "refused": refused_total, "decisions": t_dec, "closed": t_cls},
+        "explained": explained_o, "road": road_o, "unexplained": unexplained_o,
     }
 
 def serialize_record(record: dict) -> bytes:
@@ -1178,10 +1346,24 @@ def check_record_bytes(raw: bytes, schema: dict) -> list[str]:
     faults: list[str] = []; _validate_node(data, schema, "", faults)
     return [f + "$" if f.endswith("@") else f for f in faults]
 
+def _timer_rest_not_due(out_path: str, schema_path: str, rest_s: int, now_dt: dt.datetime | None) -> bool:
+    # R29: skip only when timer-triggered, <out> passes check, and 0 <= age <= rest_s
+    if os.environ.get("TRIGGER_UNIT") != TIMER_UNIT: return False
+    schema = load_json(schema_path)
+    if not isinstance(schema, dict): return False
+    got = _read_regular_bounded(out_path, MAX_BYTES)
+    if got is None or check_record_bytes(got[0], schema): return False
+    try: data = json.loads(got[0].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError): return False
+    made_dt = parse_ts(data.get("made_at")) if isinstance(data, dict) else None
+    if made_dt is None: return False
+    ref_dt = now_dt.astimezone(dt.timezone.utc).replace(microsecond=0) if now_dt else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    return 0 <= (ref_dt - made_dt).total_seconds() <= rest_s
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ap-observatory-record", description="Build and check the observatory record.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for nm, extra in (("collect", [("--state", True), ("--now", False)]), ("project", [("--inputs", True)]), ("check", [("file", True), ("--schema", False)]), ("run", [("--state", True), ("--out", True), ("--schema", False), ("--now", False)])):
+    for nm, extra in (("collect", [("--state", True), ("--now", False), ("--explanations", False), ("--levels", False)]), ("project", [("--inputs", True)]), ("check", [("file", True), ("--schema", False)]), ("run", [("--state", True), ("--out", True), ("--schema", False), ("--now", False), ("--explanations", False), ("--levels", False), ("--timer-rest", False)])):
         sp = sub.add_parser(nm)
         for flag, req in extra:
             if flag == "file": sp.add_argument(flag)
@@ -1192,9 +1374,15 @@ def main(argv: list[str] | None = None) -> int:
     now_dt = None
     if getattr(args, "now", None) is not None and (now_dt := parse_ts(args.now)) is None:
         parser.error("invalid --now")
+    # R29: parse --timer-rest on run (whole number 1..86400); invalid value exits 2
+    timer_rest = None
+    if getattr(args, "timer_rest", None) is not None:
+        raw_rest = args.timer_rest
+        if not re.fullmatch(r"[1-9][0-9]*", raw_rest) or not (1 <= (timer_rest := int(raw_rest)) <= MAX_TIMER_REST):
+            parser.error("invalid --timer-rest")
     def fail(msg: str) -> int: print(msg, file=sys.stderr); return 1
     if args.command == "collect":
-        try: inp, _ = do_collect(args.state, now_dt=now_dt)
+        try: inp, _ = do_collect(args.state, now_dt=now_dt, explanations_path=args.explanations, levels_path=args.levels)
         except OSError as exc: return fail(f"error: collect_failed ({type(exc).__name__})")
         sys.stdout.buffer.write((json.dumps(inp, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")); sys.stdout.buffer.flush(); return 0
     if args.command == "project":
@@ -1219,11 +1407,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc: return 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else fail(f"error: lock_failed ({type(exc).__name__})")
+        if timer_rest is not None and _timer_rest_not_due(args.out, args.schema, timer_rest, now_dt):
+            print("not due"); return 0
         try:
             with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
             if not isinstance(schema, dict): raise ValueError("schema")
         except (OSError, ValueError): return fail("error: schema_invalid")
-        try: inp, fatal_no_log = do_collect(args.state, now_dt=now_dt)
+        try: inp, fatal_no_log = do_collect(args.state, now_dt=now_dt, explanations_path=args.explanations, levels_path=args.levels)
         except OSError as exc: return fail(f"error: collect_failed ({type(exc).__name__})")
         if fatal_no_log: return fail("error: no_log_source")  # R21
         try: raw = serialize_record(project_inputs(inp))

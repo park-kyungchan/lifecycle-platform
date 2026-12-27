@@ -1,0 +1,12 @@
+[Unit]
+Description=Two-hourly cold-offload runner timer
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* 00/2:20:00 UTC
+RandomizedDelaySec=5m
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
