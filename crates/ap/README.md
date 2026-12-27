@@ -112,7 +112,7 @@ after its second line (`specs/ap/review.md` R8); optional `account`, `session`, 
 `owner_word` (for a weakened gate admitted by the owner, `specs/ap/review.md` R18)
 are recorded or checked. Alternatively, supply `verdict: abandoned` with no report.
 The answer contains `status: closed`, `verdict` and `report_sha256` (null for abandoned),
-plus `less` (gate files answered `less`, omitted when empty, R17) and
+plus `less` and `new` (gate files answered `less` or `new`, each omitted when empty, R17) and
 `list_not_refreshed` (`true` when a failed fetch fell back with no local gate list,
 R15). The stable close request id hashes the review key and report hash (`abandoned`
 without a report). Example stdin for `ap review close`:
@@ -146,7 +146,7 @@ present), returning `status: reaped`, `abandoned` (reaped keys) and `kept` (coun
 of fresher running reviews) (`specs/ap/review.md` R12).
 
 `gate` is read-only: given `repository`, `head` and optional `report`, it answers `files`
-(changed gate files from `ci/gate-files.json`), with `missing`, `weakened` and `less` when
+(changed gate files from `ci/gate-files.json`), with `missing`, `weakened`, `less` and `new` when
 `report` is given, `unmapped: true` when a readable, valid policy file yields
 `repository_not_mapped`, or `list_not_refreshed: true` when a failed fetch fell back with
 both commits present locally and no gate list at the base or `origin/main`

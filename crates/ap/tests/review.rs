@@ -5041,7 +5041,7 @@ fn r15_gate_unmapped_repo_and_missing_or_invalid_policy() {
     assert_eq!(
         (v, code),
         (
-            json!({"files": [], "missing": [], "weakened": [], "less": [], "unmapped": true}),
+            json!({"files": [], "missing": [], "weakened": [], "less": [], "new": [], "unmapped": true}),
             0
         )
     );
@@ -5456,6 +5456,200 @@ fn r16_longest_gate_path_wins_over_colon_prefix() {
     .unwrap();
     assert_eq!(v["missing"], json!(["ci/x"]));
     assert_eq!(v["weakened"], json!([]));
+}
+
+// spec: specs/ap/review.md#R16
+// spec: specs/ap/review.md#R17
+#[test]
+fn r16_r17_gate_new_forms_order_and_close_answer() {
+    let mut h = GateHarness::new("g9-new");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(main_wt.join("check.py"), b"print(1)\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","check.py"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check", "check.py"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(wt.join("check.py"), b"print(2)\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check", "check.py"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    let eval = |h: &mut GateHarness, body: &[u8]| {
+        let rep = h.report_path(body);
+        execute(
+            h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": head, "report": rep}),
+        )
+        .unwrap()
+        .0
+    };
+
+    // 1. Valid `new` (including markdown wrapping and case variation).
+    for line in [
+        "Gate: check: new: adds read op; still judged by read_rights_check",
+        "- **Gate: `check`: new: adds read op; still judged by `policy::check`**",
+        "Gate: check: NEW: adds read op; Still Judged By ci/test_foo.py",
+        "Gate: check: new: adds filter; still judged by none_of filter of search.rs",
+    ] {
+        let body = format!("Verdict: accept\nhead\n{line}\nGate: check.py: no\n");
+        let v = eval(&mut h, body.as_bytes());
+        assert_eq!(v["new"], json!(["check"]), "{line}");
+        assert_eq!(v["missing"], json!([]), "{line}");
+        assert_eq!(v["less"], json!([]), "{line}");
+        assert_eq!(v["weakened"], json!([]), "{line}");
+    }
+
+    // 2. Invalid `new` (missing phrase, empty name, punctuation-only name, glued word, empty what, trailing empty repeat) -> missing.
+    for bad in [
+        "Gate: check: new",
+        "Gate: check: new:",
+        "Gate: check: new: adds read op",
+        "Gate: check: new: adds read op; still judged by",
+        "Gate: check: new: adds read op; still judged by   ",
+        "Gate: check: new: adds read op; still judged by ***",
+        "Gate: check: new: adds read op; still judged byx",
+        "Gate: check: new: ; still judged by rights_check",
+        "Gate: check: new: still judged by rights_check",
+        "Gate: check: new: adds read op; still judged by rights_check; still judged by ",
+        "Gate: check: new: adds read op; still judged by none",
+        "Gate: check: new: adds read op; still judged by **Nothing**.",
+        "Gate: check: new: adds read op; still judged by `no check`",
+        "Gate: check: new: adds read op; still judged by NO ONE",
+        "Gate: check: new: adds read op; still judged by (nobody)",
+        "Gate: check: new: adds read op; still judged by `N/A`",
+        "Gate: check: new: adds read op; still judged by NA",
+        "Gate: check: new: adds read op; still judged by \"unknown\"",
+    ] {
+        let body = format!("Verdict: accept\nhead\n{bad}\nGate: check.py: no\n");
+        let v = eval(&mut h, body.as_bytes());
+        assert_eq!(v["missing"], json!(["check"]), "{bad}");
+        assert_eq!(v["new"], json!([]), "{bad}");
+        assert_eq!(v["weakened"], json!([]), "{bad}");
+    }
+
+    // 3. Valid `new` in a code block does not count; invalid `new` in a code block makes it missing.
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\n```\nGate: check: new: adds op; still judged by auth\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: no\n```\nGate: check: new: adds op; still judged by auth\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\n```\nGate: check: new: no check\n```\nGate: check.py: no\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+
+    // 4. Order: no < less < new < unreadable < yes.
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\n## Part 1\nGate: check: no\nGate: check.py: less: skips lint\n## Part 2\nGate: check: new: adds op; still judged by auth\nGate: check.py: new: adds flag; still judged by schema\n",
+    );
+    assert_eq!(v["new"], json!(["check", "check.py"]));
+    assert_eq!(v["less"], json!([]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\nGate: check: maybe\nGate: check.py: new: adds flag; still judged by schema\nGate: check.py: Yes: bypass\n",
+    );
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!(["check.py"]));
+    assert_eq!(v["new"], json!([]));
+
+    let v = eval(
+        &mut h,
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by auth\nGate: check: yes: bypass\nGate: check.py: no\n",
+    );
+    assert_eq!(v["weakened"], json!(["check"]));
+    assert_eq!(v["new"], json!([]));
+    assert_eq!(v["missing"], json!([]));
+
+    // 5. `close` accepts with `new` and returns it (omitting `less` when empty).
+    let accept_bytes =
+        b"Verdict: accept\nhead\nGate: check: new: adds read op; still judged by auth\nGate: check.py: no\n";
+    let rep = h.report_path(accept_bytes);
+    let sha = hash(accept_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&sha), "report_sha256": sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["new"], json!(["check"]));
+    assert!(ans.get("less").is_none());
+    h.finish();
+
+    // 6. `close` refuses `gate_answer_missing` for `new` without `still judged by <name>` or with `still judged by none`, and `gate_weakened` for `new` beside `yes`.
+    for bad_body in [
+        b"Verdict: accept\nhead\nGate: check: new: missing check\nGate: check.py: no\n".as_slice(),
+        b"Verdict: accept\nhead\nGate: check: new: adds op; still judged by none\nGate: check.py: no\n".as_slice(),
+    ] {
+        let miss_rep = h.report_path(bad_body);
+        h.steps.push_back(get(
+            "review",
+            json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+        ));
+        let err = execute(
+            &mut h,
+            "close",
+            &json!({"review": id("review"), "report": miss_rep}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str(), err.detail),
+            ("gate_answer_missing", "report", json!({"files": ["check"]}))
+        );
+        h.finish();
+    }
+
+    let weak_rep = h.report_path(
+        b"Verdict: accept\nhead\nGate: check: new: ok; still judged by auth\nGate: check: yes: bypass\nGate: check.py: no\n",
+    );
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_weakened", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
 }
 
 // spec: specs/ap/review.md#R6

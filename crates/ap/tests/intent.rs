@@ -14,6 +14,8 @@ use ap::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod roles_file;
+
 fn oid(kind: &str, key: &str) -> Value {
     json!({"object_type":kind,"namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":key})
 }
@@ -53,6 +55,31 @@ const WRITERS: [&str; 17] = [
     "retire_intent",
     "end_delegation",
 ];
+#[derive(Clone)]
+enum ReadOverride {
+    Reply(bool, Vec<u8>),
+    Timeout,
+}
+impl ReadOverride {
+    fn json(success: bool, v: Value) -> Self {
+        Self::Reply(success, serde_json::to_vec(&v).unwrap())
+    }
+    fn answer(&self) -> Answer {
+        match self {
+            Self::Reply(success, bytes) => Ok(Reply {
+                success: *success,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes: bytes.clone(),
+            }),
+            Self::Timeout => Err(Failure {
+                code: "process_failed",
+                field: "read".into(),
+                detail: json!({"cause": "timeout"}),
+            }),
+        }
+    }
+}
 /// The fake store: objects by native key, each with its type, its properties and its revision.
 struct F {
     calls: Vec<(Vec<String>, Value)>,
@@ -80,6 +107,11 @@ struct F {
     page: usize,
     /// The files the port reads, by path (R25: a design of an intent of the lane `objective`).
     files: BTreeMap<String, Vec<u8>>,
+    /// The timeout bounds passed to `ont`.
+    bounds: Vec<u64>,
+    /// Override answer for `ont read` (for testing fallback / bad lists).
+    read_override: Option<ReadOverride>,
+    schema: Value,
 }
 impl F {
     fn new() -> Self {
@@ -102,6 +134,10 @@ impl F {
             rows: vec![],
             page: 200,
             files: BTreeMap::new(),
+            bounds: vec![],
+            read_override: None,
+            schema: serde_json::from_str(include_str!("../../../ontology/work.schema.json"))
+                .unwrap(),
         };
         // Requests of the user, invented: q-* are current and unrouted unless routed below.
         for (key, kind, said) in [
@@ -157,6 +193,7 @@ impl F {
             "get" => format!("get {}", b["id"]["object_type"].as_str().unwrap()),
             "log" => format!("log {}", b["action_type"].as_str().unwrap()),
             "render" => format!("render {}", b["view"].as_str().unwrap()),
+            "read" => "read".to_owned(),
             other => format!("{other} {}", b["object_type"].as_str().unwrap()),
         };
         self.calls.iter().map(name).collect()
@@ -511,7 +548,14 @@ impl F {
         let mine = o.as_object().unwrap().iter();
         let fields = mine.filter(|(k, _)| *k != "object_type");
         fields
-            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+            .map(|(k, v)| {
+                let wrapped = if v.is_object() && v.get("kind").and_then(Value::as_str).is_some() {
+                    v.clone()
+                } else {
+                    json!({"kind": "value", "value": v})
+                };
+                (k.clone(), wrapped)
+            })
             .collect()
     }
     fn get(&mut self, body: &Value) -> Answer {
@@ -534,19 +578,23 @@ impl F {
         answer
     }
     fn search(&self, body: &Value) -> Answer {
+        self.search_with(body, false)
+    }
+    fn search_with(&self, body: &Value, r11: bool) -> Answer {
         let kind = body["object_type"].as_str().unwrap();
         let all = body["where"]["all"].as_array().unwrap();
+        let props = &self.schema["object_types"][kind]["properties"];
         let on = |c: &Value| {
             let field = c["eq"][0].as_str().or(c["in"][0].as_str());
             field.unwrap().to_owned()
         };
-        // As on the engine with explicit `missing` values on `request.intent`/`request.subject`:
-        // filtering on optional `intent` or `subject` of a request is not qualified.
-        let by_opt_ref = ["request", "finding"].contains(&kind)
+        // Direct searches preserve the old rule; `ont read` applies engine R11.
+        let by_opt_ref = !r11
+            && ["request", "finding"].contains(&kind)
             && all
                 .iter()
                 .any(|c| matches!(on(c).as_str(), "intent" | "subject"));
-        let qualified = !(self.unqualified || by_opt_ref);
+        let mut qualified = !(self.unqualified || by_opt_ref);
         let select: Option<Vec<&str>> = body
             .get("select")
             .and_then(Value::as_array)
@@ -558,15 +606,54 @@ impl F {
             }
             fields
         };
-        let holds = |o: &Value, c: &Value| match c["in"][1].as_array() {
-            Some(any) => any.contains(&o[on(c)]),
-            None => o[on(c)] == c["eq"][1],
+        // 0 = false, 1 = unknown, 2 = true (engine/specs/ont/read-sql.md R11).
+        let eval_cond = |o: &Value, c: &Value| -> u8 {
+            let field = on(c);
+            let raw = o.as_object().and_then(|m| m.get(&field));
+            if raw.is_some_and(|v| {
+                v.is_object()
+                    && v.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k != "value")
+            }) {
+                return 1;
+            }
+            let Some(val) = raw else {
+                return if props[field.as_str()]["required"] == true {
+                    1
+                } else {
+                    0
+                };
+            };
+            let ok = match c["in"][1].as_array() {
+                Some(any) => any.contains(val),
+                None => val == &c["eq"][1],
+            };
+            if ok { 2 } else { 0 }
         };
-        let matches = |o: &Value| o["object_type"] == kind && all.iter().all(|c| holds(o, c));
-        let found: Vec<_> = (self.objects.iter())
-            .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}))
-            .collect();
+        let mut found: Vec<_> = vec![];
+        for (k, o) in &self.objects {
+            if o["object_type"] != kind {
+                continue;
+            }
+            let mut verdict = 2u8;
+            for c in all {
+                let v = eval_cond(o, c);
+                if v == 0 {
+                    verdict = 0;
+                    break;
+                }
+                if v == 1 {
+                    verdict = 1;
+                }
+            }
+            if r11 && verdict == 1 {
+                qualified = false;
+            }
+            if verdict == 2 {
+                found.push(json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}));
+            }
+        }
         let from: usize = body["continuation"]
             .as_str()
             .map_or(0, |c| c.parse().unwrap());
@@ -576,6 +663,28 @@ impl F {
         ok(
             json!({"basis": {"qualified": qualified}, "objects": found[from..to], "continuation": next}),
         )
+    }
+    fn read_list(&mut self, body: &Value) -> Answer {
+        if let Some(ans) = &self.read_override {
+            return ans.answer();
+        }
+        assert_eq!(body["domain"], "work");
+        let reads = body["reads"].as_array().unwrap().clone();
+        let answers: Vec<Value> = reads
+            .iter()
+            .map(|item| {
+                let ans = match item["op"].as_str().unwrap() {
+                    "get" => self.get(&item["request"]),
+                    "search" => self.search_with(&item["request"], true),
+                    "log" => self.log(&item["request"]),
+                    other => panic!("ont read item {other}"),
+                }
+                .unwrap();
+                let parsed: Value = serde_json::from_slice(&ans.bytes).unwrap();
+                json!({"exit": if ans.success { 0 } else { 2 }, "answer": parsed})
+            })
+            .collect();
+        reply(true, json!({"status": "ok", "answers": answers}))
     }
 }
 impl F {
@@ -606,6 +715,7 @@ impl System for F {
         });
         self.stores.push(store);
         self.calls.push((args.clone(), input.clone()));
+        self.bounds.push(_ms);
         if self.busy > 0 {
             self.busy -= 1;
             return refused(json!({"code": "store_busy"}));
@@ -617,6 +727,7 @@ impl System for F {
             }
             "get" => self.get(input),
             "search" => self.search(input),
+            "read" => self.read_list(input),
             "log" => self.log(input),
             "render" => self.render(input),
             other => panic!("ont {other}"),
@@ -1798,39 +1909,35 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     f.route_subject("q-waive", oid("intent", "other-one"));
     f.calls.clear();
     let v = show(&mut f);
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0].0, ["read"]);
+    assert_eq!(f.calls[0].1["domain"], "work");
+    let reads = f.calls[0].1["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 5);
     assert_eq!(
-        f.names(),
-        [
-            "get intent",
-            "search criterion",
-            "search request",
-            "search request",
-            "log add_criterion"
-        ]
-    );
-    assert_eq!(
-        f.calls[1].1["where"],
+        reads[1]["request"]["where"],
         json!({"all": [{"eq": ["intent", oid("intent", "widget-report")]}]})
     );
+    assert_eq!(reads[1]["request"]["limit"], 100);
     assert_eq!(
-        f.calls[2].1["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+        reads[2]["request"]["where"],
+        json!({"all": [{"eq": ["intent", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
     );
     assert_eq!(
-        f.calls[2].1["select"],
+        reads[2]["request"]["select"],
         json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(f.calls[2].1["limit"], 1000);
+    assert_eq!(reads[2]["request"]["limit"], 1000);
     assert_eq!(
-        f.calls[3].1["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+        reads[3]["request"]["where"],
+        json!({"all": [{"eq": ["subject", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
     );
     assert_eq!(
-        f.calls[3].1["select"],
+        reads[3]["request"]["select"],
         json!(["subject", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(f.calls[3].1["limit"], 1000);
-    assert_eq!(f.calls[4].1["param_intent_key"], "widget-report");
+    assert_eq!(reads[3]["request"]["limit"], 1000);
+    assert_eq!(reads[4]["request"]["param_intent_key"], "widget-report");
     assert!(f.applies().is_empty());
     let keys = |v: &Value, k: &str| {
         v[k].as_array()
@@ -1857,7 +1964,7 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
             json!("q-free")
         ]
     );
-    // Every page, sorted by time then key.
+    // Every page via the fallback single-call path, sorted by time then key.
     let mut f = led();
     for i in 0..20 {
         let at = if i % 2 == 0 {
@@ -1871,6 +1978,10 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
             "statement": "S", "check": "C", "state": "open", "added_at": at}),
         );
     }
+    f.read_override = Some(ReadOverride::json(
+        false,
+        json!({"status": "refused", "code": "invalid_argument"}),
+    ));
     f.calls.clear();
     let v = show(&mut f);
     assert_eq!(
@@ -1917,14 +2028,18 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
         let found = v["criteria"].as_array().unwrap().iter();
         found.map(|c| c["criterion"].clone()).collect::<Vec<_>>()
     };
-    // The log is read to its end, a page at a time.
+    // The log is read to its end, a page at a time when `ont read` lacks a criterion.
     for page in [200, 1] {
         f.page = page;
         f.calls.clear();
         let v = show(&mut f);
         assert_eq!(keys(&v), [json!("k-zz"), json!("k-aa"), json!("k-mm")]);
         let logs = f.calls.iter().filter(|c| c.0[0] == "log").count();
-        assert_eq!(logs, if page == 1 { 3 } else { 1 });
+        assert_eq!(logs, if page == 1 { 3 } else { 0 });
+        if page == 200 {
+            assert_eq!(f.calls.len(), 1);
+            assert_eq!(f.calls[0].0, ["read"]);
+        }
         assert!(f.applies().is_empty());
     }
     let text = text_of(&show(&mut f));
@@ -2140,39 +2255,31 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
         .map(|r| r["request"].as_str().unwrap())
         .collect();
     assert_eq!(requests, ["q-start", "q-old", "q-free"]);
-    let req_searches: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(req_searches.len(), 2);
+    let reads = f.calls[0].1["reads"].as_array().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0].0, ["read"]);
     assert_eq!(
-        req_searches[0]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+        reads[2]["request"]["where"],
+        json!({"all": [{"eq": ["intent", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
     );
     assert_eq!(
-        req_searches[0]["select"],
+        reads[2]["request"]["select"],
         json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(req_searches[0]["limit"], 1000);
+    assert_eq!(reads[2]["request"]["limit"], 1000);
     assert_eq!(
-        req_searches[1]["where"],
-        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+        reads[3]["request"]["where"],
+        json!({"all": [{"eq": ["subject", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
     );
     assert_eq!(
-        req_searches[1]["select"],
+        reads[3]["request"]["select"],
         json!(["subject", "topic", "kind", "said_at", "words_verified"])
     );
-    assert_eq!(req_searches[1]["limit"], 1000);
-    let log_calls: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "log")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(log_calls.len(), 1, "pushdown must skip unrelated intents");
-    assert_eq!(log_calls[0]["param_intent_key"], "widget-report");
+    assert_eq!(reads[3]["request"]["limit"], 1000);
+    assert_eq!(
+        reads[4]["request"]["param_intent_key"], "widget-report",
+        "pushdown must skip unrelated intents"
+    );
 }
 
 // spec: specs/ap/intent.md#R19
@@ -2328,7 +2435,7 @@ fn r22_only_the_schema_actions_of_the_verb_write() {
     assert!(
         f.calls
             .iter()
-            .all(|c| ["action", "get", "search", "log"].contains(&c.0[0].as_str()))
+            .all(|c| ["action", "get", "search", "read", "log"].contains(&c.0[0].as_str()))
     );
     assert_eq!(f.o("widget-report")["status"], "met");
 }
@@ -3564,4 +3671,460 @@ fn r7_refusal_of_superseded_request_reports_current_key() {
     .expect_err("refused");
     assert_eq!(e.code, "by_not_the_users_word");
     assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+}
+
+fn rich_show_fixture() -> F {
+    let mut f = F::new();
+    f.keys = vec!["k-zz", "k-aa", "k-mm"];
+    f.now = "2026-11-17T12:00:01Z".into();
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"criteria": [
+                {"statement": "First.", "check": "c1"},
+                {"statement": "Second.", "check": "c2"},
+                {"statement": "First use: third.", "check": "c3"}
+            ]}),
+        ),
+    );
+    f.route("q-old", "widget-report");
+    f.route_subject("q-free", oid("intent", "widget-report"));
+    f.route_subject("q-stop", oid("unit", "widget-report"));
+    f.put(
+        "q-aside",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T12:00:10Z",
+            "status": "set_aside", "route": "intent", "intent": oid("intent", "widget-report"),
+            "topic": "t", "words_verified": true}),
+    );
+    f.put(
+        "q-miss",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T12:00:11Z",
+            "status": "set_aside", "route": "intent", "intent": {"kind": "missing"},
+            "topic": "t", "words_verified": true}),
+    );
+    f
+}
+
+fn good_read_answers(f: &mut F) -> Vec<Value> {
+    let req = json!({"domain": "work", "reads": [
+        {"op": "get", "request": {"id": oid("intent", "widget-report")}},
+        {"op": "search", "request": {"object_type": "criterion", "where": {"all": [{"eq": ["intent", oid("intent", "widget-report")]}]}, "limit": 100}},
+        {"op": "search", "request": {"object_type": "request", "where": {"all": [{"eq": ["intent", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]}, "select": ["intent", "topic", "kind", "said_at", "words_verified"], "limit": 1000}},
+        {"op": "search", "request": {"object_type": "request", "where": {"all": [{"eq": ["subject", oid("intent", "widget-report")]}, {"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]}, "select": ["subject", "topic", "kind", "said_at", "words_verified"], "limit": 1000}},
+        {"op": "log", "request": {"action_type": "add_criterion", "outcome": "applied", "parameters": true, "param_intent_key": "widget-report", "limit": 1000}},
+    ]});
+    let ans = f.read_list(&req).unwrap();
+    serde_json::from_slice::<Value>(&ans.bytes).unwrap()["answers"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_read_list_good_matches_old_show_in_one_call() {
+    let mut old_f = rich_show_fixture();
+    old_f.read_override = Some(ReadOverride::json(
+        false,
+        json!({"status": "refused", "code": "invalid_argument"}),
+    ));
+    let old_v = show(&mut old_f);
+    let mut new_f = rich_show_fixture();
+    new_f.calls.clear();
+    new_f.bounds.clear();
+    let new_v = show(&mut new_f);
+    assert_eq!(
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
+    );
+    assert_eq!(new_f.calls.len(), 1);
+    assert_eq!(new_f.calls[0].0, ["read"]);
+    assert_eq!(new_f.bounds, [10_000]);
+    assert_eq!(
+        new_v["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["criterion"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["k-zz", "k-aa", "k-mm"]
+    );
+    assert_eq!(
+        new_v["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["request"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["q-start", "q-old", "q-free"]
+    );
+    // Check that the fake `ont read` sets qualified=true on set_aside + missing, and false on current + missing.
+    let mut mf = rich_show_fixture();
+    mf.put(
+        "q-cur-miss",
+        json!({"object_type": "request", "kind": "order", "said_at": "2026-11-17T12:00:12Z",
+            "status": "current", "route": "intent", "intent": {"kind": "missing"},
+            "topic": "t", "words_verified": true}),
+    );
+    mf.calls.clear();
+    let mv = show(&mut mf);
+    assert_eq!(mv, old_v);
+    assert_eq!(mf.calls[0].0, ["read"]);
+    assert_eq!(
+        &mf.names()[1..],
+        [
+            "get intent",
+            "search criterion",
+            "search request",
+            "search request",
+            "log add_criterion"
+        ]
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_read_list_bad_falls_back_to_old_calls_and_errors() {
+    let old_call_names = [
+        "get intent",
+        "search criterion",
+        "search request",
+        "search request",
+        "log add_criterion",
+    ];
+    let mut base = rich_show_fixture();
+    let good = good_read_answers(&mut base);
+    let mut old_f = rich_show_fixture();
+    old_f.read_override = Some(ReadOverride::json(
+        false,
+        json!({"status": "refused", "code": "invalid_argument"}),
+    ));
+    let old_ok = serde_json::to_vec(&show(&mut old_f)).unwrap();
+
+    let mut cases: Vec<(&str, ReadOverride)> = vec![
+        (
+            "command_unknown",
+            ReadOverride::json(
+                false,
+                json!({"status": "refused", "code": "invalid_argument"}),
+            ),
+        ),
+        (
+            "whole_store_busy",
+            ReadOverride::json(false, json!({"status": "refused", "code": "store_busy"})),
+        ),
+        (
+            "whole_unknown_domain",
+            ReadOverride::json(
+                false,
+                json!({"status": "refused", "code": "unknown_domain"}),
+            ),
+        ),
+        ("timeout", ReadOverride::Timeout),
+        (
+            "unreadable_body",
+            ReadOverride::Reply(true, b"not-json".to_vec()),
+        ),
+        (
+            "one_answer_too_few",
+            ReadOverride::json(true, json!({"status": "ok", "answers": &good[..4]})),
+        ),
+    ];
+    for (name, idx, item) in [
+        (
+            "item_store_busy",
+            1,
+            json!({"exit": 2, "answer": {"status": "refused", "code": "store_busy"}}),
+        ),
+        (
+            "item_read_list_timeout",
+            2,
+            json!({"exit": 2, "answer": {"status": "refused", "code": "read_list_timeout"}}),
+        ),
+        (
+            "item_result_too_large",
+            3,
+            json!({"exit": 2, "answer": {"status": "refused", "code": "result_too_large"}}),
+        ),
+        (
+            "item_internal_exit_1",
+            1,
+            json!({"exit": 1, "answer": {"status": "internal", "code": "boom@x:1"}}),
+        ),
+    ] {
+        let mut a = good.clone();
+        a[idx] = item;
+        cases.push((
+            name,
+            ReadOverride::json(true, json!({"status": "ok", "answers": a})),
+        ));
+    }
+    let mut exit_ok = good.clone();
+    exit_ok[1]["exit"] = json!(1);
+    cases.push((
+        "item_exit_nonzero_with_ok",
+        ReadOverride::json(true, json!({"status": "ok", "answers": exit_ok})),
+    ));
+
+    let mut not_qual = good.clone();
+    not_qual[2]["answer"]["result"]["basis"]["qualified"] = json!(false);
+    cases.push((
+        "item_not_qualified",
+        ReadOverride::json(true, json!({"status": "ok", "answers": not_qual})),
+    ));
+
+    let mut paged = good.clone();
+    paged[1]["answer"]["result"]["continuation"] = json!("1");
+    cases.push((
+        "item_continuation",
+        ReadOverride::json(true, json!({"status": "ok", "answers": paged})),
+    ));
+
+    let mut other_id = good.clone();
+    other_id[0]["answer"]["result"]["objects"][0]["id"] = oid("intent", "other-intent");
+    cases.push((
+        "other_id",
+        ReadOverride::json(true, json!({"status": "ok", "answers": other_id})),
+    ));
+
+    let mut short_log = good.clone();
+    let rows = short_log[4]["answer"]["result"]["rows"]
+        .as_array_mut()
+        .unwrap();
+    rows.truncate(rows.len() - 1);
+    cases.push((
+        "log_lacks_criterion",
+        ReadOverride::json(true, json!({"status": "ok", "answers": short_log})),
+    ));
+
+    for (name, bad_ans) in cases {
+        let mut f = rich_show_fixture();
+        f.read_override = Some(bad_ans.clone());
+        f.calls.clear();
+        let got = serde_json::to_vec(&show(&mut f)).unwrap();
+        assert_eq!(got, old_ok, "{name}: bytes mismatch");
+        assert_eq!(f.calls[0].0, ["read"], "{name}");
+        assert_eq!(&f.names()[1..], old_call_names, "{name}: fallback calls");
+        // Verify refusal parity too on an unqualified criterion store.
+        let mut uf_old = rich_show_fixture();
+        uf_old.unqualified = true;
+        uf_old.read_override = Some(ReadOverride::json(
+            false,
+            json!({"status": "refused", "code": "invalid_argument"}),
+        ));
+        let old_e = refusal(
+            &mut uf_old,
+            &json!({"op": "show", "intent": "widget-report"}),
+        );
+        let mut uf = rich_show_fixture();
+        uf.unqualified = true;
+        uf.read_override = Some(bad_ans);
+        uf.calls.clear();
+        let new_e = refusal(&mut uf, &json!({"op": "show", "intent": "widget-report"}));
+        assert_eq!(
+            (new_e.code, new_e.field, new_e.detail),
+            (old_e.code, old_e.field, old_e.detail),
+            "{name}: refusal mismatch"
+        );
+        assert_eq!(uf.calls[0].0, ["read"], "{name}");
+        assert_eq!(
+            &uf.names()[1..],
+            ["get intent", "search criterion"],
+            "{name}"
+        );
+    }
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_read_list_ignores_refused_log_with_zero_or_one_criterion() {
+    for count in [0, 1] {
+        let mut f = F::new();
+        f.put(
+            "widget-report",
+            json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+        );
+        if count == 1 {
+            f.put(
+                "k-only",
+                json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+                    "statement": "One.", "check": "c1", "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+            );
+        }
+        let mut ans = good_read_answers(&mut f);
+        ans[4] = json!({"exit": 2, "answer": {"status": "refused", "code": "store_busy"}});
+        f.read_override = Some(ReadOverride::json(
+            true,
+            json!({"status": "ok", "answers": ans}),
+        ));
+        f.calls.clear();
+        let v = show(&mut f);
+        assert_eq!(v["criteria"].as_array().unwrap().len(), count);
+        assert_eq!(f.calls.len(), 1, "count={count}: must not fall back");
+        assert_eq!(f.calls[0].0, ["read"]);
+    }
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+#[ignore = "needs the real ont engine (ONT_BIN or PATH)"]
+fn r18_read_list_real_engine_matches_old_way() {
+    use std::process::{Command, Stdio};
+    let ont = std::env::var("ONT_BIN").unwrap_or_else(|_| "ont".to_owned());
+    let schema = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ontology/work.schema.json"
+    );
+    let root = std::env::temp_dir().join(format!("ap-real-intent-show-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = root.join("store");
+    let store_s = store.to_str().unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    let ont_call = |args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut child = Command::new(&ont)
+            .args(["--store", store_s])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let install = ont_call(&["schema", "install", schema], "");
+    assert_eq!(install["status"], "ok");
+    roles_file::put(
+        &store,
+        &serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap(),
+    );
+    let apply = |action: &str, rid: &str, p: Value| {
+        let body = json!({"action_type": action, "request_id": rid, "agent": "lead", "session": "s1", "role": "lead", "parameters": p});
+        ont_call(&["action", "apply", "--client", "ap"], &body.to_string())
+    };
+    let req_body = |rid: &str, topic: &str| {
+        let p = json!({"words": "w", "words_verified": true, "reading": "r", "kind": "order", "topic": topic, "said_at": "2026-11-17T10:00:00Z"});
+        let body = json!({"action_type": "record_request", "request_id": rid, "agent": "lead", "session": "s1", "role": "lead", "parameters": p});
+        ont_call(&["action", "apply", "--client", "ap"], &body.to_string())["result"]["edits"][0]["id"]["native_key"].as_str().unwrap().to_owned()
+    };
+    let rq_orig = req_body("r-orig", "orig");
+    let rq_sub = req_body("r-sub", "sub");
+    let rq_aside = req_body("r-aside", "aside");
+    apply(
+        "draft_intent",
+        "r-d",
+        json!({"intent": oid("intent", "real-i"), "outcome": "O", "first_user": "U", "origin": oid("request", &rq_orig)}),
+    );
+    for (i, st) in ["First.", "Second.", "First use: third."]
+        .iter()
+        .enumerate()
+    {
+        apply(
+            "add_criterion",
+            &format!("r-c{i}"),
+            json!({"intent": oid("intent", "real-i"), "statement": st, "check": "c"}),
+        );
+    }
+    apply(
+        "route_request",
+        "r-rt",
+        json!({"request": oid("request", &rq_sub), "subject": oid("intent", "real-i")}),
+    );
+    apply(
+        "set_request_aside",
+        "r-sa",
+        json!({"request": oid("request", &rq_aside), "reason": "noise"}),
+    );
+    struct Wrap {
+        no_read: bool,
+        calls: Vec<String>,
+        ont: String,
+    }
+    impl System for Wrap {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            let op = args.first().map_or("", String::as_str).to_owned();
+            self.calls.push(op.clone());
+            if self.no_read && op == "read" {
+                return refused(json!({"code": "invalid_argument"}));
+            }
+            ap::host::Host.call(
+                if program == "ont" { &self.ont } else { program },
+                args,
+                input,
+                ms,
+            )
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+    }
+    let q = json!({"op": "show", "intent": "real-i"});
+    let mut old_s = Wrap {
+        no_read: true,
+        calls: vec![],
+        ont: ont.clone(),
+    };
+    let old_v = execute(&mut old_s, Some(store_s), &q).unwrap();
+    let mut new_s = Wrap {
+        no_read: false,
+        calls: vec![],
+        ont: ont.clone(),
+    };
+    let new_v = execute(&mut new_s, Some(store_s), &q).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&new_v).unwrap(),
+        serde_json::to_vec(&old_v).unwrap()
+    );
+    assert_eq!(new_s.calls, ["read"]);
+
+    let st_call = ap::status::Call::Key("real-i".into());
+    let mut old_st = Wrap {
+        no_read: true,
+        calls: vec![],
+        ont: ont.clone(),
+    };
+    let old_st_v = ap::status::execute(&mut old_st, Some(store_s), &st_call).unwrap();
+    let mut new_st = Wrap {
+        no_read: false,
+        calls: vec![],
+        ont: ont.clone(),
+    };
+    let new_st_v = ap::status::execute(&mut new_st, Some(store_s), &st_call).unwrap();
+    assert_eq!(old_st_v["criteria"], new_st_v["criteria"]);
+    assert_eq!(old_st_v["requests"], new_st_v["requests"]);
+    assert_eq!(new_st.calls.iter().filter(|c| *c == "read").count(), 1);
+
+    let rd = json!({"op": "readiness", "intent": "real-i", "for": "close", "agent": "lead", "session": "s1", "reason": "done"});
+    let mut old_rd = Wrap {
+        no_read: true,
+        calls: vec![],
+        ont: ont.clone(),
+    };
+    let old_rd_v = execute(&mut old_rd, Some(store_s), &rd).unwrap();
+    let mut new_rd = Wrap {
+        no_read: false,
+        calls: vec![],
+        ont,
+    };
+    let new_rd_v = execute(&mut new_rd, Some(store_s), &rd).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        serde_json::to_vec(&new_rd_v).unwrap(),
+        serde_json::to_vec(&old_rd_v).unwrap()
+    );
+    assert_eq!(new_rd.calls.iter().filter(|c| *c == "read").count(), 1);
 }

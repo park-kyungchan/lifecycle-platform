@@ -1414,7 +1414,9 @@ finally:
         acfg = self.tmp / "arch-cfg.json"; acfg.write_text(json.dumps({"remote": "r:vps-store-backup-enc", "recipient": str(rcp)}), encoding="utf-8")
         sess_root = self.tmp / "sessions"; sfile = sess_root / "projects" / "p1" / "s1.jsonl"
         sfile.parent.mkdir(parents=True); sfile.write_bytes(b'{"s":"roundtrip"}\n'); os.utime(sfile, (1760000000, 1760000000))
-        src_state = self.tmp / "arch-src-state"
+        src_state = self.tmp / "arch-src-state"; src_state.mkdir(mode=0o700)
+        (src_state / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(src_state / "held-paths.json", 0o600)
         aenv = {**os.environ, "PATH": f"{arch_bin}:{os.environ['PATH']}", "AR_REMOTE": str(arch_remote), "AP_BACKUP_CONFIG": str(acfg), "AP_ARCHIVE_STATE": str(src_state), "AP_ARCHIVE_ROOTS": str(sess_root), "AP_ARCHIVE_NOW": "2026-12-11T14:00:00Z"}
         up = subprocess.run(["python3", "-I", "-B", str(REPO / "scripts" / "ap-archive"), "upload", "session-records"], capture_output=True, text=True, env=aenv)
         self.assertEqual(up.returncode, 0, up.stderr)

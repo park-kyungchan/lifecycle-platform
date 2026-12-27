@@ -4636,9 +4636,10 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
     for l in [
         "Type=oneshot",
         "TimeoutStartSec=1800",
-        "Slice=agents.slice",
+        "Slice=lanes.slice",
         "Nice=10",
-        "CPUQuota=60%",
+        "CPUQuota=50%",
+        "MemoryMax=2600M",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=measure",
@@ -6725,6 +6726,47 @@ fn tiny_tokens_bad_timestamps_canceled_claude_and_running_adhoc_edge_cases() {
     assert_eq!(line["files"]["unreadable_lines"], 2, "{line}");
     let crun = f.run_of("session", "msgbatch_cancel");
     assert_eq!(crun["end_state"], "partial", "{crun}");
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
+fn cost_read_list_intent_id_mismatch_refused() {
+    struct Mismatch(Fake);
+    impl System for Mismatch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            let mut r = self.0.call(program, args, input, ms)?;
+            if args.first().map(String::as_str) == Some("read") {
+                let mut v: Value = serde_json::from_slice(&r.bytes).unwrap();
+                if let Some(answers) = v["answers"].as_array_mut() {
+                    for entry in answers {
+                        if let Some(objs) = entry["answer"]["result"]["objects"].as_array_mut() {
+                            for o in objs {
+                                if o["id"]["object_type"] == "intent" {
+                                    o["id"]["native_key"] = json!("wrong-intent");
+                                }
+                            }
+                        }
+                    }
+                }
+                let bytes = serde_json::to_vec(&v).unwrap();
+                r.bytes = bytes.clone();
+                r.stdout = bytes;
+            }
+            Ok(r)
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+        fn wall(&self) -> SystemTime {
+            self.0.wall()
+        }
+    }
+    let bed = Bed::new();
+    let mut f = Mismatch(cost_fallback_fixture(&bed));
+    let ask = json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"});
+    let e = measure::answer(&mut f, "cost", STORE, &ask).unwrap_err();
+    assert_eq!(e.code, "store_answer_unreadable", "{e:?}");
+    assert_eq!(e.field, "intent", "{e:?}");
 }
 
 // The real engine for a store whose PostgreSQL socket does not exist, asked by `ap status`: it stands here because

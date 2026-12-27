@@ -761,21 +761,42 @@ fn reserve_place(s: &impl System, role: &str) -> Option<PlaceHold> {
 }
 /// Counts live pending places held under `pc-places` as `(total, light)`, removing any orphaned
 /// file whose holder exited or was killed. Unknown or unreadable entries count as heavy.
-fn pending_places(s: &impl System) -> (u64, u64) {
+/// Only an absent directory counts as `(0, 0)`; any other read error returns `None` so no stage
+/// is admitted past a place that may be given.
+fn pending_places(s: &impl System) -> Option<(u64, u64)> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
     use std::io::Read;
-    let Ok(entries) = fs::read_dir(places_dir(s)) else {
-        return (0, 0);
+    let dir = places_dir(s);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((0, 0)),
+        Err(e) => {
+            eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+            return None;
+        }
     };
     let (mut total, mut light) = (0u64, 0u64);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+                return None;
+            }
+        };
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
         let path = entry.path();
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                total = total.saturating_add(1);
+                continue;
+            }
         }
         let fd = match open(
             &path,
@@ -811,7 +832,7 @@ fn pending_places(s: &impl System) -> (u64, u64) {
             }
         }
     }
-    (total, light)
+    Some((total, light))
 }
 /// Takes the exclusive FIFO queue lock `path` within `limit`. Returns `Ok(Some((file, queued)))`
 /// where `queued` is true when this call waited behind another holder, or `Ok(None)` on timeout.
@@ -1044,7 +1065,9 @@ fn decide(
     );
     // Count unshown local places before sending the probe so a stage that takes its lock and
     // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
-    let (pending_total, pending_review) = pending_places(s);
+    let Some((pending_total, pending_review)) = pending_places(s) else {
+        return Place::Here("pc_unreachable");
+    };
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
@@ -1187,6 +1210,48 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     }
     Ok(bytes)
 }
+/// Why `pc::stage` could not build the payload for a PC launch (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageErr {
+    Nonce,
+    Dir,
+    OriginNotGithub,
+    NotAWorktree,
+    Worktree,
+    PayloadStage,
+    PayloadBundle,
+    PayloadGit,
+    PayloadTar,
+    Payload,
+    ExtraDir,
+    ReadOnlyCopy,
+    ExtraTar,
+    Frame,
+    Prompt,
+    InputClone,
+}
+impl StageErr {
+    #[cfg(test)]
+    pub(super) const ALL: &'static [Self] = &[
+        Self::Nonce,
+        Self::Dir,
+        Self::OriginNotGithub,
+        Self::NotAWorktree,
+        Self::Worktree,
+        Self::PayloadStage,
+        Self::PayloadBundle,
+        Self::PayloadGit,
+        Self::PayloadTar,
+        Self::Payload,
+        Self::ExtraDir,
+        Self::ReadOnlyCopy,
+        Self::ExtraTar,
+        Self::Frame,
+        Self::Prompt,
+        Self::InputClone,
+    ];
+}
+
 /// The launch on the PC (R59): the payload, a fresh nonce, and the words after `systemd-run … --` up
 /// to the CLI's. `cli` are the CLI's words as R11 and R12 build them, `resume` whether it resumes.
 pub(super) fn stage(
@@ -1196,27 +1261,38 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, &'static str> {
+) -> Result<Staged, StageErr> {
     let ctx = Ctx::own();
     let temp = ctx.temp_dir();
     check::sweep_left_stages(&ctx, &temp);
-    let nonce = new_session_id(s).map_err(|_| "nonce")?;
+    let nonce = new_session_id(s).map_err(|_| StageErr::Nonce)?;
     let limits = &q.limits;
     let dir = temp.join(format!("ap-stage.{nonce}"));
-    let guard = check::create_locked_stage(dir.clone()).map_err(|_| "stage")?;
-    let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
-    let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| StageErr::Dir)?;
+    let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
+        "origin_not_github" => StageErr::OriginNotGithub,
+        "not_a_worktree" => StageErr::NotAWorktree,
+        _ => StageErr::Worktree,
+    })?;
+    let first =
+        check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
+            "stage" => StageErr::PayloadStage,
+            "bundle" => StageErr::PayloadBundle,
+            "git" => StageErr::PayloadGit,
+            "tar" => StageErr::PayloadTar,
+            _ => StageErr::Payload,
+        })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
     let x = dir.join("x");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&x)
-        .map_err(|_| "stage")?;
+        .map_err(|_| StageErr::ExtraDir)?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
     let mut members = vec!["egress.py", "patch.sh", "build-limits"];
-    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| "stage")?;
-    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| "stage")?;
+    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| StageErr::ExtraDir)?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| StageErr::ExtraDir)?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -1224,8 +1300,9 @@ pub(super) fn stage(
             p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
         ),
     )
-    .map_err(|_| "stage")?;
+    .map_err(|_| StageErr::ExtraDir)?;
     let main = git(&[
+        "--no-optional-locks",
         "rev-parse",
         "-q",
         "--verify",
@@ -1234,16 +1311,25 @@ pub(super) fn stage(
     .and_then(check::line)
     .filter(|m| check::is_hex(m));
     if let Some(main) = &main {
-        fs::write(x.join("main"), main).map_err(|_| "stage")?;
+        fs::write(x.join("main"), main).map_err(|_| StageErr::ExtraDir)?;
         members.push("main");
         let known = p
             .head
             .as_deref()
-            .filter(|h| git(&["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some())
+            .filter(|h| {
+                git(&[
+                    "--no-optional-locks",
+                    "cat-file",
+                    "-e",
+                    &format!("{h}^{{commit}}"),
+                ])
+                .is_some()
+            })
             .map(|h| format!("^{h}"));
         let file = x.join("main.bundle");
-        let file_text = file.to_str().ok_or("stage")?;
+        let file_text = file.to_str().ok_or(StageErr::ExtraDir)?;
         let mut words = vec![
+            "--no-optional-locks",
             "bundle",
             "create",
             "-q",
@@ -1258,33 +1344,33 @@ pub(super) fn stage(
         }
     }
     if !limits.read_only.is_empty() {
-        fs::create_dir(x.join("ro")).map_err(|_| "stage")?;
+        fs::create_dir(x.join("ro")).map_err(|_| StageErr::ExtraDir)?;
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
-            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| "read_only")?;
+            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| StageErr::ReadOnlyCopy)?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
-        fs::write(x.join("ro-paths"), names).map_err(|_| "stage")?;
+        fs::write(x.join("ro-paths"), names).map_err(|_| StageErr::ExtraDir)?;
         members.extend(["ro", "ro-paths"]);
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err("tar");
+        return Err(StageErr::ExtraTar);
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
-    let mut out = File::create(&frame).map_err(|_| "stage")?;
+    let mut out = File::create(&frame).map_err(|_| StageErr::Frame)?;
     for (name, file) in [("tar", &first), ("extra", &second)] {
-        let mut part = File::open(file).map_err(|_| "stage")?;
-        let size = part.metadata().map_err(|_| "stage")?.len();
-        writeln!(out, "{name} {size}").map_err(|_| "stage")?;
-        std::io::copy(&mut part, &mut out).map_err(|_| "stage")?;
+        let mut part = File::open(file).map_err(|_| StageErr::Frame)?;
+        let size = part.metadata().map_err(|_| StageErr::Frame)?.len();
+        writeln!(out, "{name} {size}").map_err(|_| StageErr::Frame)?;
+        std::io::copy(&mut part, &mut out).map_err(|_| StageErr::Frame)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| "stage")?)
-        .map_err(|_| "stage")?;
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| StageErr::Prompt)?)
+        .map_err(|_| StageErr::Frame)?;
     drop(out);
-    let input = File::open(&frame).map_err(|_| "stage")?;
+    let input = File::open(&frame).map_err(|_| StageErr::Frame)?;
     // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
     // drops the payload bytes once the last descriptor closes.
     for path in [&first, &second, &frame, &dir.join("names")] {
@@ -1630,11 +1716,24 @@ pub(super) fn empty_files(bytes: &[u8]) -> (usize, Vec<String>) {
 }
 /// The file that says that an author's launch on the PC may still owe its patch (R88 (d)), locked
 /// while the `ap run` that made the launch lives.
-pub(super) struct Owed(PathBuf, #[allow(dead_code, reason = "holds the lock")] File);
+pub(super) struct Owed(PathBuf, File);
 impl Owed {
-    /// The PC answered, or nothing was launched: nothing is owed.
+    /// The PC answered, or nothing was launched: nothing is owed. Remove the file before
+    /// unlocking so another caller cannot acquire the lock on a settled debt file; unlock
+    /// explicitly so a child forked by another thread cannot keep the flock alive.
     pub(super) fn settle(self) {
-        let _ = fs::remove_file(&self.0);
+        self.settle_with(
+            |p| {
+                let _ = fs::remove_file(p);
+            },
+            |f| {
+                let _ = f.unlock();
+            },
+        );
+    }
+    fn settle_with(self, remove: impl FnOnce(&Path), unlock: impl FnOnce(&File)) {
+        remove(&self.0);
+        unlock(&self.1);
     }
 }
 /// Where a patch of the launch `nonce` goes when the directory of its `out` cannot take it (R88 (g)):
@@ -1795,6 +1894,15 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
     collect_for(s, &stages, &target_key)
 }
 pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str) -> Collected {
+    collect_for_with(s, stages, target_key, Owed::settle)
+}
+fn collect_for_with(
+    s: &mut impl System,
+    stages: &Stages,
+    target_key: &str,
+    settle: impl FnOnce(Owed),
+) -> Collected {
+    let mut settle = Some(settle);
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -1893,8 +2001,10 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 if disp.settle {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
-                        let _ = f.unlock();
-                        Owed(path, f).settle();
+                        match settle.take() {
+                            Some(settle) => settle(Owed(path, f)),
+                            None => Owed(path, f).settle(),
+                        }
                     }
                 } else {
                     owed_for_key |= key == target_key;
@@ -2543,11 +2653,17 @@ pub(super) fn apply<I: System>(
     if git(s, &words(true)).is_none() {
         return Err(REFUSED);
     }
-    if git(s, &words(false)).is_none() {
+    let git_rw = |s: &mut I, words: &[&str]| {
+        super::git_rw(s, &clean, &q.cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+    };
+    if git_rw(s, &words(false)).is_none() {
         // Back to `HEAD` and the clean state read above: a file the patch made is untracked, a
         // file it changed or removed is tracked.
-        let _ = git(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
-        let _ = git(s, &["clean", "-q", "-f", "-d"]);
+        let _ = git_rw(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
+        let _ = git_rw(s, &["clean", "-q", "-f", "-d"]);
         return Err(REFUSED);
     }
     Ok(member)
@@ -2756,5 +2872,118 @@ mod tests {
         assert!(!d_long.chars().any(char::is_control));
         assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
         assert!(d_long.starts_with("patch held at ..."));
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_collect_settles_file_before_unlock() {
+        struct GoneStub(String);
+        impl System for GoneStub {
+            fn call(
+                &mut self,
+                program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "systemctl");
+                assert_eq!(args.first().map(String::as_str), Some("is-active"));
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"inactive\n".to_vec(),
+                    stdout: b"inactive\n".to_vec(),
+                })
+            }
+            fn call_limit(
+                &mut self,
+                _program: &str,
+                _args: &[String],
+                _input: &Value,
+                _ms: u64,
+                _out_limit: u64,
+            ) -> crate::host::Answer {
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"none\n".to_vec(),
+                    stdout: b"none\n".to_vec(),
+                })
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                _cwd: &str,
+                _files: [File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                unreachable!()
+            }
+            fn units(&self) -> bool {
+                true
+            }
+            fn policy_file(&self) -> Option<PathBuf> {
+                None
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                vec![("AP_EGRESS_LOG".into(), self.0.clone())]
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ap-owed-order-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        let patches = dir.join("pc-patches");
+        fs::create_dir_all(&patches).unwrap();
+        let debt = patches.join("n1.json");
+        let stages = Stages {
+            ssh: "u@h".into(),
+            work: "/w".into(),
+        };
+        let key = "0123456789abcdef";
+        let out = dir.join("out.md");
+        let text = json!({
+            "out": out,
+            "unit": "u1.scope",
+            "nonce": "n1",
+            "key": key,
+            "ssh": stages.ssh,
+            "work": stages.work,
+        });
+        fs::write(&debt, text.to_string()).unwrap();
+        let probe = File::open(&debt).unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut stub = GoneStub(dir.join("egress.jsonl").display().to_string());
+        let collected = collect_for_with(&mut stub, &stages, key, |owed| {
+            let err = probe
+                .try_lock()
+                .expect_err("collect_for must still hold lock when calling Owed::settle");
+            assert!(matches!(err, std::fs::TryLockError::WouldBlock), "{err:?}");
+            owed.settle_with(
+                |p| {
+                    let err = probe
+                        .try_lock()
+                        .expect_err("lock must stay held until debt file is removed");
+                    assert!(matches!(err, std::fs::TryLockError::WouldBlock), "{err:?}");
+                    order.borrow_mut().push("remove");
+                    fs::remove_file(p).unwrap();
+                },
+                |f| {
+                    assert!(
+                        !debt.exists(),
+                        "debt file must be removed before lock is released"
+                    );
+                    order.borrow_mut().push("unlock");
+                    f.unlock().unwrap();
+                },
+            );
+        });
+        assert!(!collected.owed);
+        assert_eq!(*order.borrow(), vec!["remove", "unlock"]);
+        assert!(!debt.exists());
+        probe
+            .try_lock()
+            .expect("lock must be released after settle");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

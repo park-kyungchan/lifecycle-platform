@@ -1634,6 +1634,95 @@ fn r10_at_the_timeout_the_status_is_124_and_no_process_is_left() {
 }
 
 // spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_in_its_own_process_group() {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let token = "ap-check-timeout-nested-pg-e5";
+    let _cleanup = Cleanup(token.to_owned());
+    let started = w.p("nested-started");
+    let started_s = started.to_str().unwrap();
+    let script = w.p("nested-step.sh");
+    write(
+        &script,
+        "#!/usr/bin/env bash\ntimeout --kill-after=20s 30 sh -c 'touch \"$1\"; sleep 60' \"$1\" \"$2\"\n",
+        0o755,
+    );
+    let t = Instant::now();
+    let out = w.ap(&[
+        &d,
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "bash",
+        script.to_str().unwrap(),
+        token,
+        started_s,
+    ]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    assert!(started.exists(), "nested timeout child did not start");
+    assert!(
+        !running(token),
+        "a process in timeout's own process group survived the deadline"
+    );
+}
+
+// spec: specs/ap/check.md#R14
+#[test]
+fn r14_bad_interpreter_is_not_started() {
+    for (name, shebang) in [("missing", "#!/no/such\n"), ("passwd", "#!/etc/passwd\n")] {
+        let w = World::new();
+        w.no_policy();
+        let d = w.dir();
+        let script = w.repo.join(format!("bad-{name}"));
+        write(&script, shebang, 0o755);
+        let closing = serde_json::json!({"here": "no_pc_in_policy", "call": "d".repeat(32)});
+        let (door, lines_seen) = fake_door(&w, &format!("door-{name}"), &closing);
+        let out = door_client(&w, &door, &[&d, "--", &format!("./bad-{name}")]);
+        assert_eq!(out.status.code(), Some(127), "{name}: {out:?}");
+        assert!(
+            lines(&out.stderr)
+                .iter()
+                .any(|l| l == "check: the command could not be started"),
+            "{name}: {out:?}"
+        );
+        let sent = lines_seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{name}: {sent:?}");
+        assert_eq!(sent[1]["verb"], "checked", "{name}: {sent:?}");
+        assert!(sent[1]["exit"].is_null(), "{name}: {sent:?}");
+    }
+}
+
+// spec: specs/ap/check.md#R5
+#[test]
+fn r5_relative_path_entry_is_found_below_tree() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    write(
+        &w.repo.join("sub/rel-tool"),
+        "#!/bin/sh\necho from-rel-path\n",
+        0o755,
+    );
+    let path = format!("sub:{}", std::env::var("PATH").unwrap_or_default());
+    let mut c = w.command(&[&d, "--here", "--", "rel-tool"]);
+    let out = c.current_dir(&w.root).env("PATH", path).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from-rel-path");
+}
+
+// spec: specs/ap/check.md#R10
 // spec: specs/ap/check.md#R11
 #[test]
 fn r11_a_command_that_cannot_start_on_the_pc_ends_at_once_with_its_own_status() {
