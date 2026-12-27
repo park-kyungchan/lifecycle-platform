@@ -1158,15 +1158,18 @@ fn front_door(
     brief.extend(front_lines(&rows, now, own, extra, installed));
     Ok(json!({"brief": brief}))
 }
-/// One fixed line of `sql_builder_outcomes` over the last 14 days (R63), bounded to `FRONT_WIDE`
-/// bytes by naming fewer than 4 rows when needed, or a `left out` entry on a refusal other than
-/// `unknown_function` or when no row fits (`too_long`). `unknown_function` is silent.
+/// Reviews that started before this moment, when the lineage of author runs was installed, seldom name their author run.
+const BUILDERS_NAMED_SINCE: &str = "2026-12-27T01:23:00Z";
+/// One fixed line of `sql_builder_outcomes` since the later of 14 days ago and
+/// `BUILDERS_NAMED_SINCE` (R63), bounded to `FRONT_WIDE` bytes by naming fewer than 4 rows when
+/// needed, or a `left out` entry on a refusal other than `unknown_function` or when no row fits
+/// (`too_long`). `unknown_function` is silent.
 fn builders_line(
     s: &mut impl System,
     store: Option<&str>,
     now: u64,
 ) -> (Option<String>, Option<String>) {
-    let since = utc(now.saturating_sub(14 * DAY));
+    let since = utc(now.saturating_sub(14 * DAY)).max(BUILDERS_NAMED_SINCE.to_owned());
     let answer = match store::function_with_default_role(
         s,
         store,
@@ -1200,7 +1203,10 @@ fn builders_line(
     if items.is_empty() {
         return (None, None);
     }
-    let prefix = "builders, first looks in 14 days sent to repair (not corrected for size): ";
+    let day = &since[5..10];
+    let prefix = format!(
+        "builders, first looks since {day} that name one, sent to repair (not corrected for size): "
+    );
     let mut shown = items.len();
     while shown > 0 {
         let line = format!("{prefix}{}", items[..shown].join(", "));
