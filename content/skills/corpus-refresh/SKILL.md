@@ -59,11 +59,15 @@ python3 -I -B tools/rebase.py
 
 ## 3. Talks (Palantir) — manual
 - `python3 -I -B tools/refresh_all.py --cache "$CACHE" --source palantir-talks --dry-run` lists new individual session videos by playlist (no livestreams).
-- Captions first on the local PC (`yt-dlp`, `--sub-langs en-orig`). When captions are unusable, follow `references/talks-asr.md` and `references/talk-style.txt`, then validate with `python3 -I -B tools/talk_validate.py <refined.md> <raw.txt>` (`>= 90%` word retention, `## Corrections log`). Record unobtainable audio as left; never guess.
+- **By length** (same rule as Section 4): videos `<= 60 min` take the multimodal path under the spending rule below; videos `> 60 min` take free captions on the local PC (`yt-dlp`, `--sub-langs en-orig`). Local ASR is retired (Helium gate passed `2026-12-27`).
+- Format refined talk files following `references/talk-style.txt` and validate with `python3 -I -B tools/talk_validate.py <refined.md> <raw.txt>` (`>= 90%` word retention, `## Corrections log`). If neither multimodal nor captions work, record the video as left; never guess.
 
 ## 4. YouTube channels
 Scope and allowlist live in `youtube/channels.yaml` (no livestreams).
-- **Multimodal path (paid Vertex AI — requires explicit owner approval for the run)**: run `/usr/local/bin/ap-yt-transcribe --url "https://www.youtube.com/watch?v=<ID>" --out <file>` (see `ap-yt-transcribe --help` for flags). For videos longer than ~30 min, use the `youtube` skill's chunked driver. Learner-only transcripts stay outside the corpus.
+- **Rule by video length** (approved `2026-12-27`):
+  - **`<= 60 min`**: multimodal (audio + slides) under the single programmatic spending rule: (1) model admitted in `/etc/agent-platform/policy.json`, (2) reserved and settled in `/var/lib/agent-platform/api/vertex-ledger.jsonl`, (3) 90% credit gate open, and (4) `>= 30,000 KRW` remaining before 90% after reservation. Until the unified ledger-metered `ap-yt-transcribe` PR is installed, do **not** run bulk calls with the unmanaged `/usr/local/bin/ap-yt-transcribe`.
+  - **`> 60 min`**: free captions only (no paid multimodal run unless the owner names the video).
+  - For videos longer than ~30 min with an approved multimodal override, use the `youtube` skill's chunked driver. Learner-only transcripts stay outside the corpus.
 - **Raw WebVTT caption path (local PC; YouTube bot-checks the VPS)**:
   1. Locate the PC peer via `tailscale status` and use an SSH user/key supplied by the user (or `hosts` in `/etc/agent-platform/policy.json`, keeping SSH host-key checking and the Tailscale boundary). Never use cookies.
   2. Copy `/root/.agents/skills/corpus-refresh/scripts/ytsubs-channels.sh` to the PC and run:
@@ -99,5 +103,5 @@ Scope and allowlist live in `youtube/channels.yaml` (no livestreams).
 | `anthropic.com`, `claude.com`, `claude.dev` | `claude.com` lacks `<lastmod>` | delta-first default; `--recheck` for full crawl |
 | YouTube from VPS | bot check even with cookies | local PC residential IP, no cookies (or approved Vertex) |
 | YouTube translated `en` track | HTTP 429 after a few hundred calls | `en-orig` first, uploader `en` second pass |
-| YouTube audio unavailable | format not available for all clients | record as left; do not guess |
-| Gemini free tier | tight daily cap | local ASR fallback (`references/talks-asr.md`) |
+| YouTube audio / captions unavailable | format or captions unavailable | record as left; do not guess |
+| Local ASR (`faster-whisper`) | retired after Helium multimodal gate passed | `<= 60 min`: multimodal under spending rule; `> 60 min`: free captions |
