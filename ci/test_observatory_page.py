@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -28,6 +29,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "ap-observatory-page"
+SPEC_FILE = REPO_ROOT / "specs" / "ap" / "observatory-page.md"
 SERVICE_FILE = REPO_ROOT / "deploy" / "ap-observatory-page.service"
 RECORD_SERVICE_FILE = REPO_ROOT / "deploy" / "ap-observatory-record.service"
 
@@ -1950,6 +1952,8 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             else:
                 os.environ["AP_OBSERVATORY_ROOT"] = old_root
         self.assertEqual(stat.S_IMODE(os.lstat(foreign_dir).st_mode), 0o700)
+
+    # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_refusals_never_repeat_found_text(self) -> None:
         # Construct synthetic secrets and numbers dynamically so static scanners do not flag test literals.
         fake_gh = "ghp_" + ("Ab12" * 9)
@@ -2107,6 +2111,24 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_won_exception_words_match_spec(self) -> None:
+        mod = _load_page_module()
+        self.assertFalse(hasattr(mod, "_WON_FOLLOW_CHARS"))
+        self.assertFalse(hasattr(mod, "_DOLLAR_FOLLOW_CHARS"))
+        spec_text = SPEC_FILE.read_text(encoding="utf-8")
+        r13_lines = [ln for ln in spec_text.splitlines() if ln.startswith("- R13:")]
+        self.assertEqual(len(r13_lines), 1)
+        m = re.search(r"begins one of the words (.*?) \(original", r13_lines[0])
+        self.assertIsNotNone(m)
+        assert m is not None
+        spec_words = re.findall(r"`([^`]+)`", m.group(1))
+        self.assertTrue(spec_words)
+        self.assertEqual(list(mod._WON_NOT_MONEY_WORDS), spec_words)
+        for word in spec_words:
+            with self.subTest(word=word):
+                self.assertFalse(mod.has_money(f"5\ub9cc {word}"))
+
+    # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_plus82_money_variants_and_nfc(self) -> None:
         mod = _load_page_module()
         old_root = os.environ.get("AP_OBSERVATORY_ROOT")
@@ -2115,6 +2137,9 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             nfd_pupil = unicodedata.normalize("NFD", "\uac00\uc0c1\ud559\uc0dd")
             nfd_manwon = unicodedata.normalize("NFD", "\ub9cc\uc6d0")
             nfd_man_won = unicodedata.normalize("NFD", "\ub9cc \uc6d0")
+            encoded_pupil = urllib.parse.quote("\uac00\uc0c1\ud559\uc0dd")
+            encoded_nfd_pupil = urllib.parse.quote(nfd_pupil)
+            encoded_fw_won = urllib.parse.quote("\uff15\uff10\uff10\uff10\uc6d0")
             plus82_a = "+82 10-" + "0000-0000"
             plus82_b = "+82-10-" + "0000-0000"
             plus82_c = "+8210" + "00000000"
@@ -2128,6 +2153,27 @@ class ObservatoryWordsCliTest(unittest.TestCase):
 
             refusals = (
                 ("nfd_pupil", "what", f"Ask {nfd_pupil} now.", "pupil_term", nfd_pupil),
+                (
+                    "link_encoded_pupil",
+                    "link",
+                    f"https://example.invalid/doc/{encoded_pupil}",
+                    "pupil_term",
+                    encoded_pupil,
+                ),
+                (
+                    "link_encoded_nfd_pupil",
+                    "link",
+                    f"https://example.invalid/doc/{encoded_nfd_pupil}",
+                    "pupil_term",
+                    encoded_nfd_pupil,
+                ),
+                (
+                    "link_encoded_fullwidth_won",
+                    "link",
+                    f"https://example.invalid/item/{encoded_fw_won}",
+                    "money",
+                    encoded_fw_won,
+                ),
                 ("plus82_space", "what", f"Call {plus82_a}.", "person_number", plus82_a),
                 ("plus82_dash", "what", f"Call {plus82_b}.", "person_number", plus82_b),
                 ("plus82_compact", "what", f"Call {plus82_c}.", "person_number", plus82_c),
@@ -2159,10 +2205,27 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 ("usd_lower_before_num", "what", "cost usd 1,200.50", "money", "usd 1,200.50"),
                 ("nfd_manwon", "what", f"cost {nfd_manwon}", "money", nfd_manwon),
                 ("nfd_man_won", "what", f"cost {nfd_man_won}", "money", nfd_man_won),
+                ("nfkc_fullwidth_digits_won", "what", "\uff15\uff10\uff10\uff10\uc6d0", "money", "\uff15\uff10\uff10\uff10\uc6d0"),
+                ("nfkc_fullwidth_digits_dollar", "what", "\uff15\uff10 \ub2ec\ub7ec", "money", "\uff15\uff10 \ub2ec\ub7ec"),
                 ("money_oman_won", "what", "\uc624\ub9cc \uc6d0", "money", "\uc624\ub9cc \uc6d0"),
                 ("money_samsipman_won", "what", "\uc0bc\uc2ed\ub9cc \uc6d0", "money", "\uc0bc\uc2ed\ub9cc \uc6d0"),
                 ("money_man_won_exact", "what", "\ub9cc \uc6d0", "money", "\ub9cc \uc6d0"),
                 ("money_manwon_exact", "what", "\ub9cc\uc6d0", "money", "\ub9cc\uc6d0"),
+                ("money_man_dollar", "what", "\ub9cc \ub2ec\ub7ec", "money", "\ub9cc \ub2ec\ub7ec"),
+                ("money_baekman_dollar", "what", "\ubc31\ub9cc \ub2ec\ub7ec", "money", "\ubc31\ub9cc \ub2ec\ub7ec"),
+                ("money_baekmanyeo_dollar", "what", "\ubc31\ub9cc\uc5ec \ub2ec\ub7ec", "money", "\ubc31\ub9cc\uc5ec \ub2ec\ub7ec"),
+                ("money_30manyeo_won", "what", "30\ub9cc\uc5ec \uc6d0", "money", "30\ub9cc\uc5ec \uc6d0"),
+                ("money_30manyeowon", "what", "30\ub9cc\uc5ec\uc6d0", "money", "30\ub9cc\uc5ec\uc6d0"),
+                ("money_30man_yeo_won", "what", "30\ub9cc \uc5ec \uc6d0", "money", "30\ub9cc \uc5ec \uc6d0"),
+                ("money_manyeowon", "what", "\ub9cc\uc5ec\uc6d0", "money", "\ub9cc\uc5ec\uc6d0"),
+                ("money_100yeo_dollar", "what", "100\uc5ec \ub2ec\ub7ec", "money", "100\uc5ec \ub2ec\ub7ec"),
+                ("money_100yeodollar", "what", "100\uc5ec\ub2ec\ub7ec", "money", "100\uc5ec\ub2ec\ub7ec"),
+                ("money_100yeo_won_en", "what", "100\uc5ec won", "money", "100\uc5ec won"),
+                ("money_100yeo_usd", "what", "100\uc5ec USD", "money", "100\uc5ec USD"),
+                ("money_30man_won_boda", "what", "30\ub9cc \uc6d0\ubcf4\ub2e4 \ube44\uc309\ub2c8\ub2e4", "money", "30\ub9cc \uc6d0\ubcf4\ub2e4"),
+                ("money_50_dollar_boda", "what", "50 \ub2ec\ub7ec\ubcf4\ub2e4 \uc309\ub2c8\ub2e4", "money", "50 \ub2ec\ub7ec\ubcf4\ub2e4"),
+                ("money_50_dollar_na_60", "what", "50 \ub2ec\ub7ec\ub098 60 \ub2ec\ub7ec\ub098", "money", "50 \ub2ec\ub7ec\ub098"),
+                ("money_5000_wonman", "what", "5000 \uc6d0\ub9cc \ub0a8\uc558\uc2b5\ub2c8\ub2e4.", "money", "5000 \uc6d0\ub9cc"),
                 ("money_i_man_won_eul", "what", "\uc774 \ub9cc \uc6d0\uc744", "money", "\uc774 \ub9cc \uc6d0\uc744"),
                 ("money_5000_won_imnida", "what", "5,000 \uc6d0\uc785\ub2c8\ub2e4", "money", "5,000 \uc6d0\uc785\ub2c8\ub2e4"),
                 ("money_5000won_tight", "what", "5000\uc6d0", "money", "5000\uc6d0"),
@@ -2191,13 +2254,57 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                     self.assertEqual(err, (exp_code, field))
                     self.assertNotIn(needle, json.dumps(err))
 
-            # Every allowed particle after a space for won and dollar must refuse.
-            for ch in "\uc744\uc740\uc774\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\uc73c\uc785\uae4c\ubd80\uacfc":
-                with self.subTest(won_particle=ch):
-                    self.assertTrue(mod.has_money(f"100 \uc6d0{ch}"))
-            for ch in "\ub97c\ub294\uac00\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\ub85c\uc785\uae4c\ubd80\uc640":
-                with self.subTest(dollar_particle=ch):
-                    self.assertTrue(mod.has_money(f"100 \ub2ec\ub7ec{ch}"))
+            # Whole written-out sentences for each won particle behind "5만 원"
+            # and the fitting ones behind "50 달러".
+            written_particle_sentences = (
+                "5\ub9cc \uc6d0\ubcf4\ub2e4 \ube44\uc309\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ub9c8\ub2e4 \ud655\uc778\ud569\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ubc16\uc5d0 \uc5c6\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ucc98\ub7fc \ubcf4\uc785\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ud558\uace0 \uac19\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ub098 6\ub9cc \uc6d0\ub098 \uac19\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc744 \ub0c8\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc740 \uc801\ub2f9\ud569\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc774 \ud544\uc694\ud569\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc758 \ucc28\uc774\uc785\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc5d0 \ub9de\ucdc4\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ub3c4 \ud07d\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ub9cc \ub0a8\uacbc\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc815\ub3c4\uac00 \ud544\uc694\ud569\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc529 \ub098\ub215\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc9dc\ub9ac\uc785\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc73c\ub85c \uc815\ud588\uc2b5\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc785\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uc774\ub2e4.",
+                "5\ub9cc \uc6d0\uae4c\uc9c0 \ub429\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\ubd80\ud130 \uc2dc\uc791\ud569\ub2c8\ub2e4.",
+                "5\ub9cc \uc6d0\uacfc \uac19\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ubcf4\ub2e4 \uc309\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub9c8\ub2e4 \ud655\uc778\ud569\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ubc16\uc5d0 \uc5c6\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ucc98\ub7fc \ubcf4\uc785\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ud558\uace0 \uac19\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub098 60 \ub2ec\ub7ec\ub098 \uac19\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub97c \ub0c8\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub294 \uc801\ub2f9\ud569\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uac00 \ud544\uc694\ud569\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc758 \ucc28\uc774\uc785\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc5d0 \ub9de\ucdc4\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub3c4 \ud07d\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub9cc \ub0a8\uacbc\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc815\ub3c4\uac00 \ud544\uc694\ud569\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc529 \ub098\ub215\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc9dc\ub9ac\uc785\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ub85c \uc815\ud588\uc2b5\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc785\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc774\ub2e4.",
+                "50 \ub2ec\ub7ec\uae4c\uc9c0 \ub429\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\ubd80\ud130 \uc2dc\uc791\ud569\ub2c8\ub2e4.",
+                "50 \ub2ec\ub7ec\uc640 \uac19\uc2b5\ub2c8\ub2e4.",
+            )
+            for sentence in written_particle_sentences:
+                with self.subTest(sentence=sentence):
+                    self.assertEqual(mod.scan_word_texts([("what", sentence)]), ("money", "what"))
 
             # Allowed non-money words, ordinary Korean sentences, contractions, and shell variables
             for safe in (
@@ -2227,14 +2334,16 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 "\ud558\uc9c0\ub9cc \uc6d0",
                 "\ucc38\uc870 \uc6d0",
                 "\ud30c\uc77c\ub9cc \uc6d0",
-                "\ub9cc \ub2ec\ub7ec",
             ):
                 with self.subTest(safe=safe):
                     self.assertIsNone(mod.scan_word_texts([("what", safe)]))
 
-            # Repeated unit/dollar spans without digits must stay linear time.
+            # Malformed percent escapes in a link must not raise during unquote(..., errors="replace").
+            self.assertIsNone(mod.scan_word_texts([("link", "https://example.invalid/%ff%fe/ok")]))
+
+            # Repeated non-matching spans without digits must stay linear time.
             t0 = time.monotonic()
-            self.assertFalse(mod.has_money("\ub9cc \ub2ec\ub7ec " * 200))
+            self.assertFalse(mod.has_money("\ud30c\uc77c\ub9cc \ub2ec\ub7ec " * 200))
             self.assertFalse(mod.has_money("1 " * 600))
             self.assertLess(time.monotonic() - t0, 1.0)
         finally:
@@ -2243,25 +2352,32 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             else:
                 os.environ["AP_OBSERVATORY_ROOT"] = old_root
 
-        # CLI check for one NFD pupil hit, +82 hits (including bracketed), USD, and spaced unit (writes nothing)
+        # CLI check for NFD/NFKC/unquote hits, +82 hits (including bracketed), USD, and spaced unit (writes nothing)
         nfd_pupil_cli = unicodedata.normalize("NFD", "\uac00\uc0c1\ud559\uc0dd")
+        encoded_pupil_cli = urllib.parse.quote("\uac00\uc0c1\ud559\uc0dd")
         plus82_cli = "+82 10-" + "0000-0000"
         plus82_bracket_cli = "(+82) 10-" + "0000-0000"
-        for text, exp_code in (
-            (f"Ask {nfd_pupil_cli}.", "pupil_term"),
-            (f"Call {plus82_cli}.", "person_number"),
-            (f"Call {plus82_bracket_cli}.", "person_number"),
-            ("cost USD 50", "money"),
-            ("cost 50 USD", "money"),
-            ("cost \ub9cc \uc6d0", "money"),
+        for field, text, exp_code in (
+            ("what", f"Ask {nfd_pupil_cli}.", "pupil_term"),
+            ("link", f"https://example.invalid/doc/{encoded_pupil_cli}", "pupil_term"),
+            ("what", f"Call {plus82_cli}.", "person_number"),
+            ("what", f"Call {plus82_bracket_cli}.", "person_number"),
+            ("what", "cost USD 50", "money"),
+            ("what", "cost 50 USD", "money"),
+            ("what", "cost \ub9cc \uc6d0", "money"),
+            ("what", "cost \uff15\uff10\uff10\uff10\uc6d0", "money"),
+            ("what", "30\ub9cc \uc6d0\ubcf4\ub2e4 \ube44\uc309\ub2c8\ub2e4", "money"),
+            ("what", "50 \ub2ec\ub7ec\ubcf4\ub2e4 \uc309\ub2c8\ub2e4", "money"),
+            ("what", "30\ub9cc\uc5ec \uc6d0", "money"),
         ):
             rc, out, raw_out = self._run_words(
                 ["put", "--words", str(self.words_dir)],
-                json.dumps(self._valid_word(what=text)),
+                json.dumps(self._valid_word(**{field: text})),
             )
             self.assertEqual(rc, 1)
-            self.assertEqual(out, {"ok": False, "code": exp_code, "field": "what"})
+            self.assertEqual(out, {"ok": False, "code": exp_code, "field": field})
             self.assertNotIn(text, raw_out)
+            self.assertNotIn("\uac00\uc0c1\ud559\uc0dd", raw_out)
         self.assertFalse(self.words_dir.exists())
 
         # CLI check that ordinary sentences with won/dollar/variables pass

@@ -99,11 +99,38 @@ _MONEY_NUM_SYLLABLES = frozenset(
 _MONEY_UNITS = frozenset("\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870")
 _MONEY_END_CHARS = frozenset("0123456789") | _MONEY_UNITS
 _MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
-_WON_FOLLOW_CHARS = frozenset(
-    "\uc744\uc740\uc774\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\uc73c\uc785\uae4c\ubd80\uacfc"
-)
-_DOLLAR_FOLLOW_CHARS = frozenset(
-    "\ub97c\ub294\uac00\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\ub85c\uc785\uae4c\ubd80\uc640"
+_WON_NOT_MONEY_WORDS = (
+    "\uc6d0\ubcf8",
+    "\uc6d0\uc778",
+    "\uc6d0\uce59",
+    "\uc6d0\ub798",
+    "\uc6d0\uaca9",
+    "\uc6d0\ubb38",
+    "\uc6d0\ud558\ub294",
+    "\uc6d0\ud558\uba74",
+    "\uc6d0\ud560",
+    "\uc6d0\ud65c",
+    "\uc6d0\uc810",
+    "\uc6d0\uc7a5",
+    "\uc6d0\uace0",
+    "\uc6d0\uc11c",
+    "\uc6d0\ucc9c",
+    "\uc6d0\ud615",
+    "\uc6d0\ub8cc",
+    "\uc6d0\uc791",
+    "\uc6d0\uc0dd",
+    "\uc6d0\uc5b4",
+    "\uc6d0\uc790",
+    "\uc6d0\ud310",
+    "\uc6d0\ub9ac",
+    "\uc6d0\uc18c",
+    "\uc6d0\uc2dc",
+    "\uc6d0\uc720",
+    "\uc6d0\ubcf5",
+    "\uc6d0\uc0c1",
+    "\uc6d0\ub85c",
+    "\uc6d0\ub9cc\ud558",
+    "\uc6d0\ub9cc\ud55c",
 )
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
 _MONEY_AFTER_RE = re.compile(
@@ -1253,45 +1280,51 @@ def _has_number_before(text: str, pos: int) -> bool:
     return False
 
 
+def _skip_yeo_before(text: str, pos: int) -> int:
+    """Return index after skipping trailing spaces, optional single approximation suffix, and spaces."""
+    i = pos - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i >= 0 and text[i] == "\uc5ec":
+        i -= 1
+        while i >= 0 and text[i].isspace():
+            i -= 1
+    return i
+
+
 def has_money(text: str) -> bool:
     """R13 money check in linear time without slow backtracking."""
     if _MONEY_SYMBOL_RE.search(text):
         return True
     for m in _MONEY_AFTER_RE.finditer(text):
-        if _has_number_before(text, m.start()):
+        i = _skip_yeo_before(text, m.start())
+        if i >= 0 and _has_number_before(text, i + 1):
             return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
         token = m.group(0)
         had_space = m.start() > 0 and text[m.start() - 1].isspace()
-        if had_space and m.end() < len(text):
-            nxt = text[m.end()]
-            if token == "\uc6d0" and _is_hangul(nxt) and nxt not in _WON_FOLLOW_CHARS:
-                continue
-            if token == "\ub2ec\ub7ec" and _is_hangul(nxt) and nxt not in _DOLLAR_FOLLOW_CHARS:
-                continue
-        i = m.start() - 1
-        while i >= 0 and text[i].isspace():
-            i -= 1
+        if token == "\uc6d0" and had_space and text.startswith(_WON_NOT_MONEY_WORDS, m.start()):
+            continue
+        i = _skip_yeo_before(text, m.start())
         if i < 0:
             continue
-        if token == "\uc6d0":
-            if not had_space:
-                if text[i] in _MONEY_UNITS:
-                    return True
-            else:
-                w = i
-                has_unit = False
-                only_num_syl = True
-                while w >= 0 and _is_hangul(text[w]):
-                    ch = text[w]
-                    if ch in _MONEY_UNITS:
-                        has_unit = True
-                    if ch not in _MONEY_NUM_SYLLABLES:
-                        only_num_syl = False
-                        break
-                    w -= 1
-                if has_unit and only_num_syl:
-                    return True
+        if token == "\uc6d0" and not had_space:
+            if text[i] in _MONEY_UNITS:
+                return True
+        elif token in ("\uc6d0", "\ub2ec\ub7ec") and had_space:
+            w = i
+            has_unit = False
+            only_num_syl = True
+            while w >= 0 and _is_hangul(text[w]):
+                ch = text[w]
+                if ch in _MONEY_UNITS:
+                    has_unit = True
+                if ch not in _MONEY_NUM_SYLLABLES:
+                    only_num_syl = False
+                    break
+                w -= 1
+            if has_unit and only_num_syl:
+                return True
         if _has_number_before(text, i + 1):
             return True
     return False
@@ -1419,6 +1452,24 @@ def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
     return t1_bytes, t2_bytes
 
 
+def _text_variants(field: str, text: str) -> list[str]:
+    base = [text]
+    if field == "link":
+        base.append(urllib.parse.unquote(text, errors="replace"))
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in base:
+        for form in (
+            item,
+            unicodedata.normalize("NFC", item),
+            unicodedata.normalize("NFKC", item),
+        ):
+            if form not in seen:
+                seen.add(form)
+                out.append(form)
+    return out
+
+
 def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | None:
     """R13: check rosters, credentials, person numbers, money, email, and IPv4. Never returns matched text."""
     rosters = _load_rosters()
@@ -1437,9 +1488,7 @@ def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | No
     ]
 
     for field, text in texts:
-        nfc = unicodedata.normalize("NFC", text)
-        variants = (text,) if nfc == text else (text, nfc)
-        for variant in variants:
+        for variant in _text_variants(field, text):
             raw = variant.encode("utf-8")
             if any(t in raw for t in terms1):
                 return ("pupil_term", field)

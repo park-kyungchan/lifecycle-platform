@@ -504,6 +504,12 @@ fn every_service_names_its_role() {
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
+    let none_services: Vec<&str> = table
+        .iter()
+        .filter(|(_, role)| **role == "none")
+        .map(|(service, _)| *service)
+        .collect();
+    assert_eq!(none_services, ["ap-observatory-page"]);
     let roles_file: Value =
         serde_json::from_slice(&fs::read(repo("deploy/roles.json")).unwrap()).unwrap();
     for (principal, roles) in roles_file["principals"].as_object().unwrap() {
