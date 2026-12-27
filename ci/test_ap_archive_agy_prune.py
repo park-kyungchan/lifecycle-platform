@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deciding tests for Order B: policy-based prune of agy-sessions (specs/ap/archive.md#R64).
+"""Deciding tests for Order B: policy-based prune of agy-sessions (R64 of the archive rules).
 
 Scratch directories and fake ont/rclone only; no real host paths, no network.
 """
