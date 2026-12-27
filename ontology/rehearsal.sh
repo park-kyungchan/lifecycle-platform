@@ -3185,6 +3185,102 @@ assert w63_edge == [
     {"model": "opus", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 1},
 ], w63_edge
 
+# work@63 policy classes through the engine: v3_host_restore accepts units-closed-gt7d and deliver-reviews-gt7d;
+# v1_ciphertext_proof still refuses deliver-reviews-gt7d.
+def w63_apply(action, rid, params, role="lead", now=NOW):
+    return ont_at(w63_store, ["action", "apply"], {
+        "action_type": action, "request_id": rid, "agent": "rehearsal-w63",
+        "session": "rehearsal-w63", "role": role, "parameters": params,
+    }, now=now, role_env=None)
+
+def w63_ok(action, rid, params, role="lead", now=NOW):
+    rc, ans = w63_apply(action, rid, params, role=role, now=now)
+    assert rc == 0 and ans.get("status") == "ok", (action, rid, rc, ans)
+    return ans["result"]
+
+def w63_refuse(action, rid, params, role="lead", now=NOW, want_failed=None):
+    rc, ans = w63_apply(action, rid, params, role=role, now=now)
+    assert rc == 2 and ans.get("status") == "refused", (action, rid, rc, ans)
+    if want_failed is not None:
+        assert want_failed in (ans.get("failed") or []), (action, rid, want_failed, ans)
+    return ans
+
+def w63_make_word(tag, act_class, target, now=NOW):
+    rec = w63_ok("record_request", f"w63-rq-{tag}", {
+        "words": f"owner approves {tag}", "words_verified": True, "record": f"rec-{tag}",
+        "reading": f"reading {tag}", "kind": "order", "topic": "w63", "said_at": utc(now),
+    }, role="lead", now=now)
+    req_id = next(e["id"] for e in rec["edits"] if e["id"]["object_type"] == "request")
+    gw = w63_ok("grant_owner_word", f"w63-gw-{tag}", {
+        "request": req_id, "act_class": act_class, "target": target,
+    }, role="lead", now=now)
+    return next(e["id"] for e in gw["edits"] if e["id"]["object_type"] == "owner_word")
+
+def w63_gate(pk, wt, bf=400, now=NOW):
+    rc, ans = ont_at(w63_store, ["fn", "sql_auto_prune_gate_ok"], {
+        "parameters": {"policy_key": pk, "archive_word_target": wt, "bytes_freed": bf},
+    }, now=now, role_env="lead")
+    assert rc == 0 and "answer" in ans, (pk, wt, rc, ans)
+    return ans["answer"]
+
+W63_T0 = NOW
+W63_EXP = utc(W63_T0 + 30 * 86400)
+W63_HOST = oid("host", "local")
+W63_CLASSES = ["units-closed-gt7d", "deliver-reviews-gt7d"]
+w63_ok("declare_host", "w63-dh", {"host": W63_HOST, "machine": "local-vps", "node": "local"}, now=W63_T0)
+
+# v1_ciphertext_proof still refuses deliver-reviews-gt7d through the engine.
+w63_v1_word = w63_make_word("g-v1dr", "standing_policy_grant", w62_target("polv1dr", ["deliver-reviews-gt7d"], "v1_ciphertext_proof", 7, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "grant"), now=W63_T0)
+w63_refuse("grant_standing_prune_policy", "w63-g-v1dr", {
+    "policy": oid("standing_prune_policy", "polv1dr"), "policy_id": "polv1dr",
+    "classes": ["deliver-reviews-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W63_EXP, "owner_word": w63_v1_word,
+}, now=W63_T0, want_failed="policy_scope_invalid")
+
+# Grant and promote v3_host_restore naming units-closed-gt7d and deliver-reviews-gt7d.
+P_W63_ID = "polv3w63"
+P_W63 = oid("standing_prune_policy", P_W63_ID)
+w63_g_word = w63_make_word("g-v3w63", "standing_policy_grant", w62_target(P_W63_ID, W63_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "grant"), now=W63_T0 + 10)
+w63_ok("grant_standing_prune_policy", "w63-g-v3w63", {
+    "policy": P_W63, "policy_id": P_W63_ID,
+    "classes": W63_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W63_EXP, "owner_word": w63_g_word,
+}, now=W63_T0 + 10)
+w63_ok("record_service_pass", "w63-sp-clean", {
+    "service": "ap-disk-auto-prune.service", "host": W63_HOST, "trigger": "manual",
+    "started_at": utc(W63_T0 + 20), "ended_at": utc(W63_T0 + 25),
+    "next_due_by": utc(W63_T0 + 3600), "outcome": "ok",
+    "members": [{"member": P_W63_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+}, role="prune_runner", now=W63_T0 + 25)
+w63_e_word = w63_make_word("e-v3w63", "standing_policy_enforce", w62_target(P_W63_ID, W63_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W63_EXP, [W62_KID], "enforce"), now=W63_T0 + 30)
+w63_ok("promote_standing_prune_policy", "w63-p-v3w63", {"policy": P_W63, "policy_id": P_W63_ID, "owner_word": w63_e_word}, now=W63_T0 + 35)
+
+# auto_prune_offload_archive: refused with one proof missing, admitted only with every proof in place.
+W63_T_ARCH = W63_T0 + 200
+W63_T_GATE = W63_T_ARCH + 86400 + 10
+w63_ok("record_offload_archive", "w63-ra-dr-nosha", {
+    "archive": oid("offload_archive", "dr-nosha"), "archive_class": "deliver-reviews-gt7d", "state": "restorable",
+    "word_target": "ap-archive:deliver-reviews-gt7d:dr-nosha", "bytes": 400, "files": 3,
+    "remote_id": "rem-1", "md5": MD5_1, "remote_bytes": 500,
+}, role="watch", now=W63_T_ARCH)
+assert w63_gate(P_W63_ID, "ap-archive:deliver-reviews-gt7d:dr-nosha", bf=400, now=W63_T_GATE) == "archive_proof_incomplete"
+w63_refuse("auto_prune_offload_archive", "w63-ap-dr-nosha", {
+    "archive": oid("offload_archive", "dr-nosha"), "policy": P_W63, "policy_key": P_W63_ID, "deleted": 3, "bytes_freed": 400,
+}, role="prune_runner", now=W63_T_GATE, want_failed="auto_prune_gate_refused")
+for aid, cls in (("dr-ok", "deliver-reviews-gt7d"), ("uc-ok", "units-closed-gt7d")):
+    w63_ok("record_offload_archive", f"w63-ra-{aid}", {
+        "archive": oid("offload_archive", aid), "archive_class": cls, "state": "restorable",
+        "word_target": f"ap-archive:{cls}:{aid}", "bytes": 400, "files": 3,
+        "sha256": SHA_M1, "remote_id": "rem-1", "md5": MD5_1, "remote_bytes": 500,
+    }, role="watch", now=W63_T_ARCH)
+    w63_ok("auto_prune_offload_archive", f"w63-ap-{aid}", {
+        "archive": oid("offload_archive", aid), "policy": P_W63, "policy_key": P_W63_ID, "deleted": 3, "bytes_freed": 400,
+    }, role="prune_runner", now=W63_T_GATE)
+
 print("work schema rehearsal: ok")
 
 PY

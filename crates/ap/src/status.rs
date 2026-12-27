@@ -1160,7 +1160,7 @@ fn front_door(
 }
 /// One fixed line of `sql_builder_outcomes` over the last 14 days (R63), bounded to `FRONT_WIDE`
 /// bytes by naming fewer than 4 rows when needed, or a `left out` entry on a refusal other than
-/// `unknown_function`. `unknown_function` is silent.
+/// `unknown_function` or when no row fits (`too_long`). `unknown_function` is silent.
 fn builders_line(
     s: &mut impl System,
     store: Option<&str>,
@@ -1197,6 +1197,9 @@ fn builders_line(
             }
         })
         .collect();
+    if items.is_empty() {
+        return (None, None);
+    }
     let prefix = "builders, first looks in 14 days sent to repair (not corrected for size): ";
     let mut shown = items.len();
     while shown > 0 {
@@ -1206,7 +1209,7 @@ fn builders_line(
         }
         shown -= 1;
     }
-    (None, None)
+    (None, Some("too_long".to_owned()))
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.

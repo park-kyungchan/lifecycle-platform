@@ -7193,7 +7193,7 @@ fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
 
 // spec: specs/ap/status.md#R63
 #[test]
-fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
+fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
     // Normal line: >= 5 first looks, at most 4 rows, after sections and before `installed:`.
     let mut f = fixture();
     f.objects.retain(|(t, _), _| t != "unit");
@@ -7460,4 +7460,28 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
             );
         }
     }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_line_reports_too_long_when_no_row_fits() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "m".repeat(160), "effort": "high", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("builders,")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.last().unwrap().contains("builders: too_long"),
+        "{lines:#?}"
+    );
 }
