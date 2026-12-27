@@ -1285,7 +1285,9 @@ PY
 }
 
 tar_has_member() {
-  tar -tf "$1" | grep -qxF -- "$2"
+  local listing
+  listing=$(tar -tf "$1") || return
+  grep -qxF -- "$2" <<< "$listing"
 }
 
 tar_contract_version() {
@@ -1331,7 +1333,7 @@ owned_before_ok() {
 }
 
 kept_copy_ok() {
-  local p tarball=$1 checksum
+  local p tarball=$1 checksum listing
   local -a checksum_lines
   [ -f "$tarball" ] && [ -f "$tarball.sha256" ] && [ -f "$tarball.paths" ] || refuse "tarball, .sha256 or .paths missing"
   mapfile -t checksum_lines < "$tarball.sha256"
@@ -1339,7 +1341,8 @@ kept_copy_ok() {
   [ "${#checksum_lines[@]}" -eq 1 ] && [[ "$checksum" =~ ^[[:xdigit:]]{64}\ [\ \*] ]] &&
     [ "${checksum:66}" = "$(basename -- "$tarball")" ] || refuse "the checksum file names another file than the tarball"
   (cd "$(dirname -- "$tarball")" && sha256sum -c --quiet "$(basename -- "$tarball").sha256") || refuse "the tarball does not match its checksum"
-  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|\.backup-requires-owned-before|AGENTS\.md|STANDING-RULES\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
+  listing=$(tar -tf "$tarball") || refuse "the tarball cannot be listed"
+  if grep -qEv '^(\.backup-contract-version|\.backup-requires-hooks|\.backup-requires-owned-before|AGENTS\.md|STANDING-RULES\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)?$' <<< "$listing"; then
     refuse "the tarball lists a path that is not the installer's"
   fi
   mapfile -t paths < "$tarball.paths"
@@ -1542,9 +1545,10 @@ rollback)
   tarball=$2
   kept_copy_ok "$tarball"
   cur=(); [ -f "$DST/.content-paths" ] && mapfile -t cur < "$DST/.content-paths"
+  path_list=$(printf '%s\n' "${paths[@]:-}")
   for c in "${cur[@]:-}"; do
     [ -n "$c" ] || continue
-    printf '%s\n' "${paths[@]}" | grep -qxF -- "$c" || refuse "rollback_not_latest: the target owns $c, which this kept copy does not cover; roll back the later install first"
+    grep -qxF -- "$c" <<< "$path_list" || refuse "rollback_not_latest: the target owns $c, which this kept copy does not cover; roll back the later install first"
   done
   collect_managed_skill_dirs
   collect_skill_names "${paths[@]}"

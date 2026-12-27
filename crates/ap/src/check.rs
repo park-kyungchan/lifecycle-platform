@@ -784,9 +784,12 @@ pub(crate) fn command_scope(command: &[String]) -> &'static str {
             command.get(1).map(String::as_str),
             Some("all" | "test" | "python" | "lint" | "content" | "rust" | "engine")
         )
-        && !command
-            .iter()
-            .any(|w| matches!(w.as_str(), "--test" | "-k" | "-p" | "--filter" | "--shard"))
+        && !command.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "--test" | "-k" | "-p" | "--filter" | "--shard" | "--part"
+            )
+        })
     {
         return "resolved";
     }
@@ -9798,6 +9801,19 @@ exec /usr/bin/git "$@"
             command_scope(&s(&["./check", "python", "--jobs", "4"])),
             "resolved"
         );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--part", "1/2"])),
+            "filtered"
+        );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--jobs", "4", "--part", "1/2"])),
+            "filtered"
+        );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--part", "1/2", "--jobs", "4"])),
+            "filtered"
+        );
+        assert_eq!(command_scope(&s(&["./check", "shell"])), "filtered");
         assert_eq!(command_scope(&s(&["./check", "lint"])), "resolved");
         assert_eq!(
             command_scope(&s(&["./check", "test", "--shard", "check"])),
@@ -9827,6 +9843,11 @@ exec /usr/bin/git "$@"
         let filtered = json!({"repository": repo, "head": head, "dirty": false, "scope": "filtered", "exit": 0}).to_string();
         assert_eq!(
             verify_ready_in_log(&filtered, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let part_row = json!({"repository": repo, "head": head, "dirty": false, "scope": command_scope(&s(&["./check", "python", "--part", "1/2"])), "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&part_row, repo, head),
             Err("no_clean_passing_check")
         );
         let bad_hr = json!({"repository": repo, "head": head, "head_reported": 123, "dirty": false, "scope": "full", "exit": 0}).to_string();
