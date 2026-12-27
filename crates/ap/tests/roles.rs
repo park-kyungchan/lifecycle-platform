@@ -499,10 +499,22 @@ fn every_service_names_its_role() {
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
         ("ap-observatory-record", "verifier"),
+        ("ap-observatory-page", "none"),
         ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
+    let none_services: Vec<&str> = table
+        .iter()
+        .filter(|(_, role)| **role == "none")
+        .map(|(service, _)| *service)
+        .collect();
+    assert_eq!(none_services, ["ap-observatory-page"]);
+    let roles_file: Value =
+        serde_json::from_slice(&fs::read(repo("deploy/roles.json")).unwrap()).unwrap();
+    for (principal, roles) in roles_file["principals"].as_object().unwrap() {
+        assert!(!strings(roles).contains(&"none".to_owned()), "{principal}");
+    }
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();

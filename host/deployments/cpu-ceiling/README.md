@@ -47,7 +47,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   `ap-restore-drill.service`, `ap-restore-drill-academy.service`, `ont-backup.service`, `ont-backup-academy.service`,
   and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 % (no `Slice=` in `deploy/`): `ap-pg.service` (PostgreSQL),
-  `ap-dashboard-feed.service`, `ap-door.service`, `ap-quota-feed.service`, `ap-record-triage.service`,
+  `ap-dashboard-feed.service`, `ap-door.service`, `ap-observatory-page.service`, `ap-quota-feed.service`, `ap-record-triage.service`,
   `ap-watch-settings.service`, `ap-watch.service` (`deploy/ap-watch.service:13`: no `Slice=`), and `ont-serve.service`.
 - `quota.ceiling` 25 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
   turn of `ap quota` (with `ap-quota.service` and `ap-quota.timer`) is retired, so these drop-ins are the only
