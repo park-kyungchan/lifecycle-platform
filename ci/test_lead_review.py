@@ -127,7 +127,7 @@ class LeadReviewTest(unittest.TestCase):
     def _save(self): self.state.write_text(json.dumps(self.cfg))
     def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
     def _run(self, script, args, extra=None):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", **(extra or {})}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
     def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
     def test_02_review_rejects_bad_inputs_and_outputs(self):
@@ -1483,7 +1483,7 @@ class LeadReviewTest(unittest.TestCase):
             f"open({str(rec)!r}, 'w').write(a[a.index('--read-dir') + 1])\n"
             "time.sleep(30)\n"
         )
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead"}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl")}
         proc = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo))], cwd=self.task, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 10
         while not rec.exists() and time.monotonic() < deadline:
@@ -1512,7 +1512,7 @@ class LeadReviewTest(unittest.TestCase):
             f"while not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
             f"open(a[a.index('--out') + 1], 'w').write('Verdict: accept\\n{head}\\n\\nok\\n')\n"
         )
-        base_env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead"}
+        base_env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl")}
         p1 = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo), "--round", "1")], cwd=self.task, env={**base_env, "MARKER": str(m1)}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p2 = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo), "--round", "2")], cwd=self.task, env={**base_env, "MARKER": str(m2)}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 10

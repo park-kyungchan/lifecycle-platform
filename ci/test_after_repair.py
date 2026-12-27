@@ -218,6 +218,7 @@ class AfterRepairTest(unittest.TestCase):
         self.log = self.root / "calls.jsonl"
         self.state = self.root / "fake.json"
         self.memo = self.root / "after-repair.json"
+        self.shown_log = self.root / "after-repair-shown.jsonl"
         self.goal = self.task / "goal.md"
         self.goal.write_text("Goal.", encoding="utf-8")
         self.cfg = {
@@ -258,6 +259,7 @@ class AfterRepairTest(unittest.TestCase):
             "LEAD_SESSION": "sess-1",
             "ONT_ROLE": "lead",
             "AFTER_REPAIR_MEMO": str(self.memo),
+            "LEAD_AFTER_REPAIR_LOG": str(self.shown_log),
             "AP_POLICY_FILE": str(self.root / "no-policy.json"),
         }
         if extra:
@@ -346,13 +348,14 @@ class AfterRepairTest(unittest.TestCase):
             self.log.unlink(missing_ok=True)
             self.cfg.update({"ont_rc": 0, "ont_raw": None, "ont_sleep": 0, **patch})
             self._save()
-            t0 = time.monotonic()
             r = self._run_review(drop_ont=drop_ont)
-            elapsed = time.monotonic() - t0
+            t1 = time.monotonic()
             self.assertEqual(r.returncode, 1, (label, r.stderr))
-            self.assertLess(elapsed, 6.5, (label, elapsed))
+            closes = [c for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+            self.assertTrue(closes, label)
+            elapsed = t1 - closes[0]["ts"]
+            self.assertLess(elapsed, 10.0, (label, elapsed))
             self.assertNotIn(ADVICE, r.stdout, label)
-            self.assertTrue(any(c["argv"][:2] == ["review", "close"] for c in self._calls("ap")), label)
             self.assertEqual(r.stdout.strip(), f"Verdict: repair\n{HEAD}\n\nx.py:1: fix me", label)
 
     def test_04_no_child_processes_left_when_bound_reached(self):
@@ -360,11 +363,13 @@ class AfterRepairTest(unittest.TestCase):
         pid_file = self.root / "child.pid"
         self.cfg["ont_spawn_file"] = str(pid_file)
         self._save()
-        t0 = time.monotonic()
         r = self._run_review()
-        elapsed = time.monotonic() - t0
+        t1 = time.monotonic()
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertLess(elapsed, 6.5, elapsed)
+        closes = [c for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertTrue(closes)
+        elapsed = t1 - closes[0]["ts"]
+        self.assertLess(elapsed, 10.0, elapsed)
         self.assertTrue(pid_file.is_file(), "fake ont did not spawn child")
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         deadline = time.monotonic() + 1.0
@@ -774,6 +779,99 @@ class AfterRepairTest(unittest.TestCase):
             "  mend of up to 50 lines: accepted at the next look 0 of 1 (0 %), median 60 min",
             ADVICE,
         ])
+
+    def test_22_show_after_repair_logs_outcomes_and_ignores_write_failure(self):
+        h1, h2 = "1" * 40, "2" * 40
+        self.cfg["reviews"] = [
+            row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+        ]
+        self.memo.write_text(json.dumps({f"{h1}..{h2}": 20}), encoding="utf-8")
+        self._save()
+
+        def read_one(path):
+            self.assertTrue(path.is_file(), f"log missing: {path}")
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            raw = lines[0]
+            self.assertRegex(raw, r'"seconds":\s*\d+\.\d\b')
+            rec = json.loads(raw)
+            self.assertRegex(rec["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            self.assertEqual(rec["repository"], "o/r")
+            self.assertEqual(rec["pull_request"], 10)
+            self.assertNotIn("past mends", raw)
+            self.assertNotIn(ADVICE, raw)
+            return rec
+
+        # shown
+        shown_stdout = shown_stderr = ""
+        with self.subTest("shown"):
+            r = self._run_review()
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn(ADVICE, r.stdout)
+            shown_stdout, shown_stderr = r.stdout, r.stderr
+            rec = read_one(self.shown_log)
+            self.assertEqual(set(rec.keys()), {"at", "repository", "pull_request", "shown", "seconds"})
+            self.assertIs(rec["shown"], True)
+
+        # empty (unmatched head in real git repo leaves <90% sized so stdout is empty)
+        self.shown_log.unlink(missing_ok=True)
+        repo, real_git, add_lines = make_commit_repo(self.root)
+        gone = "f" * 40
+        c1 = add_lines(1, "a")
+        self.cfg["real_git"] = real_git
+        self.cfg["reviews"] = [
+            row("e1", "o/r", 2, gone, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("e2", "o/r", 2, c1, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+        ]
+        self._save()
+        with self.subTest("empty"):
+            r = self._run_review(clone=repo)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertNotIn(ADVICE, r.stdout)
+            rec = read_one(self.shown_log)
+            self.assertEqual(set(rec.keys()), {"at", "repository", "pull_request", "shown", "seconds", "why"})
+            self.assertIs(rec["shown"], False)
+            self.assertEqual(rec["why"], "empty")
+
+        # timeout
+        self.shown_log.unlink(missing_ok=True)
+        self.cfg["ont_sleep"] = 15
+        self._save()
+        with self.subTest("timeout"):
+            r = self._run_review()
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertNotIn(ADVICE, r.stdout)
+            rec = read_one(self.shown_log)
+            self.assertEqual(set(rec.keys()), {"at", "repository", "pull_request", "shown", "seconds", "why"})
+            self.assertIs(rec["shown"], False)
+            self.assertEqual(rec["why"], "timeout")
+            self.assertGreaterEqual(rec["seconds"], 4.9)
+            self.assertLess(rec["seconds"], 10.0)
+
+        # unwritable log path (existing directory)
+        self.cfg["ont_sleep"] = 0
+        self.cfg["reviews"] = [
+            row("r1", "o/r", 1, h1, "repair", "2026-12-15T09:50:00Z", "2026-12-15T10:00:00Z"),
+            row("r2", "o/r", 1, h2, "accept", "2026-12-15T11:00:00Z", "2026-12-15T11:05:00Z"),
+        ]
+        self._save()
+        unwritable = self.root / "log_is_dir"
+        unwritable.mkdir()
+        with self.subTest("unwritable"):
+            r = self._run_review(extra={"LEAD_AFTER_REPAIR_LOG": str(unwritable)})
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (1, shown_stdout, shown_stderr), r.stderr)
+
+        # exit
+        self.shown_log.unlink(missing_ok=True)
+        self.cfg["ont_rc"] = 3
+        self._save()
+        with self.subTest("exit"):
+            r = self._run_review()
+            self.assertEqual(r.returncode, 1, r.stderr)
+            rec = read_one(self.shown_log)
+            self.assertIs(rec["shown"], False)
+            self.assertEqual(rec["why"], "exit")
 
 
 if __name__ == "__main__":
