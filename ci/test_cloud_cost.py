@@ -38,6 +38,7 @@ def _iso(ts: float) -> str:
 class CloudCostWatchTest(unittest.TestCase):
     def _make_env(self, tmp: Path, *, bq_mode: str = "ok", trial_used: float = 100000.0,
                   net: float = 0.0, expires_in_days: float = 60.0, gross: float = 5000.0,
+                  fixed_daily_krw: float = 0.0, nat_krw_per_day: float = 0.0,
                   ont_sleep: float = 0.0, gate_timeout: int = 5, vm_status_after_stop: str = "TERMINATED",
                   last_good=None, through_offset_s: float = -3600.0, ledger_lines=()):
         state_dir = tmp / "state"
@@ -55,6 +56,7 @@ class CloudCostWatchTest(unittest.TestCase):
                 "zone": "test-zone",
                 "krw_per_hour": 300,
                 "disk_krw_per_day": 700,
+                "nat_krw_per_day": nat_krw_per_day,
                 "day_hours": 24,
                 "month_hours": 744,
             },
@@ -98,7 +100,7 @@ def bq(project, token, sql):
         raise RuntimeError("HTTP 403 Forbidden: billing export access denied")
     if "invoice.month" in sql:
         return [{{"c": {gross!r}}}]
-    return [{{"trial": {trial_used!r}, "monthly": 0.0, "net": {net!r}, "through": {through!r}}}]
+    return [{{"trial": {trial_used!r}, "monthly": 0.0, "net": {net!r}, "through": {through!r}, "fixed_daily_krw": {fixed_daily_krw!r}}}]
 def store_row(pool):
     return {{"provider": "gcp", "pool_kind": "credit", "remaining_pct": 50, "remaining_units": "KRW-200000 of 400000", "priority": 1, "notes": "t", "budget_floor_usd_micros": 10000000}}
 def request_of(item):
@@ -270,6 +272,38 @@ else:
             self.assertEqual(out["caps"]["cap-gemini-api"], 1000)
             self.assertGreaterEqual(out["caps"]["cap-vertex"], 70000)
             self.assertEqual(out["caps"]["cap-vertex"] % 1000, 0)
+
+    def test_billed_fixed_daily_includes_nat_in_state_projection_and_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, call_log, _ = self._make_env(
+                Path(tmp),
+                trial_used=395000.0,  # >= 98%
+                fixed_daily_krw=950.0,  # billed > config 700
+            )
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertEqual(out["fixed_daily_krw"], 950)
+            st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["last_good"]["fixed_daily_krw"], 950.0)
+            findings = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "open_finding"]
+            self.assertEqual(len(findings), 1)
+            summary = findings[0]["body"]["parameters"]["summary"]
+            self.assertIn("disks and Cloud NAT", summary)
+            self.assertIn("~950 KRW/day", summary)
+
+    def test_config_nat_rate_floors_fixed_daily_when_bill_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(
+                Path(tmp),
+                trial_used=200000.0,
+                fixed_daily_krw=0.0,
+                nat_krw_per_day=200.0,  # 700 + 200 = 900
+            )
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertEqual(out["fixed_daily_krw"], 900)
 
     def test_ledger_open_micros_cases(self) -> None:
         led = _load_ledger()

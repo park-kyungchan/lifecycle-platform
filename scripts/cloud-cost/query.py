@@ -34,7 +34,7 @@ def load_config(path=None):
     vm = cfg["vm"]
     if not isinstance(vm, dict) or not all(k in vm for k in ("name", "zone", "krw_per_hour", "disk_krw_per_day", "day_hours", "month_hours")):
         raise RuntimeError("cloud-cost config invalid: vm")
-    if float(vm["disk_krw_per_day"]) <= 0 or float(vm["krw_per_hour"]) < 0:
+    if float(vm["disk_krw_per_day"]) <= 0 or float(vm["krw_per_hour"]) < 0 or float(vm.get("nat_krw_per_day", 0)) < 0:
         raise RuntimeError("cloud-cost config invalid: vm rates")
     credits = cfg["credits"]
     if not isinstance(credits, dict) or "trial" not in credits:
