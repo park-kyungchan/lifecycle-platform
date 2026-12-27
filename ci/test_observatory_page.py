@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -998,7 +999,100 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                     self.assertNotIn(forbid, raw_out)
         self.assertFalse(self.words_dir.exists())
 
-    # spec: specs/ap/observatory-page.md#R13
+    # spec: specs/ap/observatory-page.md#R12
+    def test_words_put_recursion_error_refused_as_invalid_words(self) -> None:
+        # Depth 2000 exceeds Python's default recursion limit (1000) while staying well under 256 KiB.
+        for label, payload in (
+            ("deep_object", ('{"a":' * 2000) + "{}" + ("}" * 2000)),
+            ("deep_array", ("[" * 2000) + ("]" * 2000)),
+        ):
+            with self.subTest(label=label):
+                rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], payload)
+                self.assertEqual(rc, 1)
+                self.assertEqual(out, {"ok": False, "code": "invalid_words", "field": "$"})
+        self.assertFalse(self.words_dir.exists())
+
+    # spec: specs/ap/observatory-page.md#R12
+    def test_words_dir_created_0700_and_unsafe_existing_dir_refused_without_chmod(self) -> None:
+        # Absent directory is created 0700.
+        absent_dir = self.root / "new-words"
+        self.assertFalse(absent_dir.exists())
+        rc, out, _ = self._run_words(["put", "--words", str(absent_dir)], json.dumps(self._valid_word()))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(stat.S_IMODE(os.lstat(absent_dir).st_mode), 0o700)
+
+        # Existing directory with group or other rights is refused words_unsafe for put/list/drop,
+        # keeping its mode and contents unchanged.
+        for mode in (0o750, 0o705, 0o710, 0o701, 0o755):
+            with self.subTest(mode=oct(mode)):
+                unsafe_dir = self.root / f"unsafe-{mode:o}"
+                unsafe_dir.mkdir()
+                existing = unsafe_dir / "q-existing.json"
+                existing.write_text(json.dumps({"id": "q-existing", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+                os.chmod(existing, 0o600)
+                os.chmod(unsafe_dir, mode)
+
+                rc, out, _ = self._run_words(
+                    ["put", "--words", str(unsafe_dir)],
+                    json.dumps(self._valid_word(id="q-new")),
+                )
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                self.assertEqual(stat.S_IMODE(os.lstat(unsafe_dir).st_mode), mode)
+                self.assertFalse((unsafe_dir / "q-new.json").exists())
+
+                rc, out, _ = self._run_words(["list", "--words", str(unsafe_dir)])
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                self.assertEqual(stat.S_IMODE(os.lstat(unsafe_dir).st_mode), mode)
+
+                rc, out, _ = self._run_words(["drop", "q-existing", "--words", str(unsafe_dir)])
+                self.assertEqual((rc, out), (1, {"ok": False, "code": "words_unsafe"}))
+                self.assertEqual(stat.S_IMODE(os.lstat(unsafe_dir).st_mode), mode)
+                self.assertTrue(existing.exists())
+
+        # Existing 0700 directory owned by another user is refused words_unsafe for put/list/drop,
+        # without calling chmod or modifying contents.
+        foreign_dir = self.root / "foreign-words"
+        foreign_dir.mkdir()
+        existing = foreign_dir / "q-existing.json"
+        existing.write_text(json.dumps({"id": "q-existing", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+        os.chmod(existing, 0o600)
+        os.chmod(foreign_dir, 0o700)
+
+        mod = _load_page_module()
+        fake_uid = os.geteuid() + 1
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            with (
+                mock.patch.object(mod.os, "geteuid", return_value=fake_uid),
+                mock.patch.object(mod.os, "chmod", side_effect=AssertionError("chmod must not be called")),
+            ):
+                fake_stdin = io.TextIOWrapper(
+                    io.BytesIO(json.dumps(self._valid_word(id="q-new")).encode("utf-8")),
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with mock.patch.object(mod.sys, "stdin", fake_stdin), mock.patch.object(mod.sys, "stdout", buf):
+                    rc = mod.cmd_words_put(str(foreign_dir))
+                self.assertEqual((rc, json.loads(buf.getvalue())), (1, {"ok": False, "code": "words_unsafe"}))
+                self.assertFalse((foreign_dir / "q-new.json").exists())
+
+                buf = io.StringIO()
+                with mock.patch.object(mod.sys, "stdout", buf):
+                    rc = mod.cmd_words_list(str(foreign_dir))
+                self.assertEqual((rc, json.loads(buf.getvalue())), (1, {"ok": False, "code": "words_unsafe"}))
+
+                buf = io.StringIO()
+                with mock.patch.object(mod.sys, "stdout", buf):
+                    rc = mod.cmd_words_drop("q-existing", str(foreign_dir))
+                self.assertEqual((rc, json.loads(buf.getvalue())), (1, {"ok": False, "code": "words_unsafe"}))
+                self.assertTrue(existing.exists())
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+        self.assertEqual(stat.S_IMODE(os.lstat(foreign_dir).st_mode), 0o700)
     def test_words_put_r13_refusals_never_repeat_found_text(self) -> None:
         # Construct synthetic secrets and numbers dynamically so static scanners do not flag test literals.
         fake_gh = "ghp_" + ("Ab12" * 9)
@@ -1019,6 +1113,14 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         money_3man_5cheonwon = "3\ub9cc 5\ucc9c\uc6d0"
         money_1eok_2000man_won = "1\uc5b5 2,000\ub9cc \uc6d0"
         money_won_symbol = "\u20a9 5000"
+        money_fullwidth_won_symbol = "\uffe6 5000"
+        money_fullwidth_won_tight = "\uffe65000"
+        money_unit_sip_won = "\uc2ed\uc6d0"
+        money_unit_baek_won = "\ubc31\uc6d0"
+        money_unit_cheon_won = "\ucc9c\uc6d0"
+        money_unit_man_won = "\ub9cc\uc6d0"
+        money_unit_eok_won = "\uc5b5\uc6d0"
+        money_unit_jo_won = "\uc870\uc6d0"
 
         bad_cases: list[tuple[str, str, str, str]] = [
             ("first_roster_name", "what", "Contact AlphaPupil today.", "AlphaPupil"),
@@ -1040,8 +1142,19 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             ("money_1eok_won", "what", f"cost {money_1eok_won}", money_1eok_won),
             ("money_3man_5cheonwon", "what", f"cost {money_3man_5cheonwon}", money_3man_5cheonwon),
             ("money_1eok_2000man_won", "what", f"cost {money_1eok_2000man_won}", money_1eok_2000man_won),
+            ("money_unit_sip_won", "what", f"cost {money_unit_sip_won}", money_unit_sip_won),
+            ("money_unit_baek_won", "what", f"cost {money_unit_baek_won}", money_unit_baek_won),
+            ("money_unit_cheon_won", "what", f"cost {money_unit_cheon_won}", money_unit_cheon_won),
+            ("money_unit_man_won", "what", f"cost {money_unit_man_won}", money_unit_man_won),
+            ("money_unit_eok_won", "what", f"cost {money_unit_eok_won}", money_unit_eok_won),
+            ("money_unit_jo_won", "what", f"cost {money_unit_jo_won}", money_unit_jo_won),
             ("money_krw", "what", "cost 5000 KRW", "5000 KRW"),
+            ("money_krw_prefix", "what", "cost KRW 5000", "KRW 5000"),
+            ("money_krw_prefix_tight", "what", "cost KRW5000", "KRW5000"),
+            ("money_krw_prefix_lower", "what", "cost krw 1,200.50", "krw 1,200.50"),
             ("money_won_sym", "what", f"cost {money_won_symbol}", money_won_symbol),
+            ("money_fullwidth_won_sym", "what", f"cost {money_fullwidth_won_symbol}", money_fullwidth_won_symbol),
+            ("money_fullwidth_won_tight", "what", f"cost {money_fullwidth_won_tight}", money_fullwidth_won_tight),
             ("money_usd", "what", "cost $12.50", "$12.50"),
             ("addr_email", "what", "mail owner@example.com now", "owner@example.com"),
             ("addr_ipv4", "what", "host 192.0.2.10 here", "192.0.2.10"),
@@ -1057,6 +1170,9 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             "person_mobile",
             "person_rrn",
             "money_korean_unit",
+            "money_unit_man_won",
+            "money_krw_prefix",
+            "money_fullwidth_won_sym",
             "addr_email",
             "addr_ipv4_period",
         }
@@ -1119,6 +1235,13 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0, out)
 
+        # Ordinary Korean words ending in the won syllable (staff, academy, support) are allowed
+        rc, out, _ = self._run_words(
+            ["put", "--words", str(self.words_dir)],
+            json.dumps(self._valid_word(id="q-ordinary-won-words", what="\uc9c1\uc6d0 \ud559\uc6d0 \uc9c0\uc6d0 ok")),
+        )
+        self.assertEqual(rc, 0, out)
+
         # 1,200 digits and spaces also accepted through the CLI
         rc, out, _ = self._run_words(
             ["put", "--words", str(self.words_dir)],
@@ -1173,6 +1296,7 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             "Type=simple",
             "Restart=on-failure",
             "WantedBy=multi-user.target",
+            "Environment=ONT_ROLE=none",
             "RuntimeDirectory=observatory-page",
             "RuntimeDirectoryMode=0700",
             "StateDirectory=agent-platform/observatory-page",
@@ -1180,7 +1304,9 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "RestrictAddressFamilies=AF_UNIX",
-            "InaccessiblePaths=-/run/ap-pg",
+            "TemporaryFileSystem=/run:ro",
+            "BindPaths=/run/observatory-page",
+            "BindReadOnlyPaths=/run/systemd",
             "CPUQuota=20%",
             "MemoryMax=96M",
         ):
@@ -1189,6 +1315,23 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             [ln for ln in svc if ln.startswith("RestrictAddressFamilies=")],
             ["RestrictAddressFamilies=AF_UNIX"],
         )
+        self.assertEqual(
+            [ln for ln in svc if ln.startswith("Environment=ONT_ROLE=")],
+            ["Environment=ONT_ROLE=none"],
+        )
+        self.assertEqual(
+            [ln for ln in svc if ln.startswith("TemporaryFileSystem=")],
+            ["TemporaryFileSystem=/run:ro"],
+        )
+        self.assertEqual(
+            [ln for ln in svc if ln.startswith("BindPaths=")],
+            ["BindPaths=/run/observatory-page"],
+        )
+        self.assertEqual(
+            [ln for ln in svc if ln.startswith("BindReadOnlyPaths=")],
+            ["BindReadOnlyPaths=/run/systemd"],
+        )
+        self.assertFalse(any(ln.startswith("InaccessiblePaths=") for ln in svc))
 
         exec_lines = [ln for ln in svc if ln.startswith("ExecStart=")]
         self.assertEqual(len(exec_lines), 1)
@@ -1218,7 +1361,6 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             self.assertIn(conf, rec_svc)
             self.assertIn(conf, svc)
 
-        self.assertFalse(any(ln.startswith("Environment=ONT_ROLE=") for ln in svc))
         self.assertFalse(any(ln.startswith("ReadWritePaths=") for ln in svc))
         self.assertFalse(SERVICE_FILE.with_suffix(".timer").exists())
 

@@ -92,7 +92,10 @@ _MONEY_UNITS = "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870"
 _MONEY_END_CHARS = frozenset("0123456789" + _MONEY_UNITS)
 _MONEY_BODY_CHARS = frozenset("0123456789,." + _MONEY_UNITS)
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|KRW(?![A-Za-z])", re.IGNORECASE)
-_MONEY_SYMBOL_RE = re.compile(r"[\u20a9$]\s*[0-9][0-9,]*(?:\.[0-9]+)?")
+_MONEY_SYMBOL_RE = re.compile(
+    r"(?:[\u20a9\uffe6$]|(?<![A-Za-z])KRW)\s*[0-9][0-9,]*(?:\.[0-9]+)?",
+    re.IGNORECASE,
+)
 IPV4_RE = re.compile(
     r"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
     r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])"
@@ -222,9 +225,50 @@ def ensure_private_dir(path: str) -> None:
     os.chmod(path, 0o700)
 
 
-def write_atomic(path: str, payload: bytes, mode: int = 0o600) -> None:
+def _is_private_dir_stat(st: os.stat_result) -> bool:
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and (st.st_mode & 0o077) == 0
+
+
+def _ensure_words_dir(path: str) -> str | None:
+    """R12: create an absent words dir (0700); refuse an existing unsafe one without chmod."""
+    created = False
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=False)
+            created = True
+        except FileExistsError:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return "write_failed"
+        except OSError:
+            return "write_failed"
+        else:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return "write_failed"
+    except OSError:
+        return "write_failed"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return "write_failed"
+    if created:
+        try:
+            os.chmod(path, 0o700)
+            st = os.lstat(path)
+        except OSError:
+            return "write_failed"
+    if not _is_private_dir_stat(st):
+        return "words_unsafe"
+    return None
+
+
+def write_atomic(path: str, payload: bytes, mode: int = 0o600, *, create_dir: bool = True) -> None:
     parent = os.path.dirname(os.path.abspath(path))
-    ensure_private_dir(parent)
+    if create_dir:
+        ensure_private_dir(parent)
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
     try:
         os.fchmod(fd, mode)
@@ -259,7 +303,7 @@ def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def parse_json_object_bytes(raw: bytes) -> dict[str, object] | None:
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -1038,6 +1082,8 @@ def has_money(text: str) -> bool:
     if _MONEY_SYMBOL_RE.search(text):
         return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
+        if m.group(0) == "\uc6d0" and m.start() > 0 and text[m.start() - 1] in _MONEY_UNITS:
+            return True
         i = m.start() - 1
         while i >= 0 and text[i].isspace():
             i -= 1
@@ -1242,12 +1288,14 @@ def cmd_words_put(words_dir: str) -> int:
     at_str = fmt_ts()
     clean["at"] = at_str
     payload = (json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    dir_err = _ensure_words_dir(words_dir)
+    if dir_err is not None:
+        return _emit_json({"ok": False, "code": dir_err}, 1)
     try:
-        ensure_private_dir(words_dir)
         target = os.path.join(words_dir, f"{wid}.json")
         if os.path.lexists(target) and stat.S_ISLNK(os.lstat(target).st_mode):
             return _emit_json({"ok": False, "code": "write_failed", "field": "id"}, 1)
-        write_atomic(target, payload, mode=0o600)
+        write_atomic(target, payload, mode=0o600, create_dir=False)
     except OSError:
         return _emit_json({"ok": False, "code": "write_failed"}, 1)
     return _emit_json({"ok": True, "id": wid, "at": at_str}, 0)
@@ -1256,6 +1304,16 @@ def cmd_words_put(words_dir: str) -> int:
 def cmd_words_drop(wid: str, words_dir: str) -> int:
     if not WAIT_ID_RE.fullmatch(wid):
         return _emit_json({"ok": False, "code": "invalid_words", "field": "id"}, 1)
+    try:
+        dir_st = os.lstat(words_dir)
+    except FileNotFoundError:
+        return _emit_json({"ok": False, "code": "not_found"}, 1)
+    except OSError:
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    if not _is_private_dir_stat(dir_st):
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
     target = os.path.join(words_dir, f"{wid}.json")
     try:
         st = os.lstat(target)
@@ -1274,11 +1332,18 @@ def cmd_words_drop(wid: str, words_dir: str) -> int:
 
 def cmd_words_list(words_dir: str) -> int:
     items: list[dict[str, object]] = []
-    if os.path.exists(words_dir):
+    try:
+        st = os.lstat(words_dir)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return _emit_json({"ok": False, "code": "list_failed"}, 1)
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return _emit_json({"ok": False, "code": "list_failed"}, 1)
+        if not _is_private_dir_stat(st):
+            return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
         try:
-            st = os.lstat(words_dir)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                return _emit_json({"ok": False, "code": "list_failed"}, 1)
             entries = sorted(os.scandir(words_dir), key=lambda e: e.name)
         except OSError:
             return _emit_json({"ok": False, "code": "list_failed"}, 1)

@@ -15,6 +15,7 @@ CPUQuota=20%
 MemoryMax=96M
 Environment=TZ=UTC
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=none
 RuntimeDirectory=observatory-page
 RuntimeDirectoryMode=0700
 StateDirectory=agent-platform/observatory-page
@@ -32,7 +33,9 @@ SystemCallArchitectures=native
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=-/run/ap-pg
+TemporaryFileSystem=/run:ro
+BindPaths=/run/observatory-page
+BindReadOnlyPaths=/run/systemd
 
 [Install]
 WantedBy=multi-user.target
