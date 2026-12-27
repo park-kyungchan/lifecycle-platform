@@ -193,3 +193,139 @@ print(json.dumps({
     );
     assert_eq!(res["dr_without"].as_str().unwrap(), "class_not_in_policy");
 }
+
+fn run_builder_outcomes(rows_script: &str, since: &str) -> Vec<Value> {
+    let s: Value = serde_json::from_str(SCHEMA).unwrap();
+    let sql = s["functions"]["sql_builder_outcomes"]["sql"]
+        .as_str()
+        .unwrap();
+    let script = format!(
+        r#"
+import json, sqlite3, sys
+data = json.load(sys.stdin)
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE object_review(
+  _key TEXT, kind TEXT, unit TEXT, repository TEXT, pull_request INTEGER,
+  author_run TEXT, carried_from TEXT, status TEXT, verdict TEXT, started_at TEXT
+);
+CREATE TABLE object_run(
+  _key TEXT, model TEXT, effort TEXT
+);
+CREATE TABLE object_merge(
+  _key TEXT, unit TEXT, repository TEXT, pull_request INTEGER, merged_commit TEXT
+);
+""")
+ref = lambda t, k: json.dumps({{"object_type": t, "native_key": k}})
+{rows_script}
+cur = db.execute(data["sql"], {{"since": data["since"]}})
+cols = [d[0] for d in cur.description]
+print(json.dumps([dict(zip(cols, r)) for r in cur.fetchall()]))
+"#
+    );
+    run_py(&script, &json!({ "sql": sql, "since": since }))
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn work63_builder_outcomes_counts_only_packet_reviews() {
+    let rows = run_builder_outcomes(
+        r#"
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-opus", "opus", "high"))
+# Earlier page review without author_run must NOT hide the unit's first packet review.
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-page", "page", ref("unit", "u1"), None, None, None, None, "closed", "repair", "2026-11-01T10:00:00Z"))
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-plan", "plan", ref("unit", "u1"), None, None, None, None, "closed", "repair", "2026-11-02T10:00:00Z"))
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-pkt", "packet", ref("unit", "u1"), None, None, ref("run", "r-opus"), None, "closed", "accept", "2026-11-10T10:00:00Z"))
+# A page-only unit with author_run must not appear at all.
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-page-only", "page", ref("unit", "u2"), None, None, ref("run", "r-opus"), None, "closed", "repair", "2026-11-11T10:00:00Z"))
+"#,
+        "2026-11-01T00:00:00Z",
+    );
+    assert_eq!(
+        rows,
+        vec![json!({
+            "model": "opus",
+            "effort": "high",
+            "first_looks": 1,
+            "accepted": 1,
+            "repair": 0,
+            "landed": 0
+        })]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn work63_builder_outcomes_derives_effort_from_model_suffix() {
+    let rows = run_builder_outcomes(
+        r#"
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-h-null", "gemini-helium-high", None))
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-h-empty", "gemini-helium-high", ""))
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-m-null", "gemini-helium-medium", None))
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-l-null", "gemini-helium-low", None))
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-recorded", "gemini-helium-high", "low"))
+for i, (rk, v) in enumerate([
+    ("r-h-null", "accept"),
+    ("r-h-empty", "repair"),
+    ("r-m-null", "accept"),
+    ("r-l-null", "accept"),
+    ("r-recorded", "repair"),
+]):
+    db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (f"rv-{i}", "packet", ref("unit", f"u{i}"), None, None, ref("run", rk), None, "closed", v, f"2026-11-10T1{i}:00:00Z"))
+"#,
+        "2026-11-01T00:00:00Z",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            json!({"model": "gemini-helium", "effort": "high", "first_looks": 2, "accepted": 1, "repair": 1, "landed": 0}),
+            json!({"model": "gemini-helium", "effort": "low", "first_looks": 2, "accepted": 1, "repair": 1, "landed": 0}),
+            json!({"model": "gemini-helium", "effort": "medium", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 0}),
+        ]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn work63_builder_outcomes_partitions_by_pr_when_present() {
+    let rows = run_builder_outcomes(
+        r#"
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-opus", "opus", "high"))
+db.execute("INSERT INTO object_run VALUES (?,?,?)", ("r-sonnet", "sonnet", "high"))
+# PR 10: early review has repo+pr only (no unit, no author_run); later review adds unit + author_run.
+# Same PR -> early review is first look and hides the later review.
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-pr10-early", "packet", None, "o/r", 10, None, None, "closed", "repair", "2026-11-10T10:00:00Z"))
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-pr10-late", "packet", ref("unit", "u10"), "o/r", 10, ref("run", "r-opus"), None, "closed", "accept", "2026-11-10T12:00:00Z"))
+# PR 20: early review has repo+pr only with author_run (sonnet, repair); later review adds unit + author_run (opus, accept).
+# Same PR -> counted once under sonnet repair, not twice.
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-pr20-early", "packet", None, "o/r", 20, ref("run", "r-sonnet"), None, "closed", "repair", "2026-11-10T10:00:00Z"))
+db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
+    ("rv-pr20-late", "packet", ref("unit", "u20"), "o/r", 20, ref("run", "r-opus"), None, "closed", "accept", "2026-11-10T12:00:00Z"))
+db.execute("INSERT INTO object_merge VALUES (?,?,?,?,?)",
+    ("m-pr20", ref("unit", "u20"), "o/r", 20, "a"*40))
+"#,
+        "2026-11-01T00:00:00Z",
+    );
+    assert_eq!(
+        rows,
+        vec![json!({
+            "model": "sonnet",
+            "effort": "high",
+            "first_looks": 1,
+            "accepted": 0,
+            "repair": 1,
+            "landed": 1
+        })]
+    );
+}

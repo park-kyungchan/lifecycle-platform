@@ -1154,12 +1154,13 @@ fn front_door(
         rows.push(more_row("builders", &code));
     }
     let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
-    let extra = form.into_iter().chain(parked).collect();
-    brief.extend(front_lines(&rows, now, own, builders, extra, installed));
+    let extra = builders.into_iter().chain(form).chain(parked).collect();
+    brief.extend(front_lines(&rows, now, own, extra, installed));
     Ok(json!({"brief": brief}))
 }
-/// One line of `sql_builder_outcomes` over the last 14 days (R63), or a `left out` entry on a
-/// refusal other than `unknown_function`. `unknown_function` is silent.
+/// One fixed line of `sql_builder_outcomes` over the last 14 days (R63), bounded to `FRONT_WIDE`
+/// bytes by naming fewer than 4 rows when needed, or a `left out` entry on a refusal other than
+/// `unknown_function`. `unknown_function` is silent.
 fn builders_line(
     s: &mut impl System,
     store: Option<&str>,
@@ -1196,17 +1197,16 @@ fn builders_line(
             }
         })
         .collect();
-    if items.is_empty() {
-        (None, None)
-    } else {
-        (
-            Some(format!(
-                "builders, first looks in 14 days sent to repair (not corrected for size): {}",
-                items.join(", ")
-            )),
-            None,
-        )
+    let prefix = "builders, first looks in 14 days sent to repair (not corrected for size): ";
+    let mut shown = items.len();
+    while shown > 0 {
+        let line = format!("{prefix}{}", items[..shown].join(", "));
+        if line.len() <= FRONT_WIDE {
+            return (Some(line), None);
+        }
+        shown -= 1;
     }
+    (None, None)
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.
@@ -1478,7 +1478,6 @@ fn front_lines(
     rows: &[Value],
     now: u64,
     own: bool,
-    mut builders: Option<String>,
     extra: Vec<String>,
     installed: String,
 ) -> Vec<String> {
@@ -1541,16 +1540,12 @@ fn front_lines(
             .collect();
         let fixed: usize = heads
             .iter()
-            .chain(builders.iter())
             .chain(&extra)
             .chain([&installed, &last])
             .map(|l| l.len() + 1)
             .sum();
         let used = fixed + share.iter().flatten().sum::<usize>();
         if used > FRONT_BYTES {
-            if builders.take().is_some() {
-                continue;
-            }
             let long = |n: &usize| lines[*n].len() > FRONT_KEPT;
             let most = [0, 1, 2]
                 .into_iter()
@@ -1578,9 +1573,6 @@ fn front_lines(
                     false => format!("{}...", cut(l, width.saturating_sub(4)).0),
                 });
             }
-        }
-        if let Some(b) = builders {
-            all.push(b);
         }
         all.extend(extra);
         all.extend([installed, last]);

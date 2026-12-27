@@ -3143,7 +3143,7 @@ ins_head(w63_db, "review", "w63-rv-pr2-auth", {"kind": "packet", "repository": "
 # Unit u2: first look before :since (repair), second look after :since (accept) -> excluded entirely when :since = 2026-11-10T00:00:00Z.
 ins_head(w63_db, "review", "w63-rv-u2-early", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-05T10:00:00Z"})
 ins_head(w63_db, "review", "w63-rv-u2-late", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-12T10:00:00Z"})
-# Unit u3: absent effort, trailing -high stripped, carried_from review ignored.
+# Unit u3: absent effort derives trailing -high, carried_from review ignored.
 ins_head(w63_db, "review", "w63-rv-u3-carried", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "carried_from": w63_ref("review", "w63-rv-u1-2"), "status": "closed", "verdict": "repair", "started_at": "2026-11-10T08:00:00Z"})
 ins_head(w63_db, "review", "w63-rv-u3-first", {"kind": "packet", "unit": w63_ref("unit", "u3"), "author_run": w63_ref("run", "w63-r-gemini"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T09:00:00Z"})
 w63_db.commit()
@@ -3152,7 +3152,7 @@ w63_db.close()
 w63_rows = w63_fn("2026-11-10T00:00:00Z", role="watch")
 assert w63_rows == [
     {"model": "opus", "effort": "high", "first_looks": 2, "accepted": 1, "repair": 1, "landed": 1},
-    {"model": "gemini-helium", "effort": "", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 0},
+    {"model": "gemini-helium", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 0},
 ], w63_rows
 # Default grant (no role), lead, and rule can also call it.
 for r in (None, "lead", "rule"):
@@ -3180,7 +3180,7 @@ w63_db.close()
 
 w63_edge = w63_fn("2026-11-20T00:00:00Z", role="watch")
 assert w63_edge == [
-    {"model": "gemini-helium", "effort": "", "first_looks": 3, "accepted": 2, "repair": 1, "landed": 0},
+    {"model": "gemini-helium", "effort": "high", "first_looks": 3, "accepted": 2, "repair": 1, "landed": 0},
     {"model": "sonnet", "effort": "medium", "first_looks": 2, "accepted": 0, "repair": 2, "landed": 0},
     {"model": "opus", "effort": "high", "first_looks": 1, "accepted": 1, "repair": 0, "landed": 1},
 ], w63_edge

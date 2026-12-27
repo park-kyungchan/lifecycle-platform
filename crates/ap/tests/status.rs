@@ -7284,7 +7284,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
         "{rlines:#?}"
     );
 
-    // Under the 2,048-byte limit, the builders line is counted and dropped before section rows.
+    // Under the 2,048-byte limit, the builders line is a fixed line: kept whole while section rows are left out.
     let mut tight = fixture();
     tight.objects.retain(|(t, _), _| t != "unit");
     tight.cwd = Some("/w/one".into());
@@ -7306,7 +7306,6 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
         ));
     }
     tight.fns.insert("sql_front_door".into(), json!(heavy));
-    let t_without = brief_of(&mut tight, &Call::Open(None));
     tight.fns.insert(
         "sql_builder_outcomes".into(),
         json!([
@@ -7314,10 +7313,151 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_drops_first() {
         ]),
     );
     let t_with = brief_of(&mut tight, &Call::Open(None));
+    let tight_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87";
     assert!(bytes_of(&t_with) <= 2048, "{}", bytes_of(&t_with));
     assert!(
-        !t_with.iter().any(|l| l.starts_with("builders,")),
-        "builders line should be dropped first: {t_with:#?}"
+        t_with.iter().any(|l| l == tight_want),
+        "builders line must stay whole under pressure: {t_with:#?}"
     );
-    assert_eq!(t_with, t_without);
+    let ti = t_with.iter().position(|l| l == tight_want).unwrap();
+    let tii = t_with
+        .iter()
+        .position(|l| l.starts_with("installed:"))
+        .unwrap();
+    assert!(ti < tii, "{t_with:#?}");
+
+    // Bound to 232 bytes: when four builders do not fit, name fewer.
+    let mut long_b = fixture();
+    long_b.objects.retain(|(t, _), _| t != "unit");
+    long_b.cwd = Some("/w/one".into());
+    long_b.fns.insert("sql_front_door".into(), json!([]));
+    long_b.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "model-alpha-with-a-very-long-name-01", "effort": "high", "first_looks": 80, "accepted": 70, "repair": 10, "landed": 60},
+            {"model": "model-beta-with-a-very-long-name-002", "effort": "high", "first_looks": 70, "accepted": 60, "repair": 10, "landed": 50},
+            {"model": "model-gamma-with-a-very-long-name-03", "effort": "high", "first_looks": 60, "accepted": 50, "repair": 10, "landed": 40},
+            {"model": "model-delta-with-a-very-long-name-04", "effort": "high", "first_looks": 50, "accepted": 40, "repair": 10, "landed": 30}
+        ]),
+    );
+    let blines = brief_of(&mut long_b, &Call::Open(None));
+    let bline = blines
+        .iter()
+        .find(|l| l.starts_with("builders,"))
+        .unwrap_or_else(|| panic!("missing bounded builders line in {blines:#?}"));
+    assert!(bline.len() <= 232, "len={}: {bline}", bline.len());
+    assert!(
+        bline.contains("model-alpha-with-a-very-long-name-01"),
+        "{bline}"
+    );
+    assert!(
+        bline.contains("model-beta-with-a-very-long-name-002"),
+        "{bline}"
+    );
+    assert!(
+        bline.contains("model-gamma-with-a-very-long-name-03"),
+        "{bline}"
+    );
+    assert!(
+        !bline.contains("model-delta-with-a-very-long-name-04"),
+        "{bline}"
+    );
+
+    // 60 rows (own intents, owner's lines, broken, two holds): builders line whole, every hold present,
+    // total <= 2,048 bytes, and `left out:` counts the dropped rows.
+    let mut real = fixture();
+    real.objects.retain(|(t, _), _| t != "unit");
+    real.cwd = Some("/w/one".into());
+    real.work = Some("/w".into());
+    let mut sixty = Vec::new();
+    for i in 0..20 {
+        sixty.push(front_row(
+            "intent",
+            &format!("intent-{i:02}"),
+            &"i".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..20 {
+        sixty.push(front_row(
+            "owner",
+            &format!("owner-{i:02}"),
+            &"o".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..18 {
+        sixty.push(front_row(
+            "broken",
+            &format!("broken-{i:02}"),
+            &"b".repeat(120),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    for i in 0..2 {
+        sixty.push(front_row(
+            "hold",
+            &format!("hold-{i:02}"),
+            &format!("hold effect {i}"),
+            "2026-11-17T10:00:00Z",
+        ));
+    }
+    assert_eq!(sixty.len(), 60);
+    real.fns.insert("sql_front_door".into(), json!(sixty));
+    real.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70},
+            {"model": "sonnet", "effort": "high", "first_looks": 71, "accepted": 55, "repair": 16, "landed": 50},
+            {"model": "haiku", "effort": "low", "first_looks": 10, "accepted": 8, "repair": 2, "landed": 7},
+            {"model": "gemini-helium", "effort": "high", "first_looks": 6, "accepted": 5, "repair": 1, "landed": 5}
+        ]),
+    );
+    let sixty_lines = brief_of(&mut real, &Call::Open(None));
+    let sixty_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium high 1 of 6";
+    assert!(bytes_of(&sixty_lines) <= 2048, "{}", bytes_of(&sixty_lines));
+    assert!(
+        sixty_lines.iter().any(|l| l == sixty_want),
+        "missing whole builders line: {sixty_lines:#?}"
+    );
+    for hk in ["hold-00", "hold-01"] {
+        assert!(
+            sixty_lines.iter().any(|l| l.starts_with(hk)),
+            "missing hold {hk}: {sixty_lines:#?}"
+        );
+    }
+    let last = sixty_lines.last().unwrap();
+    assert!(last.starts_with("left out: "), "{last}");
+    let kept_intent = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("intent-"))
+        .count();
+    let kept_owner = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("owner-"))
+        .count();
+    let kept_broken = sixty_lines
+        .iter()
+        .filter(|l| l.starts_with("broken-"))
+        .count();
+    let dropped_intent = 20 - kept_intent;
+    let dropped_owner = 20 - kept_owner;
+    let dropped_broken = 18 - kept_broken;
+    assert!(
+        dropped_intent + dropped_owner + dropped_broken > 0,
+        "{sixty_lines:#?}"
+    );
+    for (name, dropped) in [
+        ("intent", dropped_intent),
+        ("owner", dropped_owner),
+        ("broken", dropped_broken),
+    ] {
+        if dropped > 0 {
+            let expected = format!("{name}: {dropped} not shown");
+            assert!(
+                last.contains(&expected),
+                "expected `{expected}` in `{last}`"
+            );
+        }
+    }
 }
