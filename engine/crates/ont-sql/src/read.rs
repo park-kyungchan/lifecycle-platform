@@ -77,25 +77,30 @@ pub enum PushdownForm {
     Boolean,
 }
 
-/// Optional R6-preserving predicate pushdown hint for
-/// [`DomainRead::object_view_projected_page`]: narrows scanned live heads to a
-/// sound superset of the R6 candidates for an equality / `in` condition on a
-/// single indexed reference or scalar property while Rust post-verification
-/// keeps exact R6 parity (`specs/ont/read-sql.md` R46).
+/// One necessary `eq` or `in` leaf pushed to PostgreSQL (`specs/ont/read-sql.md` R46).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidatePushdown {
+pub struct PushdownTerm {
     /// Declared equality / `in` property name (validated schema identifier).
     pub property: String,
+    /// The JSON type the declaration gives a value of `property`.
+    pub json_type: JsonType,
     /// The indexed expression of `property` compared with `values`.
     pub form: PushdownForm,
     /// The values one of which `property` holds, written as `form` says.
     pub values: Vec<String>,
+}
+
+/// Optional R6-preserving predicate pushdown hint for
+/// [`DomainRead::object_view_projected_page`]: narrows scanned live heads to a
+/// sound superset of the narrowed `search` and `render` candidates for
+/// necessary `eq` / `in` leaves on indexed reference or scalar properties while
+/// Rust post-verification keeps exact parity (`specs/ont/read-sql.md` R46).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePushdown {
     /// Current query timestamp (`ctx.now`).
     pub now_unix: u64,
-    /// Every declared property the filter compares, `property` included, with
-    /// the JSON type its declaration gives a value: a head holding no value of
-    /// that type in one of them is admitted.
-    pub used: Vec<(String, JsonType)>,
+    /// Necessary equality / `in` terms in filter order (nonempty, at most 4 terms).
+    pub terms: Vec<PushdownTerm>,
 }
 
 /// Source provenance of the latest `schema_installs` row.
