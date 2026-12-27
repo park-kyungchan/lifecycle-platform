@@ -16,6 +16,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 URL_REPO_RE = re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
 HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
+IGNORED_BUILD_DIRS = frozenset({"node_modules", "target", ".venv", "__pycache__", ".git"})
 FAULTS_LINE_RE = re.compile(r"^faults: [0-9]+$")
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_creation")
 PLACEHOLDERS = ("{{base}}", "{{head}}", "{{goal}}")
@@ -132,7 +133,7 @@ def find_private_changed(changed):
 
 
 def find_sensitive_ignored(git):
-    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"])
+    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-o", "-i", "--exclude-standard", "-z"])
     if proc.returncode != 0:
         raise RuntimeError("git ls-files ignored check failed")
     hits = []
@@ -141,6 +142,8 @@ def find_sensitive_ignored(git):
             continue
         path = raw.decode("utf-8", "surrogateescape")
         parts = [p for p in path.rstrip("/").split("/") if p]
+        if any(part in IGNORED_BUILD_DIRS for part in parts):
+            continue
         if any(SENSITIVE_WORD_RE.search(part) for part in parts):
             hits.append(path)
     return hits

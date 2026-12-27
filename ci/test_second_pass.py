@@ -407,6 +407,25 @@ class SecondPassTest(unittest.TestCase):
         self.assertFalse(Path(f"{self.out}.prompt.md").exists())
         self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
 
+    def test_ignored_nested_dir_sensitive_path_refused(self):
+        (self.wt / ".gitignore").write_text("data/\nbuild/\n", encoding="utf-8")
+        _git(self.wt, "add", ".gitignore")
+        _git(self.wt, "commit", "-qm", "gitignore-dirs")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        for rel in ("data/students.csv", "build/private/roster.csv"):
+            full = self.wt / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text("x\n", encoding="utf-8")
+            p = self._run(
+                ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+                {"pr_head": head2},
+            )
+            full.unlink()
+            self.assertEqual(p.returncode, 1, rel)
+            self.assertIn(rel, p.stderr)
+            self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+            self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
     def test_ignored_target_and_node_modules_pass(self):
         (self.wt / ".gitignore").write_text("target/\nnode_modules/\n", encoding="utf-8")
         _git(self.wt, "add", ".gitignore")
@@ -414,8 +433,12 @@ class SecondPassTest(unittest.TestCase):
         head2 = _git(self.wt, "rev-parse", "HEAD")
         (self.wt / "target/debug").mkdir(parents=True)
         (self.wt / "target/debug/app").write_text("bin\n", encoding="utf-8")
+        (self.wt / "target/private").mkdir(parents=True)
+        (self.wt / "target/private/x").write_text("bin\n", encoding="utf-8")
         (self.wt / "node_modules/pkg").mkdir(parents=True)
         (self.wt / "node_modules/pkg/index.js").write_text("ok\n", encoding="utf-8")
+        (self.wt / "node_modules/x").mkdir(parents=True)
+        (self.wt / "node_modules/x/private.js").write_text("ok\n", encoding="utf-8")
         p = self._run(
             ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
             {"pr_head": head2},
