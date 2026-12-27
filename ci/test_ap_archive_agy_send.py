@@ -674,6 +674,7 @@ class AgySendTableTest(unittest.TestCase):
             ("socket", False),
             ("pipe", False),
             ("empty_dir", True),
+            ("held_empty_dir", False),
             ("second_dir_clean", True),
             ("second_dir_symlink", False),
             ("hard_link", False),
@@ -708,7 +709,7 @@ class AgySendTableTest(unittest.TestCase):
                     self.addCleanup(sock.close)
                 elif shape == "pipe":
                     os.mkfifo(os.path.join(brain_s, "p.fifo"))
-                elif shape == "empty_dir":
+                elif shape in ("empty_dir", "held_empty_dir"):
                     ed = os.path.join(brain_s, "empty-sub")
                     os.makedirs(ed)
                     os.utime(ed, (OLD_TS, OLD_TS))
@@ -731,6 +732,12 @@ class AgySendTableTest(unittest.TestCase):
                     os.utime(unreadable_path, (OLD_TS, OLD_TS))
                 os.utime(brain_s, (OLD_TS, OLD_TS))
 
+                held = ()
+                if shape == "held_empty_dir":
+                    _write_ts(os.path.join(st, "held-paths.json"), json.dumps({"schema_version": 1, "held": [ed]}).encode(), OLD_TS)
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        held = ap.load_held_paths(ap.State())
+                    self.assertEqual(len(held), 1)
                 orig_lsdir = ap.lsdir
                 def fake_lsdir(p):
                     if unreadable_path and os.path.normpath(p) == os.path.normpath(unreadable_path):
@@ -742,7 +749,7 @@ class AgySendTableTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, env, clear=True), \
                      mock.patch.object(ap, "lsdir", side_effect=fake_lsdir):
                     selected = ap.select_agy_sessions(int(NOW.timestamp() - DAY) * 10**9)
-                    go, _cov, kept, _ls, _lb = ap._filter_agy_units(selected, (), set(), {"parents": {}})
+                    go, _cov, kept, _ls, _lb = ap._filter_agy_units(selected, held, set(), {"parents": {}})
                     if shape == "unreadable_dir":
                         # Dropped by select_agy_sessions (never sent), and kept_judged if seen by _filter_agy_units
                         self.assertEqual(len(go), 0, f"{shape}: must not be sent")
@@ -813,6 +820,20 @@ class AgySendTableTest(unittest.TestCase):
                     else:
                         self.assertEqual(out["deleted"], 0, f"{shape}: kept unit was deleted")
                         self.assertTrue(os.path.lexists(db_s), f"{shape}: db deleted on kept unit")
+                    if shape == "held_empty_dir":
+                        # Its files already gone (deleted by hand): the held directory still stays.
+                        for p in files: os.unlink(p)
+                        try:
+                            with mock.patch.object(ap, "ont_raw_envelope", side_effect=fake_env), \
+                                 mock.patch.object(ap, "ont_fn", return_value=("ok", "ok")), \
+                                 mock.patch.object(ap, "ont", return_value=("ok", {"outcome": "applied"})), \
+                                 mock.patch.object(ap, "list_remote", return_value=[{"Name": f"{rid}.tar.zst.gpg", "ID": "id-1", "Size": 100, "Hashes": {"md5": "0123456789abcdef0123456789abcdef"}}]), \
+                                 mock.patch.object(ap.State, "lock", track_lock):
+                                with open(os.path.join(st, "log.jsonl"), "w", encoding="utf-8") as f: f.write(json.dumps(rec) + "\n")
+                                ap.do_prune_policy(rid, {"--policy": "p1", "--client": "c", "--agent": "a", "--session": "s"})
+                        finally:
+                            for s in saved_states: s.unlock()
+                        self.assertTrue(os.path.isdir(ed))
 
 
 if __name__ == "__main__":

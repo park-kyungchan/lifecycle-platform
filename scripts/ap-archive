@@ -3788,7 +3788,7 @@ def _filter_agy_units(selected, held, covered, cache):
             kept_judged += 1; continue
         key, sid, db_rel, bdir, rs = units[0]
         mpaths = {r["path"] for r in rs}
-        if any(not isinstance(_walk_unit_extra(bd, mpaths), list) for bd in _agy_brain_dirs(key, bdir, rs)) \
+        if any(not isinstance(ex := _walk_unit_extra(bd, mpaths), list) or _dirs_held(ex, held, cache) for bd in _agy_brain_dirs(key, bdir, rs)) \
                 or agy_unit_verdict(key, sid, db_rel, bdir, rs, held, active_ids, open_inos, cache) != "go":
             kept_judged += 1; continue
         go.append((sum(s for _, s in files), len(files), max(st.st_mtime_ns for st in sts), units[0][0], files, nlinks))
@@ -4152,6 +4152,8 @@ def finish_policy_prune(state, rec, policy_key, client, agent, session, precheck
         if k != "ok" or g.get("outcome") not in ("applied", "already_applied"): raise fail("policy_apply_refused", rec)
     new = dict(rec, state="closed", prune_policy_id=use_key, client=client, agent=agent)
     state.append(new); return new
+def _dirs_held(dirs, held, cache):
+    return bool(held) and any(_path_matches_held(d, held, _init_held_cache(cache, held)) for d in dirs)
 def _walk_unit_extra(unit_dir, manifest_paths):
     try: dst = os.lstat(unit_dir)
     except FileNotFoundError: return []
@@ -4244,12 +4246,12 @@ def do_prune_policy(rid, opts):
             if not todo:
                 if not dry_run:
                     for bd in bdirs:
-                        if isinstance(ex := _walk_unit_extra(bd, set()), list): _remove_dirs_list(ex)
+                        if isinstance(ex := _walk_unit_extra(bd, set()), list): _remove_dirs_list([d for d in ex if not _dirs_held([d], held, real_cache)])
                 continue
             mpaths, extra = {r["path"] for r in rs}, []
             bad_ex = next((ex for bd in bdirs if not isinstance(ex := _walk_unit_extra(bd, mpaths), list) or (extra.extend(ex) and False)), None)
             if bad_ex is not None: counts["kept_protected"] += len(todo); _add_r(bad_ex, len(todo)); continue
-            verdict = agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
+            verdict = "held" if _dirs_held(extra, held, real_cache) else agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
             open_inos = open_inodes()

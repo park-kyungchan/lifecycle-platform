@@ -43,6 +43,9 @@ SCALE = max(1, int(os.environ.get("AP_WALK_SCALE", "1")))
 DEFAULT_RUNNER_SEEDS = int(os.environ.get("AP_WALK_SEEDS_RUNNER", str(120 * SCALE)))
 DEFAULT_DELETE_SEEDS = int(os.environ.get("AP_WALK_SEEDS_DELETE", str(60 * SCALE)))
 
+if min(DEFAULT_RUNNER_SEEDS, DEFAULT_DELETE_SEEDS) < 1:
+    raise SystemExit("AP_WALK_SEEDS_RUNNER and AP_WALK_SEEDS_DELETE must be at least 1: a walk without a seed shows nothing")
+
 UUIDS = (
     "11111111-1111-4111-8111-111111111111",
     "22222222-2222-4222-8222-222222222222",
