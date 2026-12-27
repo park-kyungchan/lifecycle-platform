@@ -1,4 +1,4 @@
-"""Tests of scripts/ap-observatory-record against specs/ap/observatory.md (R1-R21, R23-R24).
+"""Tests of scripts/ap-observatory-record against specs/ap/observatory.md (R1-R21, R23-R29).
 
 Uses only Python's standard library, synthetic data, fake child binaries (ont, herdr, systemctl,
 git) first on PATH, and AP_OBSERVATORY_ROOT to isolate every host path. Never sleeps, calls the
@@ -7,6 +7,7 @@ network, or reads real host state.
 import copy
 import datetime as dt
 import errno
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -4249,6 +4250,894 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
                 self.assertEqual(sl["ok"], exp_ok)
                 self.assertEqual(sl["read_at"], READ_AT if exp_ok else None)
                 self.assertEqual(sorted(r["id"] for r in inp["log"]), sorted(["am-1", hashlib.sha256(b"rq-1").hexdigest()[:32]]))
+
+
+class TestExplanationsAndRoad(ObservatoryTestBase):
+    def _write_explain_file(self, rel: str, content: bytes, mtime: str = "2026-12-25T12:00:00Z") -> tuple[Path, str]:
+        p = self.fs_root / rel.lstrip("/")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+        self._set_mtime(p, mtime)
+        return p, hashlib.sha256(content).hexdigest()
+
+    def _write_sources_json(self, path: Path, items: list[dict], *, units: list[str] | None = None, workflows: list[str] | None = None, checked_at: str = READ_AT) -> Path:
+        payload = {
+            "v": "observatory-sources/v1",
+            "checked_at": checked_at,
+            "items": items,
+            "known": {
+                "units": units if units is not None else [],
+                "workflows": workflows if workflows is not None else [],
+            },
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    # spec: specs/ap/observatory.md#R1
+    # spec: specs/ap/observatory.md#R25
+    # spec: specs/ap/observatory.md#R27
+    # spec: specs/ap/observatory.md#R28
+    def test_explanations_states_and_order_when_files_differ(self) -> None:
+        _, sha_same = self._write_explain_file(
+            "root/.agents/doc-same.md", b"alpha line\nbeta line\n", "2026-12-25T08:00:00Z"
+        )
+        _, _sha_kept = self._write_explain_file(
+            "root/workspace/platforms/lifecycle-platform/doc-kept.md", b"keep me\nextra edit\n", "2026-12-25T09:00:00Z"
+        )
+        _, sha_kept_newer = self._write_explain_file(
+            "root/.agents/doc-kept-newer.md", b"keep me too\nupdated\n", "2026-12-25T15:00:00Z"
+        )
+        _, _sha_changed = self._write_explain_file(
+            "root/.agents/doc-changed.md", b"new words only\n", "2026-12-25T10:00:00Z"
+        )
+        _, sha_changed_newer = self._write_explain_file(
+            "root/.agents/doc-changed-newer.md", b"other text\n", "2026-12-25T16:00:00Z"
+        )
+        big = self.fs_root / "root/.agents/too-big.md"
+        big.parent.mkdir(parents=True, exist_ok=True)
+        big.write_bytes(b"a" * 2_000_001)
+        sha_big = hashlib.sha256(b"a" * 10).hexdigest()
+        (self.fs_root / "root/.agents/a-dir").mkdir(parents=True, exist_ok=True)
+        _, sha_out = self._write_explain_file("etc/outside.md", b"outside\n", "2026-12-25T11:00:00Z")
+        wrong_sha = "f" * 64
+        items = [
+            {"id": "z-same", "files": [{"path": "/root/.agents/doc-same.md", "sha256": sha_same.upper(), "passages": ["alpha line"]}]},
+            {"id": "a-same-empty-passages", "files": [{"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": []}]},
+            {"id": "b-kept", "files": [{"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]}]},
+            {"id": "c-changed", "files": [{"path": "/root/.agents/doc-changed.md", "sha256": wrong_sha, "passages": ["old words"]}]},
+            {"id": "d-miss-absent", "files": [{"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []}]},
+            {"id": "e-miss-big", "files": [{"path": "/root/.agents/too-big.md", "sha256": sha_big, "passages": []}]},
+            {"id": "f-miss-dir", "files": [{"path": "/root/.agents/a-dir", "sha256": wrong_sha, "passages": []}]},
+            {"id": "g-miss-outside", "files": [{"path": "/etc/outside.md", "sha256": sha_out, "passages": ["outside"]}]},
+            {"id": "h-miss-rel", "files": [{"path": "root/.agents/doc-same.md", "sha256": sha_same, "passages": []}]},
+            {"id": "i-empty-files", "files": []},
+            # Precedence when files of one item differ: missing > changed > kept > same.
+            {
+                "id": "m-same-kept",
+                "files": [
+                    {"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": ["alpha line"]},
+                    {"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]},
+                ],
+            },
+            {
+                "id": "n-kept-changed-newer-kept",
+                "files": [
+                    {"path": "/root/.agents/doc-kept-newer.md", "sha256": wrong_sha, "passages": ["keep me too"]},
+                    {"path": "/root/.agents/doc-changed.md", "sha256": sha_kept_newer, "passages": ["old words"]},
+                ],
+            },
+            {
+                "id": "o-kept-changed-newer-changed",
+                "files": [
+                    {"path": "/root/workspace/platforms/lifecycle-platform/doc-kept.md", "sha256": wrong_sha, "passages": ["keep me"]},
+                    {"path": "/root/.agents/doc-changed-newer.md", "sha256": wrong_sha, "passages": ["missing text"]},
+                ],
+            },
+            {
+                "id": "p-missing-changed",
+                "files": [
+                    {"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []},
+                    {"path": "/root/.agents/doc-changed.md", "sha256": wrong_sha, "passages": ["old words"]},
+                ],
+            },
+            {
+                "id": "q-missing-same",
+                "files": [
+                    {"path": "/root/.agents/no-such-file.md", "sha256": wrong_sha, "passages": []},
+                    {"path": "/root/.agents/doc-same.md", "sha256": sha_same, "passages": ["alpha line"]},
+                ],
+            },
+        ]
+        all_units = sorted(p.name for p in (REPO_ROOT / "deploy").iterdir() if p.is_file() and p.name.endswith((".service", ".timer")))
+        all_wfs = sorted(p.name for p in (REPO_ROOT / ".github/workflows").iterdir() if p.is_file() and p.name.endswith(".yml"))
+        self.assertGreaterEqual(len(all_units), 2)
+        self.assertGreaterEqual(len(all_wfs), 1)
+        src_file = self._write_sources_json(
+            self.root / "sources.json",
+            items,
+            units=all_units[:-2] + ["not-a-real-unit.service"],
+            workflows=all_wfs[:-1] + ["extra.yml"],
+        )
+
+        # Without the options, neither file is read and both members are null.
+        res_none = self.run_cli(["collect", "--state", str(self.root / "st-none"), "--now", READ_AT])
+        self.assertEqual(res_none.returncode, 0, res_none.stderr)
+        inp_none = json.loads(res_none.stdout)
+        self.assertIsNone(inp_none["explanations"])
+        self.assertIsNone(inp_none["levels"])
+        _, rec_none = self.project(inp_none)
+        self.assertIsNone(rec_none["explained"])
+        self.assertIsNone(rec_none["unexplained"])
+        self.assertEqual(rec_none["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None})
+
+        # With --explanations, run writes a valid record with explained + unexplained.
+        res = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        rec = json.loads(self.out.read_text(encoding="utf-8"))
+        chk = self.run_cli(["check", str(self.out)])
+        self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+        got = {it["id"]: (it["state"], it["since"]) for it in rec["explained"]}
+        self.assertEqual([it["id"] for it in rec["explained"]], sorted(got))
+        self.assertNotIn("i-empty-files", got)
+        self.assertEqual(got["z-same"], ("same", None))
+        self.assertEqual(got["a-same-empty-passages"], ("same", None))
+        self.assertEqual(got["b-kept"], ("kept", "2026-12-25T09:00:00Z"))
+        self.assertEqual(got["c-changed"], ("changed", "2026-12-25T10:00:00Z"))
+        self.assertEqual(got["d-miss-absent"], ("missing", None))
+        self.assertEqual(got["e-miss-big"], ("missing", None))
+        self.assertEqual(got["f-miss-dir"], ("missing", None))
+        self.assertEqual(got["g-miss-outside"], ("missing", None))
+        self.assertEqual(got["h-miss-rel"], ("missing", None))
+        self.assertEqual(got["m-same-kept"], ("kept", "2026-12-25T09:00:00Z"))
+        self.assertEqual(got["n-kept-changed-newer-kept"], ("changed", "2026-12-25T15:00:00Z"))
+        self.assertEqual(got["o-kept-changed-newer-changed"], ("changed", "2026-12-25T16:00:00Z"))
+        self.assertEqual(got["p-missing-changed"], ("missing", "2026-12-25T10:00:00Z"))
+        self.assertEqual(got["q-missing-same"], ("missing", None))
+        self.assertEqual(rec["unexplained"], {"units": 2, "workflows": 1})
+
+    # spec: specs/ap/observatory.md#R25
+    def test_explanations_symlink_escape_and_cross_root(self) -> None:
+        outside_abs = self.root / "outside-secret.txt"
+        outside_abs.write_bytes(b"secret\n")
+        outside_rel, sha_rel = self._write_explain_file("etc/outside-rel.txt", b"rel\n")
+        _, sha_sib = self._write_explain_file("root/.agents-extra/sib.txt", b"sib\n")
+        inside_other, sha_other = self._write_explain_file(
+            "root/workspace/platforms/lifecycle-platform/real.md", b"ok content\n"
+        )
+        agents_dir = self.fs_root / "root/.agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        (agents_dir / "link-abs").symlink_to(outside_abs)
+        (agents_dir / "link-rel").symlink_to(os.path.relpath(outside_rel, agents_dir))
+        (agents_dir / "link-sib").symlink_to(self.fs_root / "root/.agents-extra/sib.txt")
+        (agents_dir / "link-cross").symlink_to(inside_other)
+        src_file = self._write_sources_json(
+            self.root / "sources-links.json",
+            [
+                {"id": "link-abs", "files": [{"path": "/root/.agents/link-abs", "sha256": hashlib.sha256(b"secret\n").hexdigest(), "passages": ["secret"]}]},
+                {"id": "link-rel", "files": [{"path": "/root/.agents/link-rel", "sha256": sha_rel, "passages": ["rel"]}]},
+                {"id": "link-sib", "files": [{"path": "/root/.agents/link-sib", "sha256": sha_sib, "passages": ["sib"]}]},
+                {"id": "link-cross", "files": [{"path": "/root/.agents/link-cross", "sha256": sha_other, "passages": ["ok content"]}]},
+            ],
+        )
+        res = self.run_cli([
+            "collect", "--state", str(self.state), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        _, rec = self.project(json.loads(res.stdout))
+        got = {it["id"]: (it["state"], it["since"]) for it in rec["explained"]}
+        self.assertEqual(got, {
+            "link-abs": ("missing", None),
+            "link-cross": ("same", None),
+            "link-rel": ("missing", None),
+            "link-sib": ("missing", None),
+        })
+
+    # spec: specs/ap/observatory.md#R25
+    # spec: specs/ap/observatory.md#R27
+    def test_explanations_oversize_and_invalid_forms_give_null(self) -> None:
+        _, sha_ok = self._write_explain_file("root/.agents/f.md", b"ok\n")
+        good_file = {"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": ["ok"]}
+        bad_cases: list[tuple[str, str]] = [
+            ("bad-json", "{nope"),
+            ("array", "[]"),
+            ("wrong-v", json.dumps({"v": "observatory-sources/v2", "checked_at": READ_AT, "items": [], "known": {"units": [], "workflows": []}})),
+            ("bad-time", json.dumps({"v": "observatory-sources/v1", "checked_at": "bad", "items": [], "known": {"units": [], "workflows": []}})),
+            ("extra-top", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [], "known": {"units": [], "workflows": []}, "extra": 1})),
+            ("bad-known", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [], "known": {"units": [1], "workflows": []}})),
+            ("61-items", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": f"i-{n}", "files": []} for n in range(61)], "known": {"units": [], "workflows": []}})),
+            ("21-files", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [good_file] * 21}], "known": {"units": [], "workflows": []}})),
+            ("11-passages", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": ["ok"] * 11}]}], "known": {"units": [], "workflows": []}})),
+            ("bad-id", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "Bad_ID", "files": [good_file]}], "known": {"units": [], "workflows": []}})),
+            ("dup-id", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "dup", "files": [good_file]}, {"id": "dup", "files": [good_file]}], "known": {"units": [], "workflows": []}})),
+            ("bad-sha", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": "abc", "passages": ["ok"]}]}], "known": {"units": [], "workflows": []}})),
+            ("bad-passage", json.dumps({"v": "observatory-sources/v1", "checked_at": READ_AT, "items": [{"id": "i-1", "files": [{"path": "/root/.agents/f.md", "sha256": sha_ok, "passages": [123]}]}], "known": {"units": [], "workflows": []}})),
+            ("oversize", "x" * 1_000_001),
+        ]
+        # Absent file.
+        res_abs = self.run_cli(["collect", "--state", str(self.root / "st-abs"), "--now", READ_AT, "--explanations", str(self.root / "missing.json")])
+        self.assertEqual((res_abs.returncode, res_abs.stderr), (0, ""))
+        _, rec_abs = self.project(json.loads(res_abs.stdout))
+        self.assertIsNone(rec_abs["explained"])
+        self.assertIsNone(rec_abs["unexplained"])
+
+        for label, body in bad_cases:
+            with self.subTest(case=label):
+                p = self.root / f"src-{label}.json"
+                p.write_text(body, encoding="utf-8")
+                res = self.run_cli(["collect", "--state", str(self.root / f"st-{label}"), "--now", READ_AT, "--explanations", str(p)])
+                self.assertEqual((res.returncode, res.stderr), (0, ""))
+                inp = json.loads(res.stdout)
+                self.assertIsNone(inp["explanations"], label)
+                _, rec = self.project(inp)
+                self.assertIsNone(rec["explained"], label)
+                self.assertIsNone(rec["unexplained"], label)
+
+        # Valid empty items list produces [] (not null) and real unexplained counts.
+        empty_p = self._write_sources_json(self.root / "src-empty.json", [])
+        res_e = self.run_cli(["collect", "--state", str(self.root / "st-empty"), "--now", READ_AT, "--explanations", str(empty_p)])
+        self.assertEqual((res_e.returncode, res_e.stderr), (0, ""))
+        _, rec_e = self.project(json.loads(res_e.stdout))
+        self.assertEqual(rec_e["explained"], [])
+        self.assertIsInstance(rec_e["unexplained"]["units"], int)
+        self.assertIsInstance(rec_e["unexplained"]["workflows"], int)
+
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_fresh_stale_27h_and_invalid(self) -> None:
+        since_ts = "2026-12-25T10:00:00Z"
+        lv_ok = self.root / "levels-ok.json"
+        lv_ok.write_text(json.dumps({
+            "at": at_offset(READ_AT, minutes=-10),
+            "steps": [
+                {"repository": "secret-repo", "step": "other_step", "n": 3, "median_s": 10, "level_s": 12, "level_since": since_ts},
+                {"repository": "secret-repo", "step": "ci_wall_rust_s", "n": 8, "median_s": 123.9, "level_s": 120, "level_since": since_ts},
+            ],
+        }), encoding="utf-8")
+        res = self.run_cli(["collect", "--state", str(self.state), "--now", READ_AT, "--levels", str(lv_ok)])
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertNotIn("secret-repo", res.stdout)
+        _, rec = self.project(json.loads(res.stdout))
+        self.assertEqual(rec["road"], {"check_s": 123, "check_since": since_ts, "looks": None, "repairs": None})
+
+        # Exactly 26h old is kept; 27h old gives null for both check_s and check_since.
+        for label, hrs, exp in (("26h", -26, (123, since_ts)), ("27h", -27, (None, None))):
+            with self.subTest(age=label):
+                p = self.root / f"levels-{label}.json"
+                p.write_text(json.dumps({
+                    "at": at_offset(READ_AT, hours=hrs),
+                    "steps": [{"repository": "r", "step": "ci_wall_rust_s", "n": 5, "median_s": 123, "level_s": 120, "level_since": since_ts}],
+                }), encoding="utf-8")
+                r = self.run_cli(["collect", "--state", str(self.root / f"st-lv-{label}"), "--now", READ_AT, "--levels", str(p)])
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                inp = json.loads(r.stdout)
+                self.assertIsNotNone(inp["levels"])
+                _, rc = self.project(inp)
+                self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), exp)
+
+        # Absent, malformed, or missing step -> both null.
+        for label, body in (
+            ("absent", None),
+            ("bad-json", "{bad"),
+            ("no-step", json.dumps({"at": READ_AT, "steps": []})),
+            ("bad-median", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": "no", "level_since": since_ts}]})),
+            ("bad-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 10, "level_since": "nope"}]})),
+            ("null-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 55, "level_since": None}]})),
+        ):
+            with self.subTest(case=label):
+                p = self.root / f"lv-{label}.json"
+                if body is not None:
+                    p.write_text(body, encoding="utf-8")
+                r = self.run_cli(["collect", "--state", str(self.root / f"st-lvb-{label}"), "--now", READ_AT, "--levels", str(p)])
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                _, rc = self.project(json.loads(r.stdout))
+                if label == "null-since":
+                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (55, None))
+                else:
+                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (None, None))
+
+    # spec: specs/ap/observatory.md#R26
+    def test_road_41_first_looks_keeps_newest_40(self) -> None:
+        log = []
+        base = "2026-12-25T02:00:00Z"
+        # Oldest round-1 review (#0) is repair; among #1..#40 exactly 5 are repair.
+        repair_indices = {0, 2, 10, 20, 30, 40}
+        for i in range(41):
+            t_start = at_offset(base, minutes=i * 2)
+            t_end = at_offset(base, minutes=i * 2 + 1)
+            rk = f"rv-{i:02d}"
+            verdict = "repair" if i in repair_indices else ("abandoned" if i == 5 else "accept")
+            log.append(make_log_row(f"s-{i:02d}", t_start, "start_unit_review", keys={"review": rk}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": i + 1}))
+            log.append(make_log_row(f"c-{i:02d}", t_end, "close_unit_review", p={"review": rk, "verdict": verdict}))
+        # Round-2 repair, unfinished review, and review without PR must not count.
+        log.append(make_log_row("s-r2", at_offset(base, minutes=200), "start_unit_review", keys={"review": "rv-r2"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 1}))
+        log.append(make_log_row("c-r2", at_offset(base, minutes=201), "close_unit_review", p={"review": "rv-r2", "verdict": "repair"}))
+        log.append(make_log_row("s-open", at_offset(base, minutes=210), "start_unit_review", keys={"review": "rv-open"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 99}))
+        log.append(make_log_row("s-nopr", at_offset(base, minutes=220), "start_unit_review", keys={"review": "rv-nopr"}, p={"intent": "w1", "model": "opus", "repository": "o/r"}))
+        log.append(make_log_row("c-nopr", at_offset(base, minutes=221), "close_unit_review", p={"review": "rv-nopr", "verdict": "repair"}))
+        log.append(make_log_row("s-badv", at_offset(base, minutes=230), "start_unit_review", keys={"review": "rv-badv"}, p={"intent": "w1", "model": "opus", "repository": "o/r", "pull_request": 100}))
+        log.append(make_log_row("c-badv", at_offset(base, minutes=231), "close_unit_review", p={"review": "rv-badv", "verdict": "other"}))
+
+        _, rec = self.project(make_inputs(intents=[make_intent("w1")], log=log))
+        self.assertEqual(rec["road"]["looks"], 40)
+        self.assertEqual(rec["road"]["repairs"], 5)
+
+    # spec: specs/ap/observatory.md#R28
+    # spec: specs/ap/observatory.md#R20
+    # spec: specs/ap/observatory.md#R2
+    def test_old_record_passes_check_and_new_members_enforce_schema_and_r20(self) -> None:
+        old_rec = make_valid_record()
+        for k in ("explained", "road", "unexplained"):
+            self.assertNotIn(k, old_rec)
+        old_p = self.root / "old-rec.json"
+        old_p.write_text(json.dumps(old_rec), encoding="utf-8")
+        chk = self.run_cli(["check", str(old_p)])
+        self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+        # Null values also pass check.
+        null_rec = {**old_rec, "explained": None, "road": None, "unexplained": None}
+        null_p = self.root / "null-rec.json"
+        null_p.write_text(json.dumps(null_rec), encoding="utf-8")
+        chk_n = self.run_cli(["check", str(null_p)])
+        self.assertEqual((chk_n.returncode, chk_n.stdout, chk_n.stderr), (0, "", ""))
+
+        # Closed objects reject extra properties; safety rules reject bad ids.
+        # Note: _validate_node reports `any_of@/<field>` when every branch of an `anyOf` fails.
+        mod = self._mod()
+        bad_cases = [
+            ("explained", {**old_rec, "explained": [{"id": "ok-1", "state": "same", "since": None, "extra": 1}]}, "any_of@/explained", "extra@/explained/0/extra"),
+            ("road", {**old_rec, "road": {"check_s": 1, "check_since": None, "looks": 1, "repairs": 0, "extra": 1}}, "any_of@/road", "extra@/road/extra"),
+            ("unexplained", {**old_rec, "unexplained": {"units": 0, "workflows": 0, "extra": 1}}, "any_of@/unexplained", "extra@/unexplained/extra"),
+            ("explained", {**old_rec, "explained": [{"id": SENTINEL_HEX40, "state": "same", "since": None}]}, "any_of@/explained", "hex_run@/explained/0/id"),
+            ("explained", {**old_rec, "explained": [{"id": "ok-1", "state": "unknown", "since": None}]}, "any_of@/explained", "enum@/explained/0/state"),
+            ("explained", {**old_rec, "explained": [{"id": f"i-{n}", "state": "same", "since": None} for n in range(61)]}, "any_of@/explained", "max_items@/explained"),
+        ]
+        for idx, (field, doc, exp_cli, exp_inner) in enumerate(bad_cases):
+            with self.subTest(fault=exp_inner):
+                bp = self.root / f"bad-{idx}.json"
+                bp.write_text(json.dumps(doc), encoding="utf-8")
+                r = self.run_cli(["check", str(bp)])
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr.strip(), exp_cli)
+                inner: list[str] = []
+                mod._validate_node(doc[field], self.schema_data["properties"][field]["anyOf"][0], f"/{field}", inner)
+                self.assertIn(exp_inner, inner)
+
+        # project filters out 40-hex id and ignores smuggled path/passage fields (R2, R20).
+        inp = make_inputs(
+            explanations={
+                "items": [
+                    {"id": SENTINEL_HEX40, "state": "changed", "since": READ_AT, "path": SENTINEL_PATH, "passages": [SENTINEL_SENTENCE]},
+                    {"id": "kept-item", "state": "same", "since": None, "path": SENTINEL_PATH},
+                ],
+                "unexplained": {"units": 1, "workflows": 2},
+            },
+            levels={"at": READ_AT, "check_s": 42, "check_since": READ_AT, "repository": SENTINEL_PATH},
+        )
+        raw, rec = self.project(inp)
+        self.assertEqual(rec["explained"], [{"id": "kept-item", "state": "same", "since": None}])
+        self.assertEqual(rec["unexplained"], {"units": 1, "workflows": 2})
+        self.assertEqual(rec["road"]["check_s"], 42)
+        self.assertNotIn(SENTINEL_PATH, raw.stdout)
+        self.assertNotIn(SENTINEL_SENTENCE, raw.stdout)
+        self.assertNotIn(SENTINEL_HEX40, raw.stdout)
+
+    # spec: specs/ap/observatory.md#R25
+    def test_no_path_hash_or_passage_reaches_inputs_record_or_stderr(self) -> None:
+        passage_secret = f"UNIQUE-PASSAGE-{SENTINEL_SENTENCE}-{SENTINEL_HANGUL}"
+        path_secret = "/root/.agents/unique-secret-dir/unique-secret-file.md"
+        _, real_sha = self._write_explain_file(
+            path_secret, f"different body {SENTINEL_EMAIL}\n".encode("utf-8"), "2026-12-25T12:00:00Z"
+        )
+        src_file = self._write_sources_json(
+            self.root / "sources-leak.json",
+            [
+                {"id": "check-changed", "files": [{"path": path_secret, "sha256": real_sha, "passages": [passage_secret]}]},
+                {"id": "check-missing", "files": [{"path": "/root/.agents/absent-secret-path.md", "sha256": "a" * 64, "passages": ["absent-passage-xyz"]}]},
+            ],
+        )
+        res_c = self.run_cli([
+            "collect", "--state", str(self.state), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual(res_c.returncode, 0)
+        res_r = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT, "--explanations", str(src_file),
+        ])
+        self.assertEqual(res_r.returncode, 0)
+        rec_raw = self.out.read_text(encoding="utf-8")
+        combined = res_c.stdout + res_c.stderr + res_r.stdout + res_r.stderr + rec_raw
+        for secret in (
+            passage_secret,
+            "UNIQUE-PASSAGE",
+            path_secret,
+            "unique-secret-dir",
+            "absent-secret-path.md",
+            "absent-passage-xyz",
+            real_sha,
+            "a" * 64,
+            SENTINEL_HANGUL,
+            SENTINEL_EMAIL,
+        ):
+            self.assertNotIn(secret, combined, f"leaked {secret!r}")
+
+    # spec: specs/ap/observatory.md#R25
+    # spec: specs/ap/observatory.md#R26
+    def test_explanations_and_levels_fifo_and_bad_paths(self) -> None:
+        agents_dir = self.fs_root / "root/.agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        explain_fifo = agents_dir / "a-pipe"
+        os.mkfifo(explain_fifo)
+        (agents_dir / "link-to-pipe").symlink_to(explain_fifo)
+
+        bad_items = [
+            {"id": "fifo-direct", "files": [{"path": "/root/.agents/a-pipe", "sha256": "a" * 64, "passages": []}]},
+            {"id": "fifo-symlink", "files": [{"path": "/root/.agents/link-to-pipe", "sha256": "a" * 64, "passages": []}]},
+            {"id": "path-nul", "files": [{"path": "/root/.agents/bad\x00name", "sha256": "a" * 64, "passages": []}]},
+            {"id": "path-surrogate-hi", "files": [{"path": "/root/.agents/bad\ud800name", "sha256": "a" * 64, "passages": []}]},
+            {"id": "path-surrogate-lo", "files": [{"path": "/root/.agents/bad\udc80name", "sha256": "a" * 64, "passages": []}]},
+        ]
+        src_file = self._write_sources_json(self.root / "sources-bad-paths.json", bad_items)
+        res = self.run_cli(
+            ["collect", "--state", str(self.root / "st-bad-paths"), "--now", READ_AT, "--explanations", str(src_file)],
+            timeout=5,
+        )
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        _, rec = self.project(json.loads(res.stdout))
+        got = {it["id"]: (it["state"], it["since"]) for it in rec["explained"]}
+        self.assertEqual(
+            got,
+            {
+                "fifo-direct": ("missing", None),
+                "fifo-symlink": ("missing", None),
+                "path-nul": ("missing", None),
+                "path-surrogate-hi": ("missing", None),
+                "path-surrogate-lo": ("missing", None),
+            },
+        )
+
+        # Passing a FIFO directly as --explanations or --levels must not block and yields null.
+        exp_fifo = self.root / "exp.fifo"
+        lv_fifo = self.root / "lv.fifo"
+        os.mkfifo(exp_fifo)
+        os.mkfifo(lv_fifo)
+        res_f = self.run_cli(
+            [
+                "collect", "--state", str(self.root / "st-fifos"), "--now", READ_AT,
+                "--explanations", str(exp_fifo), "--levels", str(lv_fifo),
+            ],
+            timeout=5,
+        )
+        self.assertEqual((res_f.returncode, res_f.stderr), (0, ""))
+        inp_f = json.loads(res_f.stdout)
+        self.assertIsNone(inp_f["explanations"])
+        self.assertIsNone(inp_f["levels"])
+        _, rec_f = self.project(inp_f)
+        self.assertIsNone(rec_f["explained"])
+        self.assertIsNone(rec_f["unexplained"])
+        self.assertEqual(rec_f["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None})
+
+        # Direct helper checks for FIFO, NUL, and lone surrogate paths (no exception/traceback).
+        mod = self._mod()
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            real_roots = tuple(os.path.realpath(mod.root_path(r)) for r in mod.EXPLAIN_ROOTS)
+            for bad_fp in (
+                "/root/.agents/a-pipe",
+                "/root/.agents/bad\x00name",
+                "/root/.agents/bad\ud800name",
+                "/root/.agents/bad\udc80name",
+            ):
+                with self.subTest(explained_path=repr(bad_fp)):
+                    self.assertIsNone(mod._read_explained_file(bad_fp, real_roots))
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+        for bad_json_p in (str(exp_fifo), str(self.root / "bad\x00.json"), str(self.root / "bad\ud800.json"), str(self.root / "bad\udc80.json")):
+            with self.subTest(json_path=repr(bad_json_p)):
+                self.assertIsNone(mod.load_json_bounded(bad_json_p, 1024))
+
+
+class TestTimerRest(ObservatoryTestBase):
+    def _install_mark_ont(self) -> Path:
+        mark = self.root / "ont-called.mark"
+        orig = self.bin / "ont-real"
+        if not orig.exists():
+            (self.bin / "ont").rename(orig)
+        write_exec(self.bin / "ont", f'#!/bin/sh\necho called >> "{mark}"\nexec "{orig}" "$@"\n')
+        return mark
+
+    def _write_valid_out(self, made_at: str, path: Path | None = None) -> Path:
+        target = path or self.out
+        rec = make_valid_record()
+        rec["made_at"] = made_at
+        target.write_bytes(self._mod().serialize_record(rec))
+        os.chmod(target, 0o600)
+        return target
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_not_due_writes_nothing_and_reads_no_source(self) -> None:
+        mark = self._install_mark_ont()
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state / "log.json").write_text("[]\n", encoding="utf-8")
+        (self.state / "sources.json").write_text("{}\n", encoding="utf-8")
+
+        for idx, (label, age_s, rest_s) in enumerate((
+            ("same-second", 0, 3300),
+            ("within-rest", 300, 3300),
+            ("exact-boundary", 3300, 3300),
+            ("min-rest-boundary", 1, 1),
+            ("max-rest-boundary", 86400, 86400),
+        )):
+            with self.subTest(case=label):
+                trig = str(1700000000000000 + idx)
+                timer_env = {
+                    **self.env,
+                    "TRIGGER_UNIT": "ap-observatory-record.timer",
+                    "TRIGGER_TIMER_REALTIME_USEC": trig,
+                }
+                self._write_valid_out(at_offset(READ_AT, seconds=-age_s))
+                old_bytes = self.out.read_bytes()
+                old_mtime_ns = self.out.stat().st_mtime_ns
+                state_before = {
+                    p.name: p.read_bytes()
+                    for p in self.state.iterdir()
+                    if p.name not in ("lock", "last-trigger")
+                }
+                mark.unlink(missing_ok=True)
+
+                res = self.run_cli([
+                    "run", "--state", str(self.state), "--out", str(self.out),
+                    "--now", READ_AT, "--timer-rest", str(rest_s),
+                ], env=timer_env)
+                self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "not due\n", ""))
+                self.assertEqual(self.out.read_bytes(), old_bytes)
+                self.assertEqual(self.out.stat().st_mtime_ns, old_mtime_ns)
+                self.assertEqual(
+                    {
+                        p.name: p.read_bytes()
+                        for p in self.state.iterdir()
+                        if p.name not in ("lock", "last-trigger")
+                    },
+                    state_before,
+                )
+                lt = self.state / "last-trigger"
+                self.assertEqual(lt.read_bytes(), f"{trig}\n".encode("ascii"))
+                self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
+                self.assertFalse(mark.exists(), "ont must not be called when not due")
+                self.assertEqual(self.read_calls("ont"), [])
+                self.assertEqual(self.read_calls("herdr"), [])
+                self.assertEqual(self.read_calls("systemctl"), [])
+                self.assertEqual(self.read_calls("git"), [])
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_runs_when_due_future_other_trigger_or_bad_out(self) -> None:
+        mark = self._install_mark_ont()
+        base_trig = 1700000001000000
+        timer_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": str(base_trig),
+        }
+        other_env = {
+            **self.env,
+            "TRIGGER_UNIT": "other.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": str(base_trig),
+        }
+        bad_trig_base = {**self.env, "TRIGGER_UNIT": "ap-observatory-record.timer"}
+        cases = [
+            ("due-by-age", timer_env, 3300, "valid", at_offset(READ_AT, seconds=-3301), True),
+            ("made-at-future", timer_env, 3300, "valid", at_offset(READ_AT, seconds=1), True),
+            ("trigger-absent", self.env, 3300, "valid", READ_AT, False),
+            ("trigger-other", other_env, 3300, "valid", READ_AT, False),
+            ("trigger-usec-missing", bad_trig_base, 3300, "valid", READ_AT, False),
+            ("trigger-usec-empty", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": ""}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-zero", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "0"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-leading-zero", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "0123"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-negative", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "-1"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-plus", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "+123"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-float", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "123.4"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-space", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": " 123 "}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-text", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "abc"}, 3300, "valid", READ_AT, False),
+            ("trigger-usec-too-long", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "1" * 33}, 3300, "valid", READ_AT, False),
+            ("out-absent", timer_env, 3300, "absent", "", True),
+            ("out-bad-json", timer_env, 3300, "bad-json", "", True),
+            ("out-fails-check", timer_env, 3300, "bad-schema", "", True),
+            ("out-fifo", timer_env, 3300, "fifo", "", True),
+        ]
+        for label, env, rest_s, mode, made_at, expect_saved in cases:
+            with self.subTest(case=label):
+                st_dir = self.root / f"st-tr-{label}"
+                out_p = self.out_dir / f"rec-{label}.json"
+                if mode == "valid":
+                    self._write_valid_out(made_at, path=out_p)
+                elif mode == "bad-json":
+                    out_p.write_text("{not json", encoding="utf-8")
+                elif mode == "bad-schema":
+                    bad = make_valid_record()
+                    bad["v"] = "observatory-record/v99"
+                    bad["made_at"] = READ_AT
+                    out_p.write_text(json.dumps(bad), encoding="utf-8")
+                elif mode == "fifo":
+                    os.mkfifo(out_p)
+                mark.unlink(missing_ok=True)
+
+                res = self.run_cli([
+                    "run", "--state", str(st_dir), "--out", str(out_p),
+                    "--now", READ_AT, "--timer-rest", str(rest_s),
+                ], env=env, timeout=5)
+                self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+                self.assertTrue(mark.exists(), f"{label} must call ont")
+                written = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(written["made_at"], READ_AT)
+                lt = st_dir / "last-trigger"
+                if expect_saved:
+                    self.assertEqual(lt.read_bytes(), f"{base_trig}\n".encode("ascii"))
+                    self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
+                else:
+                    self.assertFalse(lt.exists())
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_same_trigger_runs_and_new_trigger_is_not_due(self) -> None:
+        mark = self._install_mark_ont()
+        first_made = at_offset(READ_AT, seconds=-60)
+        self._write_valid_out(first_made)
+        t1_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
+        }
+        t2_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000002000000",
+        }
+
+        # First run with t1: not due, saves t1.
+        r1 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", READ_AT, "--timer-rest", "3300",
+        ], env=t1_env)
+        self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "not due\n", ""))
+        self.assertFalse(mark.exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], first_made)
+        lt = self.state / "last-trigger"
+        self.assertEqual(lt.read_bytes(), b"1700000001000000\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
+
+        # Second run with same t1 (systemd 255 stale env): runs and moves made_at.
+        r2 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", READ_AT, "--timer-rest", "3300",
+        ], env=t1_env)
+        self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+
+        # Third run with new t2: not due again, saves t2, made_at unchanged.
+        mark.unlink(missing_ok=True)
+        later = at_offset(READ_AT, seconds=60)
+        r3 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", later, "--timer-rest", "3300",
+        ], env=t2_env)
+        self.assertEqual((r3.returncode, r3.stdout, r3.stderr), (0, "not due\n", ""))
+        self.assertFalse(mark.exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+        self.assertEqual(lt.read_bytes(), b"1700000002000000\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
+
+        # Due timer run saves its trigger before deciding, so a following manual run with the same trigger still runs.
+        due_st = self.root / "st-due-then-manual"
+        due_out = self.out_dir / "rec-due-then-manual.json"
+        t3_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000003000000",
+        }
+        r4 = self.run_cli([
+            "run", "--state", str(due_st), "--out", str(due_out),
+            "--now", READ_AT, "--timer-rest", "3300",
+        ], env=t3_env)
+        self.assertEqual((r4.returncode, r4.stdout, r4.stderr), (0, "", ""))
+        self.assertEqual((due_st / "last-trigger").read_bytes(), b"1700000003000000\n")
+        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+        r5 = self.run_cli([
+            "run", "--state", str(due_st), "--out", str(due_out),
+            "--now", later, "--timer-rest", "3300",
+        ], env=t3_env)
+        self.assertEqual((r5.returncode, r5.stdout, r5.stderr), (0, "", ""))
+        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], later)
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_broken_link_or_non_regular_last_trigger(self) -> None:
+        mark = self._install_mark_ont()
+        trig = "1700000001000000"
+        timer_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": trig,
+        }
+        first_made = at_offset(READ_AT, seconds=-60)
+        for label, kind, payload in (
+            ("broken-text", "file", b"not-a-number\n"),
+            ("broken-empty", "file", b""),
+            ("broken-utf8", "file", b"\xff\xfe\n"),
+            ("broken-multiline", "file", b"1700000001000000\n1700000002000000\n"),
+            ("broken-oversize", "file", b"1" * 100),
+            ("symlink-same-value", "symlink-live", f"{trig}\n".encode("ascii")),
+            ("symlink-dangling", "symlink-dangling", b""),
+            ("fifo", "fifo", b""),
+        ):
+            with self.subTest(case=label):
+                st_dir = self.root / f"st-lt-{label}"
+                st_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                out_p = self.out_dir / f"rec-lt-{label}.json"
+                self._write_valid_out(first_made, path=out_p)
+                lt = st_dir / "last-trigger"
+                target = self.root / f"target-{label}"
+                target_stat_before = None
+                if kind == "file":
+                    lt.write_bytes(payload)
+                elif kind == "symlink-live":
+                    target.write_bytes(payload)
+                    os.chmod(target, 0o644)
+                    target_stat_before = target.stat()
+                    lt.symlink_to(target)
+                elif kind == "symlink-dangling":
+                    lt.symlink_to(target)
+                elif kind == "fifo":
+                    os.mkfifo(lt)
+                mark.unlink(missing_ok=True)
+
+                r1 = self.run_cli([
+                    "run", "--state", str(st_dir), "--out", str(out_p),
+                    "--now", READ_AT, "--timer-rest", "3300",
+                ], env=timer_env, timeout=5)
+                self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "not due\n", ""))
+                self.assertFalse(mark.exists())
+                self.assertFalse(lt.is_symlink())
+                self.assertTrue(stat.S_ISREG(os.lstat(lt).st_mode))
+                self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
+                self.assertEqual(lt.read_bytes(), f"{trig}\n".encode("ascii"))
+                if kind == "symlink-live":
+                    assert target_stat_before is not None
+                    after = target.stat()
+                    self.assertEqual((after.st_ino, after.st_mtime_ns, after.st_mode), (target_stat_before.st_ino, target_stat_before.st_mtime_ns, target_stat_before.st_mode))
+                    self.assertEqual(target.read_bytes(), payload)
+                elif kind == "symlink-dangling":
+                    self.assertFalse(target.exists())
+
+                r2 = self.run_cli([
+                    "run", "--state", str(st_dir), "--out", str(out_p),
+                    "--now", READ_AT, "--timer-rest", "3300",
+                ], env=timer_env, timeout=5)
+                self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
+                self.assertTrue(mark.exists())
+                self.assertEqual(json.loads(out_p.read_text(encoding="utf-8"))["made_at"], READ_AT)
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_unwritable_last_trigger_runs(self) -> None:
+        from unittest import mock
+
+        mark = self._install_mark_ont()
+        self._write_valid_out(at_offset(READ_AT, seconds=-60))
+        timer_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
+        }
+        # Subprocess case: directory at last-trigger cannot be replaced (fails even as root).
+        dir_st = self.root / "st-lt-dir"
+        (dir_st / "last-trigger").mkdir(mode=0o700, parents=True, exist_ok=True)
+        r_dir = self.run_cli([
+            "run", "--state", str(dir_st), "--out", str(self.out),
+            "--now", READ_AT, "--timer-rest", "3300",
+        ], env=timer_env, timeout=5)
+        self.assertEqual((r_dir.returncode, r_dir.stdout, r_dir.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertTrue((dir_st / "last-trigger").is_dir())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+
+        # Simulated EACCES writing last-trigger (works even as root).
+        mark.unlink(missing_ok=True)
+        self._write_valid_out(at_offset(READ_AT, seconds=-60))
+        mod = self._mod()
+        orig_write = mod.write_atomic
+
+        def fail_trigger_write(path: str, payload: bytes, mode: int = 0o600) -> None:
+            if os.path.basename(path) == "last-trigger":
+                raise PermissionError(errno.EACCES, "denied", path)
+            return orig_write(path, payload, mode)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, timer_env, clear=False), mock.patch.object(
+            mod, "write_atomic", side_effect=fail_trigger_write
+        ), redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = mod.main([
+                "run", "--state", str(self.state), "--out", str(self.out),
+                "--now", READ_AT, "--timer-rest", "3300",
+            ])
+        self.assertEqual((rc, out_buf.getvalue(), err_buf.getvalue()), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertFalse((self.state / "last-trigger").exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+
+    # spec: specs/ap/observatory.md#R29
+    def test_without_timer_rest_ignores_trigger_env_and_last_trigger(self) -> None:
+        mark = self._install_mark_ont()
+        self._write_valid_out(READ_AT)
+        timer_env = {
+            **self.env,
+            "TRIGGER_UNIT": "ap-observatory-record.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
+        }
+        r1 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT,
+        ], env=timer_env)
+        self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        lt = self.state / "last-trigger"
+        self.assertFalse(lt.exists())
+
+        lt.write_bytes(b"1700000009000000\n")
+        mark.unlink(missing_ok=True)
+        r2 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT,
+        ], env=timer_env)
+        self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertEqual(lt.read_bytes(), b"1700000009000000\n")
+
+    # spec: specs/ap/observatory.md#R29
+    # spec: specs/ap/observatory.md#R3
+    def test_timer_rest_decided_under_lock(self) -> None:
+        mark = self._install_mark_ont()
+        self._write_valid_out(READ_AT)
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_fd = os.open(self.state / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res = self.run_cli([
+                "run", "--state", str(self.state), "--out", str(self.out),
+                "--now", READ_AT, "--timer-rest", "3300",
+            ], env={
+                **self.env,
+                "TRIGGER_UNIT": "ap-observatory-record.timer",
+                "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
+            })
+        finally:
+            os.close(lock_fd)
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertFalse(mark.exists())
+        self.assertFalse((self.state / "last-trigger").exists())
+
+    # spec: specs/ap/observatory.md#R29
+    # spec: specs/ap/observatory.md#R1
+    def test_timer_rest_invalid_values_exit_2(self) -> None:
+        mod = self._mod()
+        for bad_val in ("0", "-1", "86401", "1.5", "abc", "", "+10", "01", "1_000", " 10 "):
+            with self.subTest(value=bad_val):
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod.main(["run", "--state", str(self.state), "--out", str(self.out), "--timer-rest", bad_val])
+                self.assertEqual(ctx.exception.code, 2)
+        res = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--timer-rest", "0"])
+        self.assertEqual(res.returncode, 2)
+        for bad_cmd in (
+            ["collect", "--state", str(self.state), "--timer-rest", "60"],
+            ["project", "--inputs", str(self.root / "in.json"), "--timer-rest", "60"],
+            ["check", str(self.out), "--timer-rest", "60"],
+        ):
+            with self.subTest(cmd=bad_cmd[0]):
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod.main(bad_cmd)
+                self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

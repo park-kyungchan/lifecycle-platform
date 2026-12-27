@@ -85,6 +85,8 @@ struct F {
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
     git_merged_prs: BTreeSet<(String, u64)>,
+    /// Current wall clock in seconds since the Unix epoch.
+    now: u64,
 }
 impl F {
     fn empty() -> Self {
@@ -115,6 +117,7 @@ impl F {
             installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
+            now: NOW,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -476,7 +479,7 @@ impl System for F {
         self.policy.as_ref().map(std::path::PathBuf::from)
     }
     fn wall(&self) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now)
     }
     fn work_root(&self) -> std::path::PathBuf {
         (self.work.clone()).unwrap_or_else(|| self.workspace_root().join("work"))
@@ -7211,7 +7214,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
         ]),
     );
     let lines = brief_of(&mut f, &Call::Open(None));
-    let want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium 1 of 6";
+    let want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium 1 of 6";
     let bi = lines
         .iter()
         .position(|l| l == want)
@@ -7232,7 +7235,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
         .unwrap();
     assert_eq!(
         call.1,
-        json!({"parameters": {"since": "2026-11-03T12:00:00Z"}})
+        json!({"parameters": {"since": "2026-12-27T01:23:00Z"}})
     );
 
     // Fewer than 5 first looks: no line.
@@ -7313,7 +7316,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
         ]),
     );
     let t_with = brief_of(&mut tight, &Call::Open(None));
-    let tight_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87";
+    let tight_want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87";
     assert!(bytes_of(&t_with) <= 2048, "{}", bytes_of(&t_with));
     assert!(
         t_with.iter().any(|l| l == tight_want),
@@ -7355,7 +7358,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
         "{bline}"
     );
     assert!(
-        bline.contains("model-gamma-with-a-very-long-name-03"),
+        !bline.contains("model-gamma-with-a-very-long-name-03"),
         "{bline}"
     );
     assert!(
@@ -7414,7 +7417,7 @@ fn r63_builder_outcomes_line_filters_handles_refusals_and_stays_whole() {
         ]),
     );
     let sixty_lines = brief_of(&mut real, &Call::Open(None));
-    let sixty_want = "builders, first looks in 14 days sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium high 1 of 6";
+    let sixty_want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87, sonnet high 16 of 71, haiku low 2 of 10, gemini-helium high 1 of 6";
     assert!(bytes_of(&sixty_lines) <= 2048, "{}", bytes_of(&sixty_lines));
     assert!(
         sixty_lines.iter().any(|l| l == sixty_want),
@@ -7484,4 +7487,62 @@ fn r63_builder_outcomes_line_reports_too_long_when_no_row_fits() {
         lines.last().unwrap().contains("builders: too_long"),
         "{lines:#?}"
     );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_since_uses_constant_before_2027_01_10() {
+    let mut f = fixture();
+    // 2027-01-10T01:22:59Z: one second before 14 days past 2026-12-27T01:23:00Z.
+    f.now = 1_799_544_179;
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-12-27T01:23:00Z"}})
+    );
+    let want = "builders, first looks since 12-27 that name one, sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(lines.iter().any(|l| l == want), "{lines:#?}");
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_builder_outcomes_since_uses_14_days_after_2027_01_10() {
+    let mut f = fixture();
+    // 2027-01-11T12:00:00Z: more than 14 days past 2026-12-27T01:23:00Z.
+    f.now = 1_799_668_800;
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.fns.insert(
+        "sql_builder_outcomes".into(),
+        json!([
+            {"model": "opus", "effort": "high", "first_looks": 87, "accepted": 77, "repair": 10, "landed": 70}
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let call = f
+        .calls
+        .iter()
+        .find(|c| c.0 == ["fn", "sql_builder_outcomes"])
+        .unwrap();
+    assert_eq!(
+        call.1,
+        json!({"parameters": {"since": "2026-12-28T12:00:00Z"}})
+    );
+    let want = "builders, first looks since 12-28 that name one, sent to repair (not corrected for size): opus high 10 of 87";
+    assert!(lines.iter().any(|l| l == want), "{lines:#?}");
 }
