@@ -1734,7 +1734,7 @@ fn author_whose_cwd_is_read_only_is_refused() {
     type LimitsOf = Box<dyn Fn(&Fake) -> Value>;
     type Admitted = (&'static str, String, LimitsOf);
     // The refusal: `cwd_read_only`, field `limits`, before any effect (nothing claimed, asked or launched).
-    fn refused(f: &mut Fake, r: &Value, what: &str) {
+    fn refused(f: &mut Fake, r: &Value, hint: &str, what: &str) {
         let e = f.run_exact(r).unwrap_err();
         assert_eq!(
             (e.code, e.field.as_str()),
@@ -1742,13 +1742,11 @@ fn author_whose_cwd_is_read_only_is_refused() {
             "{what}"
         );
         let cwd = r["cwd"].clone();
-        assert_eq!(
-            e.detail,
-            json!({"cwd": cwd, "hint": "add cwd to limits.write"}),
-            "{what}"
-        );
+        assert_eq!(e.detail, json!({"cwd": cwd, "hint": hint}), "{what}");
         f.untouched(r["out"].as_str().unwrap().rsplit('/').next().unwrap());
     }
+    const HINT_NO_HOST: &str = r#"add cwd to limits.write and "host": "vps", or, from a clean Git worktree, name "host": "pc" (limits of scratch and read_only)"#;
+    const HINT_VPS: &str = "add cwd to limits.write";
     fn fresh() -> Fake {
         let f = Fake::new();
         for d in ["cwd/sub", "cwd2", "src", "dst"] {
@@ -1757,6 +1755,29 @@ fn author_whose_cwd_is_read_only_is_refused() {
         f
     }
     for role in ["implementer", "fixer"] {
+        // With `resume` and no `host`, only `add cwd to limits.write` is hinted; following it runs.
+        let mut f = fresh();
+        init_plain_git_worktree(&f.p("cwd"));
+        let mut r1 = f.limited("r1.md");
+        r1["role"] = json!(role);
+        r1["host"] = json!("vps");
+        assert_eq!(f.run_exact(&f.writes_cwd(r1)).unwrap().1, 0, "{role}");
+        let before = (f.launches.len(), f.git_calls.len());
+        let mut r2 = f.resume(f.limited("x"), "r2.md", "r1.md");
+        r2["role"] = json!(role);
+        r2["limits"] = json!({"scratch": f.p("scratch2")});
+        let e = f.run_exact(&r2).unwrap_err();
+        let detail = json!({"cwd": f.p("cwd"), "hint": HINT_VPS});
+        assert_eq!(
+            (e.code, e.field.as_str(), &e.detail),
+            ("cwd_read_only", "limits", &detail)
+        );
+        assert_eq!((f.launches.len(), f.git_calls.len()), before);
+        let gone = |x| !Path::new(&f.p(&format!("r2.md{x}"))).exists();
+        assert!(["", ".run.json", ".stream.jsonl", ".err"].iter().all(gone));
+        r2["limits"]["write"] = json!([f.p("cwd")]);
+        let (v2, st2) = f.run_exact(&r2).unwrap();
+        assert_eq!((st2, &v2["state"]), (0, &json!("ok")), "{role}: {v2}");
         // The limits that leave `cwd` read-only: no `write`, a sibling that shares its prefix
         // (`cwd2` beside `cwd`), a path below it, an `over` whose target is not it (its source
         // is), a `read_only` entry, and `show` alone.
@@ -1798,19 +1819,26 @@ fn author_whose_cwd_is_read_only_is_refused() {
             let mut r = f.limited("a.md");
             r["role"] = json!(role);
             r["limits"] = limits(&f);
-            refused(&mut f, &r, &format!("{role}: {what}"));
+            refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: {what}"));
         }
+        // With `host` `vps`, the hint stays `add cwd to limits.write`.
+        let mut f = fresh();
+        let mut r = f.limited("v.md");
+        r["role"] = json!(role);
+        r["host"] = json!("vps");
+        r["limits"] = json!({"scratch": f.p("scratch")});
+        refused(&mut f, &r, HINT_VPS, &format!("{role}: host vps"));
         // The same on the other runtimes with `limits`.
         let mut f = fresh();
         let mut r = f.agy("a.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch")});
-        refused(&mut f, &r, &format!("{role}: agy"));
+        refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: agy"));
         let mut f = fresh();
         let mut r = f.codex("a.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch"), "write": [f.p("cwd2")]});
-        refused(&mut f, &r, &format!("{role}: codex"));
+        refused(&mut f, &r, HINT_NO_HOST, &format!("{role}: codex"));
         // `cwd` itself, a path that holds it, or an `over` target that is it: not refused.
         let admitted: Vec<Admitted> = vec![
             (
@@ -1878,6 +1906,7 @@ fn author_whose_cwd_is_read_only_is_refused() {
 // spec: specs/ap/run.md#R65
 #[test]
 fn no_stage_without_limits() {
+    const LIMITS_HINT: &str = r#"add limits: "host":"vps" with {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer) on this server, {"scratch": <new directory>} for a reviewer (no host needed) or "host":"pc" for a fresh run (an author's from a clean Git worktree)"#;
     // Every role on every runtime, on this server and on the PC: a request without `limits` is
     // refused `limits_required` (field `limits`) whose hint shows both forms, before any effect.
     type Make = fn(&Fake, &str) -> Value;
@@ -1906,15 +1935,7 @@ fn no_stage_without_limits() {
                     ("limits_required", "limits"),
                     "{what}"
                 );
-                let hint = e.detail["hint"].as_str().unwrap_or_default();
-                assert!(
-                    e.detail.as_object().is_some_and(|o| o.len() == 1)
-                        && !hint.contains('\n')
-                        && hint.contains(r#"{"scratch""#)
-                        && hint.contains(r#""write""#),
-                    "{what}: {}",
-                    e.detail
-                );
+                assert_eq!(e.detail, json!({"hint": LIMITS_HINT}), "{what}");
                 f.untouched("n.md");
                 assert!(
                     !Path::new(&f.p("scratch")).exists() && f.probes.is_empty(),
@@ -24151,7 +24172,7 @@ fn run_object_r8_lineage_branch_end_reports_changed_branch_only() {
     );
 }
 
-const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; run its builds through ap check)"#;
 
 fn init_plain_git_worktree(dir: &str) {
     let status = forks::forking(|| {
