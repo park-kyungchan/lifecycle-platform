@@ -658,7 +658,7 @@ fn every_apply_of_ap_claims_its_role() {
     let table: [(&str, &[&str]); 8] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
-        ("review.rs", &["lead", "lead"]),
+        ("review.rs", &["lead", "lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
         ("deliver.rs", &["deliver"]),
