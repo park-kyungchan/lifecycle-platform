@@ -324,7 +324,7 @@ def main(argv):
             seen = set()
             while not st["error"] and not st["skipped_busy"] and not stop_all:
                 if r := stopped(): stop_all = r; break
-                if first_enforced and st["begun"] >= 1: break
+                if first_enforced and st["pruned"] >= 1: break  # after a failed first one only sending goes on: handle_restorable prunes no second
                 ok, plan = step(["plan", cls], st, "plan_failed")
                 if not ok or int((plan or {}).get("files") or 0) <= 0: break
                 room = wait_for_host_room(args.load_wait, args.load_poll, dir_fd)
