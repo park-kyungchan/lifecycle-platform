@@ -261,8 +261,11 @@ class CheckSkips(unittest.TestCase):
             (repo / d / "test_none.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
         (repo / "ci" / "test_ap_academy_move.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n"
-            "    def test_0(self): pass\n    def test_1(self): pass\n"
-            "    def test_2(self): pass\n    def test_3(self): pass\n")
+            "    def test_1(self): pass\n    def test_2(self): pass\n"
+            "    def test_3(self): pass\n    def test_4(self): pass\n")
+        for name in ("test_after_repair.py", "test_ap_archive_keeps.py", "test_ap_archive_table.py",
+                     "test_check_jobs.py", "test_lead_review.py", "test_ontology_try.py"):
+            (repo / "ci" / name).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
         for name in ("test_dashboard_sanitizer.py", "test_fk_compact_hook.py", "test_kcpalantir_feed.py",
                      "test_ap_archive_wave12.py", "test_ap_archive_wave14.py", "test_ap_pg_dump_lock.py", "test_ap_disk_archive_hook.py",
                      "test_ap_storage_check.py", "test_ap_storage_audit.py"):

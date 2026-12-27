@@ -5,7 +5,10 @@
 # when the file system has less than 10,240 MiB free.
 #   ./check          everything
 #   ./check content  only the steps that need no Rust build (a change of content/ or documents)
-#   ./check python   only the non-engine Python checks and unit tests (defaults to --jobs 4; CI job `python`)
+#   ./check shell    only the shell test scripts of SHELL_STEPS (with --jobs <N> in parallel, else one by one)
+#   ./check python [--part <k>/<n>]
+#                    only the non-engine Python checks and unit tests (defaults to --jobs 4; CI job `python`),
+#                    or one part k of n (k 1 to n, n 1 to 4) taken from the start order
 #   ./check python-pg [--ci-ephemeral-pg]
 #                    PG17 feed SQL regression tests (local clean skip unless --ci-ephemeral-pg in GitHub CI)
 #   ./check engine-pg [--ci-ephemeral-pg]
@@ -13,19 +16,23 @@
 #   ./check lint     the non-Python content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test [--shard <name>]
 #                    everything of ./check but the content steps, rustfmt and clippy (the CI job `test`), or one entry of ci/test-shards.json
-#   --jobs <N>       (modes all, content and python; N is 1 to 16) runs the Python steps (and in content, the shell
-#                    steps too) as up to N processes at once, each step's output printed whole in the steps' order;
-#                    python defaults to 4, all/content to 1
+#   --jobs <N>       (modes all, content, shell and python; N is 1 to 16) runs the Python steps (and in content,
+#                    the shell steps too; in shell, only the shell steps) as up to N processes at once, each step's
+#                    output printed whole in the steps' order; python defaults to 4, all/content/shell to 1
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")"
-usage_line="usage: ./check [all|content|python|python-pg [--ci-ephemeral-pg]|engine-pg [--ci-ephemeral-pg]|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content or python)"
+usage_line="usage: ./check [all|content|shell|python [--part <k>/<n>]|python-pg [--ci-ephemeral-pg]|engine-pg [--ci-ephemeral-pg]|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content, shell or python; --part <k>/<n>, k 1 to n and n 1 to 4, only with python)"
 mode=all
 shard=""
+shard_set=0
 jobs=1
 jobs_set=0
+part_k=""
+part_n=""
+part_set=0
 ci_ephemeral_pg=0
 rest=("$@")
 if [ "$#" -gt 0 ] && [ "$1" != --jobs ]; then
@@ -33,43 +40,72 @@ if [ "$#" -gt 0 ] && [ "$1" != --jobs ]; then
   rest=("${@:2}")
 fi
 case "$mode" in
-  all|content|python|python-pg|engine-pg|lint|test|engine) ;;
+  all|content|shell|python|python-pg|engine-pg|lint|test|engine) ;;
   *) echo "$usage_line" >&2; exit 2 ;;
 esac
-case "${#rest[@]}" in
-  0) ;;
-  1)
-    if [ "${rest[0]}" = --ci-ephemeral-pg ] && { [ "$mode" = python-pg ] || [ "$mode" = engine-pg ]; }; then
-      ci_ephemeral_pg=1
-    else
+i=0
+while [ "$i" -lt "${#rest[@]}" ]; do
+  arg=${rest[$i]}
+  case "$arg" in
+    --ci-ephemeral-pg)
+      if [ "$ci_ephemeral_pg" -eq 0 ] && { [ "$mode" = python-pg ] || [ "$mode" = engine-pg ]; }; then
+        ci_ephemeral_pg=1
+        i=$((i + 1))
+      else
+        echo "$usage_line" >&2; exit 2
+      fi
+      ;;
+    --shard)
+      if [ "$shard_set" -eq 0 ] && [ "$mode" = test ] && [ $((i + 1)) -lt "${#rest[@]}" ] && [ -n "${rest[$((i + 1))]}" ]; then
+        shard=${rest[$((i + 1))]}
+        shard_set=1
+        i=$((i + 2))
+      else
+        echo "$usage_line" >&2; exit 2
+      fi
+      ;;
+    --jobs)
+      if [ "$jobs_set" -eq 0 ] && { [ "$mode" = all ] || [ "$mode" = content ] || [ "$mode" = shell ] || [ "$mode" = python ]; } && [ $((i + 1)) -lt "${#rest[@]}" ]; then
+        case "${rest[$((i + 1))]}" in
+          [1-9]|1[0-6]) jobs=${rest[$((i + 1))]}; jobs_set=1 ;;
+          *) echo "$usage_line" >&2; exit 2 ;;
+        esac
+        i=$((i + 2))
+      else
+        echo "$usage_line" >&2; exit 2
+      fi
+      ;;
+    --part)
+      if [ "$part_set" -eq 0 ] && [ "$mode" = python ] && [ $((i + 1)) -lt "${#rest[@]}" ]; then
+        case "${rest[$((i + 1))]}" in
+          1/1|1/2|2/2|1/3|2/3|3/3|1/4|2/4|3/4|4/4)
+            part_k=${rest[$((i + 1))]%/*}
+            part_n=${rest[$((i + 1))]#*/}
+            part_set=1
+            ;;
+          *) echo "$usage_line" >&2; exit 2 ;;
+        esac
+        i=$((i + 2))
+      else
+        echo "$usage_line" >&2; exit 2
+      fi
+      ;;
+    *)
       echo "$usage_line" >&2; exit 2
-    fi
-    ;;
-  2)
-    if [ "${rest[0]}" = --shard ] && [ "$mode" = test ] && [ -n "${rest[1]}" ]; then
-      shard=${rest[1]}
-      if ! python3 -I -B -c '
+      ;;
+  esac
+done
+if [ "$shard_set" -eq 1 ]; then
+  if ! python3 -I -B -c '
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 if not isinstance(data, dict) or sys.argv[2] not in data:
     sys.exit(1)
 ' ci/test-shards.json "$shard" 2>/dev/null; then
-        echo "usage: ./check test --shard <name> (unknown shard: $shard)" >&2
-        exit 2
-      fi
-    elif [ "${rest[0]}" = --jobs ] && { [ "$mode" = all ] || [ "$mode" = content ] || [ "$mode" = python ]; }; then
-      case "${rest[1]}" in
-        [1-9]|1[0-6]) jobs=${rest[1]}; jobs_set=1 ;;
-        *) echo "$usage_line" >&2; exit 2 ;;
-      esac
-    else
-      echo "$usage_line" >&2; exit 2
-    fi
-    ;;
-  *)
-    echo "$usage_line" >&2; exit 2
-    ;;
-esac
+    echo "usage: ./check test --shard <name> (unknown shard: $shard)" >&2
+    exit 2
+  fi
+fi
 if [ "$mode" = python ] && [ "$jobs_set" -eq 0 ]; then
   jobs=4
 fi
@@ -88,7 +124,7 @@ fi
 case "${ONT_ROLE:-}" in
   implementer|fixer|verifier)
     if [ "$mode" = all ] || { [ "$mode" = test ] && [ -z "$shard" ]; }; then
-      echo "whole_suite_refused: run a partial mode instead: content, python, lint, engine, or test --shard <name>" >&2
+      echo "whole_suite_refused: run a partial mode instead: content, python, shell, lint, engine, or test --shard <name>" >&2
       exit 2
     fi
     ;;
@@ -214,7 +250,7 @@ STEPS
       return 1
     fi
     case "$split_parts" in
-      ''|*[!0-9]*|0)
+      ''|*[!0-9]*|0|0*)
         echo "split_test_invalid@check: $split_entry" >&2
         return 1
         ;;
@@ -227,7 +263,7 @@ STEPS
       split_file=${split_entry%%:*}
       split_parts=${split_entry#*:}
       if [ "$test" = "$split_file" ]; then
-        for ((k = 0; k < split_parts; k++)); do
+        for ((k = 1; k <= split_parts; k++)); do
           printf 'python3 -I -B ci/run_part.py %s %d/%d\n' "$test" "$k" "$split_parts"
         done
         split_found=1
@@ -236,6 +272,81 @@ STEPS
     done
     [ "$split_found" -eq 1 ] && continue
     printf 'python3 -I -B -m unittest discover -s ci -p %s\n' "$test"
+  done
+}
+# The single list of shell test scripts run by every mode (all, content, shell, lint).
+SHELL_STEPS=(
+  "scripts/test-install-content.sh"
+  "scripts/test-pc-pull.sh"
+  "scripts/test-backup-store.sh"
+  # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
+  "scripts/test-ap-archive.sh"
+  # The tests of the Git configuration and of the policy's installer (scratch directories and fakes; no network, no
+  # root, no host file).
+  "host/scripts/test-git-config.sh"
+  "host/scripts/test-install-etc.sh"
+)
+# One list of the long steps, longest first; is_long_step reads it, and a name no step has fails.
+LONG_STEPS=(
+  "python3 -I -B ci/run_part.py test_ap_academy_move.py 1/4"
+  "python3 -I -B ci/run_part.py test_ap_academy_move.py 2/4"
+  "python3 -I -B ci/run_part.py test_ap_academy_move.py 3/4"
+  "python3 -I -B ci/run_part.py test_ap_academy_move.py 4/4"
+  "bash scripts/test-ap-archive.sh"
+  "python3 -I -B -m unittest discover -s ci -p test_ap_archive_table.py"
+  "python3 -I -B -m unittest discover -s ci -p test_lead_review.py"
+  "python3 -I -B -m unittest discover -s ci -p test_ap_archive_keeps.py"
+  "python3 -I -B -m unittest discover -s ci -p test_ontology_try.py"
+  "python3 -I -B -m unittest discover -s github -p 'test_*.py'"
+  "python3 -I -B -m unittest discover -s ci -p test_check_jobs.py"
+  "python3 -I -B -m unittest discover -s ci -p test_after_repair.py"
+  "python3 -I -B scripts/test-ap-adhoc-run.py"
+)
+# True when a pool step is in LONG_STEPS and should start before the shorter steps.
+is_long_step() {
+  local item
+  for item in "${LONG_STEPS[@]}"; do
+    [ "$1" = "$item" ] && return 0
+  done
+  return 1
+}
+# Verify every entry of LONG_STEPS matches a known Python or shell step.
+check_long_steps() {
+  local known=("${python_step_lines[@]}") s item line found
+  for s in "${SHELL_STEPS[@]}"; do
+    known+=("bash $s")
+  done
+  for item in "${LONG_STEPS[@]}"; do
+    found=0
+    for line in "${known[@]}"; do
+      if [ "$line" = "$item" ]; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "long_step_missing@check: $item" >&2
+      return 1
+    fi
+  done
+}
+# Fill start_order_idx with indices into "$@" ordered longest-first (LONG_STEPS order), then the rest in list order.
+build_start_order() {
+  local pool=("$@") total=${#pool[@]} i item used=()
+  start_order_idx=()
+  for ((i = 0; i < total; i++)); do used[i]=0; done
+  for item in "${LONG_STEPS[@]}"; do
+    for ((i = 0; i < total; i++)); do
+      if [ "${used[i]}" -eq 0 ] && [ "${pool[i]}" = "$item" ]; then
+        start_order_idx+=("$i")
+        used[i]=1
+      fi
+    done
+  done
+  for ((i = 0; i < total; i++)); do
+    if [ "${used[i]}" -eq 0 ]; then
+      start_order_idx+=("$i")
+    fi
   done
 }
 python_steps_load() {
@@ -257,38 +368,42 @@ python_steps_load() {
     echo "discovered 0 tests/test_*.py" >&2
     return 1
   fi
+  check_long_steps
 }
 python_steps() {
-  local step
+  local step selected=()
   python_steps_load
+  if [ "$part_set" -eq 1 ]; then
+    build_start_order "${python_step_lines[@]}"
+    local total=${#python_step_lines[@]} i pos idx selected_mask=()
+    for ((i = 0; i < total; i++)); do selected_mask[i]=0; done
+    for ((pos = 0; pos < ${#start_order_idx[@]}; pos++)); do
+      if [ $((pos % part_n + 1)) -eq "$part_k" ]; then
+        idx=${start_order_idx[$pos]}
+        selected_mask[idx]=1
+      fi
+    done
+    for ((i = 0; i < total; i++)); do
+      if [ "${selected_mask[i]}" -eq 1 ]; then
+        selected+=("${python_step_lines[$i]}")
+      fi
+    done
+    if [ "${#selected[@]}" -eq 0 ]; then
+      echo "python_part_empty@check: ${part_k}/${part_n} (0/${total} steps)" >&2
+      exit 1
+    fi
+  else
+    selected=("${python_step_lines[@]}")
+  fi
   if [ "$jobs" -gt 1 ]; then
-    steps_parallel "$jobs" "${python_step_lines[@]}"
+    steps_parallel "$jobs" "${selected[@]}"
     return
   fi
-  for step in "${python_step_lines[@]}"; do
+  for step in "${selected[@]}"; do
     eval "$step"
   done
 }
-# The single list of shell test scripts run by every mode (all, content, lint).
-SHELL_STEPS=(
-  "scripts/test-install-content.sh"
-  "scripts/test-pc-pull.sh"
-  "scripts/test-backup-store.sh"
-  # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
-  "scripts/test-ap-archive.sh"
-  # The tests of the Git configuration and of the policy's installer (scratch directories and fakes; no network, no
-  # root, no host file).
-  "host/scripts/test-git-config.sh"
-  "host/scripts/test-install-etc.sh"
-)
-# True when a pool step should start before the shorter steps so the pool does not end with one long step alone.
-is_long_step() {
-  case "$1" in
-    "python3 -I -B ci/run_part.py "*|"bash scripts/test-ap-archive.sh") return 0 ;;
-    *) return 1 ;;
-  esac
-}
-# The steps as up to $1 processes at once. Long steps (divided parts and scripts/test-ap-archive.sh) start first;
+# The steps as up to $1 processes at once. Long steps (LONG_STEPS, in their order) start first;
 # each step's output (standard output and standard error together) goes to a file, and is printed whole, in the list's
 # order, once that step and every step before it have ended; the ids of the declared skips that a step appends go to a
 # file of its own, and to the file of the check in the list's order, so that the line of the skips is as one by one.
@@ -298,19 +413,11 @@ steps_parallel() {
   local n=$1
   shift
   local pool_lines=("$@")
-  local total=${#pool_lines[@]} dir i idx started=0 finished=0 printed=0 waited step_tmp
-  local start_order=()
+  local total=${#pool_lines[@]} i idx started=0 finished=0 printed=0 waited step_tmp
+  local dir
   local ids_file=$CHECK_SKIPS
-  for ((i = 0; i < total; i++)); do
-    if is_long_step "${pool_lines[$i]}"; then
-      start_order+=("$i")
-    fi
-  done
-  for ((i = 0; i < total; i++)); do
-    if ! is_long_step "${pool_lines[$i]}"; then
-      start_order+=("$i")
-    fi
-  done
+  build_start_order "${pool_lines[@]}"
+  local start_order=("${start_order_idx[@]}")
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ap-check-python.XXXXXXXX")
   trap 'rm -rf -- "$dir" "$skips_dir"' EXIT
   while [ "$printed" -lt "$total" ]; do
@@ -318,9 +425,10 @@ steps_parallel() {
       idx=${start_order[$started]}
       step_tmp="$dir/tmp-$idx"
       mkdir -p -- "$step_tmp"
+      : > "$dir/$idx.out"
+      : > "$dir/$idx.skips"
       (
         rc=0
-        : > "$dir/$idx.skips"
         TMPDIR="$step_tmp" CHECK_SKIPS="$dir/$idx.skips" bash -c "set -e; ${pool_lines[$idx]}" > "$dir/$idx.out" 2>&1 || rc=$?
         echo "$rc" > "$dir/$idx.rc.tmp"
         mv -- "$dir/$idx.rc.tmp" "$dir/$idx.rc"
@@ -342,8 +450,8 @@ steps_parallel() {
       if [ -e "$dir/$idx.rc" ]; then finished=$((finished + 1)); fi
     done
     while [ "$printed" -lt "$total" ] && [ -e "$dir/$printed.rc" ]; do
-      cat -- "$dir/$printed.out"
-      cat -- "$dir/$printed.skips" >> "$ids_file"
+      [ ! -f "$dir/$printed.out" ] || cat -- "$dir/$printed.out"
+      [ ! -f "$dir/$printed.skips" ] || cat -- "$dir/$printed.skips" >> "$ids_file"
       printed=$((printed + 1))
     done
   done
@@ -367,6 +475,13 @@ content_steps_parallel() {
   done
   steps_parallel "$jobs" "${pool[@]}"
 }
+shell_steps_parallel() {
+  local s pool=()
+  for s in "${SHELL_STEPS[@]}"; do
+    pool+=("bash $s")
+  done
+  steps_parallel "$jobs" "${pool[@]}"
+}
 shell_steps() {
   local s
   for s in "${SHELL_STEPS[@]}"; do
@@ -374,6 +489,16 @@ shell_steps() {
   done
 }
 
+if [ "$mode" = shell ]; then
+  if [ "$jobs" -gt 1 ]; then
+    shell_steps_parallel
+  else
+    shell_steps
+  fi
+  say_skips
+  echo "check: ok (shell)"
+  exit 0
+fi
 if [ "$mode" = python ]; then
   python_steps
   say_skips
