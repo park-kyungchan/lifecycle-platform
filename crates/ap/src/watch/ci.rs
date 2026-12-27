@@ -437,7 +437,7 @@ fn judge_repo(
     s: &mut impl System,
     repo: &str,
     state: &mut RepoState,
-) -> Result<(Option<Signal>, bool), String> {
+) -> Result<(Option<Signal>, bool, bool), String> {
     let mut changed = false;
     let mut ordered: Vec<&RunRow> = state.runs.iter().collect();
     ordered.sort_by_key(|r| (parse_ts(&r.at).unwrap_or(0), r.run));
@@ -514,12 +514,15 @@ fn judge_repo(
 
     // 5. Judge each job with a level using exact integer arithmetic.
     let mut over_jobs: Vec<OverJob<'_>> = Vec::new();
+    let mut repo_unknown = state.levels.is_empty();
     for (job, level) in &mut state.levels {
         let Some(ser) = series.get(job) else {
+            repo_unknown |= level.over;
             continue;
         };
         let len = ser.values.len();
         if len < 20 {
+            repo_unknown |= level.over;
             continue;
         }
         let last20 = &ser.values[len - 20..];
@@ -567,14 +570,14 @@ fn judge_repo(
     }
 
     if over_jobs.is_empty() {
-        return Ok((None, changed));
+        return Ok((None, changed, repo_unknown));
     }
 
     if !state.asked {
         let mut steps = 0;
         while finding_dismissed(s, repo, state.generation)? {
             if steps >= MAX_GEN_STEPS {
-                return Err("generation_skip_limit".to_owned());
+                return Ok((None, changed || steps > 0, true));
             }
             state.generation = state.generation.saturating_add(1);
             steps += 1;
@@ -617,6 +620,7 @@ fn judge_repo(
     Ok((
         Some(Signal::new(signature, Severity::Act, &what, evidence)),
         changed,
+        repo_unknown,
     ))
 }
 
@@ -672,11 +676,16 @@ pub(crate) fn detect(
     let mut r = Read::default();
     for repo in &repos {
         if let Some(state) = file.repositories.get_mut(repo) {
-            let (sig, repo_changed) = judge_repo(s, repo, state)?;
+            let (sig, repo_changed, repo_unknown) = judge_repo(s, repo, state)?;
             changed |= repo_changed;
+            if repo_unknown {
+                r.unknown.push(format!("ci level {repo}"));
+            }
             if let Some(sig) = sig {
                 r.signals.push(sig);
             }
+        } else {
+            r.unknown.push(format!("ci level {repo}"));
         }
     }
 

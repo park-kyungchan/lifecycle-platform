@@ -281,6 +281,14 @@ pub fn family(detector: &str, summary: &str) -> Option<String> {
     {
         return Some(format!("settings {repo}"));
     }
+    if detector == "ci"
+        && let Some(repo) = summary
+            .strip_prefix("ci level ")
+            .and_then(|rest| rest.split([' ', ':']).next())
+            .filter(|r| !r.is_empty() && r.contains('/'))
+    {
+        return Some(format!("ci level {repo}"));
+    }
     let all = families(detector).into_iter();
     all.filter(|f| summary.starts_with(f.as_str()))
         .max_by_key(String::len)
@@ -293,6 +301,7 @@ fn family_unknown(detector: &str, unknown: &[String], fam: &str) -> bool {
         u == fam
             || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 "))
             || (detector == "checks" && u == "settings" && fam.starts_with("settings "))
+            || (detector == "ci" && u == "ci level" && fam.starts_with("ci level "))
     })
 }
 /// The native key of a signal's finding: `watch-<detector>-<16 hex of the SHA-256 of the signature>`.

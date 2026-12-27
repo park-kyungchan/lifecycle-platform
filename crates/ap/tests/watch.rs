@@ -13776,13 +13776,10 @@ fn r61_lost_file_skips_dismissed_generations_and_keeps_base() {
     assert_eq!(fc.finding(&fk(1))["state"], "open");
     let (mut fl, lv) = ci_seed_over(repo);
     (1..=101).for_each(|g| fl.plant(&fk(g), rec(g, "dismissed", fl.now())));
-    let before = format!("{lv}\n");
-    std::fs::write(fl.dir.join("ci-levels.json"), &before).unwrap();
-    assert_eq!(fl.pass()["detectors"]["ci"]["state"], "unreadable");
-    assert_eq!(
-        std::fs::read_to_string(fl.dir.join("ci-levels.json")).unwrap(),
-        before
-    );
+    std::fs::write(fl.dir.join("ci-levels.json"), format!("{lv}\n")).unwrap();
+    assert_eq!(fl.pass()["opened"], json!([]));
+    assert_eq!(ci_read_levels(&fl)["repositories"][repo]["generation"], 101);
+    assert_eq!(fl.pass()["opened"], json!([fk(102)]));
 }
 
 // spec: specs/ap/watch.md#R61
@@ -13802,5 +13799,50 @@ fn r61_missing_policy_or_repositories_keeps_open_finding() {
             assert_eq!(f.pass()["closed"], json!([]));
             assert_eq!(f.finding(&fk)["state"], "open");
         }
+    }
+}
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_missing_levels_and_short_over_keep_finding_open() {
+    let (a, b) = ("example-owner/a", "example-owner/b");
+    let fk = |r| k("ci", &format!("ci level {r} #1"));
+    let empty = || json_reply(true, &json!([]));
+    let (mut f, _) = ci_seed_over(a);
+    let t0 = f.now() - 18_000;
+    let runs = |n, s| {
+        (0..n)
+            .map(|i: u64| ci_run_row(i + 1, t0 + i * 60, &[("ci/a", s)]))
+            .collect::<Vec<_>>()
+    };
+    f.gh_actions_runs.insert(a.into(), empty());
+    assert_eq!(f.pass()["opened"], json!([fk(a)]));
+    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
+    for _ in 0..5 {
+        assert_eq!(f.pass()["closed"], json!([]));
+        assert_eq!(f.finding(&fk(a))["state"], "open");
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(a, f.now(), runs(40, 200)));
+    assert_eq!(f.pass_close2()["closed"], json!([fk(a)]));
+    let (mut f2, mut lv) = ci_seed_over(a);
+    lv["repositories"][b] = lv["repositories"][a].clone();
+    ci_set_repo_policy(&mut f2, &[a, b]);
+    ci_write_levels(&f2, &lv);
+    assert_eq!(f2.pass()["opened"].as_array().unwrap().len(), 2);
+    lv = ci_read_levels(&f2);
+    lv["repositories"][a]["runs"] = json!(runs(40, 200));
+    lv["repositories"].as_object_mut().unwrap().remove(b);
+    f2.gh_actions_runs.insert(b.into(), empty());
+    ci_write_levels(&f2, &lv);
+    assert_eq!(f2.pass_close2()["closed"], json!([fk(a)]));
+    assert_eq!(f2.finding(&fk(b))["state"], "open");
+    let (mut f3, _) = ci_seed_over(a);
+    assert_eq!(f3.pass()["opened"], json!([fk(a)]));
+    let mut lv3 = ci_read_levels(&f3);
+    lv3["repositories"][a]["runs"] = json!(runs(19, 200));
+    ci_write_levels(&f3, &lv3);
+    for _ in 0..2 {
+        assert_eq!(f3.pass()["closed"], json!([]));
+        assert_eq!(f3.finding(&fk(a))["state"], "open");
     }
 }
