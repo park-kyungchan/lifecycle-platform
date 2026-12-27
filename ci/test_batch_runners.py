@@ -3590,6 +3590,7 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
             e.update(extra)
         return e
 
+    # spec: specs/ap/batch-runners.md#R17
     def test_transcribe_cli_guardrails_and_dry_run(self) -> None:
         out_md = self.base / "out.md"
         rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://example.com/v", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
@@ -3610,6 +3611,7 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
             self.assertIn(k, out)
         self.assertFalse(self.ledger.exists())
 
+    # spec: specs/ap/batch-runners.md#R16
     def test_rule_61_watch_log_stale_closed_floor_and_per_rid_delta(self) -> None:
         out_md = self.base / "out.md"
         rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env({"AP_CLOUD_COST_WATCH_LOG": str(self.base / "nope.log")}))
@@ -3643,6 +3645,7 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
         ]
         self.assertEqual(mod.ledger_committed_by_rid(null_rows)["r-null"], 2000000)
 
+    # spec: specs/ap/batch-runners.md#R17
     def test_transcribe_offsets_100pct_pricing_split_unknown_settle_and_orphans(self) -> None:
         mod = load_vertex()
         self.ledger.write_text(
@@ -3747,6 +3750,7 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
         self.assertEqual(len(unk), 1)
         self.assertGreater(unk[0]["usd_micros"], 0)
 
+    # spec: specs/ap/batch-runners.md#R17
     def test_transcribe_timestamp_range_check_and_429_release(self) -> None:
         mod = load_vertex()
         ok, err = mod.check_chunk_timestamps("[05:00] ok\n\n[VISUAL @ 05:30] slide\n\n[09:59] End of clip", 300, 600)

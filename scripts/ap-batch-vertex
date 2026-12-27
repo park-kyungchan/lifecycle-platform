@@ -2356,7 +2356,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--poll-seconds", type=int, default=20)
     pc.set_defaults(func=cmd_collect)
 
-    pt = sub.add_parser("transcribe", help="Transcribe a YouTube video via Vertex AI multimodal (Rule 6.1, 100% online rate)")
+    pt = sub.add_parser("transcribe", help="Transcribe a YouTube video via Vertex AI multimodal (Rule 6.1, full online rate)")
     pt.add_argument("--url", required=True, help="Public YouTube watch/youtu.be URL")
     pt.add_argument("--duration", required=True, type=int, help="Video duration in seconds (mandatory)")
     pt.add_argument("--out", required=True, help="Output merged Markdown path")
