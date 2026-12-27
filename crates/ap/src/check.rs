@@ -1165,9 +1165,11 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
-/// Kills `root`'s process group and any further group led by a living descendant found through
-/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
-/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+/// Kills `root`'s process group and any further group (never 0 or this process's own) containing
+/// a living descendant found through `/proc/<pid>/stat` whose leader is in `tree` or absent from
+/// that reading (so a dead, zombie, or unreadable leader, or one ending between `read_dir` and
+/// reading its `stat`, counts as absent). Reads again until no new living descendant appears, at
+/// most 8 times; if `/proc` cannot be read, kills only `root`'s group.
 fn kill_tree(ctx: &Ctx, root: u32) {
     let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     if root == 0 || root == own {
@@ -1205,10 +1207,15 @@ fn kill_tree(ctx: &Ctx, root: u32) {
         if killed_root && !found_new {
             break;
         }
+        let alive: BTreeSet<u32> = procs.iter().map(|&(p, _, _)| p).collect();
         let groups: BTreeSet<u32> = procs
             .iter()
             .filter(|&&(pid, _, g)| {
-                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
+                tree.contains(&pid)
+                    && (tree.contains(&g) || !alive.contains(&g))
+                    && g > 0
+                    && g != own
+                    && g != root
             })
             .map(|&(_, _, g)| g)
             .collect();

@@ -1743,6 +1743,51 @@ fn r10_here_deadline_kills_child_with_non_utf8_comm() {
     );
 }
 
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_keeps_group_of_living_outside_leader() {
+    struct Guard(std::process::Child, String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = Command::new("pkill").args(["-9", "-f", &self.1]).status();
+        }
+    }
+    let (w, tok) = (World::new(), "ap-check-outside-leader-e8");
+    w.no_policy();
+    let (d, rdy, jnd, scr) = (w.dir(), w.p("out-r"), w.p("out-j"), w.p("out.py"));
+    let py = "import os,sys,time;os.setpgid(0,0);open(sys.argv[1],'w').close();time.sleep(60)";
+    let lead = Command::new("python3")
+        .args(["-c", py, rdy.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (gid, mut guard) = (lead.id().to_string(), Guard(lead, tok.to_owned()));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !rdy.exists() && guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rdy.exists() && guard.0.try_wait().unwrap().is_none());
+    let body = "import os,sys,time\ng,t,m=sys.argv[1:]\np=os.fork()\n\
+        if p==0:\n os.setpgid(0,int(g));os.execv(sys.executable,[sys.executable,'-c',\
+        'import os,sys,time;assert os.getpgrp()==int(sys.argv[1]);open(sys.argv[2],\"w\").close();time.sleep(60)',g,m,t])\n\
+        time.sleep(60)\n";
+    write(&scr, body, 0o644);
+    let head = [&d[..], "--timeout", "2", "--here", "--", "python3"];
+    let tail = [scr.to_str().unwrap(), &gid, tok, jnd.to_str().unwrap()];
+    let out = w.ap(&[&head[..], &tail[..]].concat());
+    assert_eq!(out.status.code(), Some(124));
+    assert!(jnd.exists(), "descendant did not join outside group");
+    let end = Instant::now() + Duration::from_millis(500);
+    while guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(guard.0.try_wait().unwrap().is_none(), "outside leader died");
+}
+
 // spec: specs/ap/check.md#R14
 #[test]
 fn r14_bad_interpreter_is_not_started() {
@@ -5798,7 +5843,14 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
                 err.starts_with("whole_suite_refused:"),
                 "{role} {args:?}: {err}"
             );
-            for needle in ["content", "python", "lint", "engine", "test --shard <name>"] {
+            for needle in [
+                "content",
+                "python",
+                "shell",
+                "lint",
+                "engine",
+                "test --shard <name>",
+            ] {
                 assert!(
                     err.contains(needle),
                     "{role} {args:?} missing {needle:?}: {err}"
