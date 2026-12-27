@@ -40,7 +40,7 @@ EXPLAIN_ROOTS = ("/root/.agents", "/root/workspace/platforms/lifecycle-platform"
 EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
 MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
-MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 4_000_000, 26 * 3600
+MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
 TIMER_UNIT, MAX_TIMER_REST, TIMER_WINDOW_S = "ap-observatory-record.timer", 86_400, 10
 TRIGGER_FILE, MAX_TRIGGER_BYTES = "last-trigger", 64
 LAST_TRIGGER_RE = re.compile(r"LastTriggerUSec=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}) UTC")

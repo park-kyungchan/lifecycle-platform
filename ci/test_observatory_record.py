@@ -4616,12 +4616,12 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         _, rec_20_run = collect_with("newest-20-run", json.dumps(levels_doc(twenty_one_by_run)))
         self.assertEqual(rec_20_run["road"]["check_s"], 100)
 
-        # Size boundary: 4,000,000 bytes allowed; 4,000,001 bytes yields null.
+        # Size boundary: 1,000,000 bytes allowed; 1,000,001 bytes yields null.
         raw_ok = json.dumps(levels_doc(odd_runs))
-        inp_4m, rec_4m = collect_with("size-4m", raw_ok + (" " * (4_000_000 - len(raw_ok))))
-        self.assertIsNotNone(inp_4m["levels"])
-        self.assertEqual(rec_4m["road"]["check_s"], 30)
-        inp_over, rec_over = collect_with("size-over", raw_ok + (" " * (4_000_001 - len(raw_ok))))
+        inp_1m, rec_1m = collect_with("size-1m", raw_ok + (" " * (1_000_000 - len(raw_ok))))
+        self.assertIsNotNone(inp_1m["levels"])
+        self.assertEqual(rec_1m["road"]["check_s"], 30)
+        inp_over, rec_over = collect_with("size-over", raw_ok + (" " * (1_000_001 - len(raw_ok))))
         self.assertIsNone(inp_over["levels"])
         self.assertIsNone(rec_over["road"]["check_s"])
 
