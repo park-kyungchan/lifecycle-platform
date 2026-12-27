@@ -590,16 +590,23 @@ def _make_fake_systemctl_script(state_dir: Path) -> str:
     calls = str(state_dir / "systemctl-calls.jsonl")
     fail = str(state_dir / "systemctl-fail")
     res = str(state_dir / "systemctl-result.txt")
+    lt = str(state_dir / "systemctl-last-trigger.raw")
+    lt_fail = str(state_dir / "systemctl-last-trigger.fail")
     return (
         "#!/bin/sh\n"
         f'printf \'{{"argv":[\' >> "{calls}"\n'
-        'sep=""; has_val=0\n'
+        'sep=""; has_val=0; has_lt=0\n'
         'for a in "$@"; do\n'
         f'  printf \'%s"%s"\' "$sep" "$a" >> "{calls}"\n'
-        '  sep=","; [ "$a" = "--value" ] && has_val=1\n'
+        '  sep=","; [ "$a" = "--value" ] && has_val=1; [ "$a" = "LastTriggerUSec" ] && has_lt=1\n'
         'done\n'
         f'printf \']}}\\n\' >> "{calls}"\n'
         f'if [ -e "{fail}" ]; then echo "fake systemctl failure" >&2; exit 1; fi\n'
+        'if [ "$has_lt" -eq 1 ]; then\n'
+        f'  if [ -e "{lt_fail}" ]; then echo "fake systemctl failure" >&2; exit 1; fi\n'
+        f'  if [ -e "{lt}" ]; then cat "{lt}"; else echo "LastTriggerUSec="; fi\n'
+        '  exit 0\n'
+        'fi\n'
         f'if [ ! -e "{res}" ]; then echo ""; exit 0; fi\n'
         f'val=$(cat "{res}")\n'
         'if [ "$has_val" -eq 1 ]; then printf "%s\\n" "$val"; else printf "Result=%s\\n" "$val"; fi\n'
@@ -769,6 +776,8 @@ class ObservatoryTestBase(unittest.TestCase):
     def set_systemctl_fixture(self, data: dict) -> None:
         fail_p = self.fixtures / "systemctl-fail"
         res_p = self.fixtures / "systemctl-result.txt"
+        lt_p = self.fixtures / "systemctl-last-trigger.raw"
+        lt_fail_p = self.fixtures / "systemctl-last-trigger.fail"
         if data.get("fail"):
             fail_p.write_text("1", encoding="utf-8")
         else:
@@ -777,6 +786,15 @@ class ObservatoryTestBase(unittest.TestCase):
             res_p.unlink(missing_ok=True)
         else:
             res_p.write_text(str(data["result"]), encoding="utf-8")
+        if data.get("last_trigger_fail"):
+            lt_fail_p.write_text("1", encoding="utf-8")
+        else:
+            lt_fail_p.unlink(missing_ok=True)
+        if "last_trigger" not in data or data["last_trigger"] is None:
+            lt_p.unlink(missing_ok=True)
+        else:
+            raw = data["last_trigger"]
+            lt_p.write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
 
     def set_git_fixture(self, data: dict) -> None:
         fail_p = self.fixtures / "git-fail"
@@ -4743,6 +4761,17 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
 
 
 class TestTimerRest(ObservatoryTestBase):
+    _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    _LT_ARGV = [{"argv": ["show", "ap-observatory-record.timer", "-p", "LastTriggerUSec"]}]
+
+    def _systemctl_lt(self, ts: str, weekday: str | None = None) -> str:
+        d = parse_iso(ts)
+        wd = weekday if weekday is not None else self._WEEKDAYS[d.weekday()]
+        return f"LastTriggerUSec={wd} {d.strftime('%Y-%m-%d %H:%M:%S')} UTC\n"
+
+    def _clear_systemctl_calls(self) -> None:
+        (self.fixtures / "systemctl-calls.jsonl").unlink(missing_ok=True)
+
     def _install_mark_ont(self) -> Path:
         mark = self.root / "ont-called.mark"
         orig = self.bin / "ont-real"
@@ -4765,22 +4794,27 @@ class TestTimerRest(ObservatoryTestBase):
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
         (self.state / "log.json").write_text("[]\n", encoding="utf-8")
         (self.state / "sources.json").write_text("{}\n", encoding="utf-8")
+        stale_env = {
+            **self.env,
+            "TRIGGER_UNIT": "other.timer",
+            "TRIGGER_TIMER_REALTIME_USEC": "not-a-number",
+        }
 
-        for idx, (label, age_s, rest_s) in enumerate((
-            ("same-second", 0, 3300),
-            ("within-rest", 300, 3300),
-            ("exact-boundary", 3300, 3300),
-            ("min-rest-boundary", 1, 1),
-            ("max-rest-boundary", 86400, 86400),
+        for idx, (label, lag_s, age_s, rest_s, weekday, env) in enumerate((
+            ("same-second", 0, 0, 3300, None, self.env),
+            ("within-rest", 5, 300, 3300, None, self.env),
+            ("timer-window-boundary", 10, 300, 3300, None, self.env),
+            ("exact-boundary", 0, 3300, 3300, None, self.env),
+            ("min-rest-boundary", 0, 1, 1, None, self.env),
+            ("max-rest-boundary", 0, 86400, 86400, None, self.env),
+            ("weekday-not-checked", 0, 60, 3300, "Mon", self.env),
+            ("ignores-stale-trigger-env", 0, 60, 3300, None, stale_env),
         )):
             with self.subTest(case=label):
-                trig = str(1700000000000000 + idx)
-                timer_env = {
-                    **self.env,
-                    "TRIGGER_UNIT": "ap-observatory-record.timer",
-                    "TRIGGER_TIMER_REALTIME_USEC": trig,
-                }
-                self._write_valid_out(at_offset(READ_AT, seconds=-age_s))
+                now_ts = at_offset(READ_AT, minutes=idx)
+                trig_ts = at_offset(now_ts, seconds=-lag_s)
+                self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(trig_ts, weekday)})
+                self._write_valid_out(at_offset(now_ts, seconds=-age_s))
                 old_bytes = self.out.read_bytes()
                 old_mtime_ns = self.out.stat().st_mtime_ns
                 state_before = {
@@ -4789,11 +4823,12 @@ class TestTimerRest(ObservatoryTestBase):
                     if p.name not in ("lock", "last-trigger")
                 }
                 mark.unlink(missing_ok=True)
+                self._clear_systemctl_calls()
 
                 res = self.run_cli([
                     "run", "--state", str(self.state), "--out", str(self.out),
-                    "--now", READ_AT, "--timer-rest", str(rest_s),
-                ], env=timer_env)
+                    "--now", now_ts, "--timer-rest", str(rest_s),
+                ], env=env)
                 self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "not due\n", ""))
                 self.assertEqual(self.out.read_bytes(), old_bytes)
                 self.assertEqual(self.out.stat().st_mtime_ns, old_mtime_ns)
@@ -4806,51 +4841,61 @@ class TestTimerRest(ObservatoryTestBase):
                     state_before,
                 )
                 lt = self.state / "last-trigger"
-                self.assertEqual(lt.read_bytes(), f"{trig}\n".encode("ascii"))
+                self.assertEqual(lt.read_bytes(), f"{trig_ts}\n".encode("ascii"))
                 self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
                 self.assertFalse(mark.exists(), "ont must not be called when not due")
                 self.assertEqual(self.read_calls("ont"), [])
                 self.assertEqual(self.read_calls("herdr"), [])
-                self.assertEqual(self.read_calls("systemctl"), [])
+                self.assertEqual(self.read_calls("systemctl"), self._LT_ARGV)
                 self.assertEqual(self.read_calls("git"), [])
 
     # spec: specs/ap/observatory.md#R29
-    def test_timer_rest_runs_when_due_future_other_trigger_or_bad_out(self) -> None:
+    def test_timer_rest_runs_when_due_future_bad_answer_missing_systemctl_or_bad_out(self) -> None:
+        from unittest import mock
+
         mark = self._install_mark_ont()
-        base_trig = 1700000001000000
-        timer_env = {
+        fresh_lt = self._systemctl_lt(READ_AT)
+        cases = [
+            ("due-by-age", {"last_trigger": fresh_lt}, 3300, "valid", at_offset(READ_AT, seconds=-3301), True),
+            ("made-at-future", {"last_trigger": fresh_lt}, 3300, "valid", at_offset(READ_AT, seconds=1), True),
+            ("trigger-11s-old", {"last_trigger": self._systemctl_lt(at_offset(READ_AT, seconds=-11))}, 3300, "valid", READ_AT, False),
+            ("trigger-future", {"last_trigger": self._systemctl_lt(at_offset(READ_AT, seconds=1))}, 3300, "valid", READ_AT, False),
+            ("lt-stdout-empty", {"last_trigger": b""}, 3300, "valid", READ_AT, False),
+            ("lt-value-empty", {"last_trigger": "LastTriggerUSec=\n"}, 3300, "valid", READ_AT, False),
+            ("lt-na", {"last_trigger": "LastTriggerUSec=n/a\n"}, 3300, "valid", READ_AT, False),
+            ("lt-zone-kst", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 KST\n"}, 3300, "valid", READ_AT, False),
+            ("lt-zone-gmt", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 GMT\n"}, 3300, "valid", READ_AT, False),
+            ("lt-zone-offset", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 +00:00\n"}, 3300, "valid", READ_AT, False),
+            ("lt-bad-weekday", {"last_trigger": "LastTriggerUSec=Foo 2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-full-weekday", {"last_trigger": "LastTriggerUSec=Saturday 2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-lower-weekday", {"last_trigger": "LastTriggerUSec=sat 2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-missing-weekday", {"last_trigger": "LastTriggerUSec=2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-wrong-prop", {"last_trigger": "NextElapseUSecRealtime=Sat 2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-double-space", {"last_trigger": "LastTriggerUSec=Sat  2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-trailing-space", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 UTC \n"}, 3300, "valid", READ_AT, False),
+            ("lt-leading-space", {"last_trigger": " LastTriggerUSec=Sat 2026-12-26 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-crlf", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 UTC\r\n"}, 3300, "valid", READ_AT, False),
+            ("lt-extra-line", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 UTC\nResult=success\n"}, 3300, "valid", READ_AT, False),
+            ("lt-blank-line", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 04:00:00 UTC\n\n"}, 3300, "valid", READ_AT, False),
+            ("lt-bad-date", {"last_trigger": "LastTriggerUSec=Sat 2026-02-30 04:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-bad-time", {"last_trigger": "LastTriggerUSec=Sat 2026-12-26 24:00:00 UTC\n"}, 3300, "valid", READ_AT, False),
+            ("lt-non-ascii", {"last_trigger": b"LastTriggerUSec=\xff\xfe\n"}, 3300, "valid", READ_AT, False),
+            ("lt-numeric", {"last_trigger": "LastTriggerUSec=1700000001000000\n"}, 3300, "valid", READ_AT, False),
+            ("lt-iso", {"last_trigger": "LastTriggerUSec=2026-12-26T04:00:00Z\n"}, 3300, "valid", READ_AT, False),
+            ("systemctl-exit-1", {"last_trigger_fail": True}, 3300, "valid", READ_AT, False),
+            ("out-absent", {"last_trigger": fresh_lt}, 3300, "absent", "", True),
+            ("out-bad-json", {"last_trigger": fresh_lt}, 3300, "bad-json", "", True),
+            ("out-fails-check", {"last_trigger": fresh_lt}, 3300, "bad-schema", "", True),
+            ("out-fifo", {"last_trigger": fresh_lt}, 3300, "fifo", "", True),
+        ]
+        stale_env = {
             **self.env,
             "TRIGGER_UNIT": "ap-observatory-record.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": str(base_trig),
+            "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
         }
-        other_env = {
-            **self.env,
-            "TRIGGER_UNIT": "other.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": str(base_trig),
-        }
-        bad_trig_base = {**self.env, "TRIGGER_UNIT": "ap-observatory-record.timer"}
-        cases = [
-            ("due-by-age", timer_env, 3300, "valid", at_offset(READ_AT, seconds=-3301), True),
-            ("made-at-future", timer_env, 3300, "valid", at_offset(READ_AT, seconds=1), True),
-            ("trigger-absent", self.env, 3300, "valid", READ_AT, False),
-            ("trigger-other", other_env, 3300, "valid", READ_AT, False),
-            ("trigger-usec-missing", bad_trig_base, 3300, "valid", READ_AT, False),
-            ("trigger-usec-empty", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": ""}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-zero", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "0"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-leading-zero", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "0123"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-negative", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "-1"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-plus", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "+123"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-float", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "123.4"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-space", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": " 123 "}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-text", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "abc"}, 3300, "valid", READ_AT, False),
-            ("trigger-usec-too-long", {**bad_trig_base, "TRIGGER_TIMER_REALTIME_USEC": "1" * 33}, 3300, "valid", READ_AT, False),
-            ("out-absent", timer_env, 3300, "absent", "", True),
-            ("out-bad-json", timer_env, 3300, "bad-json", "", True),
-            ("out-fails-check", timer_env, 3300, "bad-schema", "", True),
-            ("out-fifo", timer_env, 3300, "fifo", "", True),
-        ]
-        for label, env, rest_s, mode, made_at, expect_saved in cases:
+        for label, sc_fix, rest_s, mode, made_at, expect_saved in cases:
             with self.subTest(case=label):
+                self.set_systemctl_fixture({"result": "success", **sc_fix})
                 st_dir = self.root / f"st-tr-{label}"
                 out_p = self.out_dir / f"rec-{label}.json"
                 if mode == "valid":
@@ -4869,107 +4914,189 @@ class TestTimerRest(ObservatoryTestBase):
                 res = self.run_cli([
                     "run", "--state", str(st_dir), "--out", str(out_p),
                     "--now", READ_AT, "--timer-rest", str(rest_s),
-                ], env=env, timeout=5)
+                ], env=stale_env, timeout=5)
                 self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
                 self.assertTrue(mark.exists(), f"{label} must call ont")
                 written = json.loads(out_p.read_text(encoding="utf-8"))
                 self.assertEqual(written["made_at"], READ_AT)
                 lt = st_dir / "last-trigger"
                 if expect_saved:
-                    self.assertEqual(lt.read_bytes(), f"{base_trig}\n".encode("ascii"))
+                    self.assertEqual(lt.read_bytes(), f"{READ_AT}\n".encode("ascii"))
                     self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
                 else:
                     self.assertFalse(lt.exists())
 
+        # systemctl missing on PATH: runs and writes the record without saving last-trigger.
+        no_sc_bin = self.root / "bin-no-sc"
+        no_sc_bin.mkdir(parents=True, exist_ok=True)
+        for name in ("ont", "herdr", "git"):
+            (no_sc_bin / name).symlink_to(self.bin / name)
+        cat_bin = shutil.which("cat")
+        if cat_bin:
+            (no_sc_bin / "cat").symlink_to(cat_bin)
+        miss_st = self.root / "st-tr-systemctl-missing"
+        miss_out = self.out_dir / "rec-systemctl-missing.json"
+        self._write_valid_out(READ_AT, path=miss_out)
+        mark.unlink(missing_ok=True)
+        res_miss = self.run_cli([
+            "run", "--state", str(miss_st), "--out", str(miss_out),
+            "--now", READ_AT, "--timer-rest", "3300",
+        ], env={**stale_env, "PATH": str(no_sc_bin)}, timeout=5)
+        self.assertEqual((res_miss.returncode, res_miss.stdout, res_miss.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertFalse((miss_st / "last-trigger").exists())
+
+        # systemctl timeout (run_cmd returns (None, b"")): runs without saving last-trigger.
+        to_st = self.root / "st-tr-systemctl-timeout"
+        to_out = self.out_dir / "rec-systemctl-timeout.json"
+        self._write_valid_out(READ_AT, path=to_out)
+        mark.unlink(missing_ok=True)
+        mod = self._mod()
+        orig_run_cmd = mod.run_cmd
+
+        def timeout_last_trigger(argv: list[str], stdin_bytes: bytes | None = None) -> tuple[int | None, bytes]:
+            if argv == ["systemctl", "show", "ap-observatory-record.timer", "-p", "LastTriggerUSec"]:
+                return None, b""
+            return orig_run_cmd(argv, stdin_bytes)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, stale_env, clear=False), mock.patch.object(
+            mod, "run_cmd", side_effect=timeout_last_trigger
+        ), redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = mod.main([
+                "run", "--state", str(to_st), "--out", str(to_out),
+                "--now", READ_AT, "--timer-rest", "3300",
+            ])
+        self.assertEqual((rc, out_buf.getvalue(), err_buf.getvalue()), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertFalse((to_st / "last-trigger").exists())
+
     # spec: specs/ap/observatory.md#R29
-    def test_timer_rest_same_trigger_runs_and_new_trigger_is_not_due(self) -> None:
+    def test_timer_rest_two_timer_starts_and_manual_runs(self) -> None:
         mark = self._install_mark_ont()
         first_made = at_offset(READ_AT, seconds=-60)
         self._write_valid_out(first_made)
-        t1_env = {
+        stale_env = {
             **self.env,
             "TRIGGER_UNIT": "ap-observatory-record.timer",
             "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
         }
-        t2_env = {
-            **self.env,
-            "TRIGGER_UNIT": "ap-observatory-record.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": "1700000002000000",
-        }
+        t1 = READ_AT
+        t2 = at_offset(READ_AT, minutes=5)
+        lt = self.state / "last-trigger"
 
-        # First run with t1: not due, saves t1.
+        # Two timer starts 5 minutes apart with the SAME TRIGGER_TIMER_REALTIME_USEC: both not due, last-trigger moves.
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(t1)})
         r1 = self.run_cli([
             "run", "--state", str(self.state), "--out", str(self.out),
-            "--now", READ_AT, "--timer-rest", "3300",
-        ], env=t1_env)
+            "--now", t1, "--timer-rest", "3300",
+        ], env=stale_env)
         self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "not due\n", ""))
         self.assertFalse(mark.exists())
         self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], first_made)
-        lt = self.state / "last-trigger"
-        self.assertEqual(lt.read_bytes(), b"1700000001000000\n")
+        self.assertEqual(lt.read_bytes(), f"{t1}\n".encode("ascii"))
         self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
 
-        # Second run with same t1 (systemd 255 stale env): runs and moves made_at.
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(t2)})
         r2 = self.run_cli([
             "run", "--state", str(self.state), "--out", str(self.out),
-            "--now", READ_AT, "--timer-rest", "3300",
-        ], env=t1_env)
-        self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
-        self.assertTrue(mark.exists())
-        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
-
-        # Third run with new t2: not due again, saves t2, made_at unchanged.
-        mark.unlink(missing_ok=True)
-        later = at_offset(READ_AT, seconds=60)
-        r3 = self.run_cli([
-            "run", "--state", str(self.state), "--out", str(self.out),
-            "--now", later, "--timer-rest", "3300",
-        ], env=t2_env)
-        self.assertEqual((r3.returncode, r3.stdout, r3.stderr), (0, "not due\n", ""))
+            "--now", t2, "--timer-rest", "3300",
+        ], env=stale_env)
+        self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "not due\n", ""))
         self.assertFalse(mark.exists())
-        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], READ_AT)
-        self.assertEqual(lt.read_bytes(), b"1700000002000000\n")
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], first_made)
+        self.assertEqual(lt.read_bytes(), f"{t2}\n".encode("ascii"))
         self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
 
-        # Due timer run saves its trigger before deciding, so a following manual run with the same trigger still runs.
+        # Manual run 5 seconds after timer start whose time is saved: runs and moves made_at.
+        t2_plus_5s = at_offset(t2, seconds=5)
+        r3 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", t2_plus_5s, "--timer-rest", "3300",
+        ], env=stale_env)
+        self.assertEqual((r3.returncode, r3.stdout, r3.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], t2_plus_5s)
+
+        # Manual run 2 minutes after timer start: runs and leaves last-trigger unchanged.
+        mark.unlink(missing_ok=True)
+        t2_plus_2m = at_offset(t2, minutes=2)
+        r4 = self.run_cli([
+            "run", "--state", str(self.state), "--out", str(self.out),
+            "--now", t2_plus_2m, "--timer-rest", "3300",
+        ], env=stale_env)
+        self.assertEqual((r4.returncode, r4.stdout, r4.stderr), (0, "", ""))
+        self.assertTrue(mark.exists())
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["made_at"], t2_plus_2m)
+        self.assertEqual(lt.read_bytes(), f"{t2}\n".encode("ascii"))
+
+        # Due timer run saves its time before deciding, so a manual run 5 seconds later still runs.
         due_st = self.root / "st-due-then-manual"
         due_out = self.out_dir / "rec-due-then-manual.json"
-        t3_env = {
-            **self.env,
-            "TRIGGER_UNIT": "ap-observatory-record.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": "1700000003000000",
-        }
-        r4 = self.run_cli([
-            "run", "--state", str(due_st), "--out", str(due_out),
-            "--now", READ_AT, "--timer-rest", "3300",
-        ], env=t3_env)
-        self.assertEqual((r4.returncode, r4.stdout, r4.stderr), (0, "", ""))
-        self.assertEqual((due_st / "last-trigger").read_bytes(), b"1700000003000000\n")
-        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], READ_AT)
+        t3 = at_offset(t2, minutes=10)
+        t3_plus_5s = at_offset(t3, seconds=5)
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(t3)})
         r5 = self.run_cli([
             "run", "--state", str(due_st), "--out", str(due_out),
-            "--now", later, "--timer-rest", "3300",
-        ], env=t3_env)
+            "--now", t3, "--timer-rest", "3300",
+        ], env=stale_env)
         self.assertEqual((r5.returncode, r5.stdout, r5.stderr), (0, "", ""))
-        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], later)
+        self.assertEqual((due_st / "last-trigger").read_bytes(), f"{t3}\n".encode("ascii"))
+        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], t3)
+        r6 = self.run_cli([
+            "run", "--state", str(due_st), "--out", str(due_out),
+            "--now", t3_plus_5s, "--timer-rest", "3300",
+        ], env=stale_env)
+        self.assertEqual((r6.returncode, r6.stdout, r6.stderr), (0, "", ""))
+        self.assertEqual(json.loads(due_out.read_text(encoding="utf-8"))["made_at"], t3_plus_5s)
 
     # spec: specs/ap/observatory.md#R29
-    def test_timer_rest_broken_link_or_non_regular_last_trigger(self) -> None:
+    def test_timer_rest_began_captured_once_at_main_entry(self) -> None:
+        from unittest import mock
+
         mark = self._install_mark_ont()
-        trig = "1700000001000000"
-        timer_env = {
-            **self.env,
-            "TRIGGER_UNIT": "ap-observatory-record.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": trig,
-        }
+        self._write_valid_out(at_offset(READ_AT, seconds=-60))
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(READ_AT)})
+        mod = self._mod()
+        orig_datetime = mod.dt.datetime
+        base_dt = parse_iso(READ_AT)
+        calls = 0
+
+        class _Clock(orig_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                nonlocal calls
+                calls += 1
+                return base_dt if calls == 1 else base_dt + dt.timedelta(seconds=30)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch.object(
+            mod.dt, "datetime", _Clock
+        ), redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = mod.main([
+                "run", "--state", str(self.state), "--out", str(self.out),
+                "--timer-rest", "3300",
+            ])
+        self.assertEqual((rc, out_buf.getvalue(), err_buf.getvalue()), (0, "not due\n", ""))
+        self.assertEqual(calls, 1)
+        self.assertFalse(mark.exists())
+        self.assertEqual((self.state / "last-trigger").read_bytes(), f"{READ_AT}\n".encode("ascii"))
+
+    # spec: specs/ap/observatory.md#R29
+    def test_timer_rest_old_broken_link_or_non_regular_last_trigger(self) -> None:
+        mark = self._install_mark_ont()
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(READ_AT)})
         first_made = at_offset(READ_AT, seconds=-60)
         for label, kind, payload in (
-            ("broken-text", "file", b"not-a-number\n"),
+            ("old-form-number", "file", b"1700000001000000\n"),
+            ("broken-text", "file", b"not-a-timestamp\n"),
             ("broken-empty", "file", b""),
             ("broken-utf8", "file", b"\xff\xfe\n"),
-            ("broken-multiline", "file", b"1700000001000000\n1700000002000000\n"),
+            ("broken-offset", "file", b"2026-12-26T04:00:00+00:00\n"),
+            ("broken-bad-date", "file", b"2026-02-30T04:00:00Z\n"),
+            ("broken-multiline", "file", f"{READ_AT}\n{at_offset(READ_AT, minutes=1)}\n".encode("ascii")),
             ("broken-oversize", "file", b"1" * 100),
-            ("symlink-same-value", "symlink-live", f"{trig}\n".encode("ascii")),
+            ("symlink-same-value", "symlink-live", f"{READ_AT}\n".encode("ascii")),
             ("symlink-dangling", "symlink-dangling", b""),
             ("fifo", "fifo", b""),
         ):
@@ -4997,13 +5124,13 @@ class TestTimerRest(ObservatoryTestBase):
                 r1 = self.run_cli([
                     "run", "--state", str(st_dir), "--out", str(out_p),
                     "--now", READ_AT, "--timer-rest", "3300",
-                ], env=timer_env, timeout=5)
+                ], timeout=5)
                 self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "not due\n", ""))
                 self.assertFalse(mark.exists())
                 self.assertFalse(lt.is_symlink())
                 self.assertTrue(stat.S_ISREG(os.lstat(lt).st_mode))
                 self.assertEqual(stat.S_IMODE(os.lstat(lt).st_mode), 0o600)
-                self.assertEqual(lt.read_bytes(), f"{trig}\n".encode("ascii"))
+                self.assertEqual(lt.read_bytes(), f"{READ_AT}\n".encode("ascii"))
                 if kind == "symlink-live":
                     assert target_stat_before is not None
                     after = target.stat()
@@ -5015,7 +5142,7 @@ class TestTimerRest(ObservatoryTestBase):
                 r2 = self.run_cli([
                     "run", "--state", str(st_dir), "--out", str(out_p),
                     "--now", READ_AT, "--timer-rest", "3300",
-                ], env=timer_env, timeout=5)
+                ], timeout=5)
                 self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
                 self.assertTrue(mark.exists())
                 self.assertEqual(json.loads(out_p.read_text(encoding="utf-8"))["made_at"], READ_AT)
@@ -5026,18 +5153,14 @@ class TestTimerRest(ObservatoryTestBase):
 
         mark = self._install_mark_ont()
         self._write_valid_out(at_offset(READ_AT, seconds=-60))
-        timer_env = {
-            **self.env,
-            "TRIGGER_UNIT": "ap-observatory-record.timer",
-            "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
-        }
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(READ_AT)})
         # Subprocess case: directory at last-trigger cannot be replaced (fails even as root).
         dir_st = self.root / "st-lt-dir"
         (dir_st / "last-trigger").mkdir(mode=0o700, parents=True, exist_ok=True)
         r_dir = self.run_cli([
             "run", "--state", str(dir_st), "--out", str(self.out),
             "--now", READ_AT, "--timer-rest", "3300",
-        ], env=timer_env, timeout=5)
+        ], timeout=5)
         self.assertEqual((r_dir.returncode, r_dir.stdout, r_dir.stderr), (0, "", ""))
         self.assertTrue(mark.exists())
         self.assertTrue((dir_st / "last-trigger").is_dir())
@@ -5055,7 +5178,7 @@ class TestTimerRest(ObservatoryTestBase):
             return orig_write(path, payload, mode)
 
         out_buf, err_buf = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, timer_env, clear=False), mock.patch.object(
+        with mock.patch.dict(os.environ, self.env, clear=False), mock.patch.object(
             mod, "write_atomic", side_effect=fail_trigger_write
         ), redirect_stdout(out_buf), redirect_stderr(err_buf):
             rc = mod.main([
@@ -5071,26 +5194,31 @@ class TestTimerRest(ObservatoryTestBase):
     def test_without_timer_rest_ignores_trigger_env_and_last_trigger(self) -> None:
         mark = self._install_mark_ont()
         self._write_valid_out(READ_AT)
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(READ_AT)})
         timer_env = {
             **self.env,
             "TRIGGER_UNIT": "ap-observatory-record.timer",
             "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
         }
+        self._clear_systemctl_calls()
         r1 = self.run_cli([
             "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT,
         ], env=timer_env)
         self.assertEqual((r1.returncode, r1.stdout, r1.stderr), (0, "", ""))
         self.assertTrue(mark.exists())
+        self.assertNotIn(self._LT_ARGV[0], self.read_calls("systemctl"))
         lt = self.state / "last-trigger"
         self.assertFalse(lt.exists())
 
         lt.write_bytes(b"1700000009000000\n")
         mark.unlink(missing_ok=True)
+        self._clear_systemctl_calls()
         r2 = self.run_cli([
             "run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT,
         ], env=timer_env)
         self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, "", ""))
         self.assertTrue(mark.exists())
+        self.assertNotIn(self._LT_ARGV[0], self.read_calls("systemctl"))
         self.assertEqual(lt.read_bytes(), b"1700000009000000\n")
 
     # spec: specs/ap/observatory.md#R29
@@ -5098,22 +5226,21 @@ class TestTimerRest(ObservatoryTestBase):
     def test_timer_rest_decided_under_lock(self) -> None:
         mark = self._install_mark_ont()
         self._write_valid_out(READ_AT)
+        self.set_systemctl_fixture({"result": "success", "last_trigger": self._systemctl_lt(READ_AT)})
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._clear_systemctl_calls()
         lock_fd = os.open(self.state / "lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             res = self.run_cli([
                 "run", "--state", str(self.state), "--out", str(self.out),
                 "--now", READ_AT, "--timer-rest", "3300",
-            ], env={
-                **self.env,
-                "TRIGGER_UNIT": "ap-observatory-record.timer",
-                "TRIGGER_TIMER_REALTIME_USEC": "1700000001000000",
-            })
+            ])
         finally:
             os.close(lock_fd)
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
         self.assertFalse(mark.exists())
+        self.assertEqual(self.read_calls("systemctl"), [])
         self.assertFalse((self.state / "last-trigger").exists())
 
     # spec: specs/ap/observatory.md#R29
