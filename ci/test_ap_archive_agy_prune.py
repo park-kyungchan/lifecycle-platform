@@ -952,6 +952,80 @@ class AgyPrunePolicyTests(unittest.TestCase):
         self.assertEqual(out["deleted"], 0)
         self.assertEqual(out["kept_held"], 1)
 
+    # spec: specs/ap/archive.md#R64
+    def test_reopened_mid_delete_stops_after_two_files(self):
+        for kind in ("active_id", "wal_bytes"):
+            with self.subTest(kind=kind):
+                r = self._subroot(f"reopen-{kind}")
+                nd = os.path.join(r, "work", "plain")
+                os.makedirs(nd, exist_ok=True)
+                h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"f0")])
+                brain = h.unit_files[UUID_1]["brain"]
+                sub = os.path.dirname(h.unit_files[UUID_1]["note"])
+                extra_files = [h.unit_files[UUID_1]["note"]]
+                for i in range(1, 6):
+                    extra_files.append(_write_ts(os.path.join(sub, f"f{i}.txt"), f"file-{i}".encode()))
+                os.utime(sub, (OLD_TS, OLD_TS))
+                os.utime(brain, (OLD_TS, OLD_TS))
+                h.rows = [_manifest_row(p) for p in extra_files + [h.unit_files[UUID_1]["db"]]]
+                h.rows.sort(key=lambda row: row["path"])
+                self.assertEqual(len(h.rows), 7)
+                man_bytes = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in h.rows).encode()
+                h.sha = hashlib.sha256(man_bytes).hexdigest()
+                with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+                    gz.write(man_bytes)
+                os.chmod(os.path.join(h.state, f"{h.rid}.manifest.gz"), 0o600)
+                h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
+                h.write_log([h.rec])
+
+                unlinked = []
+                fired = [False]
+
+                def spy(name, _fd):
+                    unlinked.append(name)
+                    if len(unlinked) == 2 and not fired[0]:
+                        fired[0] = True
+                        self._apply_recheck_mutation(kind, h, UUID_1)
+
+                out = h.run(unlink_spy=spy)
+                all_paths = extra_files + [h.unit_files[UUID_1]["db"]]
+                gone = [p for p in all_paths if not os.path.lexists(p)]
+                kept = [p for p in all_paths if os.path.lexists(p)]
+                self.assertEqual(out["state"], "closed")
+                self.assertEqual(out["deleted"], 2, f"{kind}: unlinked={unlinked}")
+                self.assertEqual(len(gone), 2, f"{kind}: gone={gone}")
+                self.assertEqual(len(kept), 5, f"{kind}: kept={kept}")
+                self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
+                if kind == "active_id":
+                    self.assertEqual(out["kept_protected"], 5)
+                    self.assertEqual(out.get("kept_held", 0), 0)
+                else:
+                    self.assertEqual(out["kept_with_session"], 5)
+                    self.assertEqual(out.get("kept_held", 0), 5)
+
+    # spec: specs/ap/archive.md#R60
+    # spec: specs/ap/archive.md#R64
+    def test_held_empty_dir_left_when_files_already_gone(self):
+        r = self._subroot("held-empty-absent")
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"gone")])
+        brain = h.unit_files[UUID_1]["brain"]
+        held_sub = os.path.join(brain, "held-sub")
+        other_sub = os.path.join(brain, "other-sub")
+        os.makedirs(held_sub)
+        os.makedirs(other_sub)
+        os.unlink(h.unit_files[UUID_1]["note"])
+        os.unlink(h.unit_files[UUID_1]["db"])
+        h.set_held([held_sub])
+        out = h.run()
+        self.assertEqual(out["state"], "closed")
+        self.assertEqual(out["deleted"], 0)
+        self.assertEqual(out["already_absent"], 2)
+        self.assertTrue(os.path.lexists(held_sub))
+        self.assertTrue(os.path.lexists(brain))
+        self.assertFalse(os.path.lexists(other_sub))
+
     def test_drive_object_table(self):
         self.assertEqual(len(DRIVE_FAULTS), 3)
         for fault in DRIVE_FAULTS:

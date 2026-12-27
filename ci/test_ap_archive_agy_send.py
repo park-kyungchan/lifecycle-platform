@@ -678,6 +678,7 @@ class AgySendTableTest(unittest.TestCase):
             ("second_dir_symlink", False),
             ("hard_link", False),
             ("unreadable_dir", False),
+            ("held_empty_dir", False),
         )
         for shape, want_go in shapes:
             with self.subTest(shape=shape), tempfile.TemporaryDirectory(prefix=f"ap-agy-shp-{shape}-") as tmp:
@@ -691,6 +692,8 @@ class AgySendTableTest(unittest.TestCase):
                 os.makedirs(ext_dir, exist_ok=True)
                 sock = None
                 unreadable_path = None
+                held_list = []
+                held_dir = None
                 if shape == "link_to_file":
                     os.symlink(ext_file, os.path.join(brain_s, "lf"))
                 elif shape == "link_to_dir":
@@ -729,6 +732,13 @@ class AgySendTableTest(unittest.TestCase):
                     unreadable_path = os.path.join(brain_s, "locked")
                     os.makedirs(unreadable_path)
                     os.utime(unreadable_path, (OLD_TS, OLD_TS))
+                elif shape == "held_empty_dir":
+                    held_dir = os.path.join(brain_s, "held-empty")
+                    os.makedirs(held_dir)
+                    os.utime(held_dir, (OLD_TS, OLD_TS))
+                    held_list = [held_dir]
+                    _write_ts(os.path.join(st, "held-paths.json"),
+                              json.dumps({"schema_version": 1, "held": held_list}).encode(), OLD_TS)
                 os.utime(brain_s, (OLD_TS, OLD_TS))
 
                 orig_lsdir = ap.lsdir
@@ -739,14 +749,15 @@ class AgySendTableTest(unittest.TestCase):
 
                 with mock.patch.dict(os.environ, env, clear=True):
                     pre_selected = ap.select_agy_sessions(int(NOW.timestamp() - DAY) * 10**9)
+                    held_arg = ap.load_held_paths(ap.State()) if held_list else ()
                 with mock.patch.dict(os.environ, env, clear=True), \
                      mock.patch.object(ap, "lsdir", side_effect=fake_lsdir):
                     selected = ap.select_agy_sessions(int(NOW.timestamp() - DAY) * 10**9)
-                    go, _cov, kept, _ls, _lb = ap._filter_agy_units(selected, (), set(), {"parents": {}})
+                    go, _cov, kept, _ls, _lb = ap._filter_agy_units(selected, held_arg, set(), {"parents": {}})
                     if shape == "unreadable_dir":
                         # Dropped by select_agy_sessions (never sent), and kept_judged if seen by _filter_agy_units
                         self.assertEqual(len(go), 0, f"{shape}: must not be sent")
-                        go2, _, kept2, _, _ = ap._filter_agy_units(pre_selected, (), set(), {"parents": {}})
+                        go2, _, kept2, _, _ = ap._filter_agy_units(pre_selected, held_arg, set(), {"parents": {}})
                         self.assertEqual((len(go2), kept2), (0, 1), f"{shape}: expected kept_judged")
                     elif want_go:
                         self.assertEqual((len(go), kept), (1, 0), f"{shape}: expected sent")
@@ -813,6 +824,9 @@ class AgySendTableTest(unittest.TestCase):
                     else:
                         self.assertEqual(out["deleted"], 0, f"{shape}: kept unit was deleted")
                         self.assertTrue(os.path.lexists(db_s), f"{shape}: db deleted on kept unit")
+                        if shape == "held_empty_dir":
+                            self.assertTrue(os.path.lexists(held_dir), f"{shape}: held dir removed")
+                            self.assertEqual(out.get("kept_held", 0), len(rows), f"{shape}: expected kept_held")
 
 
 if __name__ == "__main__":

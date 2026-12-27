@@ -40,7 +40,10 @@ EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
 MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
 MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
-TIMER_UNIT, MAX_TIMER_REST = "ap-observatory-record.timer", 86_400
+TIMER_UNIT, MAX_TIMER_REST, TIMER_WINDOW_S = "ap-observatory-record.timer", 86_400, 10
+TRIGGER_FILE, MAX_TRIGGER_BYTES = "last-trigger", 64
+LAST_TRIGGER_RE = re.compile(r"LastTriggerUSec=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}) UTC")
+SAVED_TRIGGER_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 # R7: allowlisted parameters per action type (never words, reading, statement, notes, text, evidence)
 ACTION_PARAMS = {
@@ -1346,9 +1349,29 @@ def check_record_bytes(raw: bytes, schema: dict) -> list[str]:
     faults: list[str] = []; _validate_node(data, schema, "", faults)
     return [f + "$" if f.endswith("@") else f for f in faults]
 
-def _timer_rest_not_due(out_path: str, schema_path: str, rest_s: int, now_dt: dt.datetime | None) -> bool:
-    # R29: skip only when timer-triggered, <out> passes check, and 0 <= age <= rest_s
-    if os.environ.get("TRIGGER_UNIT") != TIMER_UNIT: return False
+def _timer_rest_not_due(state_dir: str, out_path: str, schema_path: str, rest_s: int, began_dt: dt.datetime | None) -> bool:
+    # R29: skip only on a new timer start (0 <= began - last <= 10), valid <out>, and 0 <= age <= rest_s; save last-trigger first
+    rc, out = run_cmd(["systemctl", "show", TIMER_UNIT, "-p", "LastTriggerUSec"])
+    if rc != 0 or not out: return False
+    try: raw_line = out.decode("ascii").removesuffix("\n")
+    except UnicodeDecodeError: return False
+    m = LAST_TRIGGER_RE.fullmatch(raw_line)
+    if m is None: return False
+    last_dt = parse_ts(f"{m.group(1)}T{m.group(2)}Z")
+    if last_dt is None: return False
+    ref_dt = began_dt.astimezone(dt.timezone.utc).replace(microsecond=0) if began_dt else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    if not (0 <= (ref_dt - last_dt).total_seconds() <= TIMER_WINDOW_S): return False
+    last_str = fmt_ts(last_dt)
+    trigger_path = os.path.join(state_dir, TRIGGER_FILE)
+    got_trig = _read_regular_bounded(trigger_path, MAX_TRIGGER_BYTES, nofollow=True)
+    prev_trigger = None
+    if got_trig is not None:
+        try: text = got_trig[0].decode("ascii").removesuffix("\n")
+        except UnicodeDecodeError: text = ""
+        if SAVED_TRIGGER_RE.fullmatch(text) and parse_ts(text) is not None: prev_trigger = text
+    if last_str == prev_trigger: return False
+    try: write_atomic(trigger_path, (last_str + "\n").encode("ascii"), mode=0o600)
+    except OSError: return False
     schema = load_json(schema_path)
     if not isinstance(schema, dict): return False
     got = _read_regular_bounded(out_path, MAX_BYTES)
@@ -1357,10 +1380,10 @@ def _timer_rest_not_due(out_path: str, schema_path: str, rest_s: int, now_dt: dt
     except (UnicodeDecodeError, ValueError): return False
     made_dt = parse_ts(data.get("made_at")) if isinstance(data, dict) else None
     if made_dt is None: return False
-    ref_dt = now_dt.astimezone(dt.timezone.utc).replace(microsecond=0) if now_dt else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     return 0 <= (ref_dt - made_dt).total_seconds() <= rest_s
 
 def main(argv: list[str] | None = None) -> int:
+    began_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     parser = argparse.ArgumentParser(prog="ap-observatory-record", description="Build and check the observatory record.")
     sub = parser.add_subparsers(dest="command", required=True)
     for nm, extra in (("collect", [("--state", True), ("--now", False), ("--explanations", False), ("--levels", False)]), ("project", [("--inputs", True)]), ("check", [("file", True), ("--schema", False)]), ("run", [("--state", True), ("--out", True), ("--schema", False), ("--now", False), ("--explanations", False), ("--levels", False), ("--timer-rest", False)])):
@@ -1407,7 +1430,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc: return 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else fail(f"error: lock_failed ({type(exc).__name__})")
-        if timer_rest is not None and _timer_rest_not_due(args.out, args.schema, timer_rest, now_dt):
+        if timer_rest is not None and _timer_rest_not_due(args.state, args.out, args.schema, timer_rest, now_dt or began_dt):
             print("not due"); return 0
         try:
             with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
