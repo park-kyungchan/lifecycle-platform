@@ -1165,11 +1165,35 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
+/// Returns further process groups (never 0, `own`, or `root`) holding a living descendant in
+/// `tree` whose leader is in `tree` or absent from `present` (confirmed dead or zombie). A leader
+/// listed in `present` outside `tree`—including one whose `stat` could not be read for any reason
+/// other than `NotFound` or failed to parse—is spared.
+fn groups_to_kill(
+    tree: &BTreeSet<u32>,
+    present: &BTreeSet<u32>,
+    procs: &[(u32, u32, u32)],
+    own: u32,
+    root: u32,
+) -> BTreeSet<u32> {
+    procs
+        .iter()
+        .filter(|&&(pid, _, g)| {
+            tree.contains(&pid)
+                && (tree.contains(&g) || !present.contains(&g))
+                && g > 0
+                && g != own
+                && g != root
+        })
+        .map(|&(_, _, g)| g)
+        .collect()
+}
 /// Kills `root`'s process group and any further group (never 0 or this process's own) containing
-/// a living descendant found through `/proc/<pid>/stat` whose leader is in `tree` or absent from
-/// that reading (so a dead, zombie, or unreadable leader, or one ending between `read_dir` and
-/// reading its `stat`, counts as absent). Reads again until no new living descendant appears, at
-/// most 8 times; if `/proc` cannot be read, kills only `root`'s group.
+/// a living descendant found through `/proc/<pid>/stat` whose leader is in `tree` or confirmed
+/// dead/zombie (absent from `/proc`, `NotFound` reading `stat`, or state `Z`). A leader listed in
+/// `/proc` whose `stat` fails to read for any other reason, or fails to parse, counts as present
+/// and its group is spared. Reads again until no new living descendant appears, at most 8 times;
+/// if `/proc` cannot be read, kills only `root`'s group.
 fn kill_tree(ctx: &Ctx, root: u32) {
     let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     if root == 0 || root == own {
@@ -1183,21 +1207,47 @@ fn kill_tree(ctx: &Ctx, root: u32) {
             }
             break;
         };
-        let procs: Vec<(u32, u32, u32)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let s = e.file_name().into_string().ok()?;
-                let pid = s
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| s.parse().ok())??;
-                let stat_bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
-                let stat = String::from_utf8_lossy(&stat_bytes);
-                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
-                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
-                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
-            })
-            .collect();
+        let mut present = BTreeSet::new();
+        let mut procs: Vec<(u32, u32, u32)> = Vec::new();
+        for e in entries.flatten() {
+            let Ok(s) = e.file_name().into_string() else {
+                continue;
+            };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = s.parse::<u32>() else {
+                continue;
+            };
+            match fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat_bytes) => {
+                    let stat = String::from_utf8_lossy(&stat_bytes);
+                    let parsed = stat.rsplit_once(')').and_then(|(_, rest)| {
+                        let mut f = rest.split_whitespace();
+                        let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                        if st == "Z" {
+                            Some(None)
+                        } else {
+                            Some(Some((ppid.parse().ok()?, pgrp.parse().ok()?)))
+                        }
+                    });
+                    match parsed {
+                        Some(None) => {}
+                        Some(Some((ppid, pgrp))) => {
+                            present.insert(pid);
+                            procs.push((pid, ppid, pgrp));
+                        }
+                        None => {
+                            present.insert(pid);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    present.insert(pid);
+                }
+            }
+        }
         let mut found_new = false;
         while procs.iter().fold(false, |a, &(p, pp, _)| {
             a | (tree.contains(&pp) && tree.insert(p))
@@ -1207,23 +1257,42 @@ fn kill_tree(ctx: &Ctx, root: u32) {
         if killed_root && !found_new {
             break;
         }
-        let alive: BTreeSet<u32> = procs.iter().map(|&(p, _, _)| p).collect();
-        let groups: BTreeSet<u32> = procs
-            .iter()
-            .filter(|&&(pid, _, g)| {
-                tree.contains(&pid)
-                    && (tree.contains(&g) || !alive.contains(&g))
-                    && g > 0
-                    && g != own
-                    && g != root
-            })
-            .map(|&(_, _, g)| g)
-            .collect();
+        let groups = groups_to_kill(&tree, &present, &procs, own, root);
         ctx.kill_group(root);
         killed_root = true;
         for pgid in groups {
             ctx.kill_group(pgid);
         }
+    }
+}
+#[cfg(test)]
+mod kill_tree_tests {
+    use super::*;
+    #[test]
+    fn groups_to_kill_spares_unreadable_and_outside_leaders() {
+        let own = 10;
+        let root = 20;
+        let tree = BTreeSet::from([root, 21, 22, 23, 24, 25]);
+        // 30: present but not in procs (unreadable stat) -> spared
+        // 40: present and in procs outside tree -> spared
+        // 50: absent from present (confirmed dead/zombie) -> killed
+        // 22: in tree -> killed
+        let present = BTreeSet::from([own, root, 21, 22, 23, 24, 25, 30, 40]);
+        let procs = vec![
+            (21, root, 30),
+            (22, root, 22),
+            (23, root, 40),
+            (24, root, 50),
+            (25, root, own),
+            (40, 1, 40),
+        ];
+        assert_eq!(
+            groups_to_kill(&tree, &present, &procs, own, root),
+            BTreeSet::from([22, 50])
+        );
+        // g == 0 and g == root are never returned.
+        let special = vec![(21, root, 0), (22, root, root)];
+        assert!(groups_to_kill(&tree, &present, &special, own, root).is_empty());
     }
 }
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
