@@ -7,12 +7,14 @@ network, or reads real host state.
 import copy
 import datetime as dt
 import errno
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -542,6 +544,12 @@ case "$cmd" in
     ot=${{body#*'"object_type":"'}}; ot=${{ot%%'"'*}}
     nk=${{body#*'"native_key":"'}}; nk=${{nk%%'"'*}}
     key="$ot:$nk"
+    if [ -e "{d}/ont-get-$key.rc" ] || [ -e "{d}/ont-get-$key.raw" ]; then
+      rc=0
+      [ -e "{d}/ont-get-$key.rc" ] && rc=$(cat "{d}/ont-get-$key.rc")
+      [ -e "{d}/ont-get-$key.raw" ] && cat "{d}/ont-get-$key.raw"
+      exit "$rc"
+    fi
     if [ -e "{d}/ont-get-fail" ] || [ -e "{d}/ont-get-$key.fail" ]; then
       echo "fake ont get failure $key" >&2; exit 1
     fi
@@ -604,14 +612,15 @@ def _make_fake_git_script(state_dir: Path) -> str:
     return (
         "#!/bin/sh\n"
         f'printf \'{{"argv":[\' >> "{calls}"\n'
-        'sep=""; last=""\n'
+        'sep=""; last=""; has_z=0\n'
         'for a in "$@"; do\n'
         f'  printf \'%s"%s"\' "$sep" "$a" >> "{calls}"\n'
-        '  sep=","; last="$a"\n'
+        '  sep=","; last="$a"; [ "$a" = "-z" ] && has_z=1\n'
         'done\n'
         f'printf \']}}\\n\' >> "{calls}"\n'
         f'if [ -e "{fail}" ]; then echo "fake git failure" >&2; exit 128; fi\n'
         f'if [ -e "{cdir}/$last.fail" ]; then echo "missing commit" >&2; exit 128; fi\n'
+        f'if [ "$has_z" -eq 1 ] && [ -e "{cdir}/$last.z" ]; then cat "{cdir}/$last.z"; exit 0; fi\n'
         f'if [ -e "{cdir}/$last" ]; then cat "{cdir}/$last"; exit 0; fi\n'
         'exit 128\n'
     )
@@ -718,8 +727,8 @@ class ObservatoryTestBase(unittest.TestCase):
                     "result": {
                         "rows": page["rows"],
                         "continuation": page.get("continuation"),
-                        "withheld": 0,
-                        "skipped": 0,
+                        "withheld": page.get("withheld", 0),
+                        "skipped": page.get("skipped", 0),
                         "scan_limited": False,
                     },
                 }
@@ -735,6 +744,10 @@ class ObservatoryTestBase(unittest.TestCase):
             (self.fixtures / f"ont-search-{otype}.json").write_text(json.dumps(env) + "\n", encoding="utf-8")
         for key in data.get("get_fail_keys", []):
             (self.fixtures / f"ont-get-{key}.fail").write_text("1", encoding="utf-8")
+        for key, spec in data.get("get_raw", {}).items():
+            (self.fixtures / f"ont-get-{key}.rc").write_text(str(spec["rc"]), encoding="utf-8")
+            raw = spec.get("raw", b"")
+            (self.fixtures / f"ont-get-{key}.raw").write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
         for key, obj in data.get("get", {}).items():
             if obj is None:
                 continue
@@ -781,7 +794,13 @@ class ObservatoryTestBase(unittest.TestCase):
                 (cdir / f"{commit}.fail").write_text("1", encoding="utf-8")
             else:
                 lines = entry.get("files", [])
-                (cdir / commit).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+                def _git_quote(s: str) -> str:
+                    raw = s.encode("utf-8")
+                    if all(32 <= b < 127 and b not in (34, 92) for b in raw):
+                        return s
+                    return '"' + "".join(chr(b) if 32 <= b < 127 and b not in (34, 92) else f"\\{b:03o}" for b in raw) + '"'
+                (cdir / commit).write_text("\n".join(_git_quote(ln) for ln in lines) + ("\n" if lines else ""), encoding="utf-8")
+                (cdir / f"{commit}.z").write_bytes(b"\0".join(ln.encode("utf-8") for ln in lines) + (b"\0" if lines else b""))
 
     def read_calls(self, tool: str) -> list[dict]:
         p = self.fixtures / f"{tool}-calls.jsonl"
@@ -936,6 +955,18 @@ class TestCliAndSafety(ObservatoryTestBase):
         self.assertEqual(res2.returncode, 1)
         self.assertEqual(self.out.read_bytes(), old_bytes)
 
+        # Valid schema that refuses the finished record in check preserves existing <out> byte for byte.
+        refuse_schema = copy.deepcopy(self.schema_data)
+        refuse_schema["properties"]["v"]["const"] = "observatory-record/v99"
+        refuse_schema_p = self.root / "refuse-schema.json"
+        refuse_schema_p.write_text(json.dumps(refuse_schema), encoding="utf-8")
+        res3 = self.run_cli(
+            ["run", "--state", str(self.state), "--out", str(self.out), "--schema", str(refuse_schema_p), "--now", READ_AT]
+        )
+        self.assertEqual(res3.returncode, 1)
+        self.assertRegex(res3.stderr.strip(), r"^[a-z0-9_]+@")
+        self.assertEqual(self.out.read_bytes(), old_bytes)
+
     # spec: specs/ap/observatory.md#R1
     def test_now_invalid_exits_2_and_sets_read_at(self) -> None:
         self.assertEqual(self.run_cli(["collect", "--state", str(self.state), "--now", "not-a-time"]).returncode, 2)
@@ -1029,13 +1060,21 @@ class TestCliAndSafety(ObservatoryTestBase):
         res = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(stat.S_IMODE(os.stat(self.state).st_mode), 0o700)
-        for call in self.read_calls("ont"):
+        ont_calls = self.read_calls("ont")
+        herdr_calls = self.read_calls("herdr")
+        systemctl_calls = self.read_calls("systemctl")
+        git_calls = self.read_calls("git")
+        self.assertTrue(ont_calls, "ont was not called")
+        self.assertTrue(herdr_calls, "herdr was not called")
+        self.assertTrue(systemctl_calls, "systemctl was not called")
+        self.assertTrue(git_calls, "git was not called")
+        for call in ont_calls:
             self.assertIn(call["argv"][0], ("log", "search", "get"))
-        for call in self.read_calls("herdr"):
+        for call in herdr_calls:
             self.assertEqual(call["argv"][:2], ["agent", "list"])
-        for call in self.read_calls("systemctl"):
+        for call in systemctl_calls:
             self.assertEqual(call["argv"][0], "show")
-        for call in self.read_calls("git"):
+        for call in git_calls:
             self.assertEqual(call["argv"][0], "-C")
             self.assertIn("diff", call["argv"])
             self.assertIn("--name-only", call["argv"])
@@ -1123,6 +1162,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                         "a-1",
                         "2026-12-25T10:00:00Z",
                         "draft_intent",
+                        session="11111111-2222-3333-4444-555555555555",
                         edits=[
                             {"change": "update", "id": make_obj_ref("intent", "wrong-mod")},
                             {"change": "initial", "id": make_obj_ref("intent", "work-a")},
@@ -1133,27 +1173,154 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                         "a-2",
                         "2026-12-25T11:00:00Z",
                         "amend_intent",
+                        session="11111111-2222-3333-4444-555555555555",
                         edits=[{"change": "update", "id": make_obj_ref("intent", "work-a")}],
                         parameters={"intent": make_obj_ref("intent", "work-a")},
                     ),
+                    make_ont_log_row(
+                        "a-3",
+                        "2026-12-25T11:05:00Z",
+                        "record_session",
+                        session="11111111-2222-3333-4444-555555555555",
+                        role="other",
+                        parameters={
+                            "intent": make_obj_ref("intent", "work-a"),
+                            "role": "alpha, beta-gamma delta",
+                            "model": "opus",
+                            "started_at": "2026-12-25T10:30:00Z",
+                            "ended_at": "2026-12-25T11:00:00Z",
+                        },
+                    ),
+                    make_ont_log_row(
+                        "a-4",
+                        "2026-12-25T11:10:00Z",
+                        "request_merge",
+                        session="11111111-2222-3333-4444-555555555555",
+                        edits=[{"change": "initial", "id": make_obj_ref("merge", "m-real")}],
+                        parameters={
+                            "intent": make_obj_ref("intent", "work-a"),
+                            "repository": "org-one/life-plat",
+                            "pull_request": 12,
+                        },
+                    ),
+                ],
+                "log_refused_rows": [
+                    make_ont_log_row(
+                        "rq-ab-1T2-cd",
+                        "2026-12-25T11:15:00Z",
+                        "draft_intent",
+                        outcome="refused",
+                        request_id="rq-ab-1T2-cd",
+                    )
                 ],
                 "search": {
                     "intent": [
                         make_search_obj("intent", "work-a", {"status": "confirmed", "directory": "/root/workspace/work/ws-alpha"}),
                         make_search_obj("intent", "work-b", {"status": "draft", "directory": "/root/workspace/work/ws-beta/sub"}),
                     ],
+                    "question": [
+                        make_search_obj(
+                            "question",
+                            "q-shape-1",
+                            {
+                                "state": "open",
+                                "to": "user",
+                                "class": "decision",
+                                "intent": make_obj_ref("intent", "work-a"),
+                                "asked_at": "2026-12-25T09:00:00Z",
+                                "from": "A1 2b",
+                            },
+                        )
+                    ],
                     "finding": [
                         make_search_obj(
                             "finding",
                             "watch-services-1",
                             {
-                                "detector": "watch_services",
+                                "detector": "watch:host",
                                 "severity": "urgent",
                                 "state": "open",
                                 "first_seen_at": "2026-12-25T05:00:00Z",
                                 "summary": "failed alpha.service",
                             },
-                        )
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-bypass-1",
+                            {
+                                "detector": "watch:bypass-audit",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:01:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-storage-1",
+                            {
+                                "detector": "watch:disk-free-low",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:02:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-host-1",
+                            {
+                                "detector": "watch check host-load",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:03:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-holds-1",
+                            {
+                                "detector": "watch:a-b",
+                                "severity": "act",
+                                "state": "planned",
+                                "first_seen_at": "2026-12-25T05:04:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-checks-1",
+                            {
+                                "detector": "watch:a-b-c",
+                                "severity": "act",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:05:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "watch-accounts-1",
+                            {
+                                "detector": "watch a b-c",
+                                "severity": "urgent",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:06:00Z",
+                                "summary": "",
+                            },
+                        ),
+                        make_search_obj(
+                            "finding",
+                            "non-watch-1",
+                            {
+                                "detector": "Aa a1b2c3, a-b c d e",
+                                "severity": "urgent",
+                                "state": "open",
+                                "first_seen_at": "2026-12-25T05:07:00Z",
+                                "summary": "failed skip.service",
+                            },
+                        ),
                     ],
                 },
             }
@@ -1164,13 +1331,13 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     "result": {
                         "agents": [
                             make_herdr_agent(
-                                "s-1",
+                                "11111111-2222-3333-4444-555555555555",
                                 "lead-alpha-1",
                                 state="working",
                                 cwd="/root/workspace/work/ws-alpha/wt/unit-1",
                             ),
                             make_herdr_agent(
-                                "s-2",
+                                "22222222-3333-4444-5555-666666666666",
                                 "lead-beta-1",
                                 state="weird_status",
                                 cwd="/tmp/elsewhere",
@@ -1189,14 +1356,46 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         by_key = {it["key"]: it for it in inp["intents"]}
         self.assertEqual(by_key["work-a"]["directory"], "ws-alpha")
         self.assertIsNone(by_key["work-b"]["directory"])
-        self.assertEqual(inp["findings"][0]["unit"], "alpha.service")
+        self.assertIsNone(inp["questions"][0]["from_session"])
+        self.assertEqual(len(inp["findings"]), 7)
+        for f in inp["findings"]:
+            self.assertNotIn("detector", f)
+        for det in (
+            "watch:host",
+            "watch:bypass-audit",
+            "watch:disk-free-low",
+            "watch check host-load",
+            "watch:a-b",
+            "watch:a-b-c",
+            "watch a b-c",
+            "Aa a1b2c3, a-b c d e",
+            "rq-ab-1T2-cd",
+        ):
+            self.assertNotIn(det, res.stdout)
+        findings_by_key = {f["key"]: f for f in inp["findings"]}
+        self.assertEqual(findings_by_key["watch-services-1"]["unit"], "alpha.service")
         panes_by_s = {p["session"]: p for p in inp["panes"]}
-        self.assertEqual(panes_by_s["s-1"]["directory"], "ws-alpha")
-        self.assertEqual(panes_by_s["s-2"]["state"], "unknown")
-        self.assertIsNone(panes_by_s["s-2"]["directory"])
+        self.assertEqual(panes_by_s["11111111-2222-3333-4444-555555555555"]["directory"], "ws-alpha")
+        self.assertEqual(panes_by_s["22222222-3333-4444-5555-666666666666"]["state"], "unknown")
+        self.assertIsNone(panes_by_s["22222222-3333-4444-5555-666666666666"]["directory"])
         rows_by_id = {r["id"]: r for r in inp["log"]}
         self.assertEqual(rows_by_id["a-1"]["keys"], {"intent": "work-a"})
         self.assertEqual(rows_by_id["a-2"]["keys"], {"intent": "work-a"})
+        self.assertEqual(rows_by_id["a-3"]["p"]["role"], "other")
+        self.assertEqual(rows_by_id["a-4"]["p"]["repository"], "org-one/life-plat")
+        ref_id = hashlib.sha256(b"rq-ab-1T2-cd").hexdigest()[:32]
+        self.assertEqual(rows_by_id[ref_id]["outcome"], "refused")
+        _, rec = self.project(inp)
+        alert_total = sum(e["n"] for e in rec["alerts"]["server"]) + sum(e["n"] for e in rec["alerts"]["github"])
+        self.assertEqual(alert_total, 7)
+        for p in self.state.rglob("*"):
+            if p.is_file():
+                body = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn("watch:bypass-audit", body)
+                self.assertNotIn("rq-ab-1T2-cd", body)
+        rec_text = json.dumps(rec)
+        self.assertNotIn("watch:bypass-audit", rec_text)
+        self.assertNotIn("rq-ab-1T2-cd", rec_text)
 
     # spec: specs/ap/observatory.md#R6
     def test_collect_incremental_overlap_dedup_and_pagination(self) -> None:
@@ -1302,7 +1501,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         assert inp is not None
         rows = {r["id"]: r for r in inp["log"]}
         self.assertEqual(rows["c-1"]["p"].get("intent"), "w1")
-        self.assertEqual(rows["c-1"]["p"].get("role"), "implementer")
+        self.assertEqual(rows["c-1"]["p"].get("role"), "other")
         self.assertEqual(rows["u-1"]["p"].get("intent"), "w1")
 
     # spec: specs/ap/observatory.md#R7
@@ -1356,10 +1555,11 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 ],
                 "log_refused_rows": [
                     make_ont_log_row(
-                        "rq-refused",
+                        "rq-ab-1T2-ref",
                         "2026-12-25T09:05:00Z",
                         "draft_intent",
                         outcome="refused",
+                        request_id="rq-ab-1T2-ref",
                         parameters={"words": SENTINEL_SENTENCE},
                     )
                 ],
@@ -1384,20 +1584,24 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         self.assertNotIn("merged_commit", rows["cm-1"]["p"])
         self.assertNotIn(MERGED_COMMIT_OK, json.dumps(inp))
         self.assertIn("merge-1", inp["specs"])
-        ref = rows["rq-refused"]
+        ref_id = hashlib.sha256(b"rq-ab-1T2-ref").hexdigest()[:32]
+        ref = rows[ref_id]
         self.assertEqual(
             (ref["id"], ref["at"], ref["type"], ref["outcome"]),
-            ("rq-refused", "2026-12-25T09:05:00Z", "draft_intent", "refused"),
+            (ref_id, "2026-12-25T09:05:00Z", "draft_intent", "refused"),
         )
+        self.assertNotIn("rq-ab-1T2-ref", res.stdout)
         self.assertTrue(set(ref.keys()) <= {"id", "at", "type", "outcome", "session", "role", "keys", "p"})
         self.assertFalse(ref.get("session"))
         self.assertFalse(ref.get("role"))
         self.assertFalse(ref.get("keys"))
         self.assertFalse(ref.get("p"))
-        # merged_commit is removed from state once R9 has read its change.
+        # merged_commit and raw request_id are absent from state once R9 has read its change.
         for p in self.state.rglob("*"):
             if p.is_file():
-                self.assertNotIn(MERGED_COMMIT_OK, p.read_text(encoding="utf-8", errors="ignore"))
+                body = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(MERGED_COMMIT_OK, body)
+                self.assertNotIn("rq-ab-1T2-ref", body)
 
     # spec: specs/ap/observatory.md#R7
     # spec: specs/ap/observatory.md#R20
@@ -1453,10 +1657,11 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 ],
                 "log_refused_rows": [
                     make_ont_log_row(
-                        "ref-1",
+                        f"ref-{SENTINEL_SENTENCE}",
                         "2026-12-25T08:20:00Z",
                         "record_request",
                         outcome="refused",
+                        request_id=f"ref-{SENTINEL_SENTENCE}",
                         parameters=poison,
                     )
                 ],
@@ -1503,7 +1708,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                             "watch-host-1",
                             {
                                 **poison,
-                                "detector": "watch_host",
+                                "detector": f"watch:host {SENTINEL_SENTENCE}",
                                 "severity": "act",
                                 "state": "open",
                                 "first_seen_at": "2026-12-25T08:00:00Z",
@@ -1521,6 +1726,29 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                 },
             }
         )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            make_herdr_agent("s-title-sent", SENTINEL_SENTENCE, state="working", cwd="/root/workspace/work/ws-1"),
+                            make_herdr_agent("s-title-path", SENTINEL_PATH, state="idle", cwd="/root/workspace/work/ws-1"),
+                            make_herdr_agent("s-cwd-out", "lead-out-1", state="working", cwd=SENTINEL_PATH),
+                        ]
+                    }
+                }
+            }
+        )
+        c_res, c_inp = self.collect()
+        self.assertEqual(c_res.returncode, 0, c_res.stderr)
+        assert c_inp is not None
+        for s in ALL_SENTINELS:
+            self.assertNotIn(s, c_res.stdout, f"sentinel leaked into collect stdout: {s!r}")
+        panes_by_s = {p["session"]: p for p in c_inp["panes"]}
+        self.assertIsNone(panes_by_s["s-title-sent"]["name"])
+        self.assertIsNone(panes_by_s["s-title-path"]["name"])
+        self.assertEqual(panes_by_s["s-cwd-out"]["name"], "lead-out-1")
+        self.assertIsNone(panes_by_s["s-cwd-out"]["directory"])
         res = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
         self.assertEqual(res.returncode, 0, res.stderr)
         rec_text = self.out.read_text(encoding="utf-8")
@@ -1533,6 +1761,850 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     self.assertNotIn(s, body, f"sentinel leaked into state {p.name}: {s!r}")
         chk = self.run_cli(["check", str(self.out)])
         self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+    # spec: specs/ap/observatory.md#R6
+    def test_ont_get_only_caches_unavailable_and_resolve_specs_retries(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        commit_ok = "e1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        self.set_git_fixture({"commits": {commit_ok: {"files": ["specs/ap/observatory.md"]}}})
+        rows = [
+            make_ont_log_row("u-timeout", "2026-12-25T10:00:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-to")}),
+            make_ont_log_row("u-refuse", "2026-12-25T10:01:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-ref")}),
+            make_ont_log_row("u-exit", "2026-12-25T10:02:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-ex")}),
+            make_ont_log_row("u-bad", "2026-12-25T10:03:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-bad")}),
+            make_ont_log_row("u-miss", "2026-12-25T10:04:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u-miss")}),
+            make_ont_log_row("m-retry", "2026-12-25T10:05:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m-ret"), "outcome": "landed", "merged_commit": commit_ok}),
+            make_ont_log_row("m-miss", "2026-12-25T10:06:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m-miss"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK}),
+        ]
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": rows,
+                "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed"})]},
+                "get_raw": {
+                    "unit:u-ref": {"rc": 2, "raw": '{"status":"refused","code":"busy"}\n'},
+                    "unit:u-ex": {"rc": 3, "raw": '{"status":"ok","result":{"objects":[]}}\n'},
+                    "unit:u-bad": {"rc": 0, "raw": "{not json\n"},
+                    "merge:m-ret": {"rc": 2, "raw": '{"status":"refused","code":"busy"}\n'},
+                },
+            }
+        )
+        orig_run = mod.run_cmd
+
+        def timeout_for_u_to(argv: list[str], stdin_bytes: bytes | None = None) -> tuple[int | None, bytes]:
+            if argv == ["ont", "get"] and stdin_bytes and b'"u-to"' in stdin_bytes:
+                return None, b""
+            return orig_run(argv, stdin_bytes)
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            with mock.patch.object(mod, "run_cmd", side_effect=timeout_for_u_to):
+                inp1, fatal1 = mod.do_collect(str(self.state), parse_iso(READ_AT))
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertFalse(fatal1)
+        gc1 = json.loads((self.state / "get_cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(gc1, {"unit:u-miss": None, "merge:m-miss": None})
+        r1 = {r["id"]: r for r in inp1["log"]}
+        for rid in ("u-timeout", "u-refuse", "u-exit", "u-bad", "u-miss"):
+            self.assertNotIn("intent", r1[rid]["p"])
+        self.assertEqual(inp1["specs"], [])
+
+        # Second run: all transient failures succeed; unavailable keys are not asked again.
+        (self.fixtures / "ont-calls.jsonl").unlink(missing_ok=True)
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": rows,
+                "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed"})]},
+                "get": {
+                    "unit:u-to": make_get_obj("unit", "u-to", {"intent": make_obj_ref("intent", "w1")}),
+                    "unit:u-ref": make_get_obj("unit", "u-ref", {"intent": make_obj_ref("intent", "w1")}),
+                    "unit:u-ex": make_get_obj("unit", "u-ex", {"intent": make_obj_ref("intent", "w1")}),
+                    "unit:u-bad": make_get_obj("unit", "u-bad", {"intent": make_obj_ref("intent", "w1")}),
+                    "merge:m-ret": make_get_obj("merge", "m-ret", {"repository": "owner/lifecycle-platform"}),
+                },
+            }
+        )
+        res2, inp2 = self.collect()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        assert inp2 is not None
+        gets2 = sorted(f"{c['body']['id']['object_type']}:{c['body']['id']['native_key']}" for c in self.read_calls("ont") if c["argv"][0] == "get")
+        self.assertEqual(gets2, ["merge:m-ret", "unit:u-bad", "unit:u-ex", "unit:u-ref", "unit:u-to"])
+        r2 = {r["id"]: r for r in inp2["log"]}
+        for rid in ("u-timeout", "u-refuse", "u-exit", "u-bad"):
+            self.assertEqual(r2[rid]["p"].get("intent"), "w1")
+        self.assertNotIn("intent", r2["u-miss"]["p"])
+        self.assertEqual(inp2["specs"], ["m-ret"])
+
+    # spec: specs/ap/observatory.md#R6
+    def test_interrupted_run_keeps_merged_commit_before_log(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        self.set_git_fixture({"commits": {MERGED_COMMIT_OK: {"files": ["specs/ap/observatory.md"]}}})
+        row = make_ont_log_row(
+            "cm-int",
+            "2026-12-25T10:00:00Z",
+            "close_merge",
+            parameters={"merge": make_obj_ref("merge", "m-int"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK},
+        )
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row],
+                "get": {"merge:m-int": make_get_obj("merge", "m-int", {"repository": "owner/lifecycle-platform"})},
+            }
+        )
+        orig_save = mod.save_state
+
+        def fail_log_save(state_dir: str, name: str, data: object) -> None:
+            if name == "log.json":
+                raise OSError(errno.EIO, "simulated log save failure")
+            orig_save(state_dir, name, data)
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            with mock.patch.object(mod, "save_state", side_effect=fail_log_save):
+                with self.assertRaises(OSError):
+                    mod.do_collect(str(self.state), parse_iso(READ_AT))
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertFalse((self.state / "log.json").exists())
+        mc_saved = json.loads((self.state / "merged_commits.json").read_text(encoding="utf-8"))
+        self.assertEqual(mc_saved, {"m-int": MERGED_COMMIT_OK})
+
+        # Transient log failure must not drop pending merged_commits.json.
+        self.set_ont_fixture({"log_fail": True})
+        res_fail, inp_fail = self.collect()
+        self.assertEqual(res_fail.returncode, 0, res_fail.stderr)
+        assert inp_fail is not None
+        mc_after_fail = json.loads((self.state / "merged_commits.json").read_text(encoding="utf-8"))
+        self.assertEqual(mc_after_fail, {"m-int": MERGED_COMMIT_OK})
+
+        # Next successful run resolves the spec and clears merged_commits.json.
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row],
+                "get": {"merge:m-int": make_get_obj("merge", "m-int", {"repository": "owner/lifecycle-platform"})},
+            }
+        )
+        res2, inp2 = self.collect()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        assert inp2 is not None
+        self.assertEqual(inp2["specs"], ["m-int"])
+        self.assertEqual(json.loads((self.state / "merged_commits.json").read_text(encoding="utf-8")), {})
+
+    # spec: specs/ap/observatory.md#R6
+    def test_state_files_wrong_shape_treated_as_first_time(self) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        for bad_row in (
+            {"id": "a1", "at": "2026-12-25T10:00:00Z", "type": "amend_intent", "outcome": "applied", "p": {}},
+            {"id": "a1", "at": "2026-12-25T10:00:00Z", "type": "amend_intent", "outcome": "applied", "keys": {}},
+            {"id": "a1", "at": "2026-12-25T10:00:00Z", "type": "amend_intent", "outcome": "applied", "keys": "bad", "p": {}},
+            {"id": "a1", "at": "2026-12-25T10:00:00Z", "type": "amend_intent", "outcome": "applied", "keys": {}, "p": []},
+        ):
+            (self.fixtures / "ont-calls.jsonl").unlink(missing_ok=True)
+            (self.state / "log.json").write_text(json.dumps([bad_row]), encoding="utf-8")
+            res, inp = self.collect()
+            self.assertEqual(res.returncode, 0, f"bad_row={bad_row} stderr={res.stderr}")
+            assert inp is not None
+            log_calls = [c for c in self.read_calls("ont") if c["argv"][0] == "log" and c["body"].get("outcome") != "refused"]
+            self.assertEqual(log_calls[0]["body"]["since"], WINDOW_FLOOR)
+
+        # Wrong shape in every other state file, with store_heads and panes failing too.
+        wrong_files = {
+            "sources.json": [],
+            "log.json": {},
+            "names.json": [],
+            "heads.json": {"intents": ["bad", {"key": "w1"}], "questions": [123], "holds": [None]},
+            "panes.json": ["bad", {"session": "s1"}],
+            "merged_commits.json": [],
+            "specs.json": {},
+            "get_cache.json": {"run:r1": "bad", "unit:u1": [1, 2]},
+        }
+        for name, val in wrong_files.items():
+            (self.state / name).write_text(json.dumps(val), encoding="utf-8")
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    make_ont_log_row("cr-1", "2026-12-25T10:00:00Z", "close_run", parameters={"run": make_obj_ref("run", "r1")})
+                ],
+                "search_fail": ["intent", "question", "hold"],
+                "get": {
+                    "run:r1": make_get_obj("run", "r1", {"intent": make_obj_ref("intent", "w1"), "role": "implementer", "model": "opus"})
+                },
+            }
+        )
+        self.set_herdr_fixture({"fail": True})
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        self.assertEqual(inp["intents"], [])
+        self.assertEqual(inp["panes"], [])
+        self.assertEqual(inp["names"], {})
+        self.assertEqual(inp["log"][0]["p"].get("intent"), "w1")
+        gc = json.loads((self.state / "get_cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(gc.get("run:r1"), {"intent": "w1", "role": "other", "model": "opus"})
+        self.assertNotIn("unit:u1", gc)
+
+    # spec: specs/ap/observatory.md#R6
+    def test_page_limit_with_continuation_marks_source_not_ok(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+
+        def make_pager(infinite_target: str):
+            counter = {"n": 0}
+
+            def fake_ont_call(subcmd: str, req: dict) -> dict | None:
+                counter["n"] += 1
+                cont = f"p:{counter['n']}"
+                if subcmd == "log":
+                    out = req.get("outcome", "applied")
+                    if (infinite_target == "log_applied" and out != "refused") or (infinite_target == "log_refused" and out == "refused"):
+                        return {"rows": [make_ont_log_row(f"r-{counter['n']}", "2026-12-25T10:00:00Z", "amend_intent")], "continuation": cont}
+                    return {"rows": [], "continuation": None}
+                ot = req.get("object_type")
+                if (infinite_target == "heads" and ot == "intent") or (infinite_target == "alerts" and ot == "finding"):
+                    return {"objects": [make_search_obj(ot, f"k-{counter['n']}", {})], "continuation": cont}
+                return {"objects": [], "continuation": None}
+
+            return fake_ont_call
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            for target, src_id in (
+                ("log_applied", "store_log"),
+                ("log_refused", "store_log"),
+                ("heads", "store_heads"),
+                ("alerts", "alerts"),
+            ):
+                with mock.patch.object(mod, "ont_call", side_effect=make_pager(target)):
+                    inp, _ = mod.do_collect(str(self.state), parse_iso(READ_AT))
+                smap = {s["id"]: s for s in inp["sources"]}
+                self.assertFalse(smap[src_id]["ok"], f"expected {src_id} ok=False for {target}")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    # spec: specs/ap/observatory.md#R6
+    def test_repeated_continuation_marks_source_not_ok(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+
+        def make_loop_pager(loop_target: str):
+            calls = {"n": 0}
+
+            def fake_ont_call(subcmd: str, req: dict) -> dict | None:
+                calls["n"] += 1
+                if subcmd == "log":
+                    out = req.get("outcome", "applied")
+                    if (loop_target == "log_applied" and out != "refused") or (loop_target == "log_refused" and out == "refused"):
+                        cont = "tok:dup"
+                        return {"rows": [make_ont_log_row(f"r-{calls['n']}", "2026-12-25T10:00:00Z", "amend_intent")], "continuation": cont}
+                    return {"rows": [], "continuation": None}
+                ot = req.get("object_type")
+                if (loop_target == "heads" and ot == "intent") or (loop_target == "alerts" and ot == "finding"):
+                    return {"objects": [make_search_obj(ot, f"k-{calls['n']}", {})], "continuation": "tok:dup"}
+                return {"objects": [], "continuation": None}
+
+            return fake_ont_call
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            for target, src_id in (
+                ("log_applied", "store_log"),
+                ("log_refused", "store_log"),
+                ("heads", "store_heads"),
+                ("alerts", "alerts"),
+            ):
+                with mock.patch.object(mod, "ont_call", side_effect=make_loop_pager(target)):
+                    inp, _ = mod.do_collect(str(self.state), parse_iso(READ_AT))
+                smap = {s["id"]: s for s in inp["sources"]}
+                self.assertFalse(smap[src_id]["ok"], f"expected {src_id} ok=False for repeated continuation on {target}")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    # spec: specs/ap/observatory.md#R6
+    def test_ont_get_failure_sets_store_log_not_ok_and_saves_log(self) -> None:
+        # Case 1: enrichment ont get fails without unavailable.
+        st1 = self.root / "state-get-fail-1"
+        out1 = self.root / "out-get-fail-1.json"
+        row_u = make_ont_log_row(
+            "ru-1",
+            "2026-12-25T10:00:00Z",
+            "record_use",
+            parameters={"unit": make_obj_ref("unit", "u-1")},
+        )
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row_u],
+                "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed"})]},
+                "get_raw": {"unit:u-1": {"rc": 2, "raw": '{"status":"refused","code":"busy"}\n'}},
+            }
+        )
+        r1 = self.run_cli(["run", "--state", str(st1), "--out", str(out1), "--now", READ_AT])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        rec1 = json.loads(out1.read_text(encoding="utf-8"))
+        sl1 = {s["id"]: s for s in rec1["sources"]}["store_log"]
+        self.assertFalse(sl1["ok"])
+        self.assertIsNone(sl1["read_at"])
+        saved1 = json.loads((st1 / "log.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in saved1], ["ru-1"])
+        self.assertEqual(self.run_cli(["check", str(out1)]).returncode, 0)
+
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row_u],
+                "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed"})]},
+                "get": {"unit:u-1": make_get_obj("unit", "u-1", {"intent": make_obj_ref("intent", "w1")})},
+            }
+        )
+        r1b = self.run_cli(["run", "--state", str(st1), "--out", str(out1), "--now", READ_AT])
+        self.assertEqual(r1b.returncode, 0, r1b.stderr)
+        rec1b = json.loads(out1.read_text(encoding="utf-8"))
+        sl1b = {s["id"]: s for s in rec1b["sources"]}["store_log"]
+        self.assertTrue(sl1b["ok"])
+        self.assertEqual(sl1b["read_at"], READ_AT)
+        saved1b = json.loads((st1 / "log.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved1b[0]["p"].get("intent"), "w1")
+
+        # Case 2: resolve_specs ont get fails without unavailable.
+        st2 = self.root / "state-get-fail-2"
+        out2 = self.root / "out-get-fail-2.json"
+        self.set_git_fixture({"commits": {MERGED_COMMIT_OK: {"files": ["specs/ap/observatory.md"]}}})
+        row_m = make_ont_log_row(
+            "cm-1",
+            "2026-12-25T10:05:00Z",
+            "close_merge",
+            parameters={"merge": make_obj_ref("merge", "m-1"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK},
+        )
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row_m],
+                "get_raw": {"merge:m-1": {"rc": 2, "raw": '{"status":"refused","code":"busy"}\n'}},
+            }
+        )
+        r2 = self.run_cli(["run", "--state", str(st2), "--out", str(out2), "--now", READ_AT])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        rec2 = json.loads(out2.read_text(encoding="utf-8"))
+        self.assertFalse({s["id"]: s for s in rec2["sources"]}["store_log"]["ok"])
+        self.assertEqual([r["id"] for r in json.loads((st2 / "log.json").read_text(encoding="utf-8"))], ["cm-1"])
+        self.assertEqual(json.loads((st2 / "merged_commits.json").read_text(encoding="utf-8")), {"m-1": MERGED_COMMIT_OK})
+
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [row_m],
+                "get": {"merge:m-1": make_get_obj("merge", "m-1", {"repository": "owner/lifecycle-platform"})},
+            }
+        )
+        r2b = self.run_cli(["run", "--state", str(st2), "--out", str(out2), "--now", READ_AT])
+        self.assertEqual(r2b.returncode, 0, r2b.stderr)
+        rec2b = json.loads(out2.read_text(encoding="utf-8"))
+        self.assertTrue({s["id"]: s for s in rec2b["sources"]}["store_log"]["ok"])
+        self.assertEqual(json.loads((st2 / "specs.json").read_text(encoding="utf-8")), ["m-1"])
+
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R7
+    # spec: specs/ap/observatory.md#R21
+    def test_refused_rows_without_request_id_and_hold_on_a_task_are_no_fault(self) -> None:
+        # spec: specs/ap/observatory.md#R5
+        twin = make_ont_log_row("", "2026-12-25T07:26:15Z", "waive_criterion", outcome="refused", request_id="x")
+        del twin["request_id"]
+        other = {**twin, "submitted_at": "2026-12-25T07:26:14Z"}
+        self.set_ont_fixture({
+            "log_refused_rows": [dict(twin), dict(twin), other],
+            "search": {"hold": [
+                make_search_obj("hold", "h-task", {"task": "ws-a", "status": "active"}),
+                make_search_obj("hold", "h-sub", {"subject": make_obj_ref("host", "local"), "status": "active"}),
+            ]},
+        })
+        for _ in range(2):
+            _, inputs = self.collect()
+            ok = {s["id"]: s["ok"] for s in inputs["sources"]}
+            self.assertTrue(ok["store_log"])
+            self.assertTrue(ok["store_heads"])
+            self.assertEqual(len([r for r in inputs["log"] if r["outcome"] == "refused"]), 3)
+            self.assertEqual(inputs["holds"], [{"type": "host", "key": "local"}])
+
+    def test_malformed_items_set_source_not_ok_and_keep_rest(self) -> None:
+        # 1. store_log: malformed rows fault store_log, keep & save valid rows, and run exits 0 even on first run.
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    "not-a-dict",
+                    make_ont_log_row("bad-at", "not-a-time", "amend_intent"),
+                    make_ont_log_row("Bad Type", "2026-12-25T06:00:00Z", "Bad Type"),
+                    make_ont_log_row("bad-out", "2026-12-25T06:00:00Z", "amend_intent", outcome="maybe"),
+                    make_ont_log_row("", "2026-12-25T06:00:00Z", "amend_intent"),
+                    make_ont_log_row(
+                        "ok-app",
+                        "2026-12-25T06:01:00Z",
+                        "record_session",
+                        session="11111111-2222-3333-4444-555555555555",
+                        parameters={
+                            "intent": make_obj_ref("intent", "w-keep"),
+                            "role": "alpha, beta-gamma delta",
+                            "model": "opus",
+                            "repository": "bad repo",
+                            "started_at": "2026-12-25T05:00:00Z",
+                            "ended_at": "not-a-time",
+                        },
+                    ),
+                ],
+                "log_refused_rows": [
+                    make_ont_log_row("", "2026-12-25T06:02:00Z", "draft_intent", outcome="refused", request_id=""),
+                    make_ont_log_row("rq-ab-1T2-ok", "2026-12-25T06:03:00Z", "draft_intent", outcome="refused", request_id="rq-ab-1T2-ok"),
+                ],
+                "search": {
+                    "intent": [
+                        "bad-intent",
+                        make_search_obj("intent", "Bad Key", {"status": "confirmed"}),
+                        make_search_obj("intent", "w-bad-st", {"status": "bogus"}),
+                        make_search_obj("intent", "w-closed-no-at", {"status": "met"}),
+                        make_search_obj("intent", "w-old", {"status": "met", "closed_at": "2026-12-25T00:44:31Z"}),
+                        make_search_obj("intent", "w-keep", {"status": "confirmed", "directory": "/root/workspace/work/ws-ok"}),
+                    ],
+                    "question": [
+                        "bad-q",
+                        make_search_obj("question", "Bad Key", {"to": "user", "asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-no-to", {"asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-no-at", {"to": "user"}),
+                        make_search_obj("question", "q-dl", {"to": "design_lead", "asked_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("question", "q-keep", {"to": "user", "class": "decision", "intent": make_obj_ref("intent", "w-keep"), "asked_at": "2026-12-25T06:00:00Z", "from": "A1 2b"}),
+                    ],
+                    "hold": [
+                        "bad-hold",
+                        make_search_obj("hold", "h-bad", {"subject": "not-a-ref"}),
+                        make_search_obj("hold", "h-keep", {"subject": make_obj_ref("intent", "w-keep")}),
+                    ],
+                    "finding": [
+                        "bad-finding",
+                        make_search_obj("finding", "f-no-det", {"severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-non-watch", {"detector": "Aa a1b2c3, a-b c d e", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "Bad Key", {"detector": "watch:bad", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-bad-sev", {"detector": "watch:sev", "severity": "weird", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                        make_search_obj("finding", "f-no-at", {"detector": "watch:at", "severity": "act"}),
+                        make_search_obj("finding", "watch-host-keep", {"detector": "watch:host", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                },
+            }
+        )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            "bad-agent",
+                            {"agent_session": "not-a-dict", "agent_status": "working", "terminal_title_stripped": "lead-bad-1", "cwd": "/tmp"},
+                            make_herdr_agent("bad session", "lead-bad-2"),
+                            {"agent_status": "working", "terminal_title_stripped": "lead-no-sess-1", "cwd": "/tmp"},
+                            {"agent_session": {"value": ""}, "agent_status": "working", "terminal_title_stripped": "lead-no-sess-2", "cwd": "/tmp"},
+                            make_herdr_agent("11111111-2222-3333-4444-555555555555", "lead-ok-1", state="working", cwd="/root/workspace/work/ws-ok"),
+                        ]
+                    }
+                }
+            }
+        )
+        # server: one malformed JSON line + one line missing free_bytes + one valid line.
+        self._write_host_file(
+            "var/lib/agent-platform/measure/disk.jsonl",
+            "{bad\n"
+            + json.dumps({"at": "2026-12-25T07:00:00Z", "fs": {}}) + "\n"
+            + json.dumps({"at": "2026-12-25T08:00:00Z", "fs": {"free_bytes": 20_000_000_000}}) + "\n",
+        )
+        # files: one regular file where dir is expected + one valid dir with file in window.
+        ws_ok = self.fs_root / "root/workspace/work/ws-ok"
+        (ws_ok / "interview").mkdir(parents=True)
+        note = ws_ok / "interview/note.md"
+        note.write_text("x", encoding="utf-8")
+        self._set_mtime(note, "2026-12-25T09:00:00Z")
+        ws_file = self.fs_root / "root/workspace/work/ws-not-dir"
+        ws_file.write_text("x", encoding="utf-8")
+
+        res_run = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(res_run.returncode, 0, res_run.stderr)
+        res_col, inp = self.collect()
+        self.assertEqual(res_col.returncode, 0, res_col.stderr)
+        assert inp is not None
+        smap = {s["id"]: s["ok"] for s in inp["sources"]}
+        self.assertFalse(smap["store_log"])
+        self.assertFalse(smap["store_heads"])
+        self.assertFalse(smap["alerts"])
+        self.assertFalse(smap["panes"])
+        self.assertFalse(smap["server"])
+        ref_id = hashlib.sha256(b"rq-ab-1T2-ok").hexdigest()[:32]
+        self.assertEqual({r["id"] for r in inp["log"]}, {"ok-app", ref_id})
+        self.assertEqual([i["key"] for i in inp["intents"]], ["w-keep"])
+        self.assertEqual([q["key"] for q in inp["questions"]], ["q-keep"])
+        self.assertIsNone(inp["questions"][0]["from_session"])
+        self.assertEqual(inp["holds"], [{"type": "intent", "key": "w-keep"}])
+        self.assertEqual([f["key"] for f in inp["findings"]], ["watch-host-keep"])
+        self.assertEqual([p["session"] for p in inp["panes"]], ["11111111-2222-3333-4444-555555555555"])
+        self.assertEqual(inp["host"]["server"]["disk_series"], [{"at": "2026-12-25T08:00:00Z", "free_bytes": 20_000_000_000}])
+        # Saved in state.
+        self.assertEqual({r["id"] for r in json.loads((self.state / "log.json").read_text(encoding="utf-8"))}, {"ok-app", ref_id})
+        self.assertEqual([i["key"] for i in json.loads((self.state / "heads.json").read_text(encoding="utf-8"))["intents"]], ["w-keep"])
+        self.assertEqual([p["session"] for p in json.loads((self.state / "panes.json").read_text(encoding="utf-8"))], ["11111111-2222-3333-4444-555555555555"])
+
+        # files: existing non-dir sets files ok=False while still keeping valid dir results.
+        self.set_ont_fixture(
+            {
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-ok", {"status": "confirmed", "directory": "/root/workspace/work/ws-ok"}),
+                        make_search_obj("intent", "w-nd", {"status": "confirmed", "directory": "/root/workspace/work/ws-not-dir"}),
+                    ]
+                }
+            }
+        )
+        res_f, inp_f = self.collect()
+        self.assertEqual(res_f.returncode, 0, res_f.stderr)
+        assert inp_f is not None
+        self.assertFalse({s["id"]: s["ok"] for s in inp_f["sources"]}["files"])
+        self.assertEqual([(f["directory"], f["station"], f["n"]) for f in inp_f["files"]], [("ws-ok", "interview", 1)])
+
+        # Rule exclusions are NOT faults: bad param, pane without session, design_lead question, old closed intent, non-watch detector.
+        self._install_default_host()
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    make_ont_log_row(
+                        "ok-param",
+                        "2026-12-25T06:10:00Z",
+                        "start_unit_review",
+                        parameters={"intent": "Bad Intent", "model": "opus", "repository": "Bad/Repo", "pull_request": "nope"},
+                    )
+                ],
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-old", {"status": "met", "closed_at": "2026-12-25T00:44:31Z"}),
+                    ],
+                    "question": [
+                        make_search_obj("question", "q-dl", {"to": "design_lead", "asked_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                    "finding": [
+                        make_search_obj("finding", "f-nw", {"detector": "Aa a1b2c3, a-b c d e", "severity": "act", "first_seen_at": "2026-12-25T06:00:00Z"}),
+                    ],
+                },
+            }
+        )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            {"agent_status": "working", "terminal_title_stripped": "lead-none-1", "cwd": "/tmp"},
+                            {"agent_session": {"value": ""}, "agent_status": "working", "terminal_title_stripped": "lead-none-2", "cwd": "/tmp"},
+                            {"agent_session": None, "agent_status": "working", "terminal_title_stripped": "lead-none-3", "cwd": "/tmp"},
+                        ]
+                    }
+                }
+            }
+        )
+        res_clean, inp_clean = self.collect(state=self.root / "state-clean")
+        self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+        assert inp_clean is not None
+        smap_c = {s["id"]: s["ok"] for s in inp_clean["sources"]}
+        self.assertTrue(smap_c["store_log"], smap_c)
+        self.assertTrue(smap_c["store_heads"], smap_c)
+        self.assertTrue(smap_c["alerts"], smap_c)
+        self.assertTrue(smap_c["panes"], smap_c)
+        row_p = inp_clean["log"][0]["p"]
+        self.assertIsNone(row_p["intent"])
+        self.assertIsNone(row_p["repository"])
+        self.assertIsNone(row_p["pull_request"])
+
+    # spec: specs/ap/observatory.md#R7
+    # spec: specs/ap/observatory.md#R20
+    def test_positive_only_allowed_strings_in_state_collect_and_record(self) -> None:
+        mod = self._mod()
+        phrase = "alpha beta, gamma"
+        forbidden = ("words", "reading", "statement", "notes", "text", "evidence")
+        poison = {k: phrase for k in forbidden}
+        key_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
+        hex40_any_re = re.compile(r"[0-9a-fA-F]{40,}")
+        hex40_re = re.compile(r"^[0-9a-f]{40}$")
+        time_re = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+        unit_re = re.compile(r"^[A-Za-z0-9@._-]{1,64}$")
+        get_types = {ot for ot, _, _, _ in mod.GET_SPECS}
+        get_triggers = {
+            "criterion": "waive_criterion",
+            "question": "answer_question",
+            "merge": "mark_merge_installed",
+            "review": "close_unit_review",
+            "run": "close_run",
+            "install": "close_install",
+            "unit": "record_use",
+        }
+        self.assertEqual(set(get_triggers), get_types)
+        enums = {
+            "observatory-inputs/v1",
+            "observatory-record/v2",
+            *SOURCE_IDS,
+            *STATIONS,
+            "applied", "refused",
+            "landed", "needs_approval", "conflict", "withdrawn", "check_failed", "other",
+            "installed", "not_started", "failed_restored",
+            "lead", "other",
+            "helium", "neon", "opus", "sonnet", "other",
+            "accept", "repair", "abandoned",
+            "working", "idle", "blocked", "done", "unknown", "gone",
+            "draft", "assumed", "confirmed", "met", "retired",
+            "recorded", "file", "none",
+            "words", "question_asked", "question_answered", "criterion", "intent_written",
+            "design_named", "decision", "run", "review", "merge_asked", "merge_closed",
+            "used", "closed",
+            "question", "interview", "act", "reminder",
+            "open",
+            "ok", "failed",
+            "storage", "host", "services", "holds", "transcripts", "bypass", "checks", "accounts",
+            "parked_act", "clarification",
+            "user", "design_lead",
+            "info", "urgent",
+        }
+
+        def is_key(s: str) -> bool:
+            return bool(key_re.fullmatch(s)) and not hex40_any_re.search(s)
+
+        def allowed_str(src: str, path: str, s: str) -> bool:
+            if s in enums or time_re.fullmatch(s) or is_key(s):
+                return True
+            if "/" in s:
+                parts = s.split("/")
+                if len(parts) == 2 and is_key(parts[0]) and is_key(parts[1]):
+                    return True
+            if src == "merged_commits.json" and hex40_re.fullmatch(s):
+                return True
+            if (
+                (src == "collect" and re.fullmatch(r"\$\.findings\[[0-9]+\]\.unit", path))
+                or (src == "record.json" and re.fullmatch(r"\$\.alerts\.server\[[0-9]+\]\.unit", path))
+            ):
+                if unit_re.fullmatch(s) and not hex40_any_re.search(s):
+                    return True
+            return False
+
+        def walk(src: str, val: object, path: str, bad: list[str]) -> None:
+            if isinstance(val, str):
+                if not allowed_str(src, path, val):
+                    bad.append(f"{src}:{path}")
+            elif isinstance(val, list):
+                for i, item in enumerate(val):
+                    walk(src, item, f"{path}[{i}]", bad)
+            elif isinstance(val, dict):
+                for idx, (k, v) in enumerate(val.items()):
+                    if src == "get_cache.json" and path == "$":
+                        ok_k = ":" in k and k.split(":", 1)[0] in get_types and is_key(k.split(":", 1)[1])
+                    elif src == "heads.json" and re.fullmatch(r"\$\.intents\[[0-9]+\]", path) and k == "_no_dir" and isinstance(v, bool):
+                        ok_k = True
+                    else:
+                        ok_k = is_key(k)
+                    if not ok_k:
+                        bad.append(f"{src}:{path}.<key[{idx}]>")
+                    child = f"{path}.{k}" if ok_k else f"{path}.<key[{idx}]>"
+                    walk(src, v, child, bad)
+
+        def write_timed(p: Path, content: str = "x") -> None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            self._set_mtime(p, "2026-12-25T12:00:00Z")
+
+        def install_source(name: str) -> None:
+            import shutil
+
+            self._install_default_host()
+            self.set_ont_fixture({})
+            self.set_herdr_fixture({"payload": {"result": {"agents": []}}})
+            self.set_systemctl_fixture({"result": "success"})
+            self.set_git_fixture({"commits": {}})
+            for dn in (phrase, "ws-pos"):
+                dp = self.fs_root / "root/workspace/work" / dn
+                if dp.exists():
+                    shutil.rmtree(dp)
+
+            ont_data: dict = {}
+            if name in ("ont_log", "all"):
+                applied = [
+                    make_ont_log_row(
+                        f"tbl-{idx}",
+                        f"2026-12-25T05:{idx:02d}:00Z",
+                        atype,
+                        session=phrase,
+                        role=phrase,
+                        edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}],
+                        parameters={**poison, **{pn: phrase for pn in pns}},
+                    )
+                    for idx, (atype, pns) in enumerate(sorted(mod.ACTION_PARAMS.items()))
+                ]
+                applied.extend(
+                    [
+                        make_ont_log_row("id-phrase-type", "2026-12-25T06:00:00Z", phrase, session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters={**poison, "intent": phrase}),
+                        make_ont_log_row(phrase, "2026-12-25T06:01:00Z", "amend_intent", session=phrase, role=phrase, parameters={**poison, "intent": phrase}),
+                        make_ont_log_row("id-unlisted-lead", "2026-12-25T06:02:00Z", phrase, session=phrase, role="lead", edits=[{"change": "initial", "id": make_obj_ref(phrase, phrase)}], parameters=poison),
+                        make_ont_log_row("rr-ref", "2026-12-25T06:03:00Z", "route_request", session=phrase, role=phrase, parameters={**poison, "request": make_obj_ref("request", phrase), "subject": make_obj_ref("intent", phrase)}),
+                        make_ont_log_row("rr-bad-ot", "2026-12-25T06:04:00Z", "route_request", session=phrase, role=phrase, parameters={**poison, "request": "r-ok", "subject": make_obj_ref(phrase, "w-ok")}),
+                        make_ont_log_row("rm-owner", "2026-12-25T06:05:00Z", "request_merge", session=phrase, role=phrase, edits=[{"change": "initial", "id": make_obj_ref("merge", "m-pos")}], parameters={**poison, "intent": phrase, "repository": f"owner/{phrase}", "pull_request": 2}),
+                        make_ont_log_row("rm-repo", "2026-12-25T06:06:00Z", "request_merge", session=phrase, role=phrase, parameters={**poison, "intent": phrase, "repository": f"{phrase}/repo", "pull_request": 3}),
+                        make_ont_log_row("cm-bad", "2026-12-25T06:07:00Z", "close_merge", session=phrase, role=phrase, parameters={**poison, "merge": "m-bad", "outcome": "landed", "merged_commit": phrase}),
+                        make_ont_log_row("cm-land", "2026-12-25T06:08:00Z", "close_merge", session=phrase, role=phrase, parameters={**poison, "merge": make_obj_ref("merge", phrase), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK}),
+                    ]
+                )
+                refused = [
+                    make_ont_log_row(phrase, "2026-12-25T06:20:00Z", phrase, outcome="refused", request_id=phrase, parameters=poison),
+                    make_ont_log_row("ref-phrase-type", "2026-12-25T06:21:00Z", phrase, outcome="refused", request_id="ref-phrase-type", parameters=poison),
+                    make_ont_log_row("rq-ab-1T2-pos", "2026-12-25T06:22:00Z", "draft_intent", outcome="refused", request_id="rq-ab-1T2-pos", parameters=poison),
+                ]
+                ont_data.update({"log_applied_rows": applied, "log_refused_rows": refused})
+
+            if name in ("ont_heads", "all"):
+                ont_data["search"] = {
+                    "intent": [
+                        make_search_obj("intent", phrase, {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos", {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos-sub", {**poison, "status": "confirmed", "lead_session": phrase, "directory": f"/root/workspace/work/ws-pos/{phrase}", "closed_at": phrase}),
+                        make_search_obj("intent", "w-pos-met", {**poison, "status": "met", "lead_session": phrase, "directory": f"/root/workspace/work/{phrase}", "closed_at": phrase}),
+                    ],
+                    "question": [
+                        make_search_obj("question", phrase, {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "due_at": phrase, "default_answer": phrase, "from": phrase}),
+                        make_search_obj("question", "q-pos", {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": "2026-12-25T06:00:00Z", "due_at": phrase, "default_answer": phrase, "from": phrase}),
+                        make_search_obj("question", "q-pos-at", {**poison, "state": "open", "to": "user", "class": phrase, "intent": phrase, "asked_at": phrase, "due_at": phrase, "default_answer": phrase, "from": "A1 2b"}),
+                    ],
+                    "hold": [
+                        make_search_obj("hold", "h-pos", {**poison, "status": "active", "subject": make_obj_ref(phrase, phrase)}),
+                        make_search_obj("hold", "h-pos-i", {**poison, "status": "active", "subject": make_obj_ref("intent", phrase)}),
+                    ],
+                    "finding": [
+                        make_search_obj("finding", phrase, {**poison, "detector": f"watch:{phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-pos", {**poison, "detector": f"watch {phrase}", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-pos-det", {**poison, "detector": f"watch:{phrase}", "severity": "act", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed alpha-{phrase}.service"}),
+                        make_search_obj("finding", "watch-sev", {**poison, "detector": "watch:host", "severity": phrase, "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-non", {**poison, "detector": f"Aa {phrase}", "severity": "urgent", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                        make_search_obj("finding", "watch-services-pos", {**poison, "detector": "watch:services", "severity": "act", "state": "open", "first_seen_at": "2026-12-25T06:00:00Z", "summary": f"failed {phrase}.service"}),
+                    ],
+                }
+
+            if name in ("ont_get", "all"):
+                ont_data.setdefault("log_applied_rows", [])
+                ont_data.setdefault("get", {})
+                for idx, (ot, pns, _fa, cfs) in enumerate(mod.GET_SPECS):
+                    gk = f"g-{ot}"
+                    ont_data["log_applied_rows"].append(
+                        make_ont_log_row(f"g-{idx}", f"2026-12-25T07:{idx:02d}:00Z", get_triggers[ot], parameters={**poison, pns[0]: make_obj_ref(ot, gk)})
+                    )
+                    fields = {**poison, **{fn: phrase for fn in cfs}}
+                    ont_data["get"][f"{ot}:{gk}"] = make_get_obj(ot, gk, fields)
+                    if "repository" in cfs:
+                        gk2 = f"g2-{ot}"
+                        ont_data["log_applied_rows"].append(
+                            make_ont_log_row(f"g2-{idx}", f"2026-12-25T07:{idx + 30:02d}:00Z", get_triggers[ot], parameters={**poison, pns[0]: make_obj_ref(ot, gk2)})
+                        )
+                        ont_data["get"][f"{ot}:{gk2}"] = make_get_obj(ot, gk2, {**fields, "repository": f"owner/{phrase}"})
+
+            if name in ("herdr", "all"):
+                self.set_herdr_fixture(
+                    {
+                        "payload": {
+                            "result": {
+                                "agents": [
+                                    make_herdr_agent(phrase, f"lead-{phrase}", state=phrase, cwd=f"/root/workspace/work/{phrase}/sub"),
+                                    make_herdr_agent("s-pos", f"lead-{phrase}", state=phrase, cwd=f"/root/workspace/work/{phrase}/sub"),
+                                    make_herdr_agent("s-pos-2", phrase, state=phrase, cwd=f"/root/workspace/work/{phrase}/sub"),
+                                ]
+                            }
+                        }
+                    }
+                )
+
+            if name in ("systemctl", "all"):
+                self.set_systemctl_fixture({"result": phrase})
+
+            if name in ("git", "all"):
+                ont_data.setdefault("log_applied_rows", []).append(
+                    make_ont_log_row(
+                        "cm-git",
+                        "2026-12-25T07:50:00Z",
+                        "close_merge",
+                        parameters={**poison, "merge": make_obj_ref("merge", "m-git"), "outcome": "landed", "merged_commit": MERGED_COMMIT_OK},
+                    )
+                )
+                ont_data.setdefault("get", {})["merge:m-git"] = make_get_obj("merge", "m-git", {**poison, "repository": "owner/lifecycle-platform"})
+                self.set_git_fixture({"commits": {MERGED_COMMIT_OK: {"files": [f"specs/{phrase}.md", phrase]}}})
+
+            if name in ("files", "all"):
+                for dn in (phrase, "ws-pos"):
+                    d = self.fs_root / "root/workspace/work" / dn
+                    write_timed(d / f"DESIGN {phrase}.md")
+                    write_timed(d / f"PLAN {phrase}.md")
+                    write_timed(d / f"orders/PLAN {phrase}.md")
+                    write_timed(d / f"review/{phrase}.md")
+                    write_timed(d / f"reviews/{phrase}.md")
+                    write_timed(d / f"research/use-{phrase}/note.md")
+                    write_timed(d / "interview/r1.json", "{}")
+                    write_timed(d / f"interview/r1.given-{phrase}")
+                    write_timed(d / "interview/r1.link.md")
+                ont_data.setdefault("search", {}).setdefault("intent", []).extend(
+                    [
+                        make_search_obj("intent", "w-file", {**poison, "status": "confirmed", "directory": "/root/workspace/work/ws-pos"}),
+                        make_search_obj("intent", "w-file-bad", {**poison, "status": "confirmed", "directory": f"/root/workspace/work/{phrase}"}),
+                    ]
+                )
+
+            if name in ("host", "all"):
+                self._write_host_file("proc/meminfo", f"MemTotal:        {phrase} kB\nMemAvailable:    {phrase} kB\nNote: {phrase}\n")
+                self._write_host_file(
+                    "var/lib/agent-platform/measure/disk.jsonl",
+                    json.dumps({"at": phrase, "fs": {"free_bytes": phrase}, "note": phrase}) + "\n"
+                    + json.dumps({"at": "2026-12-25T12:00:00Z", "fs": {"free_bytes": 123456789}, "note": phrase}) + "\n",
+                )
+                self._write_host_file("var/lib/agent-platform/pc-memory/windows.json", json.dumps({"at": phrase, "free_mb": phrase, "note": phrase}) + "\n")
+                self._write_host_file("var/lib/agent-platform/cloud-usage.json", json.dumps({"open_start": phrase, "month_seconds": phrase, "note": phrase}) + "\n")
+                self._write_host_file(
+                    "etc/agent-platform/policy.json",
+                    json.dumps({"hosts": {"pc": {"windows": {"target": phrase, "min_free_mb": phrase}}, "cloud": {"monthly_hours": phrase}}, "note": phrase}) + "\n",
+                )
+                self._write_host_file("root/workspace/work/ws-opus56-brain/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
+
+            self.set_ont_fixture(ont_data)
+
+        for src_name in ("ont_log", "ont_heads", "ont_get", "herdr", "systemctl", "git", "files", "host", "all"):
+            with self.subTest(source=src_name):
+                st = self.root / f"state-pos-{src_name}"
+                out = self.root / f"out-pos-{src_name}.json"
+                install_source(src_name)
+                c_res, c_inp = self.collect(state=st)
+                self.assertEqual(c_res.returncode, 0, f"collect failed for {src_name}")
+                assert c_inp is not None
+                if src_name == "files":
+                    self.assertTrue(any(f["directory"] == "ws-pos" for f in c_inp["files"]))
+                    self.assertTrue(any(r["directory"] == "ws-pos" for r in c_inp["rounds"]))
+                r_res = self.run_cli(["run", "--state", str(st), "--out", str(out), "--now", READ_AT])
+                self.assertEqual(r_res.returncode, 0, f"run failed for {src_name}")
+                rec_raw = out.read_text(encoding="utf-8")
+                rec = json.loads(rec_raw)
+                self.assertNotIn(phrase, c_res.stdout, f"phrase leaked into collect for {src_name}")
+                self.assertNotIn(phrase, rec_raw, f"phrase leaked into record for {src_name}")
+                self.assertNotIn("rq-ab-1T2-pos", c_res.stdout)
+                self.assertNotIn("rq-ab-1T2-pos", rec_raw)
+                for f in c_inp["findings"] or []:
+                    self.assertNotIn("detector", f)
+                bad: list[str] = []
+                walk("collect", c_inp, "$", bad)
+                walk("record.json", rec, "$", bad)
+                for p in sorted(st.iterdir()):
+                    if p.is_file() and p.name != "lock":
+                        raw = p.read_text(encoding="utf-8")
+                        self.assertNotIn(phrase, raw, f"phrase leaked into {p.name} for {src_name}")
+                        self.assertNotIn("rq-ab-1T2-pos", raw, f"request id leaked into {p.name}")
+                        walk(p.name, json.loads(raw), "$", bad)
+                self.assertEqual(bad, [], f"disallowed strings for {src_name}: {bad}")
 
     # spec: specs/ap/observatory.md#R9
     def test_collect_spec_git_diff_and_ignored_dirs(self) -> None:
@@ -1803,8 +2875,7 @@ class TestProjectWindowStationsWorks(ObservatoryTestBase):
         )
         _, rec = self.project(inputs)
         works = {w["key"]: w for w in rec["works"]}
-        if "w1" in works:
-            self.assertEqual(dict(zip(STATIONS, works["w1"]["stations"]))["request"]["n"], 0)
+        self.assertNotIn("w1", works)
         self.assertEqual(dict(zip(STATIONS, works["w2"]["stations"]))["request"]["n"], 1)
         self.assertEqual(rec["totals"]["words"], 1)
         self.assertEqual([e["what"] for e in rec["events"]], ["words"])
@@ -2197,6 +3268,45 @@ class TestLeadsEventsWaits(ObservatoryTestBase):
         _, rec_done = self.project(inp_done)
         self.assertEqual(rec_done["waits"], [])
 
+        # A round that still waits (including before window) is found by collect.
+        ws2 = self.fs_root / "root/workspace/work/ws-wait"
+        idir2 = ws2 / "interview"
+        idir2.mkdir(parents=True)
+        (idir2 / "r1.json").write_text("{}", encoding="utf-8")
+        l1 = idir2 / "r1.link.md"
+        l1.write_text("link", encoding="utf-8")
+        self._set_mtime(l1, at_offset(WINDOW_FLOOR, hours=-5))
+        (idir2 / "r2.json").write_text("{}", encoding="utf-8")
+        g_old = idir2 / "r2.given-a.md"
+        g_new = idir2 / "r2.given-b.md"
+        g_old.write_text("a", encoding="utf-8")
+        g_new.write_text("b", encoding="utf-8")
+        self._set_mtime(g_old, at_offset(WINDOW_FLOOR, hours=-3))
+        self._set_mtime(g_new, at_offset(WINDOW_FLOOR, hours=-1))
+        self.set_ont_fixture(
+            {
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-wait", {"status": "confirmed", "directory": "/root/workspace/work/ws-wait"})
+                    ]
+                }
+            }
+        )
+        res_w, inp_w = self.collect()
+        self.assertEqual(res_w.returncode, 0, res_w.stderr)
+        assert inp_w is not None
+        self.assertEqual(
+            inp_w["rounds"],
+            [{"directory": "ws-wait", "round": 2, "given_at": at_offset(WINDOW_FLOOR, hours=-3)}],
+        )
+        _, rec_w = self.project(inp_w)
+        self.assertEqual(len(rec_w["waits"]), 1)
+        self.assertEqual(rec_w["waits"][0]["id"], "w-wait-r2")
+        self.assertEqual(rec_w["waits"][0]["kind"], "interview")
+        self.assertEqual(rec_w["waits"][0]["round"], 2)
+        self.assertTrue(rec_w["waits"][0]["stops"])
+        self.assertEqual(rec_w["waits"][0]["since"], at_offset(WINDOW_FLOOR, hours=-3))
+
 
 class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
     # spec: specs/ap/observatory.md#R16
@@ -2396,19 +3506,28 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
             work_dir.unlink()
             backup_dir.rename(work_dir)
 
-        # 5. server fails -> ok false, disk_line_gb 15, disk_series [].
+        # 5a. server fails when meminfo is broken (disk series valid).
         self.set_ont_fixture({"search": primed_search})
         self.set_herdr_fixture(primed_herdr)
+        self._install_default_host()
         (self.fs_root / "proc/meminfo").unlink()
+        res_s1 = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(res_s1.returncode, 0, res_s1.stderr)
+        rec_s1 = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertFalse(src_map(rec_s1)["server"]["ok"])
+        self.assertIsNone(rec_s1["hosts"]["server"]["memory_free_mb"])
+        self.assertIsNone(rec_s1["hosts"]["server"]["memory_total_mb"])
+
+        # 5b. server fails when disk series has no readable line (meminfo valid).
+        self._install_default_host()
         (self.fs_root / "var/lib/agent-platform/measure/disk.jsonl").write_text("{bad\n", encoding="utf-8")
-        res_s = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
-        self.assertEqual(res_s.returncode, 0, res_s.stderr)
-        rec_s = json.loads(self.out.read_text(encoding="utf-8"))
-        self.assertFalse(src_map(rec_s)["server"]["ok"])
-        self.assertEqual(rec_s["hosts"]["server"]["disk_line_gb"], 15)
-        self.assertEqual(rec_s["hosts"]["server"]["disk_series"], [])
-        self.assertIsNone(rec_s["hosts"]["server"]["memory_free_mb"])
-        self.assertIsNone(rec_s["hosts"]["server"]["memory_total_mb"])
+        res_s2 = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(res_s2.returncode, 0, res_s2.stderr)
+        rec_s2 = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertFalse(src_map(rec_s2)["server"]["ok"])
+        self.assertEqual(rec_s2["hosts"]["server"]["disk_line_gb"], 15)
+        self.assertEqual(rec_s2["hosts"]["server"]["disk_series"], [])
+        self.assertIsNotNone(rec_s2["hosts"]["server"]["memory_free_mb"])
 
         # 6. pc fails -> ok false, null memory.
         self._install_default_host()
@@ -2537,6 +3656,599 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
         self.assertEqual(len(rec_u["alerts"]["server"]), 1)
         self.assertIsNone(rec_u["alerts"]["server"][0]["unit"])
         self.assertEqual(self.check_record(rec_u).returncode, 0)
+
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R17
+    def test_cloud_unreadable_open_start_gives_null_on_and_since_keeps_hours(self) -> None:
+        self._write_host_file(
+            "var/lib/agent-platform/cloud-usage.json",
+            json.dumps({"open_start": "not-a-time", "month_seconds": 3959}) + "\n",
+        )
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        self.assertFalse({s["id"]: s for s in inp["sources"]}["cloud"]["ok"])
+        self.assertIsNone(inp["host"]["cloud"]["open_start"])
+        _, rec = self.project(inp)
+        self.assertEqual(
+            rec["hosts"]["cloud"],
+            {"on": None, "since": None, "hours_month": 1.0, "hours_line": 100},
+        )
+        # Direct project call with unreadable open_start even if source ok=True.
+        _, rec2 = self.project(make_inputs(host=make_host(cloud={"open_start": "not-a-time", "month_seconds": 3959, "hours_line": 100})))
+        self.assertEqual(
+            rec2["hosts"]["cloud"],
+            {"on": None, "since": None, "hours_month": 1.0, "hours_line": 100},
+        )
+
+    # spec: specs/ap/observatory.md#R21
+    def test_files_unreadable_dir_missing_dir_and_disk_series(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        ws = self.fs_root / "root/workspace/work/ws-1"
+        sub = ws / "sub"
+        idir = ws / "interview"
+        sub.mkdir(parents=True)
+        idir.mkdir(parents=True)
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            # Missing directory is no fault.
+            ok_miss, _, _ = mod.collect_files_and_rounds([make_intent("w-miss", directory="ws-missing")], parse_iso(WINDOW_FLOOR), parse_iso(READ_AT))
+            self.assertTrue(ok_miss)
+
+            # Unreadable subdir (works even as root): triggers os.walk onerror -> files ok=False.
+            orig_scandir = os.scandir
+
+            def fail_sub(path):
+                if str(path) == str(sub):
+                    raise PermissionError(errno.EACCES, "denied", str(path))
+                return orig_scandir(path)
+
+            with mock.patch.object(os, "scandir", side_effect=fail_sub):
+                ok_sub, _, _ = mod.collect_files_and_rounds([make_intent("w1", directory="ws-1")], parse_iso(WINDOW_FLOOR), parse_iso(READ_AT))
+            self.assertFalse(ok_sub)
+
+            # Unreadable interview dir -> files ok=False.
+            def fail_idir(path):
+                if str(path) == str(idir):
+                    raise PermissionError(errno.EACCES, "denied", str(path))
+                return orig_scandir(path)
+
+            with mock.patch.object(os, "scandir", side_effect=fail_idir):
+                ok_id, _, _ = mod.collect_files_and_rounds([make_intent("w1", directory="ws-1")], parse_iso(WINDOW_FLOOR), parse_iso(READ_AT))
+            self.assertFalse(ok_id)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        # Empty disk series makes server ok=False.
+        self._install_default_host()
+        (self.fs_root / "var/lib/agent-platform/measure/disk.jsonl").write_text("\n", encoding="utf-8")
+        res_empty, inp_empty = self.collect()
+        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        assert inp_empty is not None
+        self.assertFalse({s["id"]: s for s in inp_empty["sources"]}["server"]["ok"])
+
+        # Valid disk series line from before the window stays server ok=True with empty series.
+        (self.fs_root / "var/lib/agent-platform/measure/disk.jsonl").write_text(
+            json.dumps({"at": at_offset(WINDOW_FLOOR, hours=-1), "fs": {"free_bytes": 1000}}) + "\n",
+            encoding="utf-8",
+        )
+        res_pre, inp_pre = self.collect()
+        self.assertEqual(res_pre.returncode, 0, res_pre.stderr)
+        assert inp_pre is not None
+        self.assertTrue({s["id"]: s for s in inp_pre["sources"]}["server"]["ok"])
+        self.assertEqual(inp_pre["host"]["server"]["disk_series"], [])
+
+    # spec: specs/ap/observatory.md#R21
+    def test_files_unreadable_file_and_vanished_file(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        ws = self.fs_root / "root/workspace/work/ws-stat"
+        idir = ws / "interview"
+        idir.mkdir(parents=True)
+        note = ws / "DESIGN-a.md"
+        note.write_text("x", encoding="utf-8")
+        self._set_mtime(note, "2026-12-25T12:00:00Z")
+        rjson = idir / "r1.json"
+        rjson.write_text("{}", encoding="utf-8")
+        rlink = idir / "r1.link.md"
+        rlink.write_text("link", encoding="utf-8")
+        self._set_mtime(rlink, "2026-12-25T12:00:00Z")
+
+        intents = [make_intent("w1", directory="ws-stat")]
+        win_from, win_to = parse_iso(WINDOW_FLOOR), parse_iso(READ_AT)
+        orig_lstat = os.lstat
+        orig_scandir = os.scandir
+
+        class _FakeEntry:
+            def __init__(self, inner, *, is_file_exc: OSError | None = None, stat_exc: OSError | None = None) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self._is_file_exc = is_file_exc
+                self._stat_exc = stat_exc
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                if self._is_file_exc is not None:
+                    raise self._is_file_exc
+                return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks: bool = True):
+                if self._stat_exc is not None:
+                    raise self._stat_exc
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class _FakeScanCtx:
+            def __init__(self, ctx, is_file_exc: OSError | None = None, stat_exc: OSError | None = None) -> None:
+                self._ctx = ctx
+                self._is_file_exc = is_file_exc
+                self._stat_exc = stat_exc
+                self._it = None
+
+            def __enter__(self):
+                self._it = self._ctx.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._ctx.__exit__(*args)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._it is None:
+                    self._it = iter(self._ctx)
+                e = next(self._it)
+                if e.name == "r1.link.md":
+                    return _FakeEntry(e, is_file_exc=self._is_file_exc, stat_exc=self._stat_exc)
+                return e
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            def lstat_denied(path):
+                if str(path) == str(note):
+                    raise PermissionError(errno.EACCES, "denied", str(path))
+                return orig_lstat(path)
+
+            with mock.patch.object(os, "lstat", side_effect=lstat_denied):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertFalse(ok)
+
+            def lstat_gone(path):
+                if str(path) == str(note):
+                    raise FileNotFoundError(errno.ENOENT, "gone", str(path))
+                return orig_lstat(path)
+
+            with mock.patch.object(os, "lstat", side_effect=lstat_gone):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertTrue(ok)
+
+            def scan_stat_denied(path):
+                ctx = orig_scandir(path)
+                if str(path) == str(idir):
+                    return _FakeScanCtx(ctx, stat_exc=PermissionError(errno.EACCES, "denied", str(rlink)))
+                return ctx
+
+            with mock.patch.object(os, "scandir", side_effect=scan_stat_denied):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertFalse(ok)
+
+            def scan_stat_gone(path):
+                ctx = orig_scandir(path)
+                if str(path) == str(idir):
+                    return _FakeScanCtx(ctx, stat_exc=FileNotFoundError(errno.ENOENT, "gone", str(rlink)))
+                return ctx
+
+            with mock.patch.object(os, "scandir", side_effect=scan_stat_gone):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertTrue(ok)
+
+            def scan_isfile_denied(path):
+                ctx = orig_scandir(path)
+                if str(path) == str(idir):
+                    return _FakeScanCtx(ctx, is_file_exc=PermissionError(errno.EACCES, "denied", str(rlink)))
+                return ctx
+
+            with mock.patch.object(os, "scandir", side_effect=scan_isfile_denied):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertFalse(ok)
+
+            def scan_isfile_gone(path):
+                ctx = orig_scandir(path)
+                if str(path) == str(idir):
+                    return _FakeScanCtx(ctx, is_file_exc=FileNotFoundError(errno.ENOENT, "gone", str(rlink)))
+                return ctx
+
+            with mock.patch.object(os, "scandir", side_effect=scan_isfile_gone):
+                ok, _, _ = mod.collect_files_and_rounds(intents, win_from, win_to)
+            self.assertTrue(ok)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    # spec: specs/ap/observatory.md#R20
+    def test_hex40_keys_left_out_by_project_and_record_valid(self) -> None:
+        inputs = make_inputs(
+            intents=[
+                make_intent(SENTINEL_HEX40),
+                make_intent(f"work-{SENTINEL_HEX40}"),
+                make_intent("w-ok"),
+            ],
+            questions=[
+                make_question(SENTINEL_HEX40, intent="w-ok"),
+                make_question(f"q-{SENTINEL_HEX40}", intent="w-ok"),
+                make_question("q-ok", intent="w-ok"),
+            ],
+            panes=[make_pane("s-hex", f"lead-{SENTINEL_HEX40}")],
+            findings=[make_finding("watch-services-1", severity="act", unit=f"{SENTINEL_HEX40}.service")],
+            log=[
+                make_log_row("am-ok", "2026-12-25T05:00:00Z", "amend_intent", p={"intent": "w-ok"}),
+                make_log_row("rv-hex", "2026-12-25T05:01:00Z", "start_unit_review", keys={"review": "rv1"}, p={"intent": "w-ok", "model": "opus", "repository": f"owner/{SENTINEL_HEX40}", "pull_request": 1}),
+            ],
+            rounds=[{"directory": SENTINEL_HEX40, "round": 1, "given_at": "2026-12-25T05:00:00Z"}],
+        )
+        inputs["intents"].append(make_intent("w-dir-1", directory=SENTINEL_HEX40))
+        inputs["intents"].append(make_intent("w-dir-2", directory=SENTINEL_HEX40))
+        res, rec = self.project(inputs)
+        self.assertNotIn(SENTINEL_HEX40, res.stdout)
+        self.assertEqual([w["key"] for w in rec["works"]], ["w-ok"])
+        self.assertEqual([w["id"] for w in rec["waits"]], ["q-ok"])
+        self.assertEqual(rec["leads"], [])
+        self.assertIsNone(rec["alerts"]["server"][0]["unit"])
+        self.assertIsNone([e for e in rec["events"] if e["what"] == "review"][0]["repo"])
+        chk = self.check_record(rec)
+        self.assertEqual((chk.returncode, chk.stdout, chk.stderr), (0, "", ""))
+
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R21
+    def test_pc_unreadable_at_sets_source_not_ok(self) -> None:
+        self._write_host_file(
+            "var/lib/agent-platform/pc-memory/windows.json",
+            json.dumps({"at": "not-a-time", "free_mb": 4096}) + "\n",
+        )
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        self.assertFalse({s["id"]: s for s in inp["sources"]}["pc"]["ok"])
+
+    # spec: specs/ap/observatory.md#R9
+    # spec: specs/ap/observatory.md#R13
+    # spec: specs/ap/observatory.md#R23
+    def test_request_all_sequences_model_r9(self) -> None:
+        # Small model of ontology/work.schema.json for the five request actions:
+        # record_request, route_request, set_request_aside, supersede_request, draft_intent(origin).
+        mod = self._mod()
+        intents = ("w1", "w2")
+        base_intents = [make_intent(k) for k in intents]
+
+        def ts_of(step: int) -> str:
+            return at_offset("2026-12-25T05:00:00Z", minutes=step)
+
+        def step_model(state: tuple, act: tuple) -> tuple:
+            reqs, drafted, nr = state
+            op = act[0]
+            nreqs = dict(reqs)
+            if op == "record":
+                rk = f"r{nr}"
+                nreqs[rk] = {
+                    "status": "current",
+                    "route": "unrouted",
+                    "has_subject": False,
+                    "subject": None,
+                    "origin": None,
+                    "supersedes": None,
+                    "said_at": ts_of(nr),
+                }
+                return (nreqs, drafted, nr + 1)
+            if op == "route":
+                _, rk, subj = act
+                r = dict(reqs[rk])
+                assert r["status"] == "current"
+                r.update(route="subject", has_subject=True, subject=subj, origin=None)
+                nreqs[rk] = r
+                return (nreqs, drafted, nr)
+            if op == "aside":
+                _, rk = act
+                r = dict(reqs[rk])
+                assert r["status"] == "current"
+                r.update(route="aside", has_subject=False, subject=None, origin=None)
+                nreqs[rk] = r
+                return (nreqs, drafted, nr)
+            if op == "supersede":
+                _, rk = act
+                old = dict(reqs[rk])
+                assert old["status"] == "current"
+                old["status"] = "superseded"
+                nrk = f"r{nr}"
+                nreqs[rk] = old
+                nreqs[nrk] = {
+                    "status": "current",
+                    "route": "unrouted",
+                    "has_subject": False,
+                    "subject": None,
+                    "origin": None,
+                    "supersedes": rk,
+                    "said_at": ts_of(nr),
+                }
+                return (nreqs, drafted, nr + 1)
+            assert op == "draft"
+            _, ik, rk = act
+            r = dict(reqs[rk])
+            assert r["status"] == "current" and ik not in drafted
+            r.update(route="intent", origin=ik)
+            nreqs[rk] = r
+            return (nreqs, drafted | {ik}, nr)
+
+        def admitted(state: tuple) -> list[tuple]:
+            reqs, drafted, _ = state
+            acts: list[tuple] = [("record",)]
+            for rk in sorted(reqs):
+                if reqs[rk]["status"] != "current":
+                    continue
+                acts.extend([("route", rk, "w1"), ("route", rk, "w2"), ("route", rk, None), ("aside", rk), ("supersede", rk)])
+                for ik in intents:
+                    if ik not in drafted:
+                        acts.append(("draft", ik, rk))
+            return acts
+
+        seqs: list[tuple[tuple, tuple]] = []
+
+        def explore(state: tuple, seq: tuple) -> None:
+            if seq:
+                seqs.append((seq, state))
+            if len(seq) == 4:
+                return
+            for act in admitted(state):
+                explore(step_model(state, act), seq + (act,))
+
+        explore(({}, frozenset(), 0), ())
+
+        def seq_to_log(seq: tuple) -> list[dict]:
+            log: list[dict] = []
+            nr = 0
+            for idx, act in enumerate(seq):
+                at = ts_of(idx)
+                rid = f"a{idx}"
+                op = act[0]
+                if op == "record":
+                    rk = f"r{nr}"
+                    nr += 1
+                    log.append(make_log_row(rid, at, "record_request", keys={"request": rk}, p={"said_at": ts_of(nr - 1)}))
+                elif op == "route":
+                    _, rk, subj = act
+                    p: dict[str, object] = {"request": rk}
+                    if subj is not None:
+                        p["subject"] = subj
+                    log.append(make_log_row(rid, at, "route_request", keys={"request": rk}, p=p))
+                elif op == "aside":
+                    _, rk = act
+                    log.append(make_log_row(rid, at, "set_request_aside", keys={"request": rk}, p={"request": rk}))
+                elif op == "supersede":
+                    _, rk = act
+                    nrk = f"r{nr}"
+                    nr += 1
+                    log.append(make_log_row(rid, at, "supersede_request", keys={"request": nrk}, p={"request": rk}))
+                else:
+                    _, ik, rk = act
+                    log.append(make_log_row(rid, at, "draft_intent", keys={"intent": ik}, p={"intent": ik, "origin": rk}))
+            return log
+
+        def expected(state: tuple) -> tuple[list[tuple[str, str | None]], dict[str, dict], int, int]:
+            reqs, _, _ = state
+            words: list[tuple[str, str | None]] = []
+            for rk in sorted(reqs):
+                r = reqs[rk]
+                if r["status"] == "superseded" or r["route"] == "aside":
+                    continue
+                cur = rk
+                ik: str | None = None
+                has_ik = False
+                while True:
+                    cr = reqs[cur]
+                    if not has_ik:
+                        if cr["has_subject"]:
+                            ik, has_ik = cr["subject"], True
+                        elif cr["origin"] is not None:
+                            ik, has_ik = cr["origin"], True
+                    if cr["supersedes"] is None:
+                        break
+                    cur = cr["supersedes"]
+                words.append((reqs[cur]["said_at"], ik))
+            words.sort(key=lambda x: x[0])
+            req_st: dict[str, dict] = {}
+            for wk in intents:
+                ats = [at for at, ik in words if ik == wk]
+                req_st[wk] = (
+                    {"grade": "recorded", "n": len(ats), "last_at": max(ats), "running": 0}
+                    if ats
+                    else {"grade": "none", "n": 0, "last_at": None, "running": 0}
+                )
+            return words, req_st, len(words), sum(1 for _, ik in words if ik is None)
+
+        empty_st = {"grade": "none", "n": 0, "last_at": None, "running": 0}
+        mismatches: list[tuple] = []
+        for seq, st in seqs:
+            exp_words, exp_req_st, exp_tw, exp_tw0 = expected(st)
+            rec = mod.project_inputs(make_inputs(intents=base_intents, log=seq_to_log(seq)))
+            wkeys = [w["key"] for w in rec["works"]]
+            got_words = [(e["at"], wkeys[e["work"]] if e["work"] is not None else None) for e in rec["events"] if e["what"] == "words"]
+            works_by_key = {w["key"]: dict(zip(STATIONS, w["stations"]))["request"] for w in rec["works"]}
+            got_req_st = {wk: works_by_key.get(wk, empty_st) for wk in intents}
+            got_tw = rec["totals"]["words"]
+            got_tw0 = rec["totals"]["words_without_work"]
+            if (got_words, got_req_st, got_tw, got_tw0) != (exp_words, exp_req_st, exp_tw, exp_tw0):
+                mismatches.append((seq, (exp_words, exp_tw, exp_tw0), (got_words, got_tw, got_tw0)))
+        self.assertEqual(
+            len(mismatches),
+            0,
+            f"{len(mismatches)}/{len(seqs)} request sequences mismatched; first={mismatches[0] if mismatches else None}",
+        )
+
+    # spec: specs/ap/observatory.md#R6
+    def test_cut_at_every_save_first_and_second_run(self) -> None:
+        from unittest import mock
+
+        mod = self._mod()
+        t1 = "2026-12-26T03:00:00Z"
+        t2 = "2026-12-26T04:00:00Z"
+        c1 = "1111111111111111111111111111111111111111"
+        c2 = "2222222222222222222222222222222222222222"
+        rows1 = [
+            make_ont_log_row("rr-1", "2026-12-25T10:00:00Z", "record_request", edits=[{"change": "initial", "id": make_obj_ref("request", "req-1")}], parameters={"said_at": "2026-12-25T10:00:00Z"}),
+            make_ont_log_row("rt-1", "2026-12-25T10:01:00Z", "route_request", parameters={"request": make_obj_ref("request", "req-1"), "subject": make_obj_ref("intent", "w1")}),
+            make_ont_log_row("u-1", "2026-12-25T10:02:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u1")}),
+            make_ont_log_row("cm-1", "2026-12-25T10:03:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m1"), "outcome": "landed", "merged_commit": c1}),
+        ]
+        rows2 = rows1 + [
+            make_ont_log_row("rr-2", "2026-12-26T03:10:00Z", "record_request", edits=[{"change": "initial", "id": make_obj_ref("request", "req-2")}], parameters={"said_at": "2026-12-26T03:10:00Z"}),
+            make_ont_log_row("rt-2", "2026-12-26T03:11:00Z", "route_request", parameters={"request": make_obj_ref("request", "req-2"), "subject": make_obj_ref("intent", "w1")}),
+            make_ont_log_row("u-2", "2026-12-26T03:12:00Z", "record_use", parameters={"unit": make_obj_ref("unit", "u2")}),
+            make_ont_log_row("cm-2", "2026-12-26T03:13:00Z", "close_merge", parameters={"merge": make_obj_ref("merge", "m2"), "outcome": "landed", "merged_commit": c2}),
+        ]
+        self.set_git_fixture(
+            {
+                "commits": {
+                    c1: {"files": ["specs/ap/first.md"]},
+                    c2: {"files": ["specs/ap/second.md"]},
+                }
+            }
+        )
+        self.set_herdr_fixture({"payload": {"result": {"agents": [make_herdr_agent("s1", "lead-alpha")]}}})
+
+        def configure(rows: list[dict], gets: dict[str, dict]) -> None:
+            self.set_ont_fixture(
+                {
+                    "log_applied_rows": rows,
+                    "search": {"intent": [make_search_obj("intent", "w1", {"status": "confirmed", "lead_session": "s1"})]},
+                    "get": gets,
+                }
+            )
+
+        gets1 = {
+            "unit:u1": make_get_obj("unit", "u1", {"intent": make_obj_ref("intent", "w1")}),
+            "merge:m1": make_get_obj("merge", "m1", {"intent": make_obj_ref("intent", "w1"), "repository": "owner/lifecycle-platform"}),
+        }
+        gets2 = {
+            **gets1,
+            "unit:u2": make_get_obj("unit", "u2", {"intent": make_obj_ref("intent", "w1")}),
+            "merge:m2": make_get_obj("merge", "m2", {"intent": make_obj_ref("intent", "w1"), "repository": "owner/lifecycle-platform"}),
+        }
+
+        orig_save = mod.save_state
+
+        def run_collect(state_dir: Path, now_iso: str, fail_at: int | None = None) -> tuple[list[str], bytes]:
+            seen: list[str] = []
+
+            def wrapped_save(sd: str, name: str, data: object) -> None:
+                seen.append(name)
+                if fail_at is not None and len(seen) == fail_at:
+                    raise OSError(errno.EIO, f"simulated cut at save {fail_at} ({name})")
+                orig_save(sd, name, data)
+
+            old_env = dict(os.environ)
+            os.environ.update(self.env)
+            try:
+                with mock.patch.object(mod, "save_state", side_effect=wrapped_save):
+                    inp, fatal = mod.do_collect(str(state_dir), parse_iso(now_iso))
+                self.assertFalse(fatal)
+                return seen, mod.serialize_record(mod.project_inputs(inp))
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # First run: uncut reference and cut at every k in 1..N1.
+        configure(rows1, gets1)
+        base_state = self.root / "cut-base"
+        saves1, ref1 = run_collect(base_state, t1)
+        rec1 = json.loads(ref1.decode("utf-8"))
+        st1 = dict(zip(STATIONS, rec1["works"][0]["stations"]))
+        self.assertEqual((st1["spec"]["n"], st1["use"]["n"]), (1, 1))
+        fails1: list[tuple[int, str]] = []
+        for k in range(1, len(saves1) + 1):
+            sd = self.root / f"cut-r1-{k}"
+            with self.assertRaises(OSError):
+                run_collect(sd, t1, fail_at=k)
+            _, got = run_collect(sd, t1)
+            if got != ref1:
+                fails1.append((k, saves1[k - 1]))
+
+        # Second run: new rows, landed merge touching specs/, and object read by ont get.
+        configure(rows2, gets2)
+        ref2_state = self.root / "cut-ref2"
+        shutil.copytree(base_state, ref2_state)
+        saves2, ref2 = run_collect(ref2_state, t2)
+        rec2 = json.loads(ref2.decode("utf-8"))
+        st2 = dict(zip(STATIONS, rec2["works"][0]["stations"]))
+        self.assertEqual((st2["spec"]["n"], st2["use"]["n"], rec2["totals"]["words"]), (2, 2, 2))
+        fails2: list[tuple[int, str]] = []
+        for k in range(1, len(saves2) + 1):
+            sd = self.root / f"cut-r2-{k}"
+            shutil.copytree(base_state, sd)
+            with self.assertRaises(OSError):
+                run_collect(sd, t2, fail_at=k)
+            _, got = run_collect(sd, t2)
+            if got != ref2:
+                fails2.append((k, saves2[k - 1]))
+        self.assertEqual(
+            (fails1, fails2),
+            ([], []),
+            f"cuts lost data: run1 N={len(saves1)} saves={saves1} fails={fails1}; run2 N={len(saves2)} saves={saves2} fails={fails2}",
+        )
+
+    # spec: specs/ap/observatory.md#R9
+    def test_git_diff_uses_z_for_non_ascii_spec_path(self) -> None:
+        c_u = "3333333333333333333333333333333333333333"
+        self.set_git_fixture({"commits": {c_u: {"files": ["specs/caf\u00e9.md"]}}})
+        self.set_ont_fixture(
+            {
+                "log_applied_rows": [
+                    make_ont_log_row(
+                        "cm-u",
+                        "2026-12-25T10:00:00Z",
+                        "close_merge",
+                        parameters={"merge": make_obj_ref("merge", "m-u"), "outcome": "landed", "merged_commit": c_u},
+                    )
+                ],
+                "get": {"merge:m-u": make_get_obj("merge", "m-u", {"repository": "owner/lifecycle-platform"})},
+            }
+        )
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        git_calls = self.read_calls("git")
+        self.assertTrue(git_calls)
+        self.assertIn("-z", git_calls[0]["argv"])
+        self.assertEqual(inp["specs"], ["m-u"])
+
+    # spec: specs/ap/observatory.md#R6
+    def test_ont_log_withheld_or_skipped_sets_store_log_not_ok(self) -> None:
+        row_a = make_ont_log_row("am-1", "2026-12-25T10:00:00Z", "amend_intent", parameters={"intent": make_obj_ref("intent", "w1")})
+        row_r = make_ont_log_row("rf-1", "2026-12-25T10:01:00Z", "amend_intent", outcome="refused", request_id="rq-1")
+        cases = (
+            ("applied-withheld", [{"rows": [row_a], "continuation": None, "withheld": 1}], [{"rows": [row_r], "continuation": None}], False),
+            ("refused-skipped", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": None, "skipped": 2}], False),
+            ("applied-empty-withheld", [{"rows": [row_a], "continuation": "c:1"}, {"rows": [], "continuation": None, "withheld": 1}], [{"rows": [row_r], "continuation": None}], False),
+            ("refused-empty-skipped", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": "c:1"}, {"rows": [], "continuation": "c:2"}, {"rows": [], "continuation": None, "skipped": 1}], False),
+            ("clean", [{"rows": [row_a], "continuation": None}], [{"rows": [row_r], "continuation": None}], True),
+        )
+        for label, app_pages, ref_pages, exp_ok in cases:
+            with self.subTest(label=label):
+                sd = self.root / f"log-ws-{label}"
+                self.set_ont_fixture({"log_applied_pages": app_pages, "log_refused_pages": ref_pages})
+                res = self.run_cli(["collect", "--state", str(sd), "--now", READ_AT])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                inp = json.loads(res.stdout)
+                sl = {s["id"]: s for s in inp["sources"]}["store_log"]
+                self.assertEqual(sl["ok"], exp_ok)
+                self.assertEqual(sl["read_at"], READ_AT if exp_ok else None)
+                self.assertEqual(sorted(r["id"] for r in inp["log"]), sorted(["am-1", hashlib.sha256(b"rq-1").hexdigest()[:32]]))
 
 
 if __name__ == "__main__":
