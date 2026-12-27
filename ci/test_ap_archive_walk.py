@@ -280,7 +280,7 @@ def _gen_runner_scenario(rng):
         fail_code = None
         fail_rc = 3
         if rng.random() < 0.35:
-            fail_code = rng.choice(REAL_ARCHIVE_CODES)
+            fail_code = rng.choice(REAL_ARCHIVE_CODES + GATE_REFUSAL_CODES)
             if fail_code in ("busy", "remote_missing", "recipient_missing", "store_unreadable",
                              "store_unqualified", "proc_unreadable", "held_paths_unreadable",
                              "policy_expired", "policy_missing", "policy_unreadable",
@@ -589,7 +589,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
 
                 if args[:2] == ["upload", "--verify"] and len(args) == 3:
                     rid = args[2]
-                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
+                    if rid in archive_fail and archive_fail[rid][1] not in GATE_REFUSAL_CODES and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
                         rc, code, always = archive_fail[rid]
                         if not always:
                             del archive_fail[rid]
@@ -602,7 +602,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
 
                 if verb == "prove" and len(args) == 2:
                     rid = args[1]
-                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
+                    if rid in archive_fail and archive_fail[rid][1] not in GATE_REFUSAL_CODES and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
                         rc, code, always = archive_fail[rid]
                         if not always:
                             del archive_fail[rid]
@@ -783,9 +783,12 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 if unrecorded_prune is not None:
                     bad_rid, bad_code, bad_rc = unrecorded_prune
                     if bad_rc == 2 and bad_code == "busy":
-                        pass
+                        if not summary.get("classes", {}).get("agy-sessions", {}).get("skipped_busy"):
+                            return ("W1.7", f"busy on {bad_rid} (pruned in log) did not mark class skipped_busy: {summary.get('classes', {}).get('agy-sessions')}")
                     elif bad_rc in (2, 3) and (bad_code == "stopped" or (isinstance(bad_code, str) and bad_code.startswith("policy_") and bad_code != "policy_apply_refused")):
-                        pass
+                        want_reason = "stopped" if bad_code == "stopped" else "policy_changed"
+                        if summary.get("reason") != want_reason:
+                            return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) gave reason={summary.get('reason')!r}, expected {want_reason!r}")
                     elif bad_code in runner_mod.CLASS_STOP_CODES:
                         if not any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" and m["reason_code"] == bad_code for m in members):
                             return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) did not fail class: {members}")
@@ -795,6 +798,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                             and any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" and m["reason_code"] == bad_code for m in members)
                         ):
                             return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) not reported as archive+class failure: {members}")
+                        if bad_rc == 2 and bad_code in GATE_REFUSAL_CODES and summary.get("classes", {}).get("agy-sessions", {}).get("gate", {}).get(bad_code, 0) < 1:
+                            return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) not counted in class gate: {summary.get('classes', {}).get('agy-sessions')}")
 
             return None
 

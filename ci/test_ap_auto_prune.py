@@ -1050,6 +1050,59 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "delete_failed", "detail": ""}, members_c)
         self.assertFalse(any(m["member"] == "class:agy-sessions" for m in members_c))
 
+    # spec: specs/ap/archive.md#R65
+    def test_gate_refusal_on_pruned_record_ends_class(self):
+        # (a) r1 pruned with prune_policy_id, refused with active_hold_blocks_prune, r2 restorable -> one prune, no upload, degraded
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="pruned", size=900, bytes_freed=900, prune_policy_id="pol-v3-1"),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"refuse_prune": {"r1": [2, "active_hold_blocks_prune"]},
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out_a = self.run_runner()
+        cs_a = out_a["classes"]["agy-sessions"]
+        self.assertEqual(out_a["status"], "degraded")
+        self.assertEqual((cs_a["error"], cs_a["pruned"], cs_a["gate_blocked"], cs_a["gate"], cs_a["failed_archives"], cs_a["uploaded"]),
+                         ("active_hold_blocks_prune", 0, 1, {"active_hold_blocks_prune": 1}, 1, 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        members_a = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "active_hold_blocks_prune", "detail": ""}, members_a)
+        self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "active_hold_blocks_prune", "detail": ""}, members_a)
+        self.assertEqual(out_a["failed_ids"], ["r1"])
+        saved_log_a = (self.state / "log.jsonl").read_text()
+        saved_last_a = (self.state / "auto-prune-last.json").read_text()
+
+        # (c) the pass after (a) with the hold gone -> r1 is finished first, then r2
+        self.clear_logs()
+        (self.state / "log.jsonl").write_text(saved_log_a)
+        (self.state / "auto-prune-last.json").write_text(saved_last_a)
+        self.set_archive_cfg({"close_pruned": ["r1"]})
+        out_c = self.run_runner()
+        cs_c = out_c["classes"]["agy-sessions"]
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+        self.assertEqual((out_c["status"], cs_c["error"], cs_c["pruned"], cs_c["failed_archives"]), ("ok", None, 2, 0))
+        log_c = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
+        self.assertEqual(log_c["r1"]["state"], "closed")
+        self.assertEqual(log_c["r2"]["state"], "pruned")
+        self.assertEqual(out_c["failed_ids"], [])
+
+        # (b) r1 restorable with the same refusal -> r2 has its turn, no failure
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"refuse_prune": {"r1": [2, "active_hold_blocks_prune"]},
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out_b = self.run_runner()
+        cs_b = out_b["classes"]["agy-sessions"]
+        self.assertEqual(out_b["status"], "ok")
+        self.assertEqual((cs_b["error"], cs_b["pruned"], cs_b["gate_blocked"], cs_b["gate"], cs_b["failed_archives"], cs_b["uploaded"]),
+                         (None, 2, 1, {"active_hold_blocks_prune": 1}, 0, 1))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2", "n1"])
+        members_b = self.passes()[-1]["parameters"]["members"]
+        self.assertFalse(any(m["member"].startswith(("archive:", "class:")) for m in members_b))
+
 
 if __name__ == "__main__":
     unittest.main()

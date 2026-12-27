@@ -304,7 +304,9 @@ def main(argv):
             summary["freed_bytes"] += max(0, rec_freed(load_log(dir_fd).get(rid)) - before)
             if rc != 2: st["begun"] += 1  # exit 2 is a refusal before any delete; everything else may have deleted
             if rc == 2 and err == "busy": st["skipped_busy"] = True; return False
-            if rc == 2 and err in GATE_CODES: block_gate(st, err); return True
+            if rc == 2 and err in GATE_CODES:
+                block_gate(st, err)
+                if not ((after := load_log(dir_fd).get(rid) or {}).get("state") == "pruned" and after.get("prune_policy_id")): return True
             if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_") and err != "policy_apply_refused")):
                 stop_all = "stopped" if err == "stopped" else "policy_changed"; return False
             if rc != 0:
