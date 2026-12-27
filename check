@@ -286,7 +286,7 @@ SHELL_STEPS=(
   "host/scripts/test-git-config.sh"
   "host/scripts/test-install-etc.sh"
 )
-# One list of the long steps, longest first; is_long_step reads it, and a name no step has fails.
+# One list of the long steps, longest first; build_start_order reads it, and a name no step has fails.
 LONG_STEPS=(
   "python3 -I -B ci/run_part.py test_ap_academy_move.py 1/4"
   "python3 -I -B ci/run_part.py test_ap_academy_move.py 2/4"
@@ -302,14 +302,6 @@ LONG_STEPS=(
   "python3 -I -B -m unittest discover -s ci -p test_after_repair.py"
   "python3 -I -B scripts/test-ap-adhoc-run.py"
 )
-# True when a pool step is in LONG_STEPS and should start before the shorter steps.
-is_long_step() {
-  local item
-  for item in "${LONG_STEPS[@]}"; do
-    [ "$1" = "$item" ] && return 0
-  done
-  return 1
-}
 # Verify every entry of LONG_STEPS matches a known Python or shell step.
 check_long_steps() {
   local known=("${python_step_lines[@]}") s item line found
@@ -502,7 +494,11 @@ fi
 if [ "$mode" = python ]; then
   python_steps
   say_skips
-  echo "check: ok (python)"
+  if [ "$part_set" -eq 1 ]; then
+    echo "check: ok (python ${part_k}/${part_n})"
+  else
+    echo "check: ok (python)"
+  fi
   exit 0
 fi
 if [ "$mode" = python-pg ] || [ "$mode" = engine-pg ]; then
