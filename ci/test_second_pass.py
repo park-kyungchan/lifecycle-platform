@@ -1,0 +1,332 @@
+"""Tests of content/skills/lead/scripts/second-pass using fake gh and ap CLIs."""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "content/skills/lead/scripts/second-pass"
+
+FAKE_CLI = r"""#!/usr/bin/env python3
+import json, os, sys
+cmd = os.path.basename(sys.argv[0])
+argv = sys.argv[1:]
+state = json.loads(open(os.environ["FAKE_STATE"], encoding="utf-8").read())
+body = sys.stdin.read() if cmd in ("ap", "ont") else None
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"cmd": cmd, "argv": argv, "stdin": body}) + "\n")
+
+if cmd == "gh":
+    if state.get("gh_rc"):
+        sys.stderr.write(state.get("gh_err", "gh failed\n"))
+        sys.exit(state["gh_rc"])
+    print(json.dumps({"headRefOid": state["pr_head"]}))
+elif cmd == "ap":
+    req = json.loads(body)
+    scratch = req["limits"]["scratch"]
+    scratch_exists = os.path.exists(scratch)
+    parent_is_dir = os.path.isdir(os.path.dirname(scratch))
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "cmd": "ap_check",
+            "scratch_exists": scratch_exists,
+            "parent_is_dir": parent_is_dir,
+            "prompt_text": open(req["prompt"], encoding="utf-8").read(),
+        }) + "\n")
+    if state.get("ap_stderr"):
+        sys.stderr.write(state["ap_stderr"])
+    if state.get("ap_rc") == 2:
+        sys.exit(2)
+    out_text = state.get("ap_answer", "second pass answer\n")
+    rec = state.get("ap_record", {"state": "ok", "cause": None, "unmet": None})
+    if rec.get("state") == "ok":
+        with open(req["out"], "w", encoding="utf-8") as fh:
+            fh.write(out_text)
+    print(json.dumps(rec))
+    sys.exit(state.get("ap_rc", 0))
+elif cmd == "ont":
+    sys.stderr.write("ont must not be called\n")
+    sys.exit(99)
+"""
+
+TEMPLATE = "BASE={{base}}\nHEAD={{head}}\nGOAL:\n{{goal}}\nEND\n"
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _snapshot(root):
+    snap = {}
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        st = p.lstat()
+        snap[rel] = (st.st_mode, st.st_size, p.read_bytes() if stat.S_ISREG(st.st_mode) else None)
+    return snap
+
+
+class SecondPassTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.log = self.root / "log.jsonl"
+        self.state_file = self.root / "state.json"
+        self.policy_file = self.root / "policy.json"
+        self.policy_file.write_text(json.dumps({"front_end": {"writers": ["opus"], "paths": ["**/*.css", "**/res/layout*/**"]}}), encoding="utf-8")
+        for name in ("gh", "ap", "ont"):
+            p = self.bin / name
+            p.write_text(FAKE_CLI, encoding="utf-8")
+            p.chmod(0o755)
+        self.skill = self.root / "skill"
+        (self.skill / "scripts").mkdir(parents=True)
+        (self.skill / "assets").mkdir(parents=True)
+        self.script = self.skill / "scripts/second-pass"
+        self.template = self.skill / "assets/second-pass.md"
+        if SCRIPT.exists():
+            shutil.copy2(SCRIPT, self.script)
+            self.script.chmod(0o755)
+        self.template.write_text(TEMPLATE, encoding="utf-8")
+
+        self.wt = self.root / "wt"
+        self.wt.mkdir()
+        _git(self.wt, "init", "-q", "-b", "main")
+        (self.wt / "a.txt").write_text("base\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "base")
+        self.base = _git(self.wt, "rev-parse", "HEAD")
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", self.base)
+        _git(self.wt, "remote", "add", "origin", "https://github.com/owner/repo.git")
+        _git(self.wt, "checkout", "-qb", "feat")
+        (self.wt / "a.txt").write_text("changed\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "feat")
+        self.head = _git(self.wt, "rev-parse", "HEAD")
+
+        self.goal = self.root / "goal.txt"
+        self.goal.write_text("Fix the bug.\n", encoding="utf-8")
+        self.out = self.root / "out" / "answer.md"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self, extra_args, state, env_extra=None, use_repo_script=False):
+        self.state_file.write_text(json.dumps(state), encoding="utf-8")
+        if self.log.exists():
+            self.log.unlink()
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        env["FAKE_STATE"] = str(self.state_file)
+        env["FAKE_LOG"] = str(self.log)
+        env["AP_POLICY_FILE"] = str(self.policy_file)
+        if env_extra:
+            env.update(env_extra)
+        target = SCRIPT if use_repo_script else self.script
+        cmd = [sys.executable, str(target), *extra_args]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True)
+
+    def _events(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(ln) for ln in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_script_exists_and_executable(self):
+        self.assertTrue(SCRIPT.is_file(), f"missing {SCRIPT}")
+        self.assertTrue(os.access(SCRIPT, os.X_OK), f"{SCRIPT} is not executable")
+
+    def test_request_members_default_high_and_output(self):
+        before = _snapshot(self.wt)
+        p = self._run(
+            ["42", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_answer": "Finding 1\n"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, "Finding 1\n")
+        self.assertEqual(_snapshot(self.wt), before)
+
+        events = self._events()
+        self.assertFalse(any(e["cmd"] == "ont" for e in events))
+        gh_ev = [e for e in events if e["cmd"] == "gh"]
+        self.assertEqual(len(gh_ev), 1)
+        self.assertEqual(gh_ev[0]["argv"][:3], ["pr", "view", "42"])
+        self.assertIn("-R", gh_ev[0]["argv"])
+        self.assertEqual(gh_ev[0]["argv"][gh_ev[0]["argv"].index("-R") + 1], "owner/repo")
+
+        ap_ev = [e for e in events if e["cmd"] == "ap"]
+        self.assertEqual(len(ap_ev), 1)
+        self.assertEqual(ap_ev[0]["argv"], ["run"])
+        req = json.loads(ap_ev[0]["stdin"])
+        self.assertEqual(set(req.keys()), {
+            "role", "runtime", "model", "effort", "host", "account",
+            "cwd", "prompt", "out", "timeout_seconds", "place_wait_seconds", "limits",
+        })
+        self.assertEqual(req["role"], "reviewer")
+        self.assertEqual(req["runtime"], "agy")
+        self.assertEqual(req["model"], "gemini-helium-high")
+        self.assertEqual(req["effort"], "high")
+        self.assertEqual(req["host"], "pc")
+        self.assertEqual(req["account"], "/root/.agy-accounts/a")
+        self.assertEqual(req["cwd"], str(self.wt.resolve()))
+        self.assertEqual(req["prompt"], f"{self.out.resolve()}.prompt.md")
+        self.assertEqual(req["out"], str(self.out.resolve()))
+        self.assertEqual(req["timeout_seconds"], 1500)
+        self.assertEqual(req["place_wait_seconds"], 3600)
+        self.assertEqual(list(req["limits"].keys()), ["scratch"])
+        chk = [e for e in events if e["cmd"] == "ap_check"][0]
+        self.assertFalse(chk["scratch_exists"])
+        self.assertTrue(chk["parent_is_dir"])
+        self.assertFalse(os.path.exists(os.path.dirname(req["limits"]["scratch"])))
+        expected_prompt = f"BASE={self.base}\nHEAD={self.head}\nGOAL:\nFix the bug.\n\nEND\n"
+        self.assertEqual(Path(req["prompt"]).read_text(encoding="utf-8"), expected_prompt)
+        self.assertEqual(chk["prompt_text"], expected_prompt)
+
+    def test_effort_medium(self):
+        p = self._run(
+            ["7", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out), "--effort", "medium"],
+            {"pr_head": self.head},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        req = json.loads([e for e in self._events() if e["cmd"] == "ap"][0]["stdin"])
+        self.assertEqual(req["model"], "gemini-helium-medium")
+        self.assertEqual(req["effort"], "medium")
+        gh_ev = [e for e in self._events() if e["cmd"] == "gh"][0]
+        self.assertEqual(gh_ev["argv"][gh_ev["argv"].index("-R") + 1], "owner/repo")
+
+    def test_goal_special_chars_literal(self):
+        tricky = "Run $(x), `echo hi`, a&b, c\\d, \\1, \\g<0>, and keep {{head}} {{base}} literal.\n"
+        self.goal.write_text(tricky, encoding="utf-8")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        prompt = Path(f"{self.out}.prompt.md").read_text(encoding="utf-8")
+        self.assertEqual(prompt, f"BASE={self.base}\nHEAD={self.head}\nGOAL:\n{tricky}\nEND\n")
+
+    def test_dirty_worktree_refused(self):
+        (self.wt / "a.txt").write_text("dirty\n", encoding="utf-8")
+        before = _snapshot(self.wt)
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(p.stderr.strip().splitlines()), 1)
+        self.assertIn("git", p.stderr)
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+        self.assertEqual(_snapshot(self.wt), before)
+
+    def test_other_head_refused(self):
+        other = "b" * 40
+        before = _snapshot(self.wt)
+        p = self._run(
+            ["9", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": other},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(len(p.stderr.strip().splitlines()), 1)
+        self.assertIn("git", p.stderr)
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+        self.assertEqual(_snapshot(self.wt), before)
+
+    def test_state_not_ok_refused(self):
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_rc": 3, "ap_record": {"state": "failed", "cause": {"code": "error_result", "at": "model"}, "unmet": None}},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("failed", p.stderr)
+        self.assertIn("error_result", p.stderr)
+
+    def test_ap_refusal_exit_2_refused(self):
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head, "ap_rc": 2, "ap_stderr": json.dumps({"error": {"code": "limits_unavailable", "field": "limits", "detail": "no bwrap"}}) + "\n"},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("limits_unavailable", p.stderr)
+
+    def test_front_end_refused_from_policy_fallback(self):
+        (self.wt / "styles").mkdir()
+        (self.wt / "styles/app.css").write_text("body{}\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "css")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        before = _snapshot(self.wt)
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("styles/app.css", p.stderr)
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+        self.assertEqual(_snapshot(self.wt), before)
+
+    def test_front_end_refused_from_repo_list_and_not_intersection(self):
+        # origin/main holds ci/front-end.json with ui/**/*.tsx and no `not`.
+        _git(self.wt, "checkout", "-q", "main")
+        (self.wt / "ci").mkdir()
+        (self.wt / "ci/front-end.json").write_text(json.dumps({"paths": ["ui/**/*.tsx"]}), encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "fe-list")
+        base2 = _git(self.wt, "rev-parse", "HEAD")
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", base2)
+        _git(self.wt, "checkout", "-qb", "feat2")
+        # Branch tries to add `not` in ci/front-end.json AND edits ui/a.tsx -> both refused.
+        (self.wt / "ci/front-end.json").write_text(json.dumps({"paths": ["ui/**/*.tsx"], "not": ["ui/a.tsx"]}), encoding="utf-8")
+        (self.wt / "ui").mkdir()
+        (self.wt / "ui/a.tsx").write_text("x\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "ui")
+        head2 = _git(self.wt, "rev-parse", "HEAD")
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head2},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+        # When both commits share `not`, excluded path passes.
+        _git(self.wt, "checkout", "-q", "main")
+        (self.wt / "ci/front-end.json").write_text(json.dumps({"paths": ["ui/**/*.tsx"], "not": ["ui/ok.tsx"]}), encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "fe-not")
+        base3 = _git(self.wt, "rev-parse", "HEAD")
+        _git(self.wt, "update-ref", "refs/remotes/origin/main", base3)
+        _git(self.wt, "checkout", "-qb", "feat3")
+        (self.wt / "ui").mkdir(exist_ok=True)
+        (self.wt / "ui/ok.tsx").write_text("ok\n", encoding="utf-8")
+        _git(self.wt, "add", ".")
+        _git(self.wt, "commit", "-qm", "ui-ok")
+        head3 = _git(self.wt, "rev-parse", "HEAD")
+        p2 = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": head3},
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+
+    def test_missing_template_refused(self):
+        self.template.unlink()
+        p = self._run(
+            ["1", "--repo", "owner/repo", "--goal-file", str(self.goal), "--worktree", str(self.wt), "--out", str(self.out)],
+            {"pr_head": self.head},
+        )
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("second-pass.md", p.stderr)
+        self.assertFalse(any(e["cmd"] == "ap" for e in self._events()))
+
+
+if __name__ == "__main__":
+    unittest.main()

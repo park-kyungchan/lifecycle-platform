@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Run a fresh Gemini second pass on a PR worktree before lead-review (advice only)."""
+import argparse, json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+FE_LIST = "ci/front-end.json"
+REPO_RE, URL_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
+HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "second-pass.md"
+
+def die(msg): print(f"second-pass: {msg}", file=sys.stderr); return 1
+def run(argv, **kw): return subprocess.run(argv, capture_output=True, text=True, errors="replace", **kw)
+
+def seg_match(pat, text):
+    pi = ti = mark = 0; star = None
+    while ti < len(text):
+        if pi < len(pat) and pat[pi] == "*": star, mark, pi = pi, ti, pi + 1
+        elif pi < len(pat) and pat[pi] == text[ti]: pi, ti = pi + 1, ti + 1
+        elif star is not None: mark, pi, ti = mark + 1, star + 1, mark + 1
+        else: return False
+    while pi < len(pat) and pat[pi] == "*": pi += 1
+    return pi == len(pat)
+
+def fe_match(pattern, path):
+    if not path or path.startswith("/"): return False
+    ps, ts = pattern.split("/"), path.split("/")
+    n, m = len(ps), len(ts); dp = [[False] * (m + 1) for _ in range(n + 1)]; dp[n][m] = True
+    for i in range(n - 1, -1, -1):
+        if ps[i] == "**":
+            for j in range(m, -1, -1): dp[i][j] = (j < m) if i == n - 1 else (dp[i + 1][j] or (j < m and dp[i][j + 1]))
+        else:
+            for j in range(m - 1, -1, -1): dp[i][j] = seg_match(ps[i], ts[j]) and dp[i + 1][j + 1]
+    return dp[0][0]
+
+def load_fe(git):
+    revs = ["HEAD"] + (["refs/remotes/origin/main"] if run([*git, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).returncode == 0 else [])
+    docs = []
+    for rev in revs:
+        if run([*git, "cat-file", "-e", f"{rev}:{FE_LIST}"]).returncode != 0: continue
+        p = run([*git, "show", f"{rev}:{FE_LIST}"])
+        if p.returncode != 0: raise ValueError(f"cannot read {FE_LIST} at {rev}")
+        d = json.loads(p.stdout)
+        if not isinstance(d, dict) or not isinstance(d.get("paths"), list) or not all(isinstance(x, str) for x in d["paths"]):
+            raise ValueError(f"invalid {FE_LIST} at {rev}")
+        nt = d.get("not")
+        if nt is not None and (not isinstance(nt, list) or not all(isinstance(x, str) for x in nt)):
+            raise ValueError(f"invalid {FE_LIST} `not` at {rev}")
+        docs.append((d["paths"], nt))
+    if docs:
+        paths = list(dict.fromkeys([*(x for ps, _ in docs for x in ps), FE_LIST]))
+        nots = list(set.intersection(*(set(nt) for _, nt in docs))) if all(nt is not None for _, nt in docs) else []
+        return paths, nots
+    try: fe = json.loads(Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json").read_text(encoding="utf-8")).get("front_end")
+    except OSError: return [], []
+    return (list(fe["paths"]), []) if isinstance(fe, dict) and isinstance(fe.get("paths"), list) and all(isinstance(x, str) for x in fe["paths"]) else ([], [])
+
+def render(template, values):
+    out, i = [], 0
+    while i < len(template):
+        hit = next(((k, v) for k, v in values.items() if template.startswith(k, i)), None)
+        if hit: out.append(hit[1]); i += len(hit[0])
+        else: out.append(template[i]); i += 1
+    return "".join(out)
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Run a fresh Gemini second pass on a PR worktree.")
+    ap.add_argument("pr", type=int); ap.add_argument("--repo", default=""); ap.add_argument("--goal-file", required=True)
+    ap.add_argument("--worktree", required=True); ap.add_argument("--out", required=True); ap.add_argument("--effort", choices=("medium", "high"), default="high")
+    args = ap.parse_args(argv)
+    if args.pr < 1: return die("pull request number must be positive")
+    wt, out_path = os.path.abspath(args.worktree), os.path.abspath(args.out)
+    prompt_path = f"{out_path}.prompt.md"
+    if not os.path.isdir(wt): return die(f"worktree does not exist: {wt}")
+    git = ["git", "--no-optional-locks", "-C", wt]
+    st = run([*git, "status", "--porcelain", "--ignore-submodules=all"])
+    if st.returncode != 0: return die(f"cannot read worktree: run git -C {wt} status")
+    if st.stdout: return die(f"worktree is dirty: run git -C {wt} status and commit or stash changes")
+    hd = run([*git, "rev-parse", "--verify", "HEAD"]); head = hd.stdout.strip()
+    if hd.returncode != 0 or not HEX_RE.match(head): return die(f"cannot read HEAD: run git -C {wt} status")
+    repo = args.repo or (m.group(1) if (m := URL_REPO_RE.search(run([*git, "config", "--get", "remote.origin.url"]).stdout.strip())) else "")
+    if not REPO_RE.match(repo) or any(s in (".", "..") for s in repo.split("/")): return die("cannot determine --repo owner/name")
+    gh = run(["gh", "pr", "view", str(args.pr), "-R", repo, "--json", "headRefOid"])
+    if gh.returncode != 0: return die(f"gh pr view failed: {((gh.stderr or gh.stdout).strip().splitlines() or [f'exit {gh.returncode}'])[0]}")
+    try: pr_head = json.loads(gh.stdout).get("headRefOid", "")
+    except ValueError: return die("gh pr view returned invalid JSON")
+    if not isinstance(pr_head, str) or not HEX_RE.match(pr_head): return die("gh pr view returned no headRefOid")
+    if head != pr_head: return die(f"HEAD {head[:12]} != PR #{args.pr} head {pr_head[:12]}: run git -C {wt} fetch origin pull/{args.pr}/head && git -C {wt} checkout --detach FETCH_HEAD")
+    mb = run([*git, "merge-base", "origin/main", "HEAD"]); base = mb.stdout.strip()
+    if mb.returncode != 0 or not HEX_RE.match(base): return die(f"cannot compute merge-base with origin/main: run git -C {wt} fetch origin main")
+    try: fe_paths, fe_not = load_fe(git)
+    except (OSError, ValueError) as exc: return die(str(exc))
+    diff = subprocess.run([*git, "-c", "core.quotePath=false", "diff", "--name-only", "-z", base, head], capture_output=True)
+    if diff.returncode != 0: return die("git diff --name-only failed")
+    changed = [x.decode("utf-8", "surrogateescape") for x in diff.stdout.split(b"\0") if x]
+    fe_hits = [f for f in changed if any(fe_match(p, f) for p in fe_paths) and not any(fe_match(p, f) for p in fe_not)]
+    if fe_hits: return die(f"front-end change gets no Gemini second pass: {', '.join(fe_hits[:5])}")
+    try: tmpl, goal = TEMPLATE.read_text(encoding="utf-8"), Path(args.goal_file).read_text(encoding="utf-8")
+    except OSError as exc: return die(str(exc))
+    if not all(k in tmpl for k in ("{{base}}", "{{head}}", "{{goal}}")): return die(f"template missing placeholder: {TEMPLATE}")
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(prompt_path).write_text(render(tmpl, {"{{base}}": base, "{{head}}": head, "{{goal}}": goal}), encoding="utf-8")
+    tmp = tempfile.mkdtemp(prefix="second-pass-")
+    try:
+        req = {"role": "reviewer", "runtime": "agy", "model": f"gemini-helium-{args.effort}", "effort": args.effort, "host": "pc", "account": "/root/.agy-accounts/a", "cwd": wt, "prompt": prompt_path, "out": out_path, "timeout_seconds": 1500, "place_wait_seconds": 3600, "limits": {"scratch": os.path.join(os.path.realpath(tmp), "scratch")}}
+        try: proc = run(["ap", "run"], input=json.dumps(req))
+        except OSError as exc: return die(f"cannot start ap run: {exc}")
+    finally: shutil.rmtree(tmp, ignore_errors=True)
+    try: rec = json.loads(proc.stdout) if proc.stdout.strip() else None
+    except ValueError: rec = None
+    if isinstance(rec, dict) and rec.get("state") == "ok" and proc.returncode == 0:
+        sys.stdout.write(Path(out_path).read_text(encoding="utf-8")); return 0
+    if isinstance(rec, dict):
+        cause = rec.get("cause") or rec.get("unmet") or rec.get("host_reason") or ""
+        c_txt = f"{cause.get('code')} ({cause.get('at')})" if isinstance(cause, dict) else str(cause)
+        return die(f"{rec.get('state', 'unknown')}: {c_txt}" if c_txt else str(rec.get("state", "unknown")))
+    return die((proc.stderr.strip().splitlines() or [f"ap run exit {proc.returncode}"])[0])
+
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
