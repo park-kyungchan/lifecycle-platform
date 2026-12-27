@@ -611,5 +611,190 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
         self.assertIn("Persistent=true", lines)
 
 
+class _MultiQueryPgServer(FakePgUnixServer):
+    """Per-query response FakePgUnixServer so domain and latency queries return distinct results."""
+
+    def __init__(self, sock_dir: Path, port: int, handler):
+        super().__init__(sock_dir, port)
+        self._handler = handler
+
+    def _handle(self, conn: socket.socket):
+        (length,) = struct.unpack("!i", _recv_exact(conn, 4))
+        _recv_exact(conn, length - 4)
+        conn.sendall(_pg_msg(b"R", struct.pack("!i", 0)))
+        conn.sendall(_pg_msg(b"Z", b"I"))
+        while True:
+            tag = _recv_exact(conn, 1)
+            (qlen,) = struct.unpack("!i", _recv_exact(conn, 4))
+            body = _recv_exact(conn, qlen - 4)
+            if tag == b"X":
+                return
+            if tag == b"Q":
+                sql = body.rstrip(b"\0").decode("utf-8", "replace")
+                self.queries.append(sql)
+                rows, err_code = self._handler(sql)
+                if err_code is not None:
+                    err = b"SERROR\0C" + err_code.encode("ascii") + b"\0Msecret\0\0"
+                    conn.sendall(_pg_msg(b"E", err))
+                else:
+                    for row in rows:
+                        payload = struct.pack("!h", len(row))
+                        for col in row:
+                            if col is None:
+                                payload += struct.pack("!i", -1)
+                            else:
+                                raw = str(col).encode("utf-8")
+                                payload += struct.pack("!i", len(raw)) + raw
+                        conn.sendall(_pg_msg(b"D", payload))
+                conn.sendall(_pg_msg(b"Z", b"I"))
+
+
+class LatencyFromPgTests(unittest.TestCase):
+    def setUp(self):
+        self.base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    def _make_pg_fixture(self, root: Path):
+        store_dir = root / "ont"
+        store_dir.mkdir()
+        sock_dir = root / "pgsock"
+        sock_dir.mkdir()
+        releases_dir = root / "releases"
+        releases_dir.mkdir()
+        fake_ont = make_fake_ont(root / "ont-bin", describe_bytes=120_000)
+        (store_dir / "backend.json").write_text(
+            json.dumps(
+                {
+                    "backend": "postgresql",
+                    "socket_dir": str(sock_dir),
+                    "port": 5432,
+                    "database": "corpus",
+                    "user": "ont_engine",
+                    "domains": [{"name": "work", "pg_schema": "work"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return store_dir, sock_dir, releases_dir, fake_ont
+
+    def test_service_unit_and_program_agree_on_latency_from_pg(self):
+        import shlex
+        unit_text = (REPO_ROOT / "deploy" / "ap-storage-check.service").read_text(encoding="utf-8")
+        exec_line = next(ln.split("=", 1)[1].strip() for ln in unit_text.splitlines() if ln.startswith("ExecStart="))
+        argv = shlex.split(exec_line)
+        self.assertIn("--latency-from-pg", argv, f"service unit missing --latency-from-pg: {exec_line}")
+        idx = argv.index("--latency-from-pg")
+        self.assertEqual(argv[idx + 1], "work")
+        help_proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(CHECK_BIN), "--help"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("--latency-from-pg", help_proc.stdout)
+
+    def test_latency_from_pg_computes_p95_and_counts_refused_and_timed_out(self):
+        domain_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
+        latency_rows = (
+            [["answered", "", 100]] * 18
+            + [["answered", "", 550], ["answered", "", 620]]
+            + [["refused", "invalid_parameter", 5], ["refused", "invalid_parameter", 7]]
+            + [["refused", "query_timeout", 5000]]
+        )
+
+        def handle(sql: str):
+            if "fn_calls" in sql:
+                return latency_rows, None
+            return [domain_row], None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir, sock_dir, releases_dir, fake_ont = self._make_pg_fixture(Path(tmp))
+            with _MultiQueryPgServer(sock_dir, 5432, handle) as srv:
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                        "--latency-from-pg", "work",
+                        "--latency-max-rows", "5000",
+                        "--latency-window-hours", "24",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            lat_queries = [q for q in srv.queries if "fn_calls" in q]
+            self.assertEqual(len(lat_queries), 1)
+            self.assertIn("READ ONLY", lat_queries[0])
+            self.assertIn("LIMIT 5000", lat_queries[0])
+            self.assertIn("statement_timeout", lat_queries[0])
+            lat = data["latency_p95"]
+            self.assertEqual(lat["status"], "breach")
+            self.assertEqual(lat["p95_ms"], 550.0)
+            self.assertEqual(lat["samples"], 20)
+            self.assertEqual(lat["excluded_refused"], 3)
+            self.assertEqual(lat["excluded_timed_out"], 1)
+            self.assertIn("answered", lat["coverage"])
+            self.assertEqual(data["unknown_metrics"], [])
+            self.assertEqual([t["metric"] for t in data["stage3_triggers"]], ["latency_p95_ms"])
+
+    def test_latency_from_pg_under_20_answered_stays_telemetry_missing(self):
+        domain_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
+        latency_rows = [["answered", "", 40]] * 19 + [["refused", "invalid_parameter", 3]] * 5
+
+        def handle(sql: str):
+            return (latency_rows, None) if "fn_calls" in sql else ([domain_row], None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir, sock_dir, releases_dir, fake_ont = self._make_pg_fixture(Path(tmp))
+            with _MultiQueryPgServer(sock_dir, 5432, handle):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                        "--latency-from-pg", "work",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            lat = data["latency_p95"]
+            self.assertEqual(lat["status"], "unknown")
+            self.assertEqual(lat["reason"], "telemetry_missing")
+            self.assertEqual(lat["samples"], 19)
+            self.assertEqual(lat["excluded_refused"], 5)
+            self.assertEqual(data["unknown_metrics"][0]["metric"], "latency_p95")
+
+    def test_latency_from_pg_query_failure_sets_measurement_failed_never_ok(self):
+        domain_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
+
+        def handle(sql: str):
+            if "fn_calls" in sql:
+                return [], "57014"
+            return [domain_row], None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir, sock_dir, releases_dir, fake_ont = self._make_pg_fixture(Path(tmp))
+            with _MultiQueryPgServer(sock_dir, 5432, handle):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                        "--latency-from-pg", "work",
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["status"], "warn")
+            self.assertNotEqual(data["latency_p95"]["status"], "ok")
+            self.assertEqual(data["latency_p95"]["reason"], "measurement_failed")
+            self.assertTrue(any(m["metric"] == "latency_p95" for m in data["measurement_failed"]))
+            self.assertTrue(any(u["metric"] == "latency_p95" for u in data["unknown_metrics"]))
+
+
 if __name__ == "__main__":
     unittest.main()

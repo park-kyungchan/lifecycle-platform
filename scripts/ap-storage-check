@@ -18,7 +18,12 @@ is retired by default and kept only as an explicit `--max-db-mib` override):
     answer itself (`describe_answer_bytes`), not the unpaged `whole_bytes` total.
   - latency_p95_ms >= 500.0 ms when at least 20 samples are provided; fewer than 20 samples
     marks `latency_p95` as `telemetry_missing` (`unknown`) in `unknown_metrics` without
-    suppressing `root_free_gib_critical` or other triggers.
+    suppressing `root_free_gib_critical` or other triggers. With `--latency-from-pg <schema>`,
+    reads `elapsed_ms` from `<schema>.fn_calls` over the marker's PG Unix socket (read-only,
+    bounded by `--latency-window-hours` and `--latency-max-rows`, `statement_timeout`):
+    covers answered SQL functions only (`kind='sql', outcome='answered'`); refused and
+    timed-out calls are excluded and counted beside it. A failed query records
+    `measurement_failed` and `unknown_metrics` and is never reported as `ok`.
   - db_mib >= `--max-db-mib` (optional override only; disabled by default).
 
 Outputs structured JSON with `status: "ok" | "warn"`, `backend`, `stage3_triggers: [...]`,
@@ -74,6 +79,12 @@ DEFAULT_MAX_DB_MIB: float | None = None
 DEFAULT_MAX_VECTOR_CHUNKS = 150_000
 DEFAULT_MAX_LATENCY_P95_MS = 500.0
 DEFAULT_MIN_LATENCY_SAMPLES = 20
+DEFAULT_LATENCY_WINDOW_HOURS = 24
+DEFAULT_LATENCY_MAX_ROWS = 10_000
+LATENCY_PG_COVERAGE = (
+    "answered SQL functions in fn_calls (kind='sql', outcome='answered'); "
+    "refused and timed-out calls excluded and counted beside it"
+)
 DEFAULT_MAX_GROWTH_MIB_PER_DAY = 512.0
 MCP_ANSWER_LIMIT_BYTES = 262_144
 DEFAULT_MAX_DESCRIBE_BYTES = 235_930  # 90% of 262,144
@@ -612,6 +623,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Optional JSON file containing latency_ms samples (array of numbers or {\"samples_ms\": [...]})",
     )
     p.add_argument(
+        "--latency-from-pg",
+        default=None,
+        help="Read-only PostgreSQL schema whose fn_calls.elapsed_ms provides latency_p95 samples (answered SQL only)",
+    )
+    p.add_argument(
+        "--latency-window-hours",
+        type=int,
+        default=DEFAULT_LATENCY_WINDOW_HOURS,
+        help=f"Lookback window in hours for --latency-from-pg (default: {DEFAULT_LATENCY_WINDOW_HOURS})",
+    )
+    p.add_argument(
+        "--latency-max-rows",
+        type=int,
+        default=DEFAULT_LATENCY_MAX_ROWS,
+        help=f"Maximum rows read from fn_calls for --latency-from-pg (default: {DEFAULT_LATENCY_MAX_ROWS})",
+    )
+    p.add_argument(
         "--max-growth-mib-per-day",
         type=float,
         default=DEFAULT_MAX_GROWTH_MIB_PER_DAY,
@@ -825,6 +853,183 @@ def inspect_archive_hook(
             "archives": corrupt_archives,
         })
     return summary, mf, tr
+
+
+def _score_latency_samples(
+    samples: list[float],
+    min_samples: int,
+    threshold_ms: float,
+    extra: dict | None = None,
+) -> tuple[dict, list[dict], list[dict]]:
+    n = len(samples)
+    if n < min_samples:
+        unknown_entry = {
+            "metric": "latency_p95",
+            "target": "query",
+            "status": "unknown",
+            "reason": "telemetry_missing",
+            "samples": n,
+            "min_samples": min_samples,
+        }
+        summary = {
+            "p95_ms": None,
+            "samples": n,
+            "status": "unknown",
+            "reason": "telemetry_missing",
+            "threshold_ms": threshold_ms,
+            "min_samples": min_samples,
+        }
+        if extra:
+            summary.update(extra)
+        return summary, [unknown_entry], []
+    ordered = sorted(samples)
+    idx = max(0, math.ceil(0.95 * n) - 1)
+    p95_ms = round(ordered[idx], 2)
+    breach = p95_ms >= threshold_ms
+    tr = (
+        [
+            {
+                "metric": "latency_p95_ms",
+                "target": "query",
+                "value": p95_ms,
+                "threshold": threshold_ms,
+            }
+        ]
+        if breach
+        else []
+    )
+    summary = {
+        "p95_ms": p95_ms,
+        "samples": n,
+        "status": "breach" if breach else "ok",
+        "reason": None,
+        "threshold_ms": threshold_ms,
+        "min_samples": min_samples,
+    }
+    if extra:
+        summary.update(extra)
+    return summary, [], tr
+
+
+def evaluate_latency_from_pg(
+    marker: dict | None,
+    pg_schema: str,
+    now_dt: dt.datetime,
+    min_samples: int,
+    threshold_ms: float,
+    window_hours: int = DEFAULT_LATENCY_WINDOW_HOURS,
+    max_rows: int = DEFAULT_LATENCY_MAX_ROWS,
+    timeout: float = PG_TIMEOUT_SECONDS,
+) -> tuple[dict, list[dict], list[dict], list[dict]]:
+    """Read bounded answered-SQL elapsed_ms samples from `<pg_schema>.fn_calls` (read-only).
+
+    Refused and timed-out calls are excluded from `p95_ms` and counted beside it.
+    Any query or validation error returns `measurement_failed` and `unknown_metrics` (never `ok`).
+    """
+    base_extra = {
+        "source": f"pg:{pg_schema}.fn_calls",
+        "coverage": LATENCY_PG_COVERAGE,
+        "window_hours": window_hours,
+        "row_limit": max_rows,
+        "excluded_refused": 0,
+        "excluded_timed_out": 0,
+    }
+
+    def _fail(cause: str) -> tuple[dict, list[dict], list[dict], list[dict]]:
+        summary = {
+            "p95_ms": None,
+            "samples": 0,
+            "status": "unknown",
+            "reason": "measurement_failed",
+            "threshold_ms": threshold_ms,
+            "min_samples": min_samples,
+            **base_extra,
+        }
+        unknown = [
+            {
+                "metric": "latency_p95",
+                "target": "query",
+                "status": "unknown",
+                "reason": "measurement_failed",
+                "samples": 0,
+                "min_samples": min_samples,
+            }
+        ]
+        mf = [{"metric": "latency_p95", "target": f"pg:{pg_schema}", "cause": cause}]
+        return summary, unknown, [], mf
+
+    if not SCHEMA_NAME_RE.fullmatch(pg_schema):
+        return _fail("invalid_schema")
+    if window_hours < 1 or max_rows < 1:
+        return _fail("invalid_bounds")
+    if not marker or marker.get("backend") != "postgresql":
+        return _fail("not_postgresql")
+    if pg_schema not in marker.get("domains", {}).values():
+        return _fail("schema_not_in_marker")
+
+    cutoff_epoch = int(now_dt.timestamp()) - (window_hours * 3600)
+    stmt_timeout_ms = max(1, int(timeout * 1000))
+    sql = (
+        "BEGIN TRANSACTION READ ONLY; "
+        f"SET LOCAL statement_timeout = {stmt_timeout_ms}; "
+        "SELECT outcome, COALESCE(code, ''), elapsed_ms "
+        f'FROM "{pg_schema}"."fn_calls" '
+        f"WHERE kind = 'sql' AND called_at >= {cutoff_epoch} "
+        f"ORDER BY seq DESC LIMIT {max_rows}; "
+        "COMMIT;"
+    )
+    try:
+        rows = pg_query_unix(
+            marker["socket_dir"],
+            marker["port"],
+            marker["user"],
+            marker["database"],
+            sql,
+            timeout=timeout,
+        )
+    except PgQueryError as exc:
+        return _fail(exc.cause)
+
+    answered_ms: list[float] = []
+    excluded_refused = 0
+    excluded_timed_out = 0
+    for row in rows:
+        if len(row) != 3:
+            return _fail("unexpected_row_shape")
+        outcome, code, raw_ms = row[0] or "", row[1] or "", row[2]
+        code_low = code.lower()
+        outcome_low = outcome.lower()
+        is_timeout = (
+            "timeout" in code_low
+            or "timed_out" in code_low
+            or "timeout" in outcome_low
+            or "timed_out" in outcome_low
+        )
+        if is_timeout:
+            excluded_timed_out += 1
+            if outcome == "refused":
+                excluded_refused += 1
+            continue
+        if outcome == "refused":
+            excluded_refused += 1
+            continue
+        if outcome != "answered":
+            continue
+        try:
+            ms = float(raw_ms) if raw_ms is not None else -1.0
+        except (ValueError, TypeError):
+            return _fail("invalid_elapsed_ms")
+        if not math.isfinite(ms) or ms < 0:
+            return _fail("invalid_elapsed_ms")
+        answered_ms.append(ms)
+
+    extra = {
+        **base_extra,
+        "excluded_refused": excluded_refused,
+        "excluded_timed_out": excluded_timed_out,
+    }
+    summary, unknown, tr = _score_latency_samples(answered_ms, min_samples, threshold_ms, extra=extra)
+    return summary, unknown, tr, []
 
 
 def evaluate_latency_p95(
@@ -1157,11 +1362,27 @@ def main(argv: list[str]) -> int:
     )
     triggers.extend(growth_tr)
 
-    latency_p95, latency_unknown, latency_tr = evaluate_latency_p95(
-        args.latency_samples_file,
-        args.min_latency_samples,
-        args.max_latency_p95_ms,
-    )
+    if args.latency_from_pg is not None and args.latency_samples_file:
+        print("ap-storage-check: pass at most one of --latency-from-pg and --latency-samples-file", file=sys.stderr)
+        return 2
+    if args.latency_from_pg is not None:
+        latency_p95, latency_unknown, latency_tr, latency_mf = evaluate_latency_from_pg(
+            marker,
+            args.latency_from_pg,
+            now_dt,
+            args.min_latency_samples,
+            args.max_latency_p95_ms,
+            window_hours=args.latency_window_hours,
+            max_rows=args.latency_max_rows,
+            timeout=args.pg_timeout,
+        )
+        measurement_failed.extend(latency_mf)
+    else:
+        latency_p95, latency_unknown, latency_tr = evaluate_latency_p95(
+            args.latency_samples_file,
+            args.min_latency_samples,
+            args.max_latency_p95_ms,
+        )
     unknown_metrics.extend(latency_unknown)
     triggers.extend(latency_tr)
 
