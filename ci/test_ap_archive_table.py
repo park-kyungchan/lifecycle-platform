@@ -410,7 +410,7 @@ def _setup_case(e, ap, reason, cls, moment):
         priv = os.path.dirname(unit_dir) if cls == "session-records" else unit_dir
         ctx["priv"] = priv
 
-    rid = e.upload_and_verify(cls)
+    rid = e.make_restorable(cls)
 
     if moment == "m4":
         os.unlink(files[0])

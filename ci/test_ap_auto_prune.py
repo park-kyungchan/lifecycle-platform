@@ -318,18 +318,13 @@ class ApAutoPruneTest(unittest.TestCase):
             os.close(fd)
 
     # spec: specs/ap/archive.md#R52
-    def test_stop_file_and_enough_room(self):
+    def test_stop_file(self):
         (self.state / "STOP").write_text("", encoding="utf-8")
         out = self.run_runner(free_bytes=5_000_000_000)
         self.assertEqual((out["status"], out["reason"]), ("ok", "stopped"))
         self.assertEqual(self.archive_calls(), [])
         self.assertEqual(self.passes()[-1]["parameters"]["outcome"], "ok")
         self.assertEqual(stat.S_IMODE((self.state / "auto-prune-last.json").stat().st_mode), 0o600)
-
-        (self.state / "STOP").unlink()
-        out2 = self.run_runner(free_bytes=30_000_000_000)
-        self.assertEqual((out2["status"], out2["reason"]), ("ok", "enough_room"))
-        self.assertEqual(self.archive_calls(), [])
 
     # spec: specs/ap/archive.md#R53
     def test_no_policy_still_uploads_and_proves_without_pruning(self):
@@ -452,31 +447,6 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual(out2["reason"], "stopped")
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["e3"])
 
-    # spec: specs/ap/archive.md#R56
-    def test_first_enforced_pass_sets_no_backoff(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
-        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
-        self.assertIsNone(out["backoff_until"])
-
-    # spec: specs/ap/archive.md#R56
-    def test_backoff_after_low_yield_enforced_pass(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 0}) + "\n")
-        self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
-        out1 = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
-        self.assertIsNotNone(out1["backoff_until"])
-        b_until = out1["backoff_until"]
-
-        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
-        out2 = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T10:00:00Z")
-        self.assertEqual(out2["reason"], "backed_off")
-        self.assertEqual(out2["backoff_until"], b_until)
-        self.assertEqual(self.archive_calls(), [])
-
-        out3 = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-27T08:01:00Z")
-        self.assertNotEqual(out3["reason"], "backed_off")
-
     # spec: specs/ap/archive.md#R53
     def test_real_ont_shapes_and_no_legacy_head_guesses(self):
         legacy = {
@@ -524,7 +494,7 @@ class ApAutoPruneTest(unittest.TestCase):
                 out = self.run_runner()
                 self.assertEqual((out["status"], out["reason"]), ("ok", want_reason))
                 self.assertIsNone(out["classes"]["evals-gt7d"]["error"])
-                self.assertIsNone(out["backoff_until"])
+                self.assertNotIn("backoff_until", out)
                 members = self.passes()[-1]["parameters"]["members"]
                 self.assertFalse(any(m["member"].startswith("class:") for m in members))
 
@@ -557,7 +527,7 @@ class ApAutoPruneTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R54
     def test_sigterm_forwards_to_child_process_group(self):
-        self.set_archive_cfg({"sleep_plan": {"evals-gt7d": 10}})
+        self.set_archive_cfg({"sleep_plan": {"agy-sessions": 10}})
         env = dict(os.environ, AP_ARCHIVE_STATE=str(self.state), AP_BACKUP_CONFIG=str(self.cfg_path))
         proc = subprocess.Popen(
             [
@@ -704,15 +674,6 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual(dump_calls, [])
 
     # spec: specs/ap/archive.md#R52
-    def test_pg_dumps_enough_room_still_proves(self):
-        rid = "pg-dumps-old-older-2d-20261224T000000Z-33333333"
-        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
-        out = self.run_runner(free_bytes=30_000_000_000)
-        self.assertEqual((out["status"], out["reason"]), ("ok", "enough_room"))
-        self.assertEqual(self.archive_calls(), [["prove", rid]])
-        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
-
-    # spec: specs/ap/archive.md#R52
     def test_pg_dumps_stop_prevents_prove(self):
         rid = "pg-dumps-old-older-2d-20261224T000000Z-44444444"
         self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
@@ -790,31 +751,6 @@ class ApAutoPruneTest(unittest.TestCase):
         proc.communicate(timeout=5)
         self.assertTrue((self.state / "got_term").exists())
 
-    # spec: specs/ap/archive.md#R52
-    def test_pg_dumps_only_proved_does_not_trigger_backoff(self):
-        rid = "pg-dumps-old-older-2d-20261224T000000Z-99999999"
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 0}) + "\n")
-        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
-        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
-        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
-        self.assertEqual(out["freed_bytes"], 0)
-        self.assertIsNone(out["backoff_until"])
-
-    # spec: specs/ap/archive.md#R54
-    def test_pg_dumps_proved_while_backed_off(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 0}) + "\n")
-        self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
-        until = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")["backoff_until"]
-        self.assertIsNotNone(until)
-        rid = "pg-dumps-old-older-2d-20261224T000000Z-dddddddd"
-        self.seed_log([make_rec(rid, "pg-dumps-old", state="verified")])
-        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
-        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T10:00:00Z")
-        self.assertEqual((out["reason"], out["backoff_until"]), ("backed_off", until))
-        self.assertEqual(self.archive_calls(), [["prove", rid]])
-
     # spec: specs/ap/archive.md#R54
     def test_pg_dumps_missing_local_dump_dir_still_proves(self):
         rid = "pg-dumps-old-older-2d-20261224T000000Z-cccccccc"
@@ -824,81 +760,10 @@ class ApAutoPruneTest(unittest.TestCase):
             out = self.run_runner(free_bytes=30_000_000_000)
         self.assertEqual(out["status"], "ok")
         self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
-        self.assertEqual(self.archive_calls(), [["prove", rid]])
+        self.assertIn(["prove", rid], self.archive_calls())
 
     # spec: specs/ap/archive.md#R52
-    def test_free_goal_30gb_boundary(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        self.seed_log([make_rec("f1", "evals-gt7d", state="restorable", size=100_000_000)])
-        out_work = self.run_runner(free_bytes=29_900_000_000)
-        self.assertEqual(out_work["classes"]["evals-gt7d"]["pruned"], 1)
-
-        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
-        (self.state / "auto-prune-last.json").unlink(missing_ok=True)
-        self.seed_log([make_rec("f2", "evals-gt7d", state="restorable", size=100_000_000)])
-        out_stop = self.run_runner(free_bytes=30_000_000_000)
-        self.assertEqual((out_stop["status"], out_stop["reason"]), ("ok", "enough_room"))
-        self.assertEqual(self.archive_calls(), [])
-
-    # spec: specs/ap/archive.md#R52
-    def test_moved_limit_cards_sum_boundaries(self):
-        # Sum 0 -> works
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "c0", "policy": "pol-v3-1", "bytes": 0}) + "\n")
-        self.seed_log([make_rec("m0", "evals-gt7d", state="restorable", size=200_000_000)])
-        out0 = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual(out0["classes"]["evals-gt7d"]["pruned"], 1)
-
-        # Sum 17.9 GB -> works with small archive only
-        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
-        (self.state / "auto-prune-last.json").unlink(missing_ok=True)
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "c1", "policy": "pol-v3-1", "bytes": 17_900_000_000}) + "\n")
-        self.seed_log([
-            make_rec("m-big", "evals-gt7d", state="restorable", size=200_000_000),
-            make_rec("m-small", "evals-gt7d", state="restorable", size=100_000_000),
-        ])
-        out1 = self.run_runner(free_bytes=10_000_000_000)
-        pruned1 = [c[1] for c in self.archive_calls() if c[0] == "prune"]
-        self.assertEqual(pruned1, ["m-small"])
-        self.assertEqual(out1["classes"]["evals-gt7d"]["pruned"], 1)
-
-        # Sum 18 GB -> moved_limit, no plan/upload/prune
-        (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
-        (self.state / "auto-prune-last.json").unlink(missing_ok=True)
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "c2", "policy": "pol-v3-1", "bytes": 18_000_000_000}) + "\n")
-        self.seed_log([make_rec("m-any", "evals-gt7d", state="restorable", size=1)])
-        out2 = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual((out2["status"], out2["reason"]), ("ok", "moved_limit"))
-        self.assertEqual(self.archive_calls(), [])
-
-    # spec: specs/ap/archive.md#R55
-    def test_moved_limit_skips_oversized_and_prunes_smaller_same_pass(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 17_500_000_000}) + "\n")
-        self.seed_log([
-            make_rec("a-big", "evals-gt7d", state="restorable", size=1_000_000_000),
-            make_rec("b-small", "evals-gt7d", state="restorable", size=400_000_000),
-        ])
-        out = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual(out["status"], "ok")
-        pruned = [c[1] for c in self.archive_calls() if c[0] == "prune"]
-        self.assertEqual(pruned, ["b-small"])
-        self.assertEqual(out["classes"]["evals-gt7d"]["pruned"], 1)
-
-    # spec: specs/ap/archive.md#R55
-    def test_moved_limit_counts_other_policy_and_no_policy_cards(self):
-        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(
-            json.dumps({"id": "x1", "policy": "other-policy", "bytes": 10_000_000_000}) + "\n"
-            + json.dumps({"id": "x2", "bytes": 8_000_000_000}) + "\n"
-        )
-        self.seed_log([make_rec("o1", "evals-gt7d", state="restorable", size=100)])
-        out = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual((out["status"], out["reason"]), ("ok", "moved_limit"))
-        self.assertEqual(self.archive_calls(), [])
-
-    # spec: specs/ap/archive.md#R52
-    def test_moved_limit_damaged_or_invalid_or_link_cards(self):
+    def test_cards_unreadable_damaged_or_invalid_or_link(self):
         cases = (
             ("damaged_json", "{not json\n"),
             ("missing_bytes", json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n"),
@@ -925,52 +790,17 @@ class ApAutoPruneTest(unittest.TestCase):
                 else:
                     cards_p.write_text(content, encoding="utf-8")
                 out = self.run_runner(free_bytes=10_000_000_000)
-                self.assertEqual((out["status"], out["reason"]), ("ok", "moved_limit"))
+                self.assertEqual((out["status"], out["reason"]), ("degraded", "cards_unreadable"))
                 self.assertEqual(self.archive_calls(), [])
 
     # spec: specs/ap/archive.md#R52
-    def test_moved_limit_missing_cards_works(self):
+    def test_missing_cards_works(self):
         self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
         (self.state / "cards.jsonl").unlink(missing_ok=True)
         self.seed_log([make_rec("ms1", "evals-gt7d", state="restorable", size=100_000_000)])
         out = self.run_runner(free_bytes=10_000_000_000)
         self.assertEqual(out["status"], "ok")
         self.assertEqual(out["classes"]["evals-gt7d"]["pruned"], 1)
-
-    # spec: specs/ap/archive.md#R52
-    def test_moved_limit_proves_dump_no_backoff_ok(self):
-        rid = "pg-dumps-old-older-2d-20261224T000000Z-eeeeeeee"
-        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "full", "policy": "pol-v3-1", "bytes": 18_000_000_000}) + "\n")
-        self.seed_log([
-            make_rec("ev1", "evals-gt7d", state="restorable", size=100),
-            make_rec(rid, "pg-dumps-old", state="uploaded"),
-        ])
-        out = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual((out["status"], out["reason"]), ("ok", "moved_limit"))
-        self.assertIsNone(out["backoff_until"])
-        self.assertEqual(self.archive_calls(), [["upload", "--verify", rid], ["prove", rid]])
-        self.assertEqual(out["classes"]["pg-dumps-old"]["verified"], 1)
-        self.assertEqual(out["classes"]["pg-dumps-old"]["proved"], 1)
-
-    # spec: specs/ap/archive.md#R55
-    def test_moved_limit_dry_run_skips_oversized_eligible_count(self):
-        self.set_ont_cfg({"policies": [make_policy(mode="dry_run")]})
-        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 17_500_000_000}) + "\n")
-        self.seed_log([
-            make_rec("dr-big", "evals-gt7d", state="restorable", size=1_000_000_000),
-            make_rec("dr-small", "evals-gt7d", state="restorable", size=400_000_000),
-        ])
-        out = self.run_runner(free_bytes=10_000_000_000)
-        self.assertEqual(out["status"], "ok")
-        self.assertFalse(any(c[0] == "prune" for c in self.archive_calls()))
-        self.assertEqual(out["classes"]["evals-gt7d"]["dry_run_eligible"], 1)
-        gate_targets = [
-            c["body"]["parameters"]["archive_word_target"]
-            for c in self.ont_calls()
-            if c["args"][:2] == ["fn", "sql_auto_prune_gate_ok"]
-        ]
-        self.assertEqual(gate_targets, ["ap-archive:evals-gt7d:dr-small"])
 
     # spec: specs/ap/archive.md#R55
     def test_cut_prune_freed_bytes_reach_sum_on_next_pass(self):
@@ -1017,6 +847,133 @@ class ApAutoPruneTest(unittest.TestCase):
         cards = self.cards()
         self.assertEqual(cards[0]["bytes"], 0)
         self.assertEqual(cards[1]["bytes"], 0)
+
+
+class OwnerRuleAndQuietWindowTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+        self.state.mkdir(mode=0o700)
+        self.cfg_path = Path(self.tmp.name) / "backup.json"
+        self.cfg_path.write_text(json.dumps({"remote": "gdrive-lifecycle:test"}), encoding="utf-8")
+        self.fake_arch = Path(self.tmp.name) / "fake-archive"
+        self.fake_arch.write_text(FAKE_ARCHIVE, encoding="utf-8")
+        self.fake_arch.chmod(0o755)
+        self.fake_ont = Path(self.tmp.name) / "fake-ont"
+        self.fake_ont.write_text(FAKE_ONT, encoding="utf-8")
+        self.fake_ont.chmod(0o755)
+        self.set_archive_cfg({})
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_archive_cfg(self, obj):
+        (self.state / "fake_archive.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def set_ont_cfg(self, obj):
+        (self.state / "fake_ont.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def seed_log(self, recs):
+        (self.state / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+    def archive_calls(self):
+        p = self.state / "archive_calls.jsonl"
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()] if p.exists() else []
+
+    def ont_calls(self):
+        p = self.state / "ont_calls.jsonl"
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()] if p.exists() else []
+
+    def run_runner(self, free_bytes=40_000_000_000, now_iso="2026-12-29T08:00:00Z"):
+        env = dict(os.environ)
+        env["AP_ARCHIVE_STATE"] = str(self.state)
+        env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["AP_ARCHIVE_NOW"] = now_iso
+        env["AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS"] = "0"
+        res = subprocess.run(
+            [
+                sys.executable, "-I", "-B", str(RUNNER),
+                "--state", str(self.state),
+                "--config", str(self.cfg_path),
+                "--ap-archive", str(self.fake_arch),
+                "--ont", str(self.fake_ont),
+                "--free-bytes", str(free_bytes),
+                "--load-wait", "0",
+                "--load-poll", "0.05",
+            ],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_classes_exclude_task_dirs_and_corpus_releases(self):
+        self.seed_log([
+            make_rec("td1", "task-dirs", state="restorable", size=100),
+            make_rec("cp1", "corpus-releases-old", state="restorable", size=100),
+        ])
+        out = self.run_runner(free_bytes=10_000_000_000)
+        self.assertEqual(
+            list(out["classes"].keys()),
+            ["agy-sessions", "session-records", "units-closed-gt7d", "evals-gt7d", "deliver-reviews-gt7d"],
+        )
+        called_classes = [c[1] for c in self.archive_calls() if c[0] in ("plan", "upload", "prune")]
+        self.assertNotIn("task-dirs", called_classes)
+        self.assertNotIn("corpus-releases-old", called_classes)
+
+    def test_40gb_free_still_prunes_old_records(self):
+        self.seed_log([make_rec("ev1", "evals-gt7d", state="restorable", size=100_000_000)])
+        out = self.run_runner(free_bytes=40_000_000_000)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["classes"]["evals-gt7d"]["pruned"], 1)
+        self.assertNotIn("backoff_until", out)
+
+    def test_over_18gb_cards_still_prunes(self):
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1", "bytes": 20_000_000_000}) + "\n")
+        self.seed_log([make_rec("ev2", "evals-gt7d", state="restorable", size=100_000_000)])
+        out = self.run_runner(free_bytes=40_000_000_000)
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["classes"]["evals-gt7d"]["pruned"], 1)
+
+    def test_damaged_or_linked_cards_degraded_and_stops_all(self):
+        for name, content in (("damaged", "{bad\n"), ("symlink", None)):
+            with self.subTest(case=name):
+                cards_p = self.state / "cards.jsonl"
+                cards_p.unlink(missing_ok=True)
+                (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+                (self.state / "ont_calls.jsonl").unlink(missing_ok=True)
+                self.seed_log([make_rec("ev3", "evals-gt7d", state="restorable", size=100_000_000)])
+                if name == "symlink":
+                    target = Path(self.tmp.name) / "real-cards.jsonl"
+                    target.write_text(json.dumps({"id": "ok", "bytes": 0}) + "\n", encoding="utf-8")
+                    os.symlink(target, cards_p)
+                else:
+                    cards_p.write_text(content, encoding="utf-8")
+                out = self.run_runner(free_bytes=10_000_000_000)
+                self.assertEqual((out["status"], out["reason"]), ("degraded", "cards_unreadable"))
+                self.assertEqual(self.archive_calls(), [])
+
+    def test_monday_lesson_hours_edges(self):
+        self.seed_log([make_rec("ev4", "evals-gt7d", state="restorable", size=100_000_000)])
+        # Monday 2026-12-28
+        for ts, expect_quiet in (
+            ("2026-12-28T04:59:59Z", False),
+            ("2026-12-28T05:00:00Z", True),
+            ("2026-12-28T12:59:59Z", True),
+            ("2026-12-28T13:00:00Z", False),
+        ):
+            with self.subTest(ts=ts):
+                (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+                (self.state / "ont_calls.jsonl").unlink(missing_ok=True)
+                out = self.run_runner(free_bytes=10_000_000_000, now_iso=ts)
+                if expect_quiet:
+                    self.assertEqual((out["status"], out["reason"]), ("ok", "lesson_hours"))
+                    self.assertEqual(self.archive_calls(), [])
+                    searches = [c for c in self.ont_calls() if c["args"] == ["search"]]
+                    self.assertEqual(searches, [])
+                else:
+                    self.assertNotEqual(out["reason"], "lesson_hours")
+                    self.assertTrue(len(self.archive_calls()) > 0)
 
 
 if __name__ == "__main__":

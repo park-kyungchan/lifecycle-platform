@@ -65,12 +65,14 @@ class Wave19AArchiveTests(unittest.TestCase):
         roots = self.tmp / "roots"
         proj = roots / "projects" / "p1"
         proj.mkdir(parents=True)
+        neutral = self.tmp / "neutral-cwd"
+        neutral.mkdir()
         hl_s = proj / "hl-session.jsonl"
         hl_other = self.tmp / "hl-target.jsonl"
-        hl_s.write_text('{"id":"hl"}\n')
+        hl_s.write_text(json.dumps({"id": "hl", "cwd": str(neutral)}) + "\n")
         os.link(hl_s, hl_other)
         clean_s = proj / "clean-session.jsonl"
-        clean_s.write_text('{"id":"clean"}\n')
+        clean_s.write_text(json.dumps({"id": "clean", "cwd": str(neutral)}) + "\n")
         old_t = self._old_time(10)
         os.utime(hl_s, (old_t, old_t))
         os.utime(clean_s, (old_t, old_t))
@@ -85,11 +87,14 @@ class Wave19AArchiveTests(unittest.TestCase):
         cfg.write_text(json.dumps({"remote": "testremote:enc", "recipient": str(rcp)}))
 
         # Test plan excludes only hardlinked session
+        proc_dir = self.tmp / "proc"
+        proc_dir.mkdir(exist_ok=True)
         env = {
             "AP_ARCHIVE_ROOTS": str(roots),
             "AP_ARCHIVE_STATE": str(state_dir),
             "AP_BACKUP_CONFIG": str(cfg),
             "AP_ARCHIVE_RECORD": "0",
+            "AP_ARCHIVE_PROC": str(proc_dir),
         }
         with mock.patch.dict(os.environ, env, clear=False):
             now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)

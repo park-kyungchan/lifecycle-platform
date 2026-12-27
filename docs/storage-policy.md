@@ -5,17 +5,17 @@ This page is the written storage policy of the platform's host: for each kind of
 ## Disk: what stays, moves, goes
 
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
-2. Is it live (database, open file, worktree, session under 7 days, open unit, held path)? It stays.
-3. Everything else that is closed and over 7 days old may move to Drive.
+2. Is it live (database, open file, worktree, Claude session under 3 days, Gemini conversation under 1 day, open unit, held path)? It stays.
+3. Everything else that is closed and over 7 days old (3 days for Claude sessions, 1 day for Gemini conversations) may move to Drive.
 4. Move only through a class of `ap-archive`. No class: it stays; propose one.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
-6. `edu-*` and `phone-*` stay until the owner names them.
+6. `edu`, `phone`, `acad`, `academy`, `education`, `studio`, and `music` records stay until the owner names them.
 7. Archive a class only when it holds 512 MiB or more.
 8. States: `verified` = uploaded. `restorable` = downloaded, decrypted, every file hash equal. Only `restorable` permits deletion.
 9. Prove with `ap-archive prove <id>` (which runs `check-restore`) on this host. The key lives in `/dev/shm` for that run only. Never print it.
 10. Delete archived data only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
 11. A directory goes whole or not at all.
-12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it.
+12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it. For `agy-sessions`, `session-records`, `units-closed-gt7d`, `evals-gt7d`, and `deliver-reviews-gt7d`, the owner waived this rule in request `act-rq-86df82974d0ab8fc74858271835f5db0`.
 13. After each pass, copy the index and manifests, encrypted, to Drive.
 14. On any error keep the local file, report the code, do not repeat.
 15. Never delete on Drive.
@@ -71,8 +71,8 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 ## Retention
 
 - **VPS `/` free-space floor:** target `>= 23 GiB` free on `/`, hard floor `>= 10 GiB` free. `ap-disk-series.service` runs `scripts/ap-disk-archive-hook` to perform non-destructive ciphertext offload (`upload --verify`, `plan`, `upload`) to `gdrive-lifecycle:` whenever `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB` (never `prune`; skips any class with an `uploaded`, `verified`, or `restorable` record).
-- Session records: archived after 7 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
-- Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 7 days, then pruned on the owner's word.
+- Session records: archived after 3 days (`session-records`); Gemini conversations after 1 day (`agy-sessions`); closed units, evaluations, and deliver reviews after 7 days (`units-closed-gt7d`, `evals-gt7d`, `deliver-reviews-gt7d`). `scripts/ap-auto-prune` moves and prunes these five classes by age with no free-space goal, moved-byte limit, or back-off (`act-rq-86df82974d0ab8fc74858271835f5db0`, `act-rq-b88106ba3287045a22495c97cfb050c3`).
+- Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 3 days, then pruned on the owner's word (not run by `ap-auto-prune`).
 - Rebuildable build output (`target`, `node_modules`, `.venv`): nowhere; rebuilt by a build; whoever ended the work removes the worktree (`plan-rebuildable` and `prune-rebuildable` were retired, `specs/ap/archive.md` R41).
 - `[draft]` Store backups (`ont/v2/backup/`): target keeping newest 3 local hourly snapshots plus `work-install.sqlite` after Drive verification; remote keeps 24 hourly and 30 daily.
 - `[draft]` PostgreSQL dumps (`pg/dumps/`): target keeping newest 1–2 local dumps; older dumps move encrypted to `00-system/vps-pg-dumps-enc` before local removal (pending writer). Live `pg/data` stays on the VPS.

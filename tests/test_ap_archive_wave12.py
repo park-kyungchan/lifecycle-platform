@@ -229,10 +229,12 @@ class ApArchiveWave12Tests(unittest.TestCase):
             (fake_bin / "zstd").write_text("#!/bin/sh\nexec cat\n")
             os.chmod(fake_bin / "zstd", 0o755)
 
+        neutral_cwd = workdir / "neutral-cwd"
+        neutral_cwd.mkdir(parents=True)
         root = workdir / "claude" / "projects" / "p1"
         root.mkdir(parents=True)
         sf = root / "s1.jsonl"
-        sf.write_text('{"ok":1}\n')
+        sf.write_text(json.dumps({"cwd": str(neutral_cwd)}) + "\n")
         old_ts = 1_700_000_000
         os.utime(sf, (old_ts, old_ts))
 
@@ -241,6 +243,9 @@ class ApArchiveWave12Tests(unittest.TestCase):
         env["AP_ARCHIVE_STATE"] = str(state_dir)
         env["AP_ARCHIVE_ROOTS"] = str(workdir / "claude")
         env["AP_ARCHIVE_RECORD"] = "0"
+        proc_dir = workdir / "proc"
+        proc_dir.mkdir(exist_ok=True)
+        env["AP_ARCHIVE_PROC"] = str(proc_dir)
 
         fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         proc = None

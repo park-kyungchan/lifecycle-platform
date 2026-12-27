@@ -79,14 +79,14 @@ _CLEANUP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(sign
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
-    "session-records": {"days": 2, "dir": "vps-session-records-enc"},
+    "session-records": {"days": 3, "dir": "vps-session-records-enc"},
     "task-dirs": {"days": 3, "dir": "vps-task-dirs-enc"},
     "evals-gt7d": {"days": 7, "dir": "vps-evals-enc", "upload_only": True},
     "units-closed-gt7d": {"days": 7, "dir": "vps-units-enc", "upload_only": True},
     "corpus-releases-old": {"days": 1, "dir": "vps-corpus-enc", "upload_only": True},
     "archive-cold": {"days": 7, "dir": "vps-archive-cold-enc", "upload_only": True},
     "pg-dumps-old": {"days": 2, "dir": "vps-pg-dumps-enc", "upload_only": True},
-    "agy-sessions": {"days": 2, "dir": "vps-agy-sessions-enc", "upload_only": True},
+    "agy-sessions": {"days": 1, "dir": "vps-agy-sessions-enc", "upload_only": True},
     "ont-v2-frozen": {"days": 0, "dir": "vps-ont-v2-frozen-enc", "upload_only": True},
     "pg-hot-dumps-old": {"days": 1, "dir": "vps-pg-hot-dumps-enc", "upload_only": True},
     # Wave 19B (work@59): both start upload_only until dedicated allowlist/evidence-sha audits complete (SF-12).
@@ -138,7 +138,7 @@ _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 DEFAULT_PRIVATE = "/root/workspace/private"
-PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
+PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education", "studio", "music"})
 _WORD_RE = re.compile(r"[A-Za-z]+")
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
@@ -1833,70 +1833,89 @@ def _unit_closed_newest(files, closed, open_fds=None):
     return newest
 
 
-def _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=()):
-    """True when the policy judgement that `prune --policy` uses would let this candidate unit go now."""
-    urows = []
+_UNSET = object()
+
+
+def _unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=()):
+    """`(allowed, stamps)` when the policy judgement that `prune --policy` uses answers `go` for this unit now."""
+    urows, stamps = [], {}
     for path, _ in files:
         try:
             st = os.fstat(open_fds[path]) if (open_fds is not None and path in open_fds) else os.lstat(path)
         except OSError:
-            return False
+            return False, None
         if not stat.S_ISREG(st.st_mode):
-            return False
+            return False, None
+        rpath = rel(path)
         urows.append({
-            "path": rel(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "path": rpath, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
             "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": "",
         })
+        stamps[rpath] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     if not urows:
-        return False
+        return False, None
     urows.sort(key=lambda r: r["path"])
     rec_like = {"links_skipped": nlinks}
     if cls == "task-dirs":
         rec_like["work_root"] = work_root()
     try:
         units, bad_rows = _policy_units(cls, rec_like, urows)
-    except Stop:
-        return False
+    except (Stop, OSError):
+        return False, None
     if bad_rows or not units:
-        return False
+        return False, None
     if "snap" not in ctx:
         ctx["snap"] = proc_snapshot()
     snap = ctx["snap"]
     if snap is None:
-        return False
+        return False, None
+    if "open_inodes" not in ctx:
+        ctx["open_inodes"] = open_inodes()
+    oi = ctx["open_inodes"]
     task_guards = None
     if cls == "task-dirs":
         if "task_guards" not in ctx:
             cb = ctx.get("task_guards_cb")
             if cb is None:
-                return False
-            ctx["task_guards"] = cb()
+                return False, None
+            try:
+                ctx["task_guards"] = cb()
+            except (Stop, OSError):
+                return False, None
         task_guards = ctx["task_guards"]
     corpus_root = os.path.abspath(os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES)
     links_budget = nlinks
     for key, rs, db_rel, brain_dir, sid in units:
-        with _maybe_corpus_lock(cls, corpus_root) as corpus_keep:
-            verdict = _judge_policy_unit(
-                cls, key, rs, rec_like, links_budget, snap,
-                db_rel=db_rel, brain_dir=brain_dir, sid=sid,
-                task_guards=task_guards, corpus_keep=corpus_keep, held=held,
-            )
-            if verdict["decision"] != "go":
-                return False
-            links_budget -= len(verdict.get("extra_links") or ())
-    return True
+        try:
+            with _maybe_corpus_lock(cls, corpus_root) as corpus_keep:
+                verdict = _judge_policy_unit(
+                    cls, key, rs, rec_like, links_budget, snap,
+                    db_rel=db_rel, brain_dir=brain_dir, sid=sid,
+                    task_guards=task_guards, corpus_keep=corpus_keep, held=held,
+                    open_inodes_set=oi,
+                )
+        except (Stop, OSError):
+            return False, None
+        if verdict["decision"] != "go":
+            return False, None
+        links_budget -= len(verdict.get("extra_links") or ())
+    return True, stamps
 
 
-def _filter_delta_candidates(cls, selected, now, state, open_fds=None, task_guards_cb=None, held=()):
-    """Apply open verified/restorable delta exclusion (R43), held paths (R60), and closed-archive `kept_before` (R58).
-    Returns `(candidates, excluded_hl, excluded_covered, kept_before, kept_held, covered, corrupt_manifests)`."""
+def _filter_delta_candidates(cls, selected, now, state, max_bytes=None, max_files=None, open_fds=None,
+                             task_guards_cb=None, held=()):
+    """Apply delta exclusion (R43), held paths (R60), closed-archive cooldown (R58), and policy judgement for
+    `POLICY_PRUNE_CLASSES` oldest-first up to `(max_bytes, max_files)`.
+    Returns `(taken, left, excluded_hl, excluded_covered, kept_before, kept_held, kept_judged, covered,
+    corrupt_manifests, judged_stamps)`."""
     strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
     session_hl_exclude = cls in SESSION_LEVEL_HARDLINK_CLASSES
     use_delta = cls != "ont-v2-frozen"
+    use_judge = cls in POLICY_PRUNE_CLASSES
     covered, corrupt_open = load_covered_entries(state, cls) if use_delta else (set(), [])
     closed, corrupt_closed = load_closed_entries(state, cls) if use_delta else ({}, [])
     corrupt_manifests = sorted(set(corrupt_open) | set(corrupt_closed))
-    candidates, excluded_hl, excluded_covered, kept_before, kept_held = [], 0, 0, 0, 0
+    pre, excluded_hl, excluded_covered, kept_before, kept_held, kept_judged = [], 0, 0, 0, 0, 0
     ctx = {"task_guards_cb": task_guards_cb}
     for files, nlinks in selected:
         info = _unit_meta(files, covered=(covered if use_delta else None), open_fds=open_fds)
@@ -1912,18 +1931,37 @@ def _filter_delta_candidates(cls, selected, now, state, open_fds=None, task_guar
         if held and _candidate_held(cls, files, held):
             kept_held += 1
             continue
+        closed_ts = None
         if use_delta and closed:
             closed_ts = _unit_closed_newest(files, closed, open_fds=open_fds)
-            if closed_ts is not None:
-                if (now - closed_ts).total_seconds() <= CLOSED_RECHECK_SECONDS:
+            if closed_ts is not None and (now - closed_ts).total_seconds() <= CLOSED_RECHECK_SECONDS:
+                kept_before += 1
+                continue
+        pre.append(((newest, first_path), (files, nlinks), ub, uf, closed_ts))
+    pre.sort(key=lambda x: x[0])
+    taken, left, judged_stamps = [], [], {}
+    used_b = used_f = 0
+    full = False
+    for key_t, (files, nlinks), ub, uf, closed_ts in pre:
+        if not full and max_bytes is not None and max_files is not None:
+            if taken and (used_b + ub > max_bytes or used_f + uf > max_files):
+                full = True
+        if full:
+            left.append((key_t, (files, nlinks), ub, uf))
+            continue
+        if use_judge:
+            ok, stamps = _unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=held)
+            if not ok:
+                kept_judged += 1
+                if closed_ts is not None:
                     kept_before += 1
-                    continue
-                if not _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=held):
-                    kept_before += 1
-                    continue
-        candidates.append(((newest, first_path), (files, nlinks), ub, uf))
-    candidates.sort(key=lambda x: x[0])
-    return candidates, excluded_hl, excluded_covered, kept_before, kept_held, covered, corrupt_manifests
+                continue
+            judged_stamps[key_t] = stamps
+        taken.append((key_t, (files, nlinks), ub, uf))
+        used_b += ub
+        used_f += uf
+    return (taken, left, excluded_hl, excluded_covered, kept_before, kept_held, kept_judged,
+            covered, corrupt_manifests, judged_stamps)
 
 
 def _session_has_hardlink(files, open_fds=None):
@@ -1992,25 +2030,6 @@ def _unit_meta(files, covered=None, open_fds=None):
     if count == 0:
         return None
     return newest, first_path, total_bytes, count, has_hl, all_covered
-
-
-def _cut_units(items, max_bytes, max_files):
-    """Take whole items oldest-first up to `(max_bytes, max_files)`; a single first item over the bound goes alone.
-    Each item is `(mtime_key, payload, unit_bytes, unit_files)`. Returns `(taken, left)`."""
-    ordered = sorted(items, key=lambda x: x[0])
-    taken, left = [], []
-    used_bytes = used_files = 0
-    full = False
-    for item in ordered:
-        _, _, ub, uf = item
-        if not full and (not taken or (used_bytes + ub <= max_bytes and used_files + uf <= max_files)):
-            taken.append(item)
-            used_bytes += ub
-            used_files += uf
-        else:
-            full = True
-            left.append(item)
-    return taken, left
 
 
 # ---- held paths (R60) ----
@@ -2705,13 +2724,16 @@ def _do_upload_inner(cls, now):
         # Atomic snapshot class `ont-v2-frozen` relies on full-manifest `_dedup_match` (`manifest_already_verified`).
         use_delta = cls != "ont-v2-frozen"
         td_cb = (lambda: (task_dir_exclusions(), proc_cwds())) if cls == "task-dirs" else None
-        candidates, excluded_hl, excluded_covered, kept_before, kept_held_delta, covered, corrupt_manifests = _filter_delta_candidates(
-            cls, selected, now, state, open_fds=open_fds, task_guards_cb=td_cb, held=held,
+        use_judge = cls in POLICY_PRUNE_CLASSES
+        (candidates, _, excluded_hl, excluded_covered, kept_before, kept_held_delta, kept_judged,
+         covered, corrupt_manifests, judged_stamps) = _filter_delta_candidates(
+            cls, selected, now, state, max_bytes=max_bytes, max_files=max_files,
+            open_fds=open_fds, task_guards_cb=td_cb, held=held,
         )
         kept_held += kept_held_delta
         selected = None
         rows, metas, sessions, links, used_bytes, used_files = [], {}, 0, 0, 0, 0
-        for _, (files, nlinks), ub, uf in candidates:
+        for key_t, (files, nlinks), ub, uf in candidates:
             if sessions > 0 and (used_bytes + ub > max_bytes or used_files + uf > max_files):
                 break
             try:
@@ -2727,6 +2749,16 @@ def _do_upload_inner(cls, now):
             if got is None:
                 continue  # selected whole or not at all
             srows, smetas = got
+            if use_judge:
+                expected = judged_stamps.get(key_t)
+                if expected is None or set(expected) != set(smetas) or any(
+                    (
+                        smetas[rp]["st_dev"], smetas[rp]["st_ino"], smetas[rp]["st_size"],
+                        smetas[rp]["st_mtime_ns"], smetas[rp]["st_ctime_ns"],
+                    ) != expected[rp]
+                    for rp in smetas
+                ):
+                    continue  # changed between judgement and reading bytes
             if use_delta and _session_covered(srows, covered):
                 excluded_covered += 1
                 continue
@@ -2750,6 +2782,8 @@ def _do_upload_inner(cls, now):
                 nothing["excluded_unsafe_hardlink"] = excluded_hl
             if kept_held:
                 nothing["kept_held"] = kept_held
+            if kept_judged:
+                nothing["kept_judged"] = kept_judged
             if excluded_covered:
                 nothing["reason"] = "delta_empty"
                 nothing["excluded_covered"] = excluded_covered
@@ -2766,6 +2800,8 @@ def _do_upload_inner(cls, now):
             out = {"state": "nothing_selected", "reason": "manifest_already_verified", "existing_id": existing["id"]}
             if kept_held:
                 out["kept_held"] = kept_held
+            if kept_judged:
+                out["kept_judged"] = kept_judged
             raise Stop(0, None, out)
         rid = f"{cls}-older-{row['days']}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
         # R38: the tool never overwrites a remote object, nor a record or a manifest: an id already used fails.
@@ -2781,6 +2817,8 @@ def _do_upload_inner(cls, now):
             rec["excluded_unsafe_hardlink"] = excluded_hl
         if kept_held:
             rec["kept_held"] = kept_held
+        if kept_judged:
+            rec["kept_judged"] = kept_judged
         if excluded_covered:
             rec["excluded_covered"] = excluded_covered
         if kept_before:
@@ -4794,7 +4832,8 @@ def _eval_unit_excluded(suite_name, unit_name):
 
 
 def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain_dir=None, sid=None,
-                       task_guards=None, corpus_keep=None, held=(), started_keys=None, cache=None):
+                       task_guards=None, corpus_keep=None, held=(), started_keys=None, cache=None,
+                       open_inodes_set=_UNSET):
     """Single source of truth for `judge` and `prune --policy` unit decisions (R57, R59).
     Returns a dict with `decision`, `reason`, and (for `go`/`kept_changed`/`kept_open`) check artifacts."""
     def _verdict(decision, reason, **extra):
@@ -4923,7 +4962,7 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
     else:
         return _verdict("kept_protected", "class")
 
-    held = open_inodes()
+    held = open_inodes() if open_inodes_set is _UNSET else open_inodes_set
     if stamps is not None and not _jsonl_stamps_ok(stamps):
         return _verdict("kept_protected", "changed")
     for r in rs:
@@ -6518,11 +6557,11 @@ def _do_plan_inner(cls, now):
         selected, unresolved = select_task_dirs(cutoff_ns, fail_on_unresolved=False)
         selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
         _verify_selected_mounts(cls, selected)
-        candidates, _, excluded_covered, kept_before, kept_held_delta, _, _ = _filter_delta_candidates(
-            cls, selected, now, state, task_guards_cb=lambda: (task_dir_exclusions(), proc_cwds()), held=held,
+        taken, left, _, excluded_covered, kept_before, kept_held_delta, kept_judged, _, _, _ = _filter_delta_candidates(
+            cls, selected, now, state, max_bytes=max_bytes, max_files=max_files,
+            task_guards_cb=lambda: (task_dir_exclusions(), proc_cwds()), held=held,
         )
         kept_held += kept_held_delta
-        taken, left = _cut_units(candidates, max_bytes, max_files)
         out = {
             "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(taken),
             "files": sum(uf for _, _, _, uf in taken), "bytes": sum(ub for _, _, ub, _ in taken),
@@ -6536,15 +6575,16 @@ def _do_plan_inner(cls, now):
             out["kept_before"] = kept_before
         if kept_held:
             out["kept_held"] = kept_held
+        if kept_judged:
+            out["kept_judged"] = kept_judged
         return out
     now_ns = int(now.timestamp()) * 10**9
     sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
     # MF-R2-1: exercise read-only S1 FD-based (st_dev, mnt_id) verification in `plan` across all uploadable classes.
     _verify_selected_mounts(cls, sessions)
-    candidates, excluded_hl, excluded_covered, kept_before, kept_held, _, _ = _filter_delta_candidates(
-        cls, sessions, now, state, held=held,
+    taken, left, excluded_hl, excluded_covered, kept_before, kept_held, kept_judged, _, _, _ = _filter_delta_candidates(
+        cls, sessions, now, state, max_bytes=max_bytes, max_files=max_files, held=held,
     )
-    taken, left = _cut_units(candidates, max_bytes, max_files)
     out = {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(taken),
         "files": sum(uf for _, _, _, uf in taken), "bytes": sum(ub for _, _, ub, _ in taken),
@@ -6559,6 +6599,8 @@ def _do_plan_inner(cls, now):
         out["kept_before"] = kept_before
     if kept_held:
         out["kept_held"] = kept_held
+    if kept_judged:
+        out["kept_judged"] = kept_judged
     return out
 
 

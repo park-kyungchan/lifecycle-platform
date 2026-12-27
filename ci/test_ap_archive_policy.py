@@ -1233,47 +1233,56 @@ class ClosedKeptBeforeTest(unittest.TestCase):
         t0 = datetime.datetime(2026, 12, 20, 8, 0, 0, tzinfo=datetime.timezone.utc)
         remote_store = {}
 
-        # Pass 1: neutral removed; protected and live kept; archive closed.
+        # Pass 1: only neutral s-ok reaches Drive; protected and live are kept by judgement before upload.
         up1, pr1 = self._upload_and_prune_pass(ap, t0, remote_store=remote_store)
-        self.assertEqual(up1["sessions"], 3)
+        self.assertEqual(up1["sessions"], 1)
+        self.assertEqual(up1["kept_judged"], 2)
         self.assertEqual(pr1["state"], "closed")
         self.assertEqual(pr1["deleted"], 1)
-        self.assertEqual(pr1["kept_protected"], 2)
+        self.assertEqual(pr1["kept_protected"], 0)
         self.assertFalse(os.path.exists(j_ok))
         self.assertTrue(os.path.exists(j_prot))
         self.assertTrue(os.path.exists(j_live))
 
-        # Passes 2 & 3 (1h and 2h later, even after live process exits): nothing uploaded; plan reports 0 files.
-        os.unlink(cmd_p)
+        # While the live process is still running, neither s-prot nor s-live-proc is planned or uploaded.
         for dt_h in (1, 2):
             t = t0 + datetime.timedelta(hours=dt_h)
             with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
                 plan = ap.do_plan("session-records", t)
-            self.assertEqual(plan["files"], 0)
-            self.assertEqual(plan["kept_before"], 2)
+            self.assertEqual((plan["files"], plan["kept_judged"]), (0, 2))
             up_n, pr_n = self._upload_and_prune_pass(ap, t, remote_store=remote_store)
             self.assertIsNone(pr_n)
-            self.assertEqual(up_n["state"], "nothing_selected")
-            self.assertEqual(up_n["kept_before"], 2)
+            self.assertEqual((up_n["state"], up_n["kept_judged"]), ("nothing_selected", 2))
 
-        # Pass 4 (24h + 1s later, process has ended): only s-live-proc goes; s-prot stays kept_before.
+        # Seed a closed archive covering s-prot and s-live-proc at t0 to verify the 24h kept_before cooldown.
+        self.e.make_record(
+            "session-records", [j_prot, j_live], state="closed",
+            rid="session-records-older-3d-20261220T080000Z-cccccccc",
+        )
+        os.unlink(cmd_p)
+        t_cd = t0 + datetime.timedelta(hours=2)
+        with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t_cd.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+            plan_cd = ap.do_plan("session-records", t_cd)
+        self.assertEqual((plan_cd["files"], plan_cd["kept_before"]), (0, 2))
+        self.assertNotIn("kept_judged", plan_cd)
+
+        # Pass 4 (24h + 1s later, process has ended): only s-live-proc goes; s-prot stays kept_before and kept_judged.
         t4 = t0 + datetime.timedelta(seconds=86401)
         with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t4.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
             plan4 = ap.do_plan("session-records", t4)
-        self.assertEqual((plan4["sessions"], plan4["files"], plan4["kept_before"]), (1, 1, 1))
+        self.assertEqual((plan4["sessions"], plan4["files"], plan4["kept_before"], plan4["kept_judged"]), (1, 1, 1, 1))
         up4, pr4 = self._upload_and_prune_pass(ap, t4, remote_store=remote_store)
-        self.assertEqual(up4["sessions"], 1)
-        self.assertEqual(up4["kept_before"], 1)
+        self.assertEqual((up4["sessions"], up4["kept_before"], up4["kept_judged"]), (1, 1, 1))
         self.assertEqual(pr4["state"], "closed")
         self.assertEqual(pr4["deleted"], 1)
         self.assertFalse(os.path.exists(j_live))
         self.assertTrue(os.path.exists(j_prot))
 
-        # After pass 4, only s-prot remains: plan says files 0 and kept_before 1.
+        # After pass 4, only s-prot remains: plan says files 0, kept_before 1, kept_judged 1.
         t5 = t4 + datetime.timedelta(days=2)
         with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": t5.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
             plan5 = ap.do_plan("session-records", t5)
-        self.assertEqual((plan5["files"], plan5["kept_before"]), (0, 1))
+        self.assertEqual((plan5["files"], plan5["kept_before"], plan5["kept_judged"]), (0, 1, 1))
 
 
 # spec: specs/ap/archive.md#R59
@@ -1585,6 +1594,321 @@ class JudgeVerbTest(unittest.TestCase):
         self.assertEqual(out["kept_changed"], 1)
         self.assertTrue(os.path.islink(unit_dir))
         self.assertTrue(os.path.exists(os.path.join(moved_dir, "keep.txt")))
+
+
+# spec: specs/ap/archive.md#R5
+# spec: specs/ap/archive.md#R10
+# spec: specs/ap/archive.md#R26
+# spec: specs/ap/archive.md#R57
+# spec: specs/ap/archive.md#R58
+class JudgedSelectionAndRulesTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="ap-judged-sel-")
+        self.e = PolicyEnv(self._td.name)
+        self.now = datetime.datetime(2026, 12, 20, 8, 0, 0, tzinfo=datetime.timezone.utc)
+        self.now_ts = int(self.now.timestamp())
+        self.old_ts = self.now_ts - 10 * 86400
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _upload_capture(self, ap, cls, now=None):
+        now = now or self.now
+        captured = {}
+        orig_state = ap.State
+        held_states = []
+
+        def make_state():
+            s = orig_state()
+            held_states.append(s)
+            return s
+
+        def fake_stream(manifest, rows, *args, **kwargs):
+            captured["rows"] = [r["path"] for r in rows]
+            captured["manifest"] = manifest
+            return True, "0" * 32, len(manifest), None
+
+        def fake_list(remote, rdir):
+            return captured.get("listing", [])
+
+        def fake_verify(state, rec, remote):
+            vrec = dict(rec, state="verified", remote_id="id-1")
+            state.append(vrec)
+            return vrec
+
+        try:
+            with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": now.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True), \
+                 mock.patch.object(ap, "State", side_effect=make_state), \
+                 mock.patch.object(ap, "stream", side_effect=fake_stream), \
+                 mock.patch.object(ap, "list_remote", side_effect=fake_list), \
+                 mock.patch.object(ap, "verify_step", side_effect=fake_verify):
+                try:
+                    out = ap.do_upload(cls, now)
+                except ap.Stop as s:
+                    if s.exit_code == 0:
+                        return s.line, captured
+                    raise
+                return out, captured
+        finally:
+            for s in held_states:
+                s.unlock()
+
+    def _set_mtime(self, path, ts):
+        os.utime(path, (ts, ts))
+
+    def _make_git_repo(self, path, remote_url):
+        os.makedirs(path, exist_ok=True)
+        subprocess.run(["git", "-C", path, "init", "-q"], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", path, "remote", "add", "origin", remote_url], check=True, stdin=subprocess.DEVNULL)
+
+    def test_protected_words_studio_and_music_all_four_places(self):
+        ap = _load_ap()
+        self.assertIn("studio", ap.PROTECTED_WORDS)
+        self.assertIn("music", ap.PROTECTED_WORDS)
+
+        for word in ("studio", "music"):
+            # 1. project directory name
+            with self.subTest(word=word, place="project_dir"):
+                td = tempfile.TemporaryDirectory(prefix="ap-pw-pd-")
+                try:
+                    self.e = PolicyEnv(td.name)
+                    j_bad, _ = self.e.make_session(f"-tmp-{word}-proj", "s-bad", [{"cwd": self.e.neutral}])
+                    j_ok, _ = self.e.make_session("-tmp-neutral-proj", "s-ok", [{"cwd": self.e.neutral}])
+                    with mock.patch.dict(os.environ, self.e.env(), clear=True):
+                        plan = ap.do_plan("session-records", self.now)
+                    self.assertEqual((plan["sessions"], plan["kept_judged"]), (1, 1))
+                    up, cap = self._upload_capture(ap, "session-records")
+                    self.assertEqual((up["sessions"], up["kept_judged"]), (1, 1))
+                    self.assertNotIn(ap.rel(j_bad), cap["rows"])
+                    self.assertIn(ap.rel(j_ok), cap["rows"])
+                    self.assertNotIn("kept_judged", ap.archive_params_from_rec(up, include_post_prune=False))
+                    self.assertNotIn("kept_judged", ap.archive_params_from_rec(up, include_post_prune=True))
+                finally:
+                    td.cleanup()
+
+            # 2. cwd inside session jsonl
+            with self.subTest(word=word, place="session_cwd"):
+                td = tempfile.TemporaryDirectory(prefix="ap-pw-cwd-")
+                try:
+                    self.e = PolicyEnv(td.name)
+                    bad_cwd = os.path.join(self.e.tmp, f"work-{word}")
+                    os.makedirs(bad_cwd)
+                    j_bad, _ = self.e.make_session("-tmp-p", "s-bad", [{"cwd": bad_cwd}])
+                    j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+                    with mock.patch.dict(os.environ, self.e.env(), clear=True):
+                        plan = ap.do_plan("session-records", self.now)
+                    self.assertEqual((plan["sessions"], plan["kept_judged"]), (1, 1))
+                    up, cap = self._upload_capture(ap, "session-records")
+                    self.assertEqual((up["sessions"], up["kept_judged"]), (1, 1))
+                    self.assertNotIn(ap.rel(j_bad), cap["rows"])
+                    self.assertIn(ap.rel(j_ok), cap["rows"])
+                finally:
+                    td.cleanup()
+
+            # 3. Gemini conversation file:// URI
+            with self.subTest(word=word, place="agy_uri"):
+                td = tempfile.TemporaryDirectory(prefix="ap-pw-agy-")
+                try:
+                    self.e = PolicyEnv(td.name)
+                    bad_dir = os.path.join(self.e.tmp, f"dir-{word}")
+                    os.makedirs(bad_dir)
+                    db_bad, _, _ = self.e.make_agy("acct1", UUID_A, [proto_uri_blob(f"file://{bad_dir}")])
+                    db_ok, _, _ = self.e.make_agy("acct1", UUID_B, [proto_uri_blob(f"file://{self.e.neutral}")])
+                    with mock.patch.dict(os.environ, self.e.env(), clear=True):
+                        plan = ap.do_plan("agy-sessions", self.now)
+                    self.assertEqual((plan["sessions"], plan["kept_judged"]), (1, 1))
+                    up, cap = self._upload_capture(ap, "agy-sessions")
+                    self.assertEqual((up["sessions"], up["kept_judged"]), (1, 1))
+                    self.assertNotIn(ap.rel(db_bad), cap["rows"])
+                    self.assertIn(ap.rel(db_ok), cap["rows"])
+                finally:
+                    td.cleanup()
+
+            # 4. git remote URL of the repository at session cwd
+            with self.subTest(word=word, place="git_remote"):
+                td = tempfile.TemporaryDirectory(prefix="ap-pw-git-")
+                try:
+                    self.e = PolicyEnv(td.name)
+                    repo_bad = os.path.join(self.e.tmp, "neutral-repo")
+                    self._make_git_repo(repo_bad, f"https://example.invalid/owner/{word}-repo.git")
+                    j_bad, _ = self.e.make_session("-tmp-p", "s-bad", [{"cwd": repo_bad}])
+                    j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+                    with mock.patch.dict(os.environ, self.e.env(), clear=True):
+                        plan = ap.do_plan("session-records", self.now)
+                    self.assertEqual((plan["sessions"], plan["kept_judged"]), (1, 1))
+                    up, cap = self._upload_capture(ap, "session-records")
+                    self.assertEqual((up["sessions"], up["kept_judged"]), (1, 1))
+                    self.assertNotIn(ap.rel(j_bad), cap["rows"])
+                    self.assertIn(ap.rel(j_ok), cap["rows"])
+                finally:
+                    td.cleanup()
+
+    def test_unjudgable_units_kept_and_neighbour_goes(self):
+        ap = _load_ap()
+        # 1. unreadable / broken session jsonl
+        j_bad = write_file(os.path.join(self.e.roots, "projects", "-tmp-p", "s-broken.jsonl"), "{not json\n")
+        j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+        with mock.patch.dict(os.environ, self.e.env(), clear=True):
+            plan = ap.do_plan("session-records", self.now)
+        self.assertEqual((plan["sessions"], plan["kept_judged"]), (1, 1))
+        up, cap = self._upload_capture(ap, "session-records")
+        self.assertEqual((up["sessions"], up["kept_judged"]), (1, 1))
+        self.assertNotIn(ap.rel(j_bad), cap["rows"])
+        self.assertIn(ap.rel(j_ok), cap["rows"])
+
+        # 2. broken agy sqlite database
+        db_bad = write_file(
+            os.path.join(self.e.agy, "acct1", ".gemini", "antigravity-cli", "conversations", f"{UUID_A}.db"),
+            "not a sqlite db",
+        )
+        db_ok, _, _ = self.e.make_agy("acct1", UUID_B, [proto_uri_blob(f"file://{self.e.neutral}")])
+        with mock.patch.dict(os.environ, self.e.env(), clear=True):
+            plan_a = ap.do_plan("agy-sessions", self.now)
+        self.assertEqual((plan_a["sessions"], plan_a["kept_judged"]), (1, 1))
+        up_a, cap_a = self._upload_capture(ap, "agy-sessions")
+        self.assertEqual((up_a["sessions"], up_a["kept_judged"]), (1, 1))
+        self.assertNotIn(ap.rel(db_bad), cap_a["rows"])
+        self.assertIn(ap.rel(db_ok), cap_a["rows"])
+
+        # 3. git failure at session cwd
+        td_g = tempfile.TemporaryDirectory(prefix="ap-git-fail-")
+        try:
+            e2 = PolicyEnv(td_g.name)
+            self.e = e2
+            repo_fail = os.path.join(e2.tmp, "repo-fail")
+            os.makedirs(repo_fail)
+            write_file(os.path.join(repo_fail, ".git"), "gitdir: /nonexistent/broken/gitdir\n")
+            j_fail, _ = e2.make_session("-tmp-p", "s-fail", [{"cwd": repo_fail}])
+            j_ok2, _ = e2.make_session("-tmp-p", "s-ok2", [{"cwd": e2.neutral}])
+            with mock.patch.dict(os.environ, e2.env(), clear=True):
+                plan_g = ap.do_plan("session-records", self.now)
+            self.assertEqual((plan_g["sessions"], plan_g["kept_judged"]), (1, 1))
+            up_g, cap_g = self._upload_capture(ap, "session-records")
+            self.assertEqual((up_g["sessions"], up_g["kept_judged"]), (1, 1))
+            self.assertNotIn(ap.rel(j_fail), cap_g["rows"])
+            self.assertIn(ap.rel(j_ok2), cap_g["rows"])
+        finally:
+            td_g.cleanup()
+
+    def test_unit_open_in_process_kept_then_taken_after_exit(self):
+        ap = _load_ap()
+        j_open, _ = self.e.make_session("-tmp-p", "s-open", [{"cwd": self.e.neutral}])
+        j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+        fd_dir = os.path.join(self.e.proc, "901", "fd")
+        os.makedirs(fd_dir, exist_ok=True)
+        fd_link = os.path.join(fd_dir, "3")
+        os.symlink(j_open, fd_link)
+
+        with mock.patch.dict(os.environ, self.e.env(), clear=True):
+            plan1 = ap.do_plan("session-records", self.now)
+        self.assertEqual((plan1["sessions"], plan1["kept_judged"]), (1, 1))
+        up1, cap1 = self._upload_capture(ap, "session-records")
+        self.assertEqual((up1["sessions"], up1["kept_judged"]), (1, 1))
+        self.assertNotIn(ap.rel(j_open), cap1["rows"])
+        self.assertIn(ap.rel(j_ok), cap1["rows"])
+
+        os.unlink(fd_link)
+        with mock.patch.dict(os.environ, self.e.env(), clear=True):
+            plan2 = ap.do_plan("session-records", self.now)
+        self.assertEqual(plan2["sessions"], 1)
+        self.assertNotIn("kept_judged", plan2)
+        up2, cap2 = self._upload_capture(ap, "session-records")
+        self.assertEqual(up2["sessions"], 1)
+        self.assertNotIn("kept_judged", up2)
+        self.assertIn(ap.rel(j_open), cap2["rows"])
+
+    def test_ages_agy_1d_and_claude_3d(self):
+        ap = _load_ap()
+        self.assertEqual(ap.CLASSES["agy-sessions"]["days"], 1)
+        self.assertEqual(ap.CLASSES["session-records"]["days"], 3)
+
+        # Gemini (agy-sessions): 1d - 1s stays, 1d + 1s goes
+        db_young, _, p_young = self.e.make_agy("acct1", UUID_A, [proto_uri_blob(f"file://{self.e.neutral}")])
+        for p in p_young:
+            self._set_mtime(p, self.now_ts - 86400 + 1)
+        db_old, _, p_old = self.e.make_agy("acct1", UUID_B, [proto_uri_blob(f"file://{self.e.neutral}")])
+        for p in p_old:
+            self._set_mtime(p, self.now_ts - 86400 - 1)
+        with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": self.now.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+            pa = ap.do_plan("agy-sessions", self.now)
+        self.assertEqual((pa["sessions"], pa["cutoff"]), (1, "2026-12-19T08:00:00Z"))
+
+        # Claude (session-records): 3d - 1s stays, 3d + 1s goes
+        j_young, _ = self.e.make_session("-tmp-p", "s-young", [{"cwd": self.e.neutral}])
+        self._set_mtime(j_young, self.now_ts - 3 * 86400 + 1)
+        j_old, _ = self.e.make_session("-tmp-p", "s-old", [{"cwd": self.e.neutral}])
+        self._set_mtime(j_old, self.now_ts - 3 * 86400 - 1)
+        with mock.patch.dict(os.environ, self.e.env({"AP_ARCHIVE_NOW": self.now.strftime("%Y-%m-%dT%H:%M:%SZ")}), clear=True):
+            ps = ap.do_plan("session-records", self.now)
+        self.assertEqual((ps["sessions"], ps["cutoff"]), (1, "2026-12-17T08:00:00Z"))
+
+    def test_oldest_first_stops_judging_when_bounds_filled_and_snapshots_once(self):
+        ap = _load_ap()
+        edu_dir = os.path.join(self.e.tmp, "edu-keep")
+        os.makedirs(edu_dir)
+        # 5 units oldest to newest: s0 (protected), s1 (ok), s2 (ok), s3 (ok), s4 (ok)
+        specs = [
+            ("s0", edu_dir, self.old_ts - 500),
+            ("s1", self.e.neutral, self.old_ts - 400),
+            ("s2", self.e.neutral, self.old_ts - 300),
+            ("s3", self.e.neutral, self.old_ts - 200),
+            ("s4", self.e.neutral, self.old_ts - 100),
+        ]
+        for sid, cwd, ts in specs:
+            j, _ = self.e.make_session("-tmp-p", sid, [{"cwd": cwd}])
+            self._set_mtime(j, ts)
+
+        counts = {"judge": 0, "snap": 0, "open": 0}
+        orig_judge = ap._judge_policy_unit
+        orig_snap = ap.proc_snapshot
+        orig_open = ap.open_inodes
+
+        def c_judge(*a, **kw):
+            counts["judge"] += 1
+            return orig_judge(*a, **kw)
+
+        def c_snap(*a, **kw):
+            counts["snap"] += 1
+            return orig_snap(*a, **kw)
+
+        def c_open(*a, **kw):
+            counts["open"] += 1
+            return orig_open(*a, **kw)
+
+        env = self.e.env({"AP_ARCHIVE_MAX_FILES": "2"})
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(ap, "_judge_policy_unit", side_effect=c_judge), \
+             mock.patch.object(ap, "proc_snapshot", side_effect=c_snap), \
+             mock.patch.object(ap, "open_inodes", side_effect=c_open):
+            plan = ap.do_plan("session-records", self.now)
+
+        self.assertEqual(plan["sessions"], 2)
+        self.assertEqual(plan["kept_judged"], 1)
+        self.assertEqual(plan["left_sessions"], 2)
+        self.assertEqual(counts["judge"], 3)
+        self.assertEqual(counts["snap"], 1)
+        self.assertEqual(counts["open"], 1)
+
+    def test_upload_drops_unit_changed_between_judgement_and_send(self):
+        ap = _load_ap()
+        j_race, _ = self.e.make_session("-tmp-p", "s-race", [{"cwd": self.e.neutral}])
+        j_ok, _ = self.e.make_session("-tmp-p", "s-ok", [{"cwd": self.e.neutral}])
+        self._set_mtime(j_race, self.old_ts - 10)
+        self._set_mtime(j_ok, self.old_ts)
+        orig_read = ap.read_session
+
+        def mutate_before_read(files, *a, **kw):
+            if any(p == j_race for p, _ in files):
+                with open(j_race, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"cwd": self.e.neutral}) + "\n")
+                self._set_mtime(j_race, self.old_ts - 5)
+            return orig_read(files, *a, **kw)
+
+        with mock.patch.object(ap, "read_session", side_effect=mutate_before_read):
+            up, cap = self._upload_capture(ap, "session-records")
+        self.assertEqual(up["sessions"], 1)
+        self.assertNotIn(ap.rel(j_race), cap["rows"])
+        self.assertIn(ap.rel(j_ok), cap["rows"])
 
 
 if __name__ == "__main__":

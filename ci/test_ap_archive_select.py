@@ -133,22 +133,47 @@ class ArchiveSelectTest(unittest.TestCase):
 
         return fake_stream, fake_list, fake_read_back
 
+    def _make_agy_db(self, path, uri, ts):
+        import sqlite3
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        raw = f"file://{uri}".encode("utf-8")
+        def _vi(n):
+            o = bytearray()
+            while n >= 0x80:
+                o.append((n & 0x7f) | 0x80)
+                n >>= 7
+            o.append(n)
+            return bytes(o)
+        inner = b"\n" + _vi(len(raw)) + raw
+        blob = b"\n" + _vi(len(inner) + 2) + inner + b"\x1a\x00"
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+        conn.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (blob,))
+        conn.commit()
+        conn.close()
+        os.utime(path, (ts, ts))
+        return path
+
     # spec: specs/ap/archive.md#R5
     # spec: specs/ap/archive.md#R40
     def test_class_ages_and_plan_cutoffs(self):
-        self.assertEqual(ap_archive.CLASSES["session-records"]["days"], 2)
-        self.assertEqual(ap_archive.CLASSES["agy-sessions"]["days"], 2)
+        self.assertEqual(ap_archive.CLASSES["session-records"]["days"], 3)
+        self.assertEqual(ap_archive.CLASSES["agy-sessions"]["days"], 1)
         self.assertEqual(ap_archive.CLASSES["task-dirs"]["days"], 3)
         self.assertEqual(ap_archive.CLASSES["evals-gt7d"]["days"], 7)
         self.assertEqual(ap_archive.CLASSES["units-closed-gt7d"]["days"], 7)
         self.assertEqual(ap_archive.CLASSES["deliver-reviews-gt7d"]["days"], 7)
 
+        neutral = os.path.join(self.base, "neutral-cwd")
+        os.makedirs(neutral, exist_ok=True)
+        jline = json.dumps({"cwd": neutral}).encode() + b"\n"
+
         sr_root = os.path.join(self.base, "sr")
-        write_at(os.path.join(sr_root, "projects/p/old.jsonl"), b'{"a":1}\n', NOW_TS - 2 * DAY - 1)
-        write_at(os.path.join(sr_root, "projects/p/edge.jsonl"), b'{"a":2}\n', NOW_TS - 2 * DAY)
+        write_at(os.path.join(sr_root, "projects/p/old.jsonl"), jline, NOW_TS - 3 * DAY - 1)
+        write_at(os.path.join(sr_root, "projects/p/edge.jsonl"), jline, NOW_TS - 3 * DAY)
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual(p["cutoff"], "2026-12-24T07:00:00Z")
+        self.assertEqual(p["cutoff"], "2026-12-23T07:00:00Z")
         self.assertEqual(p["sessions"], 1)
         self.assertEqual(p["left_sessions"], 0)
         self.assertEqual(p["left_bytes"], 0)
@@ -156,11 +181,11 @@ class ArchiveSelectTest(unittest.TestCase):
         agy_root = os.path.join(self.base, "agy")
         sid_old = "11111111-1111-1111-1111-111111111111"
         sid_new = "22222222-2222-2222-2222-222222222222"
-        write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid_old}.pb"), b"old", NOW_TS - 2 * DAY - 1)
-        write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid_new}.pb"), b"new", NOW_TS - 2 * DAY + 10)
+        self._make_agy_db(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid_old}.db"), neutral, NOW_TS - 1 * DAY - 1)
+        self._make_agy_db(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid_new}.db"), neutral, NOW_TS - 1 * DAY + 10)
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_AGY_ACCOUNTS": agy_root}):
             pa = ap_archive.do_plan("agy-sessions", NOW)
-        self.assertEqual(pa["cutoff"], "2026-12-24T07:00:00Z")
+        self.assertEqual(pa["cutoff"], "2026-12-25T07:00:00Z")
         self.assertEqual(pa["sessions"], 1)
         self.assertEqual(pa["files"], 1)
 
@@ -230,37 +255,42 @@ class ArchiveSelectTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R13
     def test_bounds_edges_oldest_first_and_single_oversized_unit(self):
         sr_root = os.path.join(self.base, "sr-bound")
-        # Three sessions: oldest 10 bytes (1 file), middle 15 bytes (2 files), newest 5 bytes (1 file).
-        write_at(os.path.join(sr_root, "projects/p/u1.jsonl"), b"a" * 10, NOW_TS - 10 * DAY)
-        write_at(os.path.join(sr_root, "projects/p/u2.jsonl"), b"b" * 10, NOW_TS - 8 * DAY)
+        neutral = os.path.join(self.base, "n")
+        os.makedirs(neutral, exist_ok=True)
+        jline = json.dumps({"cwd": neutral}).encode() + b"\n"
+        jlen = len(jline)
+        # Three sessions: oldest jlen bytes (1 file), middle jlen+5 bytes (2 files), newest jlen bytes (1 file).
+        write_at(os.path.join(sr_root, "projects/p/u1.jsonl"), jline, NOW_TS - 10 * DAY)
+        write_at(os.path.join(sr_root, "projects/p/u2.jsonl"), jline, NOW_TS - 8 * DAY)
         write_at(os.path.join(sr_root, "projects/p/u2/extra.txt"), b"c" * 5, NOW_TS - 7 * DAY)
-        write_at(os.path.join(sr_root, "projects/p/u3.jsonl"), b"d" * 5, NOW_TS - 5 * DAY)
+        write_at(os.path.join(sr_root, "projects/p/u3.jsonl"), jline, NOW_TS - 5 * DAY)
+        b1, b2, b3 = jlen, jlen + 5, jlen
 
-        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "25", "AP_ARCHIVE_MAX_FILES": "10"}):
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": str(b1 + b2), "AP_ARCHIVE_MAX_FILES": "10"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (2, 3, 25, 1, 5))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (2, 3, b1 + b2, 1, b3))
 
-        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "24", "AP_ARCHIVE_MAX_FILES": "10"}):
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": str(b1 + b2 - 1), "AP_ARCHIVE_MAX_FILES": "10"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, 10, 2, 20))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, b1, 2, b2 + b3))
 
         # File bound edges: 3 fits u1+u2; 2 takes only u1.
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "1000", "AP_ARCHIVE_MAX_FILES": "3"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (2, 3, 25, 1, 5))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (2, 3, b1 + b2, 1, b3))
 
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "1000", "AP_ARCHIVE_MAX_FILES": "2"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, 10, 2, 20))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, b1, 2, b2 + b3))
 
         # Single unit over bytes bound or files bound makes an archive of its own.
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "4", "AP_ARCHIVE_MAX_FILES": "10"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, 10, 2, 20))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, b1, 2, b2 + b3))
 
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "1000", "AP_ARCHIVE_MAX_FILES": "1"}):
             p = ap_archive.do_plan("session-records", NOW)
-        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, 10, 2, 20))
+        self.assertEqual((p["sessions"], p["files"], p["bytes"], p["left_sessions"], p["left_bytes"]), (1, 1, b1, 2, b2 + b3))
 
         # Invalid bound env refused usage.
         with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "0"}):
@@ -272,15 +302,20 @@ class ArchiveSelectTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R43
     def test_repeated_uploads_advance_past_bound_and_end_without_deleting_sources(self):
         sr_root = os.path.join(self.base, "sr-loop")
-        write_at(os.path.join(sr_root, "projects/p/u1.jsonl"), b"1" * 10, NOW_TS - 10 * DAY)
-        write_at(os.path.join(sr_root, "projects/p/u2.jsonl"), b"2" * 12, NOW_TS - 8 * DAY)
-        write_at(os.path.join(sr_root, "projects/p/u3.jsonl"), b"3" * 8, NOW_TS - 6 * DAY)
+        neutral = os.path.join(self.base, "n-loop")
+        os.makedirs(neutral, exist_ok=True)
+        j1 = json.dumps({"cwd": neutral, "n": "1"}).encode() + b"\n"
+        j2 = json.dumps({"cwd": neutral, "n": "222"}).encode() + b"\n"
+        j3 = json.dumps({"cwd": neutral, "n": "3"}).encode() + b"\n"
+        write_at(os.path.join(sr_root, "projects/p/u1.jsonl"), j1, NOW_TS - 10 * DAY)
+        write_at(os.path.join(sr_root, "projects/p/u2.jsonl"), j2, NOW_TS - 8 * DAY)
+        write_at(os.path.join(sr_root, "projects/p/u3.jsonl"), j3, NOW_TS - 6 * DAY)
         before = snapshot_tree(sr_root)
 
         remote_store = {}
         fake_stream, fake_list, _ = self._make_fake_stream(remote_store)
         results = []
-        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": "10", "AP_ARCHIVE_MAX_FILES": "10"}), \
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_ROOTS": sr_root, "AP_ARCHIVE_MAX_BYTES": str(len(j1)), "AP_ARCHIVE_MAX_FILES": "10"}), \
              mock.patch.object(ap_archive.State, "lock", return_value=None), \
              mock.patch.object(ap_archive, "stream", side_effect=fake_stream), \
              mock.patch.object(ap_archive, "list_remote", side_effect=fake_list):
@@ -294,7 +329,7 @@ class ArchiveSelectTest(unittest.TestCase):
                     break
 
         self.assertEqual(len(results), 4)
-        self.assertEqual([r["bytes"] for r in results[:3]], [10, 12, 8])
+        self.assertEqual([r["bytes"] for r in results[:3]], [len(j1), len(j2), len(j3)])
         self.assertEqual([r["sessions"] for r in results[:3]], [1, 1, 1])
         self.assertEqual(results[1]["excluded_covered"], 1)
         self.assertEqual(results[2]["excluded_covered"], 2)
@@ -305,13 +340,15 @@ class ArchiveSelectTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R22
     def test_restore_path_prefix_gemini_component_and_traversal(self):
         agy_root = os.path.join(self.base, "agy-restore")
+        neutral = os.path.join(self.base, "n-agy")
+        os.makedirs(neutral, exist_ok=True)
         sid1 = "11111111-1111-1111-1111-111111111111"
         sid2 = "22222222-2222-2222-2222-222222222222"
         f1a = write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/brain/{sid1}/task.md"), b"conv1-task", NOW_TS - 5 * DAY)
         f1b = write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/brain/{sid1}/sub/out.txt"), b"conv1-out", NOW_TS - 5 * DAY)
-        f1c = write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid1}.pb"), b"conv1-pb", NOW_TS - 5 * DAY)
+        f1c = self._make_agy_db(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid1}.db"), neutral, NOW_TS - 5 * DAY)
         write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/brain/{sid2}/task.md"), b"conv2-task", NOW_TS - 5 * DAY)
-        write_at(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid2}.pb"), b"conv2-pb", NOW_TS - 5 * DAY)
+        self._make_agy_db(os.path.join(agy_root, f"acct/.gemini/antigravity-cli/conversations/{sid2}.db"), neutral, NOW_TS - 5 * DAY)
         for d in (
             os.path.join(agy_root, f"acct/.gemini/antigravity-cli/brain/{sid1}/sub"),
             os.path.join(agy_root, f"acct/.gemini/antigravity-cli/brain/{sid1}"),
@@ -371,7 +408,7 @@ class ArchiveSelectTest(unittest.TestCase):
             os.makedirs(into_pb)
             with mock.patch.object(ap_archive, "read_back", side_effect=fake_read_back):
                 out = ap_archive.do_restore(rid, into_pb, self.key, prefix=f1c)
-            self.assertEqual((out["files"], out["bytes"]), (1, len(b"conv1-pb")))
+            self.assertEqual((out["files"], out["bytes"]), (1, os.lstat(f1c).st_size))
 
             # 4. Restore without --path returns all 5 files as before.
             into_all = os.path.join(self.base, "into-all")

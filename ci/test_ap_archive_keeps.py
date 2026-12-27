@@ -18,7 +18,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(REPO, "scripts", "ap-archive")
 NOW_ISO = "2026-12-11T14:00:00Z"
 OLD_TS = int(datetime.datetime(2026, 11, 1, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
-PROTECTED_WORDS = ("edu", "phone", "acad", "academy", "education")
+PROTECTED_WORDS = ("edu", "phone", "acad", "academy", "education", "studio", "music")
 PRUNE_56_KEYS = frozenset({
     "archive", "owner_word", "deleted", "bytes_freed", "kept_changed", "kept_open",
     "kept_with_session", "already_absent", "unresolved_hold_count", "client", "agent",
@@ -299,6 +299,47 @@ class ArchiveEnv:
         words.append({"key": key, "status": "granted", "act_class": "deletion", "target": target})
         write_file(self.words_path, json.dumps(words))
 
+    def make_restorable(self, cls):
+        """Build a restorable archive record directly from current files on disk (to test prune/judge guards)."""
+        import gzip
+        base = self.root_a if cls == "session-records" else self.work
+        rows = []
+        for dpath, _dirs, fnames in os.walk(base, followlinks=False):
+            if cls == "session-records" and os.path.dirname(dpath) == os.path.join(base, "projects"):
+                fnames = [fn for fn in fnames if fn.endswith(".jsonl")]
+            for fn in sorted(fnames):
+                fp = os.path.join(dpath, fn)
+                if os.path.islink(fp):
+                    continue
+                st = os.lstat(fp)
+                h = hashlib.sha256()
+                with open(fp, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                rows.append({
+                    "path": fp.lstrip("/"), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": h.hexdigest(),
+                })
+        rows.sort(key=lambda r: r["path"])
+        man = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8")
+        sha = hashlib.sha256(man).hexdigest()
+        rid = f"{cls}-older-3d-20261211T140000Z-{sha[:8]}"
+        os.makedirs(self.state, mode=0o700, exist_ok=True)
+        with gzip.open(os.path.join(self.state, f"{rid}.manifest.gz"), "wb") as gz:
+            gz.write(man)
+        rec = {
+            "id": rid, "class": cls, "cutoff": "2026-12-08T14:00:00Z", "sessions": 1,
+            "files": len(rows), "bytes": sum(r["size"] for r in rows), "links_skipped": 0,
+            "remote": f"r:vps-{cls}-enc/{rid}.tar.zst.gpg", "remote_id": f"id-{rid}",
+            "md5": "0" * 32, "remote_bytes": 1, "sha256": sha, "recipient_sha256": "1" * 64,
+            "state": "restorable",
+        }
+        if cls == "task-dirs":
+            rec["work_root"] = self.work
+        with open(os.path.join(self.state, "log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        return rid
+
     def upload_and_verify(self, cls):
         rc, rec, err = self.run("upload", cls)
         if rc != 0:
@@ -354,7 +395,7 @@ class TestNames(BaseCase):
                         e = ArchiveEnv(td.name)
                         f = write_file(os.path.join(e.work, f"ws-{variant}_2", "a.txt"))
                         ok = write_file(os.path.join(e.work, "ws-neighbor", "ok.txt"))
-                        rid = e.upload_and_verify("task-dirs")
+                        rid = e.make_restorable("task-dirs")
                         rc, rec, err = e.prune_record(rid, cls="task-dirs")
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(os.path.exists(f), f"deleted {f}")
@@ -374,7 +415,7 @@ class TestNames(BaseCase):
                         keep = write_file(os.path.join(e.work, "ws-clean", "keep.txt"))
                         write_file(os.path.join(e.work, "ws-clean", "a", "b", "c", variant, "f.txt"))
                         ok = write_file(os.path.join(e.work, "ws-neighbor", "ok.txt"))
-                        rid = e.upload_and_verify("task-dirs")
+                        rid = e.make_restorable("task-dirs")
                         rc, rec, err = e.prune_record(rid, cls="task-dirs")
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(os.path.exists(keep), f"deleted {keep}")
@@ -394,7 +435,7 @@ class TestNames(BaseCase):
                         keep = write_file(os.path.join(e.work, "ws-clean", "keep.txt"))
                         write_file(os.path.join(e.work, "ws-clean", "docs", f"item_{variant}.txt"))
                         ok = write_file(os.path.join(e.work, "ws-neighbor", "ok.txt"))
-                        rid = e.upload_and_verify("task-dirs")
+                        rid = e.make_restorable("task-dirs")
                         rc, rec, err = e.prune_record(rid, cls="task-dirs")
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(os.path.exists(keep), f"deleted {keep}")
@@ -414,7 +455,7 @@ class TestNames(BaseCase):
                         e = ArchiveEnv(td.name)
                         j = e.make_session(f"-root-workspace-work-{variant}-proj", "s1", [{"cwd": cwd}])
                         j_ok = e.make_session("-root-workspace-work-neighbor", "sn", [{"cwd": cwd}])
-                        rid = e.upload_and_verify("session-records")
+                        rid = e.make_restorable("session-records")
                         rc, rec, err = e.prune_record(rid)
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(os.path.exists(j), f"deleted {j}")
@@ -458,7 +499,7 @@ class TestNames(BaseCase):
         os.makedirs(sub, exist_ok=True)
         j1 = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": self.e.private}])
         j2 = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": sub}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, _, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(j1))
@@ -482,7 +523,7 @@ class TestNames(BaseCase):
             self.assertFalse(ap.repo_protected(wt))
             self.assertTrue(ap.name_protected(wt))
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": wt}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(j), f"deleted session in ws-Edu worktree of neutral repo: {rec}")
@@ -490,7 +531,7 @@ class TestNames(BaseCase):
 
 class TestRepositories(BaseCase):
     def _assert_task_dir_kept(self, keep_path):
-        rid = self.e.upload_and_verify("task-dirs")
+        rid = self.e.make_restorable("task-dirs")
         rc, _, err = self.e.prune_record(rid, cls="task-dirs")
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(keep_path), f"deleted {keep_path}")
@@ -571,7 +612,7 @@ class TestRepositories(BaseCase):
 class TestSessionRecords(BaseCase):
     def _prune_session(self, lines, extra_files=None, project="-root-workspace-neutral"):
         j = self.e.make_session(project, "s1", lines, extra_files=extra_files)
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         return j, rec
@@ -635,7 +676,7 @@ class TestSessionRecords(BaseCase):
             self.assertFalse(ap.name_protected(abs_rel))
             self.assertFalse(ap.repo_protected(abs_rel))
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": rel_name}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, rec, err = self.e.prune_record(rid, cwd=self.e.tmp)
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(j), f"deleted session with existing relative cwd: {rec}")
@@ -686,7 +727,7 @@ class TestSessionRecords(BaseCase):
         self.e.init_repo(os.path.join(self.e.root_a, "projects", "-root-workspace-neutral",
                                       "s1", "tool-results", "repo"))
         j_ok = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         wkey = f"w-{rid[-12:]}"
         self.e.add_word(wkey, f"ap-archive:session-records:{rid}")
         judged_keys = []
@@ -713,7 +754,7 @@ class TestSessionRecords(BaseCase):
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}])
         beside = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1")
         write_file(beside, "plain file, not a directory\n")
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(j), rec)
@@ -739,7 +780,7 @@ class TestSessionRecords(BaseCase):
 class TestProtectedRepository(BaseCase):
     def _prune_in_repo(self, repo, extra_env=None):
         j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": repo}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, _, err = self.e.prune_record(rid, extra_env=extra_env)
         self.assertEqual(rc, 0, err)
         return j
@@ -835,7 +876,7 @@ class TestProtectedRepository(BaseCase):
                 repo = self.e.init_repo(os.path.join(self.e.tmp, f"priv-rem-{label}"))
                 self.e.git(["remote", "add", "origin", url], cwd=repo)
                 j = self.e.make_session("-root-workspace-neutral", f"s-{label}", [{"cwd": repo}])
-                rid = self.e.upload_and_verify("session-records")
+                rid = self.e.make_restorable("session-records")
                 rc, rec, err = self.e.prune_record(rid)
                 self.assertEqual(rc, 0, err)
                 self.assertTrue(os.path.exists(j), f"{label} remote below private root deleted: {rec}")
@@ -920,7 +961,7 @@ class TestProtectedRepository(BaseCase):
                     e.git(["remote", "add", "origin", "https://example.com/plain-inner.git"], cwd=inner)
                     set_dir_old(bare)
                     j = e.make_session("-root-workspace-neutral", "s1", [{"cwd": inner}])
-                    rid = e.upload_and_verify("session-records")
+                    rid = e.make_restorable("session-records")
                     rc, rec, err = e.prune_record(rid)
                     self.assertEqual(rc, 0, err)
                     self.assertEqual(os.path.exists(j), expect_kept, rec)
@@ -934,7 +975,7 @@ class TestCountsAndStoreParams(BaseCase):
                                      extra_files={"gone.txt": "gone\n"})
         j_ok = self.e.make_session("-root-workspace-neutral", "sn", [{"cwd": self.neutral_cwd()}])
         ok_size = os.path.getsize(j_ok)
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         os.unlink(os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "sp", "gone.txt"))
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
@@ -949,7 +990,7 @@ class TestCountsAndStoreParams(BaseCase):
         f_prot = write_file(os.path.join(self.e.work, "ws-edu", "keep.txt"), "keep\n")
         f_gone = write_file(os.path.join(self.e.work, "ws-edu", "gone.txt"), "gone\n")
         f_ok = write_file(os.path.join(self.e.work, "ws-clean", "ok.txt"), "ok\n")
-        rid = self.e.upload_and_verify("task-dirs")
+        rid = self.e.make_restorable("task-dirs")
         os.unlink(f_gone)
         rc, rec, err = self.e.prune_record(rid, cls="task-dirs")
         self.assertEqual(rc, 0, err)
@@ -963,7 +1004,7 @@ class TestCountsAndStoreParams(BaseCase):
     def test_store_action_work56_closed_parameters(self):
         self.e.make_session("-root-workspace-neutral", "sp", [{"msg": "no cwd"}])
         self.e.make_session("-root-workspace-neutral", "sn", [{"cwd": self.neutral_cwd()}])
-        rid = self.e.upload_and_verify("session-records")
+        rid = self.e.make_restorable("session-records")
         rc, _, err = self.e.prune_record(rid, extra_env={"AP_ARCHIVE_WORK56": "1", "FAKE_SCHEMA_VER": "56"})
         self.assertEqual(rc, 0, err)
         seen = {}

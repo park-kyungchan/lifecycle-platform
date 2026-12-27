@@ -229,24 +229,25 @@ key=$t/key.asc; echo "KEY $rcp_sha" > "$key"; badkey=$t/other-key.asc; echo "KEY
 printf '{"remote":"r:vps-store-backup-enc","recipient":"%s"}\n' "$rcp" > "$t/c.json"
 printf '{"recipient":"%s"}\n' "$rcp" > "$t/c-noremote.json"
 printf '{"remote":"r:vps-store-backup-enc"}\n' > "$t/c-norecipient.json"
-export AP_BACKUP_CONFIG=$t/c.json AP_ARCHIVE_STATE=$state AP_ARCHIVE_ROOTS="$t/tree/a:$t/tree/b" AP_ARCHIVE_NOW=2026-12-11T14:00:00Z
+mkdir -p "$t/proc-none" "$t/plain-cwd"
+export AP_BACKUP_CONFIG=$t/c.json AP_ARCHIVE_STATE=$state AP_ARCHIVE_ROOTS="$t/tree/a:$t/tree/b" AP_ARCHIVE_NOW=2026-12-11T14:00:00Z AP_ARCHIVE_PROC=$t/proc-none
 ep() { date -u -d "$1" +%s; }
-old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-09T14:00:00Z)
+old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-08T14:00:00Z)
 mk() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; touch -d "@$3" "$1"; }
 
 # The scratch tree: two roots, sessions with and without a directory, old and new files, links, and FIFOs where a
 # read of a file outside a session would hang (the run's time limit then fails the test).
 A=$t/tree/a/projects/p1; B=$t/tree/b/projects/p2
-mk "$A/s1.jsonl" '{"s":1}' "$old"; mk "$A/s1/sub/tool.txt" 'tool output of s1' "$old"; ln -s /etc/hostname "$A/s1/link"
-mk "$A/s2.jsonl" '{"s":2}' "$old"                                   # a session with no directory
-mk "$A/s3.jsonl" '{"s":3}' "$old"; mk "$A/s3/new.txt" 'new' "$new"  # one new file: not selected
-mk "$A/s4.jsonl" '{"s":4}' "$new"                                   # new: not selected
-mk "$A/s8.jsonl" '{"s":8}' "$cutoff"                                # at the cutoff, not before it: not selected
+mk "$A/s1.jsonl" '{"s":1,"cwd":"'"$t/plain-cwd"'"}' "$old"; mk "$A/s1/sub/tool.txt" 'tool output of s1' "$old"; ln -s /etc/hostname "$A/s1/link"
+mk "$A/s2.jsonl" '{"s":2,"cwd":"'"$t/plain-cwd"'"}' "$old"           # a session with no directory
+mk "$A/s3.jsonl" '{"s":3,"cwd":"'"$t/plain-cwd"'"}' "$old"; mk "$A/s3/new.txt" 'new' "$new"  # one new file: not selected
+mk "$A/s4.jsonl" '{"s":4,"cwd":"'"$t/plain-cwd"'"}' "$new"           # new: not selected
+mk "$A/s8.jsonl" '{"s":8,"cwd":"'"$t/plain-cwd"'"}' "$cutoff"        # at the cutoff, not before it: not selected
 mk "$t/elsewhere/s5-target.jsonl" '{"s":5}' "$old"; ln -s "$t/elsewhere/s5-target.jsonl" "$A/s5.jsonl"  # a link: no session
 mk "$A/s6.jsonl" '{"s":6}' "$old"; mk "$t/elsewhere/s6dir/x.txt" 'x' "$old"; ln -s "$t/elsewhere/s6dir" "$A/s6"  # a link directory: no session
 mkdir -p "$A/orphan"; mkfifo "$A/orphan/pipe"                       # a directory without a .jsonl file: no session
 mkfifo "$A/notes.fifo" "$t/tree/a/.credentials.json" "$t/tree/a/settings.json"
-mk "$B/s7.jsonl" 'ALPHA-CONTENT-OF-S7' "$old"
+mk "$B/s7.jsonl" '{"s":7,"cwd":"'"$t/plain-cwd"'","text":"ALPHA-CONTENT-OF-S7"}' "$old"
 tree_sums() { find "$t/tree" -type f -exec sha256sum {} + | sort; find "$t/tree" -exec stat -c '%n %Y %s' {} + | sort; }
 tree_sums > "$t/tree.before"
 
@@ -310,8 +311,8 @@ run plan session-records
   && ok "plan on a missing state directory: held_paths_unreadable (exit 2), makes nothing, no process" || bad "plan missing state rc=$rc $(cat "$t/err")"
 seed_held "$state"; state_held_before=$(held_snap "$state"); reset
 run plan session-records
-plan_want='{"class":"session-records","cutoff":"2026-12-09T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1,"left_sessions":0,"left_bytes":0}'
-{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 2 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
+plan_want='{"class":"session-records","cutoff":"2026-12-08T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1,"left_sessions":0,"left_bytes":0}'
+{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 3 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
 { [ "$(state_files)" = "held-paths.json " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state beyond held-paths.json: no lock, log or manifest, held-paths.json unchanged, no process" || bad "plan touched $(state_files) $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
@@ -368,9 +369,9 @@ python3 -I -c '
 import gzip, sys
 sys.stdout.buffer.write(gzip.decompress(open(sys.argv[1], "rb").read()))' "$state/$id.manifest.gz" > "$t/manifest" 2> /dev/null
 msha=$(sha256sum < "$t/manifest" | cut -d' ' -f1)
-{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-2d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
+{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-3d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
   && [ "$(js "$rec" 'r["state"]')" = verified ] && [ "$(js "$rec" 'r["sha256"]')" = "$msha" ]; } \
-  && ok "upload: exit 0, the id <class>-older-2d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
+  && ok "upload: exit 0, the id <class>-older-3d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
 want_manifest=$(python3 -I -c '
 import hashlib, json, os, sys
 rows = []
@@ -381,7 +382,7 @@ rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
 [ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, st_ino, ctime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
 { [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256']" ] \
-  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-09T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
+  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-08T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
   && [ "$(js "$rec" 'r["md5"]')" = "$(md5sum < "$remote/$id.tar.zst.gpg" | cut -d' ' -f1)" ] && [ "$(js "$rec" 'r["remote_bytes"]')" = "$(stat -c %s "$remote/$id.tar.zst.gpg")" ]; } \
@@ -952,10 +953,11 @@ assert not m.effect_matches("unrelated-dir", "/root/workspace/work/unrelated-dir
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
   local td_plan; td_plan=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 1 ] \
+    && [ "$(js "$td_plan" 'r["kept_judged"]')" = 1 ] \
     && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "[]" ] \
     && [ "$(ls -A "$td_state" | tr '\n' ' ')" = "held-paths.json " ] && [ "$(held_snap "$td_state")" = "$td_held_before" ]; } \
-    && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), standing program/host holds resolved" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
+    && ok "task-dirs plan: selects only eligible-old (1 dir, 1 link skipped; eligible-git kept_judged=1), standing program/host holds resolved" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
 
   # Standing hold with EMPTY effect STILL fails closed (holds_unresolved, exit 2)
   python3 -I -c '
@@ -1003,17 +1005,18 @@ json.dump(s, open(p, "w"))' "$t/store.json"
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
   local td_rec td_id
   td_rec=$(out); td_id=$(js "$td_rec" 'r["id"]')
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_rec" 'r["state"]')" = verified ] && [ "$(js "$td_rec" 'r["sessions"]')" = 2 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_rec" 'r["state"]')" = verified ] && [ "$(js "$td_rec" 'r["sessions"]')" = 1 ] \
+    && [ "$(js "$td_rec" 'r["kept_judged"]')" = 1 ] \
     && [ "$(js "$td_rec" 'r["remote"]')" = "r:vps-task-dirs-enc/$td_id.tar.zst.gpg" ] \
     && [ "$(head -c 1 "$td_remote/$td_id.tar.zst.gpg" | od -An -tx1 | tr -d ' ')" = 85 ]; } \
-    && ok "task-dirs upload: encrypted archive verified on vps-task-dirs-enc (ciphertext 0x85)" || bad "task-dirs upload rc=$rc $td_rec $(cat "$t/err")"
+    && ok "task-dirs upload: encrypted archive verified on vps-task-dirs-enc (ciphertext 0x85; eligible-git kept_judged=1)" || bad "task-dirs upload rc=$rc $td_rec $(cat "$t/err")"
 
-  # Manifest contains ONLY eligible-old and eligible-git
+  # Manifest contains ONLY eligible-old (eligible-git is kept by judgement before upload)
   local td_paths
   td_paths=$(python3 -I -c 'import gzip, json, sys; print("\n".join(json.loads(l)["path"] for l in gzip.decompress(open(sys.argv[1], "rb").read()).splitlines()))' "$td_state/$td_id.manifest.gz")
-  { echo "$td_paths" | grep -q 'eligible-old/notes.txt' && echo "$td_paths" | grep -q 'eligible-git/wt/a.txt' \
-    && ! echo "$td_paths" | grep -qE 'edu-lessons|recent-dir|open-intent-dir|held-unit-dir|effect-protected|symlink-dir|escape-target|cwd-busy|dirty-git|untracked-git|detached-git|unpushed-git'; } \
-    && ok "task-dirs manifest: excludes edu-lessons, recent, open-intent, held-unit, effect, symlink, cwd-busy, dirty/untracked/detached/unpushed git" || bad "task-dirs manifest paths: $td_paths"
+  { echo "$td_paths" | grep -q 'eligible-old/notes.txt' \
+    && ! echo "$td_paths" | grep -qE 'eligible-git|edu-lessons|recent-dir|open-intent-dir|held-unit-dir|effect-protected|symlink-dir|escape-target|cwd-busy|dirty-git|untracked-git|detached-git|unpushed-git'; } \
+    && ok "task-dirs manifest: excludes eligible-git, edu-lessons, recent, open-intent, held-unit, effect, symlink, cwd-busy, dirty/untracked/detached/unpushed git" || bad "task-dirs manifest paths: $td_paths"
 
   # check-restore -> restorable, then test work_root_differs refusal, then prune under owner word -> closed
   reset
@@ -1063,9 +1066,9 @@ json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_
   reset
   AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run prune "$re_id" --owner-word w-td-re --client lead-cli --agent lead-agent --session sess-re
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 2 ] \
-    && [ "$(js "$(out)" 'r["kept_protected"]')" -gt 0 ] \
+    && [ "$(js "$(out)" 'r["kept_judged"]')" = 1 ] \
     && [ -f "$work_re/recheck-intent/a.txt" ] && [ -f "$work_re/recheck-cwd/a.txt" ] && [ -f "$work_re/recheck-git/wt/a.txt" ]; } \
-    && ok "task-dirs prune: re-checks open intent, /proc cwd (kept_with_session=2) and repo rule G (kept_protected>0); preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: re-checks open intent, /proc cwd (kept_with_session=2); recheck-git kept_judged=1 at upload; preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
   cp "$t/store.saved" "$t/store.json"
   # P2 regression: another class's uploading record is NOT abandoned when upload task-dirs runs
   python3 -I -c '
@@ -1076,14 +1079,15 @@ open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/lo
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
-    && [ "$(js "$(out)" 'r["deleted"]')" = 1 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 29 ] \
+    && [ "$(js "$(out)" 'r["deleted"]')" = 1 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 0 ] \
+    && [ "$(js "$(out)" 'r["kept_judged"]')" = 1 ] \
     && [ -f "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
     && [ -z "$(find "$work/eligible-old" -type f)" ] \
     && [ -d "$work/edu-lessons" ] && [ -d "$work/recent-dir" ] && [ -d "$work/open-intent-dir" ] \
     && [ -d "$work/held-unit-dir" ] && [ -d "$work/effect-protected" ] && [ -L "$work/symlink-dir" ] \
     && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
     && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
-    && ok "task-dirs prune: eligible-old removed (1 file), eligible-git kept whole by rule G (29 kept_protected), eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+    && ok "task-dirs prune: eligible-old removed (1 file), eligible-git kept_judged=1 before upload, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state AP_ARCHIVE_NOW=2026-12-11T14:25:00Z run upload task-dirs
   local other_state
@@ -1197,12 +1201,33 @@ WRAP
   git -C "$work_pg/partial-git/wt" commit -q -m init
   git -C "$work_pg/partial-git/wt" push -q -u origin main
   find "$work_pg/partial-git" -exec touch -h -d "@$old8" {} +
+  # upload refuses to send partial-git because rule G keeps repos (kept_judged=1).
   reset
   AP_ARCHIVE_WORK=$work_pg AP_ARCHIVE_PROC=$proc_pg AP_ARCHIVE_STATE=$td_state_pg AP_ARCHIVE_NOW=2026-12-11T14:40:00Z run upload task-dirs
-  local pg_id; pg_id=$(js "$(out)" 'r["id"]')
-  local pg_total; pg_total=$(js "$(out)" 'r["files"]')
-  AP_ARCHIVE_WORK=$work_pg AP_ARCHIVE_PROC=$proc_pg AP_ARCHIVE_STATE=$td_state_pg run check-restore "$pg_id" --key-file "$key"
-  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs partial-git check-restore rc=$rc"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r.get("state")')" = nothing_selected ] && [ "$(js "$(out)" 'r.get("kept_judged")')" = 1 ] \
+    || bad "task-dirs partial-git upload refused rc=$rc $(out)"
+  # Build a restorable record directly to still verify prune's interrupted-git retry accounting.
+  local pg_meta; pg_meta=$(python3 -I -c '
+import gzip, hashlib, json, os, sys
+work, st = sys.argv[1], sys.argv[2]
+rows = []
+for dp, _, fns in os.walk(work, followlinks=False):
+    for fn in sorted(fns):
+        fp = os.path.join(dp, fn)
+        if os.path.islink(fp): continue
+        s = os.lstat(fp)
+        h = hashlib.sha256(open(fp, "rb").read()).hexdigest()
+        rows.append({"path": fp[1:], "size": s.st_size, "mtime_ns": s.st_mtime_ns, "st_ino": s.st_ino, "ctime_ns": s.st_ctime_ns, "sha256": h})
+rows.sort(key=lambda r: r["path"])
+man = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+sha = hashlib.sha256(man).hexdigest()
+rid = f"task-dirs-older-3d-20261211T144000Z-{sha[:8]}"
+with gzip.open(os.path.join(st, f"{rid}.manifest.gz"), "wb") as gz: gz.write(man)
+rec = {"id": rid, "class": "task-dirs", "cutoff": "2026-12-08T14:40:00Z", "sessions": 1, "files": len(rows), "bytes": sum(r["size"] for r in rows), "links_skipped": 0, "remote": f"r:vps-task-dirs-enc/{rid}.tar.zst.gpg", "remote_id": "id-pg", "md5": "0"*32, "remote_bytes": 1, "sha256": sha, "recipient_sha256": "1"*64, "state": "restorable", "work_root": work}
+open(os.path.join(st, "log.jsonl"), "a").write(json.dumps(rec, separators=(",", ":")) + "\n")
+print(rid, len(rows))
+' "$work_pg" "$td_state_pg")
+  local pg_id="${pg_meta%% *}" pg_total="${pg_meta##* }"
   local pg_paths
   pg_paths=$(python3 -I -c 'import gzip, json, sys; print("\n".join(json.loads(l)["path"] for l in gzip.decompress(open(sys.argv[1], "rb").read()).splitlines()))' "$td_state_pg/$pg_id.manifest.gz")
   { echo "$pg_paths" | grep -q 'partial-git/wt/a.txt' && echo "$pg_paths" | grep -q 'partial-git/wt/\.git/HEAD'; } \
@@ -1542,8 +1567,8 @@ assert mod.do_plan("archive-cold", now)["files"] == 1
 assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
 assert mod.do_plan("pg-dumps-old", now)["files"] == 1
 assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
-assert mod.do_plan("agy-sessions", now)["files"] == 2
-assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # UUID 1111... only (excludes active 2222, new 3333, not-a-uuid, token)
+ap_agy = mod.do_plan("agy-sessions", now)
+assert ap_agy["files"] == 0 and ap_agy.get("kept_judged") == 1, ap_agy  # dummy .pb without .db kept by judgement; active 2222, new 3333, not-a-uuid, token excluded
 
 # Corpus lock held -> corpus_busy; missing current.json -> corpus_current_unreadable.
 cfd = os.open(os.path.join(w5, "corpus", ".build.lock"), os.O_RDWR)

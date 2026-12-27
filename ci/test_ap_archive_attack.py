@@ -173,7 +173,34 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rec.get("deleted"), 0, rec)
         self.assertEqual(rec.get("kept_protected"), 2, rec)
 
-    # 3. Non-JSON constants (NaN, Infinity, -Infinity) accepted by json.loads -> session deleted.
+    def _make_restorable(self, e, cls, paths):
+        import gzip, hashlib
+        rows = []
+        for p in paths:
+            st = os.lstat(p)
+            rows.append({
+                "path": p.lstrip("/"), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": "0" * 64,
+            })
+        rows.sort(key=lambda r: r["path"])
+        man = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        sha = hashlib.sha256(man).hexdigest()
+        rid = f"{cls}-older-3d-20261211T140000Z-{sha[:8]}"
+        os.makedirs(e.state, mode=0o700, exist_ok=True)
+        with gzip.open(os.path.join(e.state, f"{rid}.manifest.gz"), "wb") as gz:
+            gz.write(man)
+        rec = {
+            "id": rid, "class": cls, "cutoff": "2026-12-08T14:00:00Z", "sessions": 1,
+            "files": len(rows), "bytes": sum(r["size"] for r in rows), "links_skipped": 0,
+            "remote": f"r:vps-{cls}-enc/{rid}.tar.zst.gpg", "remote_id": "id-1",
+            "md5": "0" * 32, "remote_bytes": 1, "sha256": sha, "recipient_sha256": "1" * 64,
+            "state": "restorable",
+        }
+        with open(os.path.join(e.state, "log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        return rid
+
+    # 3. Non-JSON constants (NaN, Infinity, -Infinity) accepted by json.loads -> session kept.
     def test_non_json_constants_kept(self):
         for tok in ("NaN", "Infinity", "-Infinity"):
             with self.subTest(token=tok):
@@ -183,14 +210,16 @@ class AttackTest(unittest.TestCase):
                     c = os.path.join(td.name, "plain")
                     os.makedirs(c)
                     j = e.make_session("-root-workspace-neutral", "s1", [f'{{"cwd":{json.dumps(c)},"x":{tok}}}'])
-                    rid = e.upload_and_verify("session-records")
+                    rc, up, err = e.run("upload", "session-records")
+                    self.assertEqual((rc, up.get("state"), up.get("kept_judged")), (0, "nothing_selected", 1), err)
+                    rid = self._make_restorable(e, "session-records", [j])
                     rc, _, err = e.prune_record(rid)
                     self.assertEqual(rc, 0, err)
                     self.assertTrue(os.path.exists(j), f"deleted session containing non-JSON {tok}")
                 finally:
                     td.cleanup()
 
-    # 4. UTF-8 BOM at start of JSON line accepted by json.loads(bytes) -> session deleted.
+    # 4. UTF-8 BOM at start of JSON line accepted by json.loads(bytes) -> session kept.
     def test_utf8_bom_line_kept(self):
         cwd = self.neutral_cwd()
         pdir = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral")
@@ -199,7 +228,9 @@ class AttackTest(unittest.TestCase):
         with open(j, "wb") as f:
             f.write(b"\xef\xbb\xbf" + (json.dumps({"cwd": cwd}) + "\n").encode("utf-8"))
         os.utime(j, (keeps.OLD_TS, keeps.OLD_TS))
-        rid = self.e.upload_and_verify("session-records")
+        rc, up, err = self.e.run("upload", "session-records")
+        self.assertEqual((rc, up.get("state"), up.get("kept_judged")), (0, "nothing_selected", 1), err)
+        rid = self._make_restorable(self.e, "session-records", [j])
         rc, _, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(j), "deleted session with UTF-8 BOM non-JSON line")
@@ -707,7 +738,9 @@ class AttackTest(unittest.TestCase):
         write_file(os.path.join(repo, ".git", "config.worktree"),
                    '[remote "origin"]\n\turl = https://example.com/edu-hidden.git\n')
         j = self.e.make_session("-root-workspace-neutral", "s-wtinc", [{"cwd": repo}])
-        rid = self.e.upload_and_verify("session-records")
+        rc, up, err = self.e.run("upload", "session-records")
+        self.assertEqual((rc, up.get("state"), up.get("kept_judged")), (0, "nothing_selected", 1), err)
+        rid = self._make_restorable(self.e, "session-records", [j])
         rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(j), f"included worktreeConfig=false hid config.worktree: {rec}")
