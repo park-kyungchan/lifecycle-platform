@@ -471,6 +471,7 @@ class ObservatoryPageApp:
         self._last_show_mono: float | None = None
         self._last_show_state: tuple[str, str, str, bool] = ("", "", "", False)
         self._last_start_mono: float | None = None
+        self._last_start_failed: bool = False
         self._last_seen_mono: float | None = None
         self._copy_digest: str | None = None
 
@@ -691,7 +692,7 @@ class ObservatoryPageApp:
         now_m = time.monotonic()
         with self._lock:
             if self._last_start_mono is not None and (now_m - self._last_start_mono) < START_MIN_INTERVAL:
-                return False, False
+                return False, self._last_start_failed
             self._last_start_mono = now_m
         try:
             proc = subprocess.run(
@@ -705,11 +706,16 @@ class ObservatoryPageApp:
             if proc.returncode == 0:
                 # R10: void the cached pre-start unit reading so answers say writing until the next show.
                 with self._lock:
+                    self._last_start_failed = False
                     self._last_show_mono = time.monotonic()
                     self._last_show_state = ("activating", "", "", False)
                 return True, False
+            with self._lock:
+                self._last_start_failed = True
             return False, True
         except (OSError, subprocess.TimeoutExpired):
+            with self._lock:
+                self._last_start_failed = True
             return False, True
 
     def _unit_state_and_maybe_start(
@@ -719,9 +725,11 @@ class ObservatoryPageApp:
         with self._systemctl_lock:
             active_state, result, cond_result, show_failed = self._systemctl_show_locked()
             running = active_state in ("active", "activating", "reloading")
-            just_started, start_failed = False, False
             if allow_start and not running and needs_start:
                 just_started, start_failed = self._maybe_start_record_locked()
+            else:
+                with self._lock:
+                    just_started, start_failed = False, self._last_start_failed
             return active_state, result, cond_result, show_failed, just_started, start_failed
 
     def _record_seen(self, query: str) -> None:
@@ -863,7 +871,7 @@ class ObservatoryPageApp:
             elif show_failed or start_failed or result != "success" or used_copy:
                 x_obs = "failed"
             else:
-                x_obs = "fresh"
+                x_obs = "old"
             extra = [("Cache-Control", "no-store"), ("X-Observatory", x_obs)]
             if raw_rec is None:
                 return self._make_response(503, headers=extra, is_head=is_head)

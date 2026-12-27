@@ -834,7 +834,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             head, body = app.handle_request("GET", "/record.json", req_hdrs)
             st, hdrs, _ = _parse_http_response(head + body)
             self.assertEqual(st, 200)
-            self.assertEqual(hdrs.get("x-observatory"), "fresh")
+            self.assertEqual(hdrs.get("x-observatory"), "old")
             self.assertEqual((show_calls, start_calls), (2, 1))
 
             # Third GET with the 60s limit over starts the unit a second time.
@@ -892,8 +892,100 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     [c for c in fx.ctl_calls() if c[0] == "start"],
                     [["start", "--no-block", "ap-observatory-record.service"]],
                 )
+                # Next GET and HEAD within 60s still report failed without retrying start.
+                st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method="GET")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("x-observatory"), "failed")
+                st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method="HEAD")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("x-observatory"), "failed")
+                self.assertEqual(
+                    [c for c in fx.ctl_calls() if c[0] == "start"],
+                    [["start", "--no-block", "ap-observatory-record.service"]],
+                )
             finally:
                 fx.stop()
+
+    # spec: specs/ap/observatory-page.md#R9
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r10_failed_start_persists_until_start_succeeds(self) -> None:
+        mod = _load_page_module()
+        self.fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        show_calls = 0
+        start_calls = 0
+        start_outcome: str = "rc1"
+
+        def fake_run(argv, **_kwargs):
+            nonlocal show_calls, start_calls
+            if argv[1] == "show":
+                show_calls += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                )
+            if argv[1] == "start":
+                start_calls += 1
+                if start_outcome == "timeout":
+                    raise subprocess.TimeoutExpired(argv, timeout=5.0)
+                if start_outcome == "rc1":
+                    return subprocess.CompletedProcess(argv, 1)
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        with (
+            mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+            mock.patch.object(mod, "START_MIN_INTERVAL", 60.0),
+        ):
+            # Initial failed start (rc=1) -> failed.
+            head, body = app.handle_request("GET", "/record.json", req_hdrs)
+            st, hdrs, _ = _parse_http_response(head + body)
+            self.assertEqual((st, hdrs.get("x-observatory")), (200, "failed"))
+            self.assertEqual((show_calls, start_calls), (1, 1))
+
+            # Next GET and HEAD within 60s (even after show cache expires) still say failed.
+            for method, exp_show in (("GET", 2), ("HEAD", 3)):
+                head, body = app.handle_request(method, "/record.json", req_hdrs)
+                st, hdrs, _ = _parse_http_response(head + body)
+                self.assertEqual((st, hdrs.get("x-observatory")), (200, "failed"))
+                self.assertNotEqual(hdrs.get("x-observatory"), "fresh")
+                self.assertEqual((show_calls, start_calls), (exp_show, 1))
+
+            # After cooldown, a start that succeeds clears failed -> writing, then old when resting.
+            start_outcome = "ok"
+            with mock.patch.object(mod, "START_MIN_INTERVAL", 0.0):
+                head, body = app.handle_request("GET", "/record.json", req_hdrs)
+                st, hdrs, _ = _parse_http_response(head + body)
+                self.assertEqual((st, hdrs.get("x-observatory")), (200, "writing"))
+                self.assertEqual((show_calls, start_calls), (4, 2))
+
+            for method, exp_show in (("GET", 5), ("HEAD", 6)):
+                head, body = app.handle_request(method, "/record.json", req_hdrs)
+                st, hdrs, _ = _parse_http_response(head + body)
+                self.assertEqual((st, hdrs.get("x-observatory")), (200, "old"))
+                self.assertEqual((show_calls, start_calls), (exp_show, 2))
+
+            # Timeout on start also sticks as failed until a later start succeeds.
+            start_outcome = "timeout"
+            with mock.patch.object(mod, "START_MIN_INTERVAL", 0.0):
+                head, body = app.handle_request("GET", "/record.json", req_hdrs)
+                st, hdrs, _ = _parse_http_response(head + body)
+                self.assertEqual((st, hdrs.get("x-observatory")), (200, "failed"))
+                self.assertEqual((show_calls, start_calls), (7, 3))
+
+            head, body = app.handle_request("GET", "/record.json", req_hdrs)
+            st, hdrs, _ = _parse_http_response(head + body)
+            self.assertEqual((st, hdrs.get("x-observatory")), (200, "failed"))
+            self.assertEqual((show_calls, start_calls), (8, 3))
 
     # spec: specs/ap/observatory-page.md#R9
     # spec: specs/ap/observatory-page.md#R10
@@ -901,6 +993,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
         # Fresh (made_at <= 120s)
         cases = (
             ("ok", -10, "fresh"),
+            ("ok", -300, "old"),
             ("running", -300, "writing"),
             ("exec_condition", -300, "resting"),
             ("cond_no", -300, "resting"),
@@ -908,7 +1001,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
             ("error", -300, "failed"),
         )
         for idx, (mode, age, expected) in enumerate(cases):
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode, age=age):
                 with tempfile.TemporaryDirectory(prefix=f"ox{idx}.") as sub_tmp:
                     fx = ServerFixture(Path(sub_tmp), systemctl_mode=mode)
                     try:
@@ -919,6 +1012,8 @@ class ObservatoryPageServerTest(unittest.TestCase):
                         st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method=method)
                         self.assertEqual(st, 200)
                         self.assertEqual(hdrs.get("x-observatory"), expected)
+                        if age < -120:
+                            self.assertNotEqual(hdrs.get("x-observatory"), "fresh")
                         if mode == "running":
                             self.assertEqual([c for c in fx.ctl_calls() if c[0] == "start"], [])
                             self.assertEqual(len([c for c in fx.ctl_calls() if c[0] == "show"]), 1)
