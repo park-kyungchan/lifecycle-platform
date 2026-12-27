@@ -1268,6 +1268,7 @@ def _run_walk2(ap, scenario, events, stats=None):
         real_unlink = os.unlink
         kill_count = [0]
         kill_drop_writes = [False]
+        kill_dropped_since_write = [False]
         events_enabled = [True]
 
         def apply_event(ev):
@@ -1366,6 +1367,8 @@ def _run_walk2(ap, scenario, events, stats=None):
                 raise SimulatedKill("killed_no_write")
             had_mark = _has_mark(read_last_record())
             ret = real_append(st_self, record)
+            if isinstance(record, dict) and record.get("id") == rid:
+                kill_dropped_since_write[0] = False
             if events_enabled[0] and not had_mark and record.get("state") == "restorable" and record.get("prune_begun"):
                 for ev in list(mark_change_events):
                     mark_change_events.remove(ev)
@@ -1583,6 +1586,8 @@ def _run_walk2(ap, scenario, events, stats=None):
             except SimulatedKill:
                 dropped = kill_drop_writes[0]
                 kill_drop_writes[0] = False
+                if dropped and len(deleted_events) > run_del_before:
+                    kill_dropped_since_write[0] = True
                 _check_post_run_mark(run_del_before, run_fail_before, start_rec, "SimulatedKill")
                 if not dropped and deleted_events and w2_5_err[0] is None:
                     after_rec = read_last_record()
@@ -1701,10 +1706,22 @@ def _run_walk2(ap, scenario, events, stats=None):
             return w2_5_err[0]
         final_rec = read_log()
         total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
-        if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
-            return ("W2.5", f"bytes_freed={final_rec.get('bytes_freed')} != actual_deleted_bytes={total_deleted_bytes}")
-        if final_rec.get("deleted") is not None and final_rec.get("deleted") != len(deleted_events):
-            return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
+        if kill_dropped_since_write[0] and final_rec.get("state") == "restorable":
+            if stats is not None:
+                stats["kill_dropped_excused"] = stats.get("kill_dropped_excused", 0) + 1
+            if not _has_mark(final_rec):
+                return ("W2.5", f"after kill without write, restorable record lacks mark: {final_rec}")
+            got_del = final_rec.get("deleted")
+            if got_del is not None and (type(got_del) is not int or got_del < 0 or got_del > len(deleted_events)):
+                return ("W2.5", f"after kill without write, cumulative deleted={got_del!r} > actual deleted={len(deleted_events)}")
+            got_bf = final_rec.get("bytes_freed")
+            if got_bf is not None and (type(got_bf) is not int or got_bf < 0 or got_bf > total_deleted_bytes):
+                return ("W2.5", f"after kill without write, bytes_freed={got_bf!r} > actual_deleted_bytes={total_deleted_bytes}")
+        else:
+            if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
+                return ("W2.5", f"bytes_freed={final_rec.get('bytes_freed')} != actual_deleted_bytes={total_deleted_bytes}")
+            if final_rec.get("deleted") is not None and final_rec.get("deleted") != len(deleted_events):
+                return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
         if final_rec.get("state") in ("pruned", "closed"):
             if final_rec.get("deleted") != len(deleted_events):
                 return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
@@ -1744,6 +1761,13 @@ def _run_walk2(ap, scenario, events, stats=None):
         end_del = end_rec.get("deleted") if type(end_rec.get("deleted")) is int else 0
         if end_del != len(deleted_events):
             return ("W2.8", f"deleted={end_del} != actual_deleted={len(deleted_events)}")
+        if stats is not None:
+            stats["last_final_state"] = fst
+            stats["last_end_state"] = end_rec.get("state")
+            stats["last_end_deleted"] = end_del
+            stats["last_end_bytes_freed"] = end_bf
+            stats["last_actual_deleted"] = len(deleted_events)
+            stats["last_actual_bytes"] = total_deleted_bytes
 
         return None
 
@@ -1790,7 +1814,7 @@ class ApArchiveWalkTest(unittest.TestCase):
         ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
         seeds = DEFAULT_DELETE_SEEDS
         self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_DELETE must be >= 1, got {seeds}")
-        stats = {"resumed_mid_conv": 0}
+        stats = {"resumed_mid_conv": 0, "kill_dropped_excused": 0}
         for seed in range(seeds):
             rng = random.Random(100000 + seed)
             scenario = _gen_delete_scenario(rng)
@@ -1811,7 +1835,8 @@ class ApArchiveWalkTest(unittest.TestCase):
         if os.environ.get("AP_WALK_REPORT") == "1":
             print(
                 f"walk2_report seeds={seeds}"
-                f" resumed_mid_conv={stats['resumed_mid_conv']}",
+                f" resumed_mid_conv={stats['resumed_mid_conv']}"
+                f" kill_dropped_excused={stats['kill_dropped_excused']}",
                 flush=True,
             )
         if seeds >= 60:
@@ -1823,6 +1848,34 @@ class ApArchiveWalkTest(unittest.TestCase):
         scenario = _gen_delete_scenario(random.Random(100000 + 90))
         res = _run_walk2(ap, scenario, scenario["events"])
         self.assertIsNone(res, f"Walk 2 seed=90 failed: {res}")
+
+    # spec: specs/ap/archive.md#R64
+    def test_walk2_w25_kill_without_write_then_policy_unreadable(self):
+        # Written-out scenario from AP_WALK_SCALE=50 seed=2189 shrunk to 3 events.
+        ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
+        scenario = {
+            "units": [
+                {"sid": UUIDS[0], "n_files": 4, "special": "none", "word": None},
+                {"sid": UUIDS[1], "n_files": 4, "special": "protected_name", "word": "music"},
+                {"sid": UUIDS[2], "n_files": 3, "special": "none", "word": None},
+                {"sid": UUIDS[3], "n_files": 4, "special": "repo", "word": None},
+            ],
+        }
+        events = [
+            {"at_hook": 71, "kind": "kill", "unit_idx": 0, "file_idx": 5},
+            {"at_hook": 46, "kind": "store_fail", "unit_idx": 2, "file_idx": 3},
+            {"at_hook": 29, "kind": "kill", "unit_idx": 1, "file_idx": 6},
+        ]
+        stats = {"kill_dropped_excused": 0}
+        res = _run_walk2(ap, scenario, events, stats=stats)
+        self.assertIsNone(res, f"Walk 2 kill-without-write scenario failed: {res}")
+        self.assertEqual(stats["kill_dropped_excused"], 1)
+        self.assertEqual(stats["last_final_state"], "restorable")
+        self.assertEqual(stats["last_end_state"], "closed")
+        self.assertGreater(stats["last_actual_deleted"], 0)
+        self.assertGreater(stats["last_actual_bytes"], 0)
+        self.assertEqual(stats["last_end_deleted"], stats["last_actual_deleted"])
+        self.assertEqual(stats["last_end_bytes_freed"], stats["last_actual_bytes"])
 
     # spec: specs/ap/archive.md#R64
     def test_walk2_w27_mark_on_interrupt_and_first_unlink_failure(self):
@@ -1938,6 +1991,7 @@ class ApArchiveWalkTest(unittest.TestCase):
                 real_unlink = os.unlink
                 seen_marks = []
                 unlinked = []
+                unlinked_sizes = []
                 created_states = []
                 real_state_cls = ap.State
 
@@ -1954,8 +2008,17 @@ class ApArchiveWalkTest(unittest.TestCase):
                             seen_marks.append(read_last_record(log_path, rid))
                             if mode == "fail_first_unlink" and not unlinked:
                                 raise PermissionError(13, "denied")
+                            if len(unlinked) == 1:
+                                if mode == "exception_before_second":
+                                    raise RuntimeError("boom")
+                                if mode == "signal_before_second":
+                                    os.kill(os.getpid(), signal.SIGTERM)
+                                if mode == "stop_before_second":
+                                    raise ap.Stop(3, "stopped")
+                            fsize = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_size
                             ret = real_unlink(name, *args, dir_fd=dir_fd, **kwargs)
                             unlinked.append(full_path)
+                            unlinked_sizes.append(fsize)
                             if mode == "exception_after_delete":
                                 raise RuntimeError("boom")
                             if mode == "signal_after_delete":
@@ -2001,14 +2064,14 @@ class ApArchiveWalkTest(unittest.TestCase):
                     signal.signal(signal.SIGTERM, prev_sig)
                     for st_obj in created_states:
                         st_obj.unlock()
-                return caught, unlinked, seen_marks, read_last_record(log_path, rid)
+                return caught, unlinked, seen_marks, read_last_record(log_path, rid), unlinked_sizes
 
         for mode, exc_type in (
             ("exception_after_delete", RuntimeError),
             ("signal_after_delete", SystemExit),
             ("stop_after_delete", ap.Stop),
         ):
-            caught, unlinked, seen_marks, after_rec = run_case(mode)
+            caught, unlinked, seen_marks, after_rec, _sizes = run_case(mode)
             self.assertIsInstance(caught, exc_type, f"{mode}: got {caught!r}")
             self.assertEqual(len(unlinked), 1, f"{mode}: expected 1 unlink, got {unlinked}")
             self.assertTrue(has_mark(seen_marks[0]), f"{mode}: unlink lacked mark: {seen_marks[0]}")
@@ -2016,14 +2079,29 @@ class ApArchiveWalkTest(unittest.TestCase):
             if mode == "signal_after_delete":
                 self.assertEqual(caught.code, 128 + signal.SIGTERM)
 
-        caught, unlinked, _seen, after_rec = run_case("fail_first_unlink")
+        for mode, exc_type in (
+            ("exception_before_second", RuntimeError),
+            ("signal_before_second", SystemExit),
+            ("stop_before_second", ap.Stop),
+        ):
+            caught, unlinked, seen_marks, after_rec, unlinked_sizes = run_case(mode)
+            self.assertIsInstance(caught, exc_type, f"{mode}: got {caught!r}")
+            self.assertEqual(len(unlinked), 1, f"{mode}: expected 1 unlink, got {unlinked}")
+            self.assertTrue(has_mark(seen_marks[0]), f"{mode}: unlink lacked mark: {seen_marks[0]}")
+            self.assertTrue(has_mark(after_rec), f"{mode}: post-run record lacked mark: {after_rec}")
+            self.assertEqual(after_rec.get("deleted"), 1, f"{mode}: deleted={after_rec.get('deleted')!r}")
+            self.assertEqual(after_rec.get("bytes_freed"), unlinked_sizes[0], f"{mode}: bytes_freed={after_rec.get('bytes_freed')!r} != {unlinked_sizes[0]}")
+            if mode == "signal_before_second":
+                self.assertEqual(caught.code, 128 + signal.SIGTERM)
+
+        caught, unlinked, _seen, after_rec, _sizes = run_case("fail_first_unlink")
         self.assertIsInstance(caught, ap.Stop)
         self.assertEqual(caught.code, "delete_failed")
         self.assertEqual(unlinked, [])
         self.assertFalse(has_mark(after_rec), f"expected no mark after failed first unlink: {after_rec}")
         self.assertIsNone(after_rec.get("prune_begun"))
 
-        caught, unlinked, _seen, after_rec = run_case("fail_first_unlink", initial_prune_begun="pol-prev")
+        caught, unlinked, _seen, after_rec, _sizes = run_case("fail_first_unlink", initial_prune_begun="pol-prev")
         self.assertIsInstance(caught, ap.Stop)
         self.assertEqual(caught.code, "delete_failed")
         self.assertEqual(unlinked, [])
