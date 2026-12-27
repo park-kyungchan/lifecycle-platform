@@ -648,6 +648,61 @@ class ObservatoryPageServerTest(unittest.TestCase):
         self.assertEqual(len(method_lines), 1)
         self.assertNotIn('"internal"', "\n".join(self.fx.stderr_lines))
 
+    # spec: specs/ap/observatory-page.md#R4
+    def test_r4_request_line_exact_4096_and_4097(self) -> None:
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+
+        class ChunkedConn:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+                self.sent = bytearray()
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def recv(self, n: int) -> bytes:
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)[:n]
+
+            def send(self, view) -> int:
+                b = bytes(view)
+                self.sent.extend(b)
+                return len(b)
+
+            def close(self) -> None:
+                pass
+
+        for req_len, exp_status in ((4096, 200), (4097, 400)):
+            pad_len = req_len - len("GET /?p=") - len(" HTTP/1.1")
+            req_line = f"GET /?p={'a' * pad_len} HTTP/1.1".encode("ascii")
+            self.assertEqual(len(req_line), req_len)
+            raw = (
+                req_line
+                + f"\r\nHost: localhost\r\nTailscale-User-Login: {FAKE_LOGIN}\r\n"
+                f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n".encode("latin-1")
+            )
+            splits = (
+                ("whole_chunks", [raw[:4096], raw[4096:]]),
+                ("first_byte_alone", [raw[:1], raw[1:4097], raw[4097:]]),
+            )
+            for label, chunks in splits:
+                with self.subTest(req_len=req_len, split=label):
+                    conn = ChunkedConn(chunks)
+                    with mock.patch.object(app, "peer_allowed", return_value=True):
+                        app.serve_connection(conn)  # type: ignore[arg-type]
+                    st, _, _ = _parse_http_response(bytes(conn.sent))
+                    self.assertEqual(st, exp_status)
+
     # spec: specs/ap/observatory-page.md#R5
     # spec: specs/ap/observatory-page.md#R6
     def test_paths_traversal_symlinks_hidden_and_release_swap(self) -> None:
@@ -1582,6 +1637,72 @@ class ObservatoryPageServerTest(unittest.TestCase):
                 self.assertEqual((st, body), (503, b""))
                 self.assertEqual(hdrs.get("cache-control"), "no-store")
 
+    # spec: specs/ap/observatory-page.md#R7
+    def test_r7_concurrent_copy_keeps_newer_record(self) -> None:
+        import hashlib
+
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        raw_old = json.dumps(
+            {"v": "observatory-record/v2", "made_at": _iso_offset(-20), "waits": [], "seq": 1}
+        ).encode("utf-8")
+        raw_new = json.dumps(
+            {"v": "observatory-record/v2", "made_at": _iso_offset(-5), "waits": [], "seq": 2}
+        ).encode("utf-8")
+        self.fx.record_path.write_bytes(raw_old)
+
+        t1_in_write = threading.Event()
+        t2_done = threading.Event()
+        orig_write_atomic = mod.write_atomic
+        other_lock_held: list[str] = []
+
+        def slow_write_atomic(path: str, payload: bytes, mode: int = 0o600, *, create_dir: bool = True) -> None:
+            for name, lk in (("_lock", app._lock), ("_systemctl_lock", app._systemctl_lock)):
+                if lk.acquire(blocking=False):
+                    lk.release()
+                else:
+                    other_lock_held.append(name)
+            if payload == raw_old:
+                t1_in_write.set()
+                t2_done.wait(timeout=0.4)
+            orig_write_atomic(path, payload, mode=mode, create_dir=create_dir)
+
+        results: dict[str, tuple[bytes | None, dict[str, object] | None, bool]] = {}
+
+        def run_t1() -> None:
+            results["t1"] = app.resolve_record()
+
+        def run_t2() -> None:
+            try:
+                results["t2"] = app.resolve_record()
+            finally:
+                t2_done.set()
+
+        with mock.patch.object(mod, "write_atomic", side_effect=slow_write_atomic):
+            t1 = threading.Thread(target=run_t1)
+            t1.start()
+            self.assertTrue(t1_in_write.wait(timeout=2.0))
+            self.fx.record_path.write_bytes(raw_new)
+            t2 = threading.Thread(target=run_t2)
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+
+        copy_path = self.fx.state_dir / "record-copy.json"
+        self.assertEqual(other_lock_held, [])
+        self.assertEqual(copy_path.read_bytes(), raw_new)
+        self.assertEqual(app._copy_digest, hashlib.sha256(raw_new).hexdigest())
+
     # spec: specs/ap/observatory-page.md#R8
     def test_r8_deep_entry_near_recursion_limit_keeps_good_entry(self) -> None:
         (self.fx.words_dir / "q-ok.json").write_text(
@@ -1675,6 +1796,106 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     st, hdrs, _ = _parse_http_response(head + body)
                     self.assertEqual((st, hdrs.get("x-observatory")), (200, exp_get_obs))
                     self.assertEqual(start_calls, exp_starts)
+
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r10_freshness_checked_after_show(self) -> None:
+        mod = _load_page_module()
+        base = dt.datetime(2026, 12, 27, 8, 0, 0, tzinfo=dt.timezone.utc)
+        clock = [base + dt.timedelta(seconds=118)]
+
+        class MovingDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock[0] if tz is None else clock[0].astimezone(tz)
+
+        rec = {
+            "v": "observatory-record/v2",
+            "made_at": base.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "waits": [],
+        }
+        self.fx.set_record(rec)
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        start_calls = 0
+
+        def fake_run(argv, **_kwargs):
+            nonlocal start_calls
+            if argv[1] == "show":
+                clock[0] = base + dt.timedelta(seconds=123)
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=(
+                        b"ActiveState=inactive\nResult=success\n"
+                        b"ConditionResult=yes\nConditionTimestampMonotonic=0\n"
+                    ),
+                )
+            if argv[1] == "start":
+                start_calls += 1
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        with (
+            mock.patch.object(mod.dt, "datetime", MovingDateTime),
+            mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+        ):
+            head, body = app.handle_request("GET", "/record.json", req_hdrs)
+            st, hdrs, _ = _parse_http_response(head + body)
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-observatory"), "old")
+        self.assertEqual(start_calls, 0)
+
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r10_no_record_no_copy_resting_success_is_503_failed(self) -> None:
+        mod = _load_page_module()
+        self.fx.record_path.unlink()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        start_calls = 0
+
+        def fake_run(argv, **_kwargs):
+            nonlocal start_calls
+            if argv[1] == "show":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=(
+                        b"ActiveState=inactive\nResult=success\n"
+                        b"ConditionResult=yes\nConditionTimestampMonotonic=0\n"
+                    ),
+                )
+            if argv[1] == "start":
+                start_calls += 1
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        with (
+            mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+        ):
+            head, body = app.handle_request("HEAD", "/record.json", req_hdrs)
+            st, hdrs, resp_body = _parse_http_response(head + body)
+        self.assertEqual((st, resp_body), (503, b""))
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        self.assertEqual(hdrs.get("x-observatory"), "failed")
+        self.assertEqual(start_calls, 0)
 
     # spec: specs/ap/observatory-page.md#R10
     def test_r10_never_started_cond_no_with_failed_start_is_failed_not_resting(self) -> None:
@@ -2357,6 +2578,83 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.assertFalse((real_dir / "q-slash-ok.json").exists())
 
     # spec: specs/ap/observatory-page.md#R12
+    def test_words_dir_empty_and_link_dotdot(self) -> None:
+        mod = _load_page_module()
+        self.assertEqual(mod._trim_words_dir(""), "")
+        self.assertEqual(mod._trim_words_dir("/"), "/")
+        self.assertEqual(mod._trim_words_dir("///"), "/")
+        self.assertEqual(mod._trim_words_dir("/."), "/")
+        self.assertEqual(mod._trim_words_dir("/a/b/./"), "/a/b")
+        self.assertEqual(mod._trim_words_dir("link/../words/"), "link/../words")
+        self.assertEqual(mod._trim_words_dir("a/./b"), "a/./b")
+
+        # Empty --words in a private 0700 working directory holding package.json -> words_unsafe, touches nothing.
+        priv_cwd = self.root / "priv-cwd"
+        priv_cwd.mkdir(mode=0o700)
+        os.chmod(priv_cwd, 0o700)
+        pkg = priv_cwd / "package.json"
+        pkg.write_text('{"name":"demo"}\n', encoding="utf-8")
+        cwd_entry = priv_cwd / "q-cwd.json"
+        cwd_entry.write_text(json.dumps({"id": "q-cwd", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+        for sub_args, stdin_text in (
+            (["put", "--words", ""], json.dumps(self._valid_word(id="q-new"))),
+            (["drop", "q-cwd", "--words", ""], ""),
+            (["list", "--words", ""], ""),
+        ):
+            with self.subTest(empty_words_cmd=sub_args[0]):
+                res = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPT), "words", *sub_args],
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    env=self.env,
+                    cwd=str(priv_cwd),
+                    timeout=10,
+                )
+                lines = res.stdout.splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertEqual((res.returncode, json.loads(lines[0])), (1, {"ok": False, "code": "words_unsafe"}))
+        self.assertEqual(pkg.read_text(encoding="utf-8"), '{"name":"demo"}\n')
+        self.assertTrue(cwd_entry.exists())
+        self.assertFalse((priv_cwd / "q-new.json").exists())
+
+        # "<link>/../words" names the directory that the system means, not what os.path.normpath gives.
+        target_parent = self.root / "target-parent"
+        target_dir = target_parent / "target"
+        real_words = target_parent / "words"
+        other_dir = self.root / "other"
+        wrong_words = other_dir / "words"
+        for d in (target_dir, real_words, other_dir, wrong_words):
+            d.mkdir(parents=True, mode=0o700)
+            os.chmod(d, 0o700)
+        (real_words / "q-real.json").write_text(
+            json.dumps({"id": "q-real", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        (wrong_words / "q-wrong.json").write_text(
+            json.dumps({"id": "q-wrong", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        link = other_dir / "link"
+        os.symlink(str(target_dir), str(link))
+        link_dotdot_words = f"{link}/../words"
+
+        rc, out, _ = self._run_words(["list", "--words", link_dotdot_words])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([item["id"] for item in out["words"]], ["q-real"])  # type: ignore[index]
+
+        rc, out, _ = self._run_words(
+            ["put", "--words", link_dotdot_words],
+            json.dumps(self._valid_word(id="q-added")),
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertTrue((real_words / "q-added.json").exists())
+        self.assertFalse((wrong_words / "q-added.json").exists())
+
+        rc, out, _ = self._run_words(["drop", "q-added", "--words", link_dotdot_words])
+        self.assertEqual((rc, out), (0, {"ok": True, "id": "q-added"}))
+        self.assertFalse((real_words / "q-added.json").exists())
+        self.assertTrue((wrong_words / "q-wrong.json").exists())
+
+    # spec: specs/ap/observatory-page.md#R12
     def test_words_list_at_requires_time_and_handles_surrogate_at(self) -> None:
         self.words_dir.mkdir(mode=0o700)
         os.chmod(self.words_dir, 0o700)
@@ -2365,6 +2663,18 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         )
         (self.words_dir / "q-valid-off.json").write_text(
             json.dumps({"id": "q-valid-off", "at": "2026-12-01T09:00:00+09:00"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-lower-tz.json").write_text(
+            json.dumps({"id": "q-lower-tz", "at": "2026-12-01t00:00:00z"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-frac.json").write_text(
+            json.dumps({"id": "q-frac", "at": "2026-12-01T00:00:00.000Z"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-trail-nl.json").write_text(
+            json.dumps({"id": "q-trail-nl", "at": "2026-12-01T00:00:00Z\n"}), encoding="utf-8"
+        )
+        (self.words_dir / "q-bad-cal.json").write_text(
+            json.dumps({"id": "q-bad-cal", "at": "2026-02-30T00:00:00Z"}), encoding="utf-8"
         )
         (self.words_dir / "q-bad-str.json").write_text(
             json.dumps({"id": "q-bad-str", "at": "not-a-time"}), encoding="utf-8"
@@ -2378,20 +2688,63 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         (self.words_dir / "q-surrogate-at.json").write_text(
             '{"id":"q-surrogate-at","at":"\\ud800"}', encoding="utf-8"
         )
+        (self.words_dir / "q-surrogate-sep.json").write_text(
+            '{"id":"q-surrogate-sep","at":"2026-12-01\\ud80000:00:00Z"}', encoding="utf-8"
+        )
+        (self.words_dir / "q-broken.json").write_text("{not-json", encoding="utf-8")
+        (self.words_dir / "q-array.json").write_text("[1,2]", encoding="utf-8")
+        (self.words_dir / "q-dup.json").write_text(
+            '{"id":"q-dup","at":"2026-12-01T00:00:00Z","at":"2026-12-01T00:00:00Z"}', encoding="utf-8"
+        )
+        (self.words_dir / "q-bad-utf8.json").write_bytes(b"\xff\xfe")
+        (self.words_dir / "q-oversized.json").write_bytes(b"{" + b" " * 65536 + b"}")
+        os.symlink(str(self.words_dir / "q-valid-z.json"), str(self.words_dir / "q-symlink.json"))
         rc, out, _ = self._run_words(["list", "--words", str(self.words_dir)])
         self.assertEqual(rc, 0, out)
         by_id = {item["id"]: item["at"] for item in out["words"]}  # type: ignore[index]
         self.assertEqual(
             by_id,
             {
+                "q-array": None,
+                "q-bad-cal": None,
                 "q-bad-str": None,
+                "q-bad-utf8": None,
+                "q-broken": None,
+                "q-dup": None,
+                "q-frac": None,
                 "q-int": None,
+                "q-lower-tz": None,
                 "q-naive": None,
+                "q-oversized": None,
                 "q-surrogate-at": None,
-                "q-valid-off": "2026-12-01T09:00:00+09:00",
+                "q-surrogate-sep": None,
+                "q-trail-nl": None,
+                "q-valid-off": None,
                 "q-valid-z": "2026-12-01T00:00:00Z",
             },
         )
+        # An unreadable regular file (PermissionError) is also listed with null (works even as root).
+        mod = _load_page_module()
+        (self.words_dir / "q-perm.json").write_text(
+            json.dumps({"id": "q-perm", "at": "2026-12-01T00:00:00Z"}), encoding="utf-8"
+        )
+        orig_read = mod.read_regular_nofollow
+
+        def deny_perm(path: str, max_bytes: int, *, private_uid: int | None = None) -> bytes:
+            if os.path.basename(path) == "q-perm.json":
+                raise PermissionError(13, "denied")
+            return orig_read(path, max_bytes, private_uid=private_uid)
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod, "read_regular_nofollow", side_effect=deny_perm),
+            mock.patch.object(mod.sys, "stdout", buf),
+        ):
+            rc = mod.cmd_words_list(str(self.words_dir))
+        self.assertEqual(rc, 0)
+        by_id_perm = {item["id"]: item["at"] for item in json.loads(buf.getvalue())["words"]}
+        self.assertIn("q-perm", by_id_perm)
+        self.assertIsNone(by_id_perm["q-perm"])
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_refusals_never_repeat_found_text(self) -> None:
@@ -2549,6 +2902,24 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             json.dumps(self._valid_word(id="q-digits-spaces", what="1 " * 600)),
         )
         self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_ipv4_after_dots_and_five_part_version(self) -> None:
+        mod = _load_page_module()
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            for text in ("from...100.101.102.103", "timeout.100.101.102.103"):
+                with self.subTest(refused=text):
+                    err = mod.scan_word_texts([("what", text)])
+                    self.assertEqual(err, ("address", "what"))
+                    self.assertNotIn("100.101.102.103", json.dumps(err))
+            self.assertIsNone(mod.scan_word_texts([("what", "version 1.2.3.4.5 ok")]))
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_plus82_money_variants_and_nfc(self) -> None:
