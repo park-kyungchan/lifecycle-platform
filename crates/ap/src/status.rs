@@ -1158,7 +1158,7 @@ fn front_door(
     brief.extend(front_lines(&rows, now, own, extra, installed));
     Ok(json!({"brief": brief}))
 }
-/// Reviews before this installation seldom name their author.
+/// Reviews that started before this moment, when the lineage of author runs was installed, seldom name their author run.
 const BUILDERS_NAMED_SINCE: &str = "2026-12-27T01:23:00Z";
 /// One fixed line of `sql_builder_outcomes` since the later of 14 days ago and
 /// `BUILDERS_NAMED_SINCE` (R63), bounded to `FRONT_WIDE` bytes by naming fewer than 4 rows when
