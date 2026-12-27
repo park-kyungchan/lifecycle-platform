@@ -306,9 +306,15 @@ class ServerFixture:
             if self.proc.poll() is not None:
                 raise AssertionError(f"server exited early rc={self.proc.returncode}: {self.stderr_lines}")
             if self.sock_path.exists():
-                return
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(0.2)
+                        probe.connect(str(self.sock_path))
+                    return
+                except OSError:
+                    pass
             time.sleep(0.02)
-        raise AssertionError("server socket did not appear within 5s")
+        raise AssertionError("server socket did not accept connections within 5s")
 
     def stop(self) -> None:
         if self.proc is None:
