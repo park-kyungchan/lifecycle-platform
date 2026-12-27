@@ -605,10 +605,18 @@ class ObservatoryPageServerTest(unittest.TestCase):
                 self.assertEqual((st, body), (404, b""))
                 self.fx.assert_sec_headers(hdrs, self)
 
-        # File over 4,194,304 bytes is 404
+        # File over 2,097,152 bytes is 404; file of exact limit is 200.
+        exact_limit = self.fx.rel_v1 / "site" / "exact.png"
+        with exact_limit.open("wb") as fh:
+            fh.truncate(2 * 1024 * 1024)
+        st, hdrs, body = _http_req(self.fx.sock_path, "/exact.png", method="HEAD")
+        self.assertEqual(st, 200)
+        self.assertEqual(int(hdrs["content-length"]), 2 * 1024 * 1024)
+        self.fx.assert_sec_headers(hdrs, self)
+
         oversized = self.fx.rel_v1 / "site" / "oversized.png"
         with oversized.open("wb") as fh:
-            fh.truncate(4 * 1024 * 1024 + 1)
+            fh.truncate(2 * 1024 * 1024 + 1)
         st, hdrs, body = _http_req(self.fx.sock_path, "/oversized.png")
         self.assertEqual((st, body), (404, b""))
         self.fx.assert_sec_headers(hdrs, self)
@@ -1190,6 +1198,20 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     entered.set()
             release.wait(timeout=2.0)
 
+        sockopts: list[tuple[int, int, int]] = []
+
+        class FakeConn:
+            def __init__(self, fail_sockopt: bool = False) -> None:
+                self._fail_sockopt = fail_sockopt
+
+            def setsockopt(self, level: int, optname: int, value: int) -> None:
+                sockopts.append((level, optname, value))
+                if self._fail_sockopt:
+                    raise OSError(_errno.EINVAL, "bad opt")
+
+            def close(self) -> None:
+                pass
+
         class FakeSrv:
             def accept(self):
                 nonlocal accept_calls
@@ -1200,7 +1222,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     third_accepted.set()
                     stop.set()
                     raise socket.timeout()
-                return (object(), None)
+                return (FakeConn(fail_sockopt=(n == 2)), None)
 
         stop = threading.Event()
         with (
@@ -1218,12 +1240,20 @@ class ObservatoryPageServerTest(unittest.TestCase):
             self.assertTrue(third_accepted.wait(timeout=2.0))
             th.join(timeout=2.0)
             self.assertFalse(th.is_alive())
+        self.assertEqual(
+            sockopts,
+            [
+                (socket.SOL_SOCKET, socket.SO_SNDBUF, 65536),
+                (socket.SOL_SOCKET, socket.SO_SNDBUF, 65536),
+            ],
+        )
 
-        # On OSError from accept(), slot is released and the loop rests briefly.
+        # On OSError from accept(), slot is released and the loop rests via time.sleep (not stop_event.wait).
         orig_backoff = mod.ACCEPT_ERROR_BACKOFF
         mod.ACCEPT_ERROR_BACKOFF = 0.05
         err_calls = 0
         stop2 = threading.Event()
+        sleep_args: list[float] = []
 
         class ErrSrv:
             def accept(self):
@@ -1234,14 +1264,184 @@ class ObservatoryPageServerTest(unittest.TestCase):
                 raise OSError(_errno.EMFILE, "too many open files")
 
         try:
-            t0 = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            with (
+                mock.patch.object(stop2, "wait", side_effect=AssertionError("stop_event.wait must not be called")),
+                mock.patch.object(mod.time, "sleep", side_effect=sleep_args.append),
+                concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+            ):
                 mod._accept_loop(ErrSrv(), pool, app, stop2, 1)
-            elapsed = time.monotonic() - t0
             self.assertEqual(err_calls, 3)
-            self.assertGreaterEqual(elapsed, 0.08)
+            self.assertEqual(sleep_args, [0.05, 0.05])
         finally:
             mod.ACCEPT_ERROR_BACKOFF = orig_backoff
+
+    # spec: specs/ap/observatory-page.md#R4
+    def test_accept_loop_releases_slot_once_when_submit_fails_after_queueing(self) -> None:
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+
+        for mode in ("raise_only", "queued_then_worker_runs", "worker_runs_before_raise"):
+            with self.subTest(mode=mode):
+                stop = threading.Event()
+                close_count = 0
+                serve_count = 0
+                pending: list[tuple] = []
+                accepted = 0
+
+                class DummyConn:
+                    def setsockopt(self, *_args) -> None:
+                        pass
+
+                    def close(self) -> None:
+                        nonlocal close_count
+                        close_count += 1
+
+                class OneConnSrv:
+                    def accept(self):
+                        nonlocal accepted
+                        accepted += 1
+                        if accepted == 1:
+                            return (DummyConn(), None)
+                        stop.set()
+                        raise socket.timeout()
+
+                class FakePool:
+                    def submit(self, fn, *args):
+                        if mode == "queued_then_worker_runs":
+                            pending.append((fn, args))
+                        elif mode == "worker_runs_before_raise":
+                            fn(*args)
+                        raise RuntimeError("synthetic submit failure")
+
+                def fake_serve(c) -> None:
+                    nonlocal serve_count
+                    serve_count += 1
+                    c.close()
+
+                with mock.patch.object(app, "serve_connection", side_effect=fake_serve):
+                    # max_concurrent=1 with BoundedSemaphore: a double release raises ValueError,
+                    # and a missing release would hang the loop after the first connection.
+                    mod._accept_loop(OneConnSrv(), FakePool(), app, stop, 1)  # type: ignore[arg-type]
+                    for fn, args in pending:
+                        fn(*args)
+
+                self.assertEqual(accepted, 2)
+                self.assertEqual(close_count, 1)
+                self.assertEqual(serve_count, 1 if mode == "worker_runs_before_raise" else 0)
+
+    # spec: specs/ap/observatory-page.md#R4
+    # spec: specs/ap/observatory-page.md#R15
+    def test_unexpected_exception_returns_500_empty_and_logs_internal(self) -> None:
+        mod = _load_page_module()
+        secret_msg = "synthetic-boom-secret-text"
+        req = (
+            f"GET / HTTP/1.1\r\nHost: localhost\r\n"
+            f"Tailscale-User-Login: {FAKE_LOGIN}\r\n"
+            f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n"
+        ).encode("latin-1")
+
+        # Post-peer exception -> 500 with empty body and one "internal" log line without exception text.
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        log_buf = io.StringIO()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(log_buf),
+        )
+        try:
+            with (
+                mock.patch.object(app, "peer_allowed", return_value=True),
+                mock.patch.object(app, "handle_request", side_effect=RuntimeError(secret_msg)),
+            ):
+                th = threading.Thread(target=app.serve_connection, args=(a,), daemon=True)
+                th.start()
+                b.settimeout(2.0)
+                b.sendall(req)
+                chunks: list[bytes] = []
+                while True:
+                    data = b.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                th.join(timeout=2.0)
+                self.assertFalse(th.is_alive())
+            st, hdrs, body = _parse_http_response(b"".join(chunks))
+            self.assertEqual((st, body), (500, b""))
+            self.assertEqual(hdrs.get("content-length"), "0")
+            self.fx.assert_sec_headers(hdrs, self)
+            lines = [ln for ln in log_buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0]).get("code"), "internal")
+            self.assertNotIn(secret_msg, log_buf.getvalue())
+        finally:
+            b.close()
+
+        # Pre-peer exception -> zero bytes (R2) and one "internal" log line without exception text.
+        a2, b2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        log_buf2 = io.StringIO()
+        app2 = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(log_buf2),
+        )
+        try:
+            with mock.patch.object(app2, "peer_allowed", side_effect=RuntimeError(secret_msg)):
+                th2 = threading.Thread(target=app2.serve_connection, args=(a2,), daemon=True)
+                th2.start()
+                b2.settimeout(2.0)
+                raw = b2.recv(65536)
+                th2.join(timeout=2.0)
+                self.assertFalse(th2.is_alive())
+            self.assertEqual(raw, b"")
+            lines2 = [ln for ln in log_buf2.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines2), 1)
+            self.assertEqual(json.loads(lines2[0]).get("code"), "internal")
+            self.assertNotIn(secret_msg, log_buf2.getvalue())
+        finally:
+            b2.close()
+
+    # spec: specs/ap/observatory-page.md#R9
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r9_made_at_overflow_counts_as_no_time(self) -> None:
+        mod = _load_page_module()
+        self.assertIsNone(mod.parse_ts("0001-01-01T00:00:00+14:00"))
+        self.assertIsNone(mod.parse_ts("9999-12-31T23:59:59-14:00"))
+
+        rec = {"v": "observatory-record/v2", "made_at": "0001-01-01T00:00:00+14:00", "waits": []}
+        self.fx.set_record(rec)
+        self.fx.start()
+
+        # HEAD gives the record as old (never fresh) without starting the service.
+        st, hdrs, body = _http_req(self.fx.sock_path, "/record.json", method="HEAD")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-observatory"), "old")
+        self.assertEqual([c for c in self.fx.ctl_calls() if c[0] == "start"], [])
+
+        # GET gives the record and starts ap-observatory-record.service per R9.
+        st, hdrs, body = _http_req(self.fx.sock_path, "/record.json", method="GET")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-observatory"), "writing")
+        self.assertEqual(json.loads(body), rec)
+        self.assertEqual(
+            [c for c in self.fx.ctl_calls() if c[0] == "start"],
+            [["start", "--no-block", "ap-observatory-record.service"]],
+        )
 
     # spec: specs/ap/observatory-page.md#R4
     def test_head_and_body_sent_apart_no_body_copy(self) -> None:
@@ -1920,6 +2120,11 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             plus82_c = "+8210" + "00000000"
             plus82_d = "+82 010-" + "0000-0000"
             plus82_e = "+82 (0)10-" + "0000-0000"
+            plus82_f = "(+82) 10-" + "0000-0000"
+            plus82_g = "(+82)-10-" + "0000-0000"
+            plus82_h = "(+82)10-" + "0000-0000"
+            plus82_i = "(+82) 010-" + "0000-0000"
+            plus82_j = "(+82) (0)10-" + "0000-0000"
 
             refusals = (
                 ("nfd_pupil", "what", f"Ask {nfd_pupil} now.", "pupil_term", nfd_pupil),
@@ -1928,6 +2133,11 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 ("plus82_compact", "what", f"Call {plus82_c}.", "person_number", plus82_c),
                 ("plus82_zero", "what", f"Call {plus82_d}.", "person_number", plus82_d),
                 ("plus82_paren_zero", "what", f"Call {plus82_e}.", "person_number", plus82_e),
+                ("plus82_bracket_space", "what", f"Call {plus82_f}.", "person_number", plus82_f),
+                ("plus82_bracket_dash", "what", f"Call {plus82_g}.", "person_number", plus82_g),
+                ("plus82_bracket_compact", "what", f"Call {plus82_h}.", "person_number", plus82_h),
+                ("plus82_bracket_zero", "what", f"Call {plus82_i}.", "person_number", plus82_i),
+                ("plus82_bracket_paren_zero", "what", f"Call {plus82_j}.", "person_number", plus82_j),
                 ("unit_space_sip", "what", "\uc2ed \uc6d0", "money", "\uc2ed \uc6d0"),
                 ("unit_space_baek", "what", "\ubc31 \uc6d0", "money", "\ubc31 \uc6d0"),
                 ("unit_space_cheon", "what", "\ucc9c \uc6d0", "money", "\ucc9c \uc6d0"),
@@ -1949,6 +2159,31 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 ("usd_lower_before_num", "what", "cost usd 1,200.50", "money", "usd 1,200.50"),
                 ("nfd_manwon", "what", f"cost {nfd_manwon}", "money", nfd_manwon),
                 ("nfd_man_won", "what", f"cost {nfd_man_won}", "money", nfd_man_won),
+                ("money_oman_won", "what", "\uc624\ub9cc \uc6d0", "money", "\uc624\ub9cc \uc6d0"),
+                ("money_samsipman_won", "what", "\uc0bc\uc2ed\ub9cc \uc6d0", "money", "\uc0bc\uc2ed\ub9cc \uc6d0"),
+                ("money_man_won_exact", "what", "\ub9cc \uc6d0", "money", "\ub9cc \uc6d0"),
+                ("money_manwon_exact", "what", "\ub9cc\uc6d0", "money", "\ub9cc\uc6d0"),
+                ("money_i_man_won_eul", "what", "\uc774 \ub9cc \uc6d0\uc744", "money", "\uc774 \ub9cc \uc6d0\uc744"),
+                ("money_5000_won_imnida", "what", "5,000 \uc6d0\uc785\ub2c8\ub2e4", "money", "5,000 \uc6d0\uc785\ub2c8\ub2e4"),
+                ("money_5000won_tight", "what", "5000\uc6d0", "money", "5000\uc6d0"),
+                ("money_3man_won", "what", "3\ub9cc \uc6d0", "money", "3\ub9cc \uc6d0"),
+                ("money_50_usd_trail", "what", "50 USD", "money", "50 USD"),
+                ("money_50usd_tight", "what", "50USD", "money", "50USD"),
+                ("money_5man_usd", "what", "5\ub9cc USD", "money", "5\ub9cc USD"),
+                ("money_5man_dollar", "what", "5\ub9cc \ub2ec\ub7ec", "money", "5\ub9cc \ub2ec\ub7ec"),
+                ("money_5man_dollar_ga", "what", "5\ub9cc \ub2ec\ub7ec\uac00", "money", "5\ub9cc \ub2ec\ub7ec\uac00"),
+                ("money_50_dollar_imnida", "what", "50 \ub2ec\ub7ec\uc785\ub2c8\ub2e4", "money", "50 \ub2ec\ub7ec\uc785\ub2c8\ub2e4"),
+                ("money_100_won_exact", "what", "100 won", "money", "100 won"),
+                ("money_12_dollars_exact", "what", "12 dollars", "money", "12 dollars"),
+                ("money_12_dollar_sign", "what", "12$", "money", "12$"),
+                ("money_dollar_5", "what", "$5", "money", "$5"),
+                ("money_usd_50_exact", "what", "USD 50", "money", "USD 50"),
+                ("money_subaek_won", "what", "\uc218\ubc31 \uc6d0", "money", "\uc218\ubc31 \uc6d0"),
+                ("money_myeotman_won", "what", "\uba87\ub9cc \uc6d0", "money", "\uba87\ub9cc \uc6d0"),
+                ("money_100_won_apostrophe_space", "what", "100 won' value", "money", "100 won"),
+                ("money_12_dollars_apostrophe_space", "what", "12 dollars' value", "money", "12 dollars"),
+                ("money_no_space_won_hangul", "what", "5000\uc6d0\uaca9", "money", "5000\uc6d0\uaca9"),
+                ("money_gujo_won_no_follow", "what", "\uad6c\uc870 \uc6d0", "money", "\uad6c\uc870 \uc6d0"),
             )
             for label, field, text, exp_code, needle in refusals:
                 with self.subTest(label=label):
@@ -1956,29 +2191,68 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                     self.assertEqual(err, (exp_code, field))
                     self.assertNotIn(needle, json.dumps(err))
 
-            # Allowed non-money words and identifiers
+            # Every allowed particle after a space for won and dollar must refuse.
+            for ch in "\uc744\uc740\uc774\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\uc73c\uc785\uae4c\ubd80\uacfc":
+                with self.subTest(won_particle=ch):
+                    self.assertTrue(mod.has_money(f"100 \uc6d0{ch}"))
+            for ch in "\ub97c\ub294\uac00\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\ub85c\uc785\uae4c\ubd80\uc640":
+                with self.subTest(dollar_particle=ch):
+                    self.assertTrue(mod.has_money(f"100 \ub2ec\ub7ec{ch}"))
+
+            # Allowed non-money words, ordinary Korean sentences, contractions, and shell variables
             for safe in (
                 "he won the race",
                 "100 wonderful items",
                 "no dollar sign here",
                 "myusd 10",
                 "100mykrw",
+                "50 USDx",
+                "12 dollar's worth",
+                "12 dollar\u2019s worth",
+                "echo 5 $_VAR",
+                "echo 5 $(cmd)",
+                "\ube4c\ub4dc\ub294 \ud1b5\uacfc\ud588\uc9c0\ub9cc \uc6d0\uc778\uc740 \uc544\uc9c1 \ubaa8\ub985\ub2c8\ub2e4.",
+                "\ud558\uc9c0\ub9cc \uc6d0\ub798 \uadf8\ub807\uc2b5\ub2c8\ub2e4",
+                "\uc774 \ud30c\uc77c\ub9cc \uc6d0\ubcf8\ub300\ub85c \ub450\uae30",
+                "\ucc38\uc870 \uc6d0\ubcf8",
+                "\uad6c\uc870 \uc6d0\uce59",
+                "PR 1201 \uc6d0\uaca9 \ube0c\ub79c\uce58",
+                "3 \uc6d0\uce59",
+                "Wave 2 won't start until you answer.",
+                "PR 1201 won\u2019t merge.",
+                "kill -9 $PID",
+                "tail -n 50 $LOG",
+                "echo 5 ${X}",
+                "\uc9c1\uc6d0 \ud559\uc6d0 \uc9c0\uc6d0",
+                "\ud558\uc9c0\ub9cc \uc6d0",
+                "\ucc38\uc870 \uc6d0",
+                "\ud30c\uc77c\ub9cc \uc6d0",
+                "\ub9cc \ub2ec\ub7ec",
             ):
                 with self.subTest(safe=safe):
                     self.assertIsNone(mod.scan_word_texts([("what", safe)]))
+
+            # Repeated unit/dollar spans without digits must stay linear time.
+            t0 = time.monotonic()
+            self.assertFalse(mod.has_money("\ub9cc \ub2ec\ub7ec " * 200))
+            self.assertFalse(mod.has_money("1 " * 600))
+            self.assertLess(time.monotonic() - t0, 1.0)
         finally:
             if old_root is None:
                 os.environ.pop("AP_OBSERVATORY_ROOT", None)
             else:
                 os.environ["AP_OBSERVATORY_ROOT"] = old_root
 
-        # CLI check for one NFD pupil hit, one +82 hit, USD, and spaced unit (writes nothing)
+        # CLI check for one NFD pupil hit, +82 hits (including bracketed), USD, and spaced unit (writes nothing)
         nfd_pupil_cli = unicodedata.normalize("NFD", "\uac00\uc0c1\ud559\uc0dd")
         plus82_cli = "+82 10-" + "0000-0000"
+        plus82_bracket_cli = "(+82) 10-" + "0000-0000"
         for text, exp_code in (
             (f"Ask {nfd_pupil_cli}.", "pupil_term"),
             (f"Call {plus82_cli}.", "person_number"),
+            (f"Call {plus82_bracket_cli}.", "person_number"),
             ("cost USD 50", "money"),
+            ("cost 50 USD", "money"),
             ("cost \ub9cc \uc6d0", "money"),
         ):
             rc, out, raw_out = self._run_words(
@@ -1989,6 +2263,18 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             self.assertEqual(out, {"ok": False, "code": exp_code, "field": "what"})
             self.assertNotIn(text, raw_out)
         self.assertFalse(self.words_dir.exists())
+
+        # CLI check that ordinary sentences with won/dollar/variables pass
+        rc, out, _ = self._run_words(
+            ["put", "--words", str(self.words_dir)],
+            json.dumps(
+                self._valid_word(
+                    id="q-ordinary-r13",
+                    what="\ube4c\ub4dc\ub294 \ud1b5\uacfc\ud588\uc9c0\ub9cc \uc6d0\uc778\uc740 \uc544\uc9c1 \ubaa8\ub985\ub2c8\ub2e4. Wave 2 won't start. kill -9 $PID",
+                )
+            ),
+        )
+        self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_roster_unreadable_refuses(self) -> None:
@@ -2050,6 +2336,7 @@ class ObservatoryPageUnitTest(unittest.TestCase):
             "BindReadOnlyPaths=/run/systemd",
             "CPUQuota=20%",
             "MemoryMax=96M",
+            "TimeoutStopSec=15",
         ):
             self.assertIn(required, svc)
         self.assertEqual(

@@ -51,11 +51,12 @@ SYSTEMCTL_TIMEOUT = 5.0
 SOCKET_TIMEOUT = 10.0
 ACCEPT_ERROR_BACKOFF = 0.05
 SEND_CHUNK_BYTES = 65536
+CONN_SNDBUF_BYTES = 65536
 MAX_CONCURRENT = 16
 MAX_REQ_LINE_BYTES = 4096
 MAX_HEADERS_BYTES = 16384
 MAX_ALLOW_BYTES = 65536
-MAX_RECORD_BYTES = 4 * 1024 * 1024
+MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_RELEASE_META_BYTES = 65536
 MAX_WORD_FILE_BYTES = 65536
 MAX_STDIN_BYTES = 256 * 1024
@@ -91,12 +92,22 @@ ROLE_RE = re.compile(r"^lead-[a-z0-9-]{1,60}$")
 DID_WORD_RE = re.compile(r"^[a-z]{1,16}$")
 DIGITS_RE = re.compile(r"^[0-9]+$")
 INT_1_20000_RE = re.compile(r"^[0-9]{1,5}$")
-_MONEY_UNITS = "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870"
-_MONEY_END_CHARS = frozenset("0123456789" + _MONEY_UNITS)
-_MONEY_BODY_CHARS = frozenset("0123456789,." + _MONEY_UNITS)
-_MONEY_UNIT_END_RE = re.compile(r"\uc6d0|KRW(?![A-Za-z])", re.IGNORECASE)
+_MONEY_NUM_SYLLABLES = frozenset(
+    "\uc77c\uc774\uc0bc\uc0ac\uc624\uc721\ub959\uce60\ud314\uad6c"
+    "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870\uc218\uba87"
+)
+_MONEY_UNITS = frozenset("\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870")
+_MONEY_END_CHARS = frozenset("0123456789") | _MONEY_UNITS
+_MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
+_WON_FOLLOW_CHARS = frozenset(
+    "\uc744\uc740\uc774\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\uc73c\uc785\uae4c\ubd80\uacfc"
+)
+_DOLLAR_FOLLOW_CHARS = frozenset(
+    "\ub97c\ub294\uac00\uc758\uc5d0\ub3c4\ub9cc\uc815\uc529\uc9dc\ub85c\uc785\uae4c\ubd80\uc640"
+)
+_MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
 _MONEY_AFTER_RE = re.compile(
-    r"(?:(?<![A-Za-z])(?:won|dollars?)(?![A-Za-z])|[\u20a9\uffe6$])",
+    r"(?:(?<![A-Za-z])(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{(]))",
     re.IGNORECASE,
 )
 _MONEY_SYMBOL_RE = re.compile(
@@ -104,7 +115,7 @@ _MONEY_SYMBOL_RE = re.compile(
     re.IGNORECASE,
 )
 KR_MOBILE_INTL_RE = re.compile(
-    r"(?<![0-9])\+82[- ]?(?:0|\(0\))?1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
+    r"(?<![0-9])(?:\+82|\(\+82\))[- ]?(?:0|\(0\))?1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
 )
 IPV4_RE = re.compile(
     r"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
@@ -150,6 +161,7 @@ HTTP_REASONS = {
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
+    500: "Internal Server Error",
     503: "Service Unavailable",
 }
 
@@ -173,9 +185,9 @@ def parse_ts(v: object) -> dt.datetime | None:
         return None
     try:
         d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
-    except ValueError:
+        return d.astimezone(dt.timezone.utc) if d.tzinfo else None
+    except (ValueError, OverflowError):
         return None
-    return d.astimezone(dt.timezone.utc) if d.tzinfo else None
 
 
 def root_path(p: str) -> str:
@@ -1047,12 +1059,14 @@ class ObservatoryPageApp:
             self._send_bytes(conn, body)
 
     def serve_connection(self, conn: socket.socket) -> None:
+        peer_ok = False
         try:
             conn.settimeout(SOCKET_TIMEOUT)
             # R2: verify SO_PEERCRED before sending or reading a single byte.
             if not self.peer_allowed(conn):
                 self.logger.refused("peer_refused")
                 return
+            peer_ok = True
             method, target, headers, extra_or_err = self._read_http_request(conn)
             if method is None:
                 if extra_or_err == "empty":
@@ -1083,6 +1097,14 @@ class ObservatoryPageApp:
                 return
             head, body = self.handle_request(method, target, headers)
             self._send_response(conn, head, body)
+        except Exception:
+            self.logger.refused("internal")
+            if peer_ok:
+                try:
+                    head, body = self._make_response(500)
+                    self._send_response(conn, head, body)
+                except Exception:
+                    pass
         finally:
             try:
                 conn.close()
@@ -1100,7 +1122,9 @@ def _accept_loop(
     """R4: acquire a slot before accept; release on every path; rest briefly on accept OSError."""
     slots = threading.BoundedSemaphore(max_concurrent)
 
-    def _serve_with_slot(conn: socket.socket) -> None:
+    def _serve_with_slot(conn: socket.socket, claim: threading.Lock) -> None:
+        if not claim.acquire(blocking=False):
+            return
         try:
             app.serve_connection(conn)
         finally:
@@ -1118,16 +1142,22 @@ def _accept_loop(
             slots.release()
             if stop_event.is_set():
                 break
-            stop_event.wait(ACCEPT_ERROR_BACKOFF)
+            time.sleep(ACCEPT_ERROR_BACKOFF)
             continue
         try:
-            pool.submit(_serve_with_slot, conn)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CONN_SNDBUF_BYTES)
+        except OSError:
+            pass
+        claim = threading.Lock()
+        try:
+            pool.submit(_serve_with_slot, conn, claim)
         except Exception:
-            slots.release()
-            try:
-                conn.close()
-            except OSError:
-                pass
+            if claim.acquire(blocking=False):
+                slots.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
 
 def serve_forever(args: argparse.Namespace) -> int:
@@ -1206,32 +1236,63 @@ def _has_bad_char(text: str) -> bool:
     return any(unicodedata.category(ch) in ("Cc", "Cs") for ch in text)
 
 
+def _is_hangul(ch: str) -> bool:
+    return "\uac00" <= ch <= "\ud7a3"
+
+
+def _has_number_before(text: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i < 0 or text[i] not in _MONEY_END_CHARS:
+        return False
+    while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
+        if "0" <= text[i] <= "9":
+            return True
+        i -= 1
+    return False
+
+
 def has_money(text: str) -> bool:
     """R13 money check in linear time without slow backtracking."""
     if _MONEY_SYMBOL_RE.search(text):
         return True
     for m in _MONEY_AFTER_RE.finditer(text):
-        i = m.start() - 1
-        while i >= 0 and text[i].isspace():
-            i -= 1
-        if i >= 0 and "0" <= text[i] <= "9":
+        if _has_number_before(text, m.start()):
             return True
     for m in _MONEY_UNIT_END_RE.finditer(text):
+        token = m.group(0)
+        had_space = m.start() > 0 and text[m.start() - 1].isspace()
+        if had_space and m.end() < len(text):
+            nxt = text[m.end()]
+            if token == "\uc6d0" and _is_hangul(nxt) and nxt not in _WON_FOLLOW_CHARS:
+                continue
+            if token == "\ub2ec\ub7ec" and _is_hangul(nxt) and nxt not in _DOLLAR_FOLLOW_CHARS:
+                continue
         i = m.start() - 1
         while i >= 0 and text[i].isspace():
             i -= 1
         if i < 0:
             continue
-        if m.group(0) == "\uc6d0" and text[i] in _MONEY_UNITS:
-            return True
-        if text[i] not in _MONEY_END_CHARS:
-            continue
-        saw_digit = False
-        while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
-            if "0" <= text[i] <= "9":
-                saw_digit = True
-            i -= 1
-        if saw_digit:
+        if token == "\uc6d0":
+            if not had_space:
+                if text[i] in _MONEY_UNITS:
+                    return True
+            else:
+                w = i
+                has_unit = False
+                only_num_syl = True
+                while w >= 0 and _is_hangul(text[w]):
+                    ch = text[w]
+                    if ch in _MONEY_UNITS:
+                        has_unit = True
+                    if ch not in _MONEY_NUM_SYLLABLES:
+                        only_num_syl = False
+                        break
+                    w -= 1
+                if has_unit and only_num_syl:
+                    return True
+        if _has_number_before(text, i + 1):
             return True
     return False
 
