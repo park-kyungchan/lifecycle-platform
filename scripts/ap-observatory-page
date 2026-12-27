@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -48,6 +49,8 @@ SHOW_CACHE_TTL = 2.0
 STALE_AFTER_SECONDS = 120.0
 SYSTEMCTL_TIMEOUT = 5.0
 SOCKET_TIMEOUT = 10.0
+ACCEPT_ERROR_BACKOFF = 0.05
+SEND_CHUNK_BYTES = 65536
 MAX_CONCURRENT = 16
 MAX_REQ_LINE_BYTES = 4096
 MAX_HEADERS_BYTES = 16384
@@ -92,9 +95,16 @@ _MONEY_UNITS = "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870"
 _MONEY_END_CHARS = frozenset("0123456789" + _MONEY_UNITS)
 _MONEY_BODY_CHARS = frozenset("0123456789,." + _MONEY_UNITS)
 _MONEY_UNIT_END_RE = re.compile(r"\uc6d0|KRW(?![A-Za-z])", re.IGNORECASE)
-_MONEY_SYMBOL_RE = re.compile(
-    r"(?:[\u20a9\uffe6$]|(?<![A-Za-z])KRW)\s*[0-9][0-9,]*(?:\.[0-9]+)?",
+_MONEY_AFTER_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:won|dollars?)(?![A-Za-z])|[\u20a9\uffe6$])",
     re.IGNORECASE,
+)
+_MONEY_SYMBOL_RE = re.compile(
+    r"(?:[\u20a9\uffe6$]|(?<![A-Za-z])(?:KRW|USD))\s*[0-9][0-9,]*(?:\.[0-9]+)?",
+    re.IGNORECASE,
+)
+KR_MOBILE_INTL_RE = re.compile(
+    r"(?<![0-9])\+82[- ]?(?:0|\(0\))?1[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
 )
 IPV4_RE = re.compile(
     r"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
@@ -308,6 +318,19 @@ def parse_json_object_bytes(raw: bytes) -> dict[str, object] | None:
     return data if isinstance(data, dict) else None
 
 
+def _parse_ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse one IPv4 or IPv6 address (no zone index); IPv4-mapped IPv6 counts as its IPv4."""
+    if not isinstance(value, str) or not value or "%" in value:
+        return None
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def accepts_gzip(values: list[str]) -> bool:
     for raw in values:
         for item in raw.split(","):
@@ -444,6 +467,7 @@ class ObservatoryPageApp:
         self.logger = logger if logger is not None else RateLogger()
 
         self._lock = threading.Lock()
+        self._systemctl_lock = threading.Lock()
         self._last_show_mono: float | None = None
         self._last_show_state: tuple[str, str, str, bool] = ("", "", "", False)
         self._last_start_mono: float | None = None
@@ -462,7 +486,7 @@ class ObservatoryPageApp:
         return exe == self.peer_exe or exe == self.peer_exe_real
 
     def check_login(self, headers: list[tuple[str, str]]) -> str | None:
-        """R3: return None when allowed, else refusal code. Never logs or returns login text."""
+        """R3: return None when allowed, else refusal code. Never logs or returns login or address text."""
         logins = [v for k, v in headers if k == "tailscale-user-login"]
         if len(logins) == 0:
             return "login_missing"
@@ -471,16 +495,39 @@ class ObservatoryPageApp:
         login = logins[0]
         if not login:
             return "login_missing"
+        froms = [v for k, v in headers if k == "x-forwarded-for"]
+        if len(froms) == 0 or not froms[0]:
+            return "from_missing"
+        if len(froms) > 1:
+            return "from_refused"
+        from_addr = _parse_ip(froms[0])
+        if from_addr is None:
+            return "from_refused"
         try:
             raw = read_regular_nofollow(self.allow, MAX_ALLOW_BYTES, private_uid=os.geteuid())
         except (OSError, ValueError):
             return "allow_unreadable"
         data = parse_json_object_bytes(raw)
-        if data is None:
+        if data is None or set(data.keys()) != {"logins", "refuse_from"}:
             return "allow_unreadable"
         allowed = data.get("logins")
-        if not isinstance(allowed, list) or not all(isinstance(x, str) and x for x in allowed):
+        if (
+            not isinstance(allowed, list)
+            or not allowed
+            or not all(isinstance(x, str) and x for x in allowed)
+        ):
             return "allow_unreadable"
+        refused_raw = data.get("refuse_from")
+        if not isinstance(refused_raw, list) or not refused_raw:
+            return "allow_unreadable"
+        refused_addrs: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+        for item in refused_raw:
+            parsed = _parse_ip(item)
+            if parsed is None:
+                return "allow_unreadable"
+            refused_addrs.add(parsed)
+        if from_addr in refused_addrs:
+            return "from_refused"
         if login not in allowed:
             return "login_refused"
         return None
@@ -595,8 +642,8 @@ class ObservatoryPageApp:
             return True
         return (now - made_at).total_seconds() > STALE_AFTER_SECONDS
 
-    def _systemctl_show(self) -> tuple[str, str, str, bool]:
-        """R10: read ActiveState, Result, ConditionResult at most once per 2 seconds."""
+    def _systemctl_show_locked(self) -> tuple[str, str, str, bool]:
+        """R10: read ActiveState, Result, ConditionResult at most once per 2s (caller holds _systemctl_lock)."""
         now_m = time.monotonic()
         with self._lock:
             if self._last_show_mono is not None and (now_m - self._last_show_mono) < SHOW_CACHE_TTL:
@@ -639,8 +686,8 @@ class ObservatoryPageApp:
             self._last_show_state = state
         return state
 
-    def _maybe_start_record(self) -> tuple[bool, bool]:
-        """R9: start ap-observatory-record.service at most once in 60s. Returns (just_started, failed)."""
+    def _maybe_start_record_locked(self) -> tuple[bool, bool]:
+        """R9: start ap-observatory-record.service at most once in 60s (caller holds _systemctl_lock)."""
         now_m = time.monotonic()
         with self._lock:
             if self._last_start_mono is not None and (now_m - self._last_start_mono) < START_MIN_INTERVAL:
@@ -664,6 +711,18 @@ class ObservatoryPageApp:
             return False, True
         except (OSError, subprocess.TimeoutExpired):
             return False, True
+
+    def _unit_state_and_maybe_start(
+        self, *, allow_start: bool, needs_start: bool
+    ) -> tuple[str, str, str, bool, bool, bool]:
+        """R9/R10: hold one lock across show and start, re-checking cached state inside."""
+        with self._systemctl_lock:
+            active_state, result, cond_result, show_failed = self._systemctl_show_locked()
+            running = active_state in ("active", "activating", "reloading")
+            just_started, start_failed = False, False
+            if allow_start and not running and needs_start:
+                just_started, start_failed = self._maybe_start_record_locked()
+            return active_state, result, cond_result, show_failed, just_started, start_failed
 
     def _record_seen(self, query: str) -> None:
         """R11: rate-limited append of validated query metrics to seen.jsonl (0600), rotated at 1 MB."""
@@ -728,7 +787,10 @@ class ObservatoryPageApp:
                 if not words_real or not os.path.isdir(words_real):
                     continue
                 candidate = os.path.join(words_real, f"{wid}.json")
-                target_real = os.path.realpath(candidate)
+                try:
+                    target_real = os.path.realpath(candidate)
+                except OSError:
+                    continue
                 if not target_real.startswith(words_real + os.sep):
                     continue
                 try:
@@ -737,8 +799,13 @@ class ObservatoryPageApp:
                     continue
                 entry = parse_json_object_bytes(raw)
                 if entry is not None:
+                    # R8: leave out any entry that cannot be written as JSON in UTF-8.
+                    try:
+                        json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+                        continue
                     out[wid] = entry
-        return json.dumps({"waits": out}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return json.dumps({"waits": out}, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
     def _make_response(
         self,
@@ -749,7 +816,7 @@ class ObservatoryPageApp:
         is_head: bool = False,
         compress: bool = False,
         accept_enc: list[str] | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, bytes]:
         hdrs: list[tuple[str, str]] = list(SECURITY_HEADERS)
         if headers:
             hdrs.extend(headers)
@@ -764,9 +831,9 @@ class ObservatoryPageApp:
         hdrs.append(("Connection", "close"))
         reason = HTTP_REASONS.get(status, "Error")
         head = f"HTTP/1.1 {status} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs) + "\r\n"
-        return head.encode("ascii") if (is_head or status == 304) else head.encode("ascii") + out_body
+        return head.encode("ascii"), (b"" if (is_head or status == 304) else out_body)
 
-    def handle_request(self, method: str, target: str, headers: list[tuple[str, str]]) -> bytes:
+    def handle_request(self, method: str, target: str, headers: list[tuple[str, str]]) -> tuple[bytes, bytes]:
         is_head = method == "HEAD"
         accept_enc = [v for k, v in headers if k == "accept-encoding"]
         ifm = [v for k, v in headers if k == "if-none-match"]
@@ -781,11 +848,11 @@ class ObservatoryPageApp:
                 self._record_seen(query)
             raw_rec, obj, used_copy = self.resolve_record()
             now = dt.datetime.now(dt.timezone.utc)
-            active_state, result, cond_result, show_failed = self._systemctl_show()
+            needs_start = used_copy or self._record_is_stale(obj, now)
+            active_state, result, cond_result, show_failed, just_started, start_failed = (
+                self._unit_state_and_maybe_start(allow_start=(not is_head), needs_start=needs_start)
+            )
             running = active_state in ("active", "activating", "reloading")
-            just_started, start_failed = False, False
-            if not is_head and not running and self._record_is_stale(obj, now):
-                just_started, start_failed = self._maybe_start_record()
             is_fresh = self._record_is_fresh(obj, used_copy, now)
             if running or just_started:
                 x_obs = "writing"
@@ -946,11 +1013,30 @@ class ObservatoryPageApp:
                 return True
         return False
 
-    def _send_all(self, conn: socket.socket, data: bytes) -> None:
-        try:
-            conn.sendall(data)
-        except OSError:
-            pass
+    def _send_bytes(self, conn: socket.socket, data: bytes) -> bool:
+        """R4: send in bounded pieces, each with its own SOCKET_TIMEOUT."""
+        view = memoryview(data)
+        total = len(view)
+        offset = 0
+        while offset < total:
+            conn.settimeout(SOCKET_TIMEOUT)
+            try:
+                sent = conn.send(view[offset : offset + SEND_CHUNK_BYTES])
+            except socket.timeout:
+                self.logger.refused("timeout")
+                return False
+            except OSError:
+                return False
+            if sent <= 0:
+                return False
+            offset += sent
+        return True
+
+    def _send_response(self, conn: socket.socket, head: bytes, body: bytes) -> None:
+        if not self._send_bytes(conn, head):
+            return
+        if body:
+            self._send_bytes(conn, body)
 
     def serve_connection(self, conn: socket.socket) -> None:
         try:
@@ -967,25 +1053,69 @@ class ObservatoryPageApp:
                     self.logger.refused("timeout")
                     return
                 self.logger.refused("bad_request")
-                self._send_all(conn, self._make_response(400))
+                head, body = self._make_response(400)
+                self._send_response(conn, head, body)
                 return
             assert target is not None and headers is not None
             login_err = self.check_login(headers)
             if login_err is not None:
                 self.logger.refused(login_err)
-                self._send_all(conn, self._make_response(403, is_head=(method == "HEAD")))
+                head, body = self._make_response(403, is_head=(method == "HEAD"))
+                self._send_response(conn, head, body)
                 return
             if method not in ("GET", "HEAD"):
                 self.logger.refused("method_refused")
-                self._send_all(conn, self._make_response(405, headers=[("Allow", "GET, HEAD")]))
+                head, body = self._make_response(405, headers=[("Allow", "GET, HEAD")])
+                self._send_response(conn, head, body)
                 return
             if self._has_request_body(headers, bool(extra_or_err)):
                 self.logger.refused("bad_request")
-                self._send_all(conn, self._make_response(400, is_head=(method == "HEAD")))
+                head, body = self._make_response(400, is_head=(method == "HEAD"))
+                self._send_response(conn, head, body)
                 return
-            resp = self.handle_request(method, target, headers)
-            self._send_all(conn, resp)
+            head, body = self.handle_request(method, target, headers)
+            self._send_response(conn, head, body)
         finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _accept_loop(
+    srv: socket.socket,
+    pool: concurrent.futures.ThreadPoolExecutor,
+    app: ObservatoryPageApp,
+    stop_event: threading.Event,
+    max_concurrent: int,
+) -> None:
+    """R4: acquire a slot before accept; release on every path; rest briefly on accept OSError."""
+    slots = threading.BoundedSemaphore(max_concurrent)
+
+    def _serve_with_slot(conn: socket.socket) -> None:
+        try:
+            app.serve_connection(conn)
+        finally:
+            slots.release()
+
+    while not stop_event.is_set():
+        if not slots.acquire(timeout=0.2):
+            continue
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            slots.release()
+            continue
+        except OSError:
+            slots.release()
+            if stop_event.is_set():
+                break
+            stop_event.wait(ACCEPT_ERROR_BACKOFF)
+            continue
+        try:
+            pool.submit(_serve_with_slot, conn)
+        except Exception:
+            slots.release()
             try:
                 conn.close()
             except OSError:
@@ -1050,16 +1180,7 @@ def serve_forever(args: argparse.Namespace) -> int:
     app.logger.started()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as pool:
-            while not stop_event.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    if stop_event.is_set():
-                        break
-                    continue
-                pool.submit(app.serve_connection, conn)
+            _accept_loop(srv, pool, app, stop_event, MAX_CONCURRENT)
     finally:
         try:
             srv.close()
@@ -1081,13 +1202,21 @@ def has_money(text: str) -> bool:
     """R13 money check in linear time without slow backtracking."""
     if _MONEY_SYMBOL_RE.search(text):
         return True
-    for m in _MONEY_UNIT_END_RE.finditer(text):
-        if m.group(0) == "\uc6d0" and m.start() > 0 and text[m.start() - 1] in _MONEY_UNITS:
-            return True
+    for m in _MONEY_AFTER_RE.finditer(text):
         i = m.start() - 1
         while i >= 0 and text[i].isspace():
             i -= 1
-        if i < 0 or text[i] not in _MONEY_END_CHARS:
+        if i >= 0 and "0" <= text[i] <= "9":
+            return True
+    for m in _MONEY_UNIT_END_RE.finditer(text):
+        i = m.start() - 1
+        while i >= 0 and text[i].isspace():
+            i -= 1
+        if i < 0:
+            continue
+        if m.group(0) == "\uc6d0" and text[i] in _MONEY_UNITS:
+            return True
+        if text[i] not in _MONEY_END_CHARS:
             continue
         saw_digit = False
         while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
@@ -1239,24 +1368,27 @@ def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | No
     ]
 
     for field, text in texts:
-        raw = text.encode("utf-8")
-        if any(t in raw for t in terms1):
-            return ("pupil_term", field)
-        if terms2:
-            for line in raw.splitlines():
-                if pupil_terms.line_has_second_term(line, terms2):
-                    return ("pupil_term", field)
-        hit = batch_claude._scan_string(text)
-        if hit in batch_claude.SECRET_FORMS:
-            return ("credential", field)
-        if any(pat.search(text) for pat in dash_cred_res):
-            return ("credential", field)
-        if hit in PERSON_NUMBER_FORMS:
-            return ("person_number", field)
-        if has_money(text):
-            return ("money", field)
-        if batch_claude._EMAIL_RE.search(text) or IPV4_RE.search(text):
-            return ("address", field)
+        nfc = unicodedata.normalize("NFC", text)
+        variants = (text,) if nfc == text else (text, nfc)
+        for variant in variants:
+            raw = variant.encode("utf-8")
+            if any(t in raw for t in terms1):
+                return ("pupil_term", field)
+            if terms2:
+                for line in raw.splitlines():
+                    if pupil_terms.line_has_second_term(line, terms2):
+                        return ("pupil_term", field)
+            hit = batch_claude._scan_string(variant)
+            if hit in batch_claude.SECRET_FORMS:
+                return ("credential", field)
+            if any(pat.search(variant) for pat in dash_cred_res):
+                return ("credential", field)
+            if hit in PERSON_NUMBER_FORMS or KR_MOBILE_INTL_RE.search(variant):
+                return ("person_number", field)
+            if has_money(variant):
+                return ("money", field)
+            if batch_claude._EMAIL_RE.search(variant) or IPV4_RE.search(variant):
+                return ("address", field)
     return None
 
 

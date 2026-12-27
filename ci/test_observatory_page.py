@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -42,6 +43,15 @@ EXPECTED_SEC_HEADERS = {
 }
 FAKE_LOGIN = "owner@example.invalid"
 OTHER_LOGIN = "stranger@example.invalid"
+FAKE_ALLOW_FROM = "198.51.100.2"
+FAKE_ALLOW_FROM_V6 = "2001:db8::20"
+FAKE_OWN_IPV4 = "192.0.2.10"
+FAKE_OWN_IPV4_MAPPED = "::ffff:192.0.2.10"
+FAKE_OWN_IPV4_MAPPED_HEX = "0:0:0:0:0:ffff:c000:020a"
+FAKE_OWN_IPV6 = "2001:db8::10"
+FAKE_OWN_IPV6_FULL = "2001:0db8:0000:0000:0000:0000:0000:0010"
+FAKE_OWN_IPV6_UPPER = "2001:DB8::0010"
+FAKE_ALLOW = {"logins": [FAKE_LOGIN], "refuse_from": [FAKE_OWN_IPV4, FAKE_OWN_IPV6]}
 
 FAKE_SYSTEMCTL = """#!/bin/sh
 calls="{dir}/systemctl-calls.jsonl"
@@ -152,6 +162,7 @@ def _http_req(
     *,
     method: str = "GET",
     login: str | None = FAKE_LOGIN,
+    xff: str | None = FAKE_ALLOW_FROM,
     extra_headers: list[tuple[str, str]] | None = None,
     body: bytes = b"",
     timeout: float = 5.0,
@@ -159,6 +170,8 @@ def _http_req(
     lines = [f"{method} {target} HTTP/1.1", "Host: localhost"]
     if login is not None:
         lines.append(f"Tailscale-User-Login: {login}")
+    if xff is not None:
+        lines.append(f"X-Forwarded-For: {xff}")
     if extra_headers:
         for k, v in extra_headers:
             lines.append(f"{k}: {v}")
@@ -211,7 +224,7 @@ class ServerFixture:
         (self.rel_v2 / "site" / "index.html").write_text("<html><body>v2</body></html>\n", encoding="utf-8")
         os.symlink(str(self.rel_v1), str(self.release_link))
 
-        self.set_allow({"logins": [FAKE_LOGIN]}, mode=0o600)
+        self.set_allow(FAKE_ALLOW, mode=0o600)
         self.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-10), "waits": [{"id": "q-1"}]})
 
         ctl = self.bin_dir / "systemctl"
@@ -351,7 +364,11 @@ class ObservatoryPageServerTest(unittest.TestCase):
         fx.start()
         raw = _raw_exchange(
             fx.sock_path,
-            f"GET / HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: {FAKE_LOGIN}\r\n\r\n".encode(),
+            (
+                f"GET / HTTP/1.1\r\nHost: localhost\r\n"
+                f"Tailscale-User-Login: {FAKE_LOGIN}\r\n"
+                f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n"
+            ).encode(),
         )
         self.assertEqual(raw, b"")
         fx.stop()
@@ -406,7 +423,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
 
         # Symlink allow file
         real_allow = self.root / "real-allow.json"
-        real_allow.write_text(json.dumps({"logins": [FAKE_LOGIN]}), encoding="utf-8")
+        real_allow.write_text(json.dumps(FAKE_ALLOW), encoding="utf-8")
         os.chmod(real_allow, 0o600)
         os.symlink(str(real_allow), str(self.fx.allow_path))
         st, hdrs, body = _http_req(self.fx.sock_path, "/", login=FAKE_LOGIN)
@@ -414,7 +431,7 @@ class ObservatoryPageServerTest(unittest.TestCase):
 
         # Restore good allow file -> works immediately without restart
         self.fx.allow_path.unlink()
-        self.fx.set_allow({"logins": [FAKE_LOGIN]}, mode=0o600)
+        self.fx.set_allow(FAKE_ALLOW, mode=0o600)
         st, hdrs, body = _http_req(self.fx.sock_path, "/", login=FAKE_LOGIN)
         self.assertEqual(st, 200)
         self.fx.assert_sec_headers(hdrs, self)
@@ -424,6 +441,84 @@ class ObservatoryPageServerTest(unittest.TestCase):
         log_blob = "\n".join(self.fx.stderr_lines)
         self.assertNotIn(FAKE_LOGIN, log_blob)
         self.assertNotIn(OTHER_LOGIN, log_blob)
+
+    # spec: specs/ap/observatory-page.md#R3
+    # spec: specs/ap/observatory-page.md#R15
+    def test_r3_refuse_from_and_x_forwarded_for(self) -> None:
+        self.fx.start()
+
+        # Own address in IPv4, IPv4-mapped IPv6 spellings, and IPv6 spellings -> 403
+        for addr in (
+            FAKE_OWN_IPV4,
+            FAKE_OWN_IPV4_MAPPED,
+            FAKE_OWN_IPV4_MAPPED_HEX,
+            FAKE_OWN_IPV6,
+            FAKE_OWN_IPV6_FULL,
+            FAKE_OWN_IPV6_UPPER,
+        ):
+            with self.subTest(own_addr=addr):
+                st, hdrs, body = _http_req(self.fx.sock_path, "/", xff=addr)
+                self.assertEqual((st, body), (403, b""))
+                self.fx.assert_sec_headers(hdrs, self)
+
+        # Another IPv4 or IPv6 address -> 200
+        for addr in (FAKE_ALLOW_FROM, FAKE_ALLOW_FROM_V6):
+            with self.subTest(other_addr=addr):
+                st, hdrs, _ = _http_req(self.fx.sock_path, "/", xff=addr)
+                self.assertEqual(st, 200)
+                self.fx.assert_sec_headers(hdrs, self)
+
+        # Header missing or empty -> 403 (from_missing)
+        for addr in (None, ""):
+            with self.subTest(missing_addr=addr):
+                st, hdrs, body = _http_req(self.fx.sock_path, "/", xff=addr)
+                self.assertEqual((st, body), (403, b""))
+                self.fx.assert_sec_headers(hdrs, self)
+
+        # Header twice -> 403
+        st, hdrs, body = _http_req(
+            self.fx.sock_path,
+            "/",
+            xff=FAKE_ALLOW_FROM,
+            extra_headers=[("X-Forwarded-For", FAKE_ALLOW_FROM_V6)],
+        )
+        self.assertEqual((st, body), (403, b""))
+        self.fx.assert_sec_headers(hdrs, self)
+
+        # Header with comma list or rubbish or zone index -> 403
+        for bad_xff in (
+            f"{FAKE_ALLOW_FROM}, {FAKE_OWN_IPV4}",
+            "not-an-address",
+            f"{FAKE_ALLOW_FROM}:443",
+            f"[{FAKE_ALLOW_FROM_V6}]",
+            "fe80::1%eth0",
+        ):
+            with self.subTest(bad_xff=bad_xff):
+                st, hdrs, body = _http_req(self.fx.sock_path, "/", xff=bad_xff)
+                self.assertEqual((st, body), (403, b""))
+                self.fx.assert_sec_headers(hdrs, self)
+
+        # Allow file without refuse_from (old form), empty refuse_from, empty logins, zone index, or extra key -> 403
+        for bad_allow in (
+            {"logins": [FAKE_LOGIN]},
+            {"logins": [FAKE_LOGIN], "refuse_from": []},
+            {"logins": [], "refuse_from": [FAKE_OWN_IPV4]},
+            {"logins": [FAKE_LOGIN], "refuse_from": ["fe80::1%eth0"]},
+            {"logins": [FAKE_LOGIN], "refuse_from": [FAKE_OWN_IPV4], "extra": 1},
+        ):
+            with self.subTest(bad_allow=bad_allow):
+                self.fx.set_allow(bad_allow, mode=0o600)
+                st, hdrs, body = _http_req(self.fx.sock_path, "/", xff=FAKE_ALLOW_FROM)
+                self.assertEqual((st, body), (403, b""))
+                self.fx.assert_sec_headers(hdrs, self)
+
+        self.fx.stop()
+        log_blob = "\n".join(self.fx.stderr_lines)
+        codes = [json.loads(ln)["code"] for ln in self.fx.stderr_lines if ln.strip()]
+        self.assertIn("from_missing", codes)
+        self.assertIn("from_refused", codes)
+        for secret_val in (FAKE_LOGIN, FAKE_OWN_IPV4, FAKE_OWN_IPV6, FAKE_ALLOW_FROM):
+            self.assertNotIn(secret_val, log_blob)
 
     # spec: specs/ap/observatory-page.md#R4
     # spec: specs/ap/observatory-page.md#R15
@@ -803,7 +898,9 @@ class ObservatoryPageServerTest(unittest.TestCase):
             s17.settimeout(5.0)
             s17.connect(str(self.fx.sock_path))
             req17 = (
-                f"GET / HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: {FAKE_LOGIN}\r\n\r\n"
+                f"GET / HTTP/1.1\r\nHost: localhost\r\n"
+                f"Tailscale-User-Login: {FAKE_LOGIN}\r\n"
+                f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n"
             ).encode("latin-1")
             s17.sendall(req17)
 
@@ -846,6 +943,349 @@ class ObservatoryPageServerTest(unittest.TestCase):
                 except OSError:
                     pass
 
+    # spec: specs/ap/observatory-page.md#R4
+    def test_accept_loop_waits_for_slot_and_backs_off_on_oserror(self) -> None:
+        import concurrent.futures
+        import errno as _errno
+
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        accept_calls = 0
+        accept_lock = threading.Lock()
+        active = 0
+        third_accepted = threading.Event()
+
+        def fake_serve(_conn) -> None:
+            nonlocal active
+            with accept_lock:
+                active += 1
+                if active == 2:
+                    entered.set()
+            release.wait(timeout=2.0)
+
+        class FakeSrv:
+            def accept(self):
+                nonlocal accept_calls
+                with accept_lock:
+                    accept_calls += 1
+                    n = accept_calls
+                if n == 3:
+                    third_accepted.set()
+                    stop.set()
+                    raise socket.timeout()
+                return (object(), None)
+
+        stop = threading.Event()
+        with (
+            mock.patch.object(app, "serve_connection", side_effect=fake_serve),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            th = threading.Thread(
+                target=mod._accept_loop, args=(FakeSrv(), pool, app, stop, 2), daemon=True
+            )
+            th.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertFalse(third_accepted.wait(timeout=0.15))
+            self.assertEqual(accept_calls, 2)
+            release.set()
+            self.assertTrue(third_accepted.wait(timeout=2.0))
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive())
+
+        # On OSError from accept(), slot is released and the loop rests briefly.
+        orig_backoff = mod.ACCEPT_ERROR_BACKOFF
+        mod.ACCEPT_ERROR_BACKOFF = 0.05
+        err_calls = 0
+        stop2 = threading.Event()
+
+        class ErrSrv:
+            def accept(self):
+                nonlocal err_calls
+                err_calls += 1
+                if err_calls >= 3:
+                    stop2.set()
+                raise OSError(_errno.EMFILE, "too many open files")
+
+        try:
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                mod._accept_loop(ErrSrv(), pool, app, stop2, 1)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(err_calls, 3)
+            self.assertGreaterEqual(elapsed, 0.08)
+        finally:
+            mod.ACCEPT_ERROR_BACKOFF = orig_backoff
+
+    # spec: specs/ap/observatory-page.md#R4
+    def test_head_and_body_sent_apart_no_body_copy(self) -> None:
+        mod = _load_page_module()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        payload = b"P" * 4096
+        head, body = app._make_response(200, body=payload, headers=[("Content-Type", "image/png")])
+        self.assertIs(body, payload)
+        self.assertNotIn(b"PPPP", head)
+
+        h_head, h_body = app._make_response(200, body=payload, is_head=True)
+        self.assertEqual(h_body, b"")
+        self.assertIn(b"Content-Length: 4096\r\n", h_head)
+
+        sent_chunks: list[bytes] = []
+
+        class RecordingConn:
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def send(self, view) -> int:
+                b = bytes(view)
+                sent_chunks.append(b)
+                return len(b)
+
+        app._send_response(RecordingConn(), head, body)  # type: ignore[arg-type]
+        self.assertEqual(sent_chunks[0], head)
+        self.assertEqual(b"".join(sent_chunks[1:]), payload)
+
+    # spec: specs/ap/observatory-page.md#R4
+    def test_slow_reader_2mb_succeeds_and_stalled_reader_closes(self) -> None:
+        mod = _load_page_module()
+        big_size = 2 * 1024 * 1024
+        big_data = bytes((i % 251) for i in range(big_size))
+        (self.fx.rel_v1 / "site" / "big.png").write_bytes(big_data)
+
+        def _shrink_pair() -> tuple[socket.socket, socket.socket]:
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            for sock in (a, b):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            return a, b
+
+        req = (
+            f"GET /big.png HTTP/1.1\r\nHost: localhost\r\n"
+            f"Tailscale-User-Login: {FAKE_LOGIN}\r\n"
+            f"X-Forwarded-For: {FAKE_ALLOW_FROM}\r\n\r\n"
+        ).encode("latin-1")
+
+        # Slow reader: reads 2 MB over > 12 seconds without any pause >= 10 seconds -> completes.
+        a, b = _shrink_pair()
+        log_buf = io.StringIO()
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(log_buf),
+        )
+        b.settimeout(15.0)
+        th = threading.Thread(target=app.serve_connection, args=(a,), daemon=True)
+        th.start()
+        try:
+            b.sendall(req)
+            head_buf = bytearray()
+            while b"\r\n\r\n" not in head_buf:
+                chunk = b.recv(4096)
+                if not chunk:
+                    raise AssertionError("connection closed before headers")
+                head_buf.extend(chunk)
+            sep = head_buf.find(b"\r\n\r\n")
+            st, hdrs, first_body = _parse_http_response(bytes(head_buf[: sep + 4]) + bytes(head_buf[sep + 4 :]))
+            self.assertEqual(st, 200)
+            self.assertEqual(int(hdrs["content-length"]), big_size)
+
+            body_buf = bytearray(first_body)
+            t0 = time.monotonic()
+            target_seconds = 12.4
+            while len(body_buf) < big_size:
+                chunk = b.recv(16384)
+                if not chunk:
+                    raise AssertionError(f"closed early at {len(body_buf)} / {big_size}")
+                body_buf.extend(chunk)
+                target_at = t0 + target_seconds * (len(body_buf) / big_size)
+                wait = target_at - time.monotonic()
+                if wait > 0:
+                    time.sleep(min(0.2, wait))
+            elapsed = time.monotonic() - t0
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive())
+            self.assertGreater(elapsed, 12.0)
+            self.assertEqual(bytes(body_buf), big_data)
+            self.assertNotIn('"timeout"', log_buf.getvalue())
+        finally:
+            b.close()
+
+        # Stalled reader (patched SOCKET_TIMEOUT): stops reading and is closed.
+        orig_timeout = mod.SOCKET_TIMEOUT
+        mod.SOCKET_TIMEOUT = 0.25
+        a2, b2 = _shrink_pair()
+        log_buf2 = io.StringIO()
+        app2 = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(log_buf2),
+        )
+        try:
+            b2.settimeout(2.0)
+            t0 = time.monotonic()
+            th2 = threading.Thread(target=app2.serve_connection, args=(a2,), daemon=True)
+            th2.start()
+            b2.sendall(req)
+            first = b2.recv(128)
+            self.assertTrue(first.startswith(b"HTTP/1.1 200 OK"))
+            # Stop reading until server times out and closes its end.
+            th2.join(timeout=2.0)
+            elapsed2 = time.monotonic() - t0
+            self.assertFalse(th2.is_alive())
+            self.assertLess(elapsed2, 1.5)
+            self.assertIn('"timeout"', log_buf2.getvalue())
+            # Drain buffered bytes and confirm EOF (peer closed).
+            saw_eof = False
+            for _ in range(1000):
+                try:
+                    data = b2.recv(65536)
+                except (ConnectionResetError, BrokenPipeError):
+                    saw_eof = True
+                    break
+                if not data:
+                    saw_eof = True
+                    break
+            self.assertTrue(saw_eof)
+        finally:
+            mod.SOCKET_TIMEOUT = orig_timeout
+            b2.close()
+
+    # spec: specs/ap/observatory-page.md#R8
+    def test_waits_json_drops_unreadable_and_non_utf8_entries(self) -> None:
+        self.fx.set_record(
+            {
+                "v": "observatory-record/v2",
+                "made_at": _iso_offset(-5),
+                "waits": [
+                    {"id": "q-ok"},
+                    {"id": "q-surrogate"},
+                    {"id": "q-broken"},
+                    {"id": "q-nan"},
+                    {"id": "q-oversized"},
+                ],
+            }
+        )
+        (self.fx.words_dir / "q-ok.json").write_text(json.dumps({"id": "q-ok", "title": "Good"}), encoding="utf-8")
+        (self.fx.words_dir / "q-surrogate.json").write_text(
+            '{"id":"q-surrogate","title":"bad \\ud800"}', encoding="utf-8"
+        )
+        (self.fx.words_dir / "q-broken.json").write_text("{not-json", encoding="utf-8")
+        (self.fx.words_dir / "q-nan.json").write_text('{"id":"q-nan","title":"ok","n":NaN}', encoding="utf-8")
+        (self.fx.words_dir / "q-oversized.json").write_bytes(b"{" + b" " * 65536 + b"}")
+
+        self.fx.start()
+        st, hdrs, body = _http_req(self.fx.sock_path, "/waits.json")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-store")
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(list(data["waits"].keys()), ["q-ok"])
+
+    # spec: specs/ap/observatory-page.md#R9
+    def test_unreadable_record_with_fresh_copy_still_starts_service(self) -> None:
+        fresh_rec = {"v": "observatory-record/v2", "made_at": _iso_offset(-5), "waits": []}
+        self.fx.set_record(fresh_rec)
+        self.fx.start()
+
+        # Populate copy while record is valid and fresh -> no start yet.
+        st, hdrs, _ = _http_req(self.fx.sock_path, "/record.json")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-observatory"), "fresh")
+        self.assertEqual([c for c in self.fx.ctl_calls() if c[0] == "start"], [])
+
+        # Break the record file while the saved copy is still fresh (<= 120s).
+        self.fx.record_path.unlink()
+        st, hdrs, body = _http_req(self.fx.sock_path, "/record.json")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), fresh_rec)
+        self.assertEqual(hdrs.get("x-observatory"), "writing")
+        starts = [c for c in self.fx.ctl_calls() if c[0] == "start"]
+        self.assertEqual(starts, [["start", "--no-block", "ap-observatory-record.service"]])
+
+    # spec: specs/ap/observatory-page.md#R10
+    def test_12_parallel_gets_run_systemctl_show_once(self) -> None:
+        mod = _load_page_module()
+        self.fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        show_calls = 0
+        start_calls = 0
+        cnt_lock = threading.Lock()
+        barrier = threading.Barrier(12)
+        results: list[tuple[bytes, bytes]] = []
+        res_lock = threading.Lock()
+
+        def fake_run(argv, **_kwargs):
+            nonlocal show_calls, start_calls
+            if argv[1] == "show":
+                with cnt_lock:
+                    show_calls += 1
+                time.sleep(0.15)
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                )
+            if argv[1] == "start":
+                with cnt_lock:
+                    start_calls += 1
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        def worker() -> None:
+            barrier.wait(timeout=3.0)
+            resp = app.handle_request(
+                "GET",
+                "/record.json",
+                [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)],
+            )
+            with res_lock:
+                results.append(resp)
+
+        with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+            threads = [threading.Thread(target=worker) for _ in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(show_calls, 1)
+        self.assertEqual(start_calls, 1)
+        self.assertEqual(len(results), 12)
+        for head, _body in results:
+            self.assertIn(b"HTTP/1.1 200 OK\r\n", head)
+            self.assertIn(b"X-Observatory: writing\r\n", head)
+
 
 class ObservatoryWordsCliTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -861,7 +1301,7 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         self.roster_path = self.roster_dir / "roster.json"
         self.roster2_path = self.roster_dir / "roster-studio.json"
         self.roster_path.write_text(
-            json.dumps([{"student_name": "AlphaPupil", "student_id": "id-998877"}]),
+            json.dumps([{"student_name": "AlphaPupil", "student_id": "id-998877"}, {"student_name": "\uac00\uc0c1\ud559\uc0dd"}]),
             encoding="utf-8",
         )
         self.roster2_path.write_text(
@@ -1248,6 +1688,90 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             json.dumps(self._valid_word(id="q-digits-spaces", what="1 " * 600)),
         )
         self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_plus82_money_variants_and_nfc(self) -> None:
+        mod = _load_page_module()
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            nfd_pupil = unicodedata.normalize("NFD", "\uac00\uc0c1\ud559\uc0dd")
+            nfd_manwon = unicodedata.normalize("NFD", "\ub9cc\uc6d0")
+            nfd_man_won = unicodedata.normalize("NFD", "\ub9cc \uc6d0")
+            plus82_a = "+82 10-" + "0000-0000"
+            plus82_b = "+82-10-" + "0000-0000"
+            plus82_c = "+8210" + "00000000"
+            plus82_d = "+82 010-" + "0000-0000"
+            plus82_e = "+82 (0)10-" + "0000-0000"
+
+            refusals = (
+                ("nfd_pupil", "what", f"Ask {nfd_pupil} now.", "pupil_term", nfd_pupil),
+                ("plus82_space", "what", f"Call {plus82_a}.", "person_number", plus82_a),
+                ("plus82_dash", "what", f"Call {plus82_b}.", "person_number", plus82_b),
+                ("plus82_compact", "what", f"Call {plus82_c}.", "person_number", plus82_c),
+                ("plus82_zero", "what", f"Call {plus82_d}.", "person_number", plus82_d),
+                ("plus82_paren_zero", "what", f"Call {plus82_e}.", "person_number", plus82_e),
+                ("unit_space_sip", "what", "\uc2ed \uc6d0", "money", "\uc2ed \uc6d0"),
+                ("unit_space_baek", "what", "\ubc31 \uc6d0", "money", "\ubc31 \uc6d0"),
+                ("unit_space_cheon", "what", "\ucc9c \uc6d0", "money", "\ucc9c \uc6d0"),
+                ("unit_space_man", "what", "\ub9cc \uc6d0", "money", "\ub9cc \uc6d0"),
+                ("unit_space_eok", "what", "\uc5b5 \uc6d0", "money", "\uc5b5 \uc6d0"),
+                ("unit_space_jo", "what", "\uc870 \uc6d0", "money", "\uc870 \uc6d0"),
+                ("num_before_won", "what", "cost 100 won.", "money", "100 won"),
+                ("num_before_won_tight", "what", "cost 100won", "money", "100won"),
+                ("num_before_dollar", "what", "cost 50 dollar", "money", "50 dollar"),
+                ("num_before_dollars", "what", "cost 50 dollars", "money", "50 dollars"),
+                ("num_before_won_sym", "what", "cost 5000\u20a9", "money", "5000\u20a9"),
+                ("num_before_won_sym_sp", "what", "cost 5000 \u20a9", "money", "5000 \u20a9"),
+                ("num_before_fw_won_sym", "what", "cost 5000\uffe6", "money", "5000\uffe6"),
+                ("num_before_fw_won_sym_sp", "what", "cost 5000 \uffe6", "money", "5000 \uffe6"),
+                ("num_before_usd_sym", "what", "cost 12$", "money", "12$"),
+                ("num_before_usd_sym_sp", "what", "cost 12 $", "money", "12 $"),
+                ("usd_before_num", "what", "cost USD 50", "money", "USD 50"),
+                ("usd_before_num_tight", "what", "cost USD50", "money", "USD50"),
+                ("usd_lower_before_num", "what", "cost usd 1,200.50", "money", "usd 1,200.50"),
+                ("nfd_manwon", "what", f"cost {nfd_manwon}", "money", nfd_manwon),
+                ("nfd_man_won", "what", f"cost {nfd_man_won}", "money", nfd_man_won),
+            )
+            for label, field, text, exp_code, needle in refusals:
+                with self.subTest(label=label):
+                    err = mod.scan_word_texts([(field, text)])
+                    self.assertEqual(err, (exp_code, field))
+                    self.assertNotIn(needle, json.dumps(err))
+
+            # Allowed non-money words and identifiers
+            for safe in (
+                "he won the race",
+                "100 wonderful items",
+                "no dollar sign here",
+                "myusd 10",
+                "100mykrw",
+            ):
+                with self.subTest(safe=safe):
+                    self.assertIsNone(mod.scan_word_texts([("what", safe)]))
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+
+        # CLI check for one NFD pupil hit, one +82 hit, USD, and spaced unit (writes nothing)
+        nfd_pupil_cli = unicodedata.normalize("NFD", "\uac00\uc0c1\ud559\uc0dd")
+        plus82_cli = "+82 10-" + "0000-0000"
+        for text, exp_code in (
+            (f"Ask {nfd_pupil_cli}.", "pupil_term"),
+            (f"Call {plus82_cli}.", "person_number"),
+            ("cost USD 50", "money"),
+            ("cost \ub9cc \uc6d0", "money"),
+        ):
+            rc, out, raw_out = self._run_words(
+                ["put", "--words", str(self.words_dir)],
+                json.dumps(self._valid_word(what=text)),
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, {"ok": False, "code": exp_code, "field": "what"})
+            self.assertNotIn(text, raw_out)
+        self.assertFalse(self.words_dir.exists())
 
     # spec: specs/ap/observatory-page.md#R13
     def test_words_put_roster_unreadable_refuses(self) -> None:
