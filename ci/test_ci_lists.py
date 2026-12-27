@@ -992,22 +992,26 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
     # spec: specs/ap/ci.md#R3
     def test_content_scope_runs_python_and_shell_checks_once(self):
         python_job = "\n".join(self.jobs["python"])
-        self.assertIn("needs.scope.outputs.run_rust == 'true'", python_job)
-        self.assertIn("run: ./check python\n", python_job + "\n")
+        self.assertIn("    if: needs.scope.result == 'success'", python_job)
+        self.assertIn("run: ./check python --part ${{ matrix.part }}/2\n", python_job + "\n")
+        self.assertIn("if: needs.scope.outputs.run_rust == 'true' && matrix.part == 1", python_job)
 
         lint_job = "\n".join(self.jobs["lint"])
-        self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content --jobs 4\n", lint_job)
+        self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check shell --jobs 4\n", lint_job)
         self.assertIn("if: needs.scope.outputs.run_rust == 'true'\n        run: ./check lint", lint_job)
         self.assertEqual(self.text.count("ci/job-inputs.json"), 1)
 
     # spec: specs/ap/ci.md#R13
-    def test_python_job_is_one_job_of_four_processes_without_a_matrix(self):
+    def test_python_job_is_a_two_part_matrix_with_gated_ontology_step(self):
         python_job = "\n".join(self.jobs["python"])
         self.assertEqual(python_job.count("./check python"), 1)
-        self.assertIn("run: ./check python\n", python_job + "\n")
-        self.assertNotIn("matrix", python_job)
-        self.assertNotIn("shard", python_job)
+        self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n        part: [1, 2]", python_job)
+        self.assertIn("    if: needs.scope.result == 'success'", python_job)
+        self.assertIn("run: ./check python --part ${{ matrix.part }}/2\n", python_job + "\n")
+        self.assertIn("if: needs.scope.outputs.run_rust == 'true' && matrix.part == 1", python_job)
         self.assertFalse((REPO / "ci" / "python-shards.json").exists())
+        rust_job = "\n".join(self.jobs["rust"])
+        self.assertIn('expect python "$PYTHON_RESULT" success', rust_job)
 
     # spec: specs/ap/ci.md#R13
     def test_python_pg_job_runs_feed_tests_against_pg17_and_fails_on_skip(self):
@@ -1242,7 +1246,10 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                 continue
             with self.subTest(job=name):
                 self.assertTrue(any("needs:" in line and "scope" in line for line in lines))
-                self.assertRegex(job_if(lines), r"needs\.scope\.outputs\.(run_rust|engine_changed) == 'true'|always\(\)")
+                if name == "python":
+                    self.assertEqual(job_if(lines), "needs.scope.result == 'success'")
+                else:
+                    self.assertRegex(job_if(lines), r"needs\.scope\.outputs\.(run_rust|engine_changed) == 'true'|always\(\)")
 
     # spec: specs/ap/ci.md#R5
     def test_r5_aggregate_requires_exact_scope_results(self):
@@ -1253,7 +1260,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertIn("          COMMIT: ${{ needs.scope.outputs.commit }}", rust)
         script = step_script(rust, "Require the results decided by scope")
         jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "PYTHON_PG", "LINT", "TEST", "ENGINE", "ENGINE_PG", "RELEASE")
-        light = ("success", "skipped", "skipped", "skipped", "success", "skipped", "skipped", "skipped")
+        light = ("success", "skipped", "success", "skipped", "success", "skipped", "skipped", "skipped")
         plain = ("success", "success", "success", "success", "success", "success", "skipped", "skipped")
         full = ("success",) * 8
         scenarios = [
