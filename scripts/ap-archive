@@ -3725,9 +3725,9 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
         if name_protected(key) or any(name_protected(r["path"]) for r in rows):
             return "protected_name"
         uc = _init_held_cache(cache if isinstance(cache, dict) else {}, held)
-        if held and (_path_matches_held(key, held, uc) or any(
-            isinstance(r, dict) and _path_matches_held(r.get("path"), held, uc) for r in rows
-        )):
+        if held and (_path_matches_held(key, held, uc)
+                     or any(_path_matches_held(bd, held, uc) for bd in _agy_brain_dirs(key, brain_dir, rows))
+                     or any(isinstance(r, dict) and _path_matches_held(r.get("path"), held, uc) for r in rows)):
             return "held"
         if _agy_session_held(key, rows, db_rel, held, uc, allow_absent=False):
             return "held"

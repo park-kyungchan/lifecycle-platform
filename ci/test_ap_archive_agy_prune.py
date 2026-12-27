@@ -924,6 +924,34 @@ class AgyPrunePolicyTests(unittest.TestCase):
         self.assertEqual(done3["bytes_freed"], db_bytes)
         self.assertFalse(os.path.lexists(h3.unit_files[UUID_1]["brain"]))
 
+    # spec: specs/ap/archive.md#R60
+    # spec: specs/ap/archive.md#R64
+    def test_held_empty_brain_dir_keeps_db_unit_whole(self):
+        # Order G Walk 2 seed=37: unit with no brain/ files in manifest whose brain/<sid> dir is held.
+        r = self._subroot("held-empty-brain")
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"ignored")])
+        os.unlink(h.unit_files[UUID_1]["note"])
+        os.rmdir(os.path.dirname(h.unit_files[UUID_1]["note"]))
+        h.rows = [row for row in h.rows if row["path"].endswith(f"{UUID_1}.db")]
+        man_bytes = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in h.rows).encode()
+        h.sha = hashlib.sha256(man_bytes).hexdigest()
+        with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+            gz.write(man_bytes)
+        os.chmod(os.path.join(h.state, f"{h.rid}.manifest.gz"), 0o600)
+        h.rec["files"] = len(h.rows)
+        h.rec["bytes"] = sum(row["size"] for row in h.rows)
+        h.rec["sha256"] = h.sha
+        h.write_log([h.rec])
+        h.set_held([h.unit_files[UUID_1]["brain"]])
+        out = h.run()
+        self.assertEqual(out["state"], "closed")
+        self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
+        self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["brain"]))
+        self.assertEqual(out["deleted"], 0)
+        self.assertEqual(out["kept_held"], 1)
+
     def test_drive_object_table(self):
         self.assertEqual(len(DRIVE_FAULTS), 3)
         for fault in DRIVE_FAULTS:

@@ -159,6 +159,14 @@ FAKE_ONT = textwrap.dedent("""\
     if args == ["search"]:
         objs = cfg.get("policies", []) if body.get("object_type") == "standing_prune_policy" else []
         print(json.dumps({"status": "ok", "result": {"objects": objs, "continuation": None}}))
+        n_s = cfg.get("_search_calls", 0) + 1
+        cfg["_search_calls"] = n_s
+        if cfg.get("stop_on_search") == n_s:
+            open(os.path.join(state, "STOP"), "w").close()
+        if cfg.get("clock_on_search") == n_s:
+            open(os.path.join(state, "fake_clock"), "w").write(cfg["clock_on_search_iso"])
+        if cfg.get("stop_on_search") or cfg.get("clock_on_search"):
+            json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
     elif args == ["fn", "sql_auto_prune_gate_ok"]:
         if cfg.get("gate_error"):
             print(json.dumps({"error": {"code": cfg["gate_error"]}})); sys.exit(2)
@@ -172,6 +180,9 @@ FAKE_ONT = textwrap.dedent("""\
             print(json.dumps({"domain": "work", "function": "sql_auto_prune_gate_ok"}))
         else:
             print(json.dumps({"answer": ans, "domain": "work", "function": "sql_auto_prune_gate_ok"}))
+        if cfg.get("add_policy_on_gate"):
+            cfg.setdefault("policies", []).append(cfg.pop("add_policy_on_gate"))
+            json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
     elif args[:2] == ["action", "apply"]:
         if cfg.get("record_pass_unreadable"):
             sys.stdout.write("not json"); sys.exit(0)
@@ -888,6 +899,29 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["gate_blocked"]), ("degraded", None, 1, 0))
         self.assertEqual(len([c for c in self.archive_calls() if c == ["prove", "h2"]]), 1)
         self.assertTrue(any(m["member"] == "archive:h2" and m["reason_code"] == "archive_state_invalid" for m in self.passes()[-1]["parameters"]["members"]))
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_second_policy_during_gate_stops_prune(self):
+        # Order G Walk 1 seed=649: shrunk=[{"pass_idx": 1, "at_call": 2, "kind": "other_policy", "k": 4}]
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("g1", state="restorable", size=500)])
+        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")],
+                          "add_policy_on_gate": make_policy(key="pol-extra-2", mode="enforce")})
+        out = self.run_runner()
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        self.assertEqual(out["classes"]["agy-sessions"]["pruned"], 0)
+
+
+    # spec: specs/ap/archive.md#R65
+    def test_stop_during_final_policy_recheck_stops_prune(self):
+        # Order G Walk 1 seed=11780: shrunk=[{"pass_idx": 0, "at_call": 3, "kind": "stop", "k": 4}]
+        # search 1: pass start; search 2: handle_restorable start; search 3: after wait_for_host_room.
+        self.seed_log([make_rec("p1", state="pruned", size=380, prune_policy_id="pol-v3-1")])
+        self.set_ont_cfg({"policies": [make_policy(key="pol-v3-1", mode="enforce")], "stop_on_search": 3})
+        out = self.run_runner()
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        self.assertEqual(out["reason"], "stopped")
 
 
 if __name__ == "__main__":

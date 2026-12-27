@@ -295,6 +295,10 @@ def main(argv):
             if dry: st["dry_run_eligible"] += 1; return True
             room = wait_for_host_room(args.load_wait, args.load_poll, dir_fd)
             if room != "ok": stop_all = room; return False
+            pol = read_active_v3_policy(args.ont, env, current_epoch())
+            if pol is None or cls not in pol["classes"]: return True
+            if (pol["key"], pol["mode"]) != (pol_obj["key"], pol_obj["mode"]): stop_all = "policy_changed"; return False
+            if r := stopped(): stop_all = r; return False
             before = rec_freed(load_log(dir_fd).get(rid))
             rc, _, err = invoke(["prune", rid, "--policy", pol["key"], "--client", args.client, "--agent", args.agent, "--session", args.session])
             summary["freed_bytes"] += max(0, rec_freed(load_log(dir_fd).get(rid)) - before)
