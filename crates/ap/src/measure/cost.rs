@@ -26,6 +26,9 @@ fn run_select(w: &Window) -> Vec<&'static str> {
         "duration_seconds",
         "measured_at",
         "status",
+        "state",
+        "record",
+        "trace_id",
         "settled_usd_micros",
         "reserved_usd_micros",
         "input_tokens",
@@ -827,10 +830,11 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     let unmeasured = mine
         .iter()
         .filter(|(_, f)| {
-            f["started_at"]
-                .as_str()
-                .and_then(|t| t.get(..10))
-                .is_some_and(in_window)
+            !is_author_session_marker(f)
+                && f["started_at"]
+                    .as_str()
+                    .and_then(|t| t.get(..10))
+                    .is_some_and(in_window)
                 && (f["measured_at"].is_null()
                     || (holds_tokens(f) && !spends_in_window(f, &in_window))
                     || (!holds_tokens(f) && seconds(f) > 10))
@@ -851,6 +855,17 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         "lead_refusals_a_pr": per(lead_refusals as f64, merged),
         "api": {"settled_usd": usd(settled), "reserved_usd": usd(reserved)}, "unmeasured": unmeasured}),
     )
+}
+
+/// A closed author-session marker run recorded by `ap review start` (`specs/ap/review.md` R23):
+/// it has no `record` file, so `ap measure sessions` never sets `measured_at` on it.
+fn is_author_session_marker(run: &Value) -> bool {
+    run["role"] == "lead"
+        && run["record"].is_null()
+        && run["state"] == "ok"
+        && run["trace_id"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("branch:"))
 }
 
 /// A run object with a token member above 0 (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`).
