@@ -63,6 +63,14 @@ const MEMBERS: [&str; 19] = [
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
 const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer or host pc"#;
+/// The detail line of the refusal `host_unnamed` (`specs/ap/run.md` R94).
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+/// The machine a request names in `host` (`specs/ap/run.md` R57).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    Pc,
+    Vps,
+}
 /// The program that holds a stage with `limits` to its home and its scratch directory
 /// (`specs/ap/run-limits.md`).
 pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
@@ -682,6 +690,8 @@ struct Request {
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
+    /// `host` `vps` (R57, R63): runs on this server as without `host`, recording `local` and `named`.
+    host_vps: bool,
     /// Relative paths of the five instruction files an author on the PC may touch (R84).
     instruction_files: Vec<String>,
     pc: Option<crate::check::Pc>,
@@ -2031,12 +2041,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some(path(v, "record").map_err(|_| error("invalid_input", "resume"))?)
         }
     };
-    // `host` is the string `pc` (R57); its other conditions (R78) are checked once `limits` is read.
-    let host = match r.get("host") {
-        None => false,
-        Some(v) if v == "pc" => true,
+    // `host` is `pc` or `vps` (R57); `pc`'s other conditions (R78, R84) are checked once `limits` is read.
+    let named_host = match r.get("host") {
+        None => None,
+        Some(v) if v == "pc" => Some(Host::Pc),
+        Some(v) if v == "vps" => Some(Host::Vps),
         Some(_) => return Err(error("invalid_input", "host")),
     };
+    let host = named_host == Some(Host::Pc);
+    let host_vps = named_host == Some(Host::Vps);
     // `instruction_files` (R84): admitted only for host `pc` with an author role.
     let instruction_files = match r.get("instruction_files") {
         None => vec![],
@@ -2231,13 +2244,22 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some((rec, (session, account, file.clone())))
         }
     };
-    if at_cwd && earlier.is_none() && role == "implementer" {
-        // Fails closed: only "not a repository" lets an implementer start without the check. Git
+    if at_cwd
+        && earlier.is_none()
+        && !host
+        && pc::author(role)
+        && (named_host.is_none() || role == "implementer")
+    {
+        // Fails closed: only "not a repository" lets an author start without the check. Git
         // gets the fixed short list only: the request's `env` (a `GIT_DIR`) cannot skip it.
         let clean = self::base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
             .map_err(|f| worktree_unreadable_git(&f))?;
         if inside.success && inside.stdout == b"true\n" {
+            // A fresh author in a Git worktree must name its host (R94).
+            if named_host.is_none() {
+                return Err(fail("host_unnamed", "host", json!(HOST_UNNAMED_DETAIL)));
+            }
             let status = git(
                 s,
                 &clean,
@@ -2399,6 +2421,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         limits,
         pc,
         host,
+        host_vps,
         instruction_files,
         pc_env,
         place_wait_seconds,
@@ -5436,6 +5459,10 @@ fn attempt(
             entry["limits"] = pc::limits_member(q);
             record["limits"] = pc::limits_member(q);
         }
+    } else if q.host_vps {
+        record["host"] = json!("local");
+        record["host_reason"] = json!("named");
+        entry["host"] = json!("local");
     }
     attempts.push(entry);
     record["attempts"] = json!(attempts);
