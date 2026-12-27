@@ -25,6 +25,9 @@ def open_micros(lines, through, now):
     for raw in lines:
         if not raw.strip():
             continue
+        if "\ufffd" in raw:
+            unread += 1
+            continue
         try:
             d = json.loads(raw)
         except (ValueError, TypeError):

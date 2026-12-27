@@ -95,10 +95,18 @@ def main(argv=None):
         sys.exit("gate: open requires a valid act-rq-... request key")
 
     lock_fh = None
+    lock_ok = True
     if cmd in ("close", "open"):
-        os.makedirs(state_dir, exist_ok=True)
-        lock_fh = open(os.path.join(state_dir, "gate.lock"), "a+", encoding="utf-8")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+            lock_fh = open(os.path.join(state_dir, "gate.lock"), "a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            lock_ok = False
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
+            print(f"gate: lock unavailable: {exc}", file=sys.stderr)
     try:
         if cmd == "close":
             if not hold():
@@ -115,7 +123,7 @@ def main(argv=None):
             floors(SHUT, pools)
             ok = closed(pools)
             print("closed" if ok else "half closed")
-            return 0 if ok else 1
+            return 0 if (ok and lock_ok) else 1
         elif cmd == "open":
             holds = active_holds()
             for idx, obj in enumerate(holds):
@@ -131,15 +139,19 @@ def main(argv=None):
                     sys.exit("gate: grant_owner_word returned no owner_word edit")
                 apply("lift_hold", {"hold": h, "owner_word": w, "reason": "the owner confirmed the cost report"}, "cost-gate-lift-" + args.request_key[7:39] + suffix)
             floors(USUAL, pools)
-            os.makedirs(state_dir, exist_ok=True)
-            opened = os.path.join(state_dir, "opened")
-            tmp = f"{opened}.{os.getpid()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(str(int(time.time())))
-            os.replace(tmp, opened)
+            try:
+                os.makedirs(state_dir, exist_ok=True)
+                opened = os.path.join(state_dir, "opened")
+                tmp = f"{opened}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(str(int(time.time())))
+                os.replace(tmp, opened)
+            except OSError as exc:
+                lock_ok = False
+                print(f"gate: opened marker not written: {exc}", file=sys.stderr)
             ok = is_open(pools)
             print("open" if ok else "half closed")
-            return 0 if ok else 1
+            return 0 if (ok and lock_ok) else 1
         else:
             print("closed" if closed(pools) else "open" if is_open(pools) else "half closed")
             return 0

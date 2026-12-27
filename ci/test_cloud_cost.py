@@ -184,6 +184,7 @@ else:
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
             "AP_CLOUD_COST_CONFIG": str(cfg_path),
             "AP_CLOUD_COST_STATE_DIR": str(state_dir),
+            "AP_CLOUD_USAGE_PATH": str(tmp / "cloud-usage.json"),
             "AP_CREDIT_FEED_PATH": str(feed_path),
             "AP_CLOUD_COST_GATE_TIMEOUT": str(gate_timeout),
         }
@@ -550,6 +551,210 @@ else:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
             self.assertEqual(st.get("card_seen", 0), 0)
+
+    def test_m1_unwritable_state_files_still_stop_vm_and_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, call_log, _ = self._make_env(Path(tmp), trial_used=396000.0)  # 99% used
+            # Directories raise IsADirectoryError (OSError) even as root, and propagate into gate.py subprocess.
+            for name in ("watch.lock", "watch.log", "events.json", "gate.lock", "watch-state.json"):
+                (state_dir / name).mkdir()
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            calls = self._read_calls(call_log)
+            self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
+            self.assertTrue(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in calls), calls)
+
+    def test_m2_credit_use_fell_or_null_per_credit_projects_and_blocks_caps(self) -> None:
+        # Subtest A: trial credit fell sharply vs last_good -> projected, last_good kept, exit 1, caps fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            lg = {
+                "at_ts": now - 3600,
+                "through": now - 3600,
+                "left_billed": 150000.0,
+                "size": 400000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 60 * 86400,
+                "earliest_expires_iso": _iso(now + 60 * 86400),
+                "used_by_credit": {"trial": 250000.0},
+            }
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=50000.0, last_good=lg)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out.get("projected"), out)
+            st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["last_good"], lg)
+            rc = subprocess.run([sys.executable, "-I", "-B", str(CAPS_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+
+        # Subtest B: trial credit is NULL while last_good had usage.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            lg = {
+                "at_ts": now - 3600,
+                "through": now - 3600,
+                "left_billed": 150000.0,
+                "size": 400000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 60 * 86400,
+                "earliest_expires_iso": _iso(now + 60 * 86400),
+                "used_by_credit": {"trial": 250000.0},
+            }
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=None, last_good=lg)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out.get("projected"), out)
+            st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["last_good"], lg)
+
+        # Subtest C: monthly credit turns NULL (changing use_monthly & size!) while last_good had monthly usage.
+        for monthly_val in (None, 0.0):
+            with tempfile.TemporaryDirectory() as tmp:
+                now = time.time()
+                lg = {
+                    "at_ts": now - 3600,
+                    "through": now - 3600,
+                    "left_billed": 260000.0,
+                    "size": 550000.0,
+                    "net": 0.0,
+                    "earliest_expires_ts": now + 60 * 86400,
+                    "earliest_expires_iso": _iso(now + 60 * 86400),
+                    "used_by_credit": {"trial": 250000.0, "monthly": 40000.0},
+                }
+                env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=250000.0, last_good=lg)
+                cfg_path = Path(env["AP_CLOUD_COST_CONFIG"])
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["credits"]["monthly"] = {"pool": "gcp-gdp-monthly", "original_krw": 150000, "expires_at": _iso(now + 90 * 86400)}
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                store_path = Path(tmp) / "store_state.json"
+                st_data = json.loads(store_path.read_text(encoding="utf-8"))
+                st_data["floors"]["gcp-gdp-monthly"] = 10000000
+                store_path.write_text(json.dumps(st_data), encoding="utf-8")
+                feed_path = Path(env["AP_CREDIT_FEED_PATH"])
+                feed_path.write_text(feed_path.read_text(encoding="utf-8").replace('"monthly": 0.0', f'"monthly": {monthly_val!r}'), encoding="utf-8")
+                r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                out = json.loads(r.stdout.splitlines()[0])
+                self.assertTrue(out.get("projected"), (monthly_val, out))
+                st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st["last_good"], lg)
+
+    def test_m3_corrupt_events_bad_ledger_byte_and_missing_ledger(self) -> None:
+        # Subtest A: broken JSON / missing field in gcloud operations list does not crash watch.py.
+        for bad_ops in ("{not-json", json.dumps([{"insertTime": "2026-12-27T00:00:00Z"}])):
+            with tempfile.TemporaryDirectory() as tmp:
+                env, _, _, _ = self._make_env(Path(tmp), trial_used=100000.0)
+                gcloud_bin = Path(env["PATH"].split(":")[0]) / "gcloud"
+                gcloud_bin.write_text(gcloud_bin.read_text(encoding="utf-8").replace('print("[]")', f'print({bad_ops!r})'), encoding="utf-8")
+                r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                out = json.loads(r.stdout.splitlines()[0])
+                self.assertFalse(out.get("projected", False))
+
+        # Subtest B: single bad UTF-8 byte on line 2 counts only that line unread; lines 1 & 3 are still summed.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, now = self._make_env(Path(tmp), trial_used=100000.0)
+            cfg = json.loads(Path(env["AP_CLOUD_COST_CONFIG"]).read_text(encoding="utf-8"))
+            good1 = json.dumps({"rid": "r1", "event": "reserve", "at": _iso(now - 60), "usd_micros": 1_000_000}).encode()
+            bad2 = b'{"rid":"r2","event":"reserve","at":"' + _iso(now - 60).encode() + b'","note":"\xff","usd_micros":5000000}'
+            good3 = json.dumps({"rid": "r3", "event": "reserve", "at": _iso(now - 60), "usd_micros": 2_000_000}).encode()
+            Path(cfg["vertex_ledger"]).write_bytes(good1 + b"\n" + bad2 + b"\n" + good3 + b"\n")
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertEqual(out["ledger_unread"], 1)
+            self.assertEqual(out["vertex_unbilled"], 4500)  # (1 + 2) USD * 1500 KRW
+
+        # Subtest C: missing vertex_ledger exits 1 visibly (never exit 0) and blocks caps.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(Path(tmp), trial_used=100000.0)
+            cfg = json.loads(Path(env["AP_CLOUD_COST_CONFIG"]).read_text(encoding="utf-8"))
+            Path(cfg["vertex_ledger"]).unlink()
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertEqual(out["ledger_unread"], -1)
+            self.assertIn("vertex ledger unreadable", r.stderr)
+            rc = subprocess.run([sys.executable, "-I", "-B", str(CAPS_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+
+    def test_m4_half_closed_90_respects_opened_and_retries_without_opened(self) -> None:
+        gate_py = CC_DIR / "gate.py"
+        # Sequence A: close sets hold then fails upsert_credit_pool; owner opens; next run at 91% does NOT close again.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, call_log, _ = self._make_env(Path(tmp), trial_used=364000.0)  # 91%
+            ont_bin = Path(env["PATH"].split(":")[0]) / "ont"
+            orig_ont = ont_bin.read_text(encoding="utf-8")
+            fail_flag = Path(tmp) / "fail_upsert"
+            fail_flag.write_text("1", encoding="utf-8")
+            ont_bin.write_text(
+                orig_ont.replace(
+                    'elif at == "upsert_credit_pool":',
+                    f'elif at == "upsert_credit_pool" and pathlib.Path({str(fail_flag)!r}).exists():\n        print(json.dumps({{"status": "refused"}})); sys.exit(1)\n    elif at == "upsert_credit_pool":',
+                ),
+                encoding="utf-8",
+            )
+            r1 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+            st1 = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertTrue(st1.get("closing90_at"), st1)
+            self.assertNotIn("90", st1.get("passed", []))
+
+            # Owner opens (after upsert works again).
+            fail_flag.unlink()
+            ro = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "open", "act-rq-0123456789abcdef0123456789abcdef"], env=env, capture_output=True, text=True)
+            self.assertEqual(ro.returncode, 0, ro.stdout + ro.stderr)
+            # Ensure opened timestamp >= closing90_at.
+            (state_dir / "opened").write_text(str(int(st1["closing90_at"]) + 1), encoding="utf-8")
+
+            r2 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            out2 = json.loads(r2.stdout.splitlines()[0])
+            self.assertEqual(out2["closes_now"], [])
+            set_holds = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold"]
+            self.assertEqual(len(set_holds), 1)
+
+        # Sequence B: close fails half-way, owner has NOT opened; next run at 91% closes again.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=364000.0)
+            ont_bin = Path(env["PATH"].split(":")[0]) / "ont"
+            orig_ont = ont_bin.read_text(encoding="utf-8")
+            fail_flag = Path(tmp) / "fail_upsert"
+            fail_flag.write_text("1", encoding="utf-8")
+            ont_bin.write_text(
+                orig_ont.replace(
+                    'elif at == "upsert_credit_pool":',
+                    f'elif at == "upsert_credit_pool" and pathlib.Path({str(fail_flag)!r}).exists():\n        print(json.dumps({{"status": "refused"}})); sys.exit(1)\n    elif at == "upsert_credit_pool":',
+                ),
+                encoding="utf-8",
+            )
+            r1 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r1.returncode, 1)
+            fail_flag.unlink()
+            r2 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            out2 = json.loads(r2.stdout.splitlines()[0])
+            self.assertEqual(out2["closes_now"], ["90"])
+
+    def test_m5_live_empty_events_while_vm_running_counts_vm_hours(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(Path(tmp), trial_used=100000.0, through_offset_s=-36000.0)  # 10h ago
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertGreaterEqual(out["not_billed_yet"], 3000)  # 10h * 300 KRW/h
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(Path(tmp), trial_used=100000.0, through_offset_s=-36000.0)
+            (Path(tmp) / "vm_state.txt").write_text("TERMINATED", encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertLess(out["not_billed_yet"], 500)
 
 
 if __name__ == "__main__":

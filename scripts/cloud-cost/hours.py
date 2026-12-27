@@ -36,23 +36,40 @@ def spans(vm_name, state_dir, allow_fail=False):
             capture_output=True, text=True, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 3600:
-            with open(cache, encoding="utf-8") as fh:
-                return json.load(fh)
+        try:
+            if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 3600:
+                with open(cache, encoding="utf-8") as fh:
+                    return json.load(fh)
+        except (OSError, ValueError, TypeError):
+            pass
         if allow_fail:
             return None
         sys.exit(f"cloud hours: Google's events cannot be read: {exc}")
     if r.returncode:
-        if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 3600:
-            with open(cache, encoding="utf-8") as fh:
-                return json.load(fh)
+        try:
+            if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 3600:
+                with open(cache, encoding="utf-8") as fh:
+                    return json.load(fh)
+        except (OSError, ValueError, TypeError):
+            pass
         if allow_fail:
             return None
         sys.exit("cloud hours: Google's events cannot be read: " + r.stderr.strip()[:160])
     out, begin = [], None
-    for o in json.loads(r.stdout or "[]"):
-        t = dt.datetime.fromisoformat(o.get("endTime") or o["insertTime"]).timestamp()
-        kind = o["operationType"].split(".")[-1]
+    try:
+        raw_ops = json.loads(r.stdout or "[]")
+        if not isinstance(raw_ops, list):
+            raise ValueError("events JSON is not a list")
+        ops = [
+            (o, dt.datetime.fromisoformat(o.get("endTime") or o["insertTime"]).timestamp(), o["operationType"])
+            for o in raw_ops
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        if allow_fail:
+            return None
+        sys.exit(f"cloud hours: Google's events cannot be parsed: {exc}")
+    for o, t, op_type in ops:
+        kind = op_type.split(".")[-1]
         if o.get("error"):
             continue
         if kind in ("start", "insert", "resume") and begin is None:
@@ -69,9 +86,12 @@ def spans(vm_name, state_dir, allow_fail=False):
             old_map = json.load(fh)["spans"]
         old = [[dt.datetime.fromisoformat(a).timestamp(), dt.datetime.fromisoformat(b).timestamp()] for a, b in old_map.items()]
         out = sorted(x for x in old if x[1] < first) + out
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    query.atomic_write_json(cache, out)
+    try:
+        query.atomic_write_json(cache, out)
+    except OSError as exc:  # the cache only saves a call
+        print(f"cloud hours: cache not written: {exc}", file=sys.stderr)
     return out
 
 

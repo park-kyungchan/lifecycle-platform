@@ -38,11 +38,12 @@ def read_state(path):
 
 def read_vertex_unbilled(cfg, through, now):
     try:
-        with open(cfg["vertex_ledger"], encoding="utf-8") as lf:
+        with open(cfg["vertex_ledger"], encoding="utf-8", errors="replace") as lf:
             micros, unread, unpriced = ledger.open_micros(lf, through - 86400, now)
         return micros / 1e6 * float(cfg["krw_per_usd"]), unread, unpriced
-    except OSError:
-        return 0.0, 1, 0
+    except OSError as exc:
+        print(f"vertex ledger unreadable: {exc}", file=sys.stderr)
+        return 0.0, -1, 0
 
 
 def vm_cmd(vm, *args, timeout=180):
@@ -123,7 +124,7 @@ def cfg_fixed_daily(cfg):
     return float(vm["disk_krw_per_day"]) + float(vm.get("nat_krw_per_day", 0))
 
 
-def compute_live(cfg, state_dir, now):
+def compute_live(cfg, state_dir, now, prev=None):
     rows = query.run(
         "SELECT -SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.id LIKE 'FreeTrial%')) trial, "
         "-SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.type='PROMOTION' AND c.id NOT LIKE 'FreeTrial%')) monthly, "
@@ -141,14 +142,29 @@ def compute_live(cfg, state_dir, now):
     if through <= 0:
         raise RuntimeError(f"invalid billing export usage_end_time: {through}")
     credits = cfg["credits"]
-    use_monthly = "monthly" in credits and float(row.get("monthly") or 0) > 0
+    prev_used = prev.get("used_by_credit") if isinstance(prev, dict) and isinstance(prev.get("used_by_credit"), dict) else {}
+    used_by_credit = {}
+    for k, c in credits.items():
+        orig = float(c["original_krw"])
+        tol = max(1000.0, 0.02 * orig)
+        prev_u = prev_used.get(k)
+        if prev_u is None and k == "trial" and isinstance(prev, dict) and prev.get("size") == orig and prev.get("left_billed") is not None:
+            prev_u = max(0.0, orig - float(prev["left_billed"]))
+        raw_v = row.get(k)
+        if raw_v is None and ((prev_u is not None and float(prev_u) > 0) or k == "trial"):
+            raise RuntimeError(f"billed credit '{k}' is NULL: export incomplete")
+        used_c = float(raw_v or 0.0)
+        if prev_u is not None and used_c < float(prev_u) - tol:
+            raise RuntimeError(f"billed credit '{k}' use fell from {float(prev_u):.0f} to {used_c:.0f} KRW: export incomplete")
+        used_by_credit[k] = used_c
+    use_monthly = "monthly" in credits and used_by_credit.get("monthly", 0.0) > 0
     active_keys = ("trial", "monthly") if use_monthly else ("trial",)
     size, left = 0.0, 0.0
     exp_times = []
     for k in active_keys:
         c = credits[k]
         orig = float(c["original_krw"])
-        used_c = float(row.get(k) or 0)
+        used_c = used_by_credit[k]
         have = max(0.0, orig - used_c)
         exp_ts = parse_ts(c["expires_at"])
         exp_times.append((exp_ts, c["expires_at"]))
@@ -158,7 +174,7 @@ def compute_live(cfg, state_dir, now):
         left += have
     vm = cfg["vm"]
     sp = hours.spans(vm["name"], state_dir, allow_fail=True)
-    if sp is None:
+    if sp is None or (not sp and vm_status(vm) != "TERMINATED"):
         vm_krw = max(0.0, now - through) / 3600.0 * float(vm["krw_per_hour"])
     else:
         vm_krw = hours.seconds(sp, through, now, now=now) / 3600.0 * float(vm["krw_per_hour"])
@@ -179,6 +195,7 @@ def compute_live(cfg, state_dir, now):
         "earliest_expires_ts": earliest_exp,
         "earliest_expires_iso": earliest_iso,
         "fixed_daily_krw": fixed_daily,
+        "used_by_credit": used_by_credit,
     }
     return {
         "size": size,
@@ -261,21 +278,29 @@ def main(argv=None):
     now = time.time()
     state_file = os.path.join(state_dir, "watch-state.json")
     lock_fh = None
+    lock_ok = True
     if not args.dry:
-        os.makedirs(state_dir, exist_ok=True)
-        lock_fh = open(os.path.join(state_dir, "watch.lock"), "a+", encoding="utf-8")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+            lock_fh = open(os.path.join(state_dir, "watch.lock"), "a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            lock_ok = False
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
+            print(f"watch: lock unavailable: {exc}", file=sys.stderr)
     try:
-        return _run(args, cfg, cfg_p, state_dir, state_file, now)
+        return _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=lock_ok)
     finally:
         if lock_fh is not None:
             lock_fh.close()
 
 
-def _run(args, cfg, cfg_p, state_dir, state_file, now):
+def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
     state = read_state(state_file)
     try:
-        res = compute_live(cfg, state_dir, now)
+        res = compute_live(cfg, state_dir, now, state.get("last_good"))
     except Exception as exc:
         res = compute_projected(cfg, state, state_dir, now, exc)
         if res is None:
@@ -286,6 +311,14 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now):
     size = res["size"]
     left_now = res["left_now"]
     reserve = float(cfg["reserve_krw"])
+    passed_from_opened = False
+    try:  # his word given after a closing that failed half way holds for the 90 step
+        with open(os.path.join(state_dir, "opened"), encoding="utf-8") as fh:
+            if state.get("closing90_at") and int(fh.read().strip()) >= int(state["closing90_at"]) and "90" not in state.get("passed", []):
+                state["passed"] = sorted(set(state.get("passed", [])) | {"90"})
+                passed_from_opened = True
+    except (OSError, ValueError):
+        pass
     steps = [
         n for n, on in (
             ("90", used >= 0.90),
@@ -317,13 +350,19 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now):
         out["billing_error"] = res["billing_error"]
     print(json.dumps(out))
     if args.dry:
-        return 1 if res["projected"] else 0
+        return 1 if res["projected"] or res["unread"] < 0 else 0
 
-    os.makedirs(state_dir, exist_ok=True)
-    with open(os.path.join(state_dir, "watch.log"), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(out) + "\n")
-
-    ok = True
+    ok, wrote = True, lock_ok and res["unread"] >= 0
+    try:  # a full disk must not keep the VM running
+        os.makedirs(state_dir, exist_ok=True)
+        with open(os.path.join(state_dir, "watch.log"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(out) + "\n")
+        if "90" in steps and not state.get("closing90_at"):
+            state["closing90_at"] = int(now)
+            query.atomic_write_json(state_file, state)
+    except OSError as exc:
+        wrote = False
+        print(f"watch: state not written: {exc}", file=sys.stderr)
     if steps:
         if {"100", "card"} & set(steps):
             # Stop the VM FIRST so a hanging store/gate never leaves compute running.
@@ -345,7 +384,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now):
         disk_day = dt.datetime.fromtimestamp(disk_day_ts, dt.timezone.utc).strftime("%Y-%m-%d")
         open_disk_finding(disk_day, fixed_daily, used * 100.0, res["earliest_iso"])
 
-    state_dirty = False
+    state_dirty = passed_from_opened
     if ok and steps:
         new_passed = sorted(set(state.get("passed", [])) | (set(steps) - {"100", "card"}))
         if new_passed != state.get("passed"):
@@ -357,8 +396,12 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now):
             state["card_seen"] = max(net, state.get("card_seen", 0))
         state_dirty = True
     if state_dirty:
-        query.atomic_write_json(state_file, state)
-    return (0 if ok else 1) if not res["projected"] else 1
+        try:
+            query.atomic_write_json(state_file, state)
+        except OSError as exc:
+            wrote = False
+            print(f"watch: state not written: {exc}", file=sys.stderr)
+    return (0 if (ok and wrote) else 1) if not res["projected"] else 1
 
 
 if __name__ == "__main__":
