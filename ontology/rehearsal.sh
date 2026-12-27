@@ -3135,9 +3135,11 @@ ins_head(w63_db, "review", "w63-rv-u1-1", {"kind": "packet", "unit": w63_ref("un
 ins_head(w63_db, "review", "w63-rv-u1-2", {"kind": "packet", "unit": w63_ref("unit", "u1"), "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-10T12:00:00Z"})
 ins_head(w63_db, "merge", "w63-m-u1-a", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m1")[:40]})
 ins_head(w63_db, "merge", "w63-m-u1-b", {"repository": "o/r", "pull_request": 101, "unit": w63_ref("unit", "u1"), "status": "closed", "outcome": "landed", "merged_commit": w63_sha("m2")[:40]})
-# PR-only subject (no unit): review without author_run does not count or block; later accept (claude-opus-4-6) counts and joins alias row; not landed.
+# PR-only subject (no unit): earlier review without author_run IS the first look, so later accept (claude-opus-4-6) is not counted.
 ins_head(w63_db, "review", "w63-rv-pr1-noauth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "status": "closed", "verdict": "repair", "started_at": "2026-11-09T10:00:00Z"})
 ins_head(w63_db, "review", "w63-rv-pr1-auth", {"kind": "packet", "repository": "o/r", "pull_request": 202, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-11T10:00:00Z"})
+# PR-only subject (no unit): first look has full model name (claude-opus-4-6), joins alias row; not landed.
+ins_head(w63_db, "review", "w63-rv-pr2-auth", {"kind": "packet", "repository": "o/r", "pull_request": 203, "author_run": w63_ref("run", "w63-r-opus-full"), "status": "closed", "verdict": "accept", "started_at": "2026-11-11T12:00:00Z"})
 # Unit u2: first look before :since (repair), second look after :since (accept) -> excluded entirely when :since = 2026-11-10T00:00:00Z.
 ins_head(w63_db, "review", "w63-rv-u2-early", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "repair", "started_at": "2026-11-05T10:00:00Z"})
 ins_head(w63_db, "review", "w63-rv-u2-late", {"kind": "packet", "unit": w63_ref("unit", "u2"), "author_run": w63_ref("run", "w63-r-sonnet"), "status": "closed", "verdict": "accept", "started_at": "2026-11-12T10:00:00Z"})
