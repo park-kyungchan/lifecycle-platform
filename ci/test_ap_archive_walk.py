@@ -346,6 +346,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
     """Execute Walk 1 scenario with given events. Returns (rule, detail) or None."""
     met_begun_non02 = False
     met_search_fail_begun = False
+    met_phase_b = False
     with tempfile.TemporaryDirectory() as td:
       try:
         state_dir = Path(td) / "state"
@@ -508,8 +509,10 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                     raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 1)
                 return self._out, self._err
 
+        last_pass_info = None
+
         def run_one_pass(pass_idx, pass_events, calm=False):
-            nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, search_fail_once, store_unreadable, now_iso, policies
+            nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, search_fail_once, store_unreadable, now_iso, policies, last_pass_info
             runner_mod._TERM_REQUESTED = False
             runner_mod._ACTIVE_PGID = None
             os.environ["AP_ARCHIVE_NOW"] = now_iso
@@ -525,6 +528,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
             failed_this_pass = set()
             unrecorded_prune = None
             left_begun = None
+            prune_rids = []
+            upload_started = False
             recorded_passes = []
             events_pending = list(pass_events)
             violation = None
@@ -552,8 +557,12 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                 snap_at_call = snapshot_env()
                 verb = args[0] if args else ""
 
+                if verb == "upload" and len(args) == 2:
+                    upload_started = True
+
                 if verb == "prune":
                     rid = args[1]
+                    prune_rids.append(rid)
                     pol_key = args[args.index("--policy") + 1] if "--policy" in args else ""
                     # Rule 1: No prune call unless valid enforce policy, no STOP, no lesson hour
                     # (state one call before counts when event came during the wait)
@@ -697,7 +706,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                         if left_begun is None:
                             left_begun = rid
                         return 3, rec, "delete_failed"
-                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES and not _is_begun(read_log().get(rid)))):
+                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
                         rc, code, always = archive_fail[rid]
                         if not always:
                             del archive_fail[rid]
@@ -883,6 +892,11 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                         if bad_rc == 2 and bad_code in GATE_REFUSAL_CODES and summary.get("classes", {}).get("agy-sessions", {}).get("gate", {}).get(bad_code, 0) < 1:
                             return ("W1.7", f"{bad_code} on {bad_rid} (pruned in log) not counted in class gate: {summary.get('classes', {}).get('agy-sessions')}")
 
+            last_pass_info = {
+                "recorded_passes": list(recorded_passes),
+                "prune_rids": list(prune_rids),
+                "upload_started": upload_started,
+            }
             return None
 
         with mock.patch.object(os, "fsync", lambda _fd: None):
@@ -906,7 +920,6 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                 partial_prune_next = False
                 search_fail_once = False
                 # Ensure permanently failing per-archive ids do not block healthy ones or new uploads
-                perm_bad = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in PER_ARCHIVE_FAIL_CODES}
                 for c_idx in range(12):
                     res = run_one_pass(100 + c_idx, [], calm=True)
                     if res is not None:
@@ -914,21 +927,70 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                 final_log = read_log()
                 begun_at_end = {rid for rid, rec in final_log.items() if rec.get("class") == "agy-sessions" and _is_begun(rec)}
                 perm_begun = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in (PER_ARCHIVE_FAIL_CODES + GATE_REFUSAL_CODES)}
-                unexcused_begun = sorted(begun_at_end - perm_begun)
-                if unexcused_begun:
-                    rid = unexcused_begun[0]
-                    return ("W1.4", f"starvation: begun archive {rid} still in state={final_log[rid].get('state')}")
-                if not begun_at_end:
-                    for rid, rec in final_log.items():
-                        if rid in perm_bad:
-                            continue
-                        st = rec.get("state")
-                        if st in ("uploaded", "verified", "restorable"):
-                            return ("W1.4", f"starvation: {rid} still in state={st}")
-                        if st == "pruned" and rec.get("prune_policy_id"):
-                            return ("W1.4", f"starvation: {rid} still in state=pruned with policy id")
-                    if upload_queue:
-                        return ("W1.4", f"starvation: {len(upload_queue)} new conversations still un-uploaded")
+                # Phase A: if begun archives remain, the one(s) that stopped the last calm pass must be set to fail
+                # always, be reported by that pass, and have stopped every other prune and upload.
+                if begun_at_end:
+                    if not last_pass_info or not last_pass_info["recorded_passes"]:
+                        return ("W1.4", f"starvation: begun archives {sorted(begun_at_end)} left without recorded pass")
+                    params = last_pass_info["recorded_passes"][-1]["parameters"]
+                    outcome = params.get("outcome")
+                    members = params.get("members") or []
+                    if outcome not in ("degraded", "failed"):
+                        return ("W1.4", f"starvation: begun archives {sorted(begun_at_end)} reported with outcome={outcome!r}")
+                    has_class_fail = any(m.get("member") == "class:agy-sessions" and m.get("member_result") == "failed" for m in members)
+                    arch_failed_in_pass = {
+                        m.get("member").split(":", 1)[1]
+                        for m in members
+                        if m.get("member", "").startswith("archive:") and m.get("member_result") == "failed"
+                    }
+                    other_prunes = [p for p in last_pass_info["prune_rids"] if p not in begun_at_end]
+                    if other_prunes or len(set(last_pass_info["prune_rids"])) > 1:
+                        return ("W1.4", f"starvation: begun archives {sorted(begun_at_end)} did not stop prune of {last_pass_info['prune_rids']}")
+                    if last_pass_info["upload_started"]:
+                        return ("W1.4", f"starvation: begun archives {sorted(begun_at_end)} did not stop upload")
+                    blocking_begun = set(last_pass_info["prune_rids"]) | (arch_failed_in_pass & begun_at_end)
+                    if not blocking_begun:
+                        return ("W1.4", f"starvation: begun archives {sorted(begun_at_end)} stopped pass without failed begun archive: prune_rids={last_pass_info['prune_rids']} members={members}")
+                    unexcused_blockers = sorted(blocking_begun - perm_begun)
+                    if unexcused_blockers:
+                        rid = unexcused_blockers[0]
+                        return ("W1.4", f"starvation: begun archive {rid} still in state={final_log[rid].get('state')}")
+                    for rid in sorted(blocking_begun):
+                        if not (has_class_fail or rid in arch_failed_in_pass):
+                            return ("W1.4", f"starvation: begun archive {rid} not reported as failed class/archive: {members}")
+                    # Phase B: the cause is mended by a person; remove permanent failures of begun archives and settle again
+                    met_phase_b = True
+                    max_rounds = len(final_log)
+                    for _round in range(max_rounds):
+                        to_heal = begun_at_end & perm_begun
+                        if not to_heal:
+                            rid = sorted(begun_at_end)[0]
+                            return ("W1.4", f"starvation: begun archive {rid} still in state={final_log[rid].get('state')} with no permanent failure")
+                        for rid in to_heal:
+                            archive_fail.pop(rid, None)
+                        for c_idx in range(12):
+                            res = run_one_pass(200 + _round * 12 + c_idx, [], calm=True)
+                            if res is not None:
+                                return res
+                        final_log = read_log()
+                        begun_at_end = {rid for rid, rec in final_log.items() if rec.get("class") == "agy-sessions" and _is_begun(rec)}
+                        if not begun_at_end:
+                            break
+                        perm_begun = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in (PER_ARCHIVE_FAIL_CODES + GATE_REFUSAL_CODES)}
+                    if begun_at_end:
+                        rid = sorted(begun_at_end)[0]
+                        return ("W1.4", f"starvation: begun archive {rid} still in state={final_log[rid].get('state')} after mending")
+                perm_bad = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in PER_ARCHIVE_FAIL_CODES}
+                for rid, rec in final_log.items():
+                    if rid in perm_bad:
+                        continue
+                    st = rec.get("state")
+                    if st in ("uploaded", "verified", "restorable"):
+                        return ("W1.4", f"starvation: {rid} still in state={st}")
+                    if st == "pruned" and rec.get("prune_policy_id"):
+                        return ("W1.4", f"starvation: {rid} still in state=pruned with policy id")
+                if upload_queue:
+                    return ("W1.4", f"starvation: {len(upload_queue)} new conversations still un-uploaded")
         return None
       finally:
         if stats is not None:
@@ -936,6 +998,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                 stats["begun_prune_non_0_2"] = stats.get("begun_prune_non_0_2", 0) + 1
             if met_search_fail_begun:
                 stats["search_fail_while_begun"] = stats.get("search_fail_while_begun", 0) + 1
+            if met_phase_b:
+                stats["phase_b"] = stats.get("phase_b", 0) + 1
 
 
 # ==============================================================================
@@ -1639,7 +1703,7 @@ class ApArchiveWalkTest(unittest.TestCase):
         runner_mod = _load_module("ap_auto_prune_walk_mod", RUNNER_PATH)
         seeds = DEFAULT_RUNNER_SEEDS
         self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_RUNNER must be >= 1, got {seeds}")
-        stats = {"begun_prune_non_0_2": 0, "search_fail_while_begun": 0}
+        stats = {"begun_prune_non_0_2": 0, "search_fail_while_begun": 0, "phase_b": 0}
         for seed in range(seeds):
             rng = random.Random(seed)
             scenario = _gen_runner_scenario(rng)
@@ -1661,9 +1725,12 @@ class ApArchiveWalkTest(unittest.TestCase):
             print(
                 f"walk1_report seeds={seeds}"
                 f" begun_prune_non_0_2={stats['begun_prune_non_0_2']}"
-                f" search_fail_while_begun={stats['search_fail_while_begun']}",
+                f" search_fail_while_begun={stats['search_fail_while_begun']}"
+                f" phase_b={stats['phase_b']}",
                 flush=True,
             )
+        if SCALE >= 10:
+            self.assertGreater(stats["phase_b"], 0, "walk 1 never reached phase B at scale >= 10")
 
     # spec: specs/ap/archive.md#R60
     # spec: specs/ap/archive.md#R63
