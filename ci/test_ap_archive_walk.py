@@ -1269,6 +1269,7 @@ def _run_walk2(ap, scenario, events, stats=None):
         kill_count = [0]
         kill_drop_writes = [False]
         kill_dropped_since_write = [False]
+        run_entered_save = [False]
         events_enabled = [True]
 
         def apply_event(ev):
@@ -1388,6 +1389,7 @@ def _run_walk2(ap, scenario, events, stats=None):
             return real_open_inodes()
 
         def w_active():
+            run_entered_save[0] = True
             fire_hook("active")
             last_active_scan_idx[0] = hook_idx[0]
             return real_active()
@@ -1506,6 +1508,7 @@ def _run_walk2(ap, scenario, events, stats=None):
         last_run_prior_del = [0]
 
         def run_once():
+            run_entered_save[0] = False
             cur = read_log()
             if cur.get("state") == "restorable":
                 rec_del = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
@@ -1573,24 +1576,58 @@ def _run_walk2(ap, scenario, events, stats=None):
                         f"run deleted nothing and first unlink failed ({err_label}), but record changed mark: before={start_rec} after={after_rec}",
                     )
 
+        def _rec_lags_actual(after_rec):
+            if not deleted_events:
+                return False
+            want_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
+            return (
+                not isinstance(after_rec, dict)
+                or after_rec.get("deleted") != len(deleted_events)
+                or after_rec.get("bytes_freed") != want_bytes
+            )
+
+        def _record_run(phase, run_del_before, excuse_at_start, end_label):
+            if stats is None:
+                return
+            after = read_last_record()
+            stats.setdefault("runs", []).append({
+                "phase": phase,
+                "deleted_before": run_del_before,
+                "deleted_after": len(deleted_events),
+                "bytes_after": sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy),
+                "entered_save": run_entered_save[0],
+                "excuse_at_start": excuse_at_start,
+                "end": end_label,
+                "rec_state": after.get("state") if isinstance(after, dict) else None,
+                "rec_deleted": after.get("deleted") if isinstance(after, dict) else None,
+                "rec_bytes_freed": after.get("bytes_freed") if isinstance(after, dict) else None,
+            })
+
         # Run initial pass (may be killed or stop early)
         last_err = None
         for _attempt in range(5):
             run_del_before = len(deleted_events)
             run_fail_before = len(unlink_failed_events)
             start_rec = read_last_record()
+            excuse_at_start = kill_dropped_since_write[0]
             try:
                 run_once()
+                if run_entered_save[0]:
+                    kill_dropped_since_write[0] = False
+                _record_run("main", run_del_before, excuse_at_start, "ok")
                 last_err = None
                 break
             except SimulatedKill:
                 dropped = kill_drop_writes[0]
                 kill_drop_writes[0] = False
-                if dropped and len(deleted_events) > run_del_before:
-                    kill_dropped_since_write[0] = True
+                after_rec = read_last_record()
+                if dropped:
+                    if len(deleted_events) > run_del_before or _rec_lags_actual(after_rec):
+                        kill_dropped_since_write[0] = True
+                elif run_entered_save[0]:
+                    kill_dropped_since_write[0] = False
                 _check_post_run_mark(run_del_before, run_fail_before, start_rec, "SimulatedKill")
-                if not dropped and deleted_events and w2_5_err[0] is None:
-                    after_rec = read_last_record()
+                if not dropped and deleted_events and (run_entered_save[0] or not excuse_at_start) and w2_5_err[0] is None:
                     want_del = len(deleted_events)
                     want_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
                     got_del = after_rec.get("deleted") if isinstance(after_rec, dict) else None
@@ -1607,14 +1644,21 @@ def _run_walk2(ap, scenario, events, stats=None):
                             f"the save after a signal: deleted={got_del!r} bytes_freed={got_bytes!r} "
                             f"!= actual deleted={want_del} bytes={want_bytes}",
                         )
+                _record_run("main", run_del_before, excuse_at_start, "dropped_kill" if dropped else "kept_kill")
                 last_err = "killed"
                 continue
             except ap.Stop as s:
+                if run_entered_save[0]:
+                    kill_dropped_since_write[0] = False
                 _check_post_run_mark(run_del_before, run_fail_before, start_rec, f"Stop({s.code})")
+                _record_run("main", run_del_before, excuse_at_start, f"stop:{s.code}")
                 last_err = s.code
                 break
             except BaseException as exc:
+                if run_entered_save[0]:
+                    kill_dropped_since_write[0] = False
                 _check_post_run_mark(run_del_before, run_fail_before, start_rec, type(exc).__name__)
+                _record_run("main", run_del_before, excuse_at_start, type(exc).__name__)
                 raise
 
         # If killed mid-way, re-run without further events until it ends
@@ -1624,16 +1668,26 @@ def _run_walk2(ap, scenario, events, stats=None):
                 run_del_before = len(deleted_events)
                 run_fail_before = len(unlink_failed_events)
                 start_rec = read_last_record()
+                excuse_at_start = kill_dropped_since_write[0]
                 try:
                     run_once()
+                    if run_entered_save[0]:
+                        kill_dropped_since_write[0] = False
+                    _record_run("retry", run_del_before, excuse_at_start, "ok")
                     last_err = None
                     break
                 except ap.Stop as s:
+                    if run_entered_save[0]:
+                        kill_dropped_since_write[0] = False
                     _check_post_run_mark(run_del_before, run_fail_before, start_rec, f"Stop({s.code})")
+                    _record_run("retry", run_del_before, excuse_at_start, f"stop:{s.code}")
                     last_err = s.code
                     break
                 except BaseException as exc:
+                    if run_entered_save[0]:
+                        kill_dropped_since_write[0] = False
                     _check_post_run_mark(run_del_before, run_fail_before, start_rec, type(exc).__name__)
+                    _record_run("retry", run_del_before, excuse_at_start, type(exc).__name__)
                     raise
 
         # Validate invariants 1..7
@@ -1718,9 +1772,9 @@ def _run_walk2(ap, scenario, events, stats=None):
             if got_bf is not None and (type(got_bf) is not int or got_bf < 0 or got_bf > total_deleted_bytes):
                 return ("W2.5", f"after kill without write, bytes_freed={got_bf!r} > actual_deleted_bytes={total_deleted_bytes}")
         else:
-            if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
+            if (deleted_events or final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
                 return ("W2.5", f"bytes_freed={final_rec.get('bytes_freed')} != actual_deleted_bytes={total_deleted_bytes}")
-            if final_rec.get("deleted") is not None and final_rec.get("deleted") != len(deleted_events):
+            if (deleted_events or final_rec.get("deleted") is not None) and final_rec.get("deleted") != len(deleted_events):
                 return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
         if final_rec.get("state") in ("pruned", "closed"):
             if final_rec.get("deleted") != len(deleted_events):
@@ -1745,12 +1799,16 @@ def _run_walk2(ap, scenario, events, stats=None):
             policy["head"]["fields"]["status"]["value"] = "active"
             policy["head"]["fields"]["expires_at"]["value"] = FUTURE_ISO
             store_fail_next = False
+            calm_del_before = len(deleted_events)
+            calm_excuse = kill_dropped_since_write[0]
             try:
                 out = run_once()
+                _record_run("calm", calm_del_before, calm_excuse, "ok")
                 if out.get("state") != "closed":
                     return ("W2.6", f"calm follow-up did not close: {out.get('state')}")
                 end_rec = out
             except ap.Stop as s:
+                _record_run("calm", calm_del_before, calm_excuse, f"stop:{s.code}")
                 return ("W2.6", f"calm follow-up stopped with {s.code} from state {fst}")
 
         # Invariant 8: after a calm follow-up, bytes_freed and deleted equal what was really deleted
@@ -1874,6 +1932,110 @@ class ApArchiveWalkTest(unittest.TestCase):
         self.assertEqual(stats["last_end_state"], "closed")
         self.assertGreater(stats["last_actual_deleted"], 0)
         self.assertGreater(stats["last_actual_bytes"], 0)
+        self.assertEqual(stats["last_end_deleted"], stats["last_actual_deleted"])
+        self.assertEqual(stats["last_end_bytes_freed"], stats["last_actual_bytes"])
+
+    # spec: specs/ap/archive.md#R64
+    def test_walk2_w25_kept_kill_dropped_kill_then_stop_in_loop(self):
+        # (a) Kept kill after a delete, dropped kill after a further delete,
+        # then a Stop inside the loop before any new delete: record must be exact.
+        ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
+        scenario = {
+            "units": [
+                {"sid": UUIDS[0], "n_files": 1, "special": "none", "word": None},
+                {"sid": UUIDS[1], "n_files": 2, "special": "none", "word": None},
+            ],
+        }
+        events = [
+            # Run 1: unit 0 deletes f0.txt (hook 12), kept kill at db open_inodes (hook 13).
+            {"at_hook": 13, "kind": "kill", "unit_idx": 0, "file_idx": 0},
+            # Run 2: unit 0 deletes db (hook 28), dropped kill at unit 1 active (hook 29).
+            {"at_hook": 29, "kind": "kill", "unit_idx": 1, "file_idx": 1},
+            # Run 3: unit 0 enters active (hook 32), stop written; unit 0 has no files left,
+            # so unit 1 hits STOP before any new delete.
+            {"at_hook": 32, "kind": "stop", "unit_idx": 0, "file_idx": 0},
+        ]
+        stats = {"kill_dropped_excused": 0, "runs": []}
+        res = _run_walk2(ap, scenario, events, stats=stats)
+        self.assertIsNone(res, f"Walk 2 kept->dropped->stop scenario failed: {res}")
+        self.assertEqual(len(stats["runs"]), 4, f"unexpected runs: {stats['runs']}")
+        r1, r2, r3, r4 = stats["runs"]
+        # Run 1: kept kill after deleting f0.txt
+        self.assertEqual(r1["phase"], "main")
+        self.assertEqual(r1["end"], "kept_kill")
+        self.assertTrue(r1["entered_save"])
+        self.assertEqual((r1["deleted_before"], r1["deleted_after"]), (0, 1))
+        self.assertEqual(r1["rec_deleted"], 1)
+        self.assertEqual(r1["rec_bytes_freed"], r1["bytes_after"])
+        # Run 2: dropped kill after deleting db (unit 0 complete)
+        self.assertEqual(r2["phase"], "main")
+        self.assertEqual(r2["end"], "dropped_kill")
+        self.assertTrue(r2["entered_save"])
+        self.assertEqual((r2["deleted_before"], r2["deleted_after"]), (1, 2))
+        self.assertEqual(r2["rec_deleted"], 1)
+        self.assertLess(r2["rec_bytes_freed"], r2["bytes_after"])
+        # Run 3: Stop inside the loop before any new delete; record must name exact counts
+        self.assertEqual(r3["phase"], "main")
+        self.assertEqual(r3["end"], "stop:stopped")
+        self.assertTrue(r3["entered_save"])
+        self.assertTrue(r3["excuse_at_start"])
+        self.assertEqual((r3["deleted_before"], r3["deleted_after"]), (2, 2))
+        self.assertEqual(r3["rec_state"], "restorable")
+        self.assertEqual(r3["rec_deleted"], 2)
+        self.assertEqual(r3["rec_bytes_freed"], r3["bytes_after"])
+        # Calm follow-up closes cleanly with exact totals
+        self.assertEqual(stats["kill_dropped_excused"], 0)
+        self.assertEqual(r4["phase"], "calm")
+        self.assertEqual(r4["end"], "ok")
+        self.assertEqual(stats["last_final_state"], "restorable")
+        self.assertEqual(stats["last_end_state"], "closed")
+        self.assertEqual(stats["last_end_deleted"], 5)
+        self.assertEqual(stats["last_end_deleted"], stats["last_actual_deleted"])
+        self.assertEqual(stats["last_end_bytes_freed"], stats["last_actual_bytes"])
+
+    # spec: specs/ap/archive.md#R64
+    def test_walk2_w25_dropped_kill_then_kept_kill_before_try(self):
+        # (b) Dropped kill after a delete, then a kept kill before the try (first ont_raw):
+        # no violation, and the calm run ends exact.
+        ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
+        scenario = {
+            "units": [
+                {"sid": UUIDS[0], "n_files": 1, "special": "none", "word": None},
+            ],
+        }
+        events = [
+            # Run 1: unit 0 deletes f0.txt (hook 12), dropped kill at db open_inodes (hook 13).
+            {"at_hook": 13, "kind": "kill", "unit_idx": 0, "file_idx": 1},
+            # Run 2: kept kill in first ont_raw (hook 14), before the try.
+            {"at_hook": 14, "kind": "kill", "unit_idx": 0, "file_idx": 0},
+        ]
+        stats = {"kill_dropped_excused": 0, "runs": []}
+        res = _run_walk2(ap, scenario, events, stats=stats)
+        self.assertIsNone(res, f"Walk 2 dropped->kept-before-try scenario failed: {res}")
+        self.assertEqual(len(stats["runs"]), 3, f"unexpected runs: {stats['runs']}")
+        r1, r2, r3 = stats["runs"]
+        # Run 1: dropped kill after deleting f0.txt
+        self.assertEqual(r1["phase"], "main")
+        self.assertEqual(r1["end"], "dropped_kill")
+        self.assertTrue(r1["entered_save"])
+        self.assertEqual((r1["deleted_before"], r1["deleted_after"]), (0, 1))
+        self.assertIsNone(r1["rec_deleted"])
+        # Run 2: kept kill before the try; excuse active, nothing new deleted or saved
+        self.assertEqual(r2["phase"], "main")
+        self.assertEqual(r2["end"], "kept_kill")
+        self.assertFalse(r2["entered_save"])
+        self.assertTrue(r2["excuse_at_start"])
+        self.assertEqual((r2["deleted_before"], r2["deleted_after"]), (1, 1))
+        self.assertIsNone(r2["rec_deleted"])
+        # Run 3: calm follow-on run finishes closed with exact totals
+        self.assertEqual(r3["phase"], "main")
+        self.assertEqual(r3["end"], "ok")
+        self.assertTrue(r3["entered_save"])
+        self.assertEqual((r3["deleted_before"], r3["deleted_after"]), (1, 2))
+        self.assertEqual(r3["rec_state"], "closed")
+        self.assertEqual(stats["last_final_state"], "closed")
+        self.assertEqual(stats["last_end_state"], "closed")
+        self.assertEqual(stats["last_end_deleted"], 2)
         self.assertEqual(stats["last_end_deleted"], stats["last_actual_deleted"])
         self.assertEqual(stats["last_end_bytes_freed"], stats["last_actual_bytes"])
 
