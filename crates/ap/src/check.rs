@@ -1165,9 +1165,10 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
-/// Kills `root`'s process group and any further group led by a living descendant found through
-/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
-/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+/// Kills `root`'s process group and any further group of a living descendant found through
+/// `/proc/<pid>/stat` whose leader is a descendant or no longer lives (never this process's own
+/// group), reading again until no new living descendant appears, at most 8 times. If `/proc`
+/// cannot be read, kills only `root`'s group.
 fn kill_tree(ctx: &Ctx, root: u32) {
     let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     if root == 0 || root == own {
@@ -1189,7 +1190,8 @@ fn kill_tree(ctx: &Ctx, root: u32) {
                     .bytes()
                     .all(|b| b.is_ascii_digit())
                     .then(|| s.parse().ok())??;
-                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let stat_bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+                let stat = String::from_utf8_lossy(&stat_bytes);
                 let mut f = stat.rsplit_once(')')?.1.split_whitespace();
                 let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
                 (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
@@ -1207,7 +1209,11 @@ fn kill_tree(ctx: &Ctx, root: u32) {
         let groups: BTreeSet<u32> = procs
             .iter()
             .filter(|&&(pid, _, g)| {
-                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
+                tree.contains(&pid)
+                    && (tree.contains(&g) || !procs.iter().any(|&(p, _, _)| p == g))
+                    && g > 0
+                    && g != own
+                    && g != root
             })
             .map(|&(_, _, g)| g)
             .collect();

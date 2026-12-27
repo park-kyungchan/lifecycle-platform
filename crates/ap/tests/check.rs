@@ -1678,6 +1678,71 @@ fn r10_here_deadline_kills_child_in_its_own_process_group() {
     );
 }
 
+fn run_kill_tree_case(name: &str, token: &str, check: &str, py: &str) {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let (w, _c) = (World::new(), Cleanup(token.to_owned()));
+    w.no_policy();
+    let (d, started, script) = (
+        w.dir(),
+        w.p(&format!("{name}-s")),
+        w.p(&format!("{name}.py")),
+    );
+    write(&script, py, 0o644);
+    let args = [
+        &d[..],
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "python3",
+        script.to_str().unwrap(),
+        token,
+        started.to_str().unwrap(),
+    ];
+    assert_eq!(w.ap(&args).status.code(), Some(124), "{name}");
+    assert!(started.exists(), "{name}: helper did not start");
+    let end = Instant::now() + Duration::from_secs(2);
+    while running(check) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!running(check), "{name}: descendant survived deadline");
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_group_whose_leader_exited() {
+    run_kill_tree_case(
+        "dead-leader",
+        "ap-check-dead-leader-e6",
+        "ap-check-dead-leader-e6-m",
+        "import os,sys,time\nt,m=sys.argv[1:]\nr1,w1=os.pipe();r2,w2=os.pipe();r3,w3=os.pipe()\n\
+         l=os.fork()\nif l==0:\n os.setpgid(0,0);os.close(r1);os.close(w2);os.close(r3);os.close(w3);os.write(w1,b'1');os.close(w1);os.read(r2,1);os._exit(0)\n\
+         os.close(w1);os.close(r2);os.read(r1,1);os.close(r1)\np=os.fork()\n\
+         if p==0:\n os.setpgid(0,l);os.close(w2);os.close(r3);os.write(w3,b'2');os.close(w3);os.execv(sys.executable,[sys.executable,'-c','import time;time.sleep(60)',t+'-m'])\n\
+         os.close(w3);os.read(r3,1);os.close(r3);os.close(w2);os.waitpid(l,0);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_with_non_utf8_comm() {
+    run_kill_tree_case(
+        "nonutf8-comm",
+        "ap-check-nonutf8-comm-e7",
+        "ap-check-nonutf8-comm-e7",
+        "import ctypes,os,sys,time\nt,m=sys.argv[1:]\nr,w=os.pipe()\np=os.fork()\n\
+         if p==0:\n os.close(r);os.setpgid(0,0);ctypes.CDLL(None).prctl(15,b'ap\\xffname\\x00',0,0,0);os.write(w,b'1');os.close(w);time.sleep(60)\n\
+         os.close(w);os.read(r,1);os.close(r);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
 // spec: specs/ap/check.md#R14
 #[test]
 fn r14_bad_interpreter_is_not_started() {
@@ -5800,11 +5865,12 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
             "{role:?} {args:?}: {err}"
         );
     };
-    // All 5 permitted partial modes pass R41 in every stage role and reach the first step.
+    // All 6 permitted partial modes pass R41 in every stage role and reach the first step.
     for role in ["implementer", "fixer", "verifier"] {
         for args in [
             &["content"][..],
             &["python"][..],
+            &["shell"][..],
             &["lint"][..],
             &["engine"][..],
             &["test", "--shard", "check"][..],

@@ -8,7 +8,7 @@ ExecStart=/usr/local/bin/ap watch
 Nice=10
 # The pass's own CPU: at most 15 per cent of one CPU's time (p07-09).
 CPUQuota=15%
-# A pass makes at most about 40 calls bound to 10 seconds and the store's calls bound to 30.
+# A pass makes at most about 56 calls bound to 10 seconds and the store's calls bound to 30.
 TimeoutStartSec=240
 # No Slice=: the pass reads the slice it watches from outside it.
 # systemctl prints its timestamps in the zone of TZ; the pass reads them as UTC.
