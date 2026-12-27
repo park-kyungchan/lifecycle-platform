@@ -2323,6 +2323,35 @@ fn r10_a_long_run_without_tokens_is_unmeasured() {
     assert_eq!(v["unmeasured"], 2, "{v}");
 }
 
+// spec: specs/ap/review.md#R23
+#[test]
+fn cost_excludes_author_session_marker_from_unmeasured() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put(
+        "run",
+        "author-marker",
+        json!({
+            "role": "lead",
+            "runtime": "claude",
+            "model": "opus",
+            "effort": "high",
+            "session": "lead-install-2",
+            "status": "closed",
+            "state": "ok",
+            "trace_id": "branch:owner/repo#feat/lead-wrote",
+            "started_at": "2026-11-16T10:00:00Z",
+            "ended_at": "2026-11-16T10:00:01Z",
+            "days": [],
+        }),
+    );
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-17"}),
+    );
+    assert_eq!(v["unmeasured"], 0, "{v}");
+}
+
 fn cost_store(bed: &Bed) -> Fake {
     let mut f = Fake::new(&bed.dir);
     let d = |day: &str, micros: i64, refusals: u64| {

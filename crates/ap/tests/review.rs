@@ -7654,3 +7654,612 @@ fn author_run_join_timeout_on_silent_store() {
         "search must abort before 6s, took {elapsed:?}"
     );
 }
+
+// spec: specs/ap/review.md#R23
+#[test]
+fn author_session_records_and_reuses_run_on_miss() {
+    fn search_units(units: Vec<Value>) -> Step {
+        step(
+            "ont",
+            "search",
+            json!({"object_type": "unit", "where": {"all": []}, "limit": 200}),
+            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
+        )
+    }
+    fn pr_branch(head: &str, branch: &str, cross: bool) -> Step {
+        step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            json!({"state":"OPEN","baseRefName":"main","headRefOid":head,"headRefName":branch,"isCrossRepository":cross}),
+        )
+    }
+    fn run_obj(
+        key: &str,
+        trace_id: &str,
+        role: &str,
+        status: &str,
+        state: &str,
+        started_at: &str,
+        ended_at: Option<&str>,
+    ) -> Value {
+        let mut fields = json!({
+            "trace_id": {"kind": "value", "value": trace_id},
+            "role": {"kind": "value", "value": role},
+            "status": {"kind": "value", "value": status},
+            "state": {"kind": "value", "value": state},
+            "started_at": {"kind": "value", "value": started_at},
+        });
+        if let Some(end) = ended_at {
+            fields["ended_at"] = json!({"kind": "value", "value": end});
+        }
+        json!({"id": id_of("run", key), "head": {"fields": fields}})
+    }
+    fn author_req_ids(
+        repo: &str,
+        branch: &str,
+        session: &str,
+        model: &str,
+        effort: Option<&str>,
+        intent_key: Option<&str>,
+    ) -> (String, String) {
+        let key_input = json!([repo, branch, session, model, effort, intent_key]).to_string();
+        let h = &hash(key_input.as_bytes())[..40];
+        (
+            format!("rv-author-start-{h}"),
+            format!("rv-author-close-{h}"),
+        )
+    }
+    fn apply_with_actor(
+        action: &str,
+        request: String,
+        (agent, session): (Option<&str>, Option<&str>),
+        parameters: Value,
+        outcome: &str,
+        edits: Value,
+        ms: Option<u64>,
+    ) -> Step {
+        let mut body = json!({
+            "action_type": action,
+            "request_id": request,
+            "role": "lead",
+            "parameters": parameters,
+        });
+        if let Some(a) = agent {
+            body["agent"] = json!(a);
+        }
+        if let Some(sess) = session {
+            body["session"] = json!(sess);
+        }
+        let mut st = step(
+            "ont",
+            "action apply --client lead",
+            body,
+            json!({"status": "ok", "result": {"outcome": outcome, "edits": edits}}),
+        );
+        st.ms = ms;
+        st
+    }
+    fn start_apply_for(
+        head: &str,
+        agent: Option<&str>,
+        session: Option<&str>,
+        extra: Value,
+    ) -> Step {
+        let prompt_hash = hash(b"Review this head\n");
+        let mut params = json!({
+            "kind": "packet",
+            "head": head,
+            "base": BASE,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        let req_id = format!(
+            "rv-start-{}",
+            &hash(format!("example\npacket\n{head}\n{prompt_hash}").as_bytes())[..40]
+        );
+        apply_with_actor(
+            "start_unit_review",
+            req_id,
+            (agent, session),
+            params,
+            "applied",
+            json!([{"change": "initial", "id": id("review")}]),
+            None,
+        )
+    }
+
+    let branch = "feat/lead-wrote";
+    let trace = "branch:owner/repo#feat/lead-wrote";
+    let head2 = "cccccccccccccccccccccccccccccccccccccccc";
+    let intent_id = id_of("intent", "my-intent");
+    let run_key = "act-rq-session-run-1";
+    let run_id = id_of("run", run_key);
+    let (start_rid, close_rid) = author_req_ids(
+        "owner/repo",
+        branch,
+        "lead-install-2",
+        "opus",
+        Some("high"),
+        Some("my-intent"),
+    );
+
+    // 1. Lookup `none` with author_session: start_run and close_run sent once each with exact
+    //    parameters and caller's role/agent/session; author_run in start_unit_review, why "session".
+    let mut req = start_request();
+    req["agent"] = json!("forest-keeper");
+    req["session"] = json!("caller-sess");
+    req["intent"] = intent_id.clone();
+    req["author_session"] = json!({"session": "lead-install-2", "model": "opus", "effort": "high"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review_for(HEAD, None, "forest-keeper"),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "effort": "high",
+                "session": "lead-install-2",
+                "intent": intent_id,
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "run": run_id,
+                "state": "ok",
+            }),
+            "applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(
+            HEAD,
+            Some("forest-keeper"),
+            Some("caller-sess"),
+            json!({"intent": intent_id, "author_run": run_id}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 2. Same pull request at a second head gives the exact same two request ids (already_applied).
+    let mut req2 = req.clone();
+    req2["head"] = json!(head2);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(head2, branch, false),
+        search_units(vec![]),
+        missing_derived_review_for(head2, None, "forest-keeper"),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "effort": "high",
+                "session": "lead-install-2",
+                "intent": intent_id,
+                "trace_id": trace,
+            }),
+            "already_applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_rid.clone(),
+            (Some("forest-keeper"), Some("caller-sess")),
+            json!({
+                "run": run_id,
+                "state": "ok",
+            }),
+            "already_applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(
+            head2,
+            Some("forest-keeper"),
+            Some("caller-sess"),
+            json!({"intent": intent_id, "author_run": run_id}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req2).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 3. Without effort and without intent: both omitted from start_run.
+    let (start_no_opt, close_no_opt) =
+        author_req_ids("owner/repo", branch, "lead-plain", "opus", None, None);
+    let mut req_no_opt = start_request();
+    req_no_opt["author_session"] = json!({"session": "lead-plain", "model": "opus"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            start_no_opt,
+            (None, None),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "session": "lead-plain",
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        apply_with_actor(
+            "close_run",
+            close_no_opt,
+            (None, None),
+            json!({"run": run_id, "state": "ok"}),
+            "applied",
+            json!([{"change": "update", "id": run_id}]),
+            Some(5_000),
+        ),
+        start_apply_for(HEAD, None, None, json!({"author_run": run_id})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_no_opt).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 4. Found run wins and nothing is written.
+    let r_impl = run_obj(
+        "r-impl-1",
+        trace,
+        "implementer",
+        "closed",
+        "ok",
+        "2026-11-14T08:00:00Z",
+        Some("2026-11-14T08:10:00Z"),
+    );
+    let mut req_base = start_request();
+    req_base["author_session"] = json!({"session": "lead-install-2", "model": "opus"});
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        search_author_runs(trace, vec![r_impl]),
+        start_apply_for(
+            HEAD,
+            None,
+            None,
+            json!({"author_run": id_of("run", "r-impl-1")}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-impl-1", "matched": 1, "why": null})
+    );
+    s.finish();
+
+    // 5. Never after caller, already_started, refused, too_many, timeout, or cross-repository PR.
+    // 5a. caller
+    let mut req_caller = req_base.clone();
+    req_caller["author_run"] = id_of("run", "r-caller");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        start_apply_for(
+            HEAD,
+            None,
+            None,
+            json!({"author_run": id_of("run", "r-caller")}),
+        ),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_caller).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": "r-caller", "matched": 0, "why": "caller"})
+    );
+    s.finish();
+
+    // 5b. already_started
+    let dkey = derived_start_key("");
+    let mut existing_no_ar = get_of("review", &dkey, json!({"status": "running"}));
+    existing_no_ar.ms = Some(5_000);
+    let mut replay = start_apply_for(HEAD, None, None, json!({}));
+    let mut resp: Value = serde_json::from_slice(&replay.bytes).unwrap();
+    resp["result"]["outcome"] = json!("already_applied");
+    replay.bytes = serde_json::to_vec(&resp).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        existing_no_ar,
+        replay,
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "already_started"})
+    );
+    s.finish();
+
+    // 5c. refused
+    let mut refused_search = search_author_runs(trace, vec![]);
+    refused_search.success = false;
+    refused_search.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        refused_search,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "refused"})
+    );
+    s.finish();
+
+    // 5d. too_many
+    let mut multi = search_author_runs(trace, vec![]);
+    multi.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [], "continuation": "page-2"},
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        multi,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "too_many"})
+    );
+    s.finish();
+
+    // 5e. timeout on lookup
+    struct TimeoutLookup {
+        inner: Script,
+    }
+    impl System for TimeoutLookup {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "ont" && argv == ["get"] {
+                assert!(ms > 0 && ms <= 5_000);
+                return Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut s = TimeoutLookup {
+        inner: Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, branch, false),
+            search_units(vec![]),
+            start_apply_for(HEAD, None, None, json!({})),
+        ]),
+    };
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "timeout"})
+    );
+    s.inner.finish();
+
+    // 5f. cross-repository PR
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, true),
+        missing_derived_review(),
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 5g. trace_id over 128 bytes
+    let long_branch = "b".repeat(120);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, &long_branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "none"})
+    );
+    s.finish();
+
+    // 6. start_run refused: review starts without author_run, why "session_refused".
+    let (sr_id, cr_id) = author_req_ids("owner/repo", branch, "lead-install-2", "opus", None, None);
+    let mut start_refused = apply_with_actor(
+        "start_run",
+        sr_id.clone(),
+        (None, None),
+        json!({
+            "role": "lead",
+            "runtime": "claude",
+            "model": "opus",
+            "session": "lead-install-2",
+            "trace_id": trace,
+        }),
+        "applied",
+        json!([]),
+        Some(5_000),
+    );
+    start_refused.success = false;
+    start_refused.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "not_granted"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        start_refused,
+        start_apply_for(HEAD, None, None, json!({})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": null, "matched": 0, "why": "session_refused"})
+    );
+    s.finish();
+
+    // 7. close_run refused: the run is still named in start_unit_review, why "session".
+    let mut close_refused = apply_with_actor(
+        "close_run",
+        cr_id,
+        (None, None),
+        json!({"run": run_id, "state": "ok"}),
+        "applied",
+        json!([]),
+        Some(5_000),
+    );
+    close_refused.success = false;
+    close_refused.bytes =
+        serde_json::to_vec(&json!({"status": "refused", "code": "store_busy"})).unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_branch(HEAD, branch, false),
+        search_units(vec![]),
+        missing_derived_review(),
+        missing_author_runs(trace),
+        apply_with_actor(
+            "start_run",
+            sr_id,
+            (None, None),
+            json!({
+                "role": "lead",
+                "runtime": "claude",
+                "model": "opus",
+                "session": "lead-install-2",
+                "trace_id": trace,
+            }),
+            "applied",
+            json!([{"change": "initial", "id": run_id}]),
+            Some(5_000),
+        ),
+        close_refused,
+        start_apply_for(HEAD, None, None, json!({"author_run": run_id})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &req_base).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["author_run_search"],
+        json!({"found": run_key, "matched": 0, "why": "session"})
+    );
+    s.finish();
+
+    // 8. Malformed author_session values: never refuse the review; why "session_refused".
+    for bad in [
+        json!("not-an-object"),
+        json!([]),
+        json!({}),
+        json!({"session": "", "model": "opus"}),
+        json!({"session": "   ", "model": "opus"}),
+        json!({"session": "x".repeat(201), "model": "opus"}),
+        json!({"session": "s1", "model": ""}),
+        json!({"session": "s1", "model": "m".repeat(81)}),
+        json!({"session": "s1", "model": "opus", "effort": ""}),
+        json!({"session": "s1", "model": "opus", "effort": "e".repeat(21)}),
+        json!({"session": "s1", "model": "opus", "extra": true}),
+    ] {
+        let mut req_bad = start_request();
+        req_bad["author_session"] = bad.clone();
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_branch(HEAD, branch, false),
+            search_units(vec![]),
+            missing_derived_review(),
+            missing_author_runs(trace),
+            start_apply_for(HEAD, None, None, json!({})),
+        ]);
+        let (v, code) = execute(&mut s, "start", &req_bad).unwrap();
+        assert_eq!(code, 0, "{bad}");
+        assert_eq!(
+            v["author_run_search"],
+            json!({"found": null, "matched": 0, "why": "session_refused"}),
+            "{bad}"
+        );
+        s.finish();
+    }
+}
