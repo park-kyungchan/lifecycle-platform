@@ -1,4 +1,5 @@
 """Tests of deploy/ap-cloud-cost.{service,timer}."""
+import os
 import re, subprocess, tempfile, unittest
 from pathlib import Path
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
@@ -29,5 +30,21 @@ class CloudCostUnitTest(unittest.TestCase):
         self.assertEqual([l for l in svc if l.startswith("Environment=ONT_ROLE=")], ["Environment=ONT_ROLE=watch"])
         self.assertIn("OnCalendar=*-*-* *:35:00 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
+    def test_watch_timeout_bound_and_124(self) -> None:
+        script = _exec_script(SVC)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            stub = d / "timeout"
+            stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" > timeout.args\nexit 124\n")
+            stub.chmod(0o755)
+            (d / "watch.py").write_text("open('order','a').write('w')\n")
+            (d / "caps.py").write_text("open('order','a').write('c'); print('caps')\n")
+            env = {**os.environ, "PATH": f"{d}:{os.environ.get('PATH', '')}"}
+            r = subprocess.run(["bash", "-c", script], cwd=d, env=env, capture_output=True, text=True)
+            self.assertTrue((d / "timeout.args").exists(), "timeout was not invoked before watch.py")
+            self.assertEqual((d / "timeout.args").read_text(), "900 python3 watch.py\n")
+            self.assertEqual((d / "order").read_text(), "c")
+            self.assertEqual((d / "caps-run.txt").read_text(), "caps\n")
+            self.assertEqual(r.returncode, 124)
 if __name__ == "__main__":
     unittest.main()
