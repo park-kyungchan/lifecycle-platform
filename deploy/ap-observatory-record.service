@@ -1,10 +1,10 @@
 [Unit]
-Description=Write the observatory record every hour
+Description=Write the observatory record every five minutes
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/observatory.md
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record run --state /var/lib/agent-platform/observatory --out /var/lib/agent-platform/observatory/record.json --explanations /opt/observatory/current/sources.json --levels /var/lib/agent-platform/watch/ci-levels.json
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record run --state /var/lib/agent-platform/observatory --out /var/lib/agent-platform/observatory/record.json --timer-rest 3300 --explanations /opt/observatory/current/sources.json --levels /var/lib/agent-platform/watch/ci-levels.json
 Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle

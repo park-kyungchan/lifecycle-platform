@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build and validate the observatory record (specs/ap/observatory.md R1-R28, except R22).
+"""Build and validate the observatory record (specs/ap/observatory.md R1-R29, except R22).
 
   python3 -I -B scripts/ap-observatory-record collect --state <dir> [--now <time>] [--explanations <file>] [--levels <file>]
   python3 -I -B scripts/ap-observatory-record project --inputs <file>
   python3 -I -B scripts/ap-observatory-record check <file> [--schema <file>]
-  python3 -I -B scripts/ap-observatory-record run --state <dir> --out <file> [--schema <file>] [--now <time>] [--explanations <file>] [--levels <file>]
+  python3 -I -B scripts/ap-observatory-record run --state <dir> --out <file> [--schema <file>] [--now <time>] [--explanations <file>] [--levels <file>] [--timer-rest <seconds>]
 
 Reads host paths under AP_OBSERVATORY_ROOT (default "/"). Standard library only.
 """
@@ -40,6 +40,7 @@ EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
 MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
 MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
+TIMER_UNIT, MAX_TIMER_REST = "ap-observatory-record.timer", 86_400
 
 # R7: allowlisted parameters per action type (never words, reading, statement, notes, text, evidence)
 ACTION_PARAMS = {
@@ -163,22 +164,30 @@ def load_json(path: str) -> object | None:
         with open(path, encoding="utf-8") as fh: return json.loads(fh.read())
     except (OSError, ValueError): return None
 
-def load_json_bounded(path: str, max_bytes: int) -> object | None:
+def _read_regular_bounded(path: str, max_bytes: int, *, nofollow: bool = False) -> tuple[bytes, int] | None:
+    # R25, R26: open non-blocking and verify regular file on the open descriptor
+    if "\x00" in path: return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes: return None
         with os.fdopen(fd, "rb") as fh:
             fd = -1; raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes: return None
-        return json.loads(raw.decode("utf-8"), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
-    except (OSError, UnicodeDecodeError, ValueError):
+        return None if len(raw) > max_bytes else (raw, int(st.st_mtime))
+    except (OSError, ValueError):
         return None
     finally:
         if fd >= 0:
             try: os.close(fd)
             except OSError: pass
+
+def load_json_bounded(path: str, max_bytes: int) -> object | None:
+    got = _read_regular_bounded(path, max_bytes)
+    if got is None: return None
+    try: return json.loads(got[0].decode("utf-8"), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
+    except (UnicodeDecodeError, ValueError): return None
 
 def save_state(state_dir: str, name: str, data: object) -> None:
     write_atomic(os.path.join(state_dir, name), (json.dumps(data, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -670,25 +679,13 @@ def count_unexplained(known_units: set[str], known_workflows: set[str]) -> dict[
         return None
 
 def _read_explained_file(fp: str, real_roots: tuple[str, ...]) -> tuple[bytes, int] | None:
-    if not os.path.isabs(fp): return None
+    if "\x00" in fp or not os.path.isabs(fp): return None
+    try: fp.encode("utf-8")
+    except UnicodeEncodeError: return None
     try: rp = os.path.realpath(root_path(fp))
-    except OSError: return None
+    except (OSError, ValueError): return None
     if not any(rp.startswith(rr + os.sep) for rr in real_roots): return None
-    fd = -1
-    try:
-        fd = os.open(rp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EXPLAIN_FILE_BYTES: return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1; raw = fh.read(MAX_EXPLAIN_FILE_BYTES + 1)
-        if len(raw) > MAX_EXPLAIN_FILE_BYTES: return None
-        return raw, int(st.st_mtime)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try: os.close(fd)
-            except OSError: pass
+    return _read_regular_bounded(rp, MAX_EXPLAIN_FILE_BYTES, nofollow=True)
 
 def collect_explanations(path: str | None) -> dict | None:
     # R25, R27: validate observatory-sources/v1; keep only id, state, since, and unexplained counts
@@ -1349,10 +1346,24 @@ def check_record_bytes(raw: bytes, schema: dict) -> list[str]:
     faults: list[str] = []; _validate_node(data, schema, "", faults)
     return [f + "$" if f.endswith("@") else f for f in faults]
 
+def _timer_rest_not_due(out_path: str, schema_path: str, rest_s: int, now_dt: dt.datetime | None) -> bool:
+    # R29: skip only when timer-triggered, <out> passes check, and 0 <= age <= rest_s
+    if os.environ.get("TRIGGER_UNIT") != TIMER_UNIT: return False
+    schema = load_json(schema_path)
+    if not isinstance(schema, dict): return False
+    got = _read_regular_bounded(out_path, MAX_BYTES)
+    if got is None or check_record_bytes(got[0], schema): return False
+    try: data = json.loads(got[0].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError): return False
+    made_dt = parse_ts(data.get("made_at")) if isinstance(data, dict) else None
+    if made_dt is None: return False
+    ref_dt = now_dt.astimezone(dt.timezone.utc).replace(microsecond=0) if now_dt else dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    return 0 <= (ref_dt - made_dt).total_seconds() <= rest_s
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ap-observatory-record", description="Build and check the observatory record.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for nm, extra in (("collect", [("--state", True), ("--now", False), ("--explanations", False), ("--levels", False)]), ("project", [("--inputs", True)]), ("check", [("file", True), ("--schema", False)]), ("run", [("--state", True), ("--out", True), ("--schema", False), ("--now", False), ("--explanations", False), ("--levels", False)])):
+    for nm, extra in (("collect", [("--state", True), ("--now", False), ("--explanations", False), ("--levels", False)]), ("project", [("--inputs", True)]), ("check", [("file", True), ("--schema", False)]), ("run", [("--state", True), ("--out", True), ("--schema", False), ("--now", False), ("--explanations", False), ("--levels", False), ("--timer-rest", False)])):
         sp = sub.add_parser(nm)
         for flag, req in extra:
             if flag == "file": sp.add_argument(flag)
@@ -1363,6 +1374,12 @@ def main(argv: list[str] | None = None) -> int:
     now_dt = None
     if getattr(args, "now", None) is not None and (now_dt := parse_ts(args.now)) is None:
         parser.error("invalid --now")
+    # R29: parse --timer-rest on run (whole number 1..86400); invalid value exits 2
+    timer_rest = None
+    if getattr(args, "timer_rest", None) is not None:
+        raw_rest = args.timer_rest
+        if not re.fullmatch(r"[1-9][0-9]*", raw_rest) or not (1 <= (timer_rest := int(raw_rest)) <= MAX_TIMER_REST):
+            parser.error("invalid --timer-rest")
     def fail(msg: str) -> int: print(msg, file=sys.stderr); return 1
     if args.command == "collect":
         try: inp, _ = do_collect(args.state, now_dt=now_dt, explanations_path=args.explanations, levels_path=args.levels)
@@ -1390,6 +1407,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try: fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc: return 0 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else fail(f"error: lock_failed ({type(exc).__name__})")
+        if timer_rest is not None and _timer_rest_not_due(args.out, args.schema, timer_rest, now_dt):
+            print("not due"); return 0
         try:
             with open(args.schema, encoding="utf-8") as fh: schema = json.loads(fh.read())
             if not isinstance(schema, dict): raise ValueError("schema")
