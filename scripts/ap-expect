@@ -4,13 +4,14 @@ import json, os, re, statistics, subprocess, sys
 from datetime import datetime, timezone
 
 NS = {"instance": "vps://palantirkc", "account": "root"}
-TIMEOUT_S, MAX_PAGES = 30, 50
+TIMEOUT_S, MAX_PAGES, MAX_WINDOWS, DAY_S = 30, 50, 120, 86400
 JUDGE_HINT = "ont action list judge_decision"
 RUNS_WITH = "clean-first-attempt,with-rust,pull_request"
 RUNS_WITHOUT = "clean-first-attempt,without-rust,pull_request"
 CLEAN = frozenset(("success", "skipped", "neutral"))
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+TIME_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(Z|\+00:00)$")
 INT_RE = re.compile(r"^[1-9][0-9]*$")
 SEC_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)s$")
 PCT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)%$")
@@ -29,13 +30,24 @@ class UnreadableError(Exception):
         self.call, self.detail = call, detail
 
 
-def parse_utc(text):
-    if not isinstance(text, str) or not UTC_RE.match(text):
+def _pos_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def parse_time(text):
+    if not isinstance(text, str) or not (m := TIME_RE.match(text)):
         return None
+    base, frac, _ = m.groups()
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(f"{base}.{(frac + '000000')[:6]}+00:00" if frac else f"{base}+00:00").timestamp()
     except ValueError:
         return None
+
+def parse_utc(text):
+    return parse_time(text) if isinstance(text, str) and UTC_RE.match(text) else None
+
+def fmt_utc(ts):
+    return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def valid_repo(repo):
@@ -70,7 +82,8 @@ def parse_expectation(text):
         return "malformed", "expected"
     if not text.startswith("expect "):
         return "free", None
-    rest = text[len("expect "):]
+    first = text.split("\n", 1)[0].removesuffix("\r")
+    rest = first[len("expect "):]
     if not rest:
         return "malformed", "expect"
     kv = {}
@@ -112,25 +125,19 @@ def parse_expectation(text):
             return "malformed", f"invalid baseline {kv['baseline']}"
         spec["baseline"] = b
     if is_ci:
-        if not valid_repo(kv["repo"]):
-            return "malformed", f"invalid repo {kv['repo']}"
-        if kv["runs"] not in (RUNS_WITH, RUNS_WITHOUT):
-            return "malformed", f"invalid runs {kv['runs']}"
-        if kv["stat"] != "median":
-            return "malformed", f"invalid stat {kv['stat']}"
+        if not valid_repo(kv["repo"]): return "malformed", f"invalid repo {kv['repo']}"
+        if kv["runs"] not in (RUNS_WITH, RUNS_WITHOUT): return "malformed", f"invalid runs {kv['runs']}"
+        if kv["stat"] != "median": return "malformed", f"invalid stat {kv['stat']}"
         spec.update(repo=kv["repo"], runs=kv["runs"], stat="median")
         if metric == "ci_job":
-            if not SAFE_RE.match(kv["job"]):
-                return "malformed", f"invalid job {kv['job']}"
-            spec["job"] = kv["job"].replace("_", " ")
+            if not SAFE_RE.match(kv["job"]): return "malformed", f"invalid job {kv['job']}"
+            spec["job"] = kv["job"]
     else:
         repos = kv["repo"].split(",")
-        if not repos or any(not valid_repo(r) for r in repos):
-            return "malformed", f"invalid repo {kv['repo']}"
+        if not repos or any(not valid_repo(r) for r in repos): return "malformed", f"invalid repo {kv['repo']}"
         spec.update(repos=[r.lower() for r in repos], model=None)
         if "model" in kv:
-            if not SAFE_RE.match(kv["model"]):
-                return "malformed", f"invalid model {kv['model']}"
+            if not SAFE_RE.match(kv["model"]): return "malformed", f"invalid model {kv['model']}"
             spec["model"] = kv["model"]
     return "spec", spec
 
@@ -178,16 +185,20 @@ def ont_search_all(query):
 
 
 def gh_paged(base_path, key):
-    items = []
+    items, total = [], None
     for page in range(1, MAX_PAGES + 1):
         data = run_cmd(["gh", "api", "-H", "Accept: application/vnd.github+json", f"{base_path}&page={page}"])
         chunk = data.get(key) if isinstance(data, dict) else None
         if not isinstance(chunk, list):
-            raise UnreadableError("gh api", f"missing {key}")
+            raise UnreadableError("gh api", f"{base_path}: missing {key}")
+        if isinstance(tc := data.get("total_count"), int) and not isinstance(tc, bool):
+            total = tc
         items.extend(chunk)
-        if len(chunk) < 100 or (isinstance(data.get("total_count"), int) and len(items) >= data["total_count"]):
+        if len(chunk) < 100 or (total is not None and len(items) >= total):
+            if total is not None and len(items) < total:
+                raise UnreadableError("gh api", f"{base_path}: {key} incomplete ({len(items)} of {total})")
             return items
-    raise UnreadableError("gh api", f"{key} page limit reached")
+    raise UnreadableError("gh api", f"{base_path}: {key} page limit reached")
 
 
 def classify_jobs(jobs):
@@ -216,28 +227,42 @@ class Reader:
         self.now_ts, self.cache = now_ts, {}
 
     def _cached(self, ckey, loader):
-        if ckey in self.cache:
-            if isinstance(val := self.cache[ckey], UnreadableError):
-                raise val
-            return val
-        try:
-            self.cache[ckey] = loader()
-            return self.cache[ckey]
-        except UnreadableError as exc:
-            self.cache[ckey] = exc
-            raise
+        if ckey not in self.cache:
+            try:
+                self.cache[ckey] = loader()
+            except UnreadableError as exc:
+                self.cache[ckey] = exc
+        if isinstance(val := self.cache[ckey], UnreadableError):
+            raise val
+        return val
 
-    def fetch_runs(self, repo, after):
+    def fetch_runs_window(self, repo, w_from, w_to):
+        base = f"repos/{repo}/actions/runs?event=pull_request&created={fmt_utc(w_from)}..{fmt_utc(w_to)}&per_page=100"
         def load():
-            after_ts, kept = parse_utc(after), []
-            for r in gh_paged(f"repos/{repo}/actions/runs?created=>={after}&per_page=100", "workflow_runs"):
+            kept = {}
+            for r in gh_paged(base, "workflow_runs"):
                 if not isinstance(r, dict):
-                    raise UnreadableError("gh api", "invalid run entry")
-                cts = parse_utc(r.get("created_at"))
-                if r.get("name") == "CI" and r.get("event") == "pull_request" and cts is not None and cts >= after_ts and isinstance(r.get("id"), int):
-                    kept.append((cts, r["id"], r))
-            return sorted(kept, key=lambda x: (x[0], x[1]))
-        return self._cached(("runs", repo, after), load)
+                    raise UnreadableError("gh api", f"{base}: invalid run entry")
+                if r.get("name") != "CI" or r.get("event") != "pull_request":
+                    continue
+                if not _pos_int(rid := r.get("id")):
+                    raise UnreadableError("gh api", f"{base}: unreadable id")
+                if (cts := parse_time(r.get("created_at"))) is None:
+                    raise UnreadableError("gh api", f"{base}: unreadable created_at")
+                kept.setdefault(rid, (cts, rid, r))
+            return sorted(kept.values(), key=lambda x: (x[0], x[1]))
+        return self._cached(("runs", repo, w_from, w_to), load)
+
+    def iter_runs(self, repo, after):
+        start = int(parse_utc(after))
+        if start + MAX_WINDOWS * DAY_S <= self.now_ts:
+            raise UnreadableError("gh api", f"repos/{repo}/actions/runs: more than {MAX_WINDOWS} windows")
+        w_from = start
+        while w_from <= self.now_ts:
+            for entry in self.fetch_runs_window(repo, w_from, w_from + DAY_S - 1):
+                if entry[0] >= start:
+                    yield entry
+            w_from += DAY_S
 
     def fetch_jobs(self, repo, run_id):
         return self._cached(("jobs", repo, run_id), lambda: gh_paged(f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs?per_page=100", "jobs"))
@@ -252,8 +277,11 @@ class Reader:
 
     def eval_ci(self, spec):
         want = "with-rust" if spec["runs"] == RUNS_WITH else "without-rust"
-        vals, sample, blocked = [], [], None
-        for cts, rid, run in self.fetch_runs(spec["repo"], spec["after"]):
+        vals, sample, seen, blocked = [], [], set(), None
+        for cts, rid, run in self.iter_runs(spec["repo"], spec["after"]):
+            if rid in seen:
+                continue
+            seen.add(rid)
             if run.get("status") != "completed":
                 blocked = rid
                 break
@@ -264,14 +292,19 @@ class Reader:
             if jkind != want:
                 continue
             if spec["metric"] == "ci_run_wall":
-                ends = [t for j in jobs if (t := parse_utc(j.get("completed_at"))) is not None]
+                ends = [t for j in jobs if (t := parse_time(j.get("completed_at"))) is not None]
                 if not ends:
-                    continue
+                    raise UnreadableError("gh api", f"run {rid}: unreadable completed_at")
                 val = max(ends) - cts
             else:
-                hit = next((j for j in jobs if j.get("name") == spec["job"] and j.get("conclusion") not in (None, "skipped")), None)
-                if not hit or (st := parse_utc(hit.get("started_at"))) is None or (en := parse_utc(hit.get("completed_at"))) is None:
+                jn = spec["job"]
+                hits = [j for j in jobs if j.get("name") == jn] or [j for j in jobs if j.get("name") == jn.replace("_", " ")]
+                if not hits:
+                    raise UnreadableError("gh api", f"run {rid}: missing job {jn}")
+                if (hit := next((j for j in hits if j.get("conclusion") != "skipped"), None)) is None:
                     continue
+                if (st := parse_time(hit.get("started_at"))) is None or (en := parse_time(hit.get("completed_at"))) is None:
+                    raise UnreadableError("gh api", f"run {rid}: job {jn} unreadable {'started_at' if st is None else 'completed_at'}")
                 val = en - st
             vals.append(val)
             sample.append(rid)
@@ -282,12 +315,18 @@ class Reader:
     def eval_first_look(self, spec):
         repo_set, first = set(spec["repos"]), {}
         for o in self.fetch_reviews():
+            if not isinstance(o, dict):
+                raise UnreadableError("ont search", "invalid review entry")
             key, f = str((o.get("id") or {}).get("native_key") or ""), fields_of(o)
             if f.get("status") not in (None, "closed") or f.get("kind") not in (None, "packet") or f.get("carried_from") is not None:
                 continue
-            repo, pr, verdict, cts = f.get("repository"), f.get("pull_request"), f.get("verdict"), parse_utc(f.get("closed_at"))
-            if not valid_repo(repo) or repo.lower() not in repo_set or not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0 or verdict not in ("accept", "repair") or cts is None:
+            repo, verdict = f.get("repository"), f.get("verdict")
+            if not valid_repo(repo) or repo.lower() not in repo_set or verdict not in ("accept", "repair"):
                 continue
+            if not _pos_int(pr := f.get("pull_request")):
+                raise UnreadableError("ont search", f"{key}: unreadable pull_request" if key else "unreadable pull_request")
+            if (cts := parse_time(f.get("closed_at"))) is None:
+                raise UnreadableError("ont search", f"{key}: unreadable closed_at" if key else "unreadable closed_at")
             pkey, rec = (repo.lower(), pr), (cts, key, repo, pr, verdict, f.get("model"))
             if pkey not in first or (cts, key) < (first[pkey][0], first[pkey][1]):
                 first[pkey] = rec
@@ -297,10 +336,13 @@ class Reader:
         return (100.0 * repairs / len(picked) if picked else None), repairs, [f"{r[2]}#{r[3]}" for r in picked]
 
     def evaluate(self, key, f):
-        due_at = f.get("due_at") if isinstance(f.get("due_at"), str) else None
-        due_ts = parse_utc(due_at) if due_at else None
-        kind, payload = parse_expectation(f.get("expected"))
+        raw_due = f.get("due_at")
+        due_at = raw_due if isinstance(raw_due, str) else None
+        due_ts = parse_time(raw_due) if raw_due is not None else None
         base = {"decision": key, "due_at": due_at, "metric": None, "sample": [], "count": 0, "n": None, "value": None, "max": None, "baseline": None}
+        if raw_due is not None and due_ts is None:
+            return {**base, "state": "malformed", "reading": f"invalid due_at {raw_due}" if isinstance(raw_due, str) else "invalid due_at"}
+        kind, payload = parse_expectation(f.get("expected"))
         if kind != "spec":
             return {**base, "state": {"none": "no expectation", "free": "free text", "malformed": "malformed"}[kind], "reading": payload if kind == "malformed" else "-"}
         spec = payload
@@ -327,23 +369,16 @@ class Reader:
 
 
 def parse_args(argv):
-    intent = decision = None
-    as_json, i = False, 0
+    opts, as_json, i = {"--intent": None, "--decision": None}, False, 0
     while i < len(argv):
         a = argv[i]
         if a == "--json" and not as_json:
             as_json, i = True, i + 1
-        elif a in ("--intent", "--decision") and i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
-            if (a == "--intent" and intent is not None) or (a == "--decision" and decision is not None):
-                return None
-            if a == "--intent":
-                intent = argv[i + 1]
-            else:
-                decision = argv[i + 1]
-            i += 2
+        elif a in opts and opts[a] is None and i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
+            opts[a], i = argv[i + 1], i + 2
         else:
             return None
-    return intent, decision, as_json
+    return opts["--intent"], opts["--decision"], as_json
 
 
 def main(argv):
@@ -375,11 +410,10 @@ def main(argv):
             continue
         row = reader.evaluate(key, f)
         if not show_unparsed and row["state"] in ("free text", "no expectation"):
-            n_free += row["state"] == "free text"
-            n_none += row["state"] == "no expectation"
+            n_free, n_none = n_free + (row["state"] == "free text"), n_none + (row["state"] == "no expectation")
             continue
         results.append(row)
-    results.sort(key=lambda r: (parse_utc(r["due_at"]) is None, parse_utc(r["due_at"]) or 0.0, r["decision"]))
+    results.sort(key=lambda r: (parse_time(r["due_at"]) is None, parse_time(r["due_at"]) or 0.0, r["decision"]))
     if as_json:
         print(json.dumps(results, indent=2))
     else:
