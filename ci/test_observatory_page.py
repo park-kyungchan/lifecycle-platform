@@ -22,6 +22,7 @@ import threading
 import time
 import unicodedata
 import unittest
+import urllib.parse
 from unittest import mock
 from pathlib import Path
 
@@ -576,10 +577,19 @@ class ObservatoryPageServerTest(unittest.TestCase):
     # spec: specs/ap/observatory-page.md#R6
     def test_paths_traversal_symlinks_hidden_and_release_swap(self) -> None:
         self.fx.start()
+        traversal_paths = (
+            "/../../../outside.html",
+            "/%2e%2e/%2e%2e/%2e%2e/outside.html",
+            "/%2E%2E/%2E%2E/%2E%2E/outside.html",
+        )
+        site_dir = self.fx.rel_v1 / "site"
+        outside_file = (self.root / "outside.html").resolve()
+        for trav in traversal_paths:
+            joined = site_dir / urllib.parse.unquote(trav).lstrip("/")
+            self.assertTrue(joined.is_file(), f"traversal target does not exist: {joined}")
+            self.assertEqual(joined.resolve(), outside_file)
         for bad_path in (
-            "/../outside.html",
-            "/%2e%2e/outside.html",
-            "/%2E%2E/outside.html",
+            *traversal_paths,
             "/escape.html",
             "/meta.html",
             "/release.json",
@@ -778,6 +788,114 @@ class ObservatoryPageServerTest(unittest.TestCase):
         shows = [c for c in self.fx.ctl_calls() if c[0] == "show"]
         self.assertEqual(len(shows), 1)
 
+    # spec: specs/ap/observatory-page.md#R9
+    # spec: specs/ap/observatory-page.md#R10
+    def test_r9_start_cooldown_60s_after_cache_expires(self) -> None:
+        mod = _load_page_module()
+        self.fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+        app = mod.ObservatoryPageApp(
+            release=str(self.fx.release_link),
+            record=str(self.fx.record_path),
+            state=str(self.fx.state_dir),
+            words=str(self.fx.words_dir),
+            allow=str(self.fx.allow_path),
+            peer_exe=sys.executable,
+            logger=mod.RateLogger(io.StringIO()),
+        )
+        show_calls = 0
+        start_calls = 0
+
+        def fake_run(argv, **_kwargs):
+            nonlocal show_calls, start_calls
+            if argv[1] == "show":
+                show_calls += 1
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b"ActiveState=inactive\nResult=success\nConditionResult=yes\n"
+                )
+            if argv[1] == "start":
+                start_calls += 1
+                return subprocess.CompletedProcess(argv, 0)
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+        with (
+            mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(mod, "SHOW_CACHE_TTL", 0.0),
+            mock.patch.object(mod, "START_MIN_INTERVAL", 60.0),
+        ):
+            # First GET starts the inactive unit and records the start time.
+            head, body = app.handle_request("GET", "/record.json", req_hdrs)
+            st, hdrs, _ = _parse_http_response(head + body)
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("x-observatory"), "writing")
+            self.assertEqual((show_calls, start_calls), (1, 1))
+
+            # Second GET after cache expiry reads inactive again; 60s limit blocks a second start.
+            head, body = app.handle_request("GET", "/record.json", req_hdrs)
+            st, hdrs, _ = _parse_http_response(head + body)
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("x-observatory"), "fresh")
+            self.assertEqual((show_calls, start_calls), (2, 1))
+
+            # Third GET with the 60s limit over starts the unit a second time.
+            with mock.patch.object(mod, "START_MIN_INTERVAL", 0.0):
+                head, body = app.handle_request("GET", "/record.json", req_hdrs)
+                st, hdrs, _ = _parse_http_response(head + body)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("x-observatory"), "writing")
+                self.assertEqual((show_calls, start_calls), (3, 2))
+
+    # spec: specs/ap/observatory-page.md#R9
+    # spec: specs/ap/observatory-page.md#R10
+    def test_systemctl_slow_timeout_and_start_fail(self) -> None:
+        mod = _load_page_module()
+        req_hdrs = [("tailscale-user-login", FAKE_LOGIN), ("x-forwarded-for", FAKE_ALLOW_FROM)]
+
+        # R10: systemctl show exceeding timeout yields X-Observatory: failed quickly.
+        with tempfile.TemporaryDirectory(prefix="oxslow.") as sub_tmp:
+            fx = ServerFixture(Path(sub_tmp), systemctl_mode="slow")
+            fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+            app = mod.ObservatoryPageApp(
+                release=str(fx.release_link),
+                record=str(fx.record_path),
+                state=str(fx.state_dir),
+                words=str(fx.words_dir),
+                allow=str(fx.allow_path),
+                peer_exe=sys.executable,
+                logger=mod.RateLogger(io.StringIO()),
+            )
+            with (
+                mock.patch.object(mod, "SYSTEMCTL_TIMEOUT", 0.2),
+                mock.patch.dict(os.environ, {"PATH": f"{fx.bin_dir}:/usr/bin:/bin"}),
+            ):
+                t0 = time.monotonic()
+                head, body = app.handle_request("HEAD", "/record.json", req_hdrs)
+                elapsed = time.monotonic() - t0
+            st, hdrs, _ = _parse_http_response(head + body)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("x-observatory"), "failed")
+            self.assertEqual(len([c for c in fx.ctl_calls() if c[0] == "show"]), 1)
+            self.assertEqual([c for c in fx.ctl_calls() if c[0] == "start"], [])
+
+        # R10: failed systemctl start on stale GET yields X-Observatory: failed.
+        with tempfile.TemporaryDirectory(prefix="oxsfail.") as sub_tmp:
+            fx = ServerFixture(Path(sub_tmp), systemctl_mode="start_fail")
+            try:
+                fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(-300), "waits": []})
+                fx.start()
+                st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method="GET")
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("x-observatory"), "failed")
+                self.assertEqual(len([c for c in fx.ctl_calls() if c[0] == "show"]), 1)
+                self.assertEqual(
+                    [c for c in fx.ctl_calls() if c[0] == "start"],
+                    [["start", "--no-block", "ap-observatory-record.service"]],
+                )
+            finally:
+                fx.stop()
+
+    # spec: specs/ap/observatory-page.md#R9
     # spec: specs/ap/observatory-page.md#R10
     def test_all_x_observatory_values(self) -> None:
         # Fresh (made_at <= 120s)
@@ -796,10 +914,14 @@ class ObservatoryPageServerTest(unittest.TestCase):
                     try:
                         fx.set_record({"v": "observatory-record/v2", "made_at": _iso_offset(age), "waits": []})
                         fx.start()
-                        # HEAD checks state without triggering start (except running returns writing directly)
-                        st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method="HEAD")
+                        # GET on a running unit must not start it (R9); other stale cases use HEAD to read state only.
+                        method = "GET" if mode == "running" else "HEAD"
+                        st, hdrs, _ = _http_req(fx.sock_path, "/record.json", method=method)
                         self.assertEqual(st, 200)
                         self.assertEqual(hdrs.get("x-observatory"), expected)
+                        if mode == "running":
+                            self.assertEqual([c for c in fx.ctl_calls() if c[0] == "start"], [])
+                            self.assertEqual(len([c for c in fx.ctl_calls() if c[0] == "show"]), 1)
                     finally:
                         fx.stop()
 
