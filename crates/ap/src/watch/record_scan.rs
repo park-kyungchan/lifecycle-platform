@@ -49,8 +49,83 @@ pub const FORMS: [&str; 7] = [
     OAUTH_CODE,
     ENCODED_TOKEN,
 ];
+const FORMS_VERSION: u64 = 2;
 /// The members of a decoded token object that make it a secret.
 const TOKEN_MEMBERS: [&str; 4] = ["client_secret", "refresh_token", "access_token", "id_token"];
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+fn base62_6(mut n: u32) -> [u8; 6] {
+    const ABC: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = [b'0'; 6];
+    for slot in out.iter_mut().rev() {
+        *slot = ABC[(n % 62) as usize];
+        n /= 62;
+    }
+    out
+}
+fn has_mixed_piece(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| !b.is_ascii_alphanumeric())
+        .any(|p| p.iter().any(u8::is_ascii_alphabetic) && p.iter().any(u8::is_ascii_digit))
+}
+fn key_body(v: &[u8]) -> bool {
+    let Some(close) = v
+        .get(11..)
+        .and_then(|r| r.windows(5).position(|w| w == b"-----"))
+    else {
+        return false;
+    };
+    let (mut i, mut run) = (11 + close + 5, 0);
+    while i < v.len() {
+        if v[i] == b'\\' && v.get(i + 1).is_some_and(|b| b"nrtbf".contains(b)) {
+            (run, i) = (0, i + 2);
+        } else if v[i].is_ascii_alphanumeric() || v[i] == b'+' || v[i] == b'/' {
+            run += 1;
+            if run >= 40 {
+                return true;
+            }
+            i += 1;
+        } else {
+            (run, i) = (0, i + 1);
+        }
+    }
+    false
+}
+/// Second look for a `scan::spans` hit (R50 (b)); `scan.rs` stays wide for PRs and requests.
+fn keep(line: &[u8], s: scan::Span) -> bool {
+    let v = &line[s.start..s.end];
+    match s.form {
+        "github_token" if v.starts_with(b"github_pat_") => v.len() == 93,
+        "github_token" => {
+            v.len() > 40 || (v.len() == 40 && base62_6(crc32(&v[4..34])) == v[34..40])
+        }
+        "model_key" if v.starts_with(b"AIza") => {
+            let b64 = |b: u8| b"+/=".contains(&b);
+            v.len() == 39
+                && (s.start == 0 || !b64(line[s.start - 1]))
+                && line.get(s.end).is_none_or(|b| !b64(*b))
+        }
+        "model_key" => has_mixed_piece(&v[3..]),
+        "assigned_value" => {
+            let file = v.iter().rposition(|b| *b == b'.').is_some_and(|d| {
+                (2..=4).contains(&(v.len() - d - 1))
+                    && v[d + 1..].iter().all(u8::is_ascii_lowercase)
+            });
+            !file && has_mixed_piece(v)
+        }
+        "private_key" => key_body(v),
+        _ => true,
+    }
+}
 
 fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
@@ -62,7 +137,7 @@ fn base64_byte(b: u8) -> bool {
 /// sides: the byte before `4` is not one of A-Z a-z 0-9 + / (or the line begins there), and the run
 /// ends at a byte that is not one of A-Z a-z 0-9 _ - + / = (or the line ends). So `4/0` inside
 /// base64 data, such as a pasted image, is no hit.
-fn oauth_code_end(line: &[u8], i: usize) -> Option<usize> {
+fn oauth_code_end(line: &[u8], i: usize, min_tail: usize) -> Option<usize> {
     let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
     if !line[i..].starts_with(b"4/0") || (i > 0 && before(line[i - 1])) {
@@ -70,10 +145,10 @@ fn oauth_code_end(line: &[u8], i: usize) -> Option<usize> {
     }
     let start = i + 3;
     let n = line[start..].iter().take_while(|b| name_byte(**b)).count();
-    (n >= 20 && line.get(start + n).is_none_or(|b| !after(*b))).then_some(start + n)
+    (n >= min_tail && line.get(start + n).is_none_or(|b| !after(*b))).then_some(start + n)
 }
 fn oauth_code(line: &[u8]) -> bool {
-    (0..line.len()).any(|i| oauth_code_end(line, i).is_some())
+    (0..line.len()).any(|i| oauth_code_end(line, i, 57).is_some())
 }
 /// The six bits of a base64 or base64url byte.
 fn sextet(b: u8) -> Option<u32> {
@@ -133,11 +208,19 @@ pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
 fn encoded_token(line: &[u8]) -> bool {
     (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
 }
-/// The form a line of a record holds: the first of `scan::form`'s, else `oauth code`, else
-/// `encoded token`; a line yields at most one hit.
+/// The form a line of a record holds: the first of `scan`'s whose span passes `keep`, else
+/// `oauth code`, else `encoded token`; a line yields at most one hit.
 pub fn form(line: &[u8]) -> Option<&'static str> {
-    scan::form(line)
-        .or_else(|| oauth_code(line).then_some(OAUTH_CODE))
+    if scan::form(line).is_some() {
+        let all = scan::spans(line);
+        for name in &FORMS[..5] {
+            if all.iter().any(|s| s.form == *name && keep(line, *s)) {
+                return Some(name);
+            }
+        }
+    }
+    oauth_code(line)
+        .then_some(OAUTH_CODE)
         .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
 }
 
@@ -147,12 +230,14 @@ struct Record {
     mtime: i64,
     size: u64,
 }
-/// What `state.json` keeps of a record: the bytes scanned, the lines they hold and the hits.
+/// What `state.json` keeps of a record: the bytes scanned, the lines they hold, the hits, and
+/// the `FORMS_VERSION` that judged them.
 #[derive(Clone)]
 struct Entry {
     length: u64,
     lines: u64,
     hits: Vec<(u64, &'static str)>,
+    forms: Option<u64>,
 }
 impl Entry {
     fn of(v: &Value) -> Option<Entry> {
@@ -164,15 +249,21 @@ impl Entry {
             let name = pair[1].as_str()?;
             hits.push((pair[0].as_u64()?, *FORMS.iter().find(|f| **f == name)?));
         }
+        let forms = v.get("forms").and_then(Value::as_u64);
         Some(Entry {
             length,
             lines,
             hits,
+            forms,
         })
     }
     fn value(&self) -> Value {
         let hits: Vec<Value> = self.hits.iter().map(|(l, f)| json!([l, f])).collect();
-        json!({"length": self.length, "lines": self.lines, "hits": hits})
+        let mut obj = json!({"length": self.length, "lines": self.lines, "hits": hits});
+        if let (Some(forms), Some(m)) = (self.forms, obj.as_object_mut()) {
+            m.insert("forms".into(), json!(forms));
+        }
+        obj
     }
 }
 
@@ -315,42 +406,38 @@ fn read_from(
     Ok(Some(got))
 }
 
-/// Judges again the `oauth code` hits of an entry, which may have been kept under the form before
-/// it stood apart from base64: the record's lines up to the last such hit are read from 0 and each
-/// such line is judged by `form`, keeping the hit it yields now, if any; every other hit, line and
-/// length stays. Done only when the record did not shrink and its scanned length fits in `left`;
-/// the bytes read (0 when not done), or None when the record is gone.
+/// Judges again every hit of an entry written under another or absent `FORMS_VERSION`: the
+/// record's lines up to the last hit are read from 0 and each hit line is judged by `form`,
+/// keeping or renaming the hit it yields now, or dropping it; lines without a hit gain none. Done
+/// only when the record did not shrink and its scanned length fits in `left`.
 fn rejudge(path: &str, e: &mut Entry, size: u64, left: u64) -> Result<Option<u64>, String> {
-    let marked: Vec<u64> = e
-        .hits
-        .iter()
-        .filter(|h| h.1 == OAUTH_CODE)
-        .map(|h| h.0)
-        .collect();
+    if e.forms == Some(FORMS_VERSION) {
+        return Ok(Some(0));
+    }
+    let marked: Vec<u64> = e.hits.iter().map(|h| h.0).collect();
     let Some(&until) = marked.iter().max() else {
+        e.forms = Some(FORMS_VERSION);
         return Ok(Some(0));
     };
     if e.length > size || e.length > left {
         return Ok(Some(0));
     }
-    let judge = |n: u64, line: &[u8]| {
-        if marked.contains(&n) {
-            form(line)
-        } else {
-            None
-        }
-    };
+    let judge = |n: u64, line: &[u8]| marked.contains(&n).then(|| form(line)).flatten();
     let Some(got) = read_from(path, 0, e.length, 0, until, judge)? else {
         return Ok(None);
     };
     e.hits = e
         .hits
         .iter()
-        .filter_map(|&(n, f)| match f {
-            OAUTH_CODE if n <= got.lines => got.hits.iter().find(|h| h.0 == n).copied(),
-            _ => Some((n, f)),
+        .filter_map(|&(n, f)| {
+            (n > got.lines)
+                .then_some((n, f))
+                .or_else(|| got.hits.iter().find(|h| h.0 == n).copied())
         })
         .collect();
+    if got.lines >= until {
+        e.forms = Some(FORMS_VERSION);
+    }
     Ok(Some(got.read))
 }
 
@@ -386,14 +473,14 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
                 None => continue,
             }
         }
-        let (from, lines, mut hits) = match &old {
+        let (from, lines, mut hits, forms) = match &old {
             Some(e) if e.length == r.size => {
                 next.insert(r.path.clone(), e.value());
                 order.push(r.path.clone());
                 continue;
             }
-            Some(e) if e.length < r.size => (e.length, e.lines, e.hits.clone()),
-            _ => (0, 0, vec![]),
+            Some(e) if e.length < r.size => (e.length, e.lines, e.hits.clone(), e.forms),
+            _ => (0, 0, vec![], Some(FORMS_VERSION)),
         };
         let left = bound.saturating_sub(read);
         if left == 0 {
@@ -413,6 +500,7 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
             length: got.length,
             lines: got.lines,
             hits,
+            forms,
         };
         next.insert(r.path.clone(), entry.value());
         order.push(r.path.clone());
@@ -903,7 +991,7 @@ fn spans(line: &[u8]) -> Vec<Secret> {
         }
     }
     for i in 0..line.len() {
-        if let Some(end) = oauth_code_end(line, i) {
+        if let Some(end) = oauth_code_end(line, i, 20) {
             out.push(Secret(line[i..end].to_vec()));
             continue;
         }

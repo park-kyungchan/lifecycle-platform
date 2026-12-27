@@ -8446,13 +8446,49 @@ fn append_record(path: &str, text: &str, mtime: u64) {
     drop(file);
     set_mtime(std::path::Path::new(path), mtime);
 }
+/// IEEE/zlib CRC-32 by lookup table (a second implementation independent of `record_scan`).
+fn crc32_table(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *slot = c;
+    }
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc = table[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+/// Six base-62 digits (`0-9A-Za-z`), left-padded with `0`.
+fn base62_pad6(mut n: u32) -> String {
+    const DIGITS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut buf = [b'0'; 6];
+    for slot in buf.iter_mut().rev() {
+        *slot = DIGITS[(n % 62) as usize];
+        n /= 62;
+    }
+    String::from_utf8(buf.to_vec()).unwrap()
+}
+/// A 40-byte `gh?_` token with valid base-62 CRC-32 over its 30-char body.
+fn gh_token_with_crc(kind: &str, body30: &str) -> String {
+    assert_eq!(body30.len(), 30);
+    let sum = base62_pad6(crc32_table(body30.as_bytes()));
+    ["gh", kind, "_", body30, &sum].concat()
+}
 /// A GitHub token of the scan's form, built at run time around the marker `Zq9Marker`.
 fn github_secret() -> String {
-    ["gh", "p_", &"Zq9Marker".repeat(4)].concat()
+    gh_token_with_crc("p", &format!("{}Ab1", "Zq9Marker".repeat(3)))
 }
 /// A pasted sign-in code of the form `oauth code`, built at run time around `Oc7Marker`.
 fn oauth_secret() -> String {
-    ["4", "/", "0", &"Oc7Marker".repeat(3)].concat()
+    ["4", "/", "0", &"Oc7Marker".repeat(6), "Ab1"].concat()
 }
 /// The base64 (`url` for base64url) of `bytes`, without padding.
 fn b64(bytes: &[u8], url: bool) -> String {
@@ -8568,7 +8604,7 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     let size = std::fs::metadata(&rec).unwrap().len();
     assert_eq!(
         f.state()["transcripts"],
-        json!({rec.clone(): {"length": size, "lines": 3, "hits": [[3, "github_token"]]}})
+        json!({rec.clone(): {"length": size, "lines": 3, "hits": [[3, "github_token"]], "forms": 2}})
     );
     // No byte of the line, of the value or of a digest of either is anywhere.
     let all = everything(&f, &v);
@@ -8601,7 +8637,7 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     );
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": 16, "lines": 1, "hits": []})
+        json!({"length": 16, "lines": 1, "hits": [], "forms": 2})
     );
     // A directory of a root that cannot be listed makes the detector unreadable (unless the tests
     // run with a capability that lists it anyway).
@@ -8627,7 +8663,7 @@ fn transcripts_pasted_sign_in_forms() {
         form(format!("code: {oauth}").as_bytes()),
         Some("oauth code")
     );
-    let short = ["4", "/", "0", &"a".repeat(19)].concat();
+    let short = ["4", "/", "0", &"a".repeat(56)].concat();
     assert_eq!(form(format!("code: {short} x").as_bytes()), None);
     let token = |member: &str| {
         let object = format!("{{\"{member}\":\"Et5Marker\",\"expiry\":\"2026-12-31T00:00:00Z\"}}");
@@ -8733,7 +8769,6 @@ fn transcripts_pasted_sign_in_forms() {
 fn transcripts_oauth_code_inside_base64_is_no_hit() {
     use ap::watch::record_scan::{form, scan};
     let oauth = oauth_secret();
-    let tail = "Oc7Marker".repeat(3);
     // Inside a base64 run: the byte before `4` is of the base64 alphabet.
     for before in ["A", "z", "9", "+", "/"] {
         let line = format!("{{\"data\":\"iVBORw0KGgo{before}{oauth}\"}}");
@@ -8754,8 +8789,8 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     ] {
         assert_eq!(form(line.as_bytes()), Some("oauth code"), "{line}");
     }
-    // Fewer than 20 bytes before the run ends is no hit.
-    let short = ["4", "/", "0", &tail[..19]].concat();
+    // Fewer than 60 bytes in all before the run ends is no hit.
+    let short = ["4", "/", "0", &"a".repeat(56)].concat();
     assert_eq!(form(format!("\"{short}\"").as_bytes()), None);
 
     // A hit kept under the earlier form is judged again: a record whose entry holds an
@@ -8791,18 +8826,21 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     assert_eq!(
         next.state,
         json!({
-            image.clone(): {"length": image_size, "lines": 2, "hits": []},
-            pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]]},
-            clean.clone(): {"length": clean_size, "lines": 1, "hits": []},
+            image.clone(): {"length": image_size, "lines": 2, "hits": [], "forms": 2},
+            pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]], "forms": 2},
+            clean.clone(): {"length": clean_size, "lines": 1, "hits": [], "forms": 2},
         })
     );
-    // A record that does not fit in what is left of the bound keeps its entry unread.
+    // A record that does not fit in what is left of the bound keeps its entry unread; a clean
+    // record has no hits to rejudge and records the current forms version with 0 bytes read.
     let kept = scan(&home, now, Some(&prior), 8).unwrap();
     assert_eq!(kept.read, 0);
-    assert_eq!(kept.state, prior);
-    // Once judged again, an entry without an `oauth code` hit is not read again.
+    assert_eq!(kept.state[&image], prior[&image]);
+    assert_eq!(kept.state[&pasted], prior[&pasted]);
+    assert_eq!(kept.state[&clean]["forms"], json!(2));
+    // Once judged again, an entry with the current forms version is not read again.
     let after = scan(&home, now, Some(&next.state), 1 << 20).unwrap();
-    assert_eq!(after.read, pasted_size);
+    assert_eq!(after.read, 0);
     assert_eq!(after.state, next.state);
 
     // A pass: the finding names the pasted code only.
@@ -8860,7 +8898,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let len = |n: usize| json!(clean.len() * n);
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": len(2), "lines": 2, "hits": []})
+        json!({"length": len(2), "lines": 2, "hits": [], "forms": 2})
     );
     // The first line rewritten in place, the size unchanged: the record is not read.
     std::fs::write(&rec, format!("{dirty}{clean}")).unwrap();
@@ -8885,7 +8923,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let size = std::fs::metadata(&rec).unwrap().len();
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": size, "lines": 4, "hits": [[4, "oauth code"]]})
+        json!({"length": size, "lines": 4, "hits": [[4, "oauth code"]], "forms": 2})
     );
     // A line not yet ended by a line feed is not scanned; once ended, it is line 5.
     append_record(&rec, "{\"m\":\"tail", now + 180);
@@ -8930,7 +8968,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let a = write("a.jsonl", 3, now - 10);
     let b = write("b.jsonl", 3, now - 20);
     let c = write("c.jsonl", 3, now - 30);
-    let entry = |n: u64| json!({"length": 20 * n, "lines": n, "hits": []});
+    let entry = |n: u64| json!({"length": 20 * n, "lines": n, "hits": [], "forms": 2});
     let first = scan(&home, now, None, 100).unwrap();
     assert_eq!(first.read, 100);
     assert_eq!(
@@ -8961,6 +8999,348 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
         fifth.state,
         json!({a.clone(): entry(4), c.clone(): entry(4)})
     );
+}
+
+// spec: specs/ap/watch.md#R50
+#[test]
+fn transcripts_record_forms_table() {
+    use ap::watch::record_scan::form;
+    assert_eq!(crc32_table(b"123456789"), 0xcbf4_3926);
+    let body30 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123";
+    let gh_ok = gh_token_with_crc("p", body30);
+    assert_eq!(gh_ok.len(), 40);
+    let gh_bad = format!(
+        "{}{}",
+        &gh_ok[..39],
+        if gh_ok.ends_with('0') { "1" } else { "0" }
+    );
+    // Body whose IEEE CRC-32 is below 62^5 so base-62 encoding needs left-zero padding.
+    let padded_body = (0u32..)
+        .map(|i| format!("pad{i:027}"))
+        .find(|b| crc32_table(b.as_bytes()) < 62u32.pow(5))
+        .unwrap();
+    let gh_padded = gh_token_with_crc("o", &padded_body);
+    assert!(gh_padded[34..].starts_with('0'), "{gh_padded}");
+    let pat = ["github", "_pat_"].concat();
+    let aiza = ["AI", "za"].concat();
+    let aiza_body = "AbCdEfGhIjKlMnOpQrStUvWxYz012345678"; // 35 bytes
+    assert_eq!(aiza_body.len(), 35);
+    let sk = ["s", "k-"].concat();
+    let pem_b = ["-----", "BEGIN ", "RSA ", "PRIVATE KEY-----"].concat();
+    let pem_e = ["-----", "END ", "RSA ", "PRIVATE KEY-----"].concat();
+    let b64_40 = "MIIEowIBAAKCAQEAv3r9x7y5z1A2b4C6d8E0fG+/";
+    let b64_39 = &b64_40[..39];
+    assert_eq!(b64_40.len(), 40);
+    let o_pref = ["4", "/", "0"].concat();
+    let o_59 = format!("{o_pref}{}", "aB3_".repeat(14)); // 3 + 56 = 59
+    let o_60 = format!("{o_59}x");
+    assert_eq!((o_59.len(), o_60.len()), (59, 60));
+
+    let cases: Vec<(&str, String, Option<&str>)> = vec![
+        // 1. github_token
+        (
+            "pat 93 pass",
+            format!("{pat}{}", "a".repeat(82)),
+            Some("github_token"),
+        ),
+        ("pat 92 fail", format!("{pat}{}", "a".repeat(81)), None),
+        ("pat 94 fail", format!("{pat}{}", "a".repeat(83)), None),
+        ("ghp 40 valid crc pass", gh_ok.clone(), Some("github_token")),
+        (
+            "gho 40 zero-padded crc pass",
+            gh_padded,
+            Some("github_token"),
+        ),
+        ("ghp 40 bad crc fail", gh_bad.clone(), None),
+        (
+            "ghp 41 longer pass",
+            format!("{gh_bad}z"),
+            Some("github_token"),
+        ),
+        // 2. model_key
+        (
+            "AIza 39 quoted pass",
+            format!("\"{aiza}{aiza_body}\""),
+            Some("model_key"),
+        ),
+        ("AIza 40 fail", format!("\"{aiza}{aiza_body}Z\""), None),
+        ("AIza before + fail", format!("+{aiza}{aiza_body}\""), None),
+        ("AIza before / fail", format!("/{aiza}{aiza_body}\""), None),
+        ("AIza before = fail", format!("={aiza}{aiza_body}\""), None),
+        ("AIza after + fail", format!("\"{aiza}{aiza_body}+"), None),
+        ("AIza after / fail", format!("\"{aiza}{aiza_body}/"), None),
+        ("AIza after = fail", format!("\"{aiza}{aiza_body}="), None),
+        (
+            "sk mixed pass",
+            format!("{sk}proj-a1b2-{}-end", "c".repeat(24)),
+            Some("model_key"),
+        ),
+        (
+            "sk words and digits only fail",
+            format!("{sk}alpha-beta-1234-gamma-5678-delta-9999"),
+            None,
+        ),
+        (
+            "sk separators only fail",
+            format!("{sk}{}", "-_".repeat(20)),
+            None,
+        ),
+        // 3. assigned_value
+        (
+            "assigned mixed pass",
+            format!("token = \"{}\"", "a1b2".repeat(9)),
+            Some("assigned_value"),
+        ),
+        (
+            "assigned .rs fail",
+            format!("token = \"{}.rs\"", "a1b2".repeat(8)),
+            None,
+        ),
+        (
+            "assigned .py fail",
+            format!("token = \"{}.py\"", "a1b2".repeat(8)),
+            None,
+        ),
+        (
+            "assigned .txt fail",
+            format!("token = \"{}.txt\"", "a1b2".repeat(8)),
+            None,
+        ),
+        (
+            "assigned .json fail",
+            format!("token = \"{}.json\"", "a1b2".repeat(8)),
+            None,
+        ),
+        (
+            "assigned .jsonl pass",
+            format!("token = \"{}.jsonl\"", "a1b2".repeat(8)),
+            Some("assigned_value"),
+        ),
+        (
+            "assigned .c pass",
+            format!("token = \"{}.c\"", "a1b2".repeat(8)),
+            Some("assigned_value"),
+        ),
+        (
+            "assigned .RS pass",
+            format!("token = \"{}.RS\"", "a1b2".repeat(8)),
+            Some("assigned_value"),
+        ),
+        (
+            "assigned .a1 pass",
+            format!("token = \"{}.a1\"", "a1b2".repeat(8)),
+            Some("assigned_value"),
+        ),
+        (
+            "assigned separate pieces fail",
+            "token = \"alpha-1234-beta-5678-gamma-9012-delta\"".into(),
+            None,
+        ),
+        // 4. private_key
+        (
+            "pem 40 pass",
+            format!("{pem_b}\\n{b64_40}\\n{pem_e}"),
+            Some("private_key"),
+        ),
+        ("pem 39 fail", format!("{pem_b}\\n{b64_39}\\n{pem_e}"), None),
+        (
+            "pem 39 then escaped nl then 39 fail",
+            format!("{pem_b}\\n{b64_39}\\n{b64_39}\\n{pem_e}"),
+            None,
+        ),
+        (
+            "pem header footer only fail",
+            format!("{pem_b}\\n{pem_e}"),
+            None,
+        ),
+        (
+            "pem 39 then = then 10 fail",
+            format!("{pem_b}\\n{b64_39}=0123456789\\n{pem_e}"),
+            None,
+        ),
+        (
+            "pem raw header space 40 pass",
+            format!("{pem_b} {b64_40}"),
+            Some("private_key"),
+        ),
+        // 5. oauth code
+        (
+            "oauth 60 pass",
+            format!("code {o_60} done"),
+            Some("oauth code"),
+        ),
+        ("oauth 59 fail", format!("code {o_59} done"), None),
+        // Falling first form tries later form in present order.
+        (
+            "failing pem then passing AIza",
+            format!("{pem_b}\\n{pem_e} \"{aiza}{aiza_body}\""),
+            Some("model_key"),
+        ),
+        (
+            "failing ghp then passing assigned",
+            format!("{gh_bad} token = \"{}\"", "a1b2".repeat(9)),
+            Some("assigned_value"),
+        ),
+        (
+            "failing ghp then passing oauth",
+            format!("{gh_bad} {o_60}"),
+            Some("oauth code"),
+        ),
+    ];
+    for (name, line, want) in cases {
+        assert_eq!(form(line.as_bytes()), want, "{name}: {line}");
+    }
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R54
+#[test]
+fn transcripts_rejudges_old_state_once_within_bound_and_triage_keeps_spans() {
+    use ap::watch::record_scan::scan;
+    let f = F::quiet();
+    let now = f.now();
+    let gh_ok = github_secret();
+    let gh_bad = format!(
+        "{}{}",
+        &gh_ok[..39],
+        if gh_ok.ends_with('0') { "1" } else { "0" }
+    );
+    let file_assigned = format!("token = \"{}.json\"", "a1b2".repeat(8));
+    let oauth_ok = oauth_secret();
+    let ts_key = ["ts", "key-", &"a1b2".repeat(6)].concat();
+    let text = format!(
+        "{{\"m\":\"{gh_ok}\"}}\n\
+         {{\"m\":\"{gh_bad}\"}}\n\
+         {{\"m\":\"{file_assigned}\"}}\n\
+         {{\"m\":\"{oauth_ok}\"}}\n\
+         {{\"m\":\"{ts_key}\"}}\n"
+    );
+    let rec = put_record(&f, ".claude/projects/-root-work/old.jsonl", &text, now - 60);
+    let size = std::fs::metadata(&rec).unwrap().len();
+    // Four old hits: two false (lines 2, 3), two kept (lines 1, 4). Line 5 has a tailnet_key
+    // with NO old hit, so rejudge must never add it.
+    let prior = json!({
+        rec.clone(): {
+            "length": size,
+            "lines": 5,
+            "hits": [
+                [1, "github_token"],
+                [2, "github_token"],
+                [3, "assigned_value"],
+                [4, "oauth code"],
+            ]
+        }
+    });
+    // Bound smaller than entry length: old entry stays completely whole and unread.
+    let too_small = scan(&f.home, now, Some(&prior), size - 1).unwrap();
+    assert_eq!(too_small.read, 0);
+    assert_eq!(too_small.state, prior);
+    // What such a record added since is read all the same, and its old hits wait unjudged.
+    let mut grown_text = text.clone();
+    grown_text.push_str(&format!("{{\"m\":\"{gh_ok}\"}}\n"));
+    put_record(
+        &f,
+        ".claude/projects/-root-work/old.jsonl",
+        &grown_text,
+        now - 60,
+    );
+    let grown = scan(&f.home, now, Some(&prior), size - 1).unwrap();
+    assert_eq!(grown.read, grown_text.len() as u64 - size);
+    let old_hits = prior[&rec]["hits"].as_array().unwrap();
+    let mut want = old_hits.clone();
+    want.push(json!([6, "github_token"]));
+    assert_eq!(grown.state[&rec]["hits"], json!(want));
+    assert!(grown.state[&rec].get("forms").is_none());
+    put_record(&f, ".claude/projects/-root-work/old.jsonl", &text, now - 60);
+    // One pass with room: two stay, line 5 is NOT added, and the entry gets a forms version.
+    let first = scan(&f.home, now, Some(&prior), 1 << 20).unwrap();
+    assert!(first.read > 0);
+    let entry = &first.state[&rec];
+    assert_eq!(
+        entry["hits"],
+        json!([[1, "github_token"], [4, "oauth code"]])
+    );
+    let ver = entry["forms"]
+        .as_u64()
+        .expect("forms version must be recorded");
+    assert!(ver > 0);
+    // Second pass: nothing of that record is read.
+    let second = scan(&f.home, now, Some(&first.state), 1 << 20).unwrap();
+    assert_eq!(second.read, 0);
+    assert_eq!(second.state, first.state);
+
+    // Unknown or malformed `forms` value triggers rejudge once, then stops reading.
+    for bad_ver in [
+        json!(ver + 99),
+        json!("bad"),
+        json!(-1),
+        json!(1.5),
+        json!(null),
+    ] {
+        let mut p = prior.clone();
+        p[&rec]["forms"] = bad_ver.clone();
+        let r1 = scan(&f.home, now, Some(&p), 1 << 20).unwrap();
+        assert!(r1.read > 0, "expected rejudge for forms={bad_ver}");
+        assert_eq!(
+            r1.state[&rec]["hits"],
+            json!([[1, "github_token"], [4, "oauth code"]])
+        );
+        assert_eq!(r1.state[&rec]["forms"], json!(ver));
+        let r2 = scan(&f.home, now, Some(&r1.state), 1 << 20).unwrap();
+        assert_eq!(r2.read, 0, "expected no reread for forms={bad_ver}");
+    }
+
+    // Rename on rejudge: line 1 had failing github_token + passing oauth code.
+    let rename_text = format!("{{\"m\":\"{gh_bad} {oauth_ok}\"}}\n");
+    let rec_r = put_record(
+        &f,
+        ".claude/projects/-root-work/ren.jsonl",
+        &rename_text,
+        now - 30,
+    );
+    let ren_size = std::fs::metadata(&rec_r).unwrap().len();
+    let ren_prior = json!({
+        rec_r.clone(): {"length": ren_size, "lines": 1, "hits": [[1, "github_token"]]}
+    });
+    let ren_after = scan(&f.home, now, Some(&ren_prior), 1 << 20).unwrap();
+    assert_eq!(ren_after.state[&rec_r]["hits"], json!([[1, "oauth code"]]));
+
+    // Triage R54 still matches a planted credential on a kept line, including a short `4/0`
+    // credential alongside a kept `github_token` (spans are not narrowed).
+    let mut tf = F::quiet();
+    let tnow = tf.now();
+    let short_code = ["4", "/", "0", &"Qs8Marker".repeat(3)].concat(); // 30 bytes
+    let triage_rec = put_record(
+        &tf,
+        ".claude/projects/-root-work/tri.jsonl",
+        &format!("{{\"m\":\"{gh_ok} {short_code}\"}}\n"),
+        tnow - 10,
+    );
+    tf.at(5);
+    let v = tf.pass();
+    let kg = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &triage_rec),
+    );
+    assert_eq!(v["opened"], json!([kg]), "{v}");
+    tf.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&tf);
+    put_file(&creds.join("gh"), &format!("{gh_ok}\n"));
+    put_file(&creds.join("short-oauth"), &format!("{short_code}\n"));
+    set_policy(&mut tf, json!({"accounts": {}}));
+    tf.reset();
+    let (tv, exit) = triage(&mut tf, &creds);
+    assert_eq!(exit, 0, "{tv}");
+    assert_eq!(tv["matched_credentials"], json!(2), "{tv}");
+    assert!(
+        tf.findings
+            .contains_key(&k("triage", &creds.join("gh").display().to_string()))
+    );
+    assert!(tf.findings.contains_key(&k(
+        "triage",
+        &creds.join("short-oauth").display().to_string()
+    )));
 }
 
 // spec: specs/ap/watch.md#R50
