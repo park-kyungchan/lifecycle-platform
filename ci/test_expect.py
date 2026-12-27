@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests of scripts/ap-expect against specs/ap/expect.md (R1-R8).
+"""Offline tests of scripts/ap-expect against specs/ap/expect.md (R1-R7).
 
 Fake ont and fake gh binaries on PATH stand for the store and GitHub. Every
 call is logged so tests prove no writing command of ont or gh is ever invoked.
@@ -176,6 +176,13 @@ def write_exec(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+def utc_day(days_ago=0):
+    base = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_ago)
+    return lambda days=0, hours=0, minutes=0, seconds=0: (
+        base + timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def decision_obj(key, expected=None, due_at="2099-01-01T00:00:00Z", outcome=None, intent="ci-loop"):
     fields = {"intent": {"kind": "value", "value": {"object_type": "intent", "native_key": intent}}}
     if expected is not None:
@@ -279,29 +286,30 @@ class ExpectTest(unittest.TestCase):
     # spec: specs/ap/expect.md#R5
     def test_ci_run_wall_held_missed_and_first_n_not_newest(self):
         repo = "org/r1"
-        after = "2026-12-01T00:00:00Z"
+        at = utc_day(days_ago=1)
+        after = at()
         # Runs given newest-first like GitHub API returns; first 2 qualifying are 101 (100s) and 102 (200s) -> median 150s.
         # Run 103 (900s) is newer and MUST NOT be included in the first 2.
         runs = [
-            ci_run(103, "2026-12-01T03:00:00Z"),
-            ci_run(102, "2026-12-01T02:00:00Z"),
-            ci_run(101, "2026-12-01T01:00:00Z"),
-            ci_run(100, "2026-11-30T23:59:59Z"),  # before after
+            ci_run(103, at(hours=3)),
+            ci_run(102, at(hours=2)),
+            ci_run(101, at(hours=1)),
+            ci_run(100, at(seconds=-1)),  # before after
         ]
         jobs = {
             f"{repo}:101": [
-                job("scope", "2026-12-01T01:00:00Z", "2026-12-01T01:00:10Z"),
-                job("engine-tree", "2026-12-01T01:00:10Z", "2026-12-01T01:00:30Z"),
-                job("test (run)", "2026-12-01T01:00:30Z", "2026-12-01T01:01:40Z"),
-                job("engine", "2026-12-01T01:00:10Z", "2026-12-01T01:00:10Z", conclusion="skipped"),
+                job("scope", at(hours=1), at(hours=1, seconds=10)),
+                job("engine-tree", at(hours=1, seconds=10), at(hours=1, seconds=30)),
+                job("test (run)", at(hours=1, seconds=30), at(hours=1, minutes=1, seconds=40)),
+                job("engine", at(hours=1, seconds=10), at(hours=1, seconds=10), conclusion="skipped"),
             ],
             f"{repo}:102": [
-                job("scope", "2026-12-01T02:00:00Z", "2026-12-01T02:00:20Z"),
-                job("test (run)", "2026-12-01T02:00:20Z", "2026-12-01T02:03:20Z"),
-                job("engine", "2026-12-01T02:00:20Z", "2026-12-01T02:00:20Z", conclusion="skipped"),
+                job("scope", at(hours=2), at(hours=2, seconds=20)),
+                job("test (run)", at(hours=2, seconds=20), at(hours=2, minutes=3, seconds=20)),
+                job("engine", at(hours=2, seconds=20), at(hours=2, seconds=20), conclusion="skipped"),
             ],
             f"{repo}:103": [
-                job("test (run)", "2026-12-01T03:00:00Z", "2026-12-01T03:15:00Z"),
+                job("test (run)", at(hours=3), at(hours=3, minutes=15)),
             ],
         }
         self.set_ont({
@@ -347,37 +355,38 @@ class ExpectTest(unittest.TestCase):
     # spec: specs/ap/expect.md#R3
     def test_ci_run_filters_rerun_engine_without_rust_and_running_blocker(self):
         repo = "org/r2"
-        after = "2026-12-01T00:00:00Z"
+        at = utc_day(days_ago=1)
+        after = at()
         runs = [
-            ci_run(201, "2026-12-01T01:00:00Z", attempt=2, conclusion="success"),  # attempt 1 failed -> not clean
-            ci_run(202, "2026-12-01T02:00:00Z"),  # engine ran -> neither
-            ci_run(203, "2026-12-01T03:00:00Z"),  # without-rust -> qualifies for without-rust only
-            ci_run(204, "2026-12-01T04:00:00Z"),  # with-rust (120s)
-            ci_run(205, "2026-12-01T05:00:00Z", status="in_progress", conclusion=None),  # blocks 206
-            ci_run(206, "2026-12-01T06:00:00Z"),  # must NOT be counted
+            ci_run(201, at(hours=1), attempt=2, conclusion="success"),  # attempt 1 failed -> not clean
+            ci_run(202, at(hours=2)),  # engine ran -> neither
+            ci_run(203, at(hours=3)),  # without-rust -> qualifies for without-rust only
+            ci_run(204, at(hours=4)),  # with-rust (120s)
+            ci_run(205, at(hours=5), status="in_progress", conclusion=None),  # blocks 206
+            ci_run(206, at(hours=6)),  # must NOT be counted
         ]
         jobs = {
             f"{repo}:201": [
-                job("test (run)", "2026-12-01T01:00:00Z", "2026-12-01T01:01:00Z", conclusion="failure"),
+                job("test (run)", at(hours=1), at(hours=1, minutes=1), conclusion="failure"),
             ],
             f"{repo}:202": [
-                job("engine", "2026-12-01T02:00:00Z", "2026-12-01T02:01:00Z", conclusion="success"),
-                job("test (run)", "2026-12-01T02:00:00Z", "2026-12-01T02:01:30Z", conclusion="success"),
+                job("engine", at(hours=2), at(hours=2, minutes=1), conclusion="success"),
+                job("test (run)", at(hours=2), at(hours=2, minutes=1, seconds=30), conclusion="success"),
             ],
             f"{repo}:203": [
-                job("scope", "2026-12-01T03:00:00Z", "2026-12-01T03:00:10Z"),
-                job("lint", "2026-12-01T03:00:10Z", "2026-12-01T03:01:00Z"),
-                job("test (run)", "2026-12-01T03:00:10Z", "2026-12-01T03:00:10Z", conclusion="skipped"),
-                job("engine", "2026-12-01T03:00:10Z", "2026-12-01T03:00:10Z", conclusion="skipped"),
-                job("rust", "2026-12-01T03:01:00Z", "2026-12-01T03:01:05Z"),
+                job("scope", at(hours=3), at(hours=3, seconds=10)),
+                job("lint", at(hours=3, seconds=10), at(hours=3, minutes=1)),
+                job("test (run)", at(hours=3, seconds=10), at(hours=3, seconds=10), conclusion="skipped"),
+                job("engine", at(hours=3, seconds=10), at(hours=3, seconds=10), conclusion="skipped"),
+                job("rust", at(hours=3, minutes=1), at(hours=3, minutes=1, seconds=5)),
             ],
             f"{repo}:204": [
-                job("scope", "2026-12-01T04:00:00Z", "2026-12-01T04:00:10Z"),
-                job("test (run)", "2026-12-01T04:00:10Z", "2026-12-01T04:02:00Z"),
-                job("engine", "2026-12-01T04:00:10Z", "2026-12-01T04:00:10Z", conclusion="skipped"),
+                job("scope", at(hours=4), at(hours=4, seconds=10)),
+                job("test (run)", at(hours=4, seconds=10), at(hours=4, minutes=2)),
+                job("engine", at(hours=4, seconds=10), at(hours=4, seconds=10), conclusion="skipped"),
             ],
             f"{repo}:206": [
-                job("test (run)", "2026-12-01T06:00:00Z", "2026-12-01T06:01:00Z"),
+                job("test (run)", at(hours=6), at(hours=6, minutes=1)),
             ],
         }
         self.set_ont({
@@ -411,14 +420,15 @@ class ExpectTest(unittest.TestCase):
     # spec: specs/ap/expect.md#R3
     def test_ci_job_held_missed_and_waiting(self):
         repo = "org/r3"
-        after = "2026-12-01T00:00:00Z"
-        runs = [ci_run(301, "2026-12-01T01:00:00Z"), ci_run(302, "2026-12-01T02:00:00Z")]
+        at = utc_day(days_ago=1)
+        after = at()
+        runs = [ci_run(301, at(hours=1)), ci_run(302, at(hours=2))]
         jobs = {
             f"{repo}:301": [
-                job("test (run)", "2026-12-01T01:00:10Z", "2026-12-01T01:01:00Z"),  # 50s
+                job("test (run)", at(hours=1, seconds=10), at(hours=1, minutes=1)),  # 50s
             ],
             f"{repo}:302": [
-                job("test (run)", "2026-12-01T02:00:10Z", "2026-12-01T02:01:20Z"),  # 70s
+                job("test (run)", at(hours=2, seconds=10), at(hours=2, minutes=1, seconds=20)),  # 70s
             ],
         }
         self.set_ont({
@@ -446,20 +456,21 @@ class ExpectTest(unittest.TestCase):
         # PR 3 in org/b first closed AFTER after (accept, m-a).
         # PR 4 in org/a first closed AFTER after (repair, m-b).
         # PR 5 in org/a first closed AFTER after (accept, m-a), newer (must not be used when n=2).
-        after = "2026-12-10T00:00:00Z"
+        at = utc_day(days_ago=1)
+        after = at()
         page1 = [
-            review_obj("rev-1a", "org/a", 1, "accept", "2026-12-09T10:00:00Z", "m-a"),
-            review_obj("rev-1b", "org/a", 1, "repair", "2026-12-10T01:00:00Z", "m-a"),
-            review_obj("rev-2", "org/a", 2, "repair", "2026-12-10T02:00:00Z", "m-a"),
-            review_obj("rev-rev", "org/a", 9, "repair", "2026-12-10T02:30:00Z", "m-a", status="revoked"),
+            review_obj("rev-1a", "org/a", 1, "accept", at(hours=-14), "m-a"),
+            review_obj("rev-1b", "org/a", 1, "repair", at(hours=1), "m-a"),
+            review_obj("rev-2", "org/a", 2, "repair", at(hours=2), "m-a"),
+            review_obj("rev-rev", "org/a", 9, "repair", at(hours=2, minutes=30), "m-a", status="revoked"),
         ]
         # A packet review of a diff without a pull request (they stand in the store up to 2026-12-10) is passed over.
-        page1.append(review_obj("rev-no-pr", "org/a", 7, "repair", "2026-12-10T01:30:00Z", "m-a"))
+        page1.append(review_obj("rev-no-pr", "org/a", 7, "repair", at(hours=1, minutes=30), "m-a"))
         del page1[-1]["head"]["fields"]["pull_request"]
         page2 = [
-            review_obj("rev-3", "org/b", 3, "accept", "2026-12-10T03:00:00Z", "m-a"),
-            review_obj("rev-4", "org/a", 4, "repair", "2026-12-10T04:00:00Z", "m-b"),
-            review_obj("rev-5", "org/a", 5, "accept", "2026-12-10T05:00:00Z", "m-a"),
+            review_obj("rev-3", "org/b", 3, "accept", at(hours=3), "m-a"),
+            review_obj("rev-4", "org/a", 4, "repair", at(hours=4), "m-b"),
+            review_obj("rev-5", "org/a", 5, "accept", at(hours=5), "m-a"),
         ]
         self.set_ont({
             "decisions": {
@@ -512,12 +523,13 @@ class ExpectTest(unittest.TestCase):
     # spec: specs/ap/expect.md#R5
     # spec: specs/ap/expect.md#R6
     def test_failed_gh_for_one_decision_does_not_hide_another_and_overdue(self):
-        now_day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        over_after = (now_day - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        over_due = (now_day - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        at = utc_day()
+        bad_after = at(days=-1)
+        over_after = at(days=-30)
+        over_due = at(days=-1)
         self.set_ont({
             "decisions": {
-                "d-bad": decision_obj("d-bad", "expect metric=ci_run_wall repo=org/fail runs=clean-first-attempt,with-rust,pull_request after=2026-12-01T00:00:00Z n=1 stat=median max=10s", due_at="2099-01-01T00:00:00Z"),
+                "d-bad": decision_obj("d-bad", f"expect metric=ci_run_wall repo=org/fail runs=clean-first-attempt,with-rust,pull_request after={bad_after} n=1 stat=median max=10s", due_at="2099-01-01T00:00:00Z"),
                 "d-over": decision_obj("d-over", f"expect metric=ci_run_wall repo=org/empty runs=clean-first-attempt,with-rust,pull_request after={over_after} n=5 stat=median max=10s", due_at=over_due),
             }
         })
@@ -628,6 +640,35 @@ class ExpectTest(unittest.TestCase):
         self.assertIn(repo, by_key["d-short"]["reading"])
         self.assertEqual(by_key["d-many"]["state"], "unreadable")
         self.assertIn("120", by_key["d-many"]["reading"])
+        self.assert_read_only()
+
+    # spec: specs/ap/expect.md#R3
+    def test_old_after_held_when_sample_full_in_first_window(self):
+        repo = "org/old"
+        at = utc_day(days_ago=200)
+        after = at()
+        runs = [ci_run(901, at(hours=1)), ci_run(902, at(hours=2))]
+        jobs = {
+            f"{repo}:901": [job("test (run)", at(hours=1), at(hours=1, seconds=40))],
+            f"{repo}:902": [job("test (run)", at(hours=2), at(hours=2, seconds=60))],
+        }
+        self.set_ont({
+            "decisions": {
+                "d-old-held": decision_obj(
+                    "d-old-held",
+                    f"expect metric=ci_run_wall repo={repo} runs=clean-first-attempt,with-rust,pull_request after={after} n=2 stat=median max=60s",
+                ),
+            }
+        })
+        self.set_gh({"runs": {repo: runs}, "jobs": jobs})
+        rj = self.run_cli("--json")
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        by_key = {x["decision"]: x for x in json.loads(rj.stdout)}
+        self.assertEqual(by_key["d-old-held"]["state"], "held")
+        self.assertEqual(by_key["d-old-held"]["sample"], [901, 902])
+        self.assertEqual(by_key["d-old-held"]["value"], 50.0)
+        paths = [c["argv"][-1] for c in self.gh_log() if "/actions/runs?" in c["argv"][-1]]
+        self.assertEqual(len(paths), 1, paths)
         self.assert_read_only()
 
     # spec: specs/ap/expect.md#R3

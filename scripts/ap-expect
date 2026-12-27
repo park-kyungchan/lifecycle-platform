@@ -294,14 +294,15 @@ class Reader:
 
     def iter_runs(self, repo, after):
         start = int(parse_utc(after))
-        if start + MAX_WINDOWS * DAY_S <= self.now_ts:
-            raise UnreadableError("gh api", f"repos/{repo}/actions/runs: more than {MAX_WINDOWS} windows")
-        w_from = start
+        w_from, windows = start, 0
         while w_from <= self.now_ts:
+            if windows >= MAX_WINDOWS:
+                raise UnreadableError("gh api", f"repos/{repo}/actions/runs: more than {MAX_WINDOWS} windows")
             for entry in self.fetch_runs_window(repo, w_from, w_from + DAY_S - 1):
                 if entry[0] >= start:
                     yield entry
             w_from += DAY_S
+            windows += 1
 
     def fetch_jobs(self, repo, run_id):
         return self._cached(("jobs", repo, run_id), lambda: gh_paged(f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs?per_page=100", "jobs"))
