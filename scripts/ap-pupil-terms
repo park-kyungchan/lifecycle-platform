@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Build the daily pupil-terms rosters from the academy store and second list, and scan origin/main.
 
-Reads names, slugs and ids read-only from the academy SQLite store (tables `history` and `heads`,
-so pupils who left stay in the list) and from the legacy capture roster files when present.
+Reads names, slugs and ids read-only from the live academy store (SQLite or PostgreSQL, as named
+by `backend.json` beside `--academy-db`) via `scripts/ap_pupil_store.py` (tables `history` and
+`heads`, retracted rows included, so pupils who left stay in the list) and from the legacy capture
+roster files when present.
 Writes `/var/lib/agent-platform/private/pupil-terms/roster.json` (0600, parent dirs 0700) under an
 exclusive lock by atomic rename, leaving unchanged content untouched. Refuses with exit 1 when
-`backend.json` beside the store is anything other than a regular file holding exactly
-`{"backend":"sqlite"}` (`store_moved`), the store cannot be read, yields no pupil, an existing
-legacy file cannot be read, or a term in the existing roster would be dropped.
+`backend.json` beside the store is unreadable, invalid, a link, non-regular, of another backend, or
+changes during the read or before writing (`store_moved`), the named store cannot be read or lacks
+the domain (`store_unreadable`), yields no pupil (`store_empty`), an existing legacy file cannot be
+read, or a term in the existing roster would be dropped.
+
+With `--check-store`, reads the live store for `--academy-db` using the same reader without writing,
+locking, or scanning, prints one JSON line (`{"ok":true,"store":"sqlite"|"postgresql","pupils":<n>}`
+or `{"ok":false,"error":{"code":"<code>"}}`), and exits 0 on success or 1 on fault.
 
 Also reads an optional second source (`--second-names`, default `/var/lib/studio/export/names.json`,
 a regular non-symlink JSON list of strings, at most 1 MiB). When present, writes `roster-studio.json`
@@ -32,11 +39,12 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import signal
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -56,69 +64,62 @@ PLACEHOLDER_TERMS = frozenset(
 )
 # Clones whose repositories no longer exist on GitHub (nothing of them can be pushed).
 RETIRED_REPOS = frozenset({"education-dc-gang-a"})
-MARKER_MAX = 4096
 TERM_SPLIT_RE = re.compile(r"[\r\n\x00]+")
 PHONE_RE = re.compile(r"^[0-9 -]+$")
 REF_PREFIX = b"refs/remotes/origin/main:"
 
 
-def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj: dict[str, object] = {}
-    for k, v in pairs:
-        if k in obj:
-            raise ValueError("duplicate_key")
-        obj[k] = v
-    return obj
-
-
-def check_store_not_moved(academy_db: Path) -> None:
-    """Refuse with store_moved unless backend.json beside the store is absent or {"backend":"sqlite"}."""
-    marker_path = academy_db.parent / "backend.json"
-    try:
-        st = os.lstat(marker_path)
-    except FileNotFoundError:
-        return
-    except OSError:
-        fail("store_moved")
-    if (
-        stat.S_ISLNK(st.st_mode)
-        or not stat.S_ISREG(st.st_mode)
-        or st.st_size > MARKER_MAX
-    ):
-        fail("store_moved")
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
+def _load_pupil_store():
+    path = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "ap_pupil_store.py"
     )
-    fd = -1
+    loader = importlib.machinery.SourceFileLoader("ap_pupil_store", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError("ap_pupil_store_spec")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+pupil_store = _load_pupil_store()
+
+
+def check_store_marker(academy_db: Path) -> dict[str, object]:
+    """Read and validate backend.json beside the store via ap_pupil_store."""
     try:
-        fd = os.open(marker_path, flags)
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MARKER_MAX:
-            fail("store_moved")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MARKER_MAX + 1)
-    except OSError:
-        fail("store_moved")
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(raw) > MARKER_MAX:
-        fail("store_moved")
+        return pupil_store.read_store_marker(academy_db.parent)
+    except pupil_store.PupilStoreError as exc:
+        fail(exc.code)
+        raise AssertionError("unreachable")
+
+
+def check_store_cli(academy_db: Path) -> int:
+    """Check the live store without writing, locking, or scanning; print one JSON line."""
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
-    except (ValueError, TypeError):
-        fail("store_moved")
-    if (
-        not isinstance(data, dict)
-        or len(data) != 1
-        or type(data.get("backend")) is not str
-        or data["backend"] != "sqlite"
-    ):
-        fail("store_moved")
+        store, rows = pupil_store.pupil_rows(academy_db)
+    except pupil_store.PupilStoreError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "error": {"code": exc.code}}, separators=(",", ":")
+            )
+        )
+        return 1
+    except Exception:
+        print(
+            json.dumps(
+                {"ok": False, "error": {"code": "store_unreadable"}},
+                separators=(",", ":"),
+            )
+        )
+        return 1
+    pupils = len({key for key, _ in rows})
+    print(
+        json.dumps(
+            {"ok": True, "store": store, "pupils": pupils}, separators=(",", ":")
+        )
+    )
+    return 0
 
 
 def fail(code: str, rc: int = 1) -> None:
@@ -166,15 +167,16 @@ def extract_roster_terms(data: object) -> set[str]:
 
 def load_store(
     academy_db: Path,
-) -> tuple[set[str], set[tuple[str, str]], set[str], set[str], set[str]]:
+) -> tuple[dict[str, object], set[str], set[tuple[str, str]], set[str], set[str], set[str]]:
     """Read pupil names, slugs, keys and ids read-only from history and heads."""
-    check_store_not_moved(academy_db)
+    store_marker = check_store_marker(academy_db)
     try:
-        st = os.lstat(academy_db)
-    except (FileNotFoundError, OSError):
-        fail("store_unreadable")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        fail("store_unreadable")
+        store, rows = pupil_store.pupil_rows(academy_db)
+    except pupil_store.PupilStoreError as exc:
+        fail(exc.code)
+        raise AssertionError("unreachable")
+    if store != store_marker.get("backend"):
+        fail("store_moved")
 
     pupil_keys: set[str] = set()
     paired: set[tuple[str, str]] = set()
@@ -182,25 +184,13 @@ def load_store(
     ids_only: set[str] = set()
     slugs: set[str] = set()
 
-    con = None
     try:
-        con = sqlite3.connect(
-            f"{academy_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0
-        )
-        rows = con.execute(
-            "SELECT key, fields FROM history WHERE type='student' "
-            "UNION SELECT key, fields FROM heads WHERE type='student'"
-        ).fetchall()
-        for key, fields_json in rows:
+        for key, fields in rows:
             row_has_term = False
             key_parts = [p for p in split_term(key, 4) if not is_placeholder(p)]
             for kp in key_parts:
                 slugs.add(kp)
                 row_has_term = True
-
-            fields = json.loads(fields_json)
-            if not isinstance(fields, dict):
-                continue
 
             row_names: list[str] = []
             row_ids: list[str] = []
@@ -237,18 +227,13 @@ def load_store(
                 )
                 if pupil_id:
                     pupil_keys.add(pupil_id)
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+    except (ValueError, TypeError):
         fail("store_unreadable")
-    finally:
-        if con is not None:
-            con.close()
-
-    check_store_not_moved(academy_db)
 
     if not pupil_keys or not (paired or names_only or ids_only or slugs):
         fail("store_empty")
 
-    return pupil_keys, paired, names_only, ids_only, slugs
+    return store_marker, pupil_keys, paired, names_only, ids_only, slugs
 
 
 def load_old_files(
@@ -911,15 +896,28 @@ def main() -> None:
     ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--platforms-dir", default=DEFAULT_PLATFORMS_DIR)
     ap.add_argument("--extra-repo", action="append", default=None)
+    ap.add_argument(
+        "--check-store",
+        action="store_true",
+        help="Read pupils from the live store without writing, locking, or scanning, and print one JSON line.",
+    )
     args = ap.parse_args()
 
-    extra_repos = [DEFAULT_EXTRA_REPO] if args.extra_repo is None else args.extra_repo
     academy_db = Path(args.academy_db)
+    if args.check_store:
+        sys.exit(check_store_cli(academy_db))
+
+    extra_repos = [DEFAULT_EXTRA_REPO] if args.extra_repo is None else args.extra_repo
     target = Path(args.target)
 
-    store_pupils, store_paired, store_names, store_ids, store_slugs = load_store(
-        academy_db
-    )
+    (
+        store_marker,
+        store_pupils,
+        store_paired,
+        store_names,
+        store_ids,
+        store_slugs,
+    ) = load_store(academy_db)
     old_paired, old_names, old_ids = load_old_files(args.old_glob)
     second_input = (
         load_second_names(Path(args.second_names)) if args.second_names else None
@@ -968,7 +966,8 @@ def main() -> None:
     ensure_private_dirs(target)
     lock_fd = open_lock(target.parent / ".lock")
     try:
-        check_store_not_moved(academy_db)
+        if check_store_marker(academy_db) != store_marker:
+            fail("store_moved")
         written = sync_roster(target, payload, new_terms, allow_drop=False)
         second_target = target.parent / SECOND_ROSTER_NAME
         if second_payload is not None:

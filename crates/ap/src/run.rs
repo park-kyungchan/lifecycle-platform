@@ -63,6 +63,14 @@ const MEMBERS: [&str; 19] = [
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
 const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer or host pc"#;
+/// The detail line of the refusal `host_unnamed` (`specs/ap/run.md` R94).
+const HOST_UNNAMED_DETAIL: &str = r#"name "host": "pc" (limits of scratch and read_only; the work comes back as a patch) or "host": "vps" (runs here; its builds go through ap check)"#;
+/// The machine a request names in `host` (`specs/ap/run.md` R57).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    Pc,
+    Vps,
+}
 /// The program that holds a stage with `limits` to its home and its scratch directory
 /// (`specs/ap/run-limits.md`).
 pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
@@ -103,6 +111,436 @@ const ALIVE: [&str; 5] = [
     "reloading",
     "refreshing",
 ];
+
+/// The layer at which an `ap run` failure happened (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CauseLevel {
+    /// Refusals exit 2 without writing a record (`specs/ap/run.md` R7); kept in the closed enum.
+    #[allow(
+        dead_code,
+        reason = "refusals exit 2 without a record (R7); kept in the closed CauseLevel enum (R93)"
+    )]
+    Admission,
+    Place,
+    Stage,
+    Launch,
+    Model,
+    Patch,
+    Ours,
+}
+impl CauseLevel {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Admission => "admission",
+            Self::Place => "place",
+            Self::Stage => "stage",
+            Self::Launch => "launch",
+            Self::Model => "model",
+            Self::Patch => "patch",
+            Self::Ours => "ours",
+        }
+    }
+}
+
+/// The closed vocabulary of innermost causes recorded in `"cause": {"code", "at"}` (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CauseCode {
+    // place
+    NoPcInPolicy,
+    PcHeld,
+    PcHoldUnread,
+    PcUnreachable,
+    PcNotReady,
+    PcSignedOut,
+    PcMemoryLow,
+    PcBusy,
+    PcPatchOwed,
+    PcLost,
+    // stage
+    StageNonceFailed,
+    StageDirFailed,
+    OriginNotGithub,
+    NotAWorktree,
+    WorktreeFailed,
+    PayloadStageFailed,
+    PayloadBundleFailed,
+    PayloadGitFailed,
+    PayloadTarFailed,
+    PayloadFailed,
+    PayloadExtraFailed,
+    PayloadReadOnlyFailed,
+    PayloadExtraTarFailed,
+    PayloadFrameFailed,
+    PayloadPromptFailed,
+    PayloadIoFailed,
+    PromptIoFailed,
+    // launch
+    SessionIdFailed,
+    StreamFileFailed,
+    ErrFileFailed,
+    RecordWriteFailed,
+    HomeCreateFailed,
+    ScratchFailed,
+    DoorFailed,
+    EgressFailed,
+    ApiKeyRefused,
+    ClaudeHomeFailed,
+    ClaudeHomeUnsafe,
+    ClaudeSignInUnfit,
+    ClaudeSignInWriteFailed,
+    AgyHomeFailed,
+    AgyTokenUnreadable,
+    AgyTokenInvalid,
+    AgyTokenWriteFailed,
+    AgyRenewalFailed,
+    CodexHomeFailed,
+    CodexAuthMountFailed,
+    CodexConfigReadFailed,
+    CodexConfigWriteFailed,
+    CodexAuthUnreadable,
+    CodexAuthInvalid,
+    CodexAuthWriteFailed,
+    ClaudeHomeMissing,
+    DebtWriteFailed,
+    SpawnFailed,
+    ConnectionLost,
+    StopUnconfirmed,
+    SignInRevoked,
+    AnswerWriteFailed,
+    // model
+    Timeout,
+    Deadline,
+    TokenCeiling,
+    RateLimitCut,
+    NoResultEvent,
+    NoTurn,
+    ErrorResult,
+    EmptyAnswer,
+    FirstLineMismatch,
+    NoToolCall,
+    // patch
+    PcPatchUnsafe,
+    PcPatchRefused,
+    PcPatchTooLarge,
+    PcPatchKeptOnPc,
+    PcPatchLost,
+    PcPatchWaiting,
+    FrontEndNotYours,
+    FrontEndUnread,
+    // ours
+    DriverGone,
+}
+impl CauseCode {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::NoPcInPolicy => "no_pc_in_policy",
+            Self::PcHeld => "pc_held",
+            Self::PcHoldUnread => "pc_hold_unread",
+            Self::PcUnreachable => "pc_unreachable",
+            Self::PcNotReady => "pc_not_ready",
+            Self::PcSignedOut => "pc_signed_out",
+            Self::PcMemoryLow => "pc_memory_low",
+            Self::PcBusy => "pc_busy",
+            Self::PcPatchOwed => "pc_patch_owed",
+            Self::PcLost => "pc_lost",
+            Self::StageNonceFailed => "stage_nonce_failed",
+            Self::StageDirFailed => "stage_dir_failed",
+            Self::OriginNotGithub => "origin_not_github",
+            Self::NotAWorktree => "not_a_worktree",
+            Self::WorktreeFailed => "worktree_failed",
+            Self::PayloadStageFailed => "payload_stage_failed",
+            Self::PayloadBundleFailed => "payload_bundle_failed",
+            Self::PayloadGitFailed => "payload_git_failed",
+            Self::PayloadTarFailed => "payload_tar_failed",
+            Self::PayloadFailed => "payload_failed",
+            Self::PayloadExtraFailed => "payload_extra_failed",
+            Self::PayloadReadOnlyFailed => "payload_read_only_failed",
+            Self::PayloadExtraTarFailed => "payload_extra_tar_failed",
+            Self::PayloadFrameFailed => "payload_frame_failed",
+            Self::PayloadPromptFailed => "payload_prompt_failed",
+            Self::PayloadIoFailed => "payload_io_failed",
+            Self::PromptIoFailed => "prompt_io_failed",
+            Self::SessionIdFailed => "session_id_failed",
+            Self::StreamFileFailed => "stream_file_failed",
+            Self::ErrFileFailed => "err_file_failed",
+            Self::RecordWriteFailed => "record_write_failed",
+            Self::HomeCreateFailed => "home_create_failed",
+            Self::ScratchFailed => "scratch_failed",
+            Self::DoorFailed => "door_failed",
+            Self::EgressFailed => "egress_failed",
+            Self::ApiKeyRefused => "api_key_refused",
+            Self::ClaudeHomeFailed => "claude_home_failed",
+            Self::ClaudeHomeUnsafe => "claude_home_unsafe",
+            Self::ClaudeSignInUnfit => "claude_sign_in_unfit",
+            Self::ClaudeSignInWriteFailed => "claude_sign_in_write_failed",
+            Self::AgyHomeFailed => "agy_home_failed",
+            Self::AgyTokenUnreadable => "agy_token_unreadable",
+            Self::AgyTokenInvalid => "agy_token_invalid",
+            Self::AgyTokenWriteFailed => "agy_token_write_failed",
+            Self::AgyRenewalFailed => "agy_renewal_failed",
+            Self::CodexHomeFailed => "codex_home_failed",
+            Self::CodexAuthMountFailed => "codex_auth_mount_failed",
+            Self::CodexConfigReadFailed => "codex_config_read_failed",
+            Self::CodexConfigWriteFailed => "codex_config_write_failed",
+            Self::CodexAuthUnreadable => "codex_auth_unreadable",
+            Self::CodexAuthInvalid => "codex_auth_invalid",
+            Self::CodexAuthWriteFailed => "codex_auth_write_failed",
+            Self::ClaudeHomeMissing => "claude_home_missing",
+            Self::DebtWriteFailed => "debt_write_failed",
+            Self::SpawnFailed => "spawn_failed",
+            Self::ConnectionLost => "connection_lost",
+            Self::StopUnconfirmed => "stop_unconfirmed",
+            Self::SignInRevoked => "sign_in_revoked",
+            Self::AnswerWriteFailed => "answer_write_failed",
+            Self::Timeout => "timeout",
+            Self::Deadline => "deadline",
+            Self::TokenCeiling => "token_ceiling",
+            Self::RateLimitCut => "rate_limit_cut",
+            Self::NoResultEvent => "no_result_event",
+            Self::NoTurn => "no_turn",
+            Self::ErrorResult => "error_result",
+            Self::EmptyAnswer => "empty_answer",
+            Self::FirstLineMismatch => "first_line_mismatch",
+            Self::NoToolCall => "no_tool_call",
+            Self::PcPatchUnsafe => "pc_patch_unsafe",
+            Self::PcPatchRefused => "pc_patch_refused",
+            Self::PcPatchTooLarge => "pc_patch_too_large",
+            Self::PcPatchKeptOnPc => "pc_patch_kept_on_pc",
+            Self::PcPatchLost => "pc_patch_lost",
+            Self::PcPatchWaiting => "pc_patch_waiting",
+            Self::FrontEndNotYours => "front_end_not_yours",
+            Self::FrontEndUnread => "front_end_unread",
+            Self::DriverGone => "driver_gone",
+        }
+    }
+    const fn level(self) -> CauseLevel {
+        match self {
+            Self::NoPcInPolicy
+            | Self::PcHeld
+            | Self::PcHoldUnread
+            | Self::PcUnreachable
+            | Self::PcNotReady
+            | Self::PcSignedOut
+            | Self::PcMemoryLow
+            | Self::PcBusy
+            | Self::PcPatchOwed
+            | Self::PcLost => CauseLevel::Place,
+            Self::StageNonceFailed
+            | Self::StageDirFailed
+            | Self::OriginNotGithub
+            | Self::NotAWorktree
+            | Self::WorktreeFailed
+            | Self::PayloadStageFailed
+            | Self::PayloadBundleFailed
+            | Self::PayloadGitFailed
+            | Self::PayloadTarFailed
+            | Self::PayloadFailed
+            | Self::PayloadExtraFailed
+            | Self::PayloadReadOnlyFailed
+            | Self::PayloadExtraTarFailed
+            | Self::PayloadFrameFailed
+            | Self::PayloadPromptFailed
+            | Self::PayloadIoFailed
+            | Self::PromptIoFailed => CauseLevel::Stage,
+            Self::SessionIdFailed
+            | Self::StreamFileFailed
+            | Self::ErrFileFailed
+            | Self::RecordWriteFailed
+            | Self::HomeCreateFailed
+            | Self::ScratchFailed
+            | Self::DoorFailed
+            | Self::EgressFailed
+            | Self::ApiKeyRefused
+            | Self::ClaudeHomeFailed
+            | Self::ClaudeHomeUnsafe
+            | Self::ClaudeSignInUnfit
+            | Self::ClaudeSignInWriteFailed
+            | Self::AgyHomeFailed
+            | Self::AgyTokenUnreadable
+            | Self::AgyTokenInvalid
+            | Self::AgyTokenWriteFailed
+            | Self::AgyRenewalFailed
+            | Self::CodexHomeFailed
+            | Self::CodexAuthMountFailed
+            | Self::CodexConfigReadFailed
+            | Self::CodexConfigWriteFailed
+            | Self::CodexAuthUnreadable
+            | Self::CodexAuthInvalid
+            | Self::CodexAuthWriteFailed
+            | Self::ClaudeHomeMissing
+            | Self::DebtWriteFailed
+            | Self::SpawnFailed
+            | Self::ConnectionLost
+            | Self::StopUnconfirmed
+            | Self::SignInRevoked
+            | Self::AnswerWriteFailed => CauseLevel::Launch,
+            Self::Timeout
+            | Self::Deadline
+            | Self::TokenCeiling
+            | Self::RateLimitCut
+            | Self::NoResultEvent
+            | Self::NoTurn
+            | Self::ErrorResult
+            | Self::EmptyAnswer
+            | Self::FirstLineMismatch
+            | Self::NoToolCall => CauseLevel::Model,
+            Self::PcPatchUnsafe
+            | Self::PcPatchRefused
+            | Self::PcPatchTooLarge
+            | Self::PcPatchKeptOnPc
+            | Self::PcPatchLost
+            | Self::PcPatchWaiting
+            | Self::FrontEndNotYours
+            | Self::FrontEndUnread => CauseLevel::Patch,
+            Self::DriverGone => CauseLevel::Ours,
+        }
+    }
+    fn to_value(self) -> Value {
+        json!({"code": self.word(), "at": self.level().word()})
+    }
+}
+
+/// Every `not_launched` path in `attempt()`, mapped exhaustively to a distinct `CauseCode` (`specs/ap/run.md` R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotLaunched {
+    SessionId,
+    Stage(pc::StageErr),
+    PromptIo,
+    StreamFile,
+    ErrFile,
+    RecordWrite,
+    AgyHomeCreate,
+    Scratch,
+    Door,
+    Egress,
+    ApiKeyRefused,
+    ClaudeHome,
+    ClaudeHomeUnsafe,
+    ClaudeSignInUnfit,
+    ClaudeSignInWrite,
+    AgyHomePrepare,
+    AgyTokenUnreadable,
+    AgyTokenInvalid,
+    AgyTokenWrite,
+    CodexHome,
+    CodexAuthMount,
+    CodexConfigRead,
+    CodexConfigWrite,
+    CodexAuthUnreadable,
+    CodexAuthInvalid,
+    CodexAuthWrite,
+    ClaudeHomeMissing,
+    Spawn,
+}
+impl NotLaunched {
+    const fn unmet(self) -> &'static str {
+        match self {
+            Self::RecordWrite => "write",
+            Self::SessionId
+            | Self::Stage(_)
+            | Self::PromptIo
+            | Self::StreamFile
+            | Self::ErrFile
+            | Self::AgyHomeCreate
+            | Self::Scratch
+            | Self::Door
+            | Self::Egress
+            | Self::ApiKeyRefused
+            | Self::ClaudeHome
+            | Self::ClaudeHomeUnsafe
+            | Self::ClaudeSignInUnfit
+            | Self::ClaudeSignInWrite
+            | Self::AgyHomePrepare
+            | Self::AgyTokenUnreadable
+            | Self::AgyTokenInvalid
+            | Self::AgyTokenWrite
+            | Self::CodexHome
+            | Self::CodexAuthMount
+            | Self::CodexConfigRead
+            | Self::CodexConfigWrite
+            | Self::CodexAuthUnreadable
+            | Self::CodexAuthInvalid
+            | Self::CodexAuthWrite
+            | Self::ClaudeHomeMissing
+            | Self::Spawn => "launch",
+        }
+    }
+    const fn cause(self) -> CauseCode {
+        match self {
+            Self::SessionId => CauseCode::SessionIdFailed,
+            Self::Stage(pc::StageErr::Nonce) => CauseCode::StageNonceFailed,
+            Self::Stage(pc::StageErr::Dir) => CauseCode::StageDirFailed,
+            Self::Stage(pc::StageErr::OriginNotGithub) => CauseCode::OriginNotGithub,
+            Self::Stage(pc::StageErr::NotAWorktree) => CauseCode::NotAWorktree,
+            Self::Stage(pc::StageErr::Worktree) => CauseCode::WorktreeFailed,
+            Self::Stage(pc::StageErr::PayloadStage) => CauseCode::PayloadStageFailed,
+            Self::Stage(pc::StageErr::PayloadBundle) => CauseCode::PayloadBundleFailed,
+            Self::Stage(pc::StageErr::PayloadGit) => CauseCode::PayloadGitFailed,
+            Self::Stage(pc::StageErr::PayloadTar) => CauseCode::PayloadTarFailed,
+            Self::Stage(pc::StageErr::Payload) => CauseCode::PayloadFailed,
+            Self::Stage(pc::StageErr::ExtraDir) => CauseCode::PayloadExtraFailed,
+            Self::Stage(pc::StageErr::ReadOnlyCopy) => CauseCode::PayloadReadOnlyFailed,
+            Self::Stage(pc::StageErr::ExtraTar) => CauseCode::PayloadExtraTarFailed,
+            Self::Stage(pc::StageErr::Frame) => CauseCode::PayloadFrameFailed,
+            Self::Stage(pc::StageErr::Prompt) => CauseCode::PayloadPromptFailed,
+            Self::Stage(pc::StageErr::InputClone) => CauseCode::PayloadIoFailed,
+            Self::PromptIo => CauseCode::PromptIoFailed,
+            Self::StreamFile => CauseCode::StreamFileFailed,
+            Self::ErrFile => CauseCode::ErrFileFailed,
+            Self::RecordWrite => CauseCode::RecordWriteFailed,
+            Self::AgyHomeCreate => CauseCode::HomeCreateFailed,
+            Self::Scratch => CauseCode::ScratchFailed,
+            Self::Door => CauseCode::DoorFailed,
+            Self::Egress => CauseCode::EgressFailed,
+            Self::ApiKeyRefused => CauseCode::ApiKeyRefused,
+            Self::ClaudeHome => CauseCode::ClaudeHomeFailed,
+            Self::ClaudeHomeUnsafe => CauseCode::ClaudeHomeUnsafe,
+            Self::ClaudeSignInUnfit => CauseCode::ClaudeSignInUnfit,
+            Self::ClaudeSignInWrite => CauseCode::ClaudeSignInWriteFailed,
+            Self::AgyHomePrepare => CauseCode::AgyHomeFailed,
+            Self::AgyTokenUnreadable => CauseCode::AgyTokenUnreadable,
+            Self::AgyTokenInvalid => CauseCode::AgyTokenInvalid,
+            Self::AgyTokenWrite => CauseCode::AgyTokenWriteFailed,
+            Self::CodexHome => CauseCode::CodexHomeFailed,
+            Self::CodexAuthMount => CauseCode::CodexAuthMountFailed,
+            Self::CodexConfigRead => CauseCode::CodexConfigReadFailed,
+            Self::CodexConfigWrite => CauseCode::CodexConfigWriteFailed,
+            Self::CodexAuthUnreadable => CauseCode::CodexAuthUnreadable,
+            Self::CodexAuthInvalid => CauseCode::CodexAuthInvalid,
+            Self::CodexAuthWrite => CauseCode::CodexAuthWriteFailed,
+            Self::ClaudeHomeMissing => CauseCode::ClaudeHomeMissing,
+            Self::Spawn => CauseCode::SpawnFailed,
+        }
+    }
+}
+
+fn place_cause(reason: &str) -> CauseCode {
+    match reason {
+        "no_pc_in_policy" => CauseCode::NoPcInPolicy,
+        "pc_held" => CauseCode::PcHeld,
+        "pc_hold_unread" => CauseCode::PcHoldUnread,
+        "pc_unreachable" => CauseCode::PcUnreachable,
+        "pc_not_ready" => CauseCode::PcNotReady,
+        "pc_signed_out" => CauseCode::PcSignedOut,
+        "pc_memory_low" => CauseCode::PcMemoryLow,
+        "pc_busy" => CauseCode::PcBusy,
+        "pc_patch_owed" => CauseCode::PcPatchOwed,
+        _ => CauseCode::PcLost,
+    }
+}
+
+fn patch_cause(reason: &str) -> Option<CauseCode> {
+    match reason {
+        "pc_patch_unsafe" => Some(CauseCode::PcPatchUnsafe),
+        "pc_patch_refused" => Some(CauseCode::PcPatchRefused),
+        "pc_patch_too_large" => Some(CauseCode::PcPatchTooLarge),
+        "pc_patch_kept_on_pc" => Some(CauseCode::PcPatchKeptOnPc),
+        "pc_patch_lost" => Some(CauseCode::PcPatchLost),
+        "pc_patch_waiting" => Some(CauseCode::PcPatchWaiting),
+        "front_end_not_yours" => Some(CauseCode::FrontEndNotYours),
+        _ => None,
+    }
+}
 
 /// The CLI a stage runs on. The only value of the request's `runtime` after it is read: every
 /// place that depends on it matches on it with one arm per variant.
@@ -252,6 +690,8 @@ struct Request {
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
+    /// `host` `vps` (R57, R63): runs on this server as without `host`, recording `local` and `named`.
+    host_vps: bool,
     /// Relative paths of the five instruction files an author on the PC may touch (R84).
     instruction_files: Vec<String>,
     pc: Option<crate::check::Pc>,
@@ -262,6 +702,43 @@ struct Request {
     place_wait_seconds: u64,
     /// For an author with `host` `pc`, `HEAD` read at admission so a post-wait recheck detects movement (R58, R84).
     initial_head: Option<String>,
+    /// Front-end notice line prepended to the prompt for non-writers with a writable tree (R92).
+    front_end_note: Option<String>,
+    /// Allowed writers from policy `front_end.writers` for refusal messages (R92).
+    front_end_writers: Vec<String>,
+    /// Resolved front-end list for a PC author patch check (R92).
+    front_end_list: Option<FrontEndList>,
+    /// Resolved `(toplevel, list)` pairs for local writable Git trees checked once in `execute` (R92).
+    front_end_trees: Vec<(String, FrontEndList)>,
+}
+#[derive(Clone, Debug)]
+struct FrontEndList {
+    paths: Vec<String>,
+    not: Vec<String>,
+}
+impl FrontEndList {
+    fn matches(&self, path: &str) -> bool {
+        if path == crate::policy::FRONT_END_LIST_PATH {
+            return true;
+        }
+        if self
+            .not
+            .iter()
+            .any(|p| crate::policy::front_end_matches(p, path))
+        {
+            return false;
+        }
+        self.paths
+            .iter()
+            .any(|p| crate::policy::front_end_matches(p, path))
+    }
+}
+struct TreeSnap {
+    top: String,
+    list: FrontEndList,
+    over_objects: Option<String>,
+    head: Option<String>,
+    files: std::collections::BTreeMap<String, String>,
 }
 /// What a request with `limits` holds: its scratch directory, the paths it writes, binds over or
 /// reads only (R1, R5), whether `~/.config/gh` is shown (R10), and the home of the passwd entry of
@@ -1178,6 +1655,8 @@ pub(crate) struct Policy {
     pc: Option<crate::check::Pc>,
     /// `stage_tokens`: the token ceiling of a stage's role (`specs/ap/policy.md` R29).
     stage_tokens: Vec<(String, u64)>,
+    /// `front_end`: writers and default front-end globs (`specs/ap/policy.md` R31).
+    front_end: Option<crate::policy::FrontEnd>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
@@ -1282,6 +1761,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         None
     };
     let stage_tokens = crate::policy::stage_tokens(&value)?;
+    let front_end = crate::policy::front_end(&value)?;
     Ok(Some(Policy {
         path,
         sha256,
@@ -1292,6 +1772,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         batch_key_file,
         pc,
         stage_tokens,
+        front_end,
     }))
 }
 /// An account directory as `api_key_accounts` names it (`specs/ap/policy.md` R17): absolute, no NUL
@@ -1407,12 +1888,99 @@ fn base_env(s: &impl System, extra: &[(String, String)]) -> Vec<(String, String)
     env.extend(extra.iter().cloned());
     env
 }
-/// `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller), messages in C.
+/// Bound for front-end path-list Git commands (`ls-files -z`, `ls-tree -r -z --name-only`,
+/// `status --porcelain=v1 -z`, `diff --name-only -z`) that can exceed `LIMIT` (1 MiB) in
+/// large repositories without raising `host::LIMIT`.
+const FE_PATH_LIST_LIMIT: u64 = 128 * 1024 * 1024;
+/// Whether a `System::call_limit` failure from Git ended at its time bound (`specs/ap/run.md` R93).
+fn is_git_timeout(f: &Failure) -> bool {
+    f.detail["cause"] == "timeout"
+}
+fn worktree_unreadable_git(f: &Failure) -> Failure {
+    let detail = if is_git_timeout(f) {
+        "git_timeout"
+    } else {
+        "git_failed"
+    };
+    fail("worktree_unreadable", "cwd", json!(detail))
+}
+/// Read-only `git -C <cwd> …` in the CLI's clean environment (no `GIT_DIR` of the caller),
+/// messages in C, with `--no-optional-locks` and one retry on timeout (`specs/ap/run.md` R93).
 fn git(
     s: &mut impl System,
     env: &[(String, String)],
     cwd: &str,
     command: &[&str],
+) -> Result<crate::host::Reply, Failure> {
+    git_call(s, env, cwd, command, LIMIT, true)
+}
+/// Mutating `git -C <cwd> …` in the CLI's clean environment (no `--no-optional-locks`, no retry).
+fn git_rw(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+) -> Result<crate::host::Reply, Failure> {
+    git_call(s, env, cwd, command, LIMIT, false)
+}
+/// Like `git`, with an explicit stdout byte bound (stderr stays capped at `LIMIT`).
+fn git_limit(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+) -> Result<crate::host::Reply, Failure> {
+    git_call(s, env, cwd, command, out_limit, true)
+}
+fn git_call(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+    read_only: bool,
+) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        out_limit,
+        read_only,
+        (10_000, read_only),
+    )
+}
+/// Bounded lineage Git call: 4 s limit and no retry so all lineage Git calls stay under 30 s
+/// before launch (4 calls, 16 s) and after end (7 calls, 28 s) (`specs/ap/run-object.md` R10).
+const LINEAGE_GIT_MS: u64 = 4_000;
+/// Total deadline for resolving an author lineage run's intent from the directory before launch.
+const LINEAGE_INTENT_MS: u64 = 5_000;
+fn git_lineage(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    read_only: bool,
+) -> Result<crate::host::Reply, Failure> {
+    git_call_in(
+        s,
+        env,
+        cwd,
+        command,
+        LIMIT,
+        read_only,
+        (LINEAGE_GIT_MS, false),
+    )
+}
+fn git_call_in(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    command: &[&str],
+    out_limit: u64,
+    read_only: bool,
+    (timeout_ms, retry): (u64, bool),
 ) -> Result<crate::host::Reply, Failure> {
     let mut a = vec!["-i".to_owned()];
     a.extend(
@@ -1423,8 +1991,16 @@ fn git(
     a.extend(args(&["LC_ALL=C", "git", "-C", cwd]));
     // No hook or fsmonitor program of the worktree runs.
     a.extend(args(&crate::review::GIT_SAFE));
+    if read_only {
+        a.push("--no-optional-locks".to_owned());
+    }
     a.extend(args(command));
-    s.call("env", &a, &Value::Null, 10_000)
+    match s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit) {
+        Err(f) if retry && is_git_timeout(&f) => {
+            s.call_limit("env", &a, &Value::Null, timeout_ms, out_limit)
+        }
+        other => other,
+    }
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
@@ -1465,12 +2041,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some(path(v, "record").map_err(|_| error("invalid_input", "resume"))?)
         }
     };
-    // `host` is the string `pc` (R57); its other conditions (R78) are checked once `limits` is read.
-    let host = match r.get("host") {
-        None => false,
-        Some(v) if v == "pc" => true,
+    // `host` is `pc` or `vps` (R57); `pc`'s other conditions (R78, R84) are checked once `limits` is read.
+    let named_host = match r.get("host") {
+        None => None,
+        Some(v) if v == "pc" => Some(Host::Pc),
+        Some(v) if v == "vps" => Some(Host::Vps),
         Some(_) => return Err(error("invalid_input", "host")),
     };
+    let host = named_host == Some(Host::Pc);
+    let host_vps = named_host == Some(Host::Vps);
     // `instruction_files` (R84): admitted only for host `pc` with an author role.
     let instruction_files = match r.get("instruction_files") {
         None => vec![],
@@ -1665,26 +2244,39 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some((rec, (session, account, file.clone())))
         }
     };
-    if at_cwd && earlier.is_none() && role == "implementer" {
-        // Fails closed: only "not a repository" lets an implementer start without the check. Git
+    if at_cwd
+        && earlier.is_none()
+        && !host
+        && pc::author(role)
+        && (named_host.is_none() || role == "implementer")
+    {
+        // Fails closed: only "not a repository" lets an author start without the check. Git
         // gets the fixed short list only: the request's `env` (a `GIT_DIR`) cannot skip it.
-        let clean = base_env(s, &[]);
+        let clean = self::base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
-            .map_err(|_| error("worktree_unreadable", "cwd"))?;
+            .map_err(|f| worktree_unreadable_git(&f))?;
         if inside.success && inside.stdout == b"true\n" {
+            // A fresh author in a Git worktree must name its host (R94).
+            if named_host.is_none() {
+                return Err(fail("host_unnamed", "host", json!(HOST_UNNAMED_DETAIL)));
+            }
             let status = git(
                 s,
                 &clean,
                 &cwd,
                 &["status", "--porcelain", "--ignore-submodules=all"],
             )
-            .map_err(|_| error("worktree_unreadable", "cwd"))?;
-            require!(status.success => "worktree_unreadable", "cwd");
+            .map_err(|f| worktree_unreadable_git(&f))?;
+            if !status.success {
+                return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+            }
             require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
         } else {
             let not_a_repository = !inside.success
                 && String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
-            require!(not_a_repository => "worktree_unreadable", "cwd");
+            if !not_a_repository {
+                return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+            }
         }
     }
     // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, so that its
@@ -1717,6 +2309,62 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     let policy = policy_for(s, host)?;
     if let Some(p) = &policy {
         p.admit(runtime, role, &model, &accounts)?;
+    }
+    let has_writable = if host {
+        pc::author(role)
+    } else {
+        !limits.write.is_empty() || !limits.over.is_empty()
+    };
+    let mut front_end_note = None;
+    let mut front_end_writers = Vec::new();
+    let mut front_end_list = None;
+    let mut front_end_trees = Vec::new();
+    let mut argument = argument
+        .filter(|_| runtime.prompt_argument())
+        .unwrap_or_default();
+    if let Some(fe) = policy.as_ref().and_then(|p| p.front_end.as_ref())
+        && has_writable
+        && !fe.writers.iter().any(|w| w == &model)
+    {
+        front_end_writers = fe.writers.clone();
+        let clean = self::base_env(s, &[]);
+        let mut note_paths = std::collections::BTreeSet::new();
+        if host {
+            let list = resolve_front_end_list(s, &clean, &cwd, &fe.paths)?;
+            note_paths.extend(list.paths.iter().cloned());
+            front_end_list = Some(list);
+        } else {
+            let mut writable: Vec<&str> = Vec::new();
+            writable.extend(limits.write.iter().map(String::as_str));
+            writable.extend(limits.over.iter().map(|(_, t)| t.as_str()));
+            let mut candidates: Vec<String> = Vec::new();
+            if writable.iter().any(|w| path_covers(w, &cwd)) {
+                candidates.push(cwd.clone());
+            }
+            candidates.extend(writable.into_iter().map(str::to_owned));
+            let mut seen_tops = std::collections::BTreeSet::new();
+            for dir in candidates {
+                if let Some(top) = git_toplevel(s, &clean, &dir)?
+                    && seen_tops.insert(top.clone())
+                {
+                    let list = resolve_front_end_list(s, &clean, &top, &fe.paths)?;
+                    note_paths.extend(list.paths.iter().cloned());
+                    front_end_trees.push((top, list));
+                }
+            }
+            if note_paths.is_empty() {
+                note_paths.extend(fe.paths.iter().cloned());
+            }
+        }
+        note_paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+        let joined = note_paths.into_iter().collect::<Vec<_>>().join(", ");
+        let note = format!("Not yours: {joined}. If the work needs one of them, stop and say so.");
+        if runtime.prompt_argument() {
+            let combined_len = note.len() + 2 + argument.len();
+            require!(combined_len <= ARGUMENT_MAX => "invalid_input", "prompt");
+            argument = format!("{note}\n\n{argument}");
+        }
+        front_end_note = Some(note);
     }
     let pc = policy.as_ref().and_then(|p| p.pc.clone());
     let token_ceiling = policy.as_ref().and_then(|p| {
@@ -1760,9 +2408,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         moved,
         base_env,
         runtime,
-        argument: argument
-            .filter(|_| runtime.prompt_argument())
-            .unwrap_or_default(),
+        argument,
         home,
         key_accounts: policy
             .as_ref()
@@ -1775,10 +2421,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         limits,
         pc,
         host,
+        host_vps,
         instruction_files,
         pc_env,
         place_wait_seconds,
         initial_head,
+        front_end_note,
+        front_end_writers,
+        front_end_list,
+        front_end_trees,
     })
 }
 /// Checks that `cwd` is a clean Git worktree for a PC author (R84) and, when `expected_head` is
@@ -1790,12 +2441,12 @@ fn check_pc_author_worktree(
 ) -> Result<Option<String>, Failure> {
     let clean = base_env(s, &[]);
     let inside = git(s, &clean, cwd, &["rev-parse", "--is-inside-work-tree"])
-        .map_err(|_| error("worktree_unreadable", "cwd"))?;
+        .map_err(|f| worktree_unreadable_git(&f))?;
     if !(inside.success && inside.stdout == b"true\n") {
         let not_a_repository = inside.success
             || String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
         require!(!not_a_repository => "invalid_input", "host");
-        return Err(error("worktree_unreadable", "cwd"));
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
     }
     let status = git(
         s,
@@ -1803,8 +2454,10 @@ fn check_pc_author_worktree(
         cwd,
         &["status", "--porcelain", "--ignore-submodules=all"],
     )
-    .map_err(|_| error("worktree_unreadable", "cwd"))?;
-    require!(status.success => "worktree_unreadable", "cwd");
+    .map_err(|f| worktree_unreadable_git(&f))?;
+    if !status.success {
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+    }
     require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
     let head = git(
         s,
@@ -1812,11 +2465,14 @@ fn check_pc_author_worktree(
         cwd,
         &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
     )
-    .ok()
-    .filter(|r| r.success)
-    .and_then(|r| crate::check::line(r.stdout));
+    .map_err(|f| worktree_unreadable_git(&f))?;
+    if !head.success {
+        return Err(fail("worktree_unreadable", "cwd", json!("git_failed")));
+    }
+    let head = crate::check::line(head.stdout)
+        .ok_or_else(|| fail("worktree_unreadable", "cwd", json!("git_failed")))?;
     if let Some(want) = expected_head
-        && head.as_deref() != Some(want)
+        && head != want
     {
         return Err(fail(
             "worktree_dirty",
@@ -1824,7 +2480,7 @@ fn check_pc_author_worktree(
             json!({"hint": "HEAD changed while waiting for a place on the pc"}),
         ));
     }
-    Ok(head)
+    Ok(Some(head))
 }
 /// The checks of admission on a resumed record (`specs/ap/run.md` R10, `specs/ap/run-limits.md` R14), in
 /// their order: the record, its runtime, its session and account, its `cwd`, its role, the end of its
@@ -2316,17 +2972,18 @@ fn wall_secs(s: &impl System) -> u64 {
 /// The renewal of an `agy` launch's token (`specs/ap/run-limits.md` R21): when the account's token
 /// `bytes` ends within the launch's bound `bound` (seconds) plus `GRACE`, the CLI outside the limits
 /// refreshes a copy of it in the renewal home `<home>.renew`, which is removed again. Returns the
-/// bytes to derive the stage's token from: the renewed copy, else the account's as read. The
+/// bytes to derive the stage's token from (the renewed copy, else the account's as read) and
+/// whether a due renewal failed to produce a newer valid token (`specs/ap/run.md` R93). The
 /// account's file is never written; the call's exit and output are not read.
-fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> Vec<u8> {
+fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> (Vec<u8>, bool) {
     let Some((v, at, end)) = agy_token_end(&bytes) else {
-        return bytes;
+        return (bytes, false);
     };
     if end > wall_secs(s).saturating_add(bound).saturating_add(GRACE) {
-        return bytes;
+        return (bytes, false);
     }
     let Some(copy) = agy_renewal_copy(v, at) else {
-        return bytes;
+        return (bytes, true);
     };
     let r = PathBuf::from(format!("{}{AGY_RENEW_SUFFIX}", home.to_string_lossy()));
     let renewed = if make_renewal_home(&r, &copy).is_ok() {
@@ -2346,7 +3003,10 @@ fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> 
         None
     };
     let _ = remove_entry(&r);
-    renewed.unwrap_or(bytes)
+    match renewed {
+        Some(newer) => (newer, false),
+        None => (bytes, true),
+    }
 }
 /// Prepares `<home>/.gemini/antigravity-cli/antigravity-oauth-token` as a regular file (never a
 /// symlink pointing to host `/root/.gemini`) and `<home>/.gemini/config` when needed, so `bwrap`
@@ -2673,10 +3333,52 @@ pub(crate) fn glob(pattern: &str, line: &str) -> bool {
 /// The temporary name is unique per write and created exclusively, so it is never a file of
 /// another run (whose `out` may be any name).
 pub(crate) fn write(path: &str, bytes: &[u8]) -> Result<(), Failure> {
-    write_with(path, bytes, None)
+    write_with(path, bytes, None, None).map_err(|_| error("io_error", "out"))
 }
-/// `write` with the mode every temporary name is created with (the default options' when none).
-fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure> {
+#[cfg(test)]
+type RecordHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
+#[cfg(test)]
+std::thread_local! {
+    static RECORD_HOOK: std::cell::RefCell<Option<RecordHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn record_check(kind: &str, path: &Path) -> std::io::Result<()> {
+    RECORD_HOOK
+        .with(|h| h.borrow_mut().as_mut().map(|cb| cb(kind, path)))
+        .unwrap_or(Ok(()))
+}
+#[cfg(not(test))]
+fn record_check(_kind: &str, _path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+fn record_sync_file(path: &Path, f: &File) -> std::io::Result<()> {
+    record_check("sync_file", path)?;
+    f.sync_all()
+}
+#[cfg(not(test))]
+fn record_sync_file(_path: &Path, f: &File) -> std::io::Result<()> {
+    f.sync_all()
+}
+#[cfg(test)]
+fn record_sync_dir(path: &Path) -> std::io::Result<()> {
+    record_check("sync_dir", path)?;
+    sync_parent(path)
+}
+#[cfg(not(test))]
+fn record_sync_dir(path: &Path) -> std::io::Result<()> {
+    sync_parent(path)
+}
+type BeforeRename<'a> = &'a dyn Fn(&File) -> Result<(), CloseErr>;
+/// `write` with the mode every temporary name is created with (the default options' when none)
+/// and an optional step run on the synced temporary file directly before the rename.
+fn write_with(
+    path: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+    before_rename: Option<BeforeRename<'_>>,
+) -> Result<(), CloseErr> {
     use std::os::unix::fs::OpenOptionsExt;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2690,18 +3392,26 @@ fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure
         }
         match options.open(&tmp) {
             Ok(mut f) => {
-                let done = f.write_all(bytes).and_then(|()| f.sync_all());
-                let done = done.and_then(|()| std::fs::rename(&tmp, path));
-                if done.is_err() {
+                let done = (|| -> Result<(), CloseErr> {
+                    f.write_all(bytes)
+                        .and_then(|()| record_sync_file(Path::new(&tmp), &f))
+                        .map_err(|_| CloseErr::Io)?;
+                    if let Some(step) = before_rename {
+                        step(&f)?;
+                    }
+                    std::fs::rename(&tmp, path).map_err(|_| CloseErr::Io)
+                })();
+                if let Err(err) = done {
                     let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
                 }
-                return done.map_err(|_| error("io_error", "out"));
+                return record_sync_dir(Path::new(path)).map_err(|_| CloseErr::Io);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(_) => break,
         }
     }
-    Err(error("io_error", "out"))
+    Err(CloseErr::Io)
 }
 /// The mode of the record, the stream and the error file: readable by their owner alone, asked
 /// for at the creation (`specs/ap/run.md` R11).
@@ -2962,9 +3672,7 @@ fn settle_applied_patch(
         ),
         Err(e) => match hold_patch(out, nonce, aside, bytes) {
             Some(held) => {
-                let detail = pc::sanitize_detail(&format!(
-                    "applied patch could not be synced: {e}; patch held at {held}"
-                ));
+                let detail = pc::sanitize_held_detail(&e.to_string(), &held);
                 eprintln!("ap run: {detail}");
                 (
                     patch_disposition(PatchOutcome {
@@ -3056,6 +3764,31 @@ fn late_unmatched_line(out: &str, unit: &str, fetched: &pc::Fetched, held: Optio
     };
     format!(
         "ap run: {}: not the record of {unit}, or it has a patch; it is left{kept}",
+        record_path(out)
+    )
+}
+/// Formats the stderr line for a matched late answer after trying to save its record
+/// (`specs/ap/run.md` R88 (g)).
+fn late_saved_line(
+    out: &str,
+    reason: &str,
+    detail: Option<&str>,
+    held_path: Option<&str>,
+    saved: bool,
+) -> String {
+    let more = detail.map_or(String::new(), |d| format!(" ({d})"));
+    let held_said = if !saved && let Some(path) = held_path {
+        format!("; the patch is kept as {path}")
+    } else {
+        String::new()
+    };
+    let said = if saved {
+        ""
+    } else {
+        " (the record could not be written)"
+    };
+    format!(
+        "ap run: {}: patch_reason {reason}{more}{held_said}{said}",
         record_path(out)
     )
 }
@@ -3163,30 +3896,34 @@ fn late_patch(
         entry["patch_reason"] = json!(reason);
         entry["patch_detail"] = json!(detail);
     }
-    let said = if persist(out, &record) {
-        ""
-    } else {
-        " (the record could not be written)"
-    };
-    let more = detail
-        .as_deref()
-        .map_or(String::new(), |d| format!(" ({d})"));
+    let saved = persist(out, &record);
     eprintln!(
-        "ap run: {}: patch_reason {reason}{more}{said}",
-        record_path(out)
+        "{}",
+        late_saved_line(
+            out,
+            reason,
+            detail.as_deref(),
+            record["patch"]["path"].as_str(),
+            saved,
+        )
     );
     disp
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
-    write_with(&record_path(out), &bytes, Some(OWNER_ONLY))
+    write_with(&record_path(out), &bytes, Some(OWNER_ONLY), None)
+        .map_err(|_| error("io_error", "out"))
 }
 /// After an effect: the record through the rename, else written in place. False when neither
 /// write succeeded.
 fn persist(out: &str, record: &Value) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     write_record(out, record).is_ok() || {
+        let path = record_path(out);
+        if record_check("open_fallback", Path::new(&path)).is_err() {
+            return false;
+        }
         let mut bytes = serde_json::to_vec_pretty(record).unwrap_or_default();
         bytes.push(b'\n');
         let place = std::fs::OpenOptions::new()
@@ -3194,8 +3931,14 @@ fn persist(out: &str, record: &Value) -> bool {
             .create(true)
             .truncate(true)
             .mode(OWNER_ONLY)
-            .open(record_path(out));
-        place.is_ok_and(|mut f| f.write_all(&bytes).is_ok())
+            .open(&path);
+        place.is_ok_and(|mut f| {
+            let p = Path::new(&path);
+            f.write_all(&bytes)
+                .and_then(|()| record_sync_file(p, &f))
+                .and_then(|()| record_sync_dir(p))
+                .is_ok()
+        })
     }
 }
 /// What the stream of one run showed.
@@ -3773,7 +4516,9 @@ fn named(out: &str, record: &mut Value, seen: &Seen) -> bool {
 /// The last entry of `attempts` takes what the record holds of the launch running.
 fn mirror(record: &mut Value, worked: bool) {
     let mut entry = json!({"worked": worked});
-    for k in ["account", "session", "start", "end", "state", "limit"] {
+    for k in [
+        "account", "session", "start", "end", "state", "limit", "cause",
+    ] {
         entry[k] = record[k].clone();
     }
     // A Claude stage's `auth` and `auth_fault` (R56); no other runtime has them.
@@ -3788,6 +4533,715 @@ fn mirror(record: &mut Value, worked: bool) {
         }
     }
 }
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./+@=,:".contains(&b))
+    {
+        s.to_owned()
+    } else {
+        crate::check::quote(s)
+    }
+}
+/// Escapes glob metacharacters so `git apply --exclude=` matches a literal path.
+fn escape_git_apply_pattern(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+fn parse_oid(bytes: &[u8], msg: &str) -> Result<String, Failure> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| fe_unread(msg))
+}
+fn git_merge_base(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    a: &str,
+    b: &str,
+) -> Result<Option<String>, Failure> {
+    let r = git(s, clean, top, &["merge-base", a, b])
+        .map_err(|_| fe_unread("git merge-base failed"))?;
+    if r.success {
+        Ok(Some(parse_oid(&r.stdout, "merge-base oid unreadable")?))
+    } else if r.exit == Some(1) {
+        Ok(None)
+    } else {
+        Err(fe_unread_git("git merge-base failed", &r))
+    }
+}
+fn hash_bytes_no_filters(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    bytes: &[u8],
+) -> Result<String, Failure> {
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let nonce =
+        new_session_id(s).map_err(|_| fe_unread("cannot generate temp name for symlink hash"))?;
+    let tmp = std::env::temp_dir().join(format!("ap-fe-lnk-{}-{nonce}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| fe_unread("cannot create temp file for symlink hash"))?;
+    let _guard = RemoveOnDrop(tmp.clone());
+    f.write_all(bytes)
+        .and_then(|()| f.flush())
+        .map_err(|_| fe_unread("cannot write temp file for symlink hash"))?;
+    drop(f);
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| fe_unread("non-UTF-8 temp path for symlink hash"))?;
+    let out = git(
+        s,
+        clean,
+        top,
+        &["hash-object", "--no-filters", "--", tmp_str],
+    )
+    .map_err(|_| fe_unread("hash-object failed for symlink"))?;
+    if !out.success {
+        return Err(fe_unread_git("hash-object failed for symlink", &out));
+    }
+    parse_oid(&out.stdout, "bad hash-object oid for symlink")
+}
+fn git_error_first_line(reply: &crate::host::Reply) -> Option<String> {
+    if !reply.stdout.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply.bytes);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let line = std::iter::once(first)
+        .chain(lines)
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .unwrap_or(first);
+    Some(line.chars().take(200).collect())
+}
+fn fe_unread_git(prefix: &str, reply: &crate::host::Reply) -> Failure {
+    match git_error_first_line(reply) {
+        Some(line) => fe_unread(format!("{prefix}: {line}")),
+        None => fe_unread(prefix),
+    }
+}
+fn with_alternate_objects(clean: &[(String, String)], alt: Option<&str>) -> Vec<(String, String)> {
+    let Some(u) = alt else {
+        return clean.to_vec();
+    };
+    let mut env: Vec<(String, String)> = clean
+        .iter()
+        .filter(|(k, _)| k != "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .cloned()
+        .collect();
+    env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.to_owned()));
+    env
+}
+fn match_over_objects(over: &[(String, String)], resolved_obj: &Path) -> Option<String> {
+    over.iter().rev().find_map(|(src, target)| {
+        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        (t == resolved_obj).then(|| src.clone())
+    })
+}
+fn objects_dir_from_reply(top: &str, reply: &crate::host::Reply) -> Option<PathBuf> {
+    let raw = std::str::from_utf8(&reply.stdout)
+        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
+        .ok()
+        .filter(|t| !t.is_empty())?;
+    let p = Path::new(raw);
+    let obj_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(top).join(p)
+    };
+    Some(std::fs::canonicalize(&obj_path).unwrap_or(obj_path))
+}
+fn front_end_objects_source(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    over: &[(String, String)],
+) -> Result<Option<String>, Failure> {
+    if over.is_empty() {
+        return Ok(None);
+    }
+    let reply = git(s, clean, top, &["rev-parse", "--git-path", "objects"])
+        .map_err(|_| fe_unread("git rev-parse --git-path objects failed"))?;
+    if !reply.success {
+        return Err(fe_unread_git(
+            "git rev-parse --git-path objects failed",
+            &reply,
+        ));
+    }
+    let resolved_obj =
+        objects_dir_from_reply(top, &reply).ok_or_else(|| fe_unread("empty git objects path"))?;
+    Ok(match_over_objects(over, &resolved_obj))
+}
+fn fe_unread(detail: impl Into<String>) -> Failure {
+    fail("front_end_list_unread", "cwd", json!(detail.into()))
+}
+fn path_covers(parent: &str, child: &str) -> bool {
+    let p = std::fs::canonicalize(parent).unwrap_or_else(|_| PathBuf::from(parent));
+    let c = std::fs::canonicalize(child).unwrap_or_else(|_| PathBuf::from(child));
+    c.starts_with(&p)
+}
+fn git_toplevel(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    dir: &str,
+) -> Result<Option<String>, Failure> {
+    let inside = git(s, clean, dir, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|_| fe_unread("git rev-parse failed"))?;
+    if !inside.success {
+        let msg = String::from_utf8_lossy(&inside.bytes);
+        if msg.contains("not a git repository") {
+            return Ok(None);
+        }
+        return Err(fe_unread(format!("cannot read git tree {dir}")));
+    }
+    match std::str::from_utf8(&inside.stdout).map(str::trim) {
+        Ok("true") => {}
+        Ok("false") => return Ok(None),
+        _ => return Err(fe_unread(format!("cannot read git tree {dir}"))),
+    }
+    let reply = git(s, clean, dir, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| fe_unread("git rev-parse failed"))?;
+    if reply.success {
+        let top = std::str::from_utf8(&reply.stdout)
+            .map(|t| t.trim())
+            .ok()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| fe_unread("empty toplevel"))?;
+        return Ok(Some(top.to_owned()));
+    }
+    let msg = String::from_utf8_lossy(&reply.bytes);
+    if msg.contains("not a git repository") {
+        Ok(None)
+    } else {
+        Err(fe_unread(format!("cannot read git tree {dir}")))
+    }
+}
+fn git_origin_main_oid(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+) -> Result<Option<String>, Failure> {
+    let om = git(
+        s,
+        clean,
+        top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main^{commit}",
+        ],
+    )
+    .map_err(|_| fe_unread("git rev-parse origin/main failed"))?;
+    if om.success
+        && let Ok(oid) = std::str::from_utf8(&om.stdout).map(str::trim)
+        && oid.len() == 40
+        && oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(Some(oid.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+fn git_head_oid(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+) -> Result<Option<String>, Failure> {
+    let r = git(
+        s,
+        clean,
+        top,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .map_err(|_| fe_unread("git rev-parse HEAD failed"))?;
+    if r.success {
+        let oid = std::str::from_utf8(&r.stdout)
+            .map(str::trim)
+            .ok()
+            .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| fe_unread("HEAD oid unreadable"))?;
+        return Ok(Some(oid.to_owned()));
+    }
+    // Unborn branch: symbolic-ref HEAD succeeds while HEAD has no commit yet.
+    let sym = git(s, clean, top, &["symbolic-ref", "--quiet", "HEAD"])
+        .map_err(|_| fe_unread("git symbolic-ref HEAD failed"))?;
+    if sym.success {
+        Ok(None)
+    } else {
+        let err_reply = if git_error_first_line(&sym).is_some() {
+            &sym
+        } else {
+            &r
+        };
+        Err(fe_unread_git("HEAD unreadable", err_reply))
+    }
+}
+struct RawFrontEndList {
+    paths: Vec<String>,
+    not: std::collections::BTreeSet<String>,
+}
+fn read_fe_list_at(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rev: &str,
+) -> Result<Option<RawFrontEndList>, Failure> {
+    let list_path = crate::policy::FRONT_END_LIST_PATH;
+    let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", list_path])
+        .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
+    if !out.success {
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let entry = out
+        .stdout
+        .strip_suffix(b"\0")
+        .filter(|b| !b.contains(&b'\0'))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    let (meta, path) = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .map(|i| (&entry[..i], &entry[i + 1..]))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    if path != list_path.as_bytes() {
+        return Err(fe_unread(format!("unexpected ls-tree path at {rev}")));
+    }
+    let parts: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+    if parts.len() != 3 || !matches!(parts[0], b"100644" | b"100755") || parts[1] != b"blob" {
+        return Err(fe_unread(format!(
+            "{list_path} is not a regular file at {rev}"
+        )));
+    }
+    let oid = std::str::from_utf8(parts[2])
+        .ok()
+        .filter(|o| o.len() == 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| fe_unread(format!("bad blob oid at {rev}")))?;
+    let cat = git(s, clean, top, &["cat-file", "blob", oid])
+        .map_err(|_| fe_unread(format!("cat-file failed at {rev}")))?;
+    if !cat.success {
+        return Err(fe_unread_git(&format!("cat-file failed at {rev}"), &cat));
+    }
+    let v: Value = serde_json::from_slice(&cat.stdout)
+        .map_err(|_| fe_unread(format!("{list_path} is not valid JSON at {rev}")))?;
+    let obj = v
+        .as_object()
+        .filter(|o| o.contains_key("paths") && o.keys().all(|k| k == "paths" || k == "not"))
+        .ok_or_else(|| fe_unread(format!("{list_path} has invalid shape at {rev}")))?;
+    let lp = obj["paths"]
+        .as_array()
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| fe_unread(format!("{list_path}.paths is invalid at {rev}")))?;
+    let mut paths = Vec::with_capacity(lp.len());
+    for item in lp {
+        let p = item
+            .as_str()
+            .filter(|x| crate::policy::front_end_glob_ok(x))
+            .ok_or_else(|| {
+                fe_unread(format!("{list_path}.paths holds an invalid glob at {rev}"))
+            })?;
+        paths.push(p.to_owned());
+    }
+    let mut not = std::collections::BTreeSet::new();
+    if let Some(nv) = obj.get("not") {
+        let arr = nv
+            .as_array()
+            .filter(|a| a.len() <= 64)
+            .ok_or_else(|| fe_unread(format!("{list_path}.not is invalid at {rev}")))?;
+        for item in arr {
+            let p = item
+                .as_str()
+                .filter(|x| crate::policy::front_end_glob_ok(x))
+                .ok_or_else(|| {
+                    fe_unread(format!("{list_path}.not holds an invalid glob at {rev}"))
+                })?;
+            not.insert(p.to_owned());
+        }
+    }
+    Ok(Some(RawFrontEndList { paths, not }))
+}
+fn resolve_front_end_list(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    fallback_paths: &[String],
+) -> Result<FrontEndList, Failure> {
+    let mut commits = Vec::new();
+    if let Some(head) = git_head_oid(s, clean, top)? {
+        commits.push(head);
+    }
+    if let Some(oid) = git_origin_main_oid(s, clean, top)?
+        && !commits.contains(&oid)
+    {
+        commits.push(oid);
+    }
+    let mut found = Vec::new();
+    for c in &commits {
+        if let Some(entry) = read_fe_list_at(s, clean, top, c)? {
+            found.push(entry);
+        }
+    }
+    if found.is_empty() {
+        let mut paths: std::collections::BTreeSet<String> =
+            fallback_paths.iter().cloned().collect();
+        paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+        return Ok(FrontEndList {
+            paths: paths.into_iter().collect(),
+            not: Vec::new(),
+        });
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    paths.insert(crate::policy::FRONT_END_LIST_PATH.to_owned());
+    for entry in &found {
+        paths.extend(entry.paths.iter().cloned());
+    }
+    let mut iter = found.into_iter().map(|entry| entry.not);
+    let mut not = iter.next().unwrap_or_default();
+    for next in iter {
+        not.retain(|p| next.contains(p));
+    }
+    Ok(FrontEndList {
+        paths: paths.into_iter().collect(),
+        not: not.into_iter().collect(),
+    })
+}
+fn hash_tree_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let full = Path::new(top).join(rel);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(fe_unread(format!("cannot stat {rel}"))),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = match std::fs::read_link(&full) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(fe_unread(format!("cannot read symlink {rel}"))),
+        };
+        use std::os::unix::ffi::OsStrExt;
+        let oid = hash_bytes_no_filters(s, clean, top, target.as_os_str().as_bytes())?;
+        Ok(Some(format!("120000:{oid}")))
+    } else if ft.is_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if meta.permissions().mode() & 0o111 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        let path_arg = format!("--path={rel}");
+        let out = git(s, clean, top, &["hash-object", &path_arg, "--", rel])
+            .map_err(|_| fe_unread(format!("hash-object failed for {rel}")))?;
+        if !out.success {
+            if std::fs::symlink_metadata(&full)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(fe_unread_git(
+                &format!("hash-object failed for {rel}"),
+                &out,
+            ));
+        }
+        let oid = parse_oid(&out.stdout, &format!("bad hash-object oid for {rel}"))?;
+        Ok(Some(format!("{mode}:{oid}")))
+    } else {
+        Ok(Some("other".to_owned()))
+    }
+}
+fn collect_matching_paths(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    list: &FrontEndList,
+    head: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, Failure> {
+    let mut matched = std::collections::BTreeSet::new();
+    let mut push = |raw: &[u8]| {
+        if let Ok(p) = std::str::from_utf8(raw)
+            && list.matches(p)
+        {
+            matched.insert(p.to_owned());
+        }
+    };
+    let tracked = git_limit(s, clean, top, &["ls-files", "-z"], FE_PATH_LIST_LIMIT)
+        .map_err(|_| fe_unread("git ls-files failed"))?;
+    if !tracked.success {
+        return Err(fe_unread_git("git ls-files failed", &tracked));
+    }
+    for entry in tracked.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        push(entry);
+    }
+    let st = git_limit(
+        s,
+        clean,
+        top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        FE_PATH_LIST_LIMIT,
+    )
+    .map_err(|_| fe_unread("git status failed"))?;
+    if !st.success {
+        return Err(fe_unread_git("git status failed", &st));
+    }
+    let fields: Vec<&[u8]> = st.stdout.split(|b| *b == 0).collect();
+    let mut i = 0;
+    while i < fields.len() {
+        let rec = fields[i];
+        i += 1;
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (rec[0], rec[1]);
+        push(&rec[3..]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(old) = fields.get(i)
+                && !old.is_empty()
+            {
+                push(old);
+            }
+            i += 1;
+        }
+    }
+    if let Some(h) = head {
+        let tree = git_limit(
+            s,
+            clean,
+            top,
+            &["ls-tree", "-r", "-z", "--name-only", h],
+            FE_PATH_LIST_LIMIT,
+        )
+        .map_err(|_| fe_unread("git ls-tree HEAD failed"))?;
+        if tree.success {
+            for entry in tree.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                push(entry);
+            }
+        }
+    }
+    Ok(matched)
+}
+fn snapshot_tree(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    list: &FrontEndList,
+) -> Result<TreeSnap, Failure> {
+    let head = git_head_oid(s, clean, top)?;
+    let paths = collect_matching_paths(s, clean, top, list, head.as_deref())?;
+    let mut files = std::collections::BTreeMap::new();
+    for p in paths {
+        if let Some(h) = hash_tree_entry(s, clean, top, &p)? {
+            files.insert(p, h);
+        }
+    }
+    Ok(TreeSnap {
+        top: top.to_owned(),
+        list: list.clone(),
+        over_objects: None,
+        head,
+        files,
+    })
+}
+fn hash_rev_entry(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    rev: &str,
+    rel: &str,
+) -> Result<Option<String>, Failure> {
+    let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", rel])
+        .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
+    if !out.success {
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    let entry = out
+        .stdout
+        .strip_suffix(b"\0")
+        .filter(|b| !b.contains(&b'\0'))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    let (meta, path) = entry
+        .iter()
+        .position(|b| *b == b'\t')
+        .map(|i| (&entry[..i], &entry[i + 1..]))
+        .ok_or_else(|| fe_unread(format!("bad ls-tree entry at {rev}")))?;
+    if path != rel.as_bytes() {
+        return Ok(None);
+    }
+    let parts: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+    if parts.len() != 3 || parts[1] != b"blob" {
+        return Ok(Some("other".to_owned()));
+    }
+    let mode = match parts[0] {
+        b"100644" => "100644",
+        b"100755" => "100755",
+        b"120000" => "120000",
+        _ => return Ok(Some("other".to_owned())),
+    };
+    let oid = parse_oid(parts[2], &format!("bad blob oid at {rev}"))?;
+    Ok(Some(format!("{mode}:{oid}")))
+}
+fn diff_tree_snap(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    before: &TreeSnap,
+) -> Result<Vec<String>, Failure> {
+    let env = with_alternate_objects(clean, before.over_objects.as_deref());
+    let clean = env.as_slice();
+    let after = snapshot_tree(s, clean, &before.top, &before.list)?;
+    let mut changed = std::collections::BTreeSet::new();
+    for (p, h) in &before.files {
+        if after.files.get(p) != Some(h) {
+            changed.insert(p.clone());
+        }
+    }
+    for (p, h) in &after.files {
+        if before.files.get(p) != Some(h) {
+            changed.insert(p.clone());
+        }
+    }
+    if before.head != after.head {
+        match (&before.head, &after.head) {
+            (Some(b), Some(a)) => {
+                let d = git_limit(
+                    s,
+                    clean,
+                    &before.top,
+                    &["diff", "--no-renames", "--name-only", "-z", b, a],
+                    FE_PATH_LIST_LIMIT,
+                )
+                .map_err(|_| fe_unread("git diff failed"))?;
+                if !d.success {
+                    return Err(fe_unread_git("git diff failed", &d));
+                }
+                for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                    if let Ok(p) = std::str::from_utf8(entry)
+                        && before.list.matches(p)
+                    {
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
+            (None, Some(a)) => {
+                let d = git_limit(
+                    s,
+                    clean,
+                    &before.top,
+                    &["ls-tree", "-r", "-z", "--name-only", a],
+                    FE_PATH_LIST_LIMIT,
+                )
+                .map_err(|_| fe_unread("git ls-tree failed"))?;
+                if !d.success {
+                    return Err(fe_unread_git("git ls-tree failed", &d));
+                }
+                for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                    if let Ok(p) = std::str::from_utf8(entry)
+                        && before.list.matches(p)
+                    {
+                        let committed = hash_rev_entry(s, clean, &before.top, a, p)?;
+                        if committed.as_ref() != before.files.get(p) {
+                            changed.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
+            (Some(_), None) | (None, None) => {}
+        }
+    }
+    if !changed.is_empty()
+        && let Some(om) = git_origin_main_oid(s, clean, &before.top)?
+    {
+        let mut merge_base: Option<Option<String>> = None;
+        let mut kept = std::collections::BTreeSet::new();
+        for p in changed {
+            let wt_now = after.files.get(&p);
+            let om_entry = hash_rev_entry(s, clean, &before.top, &om, &p)?;
+            let excused = match (wt_now, om_entry.as_ref()) {
+                (Some(wt), Some(om_e)) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => {
+                            let c = hash_rev_entry(s, clean, &before.top, a, &p)?;
+                            c.as_ref() == before.files.get(&p) || c.as_ref() == Some(om_e)
+                        }
+                        (_, None) => true,
+                    };
+                    wt == om_e && head_ok
+                }
+                (None, None) => {
+                    let head_ok = match (&before.head, &after.head) {
+                        (b, a) if b == a => true,
+                        (_, Some(a)) => hash_rev_entry(s, clean, &before.top, a, &p)?.is_none(),
+                        (_, None) => true,
+                    };
+                    if !head_ok {
+                        false
+                    } else if let Some(bh) = before.head.as_deref() {
+                        let mb = match &merge_base {
+                            Some(cached) => cached.as_deref(),
+                            None => {
+                                let computed = git_merge_base(s, clean, &before.top, bh, &om)?;
+                                merge_base.insert(computed).as_deref()
+                            }
+                        };
+                        match mb {
+                            Some(base_oid) => {
+                                hash_rev_entry(s, clean, &before.top, base_oid, &p)?.is_some()
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !excused {
+                kept.insert(p);
+            }
+        }
+        changed = kept;
+    }
+    Ok(changed.into_iter().collect())
+}
 /// What the launch reads on stdin: the prompt file, or with a `lead` (the continuation, or the
 /// line of a move) that text, an empty line and the file's bytes, through a pipe that a thread
 /// fills (no file); an ask reads its sentence alone.
@@ -3797,10 +5251,18 @@ fn input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<File> {
         Runtime::Agy => return File::open("/dev/null"),
         Runtime::Claude | Runtime::Codex => File::open(&q.prompt)?,
     };
-    let Some(lead) = lead else {
+    let note = q.front_end_note.as_deref().filter(|_| !ask);
+    if lead.is_none() && note.is_none() {
         return Ok(file);
-    };
-    let mut bytes = lead.as_bytes().to_vec();
+    }
+    let mut bytes = Vec::new();
+    if let Some(note) = note {
+        bytes.extend_from_slice(note.as_bytes());
+        bytes.extend_from_slice(b"\n\n");
+    }
+    if let Some(lead) = lead {
+        bytes.extend_from_slice(lead.as_bytes());
+    }
     if !ask {
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     }
@@ -3860,8 +5322,8 @@ struct Launch<'a> {
     resume: Option<&'a str>,
     /// It asks the session of the launch before it again (R20).
     ask: bool,
-    /// The scratch directory, if the request has one, could be made.
-    ready: bool,
+    /// `None` when the scratch directory, door and proxy could be made; else the step that failed.
+    ready: Option<NotLaunched>,
     /// The proxy of a call with `limits` (`specs/ap/run-limits.md` R17), when it could be opened.
     proxy: Option<&'a egress::Proxy>,
     /// The host's Git hooks directory when R4 made the stage's `hooks/pre-commit` (R16 (k)).
@@ -3937,8 +5399,11 @@ fn attempt(
         "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
         "permission_denials": [], "results": 0, "expect_met": null, "unmet": null,
         "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
+        "cause": null,
         "policy": policy_member(q),
         "run_object": object.member(),
+        "lineage": object.lineage_member(),
+        "driver": current_driver(s),
     });
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
@@ -3994,15 +5459,20 @@ fn attempt(
             entry["limits"] = pc::limits_member(q);
             record["limits"] = pc::limits_member(q);
         }
+    } else if q.host_vps {
+        record["host"] = json!("local");
+        record["host_reason"] = json!("named");
+        entry["host"] = json!("local");
     }
     attempts.push(entry);
     record["attempts"] = json!(attempts);
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
-    let not_launched = |mut record: Value, unmet: &str| {
+    let not_launched = |mut record: Value, which: NotLaunched| {
         record["state"] = json!("failed");
-        record["unmet"] = json!(unmet);
+        record["unmet"] = json!(which.unmet());
+        record["cause"] = which.cause().to_value();
         record["end"] = json!(stamp(SystemTime::now()));
         // The text went to no launch.
         record["attempts"][earlier.len()]["continued"] = json!(false);
@@ -4018,7 +5488,7 @@ fn attempt(
             .map_or_else(|| new_session_id(s), |r| Ok(r.to_owned())),
         new_session_id(s),
     ) else {
-        return not_launched(record, "launch");
+        return not_launched(record, NotLaunched::SessionId);
     };
     let unit = format!("ap-run-{unit}.scope");
     // The `agy` and `codex` CLIs name a fresh session themselves (`init` / `thread.started`).
@@ -4115,31 +5585,40 @@ fn attempt(
                 Runtime::Codex => words = codex_args(q),
             }
             match pc::stage(s, q, p, (lead, ask), &session, &words[1..]) {
-                Ok(made) => {
-                    let input = made.input.try_clone();
-                    staged = Some(made);
-                    input
-                }
-                Err(_) => Err(std::io::Error::other("payload")),
+                Ok(made) => match made.input.try_clone() {
+                    Ok(input) => {
+                        staged = Some(made);
+                        Ok(input)
+                    }
+                    Err(_) => Err(NotLaunched::Stage(pc::StageErr::InputClone)),
+                },
+                Err(err) => Err(NotLaunched::Stage(err)),
             }
         }
-        None => input(q, lead, ask),
+        None => input(q, lead, ask).map_err(|_| NotLaunched::PromptIo),
     };
-    let (Ok(prompt), Ok(stdout), Ok(stderr)) = (prompt, empty(output), empty(errs)) else {
-        return not_launched(record, "launch");
+    let prompt = match prompt {
+        Ok(f) => f,
+        Err(which) => return not_launched(record, which),
+    };
+    let Ok(stdout) = empty(output) else {
+        return not_launched(record, NotLaunched::StreamFile);
+    };
+    let Ok(stderr) = empty(errs) else {
+        return not_launched(record, NotLaunched::ErrFile);
     };
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
-        return not_launched(record, "write");
+        return not_launched(record, NotLaunched::RecordWrite);
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
         && make_home(account, home).is_err()
     {
-        return not_launched(record, "launch");
+        return not_launched(record, NotLaunched::AgyHomeCreate);
     }
-    if !ready {
-        return not_launched(record, "launch");
+    if let Some(fault) = ready {
+        return not_launched(record, fault);
     }
     // A key launch: its key, read and examined before any home is made for it (R54).
     let mut key = None;
@@ -4148,7 +5627,7 @@ fn attempt(
             Ok(found) => key = Some(found),
             Err(fault) => {
                 record["auth_fault"] = json!(fault);
-                return not_launched(record, "launch");
+                return not_launched(record, NotLaunched::ApiKeyRefused);
             }
         }
     }
@@ -4157,13 +5636,14 @@ fn attempt(
     // host `/root/.gemini`) (R14, R15).
     let mut sign = None;
     let mut agy_sign = None;
+    let mut agy_renewal_failed = false;
     let mut codex_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::ClaudeHome);
         }
         if !plain_names(home) {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::ClaudeHomeUnsafe);
         }
         // A key launch derives no sign-in and calls no `claude auth status` (R55).
         let read = if key.is_some() {
@@ -4173,32 +5653,36 @@ fn attempt(
         };
         match read {
             Reading::Absent => (),
-            Reading::Unfit => return not_launched(record, "launch"),
+            Reading::Unfit => return not_launched(record, NotLaunched::ClaudeSignInUnfit),
             Reading::Derived(text) => match SignIn::create(sign_in_path(home), text, s.now()) {
                 Ok(made) => sign = Some(made),
-                Err(_) => return not_launched(record, "launch"),
+                Err(_) => return not_launched(record, NotLaunched::ClaudeSignInWrite),
             },
         }
     } else if let (Some(home), Runtime::Agy) = (&stage_home, q.runtime) {
         if prepare_agy_limited_home(home).is_err() {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyHomePrepare);
         }
         let src = lossy(&Path::new(account).join(".gemini").join(AGY_TOKEN));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyTokenUnreadable);
         };
         // A token that ends within the launch's bound is renewed on a copy first (R21).
-        let bytes = agy_renewal(s, home, bytes, q.timeout);
+        let (bytes, failed) = agy_renewal(s, home, bytes, q.timeout);
+        agy_renewal_failed = failed;
         let Some(derived) = derive_agy(&bytes) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::AgyTokenInvalid);
         };
         match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
             Ok(made) => agy_sign = Some(made),
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::AgyTokenWrite),
         }
     } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
-        if make_stage_home(home).is_err() || create_codex_auth_mount(home).is_err() {
-            return not_launched(record, "launch");
+        if make_stage_home(home).is_err() {
+            return not_launched(record, NotLaunched::CodexHome);
+        }
+        if create_codex_auth_mount(home).is_err() {
+            return not_launched(record, NotLaunched::CodexAuthMount);
         }
         // Snapshot the invoking user's global Codex configuration into the isolated home.
         let limits = &q.limits;
@@ -4206,22 +5690,22 @@ fn attempt(
         match std::fs::read(global_config) {
             Ok(config) => {
                 if std::fs::write(home.join("config.toml"), config).is_err() {
-                    return not_launched(record, "launch");
+                    return not_launched(record, NotLaunched::CodexConfigWrite);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::CodexConfigRead),
         }
         let src = lossy(&Path::new(account).join("auth.json"));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::CodexAuthUnreadable);
         };
         let Some(derived) = derive_codex(&bytes) else {
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::CodexAuthInvalid);
         };
         match SignIn::create(codex_sign_in_path(home), derived, s.now()) {
             Ok(made) => codex_sign = Some(made),
-            Err(_) => return not_launched(record, "launch"),
+            Err(_) => return not_launched(record, NotLaunched::CodexAuthWrite),
         }
     }
     let mut argv = args(&[
@@ -4252,7 +5736,7 @@ fn attempt(
             claude_args(q, &mut argv, resume, &session);
             // The CLI's configuration directory is its home of the launch, never the account.
             let Some(dir) = stage_home.as_deref() else {
-                return not_launched(record, "launch");
+                return not_launched(record, NotLaunched::ClaudeHomeMissing);
             };
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
@@ -4382,6 +5866,7 @@ fn attempt(
                     // Refused as an owed patch; nothing is launched (R88 (d)).
                     record["state"] = json!("failed");
                     record["unmet"] = json!("pc_patch_owed");
+                    record["cause"] = CauseCode::DebtWriteFailed.to_value();
                     record["host_reason"] = json!("pc_patch_owed");
                     record["patch"] = Value::Null;
                     record["patch_reason"] = Value::Null;
@@ -4403,7 +5888,7 @@ fn attempt(
             if let Some(owed) = owed {
                 owed.settle();
             }
-            return not_launched(record, "launch");
+            return not_launched(record, NotLaunched::Spawn);
         }
     };
     // A reviewer's stage ends at its first result; an implementer's or a fixer's only
@@ -4437,8 +5922,16 @@ fn attempt(
     let mut place_locked = pc.is_none();
     // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
     let mut cpu_last = started;
+    let mut exit_code: Option<i32> = None;
     let end = loop {
-        let exited = !matches!(child.try_wait(), Ok(None));
+        let exited = match child.try_wait() {
+            Ok(None) => false,
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                true
+            }
+            Err(_) => true,
+        };
         if !place_locked
             && let (Some(p), Some(made)) = (pc, &staged)
             && saw_pc_locked(
@@ -4543,6 +6036,7 @@ fn attempt(
     record["end"] = json!(stamp(SystemTime::now()));
     record["results"] = json!(seen.results.len());
     let mut write_failed = false;
+    let mut is_error_result = false;
     let state = match chosen(q, &seen) {
         None if timed_out => "timeout",
         None => {
@@ -4550,6 +6044,7 @@ fn attempt(
             "failed"
         }
         Some(e) => {
+            is_error_result = e["is_error"] == true;
             // A tool run in this launch or in an earlier one of the call counts (R17).
             let worked = seen.worked || earlier.iter().any(|a| a["worked"] == true);
             let judged = judge(q, &mut record, &seen, e, &mut write_failed, worked);
@@ -4580,6 +6075,7 @@ fn attempt(
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
     // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
     // R88). Whatever ended the launch, the screen comes first (R88 (f)).
+    let mut bytes_not_held = false;
     let mut disp = PatchDisposition {
         drop_pc: false,
         settle: !matches!(
@@ -4590,6 +6086,7 @@ fn attempt(
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let mut head = None;
+        let mut fe_hits: Vec<String> = Vec::new();
         let (reason, detail, unsettled) = match fetched {
             pc::Fetched::Patch {
                 bytes,
@@ -4616,9 +6113,26 @@ fn attempt(
                     head = pc::head(s, &q.cwd);
                 }
                 let applied = match pc::screened(s, &q.cwd, &bytes, &q.instruction_files) {
-                    Ok(patch) if ok => pc::apply(s, q, made, &patch)
-                        .map(|member| (member, patch.top, patch.entries))
-                        .map_err(pc::PatchErr::of),
+                    Ok(patch) if ok => {
+                        if let Some(fe) = &q.front_end_list {
+                            let mut hits: Vec<String> = patch
+                                .entries
+                                .iter()
+                                .filter(|e| fe.matches(&e.path))
+                                .map(|e| e.path.clone())
+                                .collect();
+                            hits.sort();
+                            hits.dedup();
+                            fe_hits = hits;
+                        }
+                        if !fe_hits.is_empty() {
+                            Err(pc::PatchErr::of("front_end_not_yours"))
+                        } else {
+                            pc::apply(s, q, made, &patch)
+                                .map(|member| (member, patch.top, patch.entries))
+                                .map_err(pc::PatchErr::of)
+                        }
+                    }
                     Ok(_) => Err(pc::PatchErr::of("not_ok")),
                     Err(err) => Err(err),
                 };
@@ -4635,6 +6149,8 @@ fn attempt(
                             &bytes,
                             (&top, &entries),
                         );
+                        bytes_not_held =
+                            !bytes.is_empty() && applied_disp.drop_pc && sync_detail.is_none();
                         disp = applied_disp;
                         (None, sync_detail, None)
                     }
@@ -4671,32 +6187,450 @@ fn attempt(
                 record["patch"] = keep_patch(&q.out, held, &bytes, state, head.as_deref());
             }
         }
+        let mut fe_detail = detail;
+        if reason == Some("front_end_not_yours") && !fe_hits.is_empty() {
+            let kept_path = record["patch"]["path"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}.patch", q.out));
+            let excludes = fe_hits
+                .iter()
+                .map(|p| format!("--exclude={}", shell_arg(&escape_git_apply_pattern(p))))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let apply_rest = format!("git apply {excludes} {}", shell_arg(&kept_path));
+            let shown: Vec<String> = fe_hits.into_iter().take(20).collect();
+            let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
+            let msg = format!("{message} Rest: {apply_rest}");
+            record["front_end_not_yours"] = json!({
+                "model": q.model,
+                "paths": shown,
+                "message": message,
+                "apply_rest": apply_rest,
+            });
+            record["state"] = json!("failed");
+            record["unmet"] = json!("front_end_not_yours");
+            fe_detail = Some(pc::sanitize_detail(&msg));
+        }
         record["patch_reason"] = json!(reason);
-        record["patch_detail"] = json!(detail);
+        record["patch_detail"] = json!(fe_detail);
         record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
-        record["attempts"][earlier.len()]["patch_detail"] = json!(detail);
-        if let Some(d) = &detail
+        record["attempts"][earlier.len()]["patch_detail"] = json!(fe_detail);
+        if let Some(d) = &fe_detail
             && let Some(r) = reason
         {
             eprintln!("ap run: {}: patch_reason {r} ({d})", record_path(&q.out));
         }
     }
-    if disp.drop_pc
+    let patch_level_cause = record
+        .get("patch_reason")
+        .and_then(Value::as_str)
+        .and_then(patch_cause);
+    let cause = if record["state"] == "ok" && patch_level_cause.is_none() {
+        None
+    } else if !stopped {
+        Some(CauseCode::StopUnconfirmed)
+    } else if seen.over() && q.token_ceiling.is_some() {
+        Some(CauseCode::TokenCeiling)
+    } else if let Some(c) = patch_level_cause {
+        Some(c)
+    } else if pc.is_some() && matches!(end, End::Exit) && exit_code == Some(255) {
+        Some(CauseCode::ConnectionLost)
+    } else if timed_out {
+        Some(CauseCode::Timeout)
+    } else if record["state"] == "cut" {
+        Some(CauseCode::RateLimitCut)
+    } else if record["state"] == "failed" {
+        let no_turn = matches!(record["turns"].as_u64(), None | Some(0));
+        if agy_renewal_failed && no_turn {
+            Some(CauseCode::AgyRenewalFailed)
+        } else if record["auth_fault"] == "sign_in_revoked" {
+            Some(CauseCode::SignInRevoked)
+        } else if record["unmet"] == "write" {
+            Some(CauseCode::AnswerWriteFailed)
+        } else if record["unmet"] == "result_event" {
+            Some(CauseCode::NoResultEvent)
+        } else if is_error_result && record["turns"].as_u64() == Some(0) {
+            Some(CauseCode::NoTurn)
+        } else {
+            Some(CauseCode::ErrorResult)
+        }
+    } else if record["state"] == "no_result" {
+        Some(match record["unmet"].as_str() {
+            Some("answer") => CauseCode::EmptyAnswer,
+            Some("first_line") => CauseCode::FirstLineMismatch,
+            Some("no_tool_call") => CauseCode::NoToolCall,
+            _ => CauseCode::EmptyAnswer,
+        })
+    } else {
+        None
+    };
+    record["cause"] = cause.map_or(Value::Null, CauseCode::to_value);
+    mirror(&mut record, seen.worked);
+    let saved = persist(&q.out, &record);
+    let may_settle = saved || !bytes_not_held;
+    if !saved && owed.is_some() {
+        let what = if let Some(path) = record["patch"]["path"].as_str()
+            && record["patch"]["applied"] == false
+        {
+            format!("; the patch is kept as {path}")
+        } else if let Some(d) = record["patch_detail"].as_str()
+            && record["patch_reason"] == "pc_patch_kept_on_pc"
+        {
+            format!("; the tree is kept on the PC as {d}")
+        } else if let Some(d) = record["patch_detail"].as_str()
+            && !record["patch"].is_null()
+        {
+            format!(" ({d})")
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "ap run: {}{what} (the record could not be written)",
+            record_path(&q.out)
+        );
+    }
+    if may_settle
+        && disp.drop_pc
         && let (Some(p), Some(made)) = (pc, &staged)
     {
         pc::drop_patch(s, &p.stages, &p.key, &made.nonce);
     }
-    mirror(&mut record, seen.worked);
-    let saved = persist(&q.out, &record);
-    if let Some(owed) = owed.filter(|_| disp.settle) {
+    if may_settle && let Some(owed) = owed.filter(|_| disp.settle) {
         owed.settle();
     }
     (record, seen.worked, saved && kept && !write_failed)
 }
-/// The `run` object of a stage that names an `intent` (`specs/ap/run-object.md`).
+/// Repositories whose author runs open a `run` object and carry branch lineage even without an
+/// `intent` (`specs/ap/run-object.md` R1, R7).
+const LINEAGE_REPOS: [&str; 2] = [
+    "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/academy-platform",
+];
+static LINEAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+struct Lineage {
+    repository: String,
+    branch: Option<String>,
+    branch_end: Option<String>,
+    base: Option<String>,
+    tree: Option<String>,
+    policy_installed: Option<String>,
+    why: Option<&'static str>,
+    trace_id: Option<String>,
+}
+impl Lineage {
+    fn member(&self) -> Value {
+        json!({
+            "repository": self.repository,
+            "branch": self.branch,
+            "branch_end": self.branch_end,
+            "base": self.base,
+            "tree": self.tree,
+            "policy_installed": self.policy_installed,
+            "why": self.why,
+        })
+    }
+}
+/// Whether a branch name satisfies Git's ref-format rules in one line of printable non-space ASCII
+/// (`specs/ap/run-object.md` R7).
+fn valid_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch == "@"
+        || branch == "HEAD"
+        || branch.starts_with(['/', '-'])
+        || branch.ends_with('/')
+    {
+        return false;
+    }
+    if !branch.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+        return false;
+    }
+    if branch.contains("..") || branch.contains("@{") || branch.contains("//") {
+        return false;
+    }
+    if branch
+        .bytes()
+        .any(|b| matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
+    {
+        return false;
+    }
+    branch
+        .split('/')
+        .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with('.') && !c.ends_with(".lock"))
+}
+/// Reads branch lineage before the first launch for `implementer` and `fixer` runs in one of the
+/// two platform repositories (`specs/ap/run-object.md` R1, R7).
+fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
+    if !pc::author(&q.role) {
+        return None;
+    }
+    let clean = base_env(s, &[]);
+    let inside = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "--is-inside-work-tree"],
+        true,
+    )
+    .ok()?;
+    if !inside.success || std::str::from_utf8(&inside.stdout).ok()?.trim() != "true" {
+        return None;
+    }
+    let remote = git_lineage(s, &clean, &q.cwd, &["remote", "get-url", "origin"], true).ok()?;
+    if !remote.success {
+        return None;
+    }
+    let url = String::from_utf8(remote.stdout).ok()?;
+    let url = url.strip_suffix('\n').unwrap_or(&url);
+    let repository = crate::check::github(url)?;
+    if !LINEAGE_REPOS.contains(&repository.as_str()) {
+        return None;
+    }
+    let base = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| String::from_utf8(r.stdout).ok())
+    .map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned())
+    .filter(|o| {
+        matches!(o.len(), 40 | 64)
+            && o.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    let sym = git_lineage(
+        s,
+        &clean,
+        &q.cwd,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        true,
+    );
+    let (branch, why, trace_id) = match sym {
+        Ok(r) if r.success => match String::from_utf8(r.stdout) {
+            Ok(raw) => {
+                let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+                match raw.strip_prefix("refs/heads/") {
+                    Some(b) => {
+                        let branch = Some(b.to_owned());
+                        if !valid_branch_name(b) {
+                            (branch, Some("name_form"), None)
+                        } else {
+                            let candidate = format!("branch:{repository}#{b}");
+                            if candidate.len() > 128 {
+                                (branch, Some("too_long"), None)
+                            } else {
+                                (branch, None, Some(candidate))
+                            }
+                        }
+                    }
+                    None => (None, Some("name_form"), None),
+                }
+            }
+            Err(_) => (None, Some("name_form"), None),
+        },
+        Ok(r) if r.exit == Some(1) => (None, Some("detached"), None),
+        Ok(_) => (None, Some("unread"), None),
+        Err(_) => (None, Some("unread"), None),
+    };
+    let policy_installed = s
+        .read(POLICY_DEFAULT)
+        .ok()
+        .filter(|b| b.len() as u64 <= LIMIT)
+        .map(|b| digest(&b));
+    Some(Lineage {
+        repository,
+        branch,
+        branch_end: None,
+        base,
+        tree: None,
+        policy_installed,
+        why,
+        trace_id,
+    })
+}
+/// Resolves an author lineage run's intent from `cwd` using the same rule as `ap measure sessions`
+/// (`specs/ap/measure.md` R5), bounded to 5 s total; returns `None` on any failure and never
+/// refuses the run.
+fn resolve_lineage_intent(s: &mut impl System, store: Option<&str>, cwd: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(LINEAGE_INTENT_MS);
+    let mut q = json!({
+        "object_type": "intent",
+        "select": ["directory"],
+        "limit": store::BULK_PAGE,
+    });
+    let mut found = vec![];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        if remaining == 0 {
+            return None;
+        }
+        let v = store::call_in(s, store, &["search"], &q, (0, remaining)).ok()?;
+        let r = &v["result"];
+        for o in r["objects"].as_array()? {
+            let key = o["id"]["native_key"].as_str()?;
+            let fields = o["head"]["fields"].as_object()?;
+            found.push((key.to_owned(), store::values(fields)));
+        }
+        match &r["continuation"] {
+            Value::Null => return crate::measure::intent_of(&found, cwd, ""),
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
+/// Reads the branch at the end of the run and returns it only when it differs from the start
+/// branch (`specs/ap/run-object.md` R8).
+fn lineage_branch_end(
+    s: &mut impl System,
+    cwd: &str,
+    start_branch: Option<&str>,
+) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let sym = git_lineage(s, &clean, cwd, &["symbolic-ref", "--quiet", "HEAD"], true).ok()?;
+    let end_branch = if sym.success {
+        let raw = String::from_utf8(sym.stdout).ok()?;
+        let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+        raw.strip_prefix("refs/heads/").map(str::to_owned)
+    } else if sym.exit == Some(1) {
+        None
+    } else {
+        return None;
+    };
+    if end_branch.as_deref() == start_branch {
+        None
+    } else {
+        end_branch
+    }
+}
+struct LineageTempDir(PathBuf);
+impl Drop for LineageTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE` and a
+/// temporary `GIT_OBJECT_DIRECTORY` with the real object store (and any alternate from
+/// `limits.over`) as alternates; never touches the repository's real index or object store
+/// (`specs/ap/run-object.md` R7, R8, `specs/ap/run.md` R25).
+fn lineage_tree(
+    s: &mut impl System,
+    cwd: &str,
+    base_known: bool,
+    over: &[(String, String)],
+) -> Option<String> {
+    let clean = base_env(s, &[]);
+    let top_reply = git_lineage(s, &clean, cwd, &["rev-parse", "--show-toplevel"], true).ok()?;
+    if !top_reply.success {
+        return None;
+    }
+    let top = String::from_utf8(top_reply.stdout)
+        .ok()
+        .map(|t| t.strip_suffix('\n').unwrap_or(&t).to_owned())
+        .filter(|t| !t.is_empty())?;
+    let obj_reply = git_lineage(
+        s,
+        &clean,
+        &top,
+        &["rev-parse", "--git-path", "objects"],
+        true,
+    )
+    .ok()?;
+    if !obj_reply.success {
+        return None;
+    }
+    let real_obj_path = objects_dir_from_reply(&top, &obj_reply)?;
+    let real_objects = real_obj_path.to_str()?;
+    let over_objects = if over.is_empty() {
+        None
+    } else {
+        match_over_objects(over, &real_obj_path)
+    };
+    let dir = {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "ap-run-lineage-{}-{nanos}-{}",
+            std::process::id(),
+            LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
+        let guard = LineageTempDir(p);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(guard.0.join("objects"))
+            .ok()?;
+        guard
+    };
+    let idx = dir.0.join("index");
+    let idx_str = idx.to_str()?;
+    let tmp_objects = dir.0.join("objects");
+    let tmp_objects_str = tmp_objects.to_str()?;
+    let alt = match over_objects.as_deref() {
+        Some(u) if u != real_objects => format!("{u}:{real_objects}"),
+        _ => real_objects.to_owned(),
+    };
+    let mut idx_env = with_alternate_objects(&clean, Some(&alt));
+    idx_env.push((
+        "GIT_OBJECT_DIRECTORY".to_owned(),
+        tmp_objects_str.to_owned(),
+    ));
+    idx_env.push(("GIT_INDEX_FILE".to_owned(), idx_str.to_owned()));
+    let head = git_lineage(
+        s,
+        &idx_env,
+        &top,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        true,
+    )
+    .ok()?;
+    let read_args = if head.success {
+        &["read-tree", "HEAD"][..]
+    } else if !base_known && head.exit == Some(1) {
+        &["read-tree", "--empty"][..]
+    } else {
+        return None;
+    };
+    if !git_lineage(s, &idx_env, &top, read_args, false)
+        .ok()?
+        .success
+    {
+        return None;
+    }
+    if !git_lineage(s, &idx_env, &top, &["add", "-A"], false)
+        .ok()?
+        .success
+    {
+        return None;
+    }
+    let written = git_lineage(s, &idx_env, &top, &["write-tree"], false).ok()?;
+    if !written.success {
+        return None;
+    }
+    let oid = String::from_utf8(written.stdout).ok()?;
+    let oid = oid.strip_suffix('\n').unwrap_or(&oid);
+    (matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| oid.to_owned())
+}
+/// The `run` object of a stage that names an `intent`, or of an author stage on one of the two
+/// platform repositories (`specs/ap/run-object.md`).
 #[derive(Default)]
 struct Object {
     intent: Option<String>,
+    lineage: Option<Lineage>,
     key: Option<String>,
     start: Option<String>,
     close: Option<String>,
@@ -4709,15 +6643,24 @@ struct Object {
     session: Option<String>,
 }
 impl Object {
+    fn active(&self) -> bool {
+        self.intent.is_some() || self.lineage.is_some()
+    }
     fn member(&self) -> Value {
-        match self.intent {
-            None => Value::Null,
-            Some(_) => json!({"key": self.key, "start": self.start, "close": self.close}),
+        if !self.active() {
+            Value::Null
+        } else {
+            json!({"key": self.key, "start": self.start, "close": self.close})
         }
     }
+    fn lineage_member(&self) -> Value {
+        self.lineage.as_ref().map_or(Value::Null, Lineage::member)
+    }
     fn reference(&self) -> Value {
-        let key = self.intent.as_deref().unwrap_or_default();
-        json!({"intent": crate::host::id("intent", key)})
+        match self.intent.as_deref() {
+            Some(key) => json!({"intent": crate::host::id("intent", key)}),
+            None => json!({}),
+        }
     }
     /// The start: after admission and the claim, before the first launch. `account` is the first
     /// launch's; the paths and the session are as the stage will hold them.
@@ -4744,6 +6687,9 @@ impl Object {
         p["session"] = json!(self.session);
         p["record"] = json!(fits(record_path(&q.out)));
         p["stream"] = json!(fits(format!("{}.stream.jsonl", q.out)));
+        if let Some(tid) = self.lineage.as_ref().and_then(|l| l.trace_id.as_deref()) {
+            p["trace_id"] = json!(tid);
+        }
         p.as_object_mut()
             .into_iter()
             .for_each(|o| o.retain(|_, v| !v.is_null()));
@@ -4777,7 +6723,7 @@ impl Object {
     }
     /// After the stage ended: the repeat of a start that gave no answer, then the close.
     fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value) {
-        if self.intent.is_none() {
+        if !self.active() {
             return;
         }
         if self.unanswered {
@@ -4925,7 +6871,7 @@ fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
 /// directory (removed by the call whose `mkdir` made it, after its last launch, R8), the door and the
 /// stage's network with its proxy; `ready` is false when one could not be made.
 struct Here<'a> {
-    ready: bool,
+    ready: Option<NotLaunched>,
     proxy: Option<egress::Proxy>,
     door: Option<crate::door::Door>,
     removal: Option<Removal<'a>>,
@@ -4936,24 +6882,28 @@ type Removal<'a> = std::mem::DropGuard<&'a str, fn(&str)>;
 /// stage's network and its proxy (a failure of any is a call that launches nothing).
 fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> Here<'a> {
     let scratch = q.limits.scratch.as_str();
-    let (made, ready) = make_scratch(scratch, hooks.is_some());
+    let (made, ok) = make_scratch(scratch, hooks.is_some());
     // Only the call whose `mkdir` made it removes it, after its last launch (R8): the guard is
     // dropped where the removal runs, and on a panic that unwinds out of the call.
     let removal = made.then(|| std::mem::DropGuard::new(scratch, remove_scratch as fn(&str)));
     // The door: opened after the scratch directory and before the first launch; one that cannot be
     // opened is a scratch directory that cannot be made (R13, `specs/ap/door.md` R1).
     let mut door = None;
-    let mut ready = ready;
-    if ready {
+    let mut ready = (!ok).then_some(NotLaunched::Scratch);
+    if ready.is_none() {
         door = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch)).ok();
-        ready = door.is_some();
+        if door.is_none() {
+            ready = Some(NotLaunched::Door);
+        }
     }
     // The stage's network and its proxy: after the door and before the first launch; one that
     // cannot be made is a scratch directory that cannot be made (`specs/ap/run-limits.md` R17).
     let mut proxy = None;
-    if ready {
+    if ready.is_none() {
         proxy = egress::open(s, record_path(&q.out), q.runtime, &q.role).ok();
-        ready = proxy.is_some();
+        if proxy.is_none() {
+            ready = Some(NotLaunched::Egress);
+        }
     }
     Here {
         ready,
@@ -5006,6 +6956,7 @@ fn out_of_deadline(out: &str, last: &mut Value) -> bool {
     last["state"] = json!("timeout");
     last["unmet"] = json!("deadline");
     last["expect_met"] = json!(false);
+    last["cause"] = CauseCode::Deadline.to_value();
     persist(out, last)
 }
 /// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
@@ -5222,6 +7173,31 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
         // wait in FIFO order up to `place_wait_seconds`.
+        let before_fe_snaps: Vec<TreeSnap> = if !q.host && !q.front_end_trees.is_empty() {
+            let clean_env = base_env(s, &[]);
+            let mut snaps = Vec::with_capacity(q.front_end_trees.len());
+            for (top, list) in &q.front_end_trees {
+                match front_end_objects_source(s, &clean_env, top, &q.limits.over).and_then(
+                    |over_objects| {
+                        let tree_env = with_alternate_objects(&clean_env, over_objects.as_deref());
+                        let mut snap = snapshot_tree(s, &tree_env, top, list)?;
+                        snap.over_objects = over_objects;
+                        Ok(snap)
+                    },
+                ) {
+                    Ok(snap) => snaps.push(snap),
+                    Err(f) => {
+                        let _ = std::fs::remove_file(record_path(&q.out));
+                        let _ = std::fs::remove_file(format!("{}.stream.jsonl", q.out));
+                        let _ = std::fs::remove_file(&errors);
+                        return Err(f);
+                    }
+                }
+            }
+            snaps
+        } else {
+            Vec::new()
+        };
         let author_pc_only = q.host && pc::author(&q.role);
         let (
             mut placed,
@@ -5284,7 +7260,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 owed_detail = collected.detail;
             }
         }
-        if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
+        object.lineage = lineage_start(s, &q);
+        if object.active() && !(author_pc_only && placed.is_none()) {
+            if object.intent.is_none() && object.lineage.is_some() {
+                object.intent = resolve_lineage_intent(s, q.store.as_deref(), &q.cwd);
+            }
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -5312,7 +7292,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 lead: None,
                 resume: None,
                 ask: false,
-                ready: true,
+                ready: None,
                 proxy: None,
                 hooks: None,
                 tally: &tally,
@@ -5347,7 +7327,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     lead: Some(lead),
                     resume: Some(session),
                     ask: true,
-                    ready: true,
+                    ready: None,
                     proxy: None,
                     hooks: None,
                     tally: &tally,
@@ -5372,9 +7352,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let owed_refused = author && last["unmet"] == "pc_patch_owed";
             // A launch ended at its token ceiling is not made again here (R86).
             let at_ceiling = last["unmet"] == "token_ceiling" || !last["token_ceiling"].is_null();
+            let front_end_refused = author && last["patch_reason"] == "front_end_not_yours";
             lost = clean
                 && !at_ceiling
                 && !owed_refused
+                && !front_end_refused
                 && (last["state"] != "ok" || !last["patch_reason"].is_null());
             // An author's launch that never started on the PC has no patch (R84).
             if lost && author && last["patch_reason"].is_null() {
@@ -5409,7 +7391,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
                 "permission_denials": [], "results": 0, "expect_met": null,
                 "unmet": reason, "resumes": null, "limit": null,
+                "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
+                "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
@@ -5581,6 +7565,60 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         if out_of_time && clean {
             clean &= out_of_deadline(&q.out, &mut last);
         }
+        // Front-end ownership check once at the end of execute, never per attempt (R92).
+        if !before_fe_snaps.is_empty() {
+            let clean_env = base_env(s, &[]);
+            let mut changed = std::collections::BTreeSet::new();
+            let mut unread = Vec::new();
+            for snap in &before_fe_snaps {
+                match diff_tree_snap(s, &clean_env, snap) {
+                    Ok(paths) => changed.extend(paths),
+                    Err(f) => unread.push(format!(
+                        "{}: {}",
+                        snap.top,
+                        f.detail.as_str().unwrap_or("unreadable")
+                    )),
+                }
+            }
+            let mut dirty = false;
+            if !changed.is_empty() {
+                let shown: Vec<String> = changed.into_iter().take(20).collect();
+                let message = crate::policy::front_end_refusal_line(&q.front_end_writers);
+                last["front_end_not_yours"] = json!({
+                    "model": q.model,
+                    "paths": shown,
+                    "message": message,
+                });
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_not_yours");
+                    last["cause"] = CauseCode::FrontEndNotYours.to_value();
+                }
+                eprintln!(
+                    "ap run: front_end_not_yours ({}): {} {message}",
+                    q.model,
+                    shown.join(", "),
+                );
+                dirty = true;
+            }
+            if !unread.is_empty() {
+                let detail = unread.join("; ");
+                last["front_end_unread"] = json!({
+                    "model": q.model,
+                    "detail": detail,
+                });
+                if last["state"] == "ok" && last["unmet"].is_null() {
+                    last["state"] = json!("failed");
+                    last["unmet"] = json!("front_end_unread");
+                    last["cause"] = CauseCode::FrontEndUnread.to_value();
+                }
+                eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
+                dirty = true;
+            }
+            if dirty {
+                clean &= persist(&q.out, &last);
+            }
+        }
         // The proxy is closed after the last launch, before the scratch directory goes (R20); the
         // door too (R13).
         if let Some(Here {
@@ -5603,10 +7641,23 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let _ = persist(&q.out, &last);
         clean = false;
     }
+    let mut touched = false;
+    if let Some(lin) = object.lineage.as_mut() {
+        let pc_patch_applied = last["patch"].is_object() && last["patch"]["applied"] != false;
+        if !q.host || pc_patch_applied {
+            lin.tree = lineage_tree(s, &q.cwd, lin.base.is_some(), &q.limits.over);
+            lin.branch_end = lineage_branch_end(s, &q.cwd, lin.branch.as_deref());
+        }
+        last["lineage"] = lin.member();
+        touched = true;
+    }
     if object.start.is_some() {
         // Whatever the store answers, the stage's state, exit code and answer stand: only the record's member changes.
         object.finish(s, &q, &last);
         last["run_object"] = object.member();
+        touched = true;
+    }
+    if touched {
         let _ = persist(&q.out, &last);
     }
     if std::fs::metadata(&errors).is_ok_and(|m| m.len() == 0) {
@@ -5642,7 +7693,7 @@ impl From<Failure> for Refused {
 const CLOSING: [&str; 2] = ["close", "store"];
 /// The youngest record of a stage that an orphan's close takes, and the pause between its two
 /// readings: a stage's record is younger, or changes, while its stage lives (R14).
-const SETTLED: Duration = Duration::from_secs(60);
+pub(crate) const SETTLED: Duration = Duration::from_secs(60);
 const SECOND_READING: Duration = Duration::from_secs(10);
 /// `ap run` with the member `close`: a `run` object left `running` by a stage whose process is gone
 /// closed with its record's state (R14). A store call that fails ends the call with exit 3.
@@ -5703,6 +7754,19 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     if settled(s, record, scope)? != first {
         return Err(still("the record changed").into());
     }
+    let role = run["role"].as_str().unwrap_or_default();
+    close_run_object(s, store.as_deref(), key, role, record, &rec).map_err(failed)?;
+    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+}
+/// Close a `run` object by `close_run` with R14's state, session, duration and request id.
+pub(crate) fn close_run_object(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    role: &str,
+    record: &str,
+    rec: &Value,
+) -> Result<store::Applied, Failure> {
     let state = match rec["state"].as_str() {
         Some("running") => "killed",
         other => other.unwrap_or("failed"),
@@ -5714,15 +7778,164 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     {
         p["session"] = json!(t);
     }
-    if let Some(d) = duration_seconds(&rec, Some(s.wall())) {
+    if let Some(d) = duration_seconds(rec, Some(s.wall())) {
         p["duration_seconds"] = json!(d);
     }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
-    // The stage's own request id: the close its `ap run` would have applied (`specs/ap/run-object.md` R14).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
-    let role = run["role"].as_str().unwrap_or_default();
-    store::close_run(s, store.as_deref(), (&rid, role, &p)).map_err(failed)?;
-    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+    store::close_run(s, store, (&rid, role, &p))
+}
+/// A regular file's modification time, size and inode.
+pub(crate) type FileStamp = (SystemTime, u64, u64);
+pub(crate) fn file_stamp(m: &std::fs::Metadata) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+/// Error from closing a dead `"running"` record file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseErr {
+    Skipped,
+    Io,
+}
+/// Age at which a driverless or unreadable record is treated as abandoned (25 h, R25).
+pub(crate) const OLD_AGE: Duration = Duration::from_secs(90_000);
+/// Parse `(state, start_ticks)` (fields 3 and 22) of a Linux `/proc/<pid>/stat` line.
+pub(crate) fn parse_proc_stat(text: &str) -> Option<(char, u64)> {
+    let mut it = text.rsplit_once(')')?.1.split_ascii_whitespace();
+    let state = it.next()?;
+    let st = (state.len() == 1).then(|| state.as_bytes()[0] as char)?;
+    let ticks = it.nth(18)?.parse().ok()?;
+    Some((st, ticks))
+}
+/// The driver identity written when `ap run` creates a record (`specs/ap/run.md` R25).
+pub(crate) fn current_driver(s: &impl System) -> Value {
+    let pid = std::process::id();
+    let start_ticks = s.proc_stat(u64::from(pid)).ok().flatten().map(|(_, t)| t);
+    json!({
+        "pid": pid,
+        "start_ticks": start_ticks,
+        "boot_id": s.boot_id(),
+        "machine_id": s.machine_id(),
+        "pid_ns": s.pid_ns(),
+    })
+}
+/// Whether `rec`'s driver is gone (`specs/ap/run.md` R25).
+pub(crate) fn gone(s: &impl System, rec: &Value, age: Duration) -> bool {
+    let Some(driver) = rec.get("driver").filter(|v| !v.is_null()) else {
+        return age >= OLD_AGE && rec["unit"].as_str().is_some_and(scope_name);
+    };
+    if !driver.is_object() {
+        return false;
+    }
+    let (Some(dm), Some(dpns)) = (
+        driver["machine_id"].as_str().filter(|v| !v.is_empty()),
+        driver["pid_ns"].as_str().filter(|v| !v.is_empty()),
+    ) else {
+        return false;
+    };
+    let (Some(cm), Some(cpns)) = (s.machine_id(), s.pid_ns()) else {
+        return false;
+    };
+    if dm != cm || dpns != cpns {
+        return false;
+    }
+    let (Some(pid), Some(ticks), Some(dboot), Some(cboot)) = (
+        driver["pid"].as_u64(),
+        driver["start_ticks"].as_u64(),
+        driver["boot_id"].as_str().filter(|v| !v.is_empty()),
+        s.boot_id(),
+    ) else {
+        return false;
+    };
+    if dboot != cboot {
+        return true;
+    }
+    match s.proc_stat(pid) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(Some((st, ct))) if ct != ticks || matches!(st, 'Z' | 'X') => true,
+        _ => false,
+    }
+}
+/// One reading of a dead `"running"` record (`specs/ap/run.md` R25). Never signals or stops.
+pub(crate) fn dead(s: &mut impl System, path: &str) -> Option<(FileStamp, Value)> {
+    let m1 = std::fs::symlink_metadata(path).ok()?;
+    let s1 = m1.file_type().is_file().then(|| file_stamp(&m1))??;
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+    let m2 = std::fs::symlink_metadata(path).ok()?;
+    if !m2.file_type().is_file() || file_stamp(&m2) != Some(s1) {
+        return None;
+    }
+    let rec: Value = serde_json::from_slice(&bytes).ok()?;
+    if !rec.is_object() || rec["state"].as_str() != Some("running") {
+        return None;
+    }
+    let age = s.wall().duration_since(s1.0).ok()?;
+    if age < SETTLED || !gone(s, &rec, age) {
+        return None;
+    }
+    match rec.get("unit") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(u)) if !u.is_empty() => {
+            if !ended(s, u) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some((s1, rec))
+}
+/// Close a dead `"running"` record atomically, keeping owner and mode, checking `expected`
+/// directly before rename (`specs/ap/run.md` R25).
+pub(crate) fn close_dead_record(
+    path: &str,
+    expected: FileStamp,
+    mut rec: Value,
+) -> Result<Value, CloseErr> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let orig = std::fs::symlink_metadata(path).map_err(|_| CloseErr::Skipped)?;
+    if !orig.file_type().is_file() || file_stamp(&orig) != Some(expected) {
+        return Err(CloseErr::Skipped);
+    }
+    let (uid, gid, mode) = (orig.uid(), orig.gid(), orig.mode() & 0o7777);
+    let out = path.strip_suffix(".run.json").unwrap_or(path);
+    let end_time = [format!("{out}.stream.jsonl"), format!("{out}.err")]
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max()
+        .unwrap_or(expected.0);
+    let end_stamp = stamp(end_time);
+    let cause = CauseCode::DriverGone.to_value();
+    rec["state"] = json!("killed");
+    rec["end"] = json!(end_stamp);
+    rec["cause"] = cause.clone();
+    if let Some(last) = rec["attempts"].as_array_mut().and_then(|a| a.last_mut())
+        && last["state"].as_str() == Some("running")
+    {
+        last["state"] = json!("killed");
+        last["end"] = json!(end_stamp);
+        last["cause"] = cause;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&rec).map_err(|_| CloseErr::Io)?;
+    bytes.push(b'\n');
+    let check = |f: &File| -> Result<(), CloseErr> {
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|_| CloseErr::Io)?;
+        if let Ok(tm) = f.metadata()
+            && (tm.uid() != uid || tm.gid() != gid)
+        {
+            std::os::unix::fs::fchown(f, Some(uid), Some(gid)).map_err(|_| CloseErr::Io)?;
+        }
+        f.sync_all().map_err(|_| CloseErr::Io)?;
+        let ok = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .and_then(|m| file_stamp(&m))
+            == Some(expected);
+        ok.then_some(()).ok_or(CloseErr::Skipped)
+    };
+    write_with(path, &bytes, Some(mode), Some(&check))?;
+    Ok(rec)
 }
 /// One reading of an orphan: the record's modification time and size, when the scope reads ended.
 fn settled(s: &mut impl System, record: &str, scope: &str) -> Result<(SystemTime, u64), Failure> {
@@ -5790,7 +8003,8 @@ mod tests {
     use super::{
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
         agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
-        duration_seconds, glob, limit_text, lossy, parse_rfc3339, stamp, usage_seconds,
+        duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
+        usage_seconds, valid_branch_name,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -6758,11 +8972,16 @@ mod tests {
                         given: serde_json::Map::new(),
                     },
                     host: true,
+                    host_vps: false,
                     instruction_files: vec![],
                     pc: None,
                     pc_env: vec![],
                     place_wait_seconds: 0,
                     initial_head: None,
+                    front_end_note: None,
+                    front_end_writers: Vec::new(),
+                    front_end_list: None,
+                    front_end_trees: Vec::new(),
                 };
                 let tally = Tally::default();
                 let launch = Launch {
@@ -6770,7 +8989,7 @@ mod tests {
                     lead: None,
                     resume: None,
                     ask: false,
-                    ready: true,
+                    ready: None,
                     proxy: None,
                     hooks: None,
                     tally: &tally,
@@ -6895,5 +9114,1405 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_error_first_line_prefers_fatal_or_error() {
+        let reply = |bytes: &[u8]| crate::host::Reply {
+            success: false,
+            exit: Some(128),
+            bytes: bytes.to_vec(),
+            stdout: Vec::new(),
+        };
+        assert_eq!(
+            git_error_first_line(&reply(
+                b"warning: unable to access '/root/.config/git/attributes': Permission denied\n\
+                  fatal: bad object HEAD\n"
+            )),
+            Some("fatal: bad object HEAD".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: something\nerror: bad ref\n")),
+            Some("error: bad ref".to_owned())
+        );
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: only a warning\n")),
+            Some("warning: only a warning".to_owned())
+        );
+        assert_eq!(git_error_first_line(&reply(b"")), None);
+        assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
+    }
+
+    // spec: specs/ap/run.md#R63
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_held_patch_detail_keeps_filename_whole() {
+        use super::{APPLY_SYNC_HOOK, pc, settle_applied_patch};
+        use std::path::Path;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "ap-held-detail-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        let long_dir = base
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("c".repeat(120));
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let top = base.join("cwd");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join("f.txt"), b"hi\n").unwrap();
+        let out = long_dir.join("out\tfile.md");
+        let out_str = out.to_string_lossy().into_owned();
+        let nonce = "12345678-1234-1234-1234-123456789abc";
+        let masked_filename = format!("out?file.md.{nonce}.patch");
+        let aside = base.join("pc-patches").join(format!("{nonce}.patch"));
+        let entries = [pc::PatchPath {
+            path: "f.txt".to_owned(),
+            kind: pc::PatchKind::Modified,
+        }];
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
+                if kind == "apply_sync_dir" {
+                    Err(std::io::Error::other("injected dir sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        let _g = HookGuard;
+        let (disp, detail) = settle_applied_patch(
+            &out_str,
+            nonce,
+            &aside,
+            b"diff --git a/f.txt b/f.txt\n",
+            (&top, &entries),
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(disp.drop_pc && disp.settle);
+        let detail = detail.expect("patch_detail must be set when held");
+        assert!(
+            detail.len() <= 300,
+            "detail too long ({}): {detail:?}",
+            detail.len()
+        );
+        assert!(
+            !detail.chars().any(char::is_control),
+            "control chars must be masked: {detail:?}"
+        );
+        assert!(
+            detail.ends_with(&masked_filename),
+            "held file name {masked_filename:?} must be whole at end of {detail:?}"
+        );
+        assert!(
+            detail.contains('?'),
+            "tab in path must be masked as '?': {detail:?}"
+        );
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_record_saved_before_drop_and_no_drop_when_unsavable() {
+        use super::{
+            Launch, Limits, Object, Renewed, Request, Runtime, Tally, attempt, pc, record_path,
+        };
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct FakeSys {
+            egress_log: PathBuf,
+            owed_dir: PathBuf,
+            home: PathBuf,
+            record_file: PathBuf,
+            block_record_at_fetch: bool,
+            patch: Vec<u8>,
+            events: Rc<RefCell<Vec<String>>>,
+            nonce: Rc<RefCell<Option<String>>>,
+            record_at_drop: Rc<RefCell<Option<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" {
+                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
+                        let rec = std::fs::read_to_string(&self.record_file).ok();
+                        *self.record_at_drop.borrow_mut() = rec;
+                        self.events.borrow_mut().push("drop".to_owned());
+                        return Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
+                        let found = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                        *self.nonce.borrow_mut() = found;
+                    }
+                    self.events.borrow_mut().push("fetch".to_owned());
+                    if self.block_record_at_fetch {
+                        let _ = std::fs::remove_file(&self.record_file);
+                        let _ = std::fs::create_dir_all(&self.record_file);
+                    }
+                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
+                    out.extend_from_slice(&self.patch);
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: out,
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                cwd: &str,
+                files: [std::fs::File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                let [stdin, stdout, stderr] = files;
+                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .current_dir(cwd)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env.push(("USER".to_owned(), "u".to_owned()));
+                env.push(("LOGNAME".to_owned(), "u".to_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+
+        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            out.stdout
+        };
+        let make_repo = |dir: &Path| {
+            let top = dir.join("cwd");
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
+            git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            git_in(&top, &["config", "user.email", "t@example.invalid"]);
+            git_in(&top, &["config", "user.name", "Test"]);
+            git_in(&top, &["add", "."]);
+            git_in(&top, &["commit", "-q", "-m", "init"]);
+            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            (top, head)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ap-save-before-drop-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
+        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
+        git_in(&patch_top, &["add", "-A"]);
+        let patch = git_in(
+            &patch_top,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+            ],
+        );
+
+        let run_case = |name: &str, block_record: bool| {
+            let dir = base.join(name);
+            let (top, head) = make_repo(&dir);
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let prompt = dir.join("prompt.md");
+            std::fs::write(&prompt, b"do it\n").unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let rec_file = PathBuf::from(record_path(&out_str));
+            let owed_dir = dir.join("pc-patches");
+            let stages = Stages {
+                ssh: "u@pc".to_owned(),
+                work: "/pc/work".to_owned(),
+            };
+            let placed = pc::Placed::test_placed(stages, "0123456789abcdef".to_owned(), Some(head));
+            let q = Request {
+                role: "implementer".to_owned(),
+                accounts: vec![],
+                model: "sonnet".to_owned(),
+                effort: "low".to_owned(),
+                cwd: top.to_string_lossy().into_owned(),
+                prompt: prompt.to_string_lossy().into_owned(),
+                prompt_sha256: "0".repeat(64),
+                out: out_str.clone(),
+                timeout: 30,
+                expect_line: None,
+                must_read: false,
+                resume: None,
+                moved: None,
+                base_env: vec![],
+                runtime: Runtime::Claude,
+                spent: None,
+                token_ceiling: None,
+                token_before: 0,
+                argument: String::new(),
+                home: None,
+                policy: None,
+                key_accounts: vec![],
+                batch_key_file: None,
+                intent: None,
+                store: None,
+                limits: Limits {
+                    scratch: scratch.to_string_lossy().into_owned(),
+                    home: dir.to_string_lossy().into_owned(),
+                    write: vec![],
+                    over: vec![],
+                    read_only: vec![],
+                    show: false,
+                    given: serde_json::Map::new(),
+                },
+                host: true,
+                host_vps: false,
+                instruction_files: vec![],
+                pc: None,
+                pc_env: vec![],
+                place_wait_seconds: 0,
+                initial_head: None,
+                front_end_note: None,
+                front_end_writers: Vec::new(),
+                front_end_list: None,
+                front_end_trees: Vec::new(),
+            };
+            let tally = Tally::default();
+            let launch = Launch {
+                earlier: &[],
+                lead: None,
+                resume: None,
+                ask: false,
+                ready: None,
+                proxy: None,
+                hooks: None,
+                tally: &tally,
+                bound: Duration::from_secs(30),
+                pc: Some(&placed),
+                reason: None,
+                agy_resume: None,
+                reading: None,
+                host_bound: None,
+                host_wait_seconds: 0,
+                pc_windows_available_mb: None,
+                pc_windows_unknown: None,
+            };
+            let open_rw = |p: &Path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(p)
+                    .unwrap()
+            };
+            let files = (
+                open_rw(&dir.join("x.md.stream.jsonl")),
+                open_rw(&dir.join("x.md.err")),
+            );
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let nonce = Rc::new(RefCell::new(None));
+            let record_at_drop = Rc::new(RefCell::new(None));
+            let mut sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                owed_dir: owed_dir.clone(),
+                home: dir.clone(),
+                record_file: rec_file,
+                block_record_at_fetch: block_record,
+                patch: patch.clone(),
+                events: Rc::clone(&events),
+                nonce: Rc::clone(&nonce),
+                record_at_drop: Rc::clone(&record_at_drop),
+            };
+            let mut renewed = Renewed::default();
+            let (_, _, ok) = attempt(
+                &mut sys,
+                &q,
+                "pc-u",
+                &files,
+                &launch,
+                &Object::default(),
+                &mut renewed,
+            );
+            let nonce = nonce.borrow().clone().expect("debt nonce captured");
+            let debt = owed_dir.join(format!("{nonce}.json"));
+            (
+                ok,
+                debt,
+                events.borrow().clone(),
+                record_at_drop.borrow().clone(),
+            )
+        };
+
+        // (a) When the record can be saved, it already holds `patch` on disk before `PATCH_DROP`.
+        let (ok_a, debt_a, ev_a, rec_at_drop_a) = run_case("a", false);
+        assert!(ok_a);
+        assert!(!debt_a.exists());
+        assert!(
+            ev_a.iter().any(|e| e == "drop"),
+            "expected drop in {ev_a:?}"
+        );
+        let raw_a = rec_at_drop_a.expect("record must already be saved when PATCH_DROP runs");
+        let v_a: Value = serde_json::from_str(&raw_a).expect("record JSON");
+        assert!(
+            !v_a["patch"].is_null(),
+            "saved record must contain patch: {v_a}"
+        );
+
+        // (b) When the record cannot be saved, no `PATCH_DROP` is sent and the debt stays.
+        let (ok_b, debt_b, ev_b, _) = run_case("b", true);
+        assert!(!ok_b);
+        assert!(
+            debt_b.exists(),
+            "debt must stay when record cannot be saved"
+        );
+        assert!(
+            !ev_b.iter().any(|e| e == "drop"),
+            "no PATCH_DROP may be sent when record cannot be saved: {ev_b:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_late_patch_unwritable_readable_record_settles_each_answer() {
+        use super::{HOLD_SYNC_HOOK, PatchDisposition, RECORD_HOOK, late_patch, pc, record_path};
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                RECORD_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+                HOLD_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            egress_log: PathBuf,
+            home: PathBuf,
+            answer_bytes: Rc<RefCell<Vec<u8>>>,
+            drops: Rc<RefCell<usize>>,
+            fetches: Rc<RefCell<usize>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-drop")) {
+                    *self.drops.borrow_mut() += 1;
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    *self.fetches.borrow_mut() += 1;
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: self.answer_bytes.borrow().clone(),
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ap-late-unwritable-{}",
+            super::new_session_id(&Host).unwrap()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let _g = HookGuard;
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
+                if (kind == "sync_file" || kind == "open_fallback")
+                    && p.to_string_lossy().contains(".run.json")
+                {
+                    Err(std::io::Error::other("injected record unwritable"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+
+        let patch_bytes = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n".to_vec();
+        let make_record = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let rec = record_path(&out_str);
+            let body = serde_json::json!({
+                "unit": "mine.scope",
+                "patch": null,
+                "state": "failed",
+                "cwd": dir.to_string_lossy(),
+                "instruction_files": [],
+                "attempts": [{}]
+            })
+            .to_string();
+            std::fs::write(&rec, &body).unwrap();
+            let sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                home: dir.clone(),
+                answer_bytes: Rc::new(RefCell::new(Vec::new())),
+                drops: Rc::new(RefCell::new(0)),
+                fetches: Rc::new(RefCell::new(0)),
+            };
+            (dir, out_str, rec, body, sys)
+        };
+
+        let cases: Vec<(&str, pc::Fetched, PatchDisposition, bool)> = vec![
+            (
+                "patch_held",
+                pc::Fetched::Patch {
+                    bytes: patch_bytes.clone(),
+                    after_restart: false,
+                },
+                PatchDisposition {
+                    drop_pc: true,
+                    settle: true,
+                },
+                false,
+            ),
+            (
+                "patch_unheld",
+                pc::Fetched::Patch {
+                    bytes: patch_bytes.clone(),
+                    after_restart: false,
+                },
+                PatchDisposition {
+                    drop_pc: false,
+                    settle: false,
+                },
+                true,
+            ),
+            (
+                "patch_empty",
+                pc::Fetched::Patch {
+                    bytes: vec![],
+                    after_restart: false,
+                },
+                PatchDisposition {
+                    drop_pc: true,
+                    settle: true,
+                },
+                false,
+            ),
+            (
+                "gone_no_stream",
+                pc::Fetched::Gone,
+                PatchDisposition {
+                    drop_pc: false,
+                    settle: true,
+                },
+                false,
+            ),
+            (
+                "kept",
+                pc::Fetched::Kept("/pc/work/kept/0123456789abcdef.n1".to_owned()),
+                PatchDisposition {
+                    drop_pc: false,
+                    settle: true,
+                },
+                false,
+            ),
+            (
+                "bad_refused",
+                pc::Fetched::Bad("pc_patch_refused"),
+                PatchDisposition {
+                    drop_pc: false,
+                    settle: true,
+                },
+                false,
+            ),
+            (
+                "bad_too_large",
+                pc::Fetched::Bad("pc_patch_too_large"),
+                PatchDisposition {
+                    drop_pc: false,
+                    settle: true,
+                },
+                false,
+            ),
+        ];
+
+        for (name, fetched, want, fail_hold) in cases {
+            let (_dir, out_str, rec, body, mut sys) = make_record(name);
+            HOLD_SYNC_HOOK.with(|h| {
+                *h.borrow_mut() = fail_hold.then(|| {
+                    Box::new(|kind: &str, _p: &Path| {
+                        if kind == "sync_dir" {
+                            Err(std::io::Error::other("injected hold sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    }) as Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>
+                });
+            });
+            let got = late_patch(&mut sys, &out_str, "mine.scope", "n1", fetched);
+            assert_eq!(got, want, "case {name}");
+            assert_eq!(
+                std::fs::read_to_string(&rec).unwrap(),
+                body,
+                "record must remain readable and unchanged in case {name}"
+            );
+        }
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+
+        // Two contacts one after the other via `collect_for`:
+        // Contact 1 delivers a patch (held & synced) while the record is readable and unwritable ->
+        // drops on PC and settles debt on Contact 1.
+        let (dir1, out1, rec1, body1, mut sys1) = make_record("two_contacts_held");
+        let owed_dir1 = dir1.join("pc-patches");
+        std::fs::create_dir_all(&owed_dir1).unwrap();
+        let stages = Stages {
+            ssh: "u@pc".to_owned(),
+            work: "/pc/work".to_owned(),
+        };
+        let key = "0123456789abcdef";
+        let debt1 = owed_dir1.join("n1.json");
+        std::fs::write(
+            &debt1,
+            serde_json::json!({
+                "out": out1,
+                "unit": "mine.scope",
+                "nonce": "n1",
+                "key": key,
+                "ssh": stages.ssh,
+                "work": stages.work
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
+            reply.extend_from_slice(&patch_bytes);
+            *sys1.answer_bytes.borrow_mut() = reply;
+        }
+        let c1 = pc::collect_for(&mut sys1, &stages, key);
+        assert!(!c1.owed, "held patch must settle debt on first contact");
+        assert!(
+            !debt1.exists(),
+            "debt file must be removed on first contact"
+        );
+        assert_eq!(*sys1.drops.borrow(), 1, "PC copy must be dropped");
+        assert_eq!(std::fs::read_to_string(&rec1).unwrap(), body1);
+        assert!(Path::new(&format!("{out1}.patch")).exists());
+
+        // Contact 1 unheld (hold sync fails) -> debt stays; Contact 2 answers Gone (after PC
+        // sweep) while the record is still readable and unwritable -> debt ends on Contact 2.
+        let (dir2, out2, rec2, body2, mut sys2) = make_record("two_contacts_unheld_then_gone");
+        let owed_dir2 = dir2.join("pc-patches");
+        std::fs::create_dir_all(&owed_dir2).unwrap();
+        let debt2 = owed_dir2.join("n2.json");
+        std::fs::write(
+            &debt2,
+            serde_json::json!({
+                "out": out2,
+                "unit": "mine.scope",
+                "nonce": "n2",
+                "key": key,
+                "ssh": stages.ssh,
+                "work": stages.work
+            })
+            .to_string(),
+        )
+        .unwrap();
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
+                if kind == "sync_dir" {
+                    Err(std::io::Error::other("injected hold sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        {
+            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
+            reply.extend_from_slice(&patch_bytes);
+            *sys2.answer_bytes.borrow_mut() = reply;
+        }
+        let c2a = pc::collect_for(&mut sys2, &stages, key);
+        assert!(c2a.owed, "unheld patch must keep debt");
+        assert!(debt2.exists(), "debt file must stay when nothing held");
+        assert_eq!(*sys2.drops.borrow(), 0, "no drop when nothing held");
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+        *sys2.answer_bytes.borrow_mut() = b"none\n".to_vec();
+        let c2b = pc::collect_for(&mut sys2, &stages, key);
+        assert!(
+            !c2b.owed,
+            "Gone on second contact must end debt (detail={:?}, debt_exists={}, drops={}, fetches={}, rec_exists={}, answer={:?})",
+            c2b.detail,
+            debt2.exists(),
+            *sys2.drops.borrow(),
+            *sys2.fetches.borrow(),
+            Path::new(&rec2).exists(),
+            String::from_utf8_lossy(&sys2.answer_bytes.borrow())
+        );
+        assert!(!debt2.exists(), "debt file must be removed on Gone");
+        assert_eq!(std::fs::read_to_string(&rec2).unwrap(), body2);
+
+        // stderr wording for held patch and PC kept path when the record could not be written.
+        assert_eq!(
+            super::late_saved_line(
+                "/tmp/x.md",
+                "pc_patch_late",
+                None,
+                Some("/tmp/x.md.patch"),
+                false,
+            ),
+            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_late; the patch is kept as /tmp/x.md.patch (the record could not be written)"
+        );
+        assert_eq!(
+            super::late_saved_line(
+                "/tmp/x.md",
+                "pc_patch_kept_on_pc",
+                Some("/pc/work/kept/k.n1"),
+                None,
+                false,
+            ),
+            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_kept_on_pc (/pc/work/kept/k.n1) (the record could not be written)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_persist_requires_dir_sync() {
+        use super::{RECORD_HOOK, persist, record_path, write_with};
+        use std::cell::RefCell;
+        use std::path::Path;
+        use std::rc::Rc;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                RECORD_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "ap-record-sync-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let out = base.join("x.md");
+        let out_str = out.to_string_lossy().into_owned();
+        let rec = record_path(&out_str);
+        let dir_syncs = Rc::new(RefCell::new(0usize));
+        let count = Rc::clone(&dir_syncs);
+        let _g = HookGuard;
+
+        // Directory sync failure in both write_with and persist fallback does not count as saved.
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind: &str, _p: &Path| {
+                if kind == "sync_dir" {
+                    *count.borrow_mut() += 1;
+                    Err(std::io::Error::other("injected dir sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        assert!(write_with(&rec, b"{}\n", Some(0o600), None).is_err());
+        assert!(!persist(&out_str, &serde_json::json!({"ok": true})));
+        assert_eq!(*dir_syncs.borrow(), 3);
+
+        // When sync succeeds, write_with and persist both sync the parent directory.
+        let ok_count = Rc::new(RefCell::new(0usize));
+        let ok_c = Rc::clone(&ok_count);
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind: &str, _p: &Path| {
+                if kind == "sync_dir" {
+                    *ok_c.borrow_mut() += 1;
+                }
+                Ok(())
+            }));
+        });
+        assert!(persist(&out_str, &serde_json::json!({"ok": true})));
+        assert_eq!(*ok_count.borrow(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_attempt_unwritable_record_settles_when_held() {
+        use super::{
+            APPLY_SYNC_HOOK, Launch, Limits, Object, RECORD_HOOK, Renewed, Request, Runtime, Tally,
+            attempt, pc, record_path,
+        };
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+                RECORD_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            egress_log: PathBuf,
+            owed_dir: PathBuf,
+            home: PathBuf,
+            patch: Vec<u8>,
+            drops: Rc<RefCell<usize>>,
+            nonce: Rc<RefCell<Option<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" {
+                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
+                        *self.drops.borrow_mut() += 1;
+                        return Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            bytes: vec![],
+                            stdout: vec![],
+                        });
+                    }
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
+                        let found = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                        *self.nonce.borrow_mut() = found;
+                    }
+                    RECORD_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
+                            if (kind == "sync_file" || kind == "open_fallback")
+                                && p.to_string_lossy().contains(".run.json")
+                            {
+                                Err(std::io::Error::other("injected record unwritable"))
+                            } else {
+                                Ok(())
+                            }
+                        }));
+                    });
+                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
+                    out.extend_from_slice(&self.patch);
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: out,
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                cwd: &str,
+                files: [std::fs::File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                let [stdin, stdout, stderr] = files;
+                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .current_dir(cwd)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env.push(("USER".to_owned(), "u".to_owned()));
+                env.push(("LOGNAME".to_owned(), "u".to_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            out.stdout
+        };
+        let make_repo = |dir: &Path| {
+            let top = dir.join("cwd");
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
+            git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            git_in(&top, &["config", "user.email", "t@example.invalid"]);
+            git_in(&top, &["config", "user.name", "Test"]);
+            git_in(&top, &["add", "."]);
+            git_in(&top, &["commit", "-q", "-m", "init"]);
+            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            (top, head)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ap-attempt-held-{}",
+            super::new_session_id(&Host).unwrap()
+        ));
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
+        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
+        git_in(&patch_top, &["add", "-A"]);
+        let patch = git_in(
+            &patch_top,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+            ],
+        );
+        let dir = base.join("held");
+        let (top, head) = make_repo(&dir);
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let prompt = dir.join("prompt.md");
+        std::fs::write(&prompt, b"do it\n").unwrap();
+        let out = dir.join("x.md");
+        let out_str = out.to_string_lossy().into_owned();
+        let rec_file = record_path(&out_str);
+        std::fs::write(&rec_file, b"{}\n").unwrap();
+        let owed_dir = dir.join("pc-patches");
+        let placed = pc::Placed::test_placed(
+            Stages {
+                ssh: "u@pc".to_owned(),
+                work: "/pc/work".to_owned(),
+            },
+            "0123456789abcdef".to_owned(),
+            Some(head),
+        );
+        let q = Request {
+            role: "implementer".to_owned(),
+            accounts: vec![],
+            model: "sonnet".to_owned(),
+            effort: "low".to_owned(),
+            cwd: top.to_string_lossy().into_owned(),
+            prompt: prompt.to_string_lossy().into_owned(),
+            prompt_sha256: "0".repeat(64),
+            out: out_str.clone(),
+            timeout: 30,
+            expect_line: None,
+            must_read: false,
+            resume: None,
+            moved: None,
+            base_env: vec![],
+            runtime: Runtime::Claude,
+            spent: None,
+            token_ceiling: None,
+            token_before: 0,
+            argument: String::new(),
+            home: None,
+            policy: None,
+            key_accounts: vec![],
+            batch_key_file: None,
+            intent: None,
+            store: None,
+            limits: Limits {
+                scratch: scratch.to_string_lossy().into_owned(),
+                home: dir.to_string_lossy().into_owned(),
+                write: vec![],
+                over: vec![],
+                read_only: vec![],
+                show: false,
+                given: serde_json::Map::new(),
+            },
+            host: true,
+            host_vps: false,
+            instruction_files: vec![],
+            pc: None,
+            pc_env: vec![],
+            place_wait_seconds: 0,
+            initial_head: None,
+            front_end_note: None,
+            front_end_writers: Vec::new(),
+            front_end_list: None,
+            front_end_trees: Vec::new(),
+        };
+        let tally = Tally::default();
+        let launch = Launch {
+            earlier: &[],
+            lead: None,
+            resume: None,
+            ask: false,
+            ready: None,
+            proxy: None,
+            hooks: None,
+            tally: &tally,
+            bound: Duration::from_secs(30),
+            pc: Some(&placed),
+            reason: None,
+            agy_resume: None,
+            reading: None,
+            host_bound: None,
+            host_wait_seconds: 0,
+            pc_windows_available_mb: None,
+            pc_windows_unknown: None,
+        };
+        let open_rw = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(p)
+                .unwrap()
+        };
+        let files = (
+            open_rw(&dir.join("x.md.stream.jsonl")),
+            open_rw(&dir.join("x.md.err")),
+        );
+        let drops = Rc::new(RefCell::new(0usize));
+        let nonce = Rc::new(RefCell::new(None));
+        let mut sys = FakeSys {
+            egress_log: dir.join("egress.log"),
+            owed_dir: owed_dir.clone(),
+            home: dir.clone(),
+            patch,
+            drops: Rc::clone(&drops),
+            nonce: Rc::clone(&nonce),
+        };
+        let _g = HookGuard;
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
+                if kind == "apply_sync_dir" {
+                    Err(std::io::Error::other("injected apply sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        let mut renewed = Renewed::default();
+        let (rec_out, _, ok) = attempt(
+            &mut sys,
+            &q,
+            "pc-u",
+            &files,
+            &launch,
+            &Object::default(),
+            &mut renewed,
+        );
+        let nonce = nonce.borrow().clone().expect("debt nonce captured");
+        let debt = owed_dir.join(format!("{nonce}.json"));
+        let held = dir.join(format!("x.md.{nonce}.patch"));
+        assert!(!ok, "unsaved record must still report !ok");
+        assert!(
+            held.exists(),
+            "held patch file must exist and be synced (held={held:?}, state={}, patch={}, patch_reason={}, patch_detail={})",
+            rec_out["state"],
+            rec_out["patch"],
+            rec_out["patch_reason"],
+            rec_out["patch_detail"]
+        );
+        assert_eq!(rec_out["state"], "ok");
+        assert_eq!(rec_out["patch"]["files"], 1);
+        assert!(rec_out["patch"]["applied"].is_null());
+        assert!(rec_out["patch_reason"].is_null());
+        assert!(
+            rec_out["patch_detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("patch held at")),
+            "patch_detail must name held file: {}",
+            rec_out["patch_detail"]
+        );
+        assert!(
+            !debt.exists(),
+            "debt must settle once bytes are held and synced"
+        );
+        assert_eq!(
+            *drops.borrow(),
+            1,
+            "PATCH_DROP must run once bytes are held and synced"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R93
+    #[test]
+    fn r93_every_not_launched_path_has_a_unique_cause_code() {
+        use super::{NotLaunched, pc};
+        let mut all = vec![
+            NotLaunched::SessionId,
+            NotLaunched::PromptIo,
+            NotLaunched::StreamFile,
+            NotLaunched::ErrFile,
+            NotLaunched::RecordWrite,
+            NotLaunched::AgyHomeCreate,
+            NotLaunched::Scratch,
+            NotLaunched::Door,
+            NotLaunched::Egress,
+            NotLaunched::ApiKeyRefused,
+            NotLaunched::ClaudeHome,
+            NotLaunched::ClaudeHomeUnsafe,
+            NotLaunched::ClaudeSignInUnfit,
+            NotLaunched::ClaudeSignInWrite,
+            NotLaunched::AgyHomePrepare,
+            NotLaunched::AgyTokenUnreadable,
+            NotLaunched::AgyTokenInvalid,
+            NotLaunched::AgyTokenWrite,
+            NotLaunched::CodexHome,
+            NotLaunched::CodexAuthMount,
+            NotLaunched::CodexConfigRead,
+            NotLaunched::CodexConfigWrite,
+            NotLaunched::CodexAuthUnreadable,
+            NotLaunched::CodexAuthInvalid,
+            NotLaunched::CodexAuthWrite,
+            NotLaunched::ClaudeHomeMissing,
+            NotLaunched::Spawn,
+        ];
+        for err in pc::StageErr::ALL {
+            all.push(NotLaunched::Stage(*err));
+        }
+        // Exhaustive match so adding a variant to NotLaunched or StageErr forces updating this test.
+        for which in &all {
+            match which {
+                NotLaunched::SessionId
+                | NotLaunched::PromptIo
+                | NotLaunched::StreamFile
+                | NotLaunched::ErrFile
+                | NotLaunched::RecordWrite
+                | NotLaunched::AgyHomeCreate
+                | NotLaunched::Scratch
+                | NotLaunched::Door
+                | NotLaunched::Egress
+                | NotLaunched::ApiKeyRefused
+                | NotLaunched::ClaudeHome
+                | NotLaunched::ClaudeHomeUnsafe
+                | NotLaunched::ClaudeSignInUnfit
+                | NotLaunched::ClaudeSignInWrite
+                | NotLaunched::AgyHomePrepare
+                | NotLaunched::AgyTokenUnreadable
+                | NotLaunched::AgyTokenInvalid
+                | NotLaunched::AgyTokenWrite
+                | NotLaunched::CodexHome
+                | NotLaunched::CodexAuthMount
+                | NotLaunched::CodexConfigRead
+                | NotLaunched::CodexConfigWrite
+                | NotLaunched::CodexAuthUnreadable
+                | NotLaunched::CodexAuthInvalid
+                | NotLaunched::CodexAuthWrite
+                | NotLaunched::ClaudeHomeMissing
+                | NotLaunched::Spawn => {}
+                NotLaunched::Stage(err) => match err {
+                    pc::StageErr::Nonce
+                    | pc::StageErr::Dir
+                    | pc::StageErr::OriginNotGithub
+                    | pc::StageErr::NotAWorktree
+                    | pc::StageErr::Worktree
+                    | pc::StageErr::PayloadStage
+                    | pc::StageErr::PayloadBundle
+                    | pc::StageErr::PayloadGit
+                    | pc::StageErr::PayloadTar
+                    | pc::StageErr::Payload
+                    | pc::StageErr::ExtraDir
+                    | pc::StageErr::ReadOnlyCopy
+                    | pc::StageErr::ExtraTar
+                    | pc::StageErr::Frame
+                    | pc::StageErr::Prompt
+                    | pc::StageErr::InputClone => {}
+                },
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for which in all {
+            let code = which.cause();
+            let word = code.word();
+            let at = code.level().word();
+            assert!(
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "bad cause word: {word}"
+            );
+            assert!(
+                matches!(
+                    at,
+                    "admission" | "place" | "stage" | "launch" | "model" | "patch"
+                ),
+                "bad level: {at}"
+            );
+            assert!(
+                seen.insert(code),
+                "duplicate CauseCode {word} for {which:?}"
+            );
+        }
+        assert_eq!(seen.len(), 27 + pc::StageErr::ALL.len());
+    }
+
+    #[test]
+    fn lineage_branch_name_rules() {
+        for ok in [
+            "main",
+            "lifecycle/run-lineage",
+            "a/b-c_d.1",
+            "release/v2.0",
+            "x",
+        ] {
+            assert!(valid_branch_name(ok), "expected valid: {ok:?}");
+        }
+        for bad in [
+            "",
+            "@",
+            "HEAD",
+            "-foo",
+            "/a",
+            "a/",
+            "a//b",
+            "a..b",
+            "a@{b}",
+            "a b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a~b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            ".hidden",
+            "a/.b",
+            "end.",
+            "a.lock",
+            "a/b.lock/c",
+            "café",
+            "a\x7fb",
+        ] {
+            assert!(!valid_branch_name(bad), "expected invalid: {bad:?}");
+        }
+    }
+    #[test]
+    fn parse_proc_stat_reads_state_and_start_ticks() {
+        let mut f = vec!["0"; 25];
+        f[0] = "Z";
+        f[19] = "987654";
+        let line = format!("1234 (ap run (test) 1) {}\n", f.join(" "));
+        assert_eq!(super::parse_proc_stat(&line), Some(('Z', 987_654)));
+        f[0] = "X";
+        let line = format!("1234 (x) {}\n", f.join(" "));
+        assert_eq!(super::parse_proc_stat(&line), Some(('X', 987_654)));
+        assert_eq!(super::parse_proc_stat("1234 (no close"), None);
+        assert_eq!(super::parse_proc_stat("1234 (x) S 1 2"), None);
+        assert_eq!(super::parse_proc_stat("1234 (x) ZZ 1 2 3"), None);
+    }
+    #[test]
+    fn close_dead_record_skips_when_file_changes_before_rename() {
+        use super::{CloseErr, RECORD_HOOK, close_dead_record, file_stamp};
+        let dir = std::env::temp_dir().join(format!("ap-dead-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec_path = dir.join("a.run.json");
+        let orig = b"{\"state\":\"running\"}\n";
+        std::fs::write(&rec_path, orig).unwrap();
+        let stamp = file_stamp(&std::fs::symlink_metadata(&rec_path).unwrap()).unwrap();
+        let target = rec_path.clone();
+        let raced = b"{\"state\":\"ok\",\"sentinel\":1}\n";
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, _| {
+                if kind == "sync_file" {
+                    std::fs::write(&target, raced)?;
+                }
+                Ok(())
+            }));
+        });
+        let res = close_dead_record(
+            rec_path.to_str().unwrap(),
+            stamp,
+            json!({"state":"running"}),
+        );
+        RECORD_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(res, Err(CloseErr::Skipped));
+        assert_eq!(std::fs::read(&rec_path).unwrap(), raced);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

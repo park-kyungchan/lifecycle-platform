@@ -47,20 +47,20 @@ const PAGE: usize = 256;
 /// The get request of the SQL core: `GetRequest` and `history`, `select`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SqlGetRequest {
+pub(crate) struct SqlGetRequest {
     #[serde(default)]
-    op: Option<String>,
-    id: Id,
+    pub(crate) op: Option<String>,
+    pub(crate) id: Id,
     #[serde(default)]
-    history: Option<u64>,
+    pub(crate) history: Option<u64>,
     #[serde(default)]
-    select: Option<Vec<String>>,
+    pub(crate) select: Option<Vec<String>>,
     /// The export projection (R44).
     #[serde(default)]
-    export: bool,
+    pub(crate) export: bool,
 }
 impl SqlGetRequest {
-    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
         let req: Self = crate::cli::parse_request(bytes)?;
         if req.op.as_deref().is_some_and(|op| op != "get") {
             return Err(Refusal::input(
@@ -71,29 +71,56 @@ impl SqlGetRequest {
         }
         Ok(req)
     }
+    /// Parse and validate `history`, `export` and `select` bounds before opening a store.
+    pub(crate) fn parse_checked(bytes: &[u8]) -> Result<(Self, u64), Failure> {
+        let req = Self::parse(bytes)?;
+        let history = match req.history {
+            None => MAX_HISTORY,
+            Some(n) if n > MAX_HISTORY => {
+                return Err(limit_too_large("/history", "integer from 0 to 100"));
+            }
+            Some(n) => n,
+        };
+        // R44: an export answers the head observation only.
+        let history = if req.export {
+            if history > 1 && req.history.is_some() {
+                return Err(Refusal::input(
+                    "history_forbidden_in_export",
+                    "/history",
+                    "an export answers the head only: history 0 or 1, or no history",
+                )
+                .into());
+            }
+            1
+        } else {
+            history
+        };
+        check_select_form(req.select.as_deref())?;
+        Ok((req, history))
+    }
 }
 
 /// The search request of the SQL core: `SearchRequest`'s members and `select`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SqlSearchRequest {
+pub(crate) struct SqlSearchRequest {
     #[serde(default)]
-    op: Option<String>,
-    object_type: String,
+    pub(crate) op: Option<String>,
+    pub(crate) object_type: String,
     #[serde(rename = "where", default)]
-    filter: Option<Filter>,
+    pub(crate) filter: Option<Filter>,
     #[serde(default)]
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
     #[serde(default)]
-    continuation: Option<String>,
+    pub(crate) continuation: Option<String>,
     #[serde(default)]
-    select: Option<Vec<String>>,
+    pub(crate) select: Option<Vec<String>>,
     /// The export projection (R44).
     #[serde(default)]
-    export: bool,
+    pub(crate) export: bool,
 }
 impl SqlSearchRequest {
-    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
         let value: Value = crate::cli::parse_request(bytes)?;
         if value
             .get("op")
@@ -107,6 +134,19 @@ impl SqlSearchRequest {
             ));
         }
         crate::cli::parse_request(bytes)
+    }
+    /// Parse and validate `limit` and `select` bounds before opening a store.
+    pub(crate) fn parse_checked(bytes: &[u8]) -> Result<(Self, usize), Failure> {
+        let req = Self::parse(bytes)?;
+        let limit = match req.limit {
+            None => DEFAULT_LIMIT,
+            Some(n) if n > MAX_LIMIT => {
+                return Err(limit_too_large("/limit", "integer from 1 to 1000"));
+            }
+            Some(n) => n,
+        } as usize;
+        check_select_form(req.select.as_deref())?;
+        Ok((req, limit))
     }
 }
 
@@ -460,40 +500,48 @@ pub(crate) fn get_req(ctx: &Context, req: &GetRequest, dir: &Path) -> Result<Ans
 
 /// `get` (R2, R8, R9): the present core's reader over the snapshot.
 pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req = SqlGetRequest::parse(request)?;
-    let history = match req.history {
-        None => MAX_HISTORY,
-        Some(n) if n > MAX_HISTORY => {
-            return Err(limit_too_large("/history", "integer from 0 to 100"));
-        }
-        Some(n) => n,
-    };
-    // R44: an export answers the head observation only.
-    let history = if req.export {
-        if history > 1 && req.history.is_some() {
-            return Err(Refusal::input(
-                "history_forbidden_in_export",
-                "/history",
-                "an export answers the head only: history 0 or 1, or no history",
-            )
-            .into());
-        }
-        1
-    } else {
-        history
-    };
-    check_select_form(req.select.as_deref())?;
+    let (req, history) = SqlGetRequest::parse_checked(request)?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.id.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
-    let immutable = immutable_list(&store, opened.as_ref());
+    get_in(
+        ctx,
+        &req,
+        history,
+        set,
+        store.immutable_domains(),
+        opened.as_ref().map(|(s, sc)| (s, *sc)),
+        &principal,
+    )
+}
+
+/// Shared `get` over an open snapshot, schema set and principal (called by
+/// both `ont get` and `ont read`).
+pub(crate) fn get_in(
+    ctx: &Context,
+    req: &SqlGetRequest,
+    history: u64,
+    set: &SchemaSet,
+    immutable_domains: &BTreeSet<String>,
+    opened: Option<(&SqlSnapshot, &Schema)>,
+    principal: &crate::principal::Principal,
+) -> Result<Answer, Failure> {
+    let mut domains: BTreeSet<String> = immutable_domains
+        .iter()
+        .filter(|d| set.schema(d).is_some())
+        .cloned()
+        .collect();
+    if let Some((snap, schema)) = opened
+        && snap.is_immutable()
+    {
+        domains.insert(schema.domain.clone());
+    }
+    let immutable: Vec<String> = domains.into_iter().collect();
     let source = SqlRead {
         set,
-        source: opened
-            .as_ref()
-            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        source: opened.map(|(s, schema)| (s as &dyn DomainRead, schema)),
         null_rule: false,
         window: usize::try_from(history.max(1)).unwrap_or(MAX_HISTORY_OBSERVATIONS),
     };
@@ -501,7 +549,7 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         op: req.op.clone(),
         id: req.id.clone(),
     };
-    let mut answer = crate::get::read_get(ctx, &get, &source, &principal)?;
+    let mut answer = crate::get::read_get(ctx, &get, &source, principal)?;
     if let Some(names) = req.select.as_deref() {
         let declared = search::declared_properties(set, &req.id.object_type, None);
         search::check_select(Some(names), &declared)?;
@@ -743,15 +791,7 @@ fn search_with_narrowing(
 /// through `all` nodes is scanned again over the candidates those leaves
 /// leave (R32), else its answer stands (R5).
 pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req = SqlSearchRequest::parse(request)?;
-    let limit = match req.limit {
-        None => DEFAULT_LIMIT,
-        Some(n) if n > MAX_LIMIT => {
-            return Err(limit_too_large("/limit", "integer from 1 to 1000"));
-        }
-        Some(n) => n,
-    } as usize;
-    check_select_form(req.select.as_deref())?;
+    let (req, limit) = SqlSearchRequest::parse_checked(request)?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
@@ -759,12 +799,42 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         .or_else(|| set.schema_of_interface(&req.object_type));
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
-    let immutable = immutable_list(&store, opened.as_ref());
+    search_in(
+        ctx,
+        req,
+        limit,
+        set,
+        store.immutable_domains(),
+        opened.as_ref().map(|(s, sc)| (s, *sc)),
+        &principal,
+    )
+}
+
+/// Shared `search` over an open snapshot, schema set and principal (called by
+/// both `ont search` and `ont read`).
+pub(crate) fn search_in(
+    ctx: &Context,
+    req: SqlSearchRequest,
+    limit: usize,
+    set: &SchemaSet,
+    immutable_domains: &BTreeSet<String>,
+    opened: Option<(&SqlSnapshot, &Schema)>,
+    principal: &crate::principal::Principal,
+) -> Result<Answer, Failure> {
+    let mut domains: BTreeSet<String> = immutable_domains
+        .iter()
+        .filter(|d| set.schema(d).is_some())
+        .cloned()
+        .collect();
+    if let Some((snap, schema)) = opened
+        && snap.is_immutable()
+    {
+        domains.insert(schema.domain.clone());
+    }
+    let immutable: Vec<String> = domains.into_iter().collect();
     let source = SqlRead {
         set,
-        source: opened
-            .as_ref()
-            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        source: opened.map(|(s, schema)| (s as &dyn DomainRead, schema)),
         null_rule: true,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -791,7 +861,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit,
         set,
         &source,
-        &principal,
+        principal,
     )?;
     if export {
         let restricted = restricted_searched(set, &search.object_type);
@@ -1060,9 +1130,11 @@ struct SqlLogRequest {
     export: bool,
 }
 
-/// `log` (R17 to R22): applied rows from the `action_log` of each domain
-/// file, refused rows from `DIR/refusals.jsonl`.
-pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+/// Parse and validate a `log` request for the SQL core (shared by `ont log`
+/// and `ont read`).
+pub(crate) fn parse_log_request(
+    request: &[u8],
+) -> Result<(crate::log::LogRequest, crate::log::LogAdditions), Failure> {
     let req: SqlLogRequest = crate::cli::parse_request(request)?;
     if req.export {
         return Err(Refusal::input(
@@ -1109,6 +1181,13 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         basis: basis.unwrap_or(false),
         head_seq: head_seq.unwrap_or(false),
     };
+    Ok((log, additions))
+}
+
+/// `log` (R17 to R22): applied rows from the `action_log` of each domain
+/// file, refused rows from `DIR/refusals.jsonl`.
+pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let (log, additions) = parse_log_request(request)?;
     crate::log::read_log_sql(ctx, &log, &additions, dir, || open_read_only(dir))
 }
 
@@ -3096,15 +3175,29 @@ mod tests {
         }
         fn scan_heads(
             &self,
-            _object_type: &str,
-            _after_key: Option<&str>,
-            _limit: usize,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
         ) -> Result<Vec<ont_sql::HeadAccess>, ont_sql::Refusal> {
             assert!(
                 !self.forbid_scans,
                 "scan_heads must not be called on $key fast-path"
             );
-            Ok(Vec::new())
+            Ok(self
+                .rows
+                .iter()
+                .filter(|(h, _)| {
+                    h.object_type == object_type
+                        && !h.retracted
+                        && after_key.is_none_or(|a| h.key.as_str() > a)
+                })
+                .take(limit)
+                .map(|(h, _)| ont_sql::HeadAccess {
+                    key: h.key.clone(),
+                    scope: h.scope.clone(),
+                    retracted: h.retracted,
+                })
+                .collect())
         }
         fn live_keys(
             &self,
@@ -3717,5 +3810,186 @@ mod tests {
             .collect();
         assert_eq!(got, ["k1", "k3"]);
         assert_eq!(result["basis"]["qualified"], json!(true));
+    }
+
+    #[test]
+    fn false_verdict_does_not_set_used_unresolved_pushed_and_unpushed() {
+        // spec: specs/ont/read-sql.md#R11
+        // spec: specs/ont/read-sql.md#R46
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let pin = set.pin("work").unwrap().clone();
+        let ref_id = |nk: &str| {
+            json!({
+                "object_type": "intent",
+                "namespace": {"instance": "test", "account": "root"},
+                "native_key": nk
+            })
+        };
+        let base_rows = vec![
+            spy_row(
+                1,
+                "r1_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Value(json!("subject"))),
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                ]),
+            ),
+            spy_row(
+                2,
+                "r2_aside_missing",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Value(json!("aside"))),
+                    ("intent".into(), Knowledge::Missing),
+                ]),
+            ),
+        ];
+        let run_both = |rows: &[(_, _)], filter: Filter, expect_pushdown: bool| -> Value {
+            let ctx = Context::new(PathBuf::new(), 1000);
+            let principal = crate::principal::Principal::bind(&set).unwrap();
+            let req = SearchRequest {
+                op: None,
+                object_type: "request".into(),
+                filter: Some(filter),
+                limit: Some(50),
+                continuation: None,
+            };
+            let unpushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: false,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let pushed_spy = PushdownSpy {
+                rows: rows.to_vec(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let unpushed_rd = SqlRead {
+                set: &set,
+                source: Some((&unpushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let pushed_rd = SqlRead {
+                set: &set,
+                source: Some((&pushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let Answer::Enveloped { result: rl, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &unpushed_rd, &principal).unwrap()
+            else {
+                panic!("expected enveloped answer");
+            };
+            let Answer::Enveloped { result: rp, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap()
+            else {
+                panic!("expected enveloped answer");
+            };
+            assert_eq!(rp, rl, "pushed vs unpushed mismatch for {:?}", req.filter);
+            assert_eq!(
+                pushed_spy
+                    .seen_pushdowns
+                    .borrow()
+                    .first()
+                    .is_some_and(Option::is_some),
+                expect_pushdown,
+                "pushdown eligibility mismatch for {:?}",
+                req.filter
+            );
+            rp
+        };
+        let keys = |r: &Value| -> Vec<String> {
+            r["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["id"]["native_key"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Pushed conjunction false by `status` on r2_aside_missing: qualified true.
+        let conj = Filter::All(vec![
+            Filter::Eq("status".into(), json!("subject")),
+            Filter::Eq("intent".into(), ref_id("int-1")),
+        ]);
+        let r = run_both(&base_rows, conj.clone(), true);
+        assert_eq!(keys(&r), ["r1_match"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(true), "{r}");
+
+        // `any` form: True OR Unknown = True (qualified false, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::Any(vec![
+                Filter::Eq("status".into(), json!("aside")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ]),
+            false,
+        );
+        assert_eq!(keys(&r), ["r1_match", "r2_aside_missing"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+
+        // `none` form: NOT (True OR Unknown) = False (qualified true, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::NoneOf(vec![Filter::Any(vec![
+                Filter::Eq("status".into(), json!("aside")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ])]),
+            false,
+        );
+        assert_eq!(keys(&r), Vec::<String>::new(), "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(true), "{r}");
+
+        // `none` form: NOT (False AND Unknown) = True (qualified false, unresolved_excluded 0).
+        let r = run_both(
+            &base_rows,
+            Filter::NoneOf(vec![Filter::All(vec![
+                Filter::Eq("status".into(), json!("subject")),
+                Filter::Eq("intent".into(), ref_id("int-1")),
+            ])]),
+            false,
+        );
+        assert_eq!(keys(&r), ["r2_aside_missing"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(0), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
+
+        // Same filter with a head where `status` matches and `intent` is missing:
+        // qualified false, unresolved_excluded 1.
+        let mut with_match = base_rows;
+        with_match.push(spy_row(
+            3,
+            "r3_subject_missing",
+            "public",
+            Coverage::Complete,
+            5000,
+            pin,
+            false,
+            BTreeMap::from([
+                ("status".into(), Knowledge::Value(json!("subject"))),
+                ("intent".into(), Knowledge::Missing),
+            ]),
+        ));
+        let r = run_both(&with_match, conj, true);
+        assert_eq!(keys(&r), ["r1_match"], "{r}");
+        assert_eq!(r["basis"]["unresolved_excluded"], json!(1), "{r}");
+        assert_eq!(r["basis"]["qualified"], json!(false), "{r}");
     }
 }

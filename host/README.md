@@ -92,7 +92,7 @@ path for the tests. It writes no other path, never runs `systemctl` and never
 touches a login part.
 
 The policy's v3 members: `units.approval` says which unit of class contract merges on its verifier's accept (its head meets no path of `guarded`, and `sample` sets how many accepted merges are drawn for a later look); `work.slots` is how many units the dispatch pass runs at once (6); `routing` holds the tier `order`, the `large_lines` bound, the `map` of implementer and verifier tiers by kind and size, and the `bar` a tier must meet; and `measure.domain_clis` lists domain CLIs and their read/write verbs counted by `ap measure sessions` (`specs/ap/measure.md` R7).
-The member `routing.order` names two AGY pairs: `["agy","gemini-4-hydrogen-high"]` stands directly after `["claude","sonnet"]` and `["agy","gemini-4-neon-high"]` directly after `["claude","opus"]`. The order decides: a tier is admitted where its pair stands at or after the row's pair, so Neon is admitted wherever the map gives Sonnet or Opus, and Hydrogen only where it gives Sonnet or a pair before it; no row of the map changes.
+The member `routing.order` lists `["agy","gemini-helium-low"]`, `["agy","gemini-helium-medium"]`, `["agy","gemini-helium-high"]`, `["claude","sonnet"]`, and `["claude","opus"]` (Neon and Hydrogen are no longer in `routing.order`). The order decides: a tier is admitted where its pair stands at or after the row's pair, and `routing.map` sends implementers to `gemini-helium-{medium,high}` and verifiers to `["claude","opus"]`.
 A unit whose tier names a runtime outside `routing.order` is refused `tier_not_in_order` until a later policy unit adds it.
 Muse left the policy on the user's word of 2026-11-24: its models and its account are no longer in the file.
 

@@ -1333,6 +1333,49 @@ impl PgSnapshot {
         Ok(snapshot)
     }
 
+    /// Open a per-read savepoint (`ont_read`) inside this snapshot's
+    /// transaction so a failed statement does not abort the next read.
+    pub fn begin_read(&self) -> Result<(), Refusal> {
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.savepoint("ont_read").map_err(pg)
+    }
+
+    /// Roll back to and release the `ont_read` savepoint after a failed read.
+    pub fn rollback_read(&self) -> Result<(), Refusal> {
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        if c.is_broken() {
+            return Err(failure());
+        }
+        c.rollback_to_savepoint("ont_read")
+            .and_then(|()| c.release_savepoint("ont_read"))
+            .map_err(pg)
+    }
+
+    /// Release the `ont_read` savepoint after a successful read.
+    pub fn release_read(&self) -> Result<(), Refusal> {
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        if c.is_broken() {
+            return Err(failure());
+        }
+        c.release_savepoint("ont_read").map_err(pg)
+    }
+
+    /// Whether this snapshot's PostgreSQL connection is broken.
+    pub fn is_broken(&self) -> bool {
+        self.conn
+            .try_borrow()
+            .map(|c| c.is_broken())
+            .unwrap_or(true)
+    }
+
+    /// Whether this snapshot's PostgreSQL transaction is in aborted state (`E`).
+    pub fn in_aborted_tx(&self) -> bool {
+        self.conn
+            .try_borrow()
+            .map(|c| c.transaction_status() == b'E')
+            .unwrap_or(true)
+    }
+
     fn rd(&self) -> Reader<'_> {
         Reader {
             conn: &self.conn,

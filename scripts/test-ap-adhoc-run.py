@@ -800,7 +800,7 @@ class ApAdhocRunTest(unittest.TestCase):
             "prompt_bytes", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
             "target_artifact_sha256", "candidates_skipped", "fallback_reason",
-            "design_key", "lead_decision",
+            "design_key", "lead_decision", "cost_usd",
         }
 
         def run_case(trace_id, prompt_text, *, runtime="agy", output_format="text", claude_pick=None, extra=()):

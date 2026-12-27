@@ -1,6 +1,6 @@
 ---
 name: agy-print
-description: "One headless Antigravity run (\"agy로\", \"helium/neon에게 시켜\", \"agy -p\"): a lookup, an extraction, the checking of facts, a review of work by another model family; never a front end, and no counsel; scripts/agy-pick chooses family, effort and account by policy and quota."
+description: "One headless Antigravity run (\"agy로\", \"helium에게 시켜\", \"agy -p\"): a lookup, an extraction, the checking of facts; never a review, never a front end, and no counsel; scripts/agy-pick chooses family, effort and account by policy and quota."
 ---
 
 # agy-print
@@ -9,11 +9,11 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 ## Choose the model and the account
 
-`scripts/agy-pick --task <extract|bounded|debug|review|design>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium, `review` and `design` to neon; `review` is for what Sonnet wrote; do not use `design`: no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
+`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium; reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
 
 ## Run it
 
-`ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. For a review add `--author-family <family>`; the reviewer must stand in `reviews.rank` at or above the author (no `gpt-*` until `gpt-6.3-sol` or later). `ap-adhoc-run --help` has the rest.
+`ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. `ap-adhoc-run --help` has the rest.
 
 Three things lose an answer, all measured. A headless run ends without an answer when one read or command is refused: give every source with `--read-dir <directory>`, say in the prompt that it runs no command, and put the output of a command it needs into a file it may read. The default time is 300 seconds: give a review or a counsel `--timeout 1800`. A prompt over 120 KiB is refused: split it by files.
 

@@ -82,5 +82,11 @@
     "destination": "deployments/line-gateway/narrow.conf",
     "sha256": "f7e814c3a74b9d293a00c3c310846540e822f2c637e6e290b90b0bc289018308",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/etc/systemd/system/apt-daily-upgrade.timer.d/10-night.conf",
+    "destination": "deployments/update-hour/apt-daily-upgrade.timer.d/10-night.conf",
+    "sha256": "c32110fc87a1561f351970bbb73841d82782ea898216d16b5bbf0fef86f767e0",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]

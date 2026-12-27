@@ -985,8 +985,8 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-9a19a02daf189a5a329d07b8306def87).
-    // gemini-4-carbon-high is outside reviews.rank, so it is removed from reviews.models while staying in models.allowed.
-    const REVIEW_MODELS: [&str; 3] = ["gemini-4-neon-high", "gemini-helium-high", "opus"];
+    // Opus 5.6 is the only reviewer; Neon, claude-opus-5-5-high and Fable are removed (owner request act-rq-b353d2f808bda70e484f709256a37d50).
+    const REVIEW_MODELS: [&str; 1] = ["opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -1044,8 +1044,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         let m = model.as_str().expect("model name is a string");
         assert!(
             m != "fable"
+                && !m.starts_with("gemini-4-neon")
                 && !m.starts_with("gpt-")
-                && (!m.starts_with("claude") || m == "claude-opus-5-5-high")
+                && !m.starts_with("claude")
                 && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
         );
@@ -1055,7 +1056,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         json!(["*-contributor", "*-xhigh"]),
         "models.never blocks *-contributor and *-xhigh"
     );
-    // Multi-provider accounts: agy and claude (no codex while no gpt-* model is permitted).
+    // Multi-provider accounts: agy and claude (no codex while no gpt-* model is permitted; no neon or claude-opus-5-5-high).
     let accounts = p["accounts"].as_object().expect("accounts is an object");
     let agy_tpl = json!(["/root/.agy-accounts/a", "/root/.agy-accounts/b"]);
     for key in [
@@ -1063,20 +1064,24 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "agy/implementer",
         "agy/fixer",
         "agy/reviewer",
-        "agy/gemini-4-neon-low",
-        "agy/gemini-4-neon-medium",
-        "agy/gemini-4-neon-high",
         "agy/gemini-helium-low",
         "agy/gemini-helium-medium",
         "agy/gemini-helium-high",
-        "agy/claude-opus-5-5-high",
     ] {
         assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
     }
-    assert!(
-        accounts.get("codex").is_none(),
-        "accounts.codex is removed while no gpt-* model is permitted"
-    );
+    for removed in [
+        "codex",
+        "agy/gemini-4-neon-low",
+        "agy/gemini-4-neon-medium",
+        "agy/gemini-4-neon-high",
+        "agy/claude-opus-5-5-high",
+    ] {
+        assert!(
+            accounts.get(removed).is_none(),
+            "accounts.{removed} must be removed"
+        );
+    }
     // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
     // guard "opus for review only" by the user's word that stages run mainly on Claude.
     for key in [
@@ -1111,42 +1116,34 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-helium-medium"],
             ["agy", "gemini-helium-high"],
             ["claude", "sonnet"],
-            ["agy", "gemini-4-neon-low"],
-            ["agy", "gemini-4-neon-medium"],
-            ["agy", "gemini-4-neon-high"],
-            ["claude", "opus"],
-            ["agy", "claude-opus-5-5-high"]
+            ["claude", "opus"]
         ])
     );
-    // One row for every kind (owner requests act-rq-fcf665dd20cfd524336728041aff2f8b,
-    // act-rq-f1305108e1642520c6bf006d1dbf5d23, act-rq-9a19a02daf189a5a329d07b8306def87):
-    // the verifier is another family than the implementer beside it and not lower by reviews.rank.
-    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "sonnet"]});
+    // One row for every kind (owner request act-rq-b353d2f808bda70e484f709256a37d50):
+    // every verifier is claude/opus.
+    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "opus"]});
     assert_eq!(
         p["routing"]["map"],
         json!({"default": {"small": tier("gemini-helium-medium"), "large": tier("gemini-helium-high")}})
     );
     assert_eq!(
         p["reviews"]["rank"],
-        json!([
-            ["opus"],
-            ["fable"],
-            ["gemini-4-neon-*"],
-            ["sonnet"],
-            ["gemini-helium-*"]
-        ])
+        json!([["opus"], ["sonnet"], ["gemini-helium-*"]])
     );
-    // Page looks judge agy-written pages: they default to claude/opus (effort high), cross-family top tier.
+    assert!(
+        p["reviews"].get("same_family_pairs").is_none(),
+        "reviews.same_family_pairs is deleted"
+    );
+    // Page looks default to claude/opus (effort high).
     assert_eq!(p["reviews"]["runtime"], json!("claude"));
     assert_eq!(p["reviews"]["model"], json!("opus"));
     assert_eq!(p["reviews"]["effort"], json!("high"));
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Cross-family enforcement enabled with dedicated review tiers and Local PC headroom
-    // (owner requests act-rq-c42d43e94f01ce5f77b13e073d051c39,
-    // act-rq-3978dd02423be2f0f7554df679b5db6d, act-rq-4b8a8e56215adcde26886b24ec5b1759).
-    assert_eq!(p["routing"]["cross_family"], json!(true));
+    // Cross-family enforcement is disabled on this host; Opus 5.6 reviews every change
+    // (owner request act-rq-b353d2f808bda70e484f709256a37d50).
+    assert_eq!(p["routing"]["cross_family"], json!(false));
     assert_eq!(p["work"]["slots"], json!(5));
     assert_eq!(p["hosts"]["pc"]["min_available_mb"], json!(3072));
     assert_eq!(p["hosts"]["pc"]["max_slots"], json!(3));
@@ -1181,12 +1178,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "reviews.models holds {model}, outside {REVIEW_MODELS:?}"
         );
     }
-    assert!(
-        models.contains(&json!("gemini-4-neon-high"))
-            && models.contains(&json!("gemini-helium-high"))
-            && models.contains(&json!("opus")),
-        "reviews.models lacks expected models: {models:?}"
-    );
+    assert_eq!(models, &vec![json!("opus")], "reviews.models is {models:?}");
     let r = ap::routing::routing(&p).unwrap().unwrap();
     // A large unit with an agy/gemini-helium-high implementer and a claude/opus verifier, both at effort high, is accepted.
     let large = json!({"kind": "rust", "estimate_lines": 900, "write_set": ["src/list/**"],
@@ -1194,7 +1186,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}});
     let live = std::collections::BTreeSet::new();
     assert!(ap::routing::judge(&r, &live, &large).is_ok());
-    // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), no gpt-*, all efforts <= high.
+    // Multi-provider author tiers (large, medium) and Opus-only review tiers (review_large, review_medium).
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(2));
     assert_eq!(
         p["quota_routing"]["tiers"],
@@ -1209,14 +1201,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 {"runtime": "claude", "model": "opus", "effort": "medium"}
             ],
             "review_large": [
-                {"runtime": "claude", "model": "opus", "effort": "high"},
-                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
-                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+                {"runtime": "claude", "model": "opus", "effort": "high"}
             ],
             "review_medium": [
-                {"runtime": "claude", "model": "opus", "effort": "medium"},
-                {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
-                {"runtime": "claude", "model": "sonnet", "effort": "medium"}
+                {"runtime": "claude", "model": "opus", "effort": "medium"}
             ]
         })
     );
@@ -1252,13 +1240,30 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             };
             pools.insert(pool);
         }
+        if matches!(tier_name, "large" | "medium") {
+            assert!(
+                pools.len() >= 2,
+                "quota_routing.tiers.{tier_name} spans only {pools:?}; expected >= 2 quota pools"
+            );
+        }
+    }
+    assert!(
+        !p["batch"]["vertex"]["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gemini-4-neon"))
+    );
+    for (job, cfg) in p["api"]["jobs"].as_object().unwrap() {
         assert!(
-            pools.len() >= 2,
-            "quota_routing.tiers.{tier_name} spans only {pools:?}; expected >= 2 quota pools"
+            !cfg["models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("claude-fable-5-2")),
+            "api.jobs.{job}.models holds claude-fable-5-2"
         );
     }
     assert_eq!(p["batch"]["vertex"]["day_cap_usd"], json!(25));
-    assert_eq!(p["api"]["jobs"]["evals"]["cap_usd"], json!(60));
+    assert_eq!(p["api"]["jobs"]["evals"]["cap_usd"], json!(120));
 }
 
 // spec: specs/ap/policy.md#R12
@@ -2913,6 +2918,7 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     let author = json!(["agy", "gemini-helium-high"]);
     let last = json!(["claude", "opus"]);
     let mut behind = repo.clone();
+    behind["routing"]["cross_family"] = json!(true);
     behind["models"]["allowed"]
         .as_array_mut()
         .unwrap()
@@ -2933,6 +2939,15 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     assert_eq!(check(&Fake::json(&behind), None).unwrap()["status"], "ok");
     // Without a model of another family in the lists, no verifier is left for a Google author.
     let mut alone = repo.clone();
+    alone["routing"]["cross_family"] = json!(true);
+    alone["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gemini-4-neon-high"));
+    alone["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["gemini-4-neon-*"]));
     alone["routing"]["order"] =
         json!([["agy", "gemini-helium-high"], ["agy", "gemini-4-neon-high"]]);
     alone["routing"]["map"]["default"] = json!({
@@ -2971,6 +2986,18 @@ fn reviews_rank_parser_and_routing_map_checks() {
     }
     // routing.map verifier below implementer in reviews.rank is refused by `routing`.
     let mut lower = repo.clone();
+    lower["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gemini-4-neon-high"));
+    lower["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!(["gemini-4-neon-*"]));
+    lower["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["agy", "gemini-4-neon-high"]));
     lower["routing"]["map"]["default"]["small"] = json!({
         "implementer": ["agy", "gemini-4-neon-high"],
         "verifier": ["claude", "sonnet"],
@@ -2999,8 +3026,22 @@ fn reviews_rank_parser_and_routing_map_checks() {
         "{}",
         failure.detail
     );
-    // routing.map verifier sharing family with implementer is refused by `routing`.
+    // routing.map verifier sharing family with implementer is refused by `routing` under cross_family: true.
     let mut same_fam = repo.clone();
+    same_fam["routing"]["cross_family"] = json!(true);
+    same_fam["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gemini-4-neon-high"));
+    same_fam["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!(["gemini-4-neon-*"]));
+    same_fam["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(4, json!(["agy", "gemini-4-neon-high"]));
+    same_fam["routing"]["map"]["default"]["large"]["verifier"] = json!(["claude", "sonnet"]);
     same_fam["routing"]["map"]["default"]["small"] = json!({
         "implementer": ["agy", "gemini-helium-medium"],
         "verifier": ["agy", "gemini-4-neon-high"],
@@ -3014,18 +3055,32 @@ fn reviews_rank_parser_and_routing_map_checks() {
     );
     // routing.map verifier with unknown family under cross_family is refused by `routing`.
     let mut unknown_fam = repo.clone();
+    unknown_fam["routing"]["cross_family"] = json!(true);
     unknown_fam["models"]["allowed"]
         .as_array_mut()
         .unwrap()
         .push(json!("mystery-model"));
+    unknown_fam["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gemini-4-neon-high"));
     unknown_fam["reviews"]["rank"]
         .as_array_mut()
         .unwrap()
         .insert(0, json!(["mystery-model"]));
+    unknown_fam["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(2, json!(["gemini-4-neon-*"]));
     unknown_fam["routing"]["order"]
         .as_array_mut()
         .unwrap()
         .insert(0, json!(["custom", "mystery-model"]));
+    unknown_fam["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(5, json!(["agy", "gemini-4-neon-high"]));
+    unknown_fam["routing"]["map"]["default"]["large"]["verifier"] = json!(["claude", "sonnet"]);
     unknown_fam["routing"]["map"]["default"]["small"] = json!({
         "implementer": ["agy", "gemini-helium-medium"],
         "verifier": ["custom", "mystery-model"],
@@ -3232,23 +3287,19 @@ fn reviews_member_parser_forms() {
 fn reviews_same_family_pairs_validation() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let repo: Value = serde_json::from_slice(bytes).unwrap();
-    // Repository policy holds `[["opus", "opus"]]`.
-    assert_eq!(
-        repo["reviews"]["same_family_pairs"],
-        json!([["opus", "opus"]])
-    );
+    // Repository policy no longer holds `same_family_pairs`.
+    assert!(repo["reviews"].get("same_family_pairs").is_none());
     assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
-    // Valid without `reviews.rank`.
-    let mut no_rank = repo.clone();
+    // Mechanism still validates when present (with or without `reviews.rank`).
+    let mut with_pair = repo.clone();
+    with_pair["reviews"]["same_family_pairs"] = json!([["opus", "opus"]]);
+    assert_eq!(
+        check(&Fake::json(&with_pair), None).unwrap()["status"],
+        "ok"
+    );
+    let mut no_rank = with_pair;
     no_rank["reviews"].as_object_mut().unwrap().remove("rank");
     assert_eq!(check(&Fake::json(&no_rank), None).unwrap()["status"], "ok");
-    // Absent member passes.
-    let mut absent = repo.clone();
-    absent["reviews"]
-        .as_object_mut()
-        .unwrap()
-        .remove("same_family_pairs");
-    assert_eq!(check(&Fake::json(&absent), None).unwrap()["status"], "ok");
     // Malformed, wildcard, duplicate, disallowed, never, cross-family, unknown-family, unranked, and below-author pairs refused.
     let too_many: Vec<Value> = (0..17).map(|_| json!(["opus", "opus"])).collect();
     for (bad, prefix) in [
@@ -3329,6 +3380,8 @@ fn reviews_same_family_pairs_validation() {
     // Model matching `models.never` as `opus` directly is also refused.
     {
         let mut p = repo.clone();
+        p.as_object_mut().unwrap().remove("front_end");
+        p["reviews"]["same_family_pairs"] = json!([["opus", "opus"]]);
         p["models"]["never"]
             .as_array_mut()
             .unwrap()
@@ -3501,4 +3554,127 @@ fn hosts_pc_windows_of_each_form() {
             "hosts.pc.windows.min_free_mb",
         );
     }
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn front_end_is_read_by_its_form() {
+    let default_paths = json!([
+        "**/*.css",
+        "**/*.html",
+        "**/*.svg",
+        "**/*.glb",
+        "**/*.gltf",
+        "**/res/layout*/**",
+        "**/res/drawable*/**",
+        "**/res/values*/**",
+        "**/res/mipmap*/**"
+    ]);
+    let plain = check(&Fake::json(&host()), None).unwrap();
+    let mut p = host();
+    p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus"));
+    p["front_end"] = json!({"writers": ["opus"], "paths": default_paths});
+    let with = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(with["readers"], plain["readers"]);
+    assert_eq!(with["status"], "ok");
+    let parsed = ap::policy::front_end(&p).unwrap().unwrap();
+    assert_eq!(parsed.writers, vec!["opus"]);
+    assert_eq!(parsed.paths.len(), 9);
+    // Absent member passes as None.
+    assert!(ap::policy::front_end(&host()).unwrap().is_none());
+    // Refusals: reader `models`, code `policy_invalid`, field `policy`, detail starting `front_end`.
+    let begins = |v: Value| {
+        let mut bad_p = host();
+        bad_p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus"));
+        bad_p["front_end"] = v;
+        let Refusal { reader, failure } = check(&Fake::json(&bad_p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code, failure.field.as_str()),
+            (Some("models"), "policy_invalid", "policy")
+        );
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("front_end"),
+            "{}",
+            failure.detail
+        );
+    };
+    for bad in [
+        json!(null),
+        json!([]),
+        json!("opus"),
+        json!({}),
+        json!({"writers": ["opus"]}),
+        json!({"paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": ["**/*.css"], "extra": 1}),
+        json!({"writers": [], "paths": ["**/*.css"]}),
+        json!({"writers": ["a","b","c","d","e","f","g","h","i"], "paths": ["**/*.css"]}),
+        json!({"writers": ["not-in-allowed"], "paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": []}),
+        json!({"writers": ["opus"], "paths": (0..65).map(|i| format!("a/{i}.css")).collect::<Vec<_>>()}),
+        json!({"writers": ["opus"], "paths": ["/abs.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/../b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a//b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/"]}),
+        json!({"writers": ["opus"], "paths": ["a**b.css"]}),
+        json!({"writers": ["opus"], "paths": [""]}),
+    ] {
+        begins(bad);
+    }
+    // A writer matching models.never is refused too.
+    let mut never_p = host();
+    never_p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus-xhigh"));
+    never_p["models"]["never"] = json!(["*-xhigh"]);
+    never_p["front_end"] = json!({"writers": ["opus-xhigh"], "paths": ["**/*.css"]});
+    let err = check(&Fake::json(&never_p), None).unwrap_err();
+    assert_eq!(err.reader, Some("models"));
+    assert_eq!(err.failure.code, "policy_invalid");
+    assert!(
+        err.failure
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with("front_end")
+    );
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn a_star_stays_in_its_segment() {
+    let m = ap::policy::front_end_matches;
+    assert!(!m("*.css", "web/a.css"));
+    assert!(!m("a/*.css", "a/sub/b.css"));
+    assert!(!m("a*b", "a/b"));
+    assert!(m("*.css", "a.css"));
+    assert!(m("**/*.css", "a.css"));
+    assert!(m("**/*.css", "web/a.css"));
+    assert!(m("**/*.css", "web/sub/a.css"));
+    assert!(m("**/res/layout*/**", "res/layout/main.xml"));
+    assert!(m(
+        "**/res/layout*/**",
+        "app/src/main/res/layout-v21/main.xml"
+    ));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/layout"));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/raw/main.xml"));
+    assert!(m("a/**/b.html", "a/b.html"));
+    assert!(m("a/**/b.html", "a/x/y/b.html"));
+    assert!(!m("a/**/b.html", "a/x/c.html"));
+    assert!(m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets/a.js"
+    ));
+    assert!(!m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets"
+    ));
+    assert!(!m("**/*.css", ""));
+    assert!(!m("**/*.css", "/a.css"));
 }
