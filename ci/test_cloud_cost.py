@@ -184,6 +184,18 @@ if sys.argv[1:] == ["search"]:
         print(json.dumps({{"status": "ok", "result": {{"objects": st["holds"]}}}}))
     else:
         print(json.dumps({{"status": "ok", "result": {{"objects": []}}}}))
+elif sys.argv[1:] == ["get"]:
+    req_id = body.get("id", {{}})
+    if req_id.get("object_type") == "request":
+        rk = req_id.get("native_key")
+        rprops = st.get("requests", {{}}).get(rk)
+        if rprops is None:
+            print(json.dumps({{"status": "refused", "code": "object_not_found"}}))
+            sys.exit(2)
+        fields = {{k: {{"kind": "value", "value": v}} for k, v in rprops.items()}}
+        print(json.dumps({{"status": "ok", "result": {{"objects": [{{"head": 1, "observations": [{{"revision": 1, "fields": fields}}]}}]}}}}))
+    else:
+        print(json.dumps({{"status": "ok", "result": {{"objects": []}}}}))
 else:
     at = body.get("action_type")
     params = body.get("parameters", {{}})
@@ -1159,6 +1171,97 @@ else:
                 self.assertEqual(rc, want_rc, (label, out))
                 self.assertIn(want_text, out, (label, out))
                 self.assertEqual("WRONG" in out, want_wrong, (label, out))
+
+    def test_gate_open_no_hold_verifies_request_before_opening(self) -> None:
+        gate_py = CC_DIR / "gate.py"
+        key = "act-rq-0123456789abcdef0123456789abcdef"
+        cases = (
+            ("missing", None, False),
+            ("unverified", {"status": "current", "words_verified": False, "record": "rec:1", "kind": "order"}, False),
+            ("no_record", {"status": "current", "words_verified": True, "record": "", "kind": "order"}, False),
+            ("superseded", {"status": "superseded", "words_verified": True, "record": "rec:1", "kind": "order"}, False),
+            ("question", {"status": "current", "words_verified": True, "record": "rec:1", "kind": "question"}, False),
+            ("valid_order", {"status": "current", "words_verified": True, "record": "rec:1", "kind": "order"}, True),
+        )
+        for label, props, should_ok in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                env, state_dir, _, _ = self._make_env(tmp, trial_used=365000.0)
+                store_path = tmp / "store_state.json"
+                reqs = {key: props} if props is not None else {}
+                store_path.write_text(
+                    json.dumps({"holds": [], "floors": {"gcp-free-trial": 1_000_000_000}, "requests": reqs}),
+                    encoding="utf-8",
+                )
+                ro = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "open", key], env=env, capture_output=True, text=True)
+                after = json.loads(store_path.read_text(encoding="utf-8"))
+                if should_ok:
+                    self.assertEqual(ro.returncode, 0, ro.stdout + ro.stderr)
+                    self.assertEqual(after["floors"]["gcp-free-trial"], 10_000_000)
+                    self.assertTrue((state_dir / "opened").is_file())
+                else:
+                    self.assertNotEqual(ro.returncode, 0, f"{label}: must refuse without valid request: {ro.stdout}")
+                    self.assertEqual(after["floors"]["gcp-free-trial"], 1_000_000_000)
+                    self.assertFalse((state_dir / "opened").exists())
+
+    def test_expired_credit_excluded_from_size_live_and_projected(self) -> None:
+        # Small valid monthly (15,000 orig, 5,000 used -> 10,000 left = 33.3% used) after large trial (400,000) expires.
+        with self.subTest(case="small_monthly_after_expired_trial"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _, call_log, now = self._make_env(tmp, trial_used=380000.0, expires_in_days=0.5, through_offset_s=-60.0)
+            cfg = json.loads(Path(env["AP_CLOUD_COST_CONFIG"]).read_text(encoding="utf-8"))
+            cfg["credits"]["monthly"] = {"pool": "gcp-gdp-monthly", "original_krw": 15000, "expires_at": _iso(now + 30 * 86400)}
+            cfg["reserve_krw"] = 1000
+            Path(env["AP_CLOUD_COST_CONFIG"]).write_text(json.dumps(cfg), encoding="utf-8")
+            fp = Path(env["AP_CREDIT_FEED_PATH"])
+            fp.write_text(fp.read_text(encoding="utf-8").replace('"monthly": 0.0', '"monthly": 5000.0'), encoding="utf-8")
+
+            r_live = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            out_live = json.loads(r_live.stdout.splitlines()[0])
+            self.assertEqual(out_live["credit_krw"], 15000, out_live)
+            self.assertLess(out_live["used_pct"], 50.0, out_live)
+            self.assertEqual(out_live["closes_now"], [], out_live)
+
+            self._set_feed_403(env)
+            r_proj = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_proj.returncode, 1, r_proj.stdout + r_proj.stderr)
+            out_proj = json.loads(r_proj.stdout.splitlines()[0])
+            self.assertEqual(out_proj["credit_krw"], 15000, out_proj)
+            self.assertLess(out_proj["used_pct"], 50.0, out_proj)
+            self.assertEqual(out_proj["closes_now"], [], out_proj)
+            self.assertFalse(any(c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold" for c in self._read_calls(call_log)))
+
+        # All credits expired -> size 0 must NOT ZeroDivisionError and must trigger 100% close + VM stop.
+        with self.subTest(case="all_expired_size_zero"), tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, _, call_log, _ = self._make_env(tmp, trial_used=100000.0, expires_in_days=0.5)
+            r_live = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_live.returncode, 0, r_live.stdout + r_live.stderr)
+            out_live = json.loads(r_live.stdout.splitlines()[0])
+            self.assertEqual(out_live["credit_krw"], 0, out_live)
+            self.assertIn("100", out_live["closes_now"], out_live)
+            self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in self._read_calls(call_log)))
+
+    def test_disk_finding_distinguishes_same_day_repeat_from_lasting_refusal(self) -> None:
+        for label, code, want_rc in (
+            ("same_day_request_id_reused", "request_id_reused", 0),
+            ("same_day_revision_conflict", "revision_conflict", 0),
+            ("lasting_not_permitted", "not_permitted", 1),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                env, _, _, _ = self._make_env(Path(td), trial_used=100000.0, expires_in_days=10.0)
+                ont_bin = Path(env["PATH"].split(":")[0]) / "ont"
+                orig_ont = ont_bin.read_text(encoding="utf-8")
+                ont_bin.write_text(
+                    orig_ont.replace(
+                        'if at == "set_hold":',
+                        f'if at == "open_finding":\n        print(json.dumps({{"status": "refused", "code": {code!r}}})); sys.exit(2)\n    if at == "set_hold":',
+                    ),
+                    encoding="utf-8",
+                )
+                r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, want_rc, f"{label}: rc={r.returncode} out={r.stdout} err={r.stderr}")
 
 
 if __name__ == "__main__":

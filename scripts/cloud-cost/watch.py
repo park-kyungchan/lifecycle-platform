@@ -116,10 +116,20 @@ def open_disk_finding(disk_day, disk_krw_per_day, used_pct, expires_iso):
     env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
     try:
         r = subprocess.run(["ont", "action", "apply"], input=json.dumps(body), capture_output=True, text=True, timeout=60, env=env)
-        if r.returncode != 0 and "revision_conflict" not in (r.stdout + r.stderr):
-            query.say(f"disk finding refused: {(r.stdout or r.stderr)[:300]}")
+        text = r.stdout or r.stderr
+        try:
+            d = json.loads(r.stdout or "{}")
+        except ValueError:
+            d = {}
+        if r.returncode == 0 and d.get("status") == "ok":
+            return True
+        if d.get("code") in ("request_id_reused", "revision_conflict"):
+            return True
+        query.say(f"disk finding refused: {text[:300]}")
+        return False
     except (OSError, subprocess.TimeoutExpired) as exc:
         query.say(f"disk finding error: {exc}")
+        return False
 
 
 def cfg_fixed_daily(cfg):
@@ -171,10 +181,11 @@ def compute_live(cfg, state_dir, now, prev=None):
         have = max(0.0, orig - used_c)
         exp_ts = parse_ts(c["expires_at"])
         exp_times.append((exp_ts, c["expires_at"]))
-        credits_state[k] = {"left": have, "expires_ts": exp_ts}
+        credits_state[k] = {"left": have, "original": orig, "expires_ts": exp_ts}
         if exp_ts < now + 86400:
             have = 0.0
-        size += orig
+        else:
+            size += orig
         left += have
     vm = cfg["vm"]
     vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
@@ -183,7 +194,7 @@ def compute_live(cfg, state_dir, now, prev=None):
     fixed_krw = max(0.0, now - through) / 86400.0 * fixed_daily
     vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
     left_now = left - vm_krw - fixed_krw - vertex_krw
-    used = 1.0 - left_now / size
+    used = (1.0 - left_now / size) if size > 0 else 1.0
     net = float(row.get("net") or 0)
     earliest_exp, earliest_iso = min(exp_times, key=lambda x: x[0])
     last_good = {
@@ -218,7 +229,7 @@ def compute_live(cfg, state_dir, now, prev=None):
     }
 
 
-def _projected_left_billed(lg, now, earliest_exp):
+def _projected_credits(lg, now, earliest_exp):
     raw = lg.get("credits")
     if isinstance(raw, dict) and raw:
         ok = all(
@@ -227,8 +238,12 @@ def _projected_left_billed(lg, now, earliest_exp):
             for e in raw.values()
         )
         if ok:
-            return sum(max(0.0, float(e["left"])) for e in raw.values() if float(e["expires_ts"]) >= now + 86400)
-    return 0.0 if earliest_exp < now + 86400 else float(lg["left_billed"])
+            live = [e for e in raw.values() if float(e["expires_ts"]) >= now + 86400]
+            left_b = sum(max(0.0, float(e["left"])) for e in live)
+            has_orig = all(isinstance(e.get("original"), (int, float)) and not isinstance(e.get("original"), bool) and math.isfinite(e["original"]) for e in live)
+            size_b = sum(max(0.0, float(e["original"])) for e in live) if (live and has_orig) else (0.0 if not live else float(lg["size"]))
+            return left_b, size_b
+    return (0.0, 0.0) if earliest_exp < now + 86400 else (float(lg["left_billed"]), float(lg["size"]))
 
 
 def compute_projected(cfg, state, state_dir, now, err):
@@ -237,21 +252,20 @@ def compute_projected(cfg, state, state_dir, now, err):
         return None
     if any(lg.get(k) is None for k in ("size", "through", "left_billed", "earliest_expires_ts")):
         return None
-    size = float(lg["size"])
-    if size <= 0:
+    if float(lg["size"]) < 0:
         return None
     vm = cfg["vm"]
     through = float(lg["through"])
     earliest_exp = float(lg["earliest_expires_ts"])
     earliest_iso = lg.get("earliest_expires_iso") or dt.datetime.fromtimestamp(earliest_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    left_billed = _projected_left_billed(lg, now, earliest_exp)
+    left_billed, size = _projected_credits(lg, now, earliest_exp)
     elapsed = max(0.0, now - through)
     vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
     fixed_daily = max(cfg_fixed_daily(cfg), float(lg.get("fixed_daily_krw") or 0.0))
     fixed_krw = elapsed / 86400.0 * fixed_daily
     vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
     left_now = left_billed - vm_krw - fixed_krw - vertex_krw
-    used = 1.0 - left_now / size
+    used = (1.0 - left_now / size) if size > 0 else 1.0
     net = float(lg.get("net") or 0)
     return {
         "size": size,
@@ -388,11 +402,12 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
         else:
             ok = gate_close(cfg_p, state_dir)
 
+    finding_ok = True
     fixed_daily = float(res["fixed_daily_krw"])
     if used >= 0.98 or (res["earliest_exp"] - now) <= 14 * 86400:
         disk_day_ts = min(res["earliest_exp"], now + max(0.0, left_now) / fixed_daily * 86400.0)
         disk_day = dt.datetime.fromtimestamp(disk_day_ts, dt.timezone.utc).strftime("%Y-%m-%d")
-        open_disk_finding(disk_day, fixed_daily, used * 100.0, res["earliest_iso"])
+        finding_ok = open_disk_finding(disk_day, fixed_daily, used * 100.0, res["earliest_iso"])
 
     state_dirty = passed_from_opened
     if ok and steps:
@@ -411,7 +426,7 @@ def _run(args, cfg, cfg_p, state_dir, state_file, now, lock_ok=True):
         except OSError as exc:
             wrote = False
             query.say(f"watch: state not written: {exc}", file=sys.stderr)
-    return (0 if (ok and wrote) else 1) if not res["projected"] else 1
+    return (0 if (ok and wrote and finding_ok) else 1) if not res["projected"] else 1
 
 
 if __name__ == "__main__":

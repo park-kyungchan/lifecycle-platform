@@ -25,6 +25,7 @@ CALENDAR_12 = (
     "ap-measure-sessions.timer",
     "ap-watch.timer",
     "ap-load-series.timer",
+    "ap-cloud-cost.timer",
 )
 
 # Verified non-lock-sharing overlap allowlist (Design v2 §0.1 M5):
@@ -43,6 +44,8 @@ OVERLAP_ALLOWLIST = {
     frozenset(("ap-disk-series.timer", "ap-watch-settings.timer")),
     frozenset(("ap-disk-series.timer", "ap-bypass-audit.timer")),
     frozenset(("ap-pg-dump.timer", "ap-bypass-audit.timer")),
+    # ap-cloud-cost.timer (:35:00, 32s) overlaps ap-pg-dump-hot.timer (:33:15, 110s) by 16s; zero shared locks (watch.lock vs .dump-hot.lock).
+    frozenset(("ap-cloud-cost.timer", "ap-pg-dump-hot.timer")),
     *{
         frozenset(("ap-load-series.timer", other))
         for other in CALENDAR_12
