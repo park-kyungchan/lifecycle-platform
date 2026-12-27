@@ -1130,7 +1130,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // under owner request act-rq-7c4d9abeee1fb627d5271d6791ef7bf4.
     assert_eq!(
         p["reviews"]["rank"],
-        json!([["opus"], ["gemini-4-neon-high"], ["sonnet"], ["gemini-helium-*"]])
+        json!([
+            ["opus"],
+            ["gemini-4-neon-high"],
+            ["sonnet"],
+            ["gemini-helium-*"]
+        ])
     );
     assert_eq!(p["reviews"]["models"], json!(["opus"]));
     assert!(
