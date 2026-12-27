@@ -1435,7 +1435,16 @@ test_w5_rclone_config_hook_and_cold_classes() {
   printf 'hot' > "$w5/pg/ap-pg-hot-20261201T034500Z.dump"
   printf 'part' > "$w5/pg/ap-pg-20261201T034000Z.dump.partial.1"
   printf 's1' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt"
-  printf 's1c' > "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb"
+  mkdir -p "$w5/agy-neutral"
+  python3 -I -c '
+import sqlite3, sys
+db, neutral = sys.argv[1], sys.argv[2]
+u = ("file://" + neutral).encode("utf-8")
+c = sqlite3.connect(db)
+c.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+c.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (bytes([len(u)]) + u,))
+c.commit(); c.close()
+' "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db" "$w5/agy-neutral"
   printf 's2' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt"
   printf 's3' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt"
   printf 'tok' > "$w5/agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -1475,7 +1484,7 @@ for p in [
     "pg/ap-pg-20261201T034000Z.dump.partial.1",
     "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111",
-    "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb",
+    "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222",
     "agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid/f",
@@ -1538,8 +1547,9 @@ assert mod.do_plan("archive-cold", now)["files"] == 1
 assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
 assert mod.do_plan("pg-dumps-old", now)["files"] == 1
 assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
-assert mod.do_plan("agy-sessions", now)["files"] == 2
-assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # UUID 1111... only (excludes active 2222, new 3333, not-a-uuid, token)
+agy_plan = mod.do_plan("agy-sessions", now)
+assert agy_plan["files"] == 2 and agy_plan["kept_judged"] == 2, agy_plan  # UUID 1111... only; active 2222 & db-less 3333 (>1d) kept_judged
+assert agy_plan["bytes"] == 2 + os.path.getsize(os.path.join(w5, "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.db")), agy_plan
 
 # Corpus lock held -> corpus_busy; missing current.json -> corpus_current_unreadable.
 cfd = os.open(os.path.join(w5, "corpus", ".build.lock"), os.O_RDWR)

@@ -80,7 +80,7 @@ CLASSES = {
     "corpus-releases-old": {"days": 1, "dir": "vps-corpus-enc", "upload_only": True},
     "archive-cold": {"days": 7, "dir": "vps-archive-cold-enc", "upload_only": True},
     "pg-dumps-old": {"days": 2, "dir": "vps-pg-dumps-enc", "upload_only": True},
-    "agy-sessions": {"days": 7, "dir": "vps-agy-sessions-enc", "upload_only": True},
+    "agy-sessions": {"days": 1, "dir": "vps-agy-sessions-enc", "upload_only": True},
     "ont-v2-frozen": {"days": 0, "dir": "vps-ont-v2-frozen-enc", "upload_only": True},
     "pg-hot-dumps-old": {"days": 1, "dir": "vps-pg-hot-dumps-enc", "upload_only": True},
     # Wave 19B (work@59): both start upload_only until dedicated allowlist/evidence-sha audits complete (SF-12).
@@ -123,7 +123,7 @@ _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 DEFAULT_PRIVATE = "/root/workspace/private"
-PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
+PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education", "studio", "music"})
 _WORD_RE = re.compile(r"[A-Za-z]+")
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
@@ -2342,9 +2342,11 @@ def do_upload(cls, now):
             selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
         if selected:
             open_fds = _pin_ont_v2_frozen_fds(selected)
+    elif cls == "agy-sessions":
+        selected = select_agy_sessions(cutoff_ns + 1, keep_active=True)
     elif cls != "session-records":
         selected = select_cold_class(cls, cutoff_ns)
-        if held and cls != "agy-sessions":
+        if held:
             selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
     try:
         listing = list_remote(remote, row["dir"])
@@ -2358,8 +2360,6 @@ def do_upload(cls, now):
         # R12, R13: session selection (already computed for task-dirs/cold classes) and manifest read.
         if cls == "session-records":
             selected = select(cutoff_ns)
-        # S1: anchor FD-based (st_dev, mnt_id) against canonical class roots (never dirname(first_file)).
-        root_mounts = _verify_selected_mounts(cls, selected, open_fds=open_fds)
         strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
         session_hl_exclude = cls in SESSION_LEVEL_HARDLINK_CLASSES
         # SF-R2-2 & SF-6: bypass generic mtime cutoff for filename-UTC `pg-hot-dumps-old` and `days: 0` `ont-v2-frozen`.
@@ -2367,11 +2367,20 @@ def do_upload(cls, now):
         # Atomic snapshot class `ont-v2-frozen` relies on full-manifest `_dedup_match` (`manifest_already_verified`).
         use_delta = cls != "ont-v2-frozen"
         covered, corrupt_manifests = load_covered_entries(state, cls) if use_delta else (set(), [])
-        rows, metas, sessions, links, excluded_hl, excluded_covered = [], {}, 0, 0, 0, 0
+        kept_judged, left_sessions, left_bytes, excluded_covered = 0, 0, 0, 0
+        cutoff_read_ns = cutoff_ns
+        if cls == "agy-sessions":
+            selected, excluded_covered, kept_judged, left_sessions, left_bytes = _filter_agy_units(
+                selected, held, covered, real_cache
+            )
+            cutoff_read_ns = cutoff_ns + 1
+        # S1: anchor FD-based (st_dev, mnt_id) against canonical class roots (never dirname(first_file)).
+        root_mounts = _verify_selected_mounts(cls, selected, open_fds=open_fds)
+        rows, metas, sessions, links, excluded_hl = [], {}, 0, 0, 0
         for files, nlinks in selected:
             try:
                 got = read_session(
-                    files, cutoff_ns, strict_hardlinks=strict_hl,
+                    files, cutoff_read_ns, strict_hardlinks=strict_hl,
                     open_fds=open_fds, root_mounts=root_mounts, check_mtime=check_mtime,
                 )
             except Stop as s:
@@ -2396,8 +2405,8 @@ def do_upload(cls, now):
             nothing = {"state": "nothing_selected"}
             if excluded_hl:
                 nothing["excluded_unsafe_hardlink"] = excluded_hl
-            if kept_held:
-                nothing["kept_held"] = kept_held
+            _put_pos(nothing, kept_held=kept_held, kept_judged=kept_judged,
+                     left_sessions=left_sessions, left_bytes=left_bytes)
             if excluded_covered:
                 nothing["reason"] = "delta_empty"
                 nothing["excluded_covered"] = excluded_covered
@@ -2410,8 +2419,8 @@ def do_upload(cls, now):
         existing = _dedup_match(records, cls, sha, remote, row["dir"], rsha, listing_by_name)
         if existing is not None:
             out = {"state": "nothing_selected", "reason": "manifest_already_verified", "existing_id": existing["id"]}
-            if kept_held:
-                out["kept_held"] = kept_held
+            _put_pos(out, kept_held=kept_held, kept_judged=kept_judged,
+                     left_sessions=left_sessions, left_bytes=left_bytes)
             raise Stop(0, None, out)
         rid = f"{cls}-older-{row['days']}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
         # R38: the tool never overwrites a remote object, nor a record or a manifest: an id already used fails.
@@ -2425,8 +2434,8 @@ def do_upload(cls, now):
         }
         if excluded_hl:
             rec["excluded_unsafe_hardlink"] = excluded_hl
-        if kept_held:
-            rec["kept_held"] = kept_held
+        _put_pos(rec, kept_held=kept_held, kept_judged=kept_judged,
+                 left_sessions=left_sessions, left_bytes=left_bytes)
         if excluded_covered:
             rec["excluded_covered"] = excluded_covered
         if corrupt_manifests:
@@ -3620,6 +3629,152 @@ def repo_protected(path):
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return True
+
+
+def _put_pos(d, **kw):
+    d.update((k, v) for k, v in kw.items() if v)
+
+
+def archive_bounds():
+    return 2_000_000_000, 40_000
+
+
+def _cut_units(units, max_bytes, max_files):
+    taken, ub_sum, uf_sum, ls, lb, full = [], 0, 0, 0, 0, False
+    for u in units:
+        ub, uf = u[0], u[1]
+        if full or (taken and (ub_sum + ub > max_bytes or uf_sum + uf > max_files)):
+            full, ls, lb = True, ls + 1, lb + ub
+        else:
+            taken.append(u)
+            ub_sum, uf_sum = ub_sum + ub, uf_sum + uf
+            full = ub_sum >= max_bytes or uf_sum >= max_files
+    return taken, ls, lb
+
+
+def _cwd_protected(v):
+    """True when a session/conversation cwd fails N/P. An existing path must be a dir clear of N and P; a gone
+    directory is judged by its name as written and by the real path of its nearest existing parent with N and P.
+    A path that exists and is not a directory, is relative, or cannot be read is protected (True)."""
+    if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
+        return True
+    try:
+        v.encode("utf-8")
+        if name_protected(v):
+            return True
+        try:
+            os.lstat(v)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        else:
+            return (not os.path.isdir(v)) or repo_protected(v)
+        cur = os.path.normpath(v)
+        tail = []
+        while True:
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            tail.append(os.path.basename(cur))
+            cur = parent
+            try:
+                os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if not os.path.isdir(cur):
+                return True
+            real_parent = os.path.realpath(cur)
+            if name_protected(real_parent) or name_protected(os.path.join(real_parent, *reversed(tail))):
+                return True
+            return repo_protected(real_parent)
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        return True
+
+
+def _cwd_protected_cached(path, cache):
+    cwds = cache.setdefault("cwds", {})
+    if path not in cwds:
+        cwds[path] = _cwd_protected(path)
+    return cwds[path]
+
+
+def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_inos, cache):
+    try:
+        if not isinstance(sid, str) or not UUID_RE.fullmatch(sid) or not isinstance(key, str) or "/" not in key:
+            return "bad_unit"
+        if active_ids is None or open_inos is None:
+            return "proc_unreadable"
+        if sid.lower() in active_ids:
+            return "active"
+        if not rows:
+            return "empty"
+        uc = cache if isinstance(cache, dict) else {}
+        uc.setdefault("parents", {})
+        if _agy_session_held(key, rows, db_rel, held, uc, allow_absent=False):
+            return "held"
+        db_rel = db_rel or f"{key.rsplit('/', 1)[0]}/conversations/{sid.lower()}.db"
+        paths, err = _agy_db_uris(db_rel if db_rel.startswith("/") else "/" + db_rel)
+        if err or not paths:
+            return "uri_unreadable"
+        if any(_cwd_protected_cached(p, uc) for p in paths):
+            return "protected_cwd"
+        if isinstance(brain_dir, str) and brain_dir:
+            try:
+                bst = os.lstat(brain_dir)
+            except FileNotFoundError:
+                bst = None
+            if bst is not None and (stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode)):
+                return "not_regular"
+            if bst is not None and dir_has_repo(brain_dir):
+                return "repo"
+        for r in rows:
+            rp = r.get("path") if isinstance(r, dict) else None
+            if not isinstance(rp, str) or not rp:
+                return "bad_unit"
+            fd, pfd = _open_abs_nofollow("/" + rp)
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd); os.close(pfd)
+            if not stat.S_ISREG(st.st_mode):
+                return "not_regular"
+            if st.st_nlink != 1:
+                return "hardlink"
+            if (st.st_dev, st.st_ino) in open_inos:
+                return "open"
+        return "go"
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        return "unreadable"
+
+
+def _filter_agy_units(selected, held, covered, cache):
+    active_ids, open_inos = _active_agy_session_ids(), open_inodes()
+    if open_inos is None:
+        raise refuse("proc_unreadable")
+    go, excluded_cov, kept_judged = [], 0, 0
+    for files, nlinks in selected:
+        try:
+            sts = [os.lstat(p) for p, _ in files]
+        except OSError:
+            kept_judged += 1
+            continue
+        if covered and files and all(
+            stat.S_ISREG(st.st_mode) and (rel(p), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) in covered
+            for (p, _), st in zip(files, sts)
+        ):
+            excluded_cov += 1
+            continue
+        units, bad = agy_sessions_of([{"path": rel(p)} for p, _ in files])
+        if bad or len(units) != 1 or agy_unit_verdict(*units[0], held, active_ids, open_inos, cache) != "go":
+            kept_judged += 1
+            continue
+        go.append((sum(s for _, s in files), len(files), max(st.st_mtime_ns for st in sts), units[0][0], files, nlinks))
+    go.sort(key=lambda u: (u[2], u[3]))
+    taken, left_s, left_b = _cut_units(go, *archive_bounds())
+    return [(u[4], u[5]) for u in taken], excluded_cov, kept_judged, left_s, left_b
 
 
 def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
@@ -4856,8 +5011,8 @@ def _active_agy_session_ids():
     return active
 
 
-def select_agy_sessions(cutoff_ns):
-    """AGY session UUID `brain/<sid>` and `conversations/<sid>*` strictly >14d old, excluding active sessions."""
+def select_agy_sessions(cutoff_ns, keep_active=False):
+    """AGY session UUID `brain/<sid>` and `conversations/<sid>*` at or before `cutoff_ns`."""
     root = os.environ.get("AP_ARCHIVE_AGY_ACCOUNTS") or DEFAULT_AGY_ACCOUNTS
     active_ids = _active_agy_session_ids()
     accounts = lsdir(root)
@@ -4875,7 +5030,7 @@ def select_agy_sessions(cutoff_ns):
                 continue
             for e in entries:
                 sid = e.name.split(".", 1)[0]
-                if not UUID_RE.fullmatch(sid) or sid.lower() in active_ids:
+                if not UUID_RE.fullmatch(sid) or (not keep_active and sid.lower() in active_ids):
                     continue
                 try:
                     est = e.stat(follow_symlinks=False)
@@ -4948,6 +5103,18 @@ def do_plan(cls, now):
             out["kept_held"] = kept_held
         return out
     now_ns = int(now.timestamp()) * 10**9
+    if cls == "agy-sessions":
+        covered, _ = load_covered_entries(State(), cls)
+        raw = select_agy_sessions(cutoff_ns + 1, keep_active=True)
+        sessions, _, kept_judged, left_sessions, left_bytes = _filter_agy_units(raw, held, covered, real_cache)
+        _verify_selected_mounts(cls, sessions)
+        out = {
+            "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),
+            "files": sum(len(f) for f, _ in sessions), "bytes": sum(s for f, _ in sessions for _, s in f),
+            "links_skipped": sum(n for _, n in sessions),
+        }
+        _put_pos(out, kept_judged=kept_judged, left_sessions=left_sessions, left_bytes=left_bytes)
+        return out
     sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
     excluded_hl = 0
     if cls in SESSION_LEVEL_HARDLINK_CLASSES:
