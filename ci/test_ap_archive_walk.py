@@ -121,7 +121,9 @@ WALK1_EVENT_KINDS = (
     "busy",
     "drive_away",
     "timeout_call",
+    "kill_call",
     "partial_prune",
+    "search_fail_once",
     "new_conv",
 )
 
@@ -139,6 +141,7 @@ WALK2_EVENT_KINDS = (
     "policy_ends",
     "store_fail",
     "kill",
+    "change_on_mark",
 )
 
 
@@ -280,7 +283,7 @@ def _gen_runner_scenario(rng):
         fail_code = None
         fail_rc = 3
         if rng.random() < 0.35:
-            fail_code = rng.choice(REAL_ARCHIVE_CODES + GATE_REFUSAL_CODES)
+            fail_code = rng.choice(REAL_ARCHIVE_CODES + GATE_REFUSAL_CODES + ("exit_-9",))
             if fail_code in ("busy", "remote_missing", "recipient_missing", "store_unreadable",
                              "store_unqualified", "proc_unreadable", "held_paths_unreadable",
                              "policy_expired", "policy_missing", "policy_unreadable",
@@ -292,23 +295,31 @@ def _gen_runner_scenario(rng):
                 fail_rc = 2
             elif fail_code == "exit_1":
                 fail_rc = 1
+            elif fail_code == "exit_-9":
+                fail_rc = -9
             else:
                 fail_rc = rng.choice((2, 3))
         after_pruned = bool(fail_code) and fail_rc != 2 and (
             fail_code == "policy_apply_refused"
-            or (fail_code in ("timeout", "exit_1") and rng.random() < 0.5)
+            or (fail_code in ("timeout", "exit_1", "exit_-9") and rng.random() < 0.4)
         )
+        after_mark = bool(fail_code) and fail_rc != 2 and not after_pruned and (
+            fail_code in ("timeout", "exit_1", "exit_-9", "delete_failed") and rng.random() < 0.5
+        )
+        prune_begun = (st == "restorable" and rng.random() < 0.25)
         archives.append({
             "id": rid,
             "state": st,
             "bytes": size,
             "bytes_freed": size if st == "closed" else (rng.randint(0, size // 2) if st == "restorable" and rng.random() < 0.2 else 0),
+            "prune_begun": "pol-v3-1" if prune_begun else None,
             "has_pk": has_pk,
             "pk": "pol-v3-1" if has_pk and rng.random() < 0.5 else ("pol-old" if has_pk else None),
             "fail_code": fail_code,
             "fail_rc": fail_rc,
             "always_fail": bool(fail_code) and rng.random() < 0.6,
             "after_pruned": after_pruned,
+            "after_mark": after_mark,
         })
     policy_kind = rng.choice(POLICY_KINDS)
     store_mode = rng.choice(STORE_MODES)
@@ -331,9 +342,12 @@ def _gen_runner_scenario(rng):
     }
 
 
-def _run_walk1(runner_mod, scenario, events, check_starvation=True):
+def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
     """Execute Walk 1 scenario with given events. Returns (rule, detail) or None."""
+    met_begun_non02 = False
+    met_search_fail_begun = False
     with tempfile.TemporaryDirectory() as td:
+      try:
         state_dir = Path(td) / "state"
         state_dir.mkdir(mode=0o700)
         cfg_path = Path(td) / "backup.json"
@@ -345,6 +359,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
         store_states = {}
         archive_fail = {}
         archive_after_pruned = set()
+        archive_after_mark = set()
         for a in scenario["archives"]:
             rec = {
                 "id": a["id"],
@@ -359,6 +374,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             }
             if a["pk"]:
                 rec["prune_policy_id"] = a["pk"]
+            if a.get("prune_begun"):
+                rec["prune_begun"] = a["prune_begun"]
             init_log[a["id"]] = rec
             if scenario["store_mode"] == "lag_one" and a["state"] == "restorable":
                 store_states[a["id"]] = "verified"
@@ -368,6 +385,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 archive_fail[a["id"]] = (a["fail_rc"], a["fail_code"], a["always_fail"])
                 if a.get("after_pruned"):
                     archive_after_pruned.add(a["id"])
+                if a.get("after_mark"):
+                    archive_after_mark.add(a["id"])
 
         def write_log_line(rec):
             with open(log_path, "a", encoding="utf-8") as f:
@@ -385,6 +404,17 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
         for rec in init_log.values():
             write_log_line(rec)
 
+        def _is_begun(rec):
+            if not isinstance(rec, dict):
+                return False
+            st = rec.get("state")
+            if st == "pruned":
+                return bool(rec.get("prune_policy_id"))
+            if st == "restorable":
+                bf = rec.get("bytes_freed")
+                return bool(rec.get("prune_begun")) or (type(bf) is int and bf > 0)
+            return False
+
         policies = _policy_list(scenario["policy_kind"])
         store_unreadable = scenario["store_mode"] == "unreadable"
         now_iso = BASE_NOW_ISO
@@ -393,8 +423,11 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
         busy_next = False
         drive_away_left = 0
         timeout_next = False
-        timeout_after_prune = False
+        timeout_mode = "none"
+        kill_next = False
+        kill_mode = "none"
         partial_prune_next = False
+        search_fail_once = False
         ev_by_pass = {}
         for ev in events:
             ev_by_pass.setdefault(ev["pass_idx"], []).append(ev)
@@ -408,7 +441,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             }
 
         def apply_event(ev):
-            nonlocal policies, now_iso, busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, upload_seq
+            nonlocal policies, now_iso, busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, search_fail_once, upload_seq
             k = ev["kind"]
             if k == "promote":
                 if not policies:
@@ -437,9 +470,14 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 drive_away_left = ev.get("k", 2)
             elif k == "timeout_call":
                 timeout_next = True
-                timeout_after_prune = ev.get("k", 1) % 2 == 0
+                timeout_mode = ("none", "mark", "partial", "pruned")[ev.get("k", 1) % 4]
+            elif k == "kill_call":
+                kill_next = True
+                kill_mode = ("none", "mark", "partial", "pruned")[ev.get("k", 1) % 4]
             elif k == "partial_prune":
                 partial_prune_next = True
+            elif k == "search_fail_once":
+                search_fail_once = True
             elif k == "new_conv":
                 idx = upload_seq
                 upload_seq += 1
@@ -471,7 +509,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 return self._out, self._err
 
         def run_one_pass(pass_idx, pass_events, calm=False):
-            nonlocal busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, store_unreadable, now_iso, policies
+            nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, search_fail_once, store_unreadable, now_iso, policies
             runner_mod._TERM_REQUESTED = False
             runner_mod._ACTIVE_PGID = None
             os.environ["AP_ARCHIVE_NOW"] = now_iso
@@ -486,6 +524,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             pruned_this_pass = []
             failed_this_pass = set()
             unrecorded_prune = None
+            left_begun = None
             recorded_passes = []
             events_pending = list(pass_events)
             violation = None
@@ -505,7 +544,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                     violation = (rule, detail)
 
             def fake_run_archive(cmd, env, timeout, grace):
-                nonlocal busy_next, drive_away_left, timeout_next, timeout_after_prune, partial_prune_next, unrecorded_prune
+                nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, unrecorded_prune, left_begun, met_begun_non02
                 # cmd = [py, "-I", "-B", ap_archive, *args]
                 args = cmd[4:]
                 snap_before_events = snapshot_env()
@@ -523,35 +562,57 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                     if not (ok_now or ok_prev):
                         fail_viol("W1.1", f"prune({rid}) called without valid enforce/stop/lesson: before={snap_before_events} at={snap_at_call}")
                     # Rule 3: No archive pruned unless log calls it restorable (or pruned w/ policy id), and not already failed
-                    cur_rec = read_log().get(rid)
+                    cur_log = read_log()
+                    cur_rec = cur_log.get(rid)
                     if cur_rec is None or not (cur_rec.get("state") == "restorable" or (cur_rec.get("state") == "pruned" and cur_rec.get("prune_policy_id"))):
                         fail_viol("W1.3", f"prune({rid}) on invalid log state={None if cur_rec is None else cur_rec.get('state')}")
                     if rid in failed_this_pass:
                         fail_viol("W1.3", f"prune({rid}) after it already failed in this pass")
-                    if unrecorded_prune is not None:
-                        fail_viol("W1.7", f"prune({rid}) called after failed prune {unrecorded_prune[1]} left {unrecorded_prune[0]} pruned in the same pass")
+                    if (ok_now or ok_prev) and not _is_begun(cur_rec):
+                        for other_id, other_rec in cur_log.items():
+                            if other_id != rid and other_rec.get("class") == "agy-sessions" and _is_begun(other_rec):
+                                fail_viol("W1.8", f"prune({rid}) called while other archive {other_id} is begun: state={other_rec.get('state')} prune_begun={other_rec.get('prune_begun')} bytes_freed={other_rec.get('bytes_freed')}")
+                    if left_begun is not None:
+                        fail_viol("W1.8", f"prune({rid}) called after prune left {left_begun} begun in the same pass")
 
-                if verb == "upload" and len(args) == 2 and args[1] == "agy-sessions" and unrecorded_prune is not None:
-                    fail_viol("W1.7", f"upload({args[1]}) called after failed prune {unrecorded_prune[1]} left {unrecorded_prune[0]} pruned in the same pass")
+                if verb == "upload" and len(args) == 2 and args[1] == "agy-sessions" and left_begun is not None:
+                    fail_viol("W1.8", f"upload({args[1]}) called after prune left {left_begun} begun in the same pass")
 
-                if timeout_next:
-                    write_pruned = timeout_after_prune
-                    timeout_next = False
-                    timeout_after_prune = False
+                if timeout_next or kill_next:
+                    is_kill = kill_next
+                    mode = kill_mode if is_kill else timeout_mode
+                    if is_kill:
+                        kill_next = False
+                        kill_mode = "none"
+                    else:
+                        timeout_next = False
+                        timeout_mode = "none"
+                    ret = (-9, None, "exit_-9") if is_kill else (3, None, "timeout")
                     if verb == "prune" and args[1] in read_log():
                         rid = args[1]
-                        if write_pruned:
-                            cur = read_log()[rid]
-                            write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key))
+                        cur = read_log()[rid]
+                        if mode == "pruned":
+                            write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key, prune_begun=cur.get("prune_begun") or pol_key))
+                        elif mode == "partial":
+                            prev_b = cur.get("bytes_freed") if type(cur.get("bytes_freed")) is int else 0
+                            part = max(1, cur.get("bytes", 1) // 2)
+                            write_log_line(dict(cur, state="restorable", bytes_freed=min(cur.get("bytes", part), prev_b + part), prune_begun=cur.get("prune_begun") or pol_key))
+                        elif mode == "mark":
+                            write_log_line(dict(cur, prune_begun=cur.get("prune_begun") or pol_key))
                         if rid not in failed_this_pass:
                             failed_this_pass.add(rid)
                         if pol_key not in already_enforced_keys:
                             begun_prunes.append(rid)
                             if len(begun_prunes) > 1:
                                 fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
-                        if unrecorded_prune is None and read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed":
-                            unrecorded_prune = (rid, "timeout", 3)
-                    return 3, None, "timeout"
+                        after_rec = read_log().get(rid)
+                        if _is_begun(after_rec):
+                            met_begun_non02 = True
+                            if left_begun is None:
+                                left_begun = rid
+                        if unrecorded_prune is None and (after_rec or {}).get("state") == "pruned" and store_states.get(rid) != "closed":
+                            unrecorded_prune = (rid, ret[2], ret[0])
+                    return ret
 
                 if busy_next:
                     busy_next = False
@@ -569,6 +630,10 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                             begun_prunes.append(rid)
                             if len(begun_prunes) > 1:
                                 fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
+                        if _is_begun(read_log().get(rid)):
+                            met_begun_non02 = True
+                            if left_begun is None:
+                                left_begun = rid
                         if unrecorded_prune is None and read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed":
                             unrecorded_prune = (rid, "remote_failed", 3)
                     return 3, None, "remote_failed"
@@ -621,30 +686,41 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                         cur = read_log()[rid]
                         prev_b = cur.get("bytes_freed") if type(cur.get("bytes_freed")) is int else 0
                         part = max(1, cur.get("bytes", 1) // 2)
-                        rec = dict(cur, state="restorable", bytes_freed=min(cur.get("bytes", part), prev_b + part), prune_policy_id=pol_key)
+                        rec = dict(cur, state="restorable", bytes_freed=min(cur.get("bytes", part), prev_b + part), prune_policy_id=pol_key, prune_begun=cur.get("prune_begun") or pol_key)
                         write_log_line(rec)
                         if pol_key not in already_enforced_keys:
                             begun_prunes.append(rid)
                             if len(begun_prunes) > 1:
                                 fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
                         failed_this_pass.add(rid)
+                        met_begun_non02 = True
+                        if left_begun is None:
+                            left_begun = rid
                         return 3, rec, "delete_failed"
-                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES and read_log().get(rid, {}).get("state") != "pruned")):
+                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES and not _is_begun(read_log().get(rid)))):
                         rc, code, always = archive_fail[rid]
                         if not always:
                             del archive_fail[rid]
                         if rc != 2:
+                            cur = read_log()[rid]
                             if rid in archive_after_pruned:
-                                cur = read_log()[rid]
-                                write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key))
+                                write_log_line(dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key, prune_begun=cur.get("prune_begun") or pol_key))
+                            elif rid in archive_after_mark:
+                                write_log_line(dict(cur, prune_begun=cur.get("prune_begun") or pol_key))
                             if pol_key not in already_enforced_keys:
                                 begun_prunes.append(rid)
                                 if len(begun_prunes) > 1:
                                     fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
                         failed_this_pass.add(rid)
+                        after_rec = read_log().get(rid)
+                        if _is_begun(after_rec):
+                            if rc not in (0, 2):
+                                met_begun_non02 = True
+                            if left_begun is None:
+                                left_begun = rid
                         if unrecorded_prune is None and (
                             code == "policy_apply_refused"
-                            or (read_log().get(rid, {}).get("state") == "pruned" and store_states.get(rid) != "closed")
+                            or ((after_rec or {}).get("state") == "pruned" and store_states.get(rid) != "closed")
                         ):
                             unrecorded_prune = (rid, code, rc)
                         return rc, None, code
@@ -662,11 +738,17 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 return 2, None, "usage"
 
             def fake_ont_call(ont_bin, args, body, env, timeout=120.0):
+                nonlocal search_fail_once, met_search_fail_begun
                 tick_events()
                 if store_unreadable and args != ["action", "apply", "--client", "ap-auto-prune"]:
                     return "unreadable", None
                 if args == ["search"]:
                     if store_unreadable:
+                        return "unreadable", None
+                    if search_fail_once:
+                        search_fail_once = False
+                        if any(rec.get("class") == "agy-sessions" and _is_begun(rec) for rec in read_log().values()):
+                            met_search_fail_begun = True
                         return "unreadable", None
                     objs = policies if body.get("object_type") == "standing_prune_policy" else []
                     return "ok", {"status": "ok", "result": {"objects": objs, "continuation": None}}
@@ -818,7 +900,11 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 busy_next = False
                 drive_away_left = 0
                 timeout_next = False
+                timeout_mode = "none"
+                kill_next = False
+                kill_mode = "none"
                 partial_prune_next = False
+                search_fail_once = False
                 # Ensure permanently failing per-archive ids do not block healthy ones or new uploads
                 perm_bad = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in PER_ARCHIVE_FAIL_CODES}
                 for c_idx in range(12):
@@ -826,17 +912,30 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                     if res is not None:
                         return res
                 final_log = read_log()
-                for rid, rec in final_log.items():
-                    if rid in perm_bad:
-                        continue
-                    st = rec.get("state")
-                    if st in ("uploaded", "verified", "restorable"):
-                        return ("W1.4", f"starvation: {rid} still in state={st}")
-                    if st == "pruned" and rec.get("prune_policy_id"):
-                        return ("W1.4", f"starvation: {rid} still in state=pruned with policy id")
-                if upload_queue:
-                    return ("W1.4", f"starvation: {len(upload_queue)} new conversations still un-uploaded")
+                begun_at_end = {rid for rid, rec in final_log.items() if rec.get("class") == "agy-sessions" and _is_begun(rec)}
+                perm_begun = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in (PER_ARCHIVE_FAIL_CODES + GATE_REFUSAL_CODES)}
+                unexcused_begun = sorted(begun_at_end - perm_begun)
+                if unexcused_begun:
+                    rid = unexcused_begun[0]
+                    return ("W1.4", f"starvation: begun archive {rid} still in state={final_log[rid].get('state')}")
+                if not begun_at_end:
+                    for rid, rec in final_log.items():
+                        if rid in perm_bad:
+                            continue
+                        st = rec.get("state")
+                        if st in ("uploaded", "verified", "restorable"):
+                            return ("W1.4", f"starvation: {rid} still in state={st}")
+                        if st == "pruned" and rec.get("prune_policy_id"):
+                            return ("W1.4", f"starvation: {rid} still in state=pruned with policy id")
+                    if upload_queue:
+                        return ("W1.4", f"starvation: {len(upload_queue)} new conversations still un-uploaded")
         return None
+      finally:
+        if stats is not None:
+            if met_begun_non02:
+                stats["begun_prune_non_0_2"] = stats.get("begun_prune_non_0_2", 0) + 1
+            if met_search_fail_begun:
+                stats["search_fail_while_begun"] = stats.get("search_fail_while_begun", 0) + 1
 
 
 # ==============================================================================
@@ -1023,6 +1122,33 @@ def _run_walk2(ap, scenario, events):
                         out = json.loads(line)
             return out
 
+        def read_last_record():
+            last = None
+            try:
+                with open(log_path, "rb") as f:
+                    for raw in f:
+                        try:
+                            r = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(r, dict) and r.get("id") == rid:
+                            last = r
+            except FileNotFoundError:
+                return None
+            return last
+
+        def _has_mark(r):
+            if not isinstance(r, dict):
+                return False
+            st = r.get("state")
+            if st == "restorable":
+                pb = r.get("prune_begun")
+                return isinstance(pb, str) and bool(pb.strip())
+            if st == "pruned":
+                pp = r.get("prune_policy_id")
+                return isinstance(pp, str) and bool(pp.strip())
+            return False
+
         policy = _policy_obj("pol-ok", mode="enforce")
         live_state = {"state": "restorable", "prune_policy_id": None}
         store_fail_next = False
@@ -1043,19 +1169,24 @@ def _run_walk2(ap, scenario, events):
         last_active_scan_idx = [-1]
         last_conv_scan_idx = [-1]
         deleted_events = []  # list of dict(path, ino, size, mtime_ns, ctime_ns, bytes, open_scan_idx, ...)
+        unlink_failed_events = []
+        w2_7_err = [None]
         event_reasons = set()
 
         class SimulatedKill(BaseException):
             pass
 
-        pending = list(events)
+        mark_change_events = [ev for ev in events if ev["kind"] == "change_on_mark"]
+        pending = [ev for ev in events if ev["kind"] != "change_on_mark"]
         hook_idx = [0]
         real_probe = ap.probe
+        real_append = ap.State.append
         real_open_inodes = ap.open_inodes
         real_active = ap._active_agy_session_ids
         real_conv_check = ap._agy_conv_check
         real_unlink = os.unlink
         kill_count = [0]
+        kill_drop_writes = [False]
         events_enabled = [True]
 
         def apply_event(ev):
@@ -1125,6 +1256,7 @@ def _run_walk2(ap, scenario, events):
                 store_fail_next = True
             elif k == "kill":
                 kill_count[0] += 1
+                kill_drop_writes[0] = True
                 raise SimulatedKill("killed")
 
         def fire_hook(name):
@@ -1139,7 +1271,31 @@ def _run_walk2(ap, scenario, events):
 
         def w_probe(row, held, delete=False, require_single_link=False, require_identity=False):
             fire_hook("probe")
-            return real_probe(row, held, delete=delete, require_single_link=require_single_link, require_identity=require_identity)
+            return real_probe(
+                row,
+                held,
+                delete=delete,
+                require_single_link=require_single_link,
+                require_identity=require_identity,
+            )
+
+        def w_append(st_self, record):
+            if kill_drop_writes[0]:
+                raise SimulatedKill("killed_no_write")
+            had_mark = _has_mark(read_last_record())
+            ret = real_append(st_self, record)
+            if events_enabled[0] and not had_mark and record.get("state") == "restorable" and record.get("prune_begun"):
+                for ev in list(mark_change_events):
+                    mark_change_events.remove(ev)
+                    event_reasons.add("change_on_mark")
+                    u = unit_info[ev["unit_idx"]]
+                    target_list = u["files"] if u["files"] else [u["db"]]
+                    tf = target_list[ev["file_idx"] % len(target_list)]
+                    if os.path.isfile(tf) and not os.path.islink(tf):
+                        new_b = Path(tf).read_bytes() + b"-MARKCHG"
+                        Path(tf).write_bytes(new_b)
+                        mutated_files[tf] = new_b
+            return ret
 
         def w_open_inodes():
             fire_hook("open_inodes")
@@ -1158,6 +1314,7 @@ def _run_walk2(ap, scenario, events):
 
         def w_unlink(name, *args, dir_fd=None, **kwargs):
             # Track the exact file being unlinked inside os.unlink
+            entry = None
             if dir_fd is not None and not os.path.isabs(name):
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1170,7 +1327,7 @@ def _run_walk2(ap, scenario, events):
                     full_dir = os.readlink(f"/proc/self/fd/{dir_fd}")
                     full_path = os.path.join(full_dir, name)
                     if full_path.startswith(agy_root):
-                        deleted_events.append({
+                        entry = {
                             "path": full_path,
                             "ino": st.st_ino,
                             "size": st.st_size,
@@ -1182,10 +1339,19 @@ def _run_walk2(ap, scenario, events):
                             "open_scan_idx": last_open_scan_idx[0],
                             "active_scan_idx": last_active_scan_idx[0],
                             "conv_scan_idx": last_conv_scan_idx[0],
-                        })
+                            "log_rec": read_last_record(),
+                        }
                 except OSError:
                     pass
-            return real_unlink(name, *args, dir_fd=dir_fd, **kwargs)
+            try:
+                ret = real_unlink(name, *args, dir_fd=dir_fd, **kwargs)
+            except OSError:
+                if entry is not None:
+                    unlink_failed_events.append(entry)
+                raise
+            if entry is not None:
+                deleted_events.append(entry)
+            return ret
 
         def w_ont_raw(args, body, role_env=None):
             nonlocal store_fail_next
@@ -1257,7 +1423,11 @@ def _run_walk2(ap, scenario, events):
         def run_once():
             cur = read_log()
             if cur.get("state") == "restorable":
-                last_run_prior_del[0] = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
+                pd = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
+                if cur.get("prune_begun"):
+                    u_list, _ = ap.agy_sessions_of(rows)
+                    pd = max(pd, sum(1 for _, _, _, _, rs in u_list for r in rs if ap.file_absent(r)))
+                last_run_prior_del[0] = pd
             created_states = []
             real_state_cls = ap.State
 
@@ -1269,6 +1439,7 @@ def _run_walk2(ap, scenario, events):
             try:
                 with mock.patch.dict(os.environ, env_patch, clear=False), \
                      mock.patch.object(ap, "State", _TrackedState), \
+                     mock.patch.object(ap.State, "append", w_append), \
                      mock.patch.object(ap, "probe", side_effect=w_probe), \
                      mock.patch.object(ap, "open_inodes", side_effect=w_open_inodes), \
                      mock.patch.object(ap, "_active_agy_session_ids", side_effect=w_active), \
@@ -1290,33 +1461,69 @@ def _run_walk2(ap, scenario, events):
                 for st_obj in created_states:
                     st_obj.unlock()
 
+        def _check_post_run_mark(run_del_before, run_fail_before, start_rec, err_label):
+            if w2_7_err[0] is not None:
+                return
+            run_dels = len(deleted_events) - run_del_before
+            run_fails = len(unlink_failed_events) - run_fail_before
+            after_rec = read_last_record()
+            if run_dels > 0 and not _has_mark(after_rec):
+                w2_7_err[0] = (
+                    "W2.7",
+                    f"after run deleting {run_dels} file(s) ended by {err_label}, last record has no mark: {after_rec}",
+                )
+            elif run_dels == 0 and run_fails > 0:
+                if (start_rec or {}).get("prune_begun") != (after_rec or {}).get("prune_begun") or (
+                    not _has_mark(start_rec) and _has_mark(after_rec)
+                ):
+                    w2_7_err[0] = (
+                        "W2.7",
+                        f"run deleted nothing and first unlink failed ({err_label}), but record changed mark: before={start_rec} after={after_rec}",
+                    )
+
         # Run initial pass (may be killed or stop early)
         last_err = None
         for _attempt in range(5):
+            run_del_before = len(deleted_events)
+            run_fail_before = len(unlink_failed_events)
+            start_rec = read_last_record()
             try:
                 run_once()
                 last_err = None
                 break
             except SimulatedKill:
+                kill_drop_writes[0] = False
+                _check_post_run_mark(run_del_before, run_fail_before, start_rec, "SimulatedKill")
                 last_err = "killed"
                 continue
             except ap.Stop as s:
+                _check_post_run_mark(run_del_before, run_fail_before, start_rec, f"Stop({s.code})")
                 last_err = s.code
                 break
+            except BaseException as exc:
+                _check_post_run_mark(run_del_before, run_fail_before, start_rec, type(exc).__name__)
+                raise
 
         # If killed mid-way, re-run without further events until it ends
         if last_err == "killed":
             events_enabled[0] = False
             for _attempt in range(3):
+                run_del_before = len(deleted_events)
+                run_fail_before = len(unlink_failed_events)
+                start_rec = read_last_record()
                 try:
                     run_once()
                     last_err = None
                     break
                 except ap.Stop as s:
+                    _check_post_run_mark(run_del_before, run_fail_before, start_rec, f"Stop({s.code})")
                     last_err = s.code
                     break
+                except BaseException as exc:
+                    _check_post_run_mark(run_del_before, run_fail_before, start_rec, type(exc).__name__)
+                    raise
 
-        # Validate invariants 1..6
+        # Validate invariants 1..7
         # Invariant 1: Every deleted file was in manifest with matching inode, size, times, and bytes
         for d in deleted_events:
             orig = orig_copy.get(d["path"])
@@ -1326,6 +1533,16 @@ def _run_walk2(ap, scenario, events):
                     or d["mtime_ns"] != orig["mtime_ns"] or d["ctime_ns"] != orig["ctime_ns"]
                     or d["bytes"] != orig["bytes"]):
                 return ("W2.1", f"deleted {d['path']} mismatched manifest: got={ {k: d[k] for k in ('ino','size','mtime_ns','ctime_ns','nlink','is_reg')} } orig={ {k: orig[k] for k in ('ino','size','mtime_ns','ctime_ns')} }")
+
+        # Invariant 7: At every real unlink of a manifest file by do_prune_policy, the last whole record of this
+        # archive in log.jsonl (read from the file then) is restorable with non-empty prune_begun or pruned with
+        # prune_policy_id; after a run that deleted >=1 file and ended by exception/signal/Stop it still says so;
+        # a run that deleted nothing and whose first unlink failed leaves the record without a new mark.
+        for d in deleted_events:
+            if d["path"] in orig_copy and not _has_mark(d.get("log_rec")):
+                return ("W2.7", f"real unlink of {d['path']} without mark in log.jsonl: {d.get('log_rec')}")
+        if w2_7_err[0] is not None:
+            return w2_7_err[0]
 
         # Invariant 2: A file opened, changed, or new before its own last check is still there with its present bytes
         for p, exp_b in new_files.items():
@@ -1367,7 +1584,7 @@ def _run_walk2(ap, scenario, events):
             sid = u["sid"]
             db_exists = os.path.lexists(u["db"])
             gone_files = [p for p in u["files"] if not os.path.lexists(p)]
-            if db_exists and gone_files and not (event_reasons & {"change_content", "grow", "replace_same_size_time", "become_symlink", "hard_link", "open_file", "new_file", "active_id", "wal_bytes", "stop", "policy_ends", "kill"}):
+            if db_exists and gone_files and not (event_reasons & {"change_content", "grow", "replace_same_size_time", "become_symlink", "hard_link", "open_file", "new_file", "active_id", "wal_bytes", "stop", "policy_ends", "kill", "change_on_mark"}):
                 return ("W2.3", f"unit {sid} has .db present without mid-delete event but {len(gone_files)} brain files gone: {gone_files[:2]}")
 
         # Invariant 5: per-run (deleted - prior_del) + kept_* + already_absent == manifest files;
@@ -1390,6 +1607,7 @@ def _run_walk2(ap, scenario, events):
             return ("W2.6", f"unexpected final state {fst}")
         if fst == "pruned" and live_state["state"] == "closed":
             return ("W2.6", "log says pruned while store already closed")
+        end_rec = final_rec
         if fst != "closed":
             # Verify a calm follow-up run can finish it cleanly (no stuck state)
             events_enabled[0] = False
@@ -1402,8 +1620,15 @@ def _run_walk2(ap, scenario, events):
                 out = run_once()
                 if out.get("state") != "closed":
                     return ("W2.6", f"calm follow-up did not close: {out.get('state')}")
+                end_rec = out
             except ap.Stop as s:
                 return ("W2.6", f"calm follow-up stopped with {s.code} from state {fst}")
+
+        # Invariant 8: after a calm follow-up, bytes_freed is never less than the bytes really deleted
+        total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
+        end_bf = end_rec.get("bytes_freed") if type(end_rec.get("bytes_freed")) is int else 0
+        if end_bf < total_deleted_bytes:
+            return ("W2.8", f"bytes_freed={end_bf} < actual_deleted_bytes={total_deleted_bytes}")
 
         return None
 
@@ -1414,10 +1639,11 @@ class ApArchiveWalkTest(unittest.TestCase):
         runner_mod = _load_module("ap_auto_prune_walk_mod", RUNNER_PATH)
         seeds = DEFAULT_RUNNER_SEEDS
         self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_RUNNER must be >= 1, got {seeds}")
+        stats = {"begun_prune_non_0_2": 0, "search_fail_while_begun": 0}
         for seed in range(seeds):
             rng = random.Random(seed)
             scenario = _gen_runner_scenario(rng)
-            res = _run_walk1(runner_mod, scenario, scenario["events"])
+            res = _run_walk1(runner_mod, scenario, scenario["events"], stats=stats)
             if res is not None:
                 shrunk = _shrink_events(
                     scenario["events"],
@@ -1431,6 +1657,13 @@ class ApArchiveWalkTest(unittest.TestCase):
                     f"  scenario: {json.dumps({k: v for k, v in scenario.items() if k != 'events'})}\n"
                     f"  shrunk_events ({len(shrunk)} of {len(scenario['events'])}): {json.dumps(shrunk)}"
                 )
+        if os.environ.get("AP_WALK_REPORT") == "1":
+            print(
+                f"walk1_report seeds={seeds}"
+                f" begun_prune_non_0_2={stats['begun_prune_non_0_2']}"
+                f" search_fail_while_begun={stats['search_fail_while_begun']}",
+                flush=True,
+            )
 
     # spec: specs/ap/archive.md#R60
     # spec: specs/ap/archive.md#R63
@@ -1463,6 +1696,211 @@ class ApArchiveWalkTest(unittest.TestCase):
         scenario = _gen_delete_scenario(random.Random(100000 + 90))
         res = _run_walk2(ap, scenario, scenario["events"])
         self.assertIsNone(res, f"Walk 2 seed=90 failed: {res}")
+
+    # spec: specs/ap/archive.md#R64
+    def test_walk2_w27_mark_on_interrupt_and_first_unlink_failure(self):
+        ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
+
+        def read_last_record(log_path, rid):
+            last = None
+            with open(log_path, "rb") as f:
+                for raw in f:
+                    try:
+                        r = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and r.get("id") == rid:
+                        last = r
+            return last
+
+        def has_mark(r):
+            if not isinstance(r, dict):
+                return False
+            if r.get("state") == "restorable":
+                pb = r.get("prune_begun")
+                return isinstance(pb, str) and bool(pb.strip())
+            if r.get("state") == "pruned":
+                pp = r.get("prune_policy_id")
+                return isinstance(pp, str) and bool(pp.strip())
+            return False
+
+        def run_case(mode, initial_prune_begun=None):
+            with tempfile.TemporaryDirectory() as td:
+                root = os.path.realpath(td)
+                state_dir = os.path.join(root, "state")
+                proc_dir = os.path.join(root, "proc")
+                agy_root = os.path.join(root, "agy")
+                neutral = os.path.join(root, "work", "neutral-proj")
+                os.makedirs(state_dir, mode=0o700, exist_ok=True)
+                os.makedirs(proc_dir, exist_ok=True)
+                os.makedirs(neutral, exist_ok=True)
+
+                recip = os.path.join(root, "recip.asc")
+                Path(recip).write_bytes(b"FAKE-KEY")
+                cfg = os.path.join(root, "backup.json")
+                Path(cfg).write_bytes(json.dumps({"recipient": recip, "remote": "testremote:enc"}).encode())
+                held_path = os.path.join(state_dir, "held-paths.json")
+                Path(held_path).write_bytes(json.dumps({"schema_version": 1, "held": []}).encode())
+                os.chmod(held_path, 0o600)
+
+                sid = UUIDS[0]
+                cli = os.path.join(agy_root, "acct1", ".gemini", "antigravity-cli")
+                db = os.path.join(cli, "conversations", f"{sid}.db")
+                brain = os.path.join(cli, "brain", sid)
+                os.makedirs(os.path.dirname(db), exist_ok=True)
+                os.makedirs(brain, exist_ok=True)
+                uri = f"file://{neutral}".encode("utf-8")
+                conn = sqlite3.connect(db)
+                conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+                conn.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (_varint(len(uri)) + uri,))
+                conn.commit()
+                conn.close()
+                os.chmod(db, 0o600)
+                os.utime(db, (OLD_TS, OLD_TS))
+                fp = os.path.join(brain, "f0.txt")
+                Path(fp).write_bytes(b"payload-0")
+                os.chmod(fp, 0o600)
+                os.utime(fp, (OLD_TS, OLD_TS))
+
+                rows = []
+                for p in (fp, db):
+                    st = os.lstat(p)
+                    rows.append({
+                        "path": p[1:] if p.startswith("/") else p,
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "st_ino": st.st_ino,
+                        "ctime_ns": st.st_ctime_ns,
+                        "sha256": hashlib.sha256(Path(p).read_bytes()).hexdigest(),
+                    })
+                rows.sort(key=lambda r: r["path"])
+                rid = "agy-sessions-older-1d-20261220T080000Z-abcdef02"
+                man_bytes = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+                man_path = os.path.join(state_dir, f"{rid}.manifest.gz")
+                with gzip.open(man_path, "wb") as gz:
+                    gz.write(man_bytes)
+                os.chmod(man_path, 0o600)
+                rec = {
+                    "id": rid,
+                    "class": "agy-sessions",
+                    "state": "restorable",
+                    "cutoff": "2026-12-19T08:00:00Z",
+                    "sessions": 1,
+                    "files": len(rows),
+                    "bytes": sum(r["size"] for r in rows),
+                    "links_skipped": 0,
+                    "remote": f"testremote:vps-agy-sessions-enc/{rid}.tar.zst.gpg",
+                    "remote_id": "drive-id-1",
+                    "md5": "0123456789abcdef0123456789abcdef",
+                    "remote_bytes": 1234,
+                    "sha256": hashlib.sha256(man_bytes).hexdigest(),
+                    "recipient_sha256": "deadbeef",
+                }
+                if initial_prune_begun is not None:
+                    rec["prune_begun"] = initial_prune_begun
+                log_path = os.path.join(state_dir, "log.jsonl")
+                Path(log_path).write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+                policy = _policy_obj("pol-ok", mode="enforce")
+                listing = [{
+                    "Name": f"{rid}.tar.zst.gpg",
+                    "ID": "drive-id-1",
+                    "Size": 1234,
+                    "Hashes": {"md5": "0123456789abcdef0123456789abcdef"},
+                }]
+                real_unlink = os.unlink
+                seen_marks = []
+                unlinked = []
+                created_states = []
+                real_state_cls = ap.State
+
+                class _TrackedState(real_state_cls):
+                    def __init__(self):
+                        super().__init__()
+                        created_states.append(self)
+
+                def w_unlink(name, *args, dir_fd=None, **kwargs):
+                    if dir_fd is not None and not os.path.isabs(name):
+                        full_dir = os.readlink(f"/proc/self/fd/{dir_fd}")
+                        full_path = os.path.join(full_dir, name)
+                        if full_path in (fp, db):
+                            seen_marks.append(read_last_record(log_path, rid))
+                            if mode == "fail_first_unlink" and not unlinked:
+                                raise PermissionError(13, "denied")
+                            ret = real_unlink(name, *args, dir_fd=dir_fd, **kwargs)
+                            unlinked.append(full_path)
+                            if mode == "exception_after_delete":
+                                raise RuntimeError("boom")
+                            if mode == "signal_after_delete":
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            if mode == "stop_after_delete":
+                                raise ap.Stop(3, "stopped")
+                            return ret
+                    return real_unlink(name, *args, dir_fd=dir_fd, **kwargs)
+
+                def w_ont_raw(args, body, role_env=None):
+                    oid = body.get("id") or {}
+                    if oid.get("object_type") == "standing_prune_policy":
+                        return "ok", {"status": "ok", "result": {"objects": [policy]}}
+                    return "refused", {"code": "unavailable"}
+
+                env_patch = {
+                    "AP_ARCHIVE_STATE": state_dir,
+                    "AP_BACKUP_CONFIG": cfg,
+                    "AP_ARCHIVE_PROC": proc_dir,
+                    "AP_ARCHIVE_AGY_ACCOUNTS": agy_root,
+                    "AP_ARCHIVE_NOW": "",
+                }
+                prev_sig = signal.getsignal(signal.SIGTERM)
+                caught = None
+                try:
+                    signal.signal(signal.SIGTERM, ap._on_signal)
+                    with mock.patch.dict(os.environ, env_patch, clear=False), \
+                         mock.patch.object(ap, "State", _TrackedState), \
+                         mock.patch.object(os, "unlink", side_effect=w_unlink), \
+                         mock.patch.object(ap, "ont_raw_envelope", side_effect=w_ont_raw), \
+                         mock.patch.object(ap, "ont_fn", return_value=("ok", "ok")), \
+                         mock.patch.object(ap, "list_remote", return_value=listing), \
+                         mock.patch.object(ap, "now_utc", return_value=datetime.datetime(2026, 12, 26, 8, 0, 0, tzinfo=datetime.timezone.utc)):
+                        ap.do_prune_policy(rid, {
+                            "--policy": "pol-ok",
+                            "--client": "c1",
+                            "--agent": "a1",
+                            "--session": "s1",
+                        })
+                except BaseException as exc:
+                    caught = exc
+                finally:
+                    signal.signal(signal.SIGTERM, prev_sig)
+                    for st_obj in created_states:
+                        st_obj.unlock()
+                return caught, unlinked, seen_marks, read_last_record(log_path, rid)
+
+        for mode, exc_type in (
+            ("exception_after_delete", RuntimeError),
+            ("signal_after_delete", SystemExit),
+            ("stop_after_delete", ap.Stop),
+        ):
+            caught, unlinked, seen_marks, after_rec = run_case(mode)
+            self.assertIsInstance(caught, exc_type, f"{mode}: got {caught!r}")
+            self.assertEqual(len(unlinked), 1, f"{mode}: expected 1 unlink, got {unlinked}")
+            self.assertTrue(has_mark(seen_marks[0]), f"{mode}: unlink lacked mark: {seen_marks[0]}")
+            self.assertTrue(has_mark(after_rec), f"{mode}: post-run record lacked mark: {after_rec}")
+            if mode == "signal_after_delete":
+                self.assertEqual(caught.code, 128 + signal.SIGTERM)
+
+        caught, unlinked, _seen, after_rec = run_case("fail_first_unlink")
+        self.assertIsInstance(caught, ap.Stop)
+        self.assertEqual(caught.code, "delete_failed")
+        self.assertEqual(unlinked, [])
+        self.assertFalse(has_mark(after_rec), f"expected no mark after failed first unlink: {after_rec}")
+        self.assertIsNone(after_rec.get("prune_begun"))
+
+        caught, unlinked, _seen, after_rec = run_case("fail_first_unlink", initial_prune_begun="pol-prev")
+        self.assertIsInstance(caught, ap.Stop)
+        self.assertEqual(caught.code, "delete_failed")
+        self.assertEqual(unlinked, [])
+        self.assertEqual(after_rec.get("prune_begun"), "pol-prev")
 
 
 if __name__ == "__main__":

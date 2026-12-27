@@ -108,6 +108,22 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         if rid in cfg.get("fail_prune", []): err(3, "delete_failed")
         cur = read_log()[rid]
         pol_key = args[args.index("--policy") + 1] if "--policy" in args else ""
+        if rid in cfg.get("fail_after_mark", {}):
+            spec = cfg["fail_after_mark"][rid]
+            append_log(dict(cur, prune_begun=pol_key))
+            if spec.get("sleep"): time.sleep(spec["sleep"])
+            if spec.get("sigkill"): os.kill(os.getpid(), signal.SIGKILL)
+            if spec.get("no_err"): sys.exit(spec.get("rc", 1))
+            err(spec.get("rc", 3), spec.get("code", "delete_failed"))
+        if rid in cfg.get("fail_after_partial", {}):
+            spec = cfg["fail_after_partial"][rid]
+            append_log(dict(cur, state="restorable", bytes_freed=spec.get("bytes_freed", 0), prune_begun=pol_key))
+            if spec.get("sleep"): time.sleep(spec["sleep"])
+            if spec.get("sigkill"): os.kill(os.getpid(), signal.SIGKILL)
+            if spec.get("no_err"): sys.exit(spec.get("rc", 1))
+            err(spec.get("rc", 3), spec.get("code", "delete_failed"))
+        if rid in cfg.get("timeout_no_mark", {}):
+            time.sleep(cfg["timeout_no_mark"][rid]); sys.exit(3)
         if rid in cfg.get("cut_partial_prune", {}):
             cut_b, rem_b = cfg["cut_partial_prune"].pop(rid)
             prev = cur.get("bytes_freed") if type(cur.get("bytes_freed")) is int else 0
@@ -116,7 +132,7 @@ FAKE_ARCHIVE = textwrap.dedent("""\
             save_cfg(); append_log(rec); err(3, "stopped")
         elif rid in cfg.get("prune_after_cut", {}):
             prev_b, rem_b = cfg["prune_after_cut"].pop(rid); save_cfg()
-            rec = dict(cur, state="pruned", bytes_freed=prev_b + rem_b, prune_policy_id=pol_key)
+            rec = dict(cur, state="closed", bytes_freed=prev_b + rem_b, prune_policy_id=pol_key)
         elif rid in cfg.get("fail_after_pruned", {}):
             spec = cfg["fail_after_pruned"][rid]
             if isinstance(spec, dict):
@@ -129,6 +145,8 @@ FAKE_ARCHIVE = textwrap.dedent("""\
                 err(spec.get("rc", 3), spec.get("code", "policy_apply_refused"))
             rec = dict(cur, state="pruned", prune_policy_id=pol_key, bytes_freed=spec)
             append_log(rec); err(3, "policy_apply_refused")
+        elif rid in cfg.get("prune_stay_restorable_marked", []):
+            rec = dict(cur, state="restorable", prune_begun=pol_key)
         elif rid in cfg.get("prune_stay_restorable", []):
             rec = dict(cur, state="restorable", bytes_freed=0)
         elif rid in cfg.get("prune_zero_freed", []):
@@ -136,7 +154,7 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         elif rid in cfg.get("close_pruned", []):
             rec = dict(cur, state="closed")
         else:
-            rec = dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key)
+            rec = dict(cur, state="closed", bytes_freed=cur.get("bytes", 0), prune_policy_id=pol_key)
         append_log(rec)
         if cfg.get("stop_after_prune") == rid:
             open(os.path.join(state, "STOP"), "w").close()
@@ -168,15 +186,20 @@ FAKE_ONT = textwrap.dedent("""\
     if cfg.get("unreadable"):
         sys.stdout.write("not json"); sys.exit(0)
     if args == ["search"]:
-        objs = cfg.get("policies", []) if body.get("object_type") == "standing_prune_policy" else []
-        print(json.dumps({"status": "ok", "result": {"objects": objs, "continuation": None}}))
         n_s = cfg.get("_search_calls", 0) + 1
         cfg["_search_calls"] = n_s
+        fail_s = cfg.get("fail_search_once")
+        if fail_s == n_s:
+            cfg["fail_search_once"] = None
+            json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
+            sys.stdout.write("not json"); sys.exit(0)
+        objs = cfg.get("policies", []) if body.get("object_type") == "standing_prune_policy" else []
+        print(json.dumps({"status": "ok", "result": {"objects": objs, "continuation": None}}))
         if cfg.get("stop_on_search") == n_s:
             open(os.path.join(state, "STOP"), "w").close()
         if cfg.get("clock_on_search") == n_s:
             open(os.path.join(state, "fake_clock"), "w").write(cfg["clock_on_search_iso"])
-        if cfg.get("stop_on_search") or cfg.get("clock_on_search"):
+        if cfg.get("stop_on_search") or cfg.get("clock_on_search") or fail_s is not None:
             json.dump(cfg, open(os.path.join(state, "fake_ont.json"), "w"))
     elif args == ["fn", "sql_auto_prune_gate_ok"]:
         if cfg.get("gate_error"):
@@ -428,7 +451,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.clear_logs()
         out2 = self.run_runner()
         pruned2 = [c[1] for c in self.archive_calls() if c[0] == "prune"]
-        self.assertEqual(set(pruned2), {"g1", "g2", "g3"})
+        self.assertEqual(set(pruned2), {"g2", "g3"})
         self.assertEqual(out2["freed_bytes"], 500)
 
     # spec: specs/ap/archive.md#R65
@@ -967,7 +990,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", None, 2, 0))
         log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual(log_by_id["r1"]["state"], "closed")
-        self.assertEqual(log_by_id["r2"]["state"], "pruned")
+        self.assertEqual(log_by_id["r2"]["state"], "closed")
 
         # Cell 3: next pass with store still refusing -> no second prune and no upload
         self.clear_logs()
@@ -1016,7 +1039,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out_d["status"], cs_d["error"], cs_d["pruned"], cs_d["failed_archives"]), ("ok", None, 2, 0))
         log_d = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual(log_d["r1"]["state"], "closed")
-        self.assertEqual(log_d["r2"]["state"], "pruned")
+        self.assertEqual(log_d["r2"]["state"], "closed")
 
         # (b) same as (a) with exit 1 and no error line -> one prune, no upload, exit_1
         self.clear_logs()
@@ -1084,7 +1107,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual((out_c["status"], cs_c["error"], cs_c["pruned"], cs_c["failed_archives"]), ("ok", None, 2, 0))
         log_c = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual(log_c["r1"]["state"], "closed")
-        self.assertEqual(log_c["r2"]["state"], "pruned")
+        self.assertEqual(log_c["r2"]["state"], "closed")
         self.assertEqual(out_c["failed_ids"], [])
 
         # (b) r1 restorable with the same refusal -> r2 has its turn, no failure
@@ -1102,6 +1125,135 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2", "n1"])
         members_b = self.passes()[-1]["parameters"]["members"]
         self.assertFalse(any(m["member"].startswith(("archive:", "class:")) for m in members_b))
+
+    # spec: specs/ap/archive.md#R65
+    def test_begun_archive_stops_class_and_runs_first_next_pass(self):
+        cases = (
+            ("timeout_partial", {"fail_after_partial": {"r1": {"bytes_freed": 500, "sleep": 10}}}, "timeout", 500, ("--verb-timeout", "0.2", "--term-grace", "0.1")),
+            ("kill_mark", {"fail_after_mark": {"r1": {"sigkill": True}}}, "exit_-9", 0, ()),
+            ("exit1_mark", {"fail_after_mark": {"r1": {"rc": 1, "no_err": True}}}, "exit_1", 0, ()),
+            ("exit3_mark", {"fail_after_mark": {"r1": {"rc": 3, "code": "delete_failed"}}}, "delete_failed", 0, ()),
+        )
+        for name, acfg, want_code, want_freed, extra in cases:
+            with self.subTest(case=name):
+                self.clear_logs()
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               make_rec("r1", state="restorable", size=900),
+                               make_rec("r2", state="restorable", size=200)])
+                self.set_archive_cfg(dict(acfg, uploads={"agy-sessions": [make_rec("n1", state="verified", size=40)]}))
+                out = self.run_runner(extra=extra)
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], out["freed_bytes"]), ("degraded", want_freed))
+                self.assertEqual((cs["error"], cs["pruned"], cs["failed_archives"], cs["uploaded"]), (want_code, 0, 1, 0))
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+                self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+                members = self.passes()[-1]["parameters"]["members"]
+                self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": want_code, "detail": ""}, members)
+                self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": want_code, "detail": ""}, members)
+                saved_log = (self.state / "log.jsonl").read_text()
+                saved_last = (self.state / "auto-prune-last.json").read_text()
+                self.clear_logs()
+                (self.state / "log.jsonl").write_text(saved_log)
+                (self.state / "auto-prune-last.json").write_text(saved_last)
+                self.set_archive_cfg({})
+                out2 = self.run_runner()
+                cs2 = out2["classes"]["agy-sessions"]
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+                self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", None, 2, 0))
+
+        # Policy search failing once on pruned r1 and on begun restorable r1 ends the pass with policy_changed
+        for name, r1_rec in (
+            ("search_fail_pruned", make_rec("r1", state="pruned", size=900, bytes_freed=900, prune_policy_id="pol-v3-1")),
+            ("search_fail_begun_restorable", make_rec("r1", state="restorable", size=900, prune_begun="pol-v3-1")),
+        ):
+            with self.subTest(case=name):
+                self.clear_logs()
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")], "fail_search_once": 2})
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               r1_rec,
+                               make_rec("r2", state="restorable", size=200)])
+                self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual(out["reason"], "policy_changed")
+                self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+                self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+                self.assertEqual((cs["pruned"], cs["uploaded"]), (0, 0))
+                saved_log = (self.state / "log.jsonl").read_text()
+                self.clear_logs()
+                (self.state / "log.jsonl").write_text(saved_log)
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                self.set_archive_cfg({"close_pruned": ["r1"]})
+                out2 = self.run_runner()
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+                self.assertEqual(out2["status"], "ok")
+
+        # Gate refusal before the prune on a begun restorable r1 ends the class, then next pass r1 first then r2
+        self.clear_logs()
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")],
+                          "gate_answers": {"ap-archive:agy-sessions:r1": "active_hold_blocks_prune"}})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900, prune_begun="pol-v3-1"),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual(out["status"], "degraded")
+        self.assertEqual((cs["error"], cs["pruned"], cs["gate_blocked"], cs["failed_archives"], cs["uploaded"]),
+                         ("active_hold_blocks_prune", 0, 1, 1, 0))
+        self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        saved_log = (self.state / "log.jsonl").read_text()
+        saved_last = (self.state / "auto-prune-last.json").read_text()
+        self.clear_logs()
+        (self.state / "log.jsonl").write_text(saved_log)
+        (self.state / "auto-prune-last.json").write_text(saved_last)
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.set_archive_cfg({})
+        out2 = self.run_runner()
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+        self.assertEqual((out2["status"], out2["classes"]["agy-sessions"]["pruned"]), ("ok", 2))
+
+        # Exit 3 and timeout without a mark: r2 has its turn and sending goes on
+        for name, acfg, want_code, extra in (
+            ("exit3_unmarked", {"fail_prune": ["r1"]}, "delete_failed", ()),
+            ("timeout_unmarked", {"timeout_no_mark": {"r1": 10}}, "timeout", ("--verb-timeout", "0.2", "--term-grace", "0.1")),
+        ):
+            with self.subTest(case=name):
+                self.clear_logs()
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               make_rec("r1", state="restorable", size=900),
+                               make_rec("r2", state="restorable", size=200)])
+                self.set_archive_cfg(dict(acfg, uploads={"agy-sessions": [make_rec("n1", state="verified", size=40)]}))
+                out = self.run_runner(extra=extra)
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["failed_archives"], cs["uploaded"]),
+                                 ("degraded", None, 2, 1, 1))
+                self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2", "n1"])
+                members = self.passes()[-1]["parameters"]["members"]
+                self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": want_code, "detail": ""}, members)
+                self.assertFalse(any(m["member"] == "class:agy-sessions" for m in members))
+
+    # spec: specs/ap/archive.md#R65
+    def test_k8_cell_f_exit_zero_with_mark_ends_class_degraded(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"prune_stay_restorable_marked": ["r1"],
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual(out["status"], "degraded")
+        self.assertEqual((cs["error"], cs["pruned"], cs["failed_archives"], cs["uploaded"]),
+                         ("prune_unfinished", 0, 1, 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
+        self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
 
 
 if __name__ == "__main__":
