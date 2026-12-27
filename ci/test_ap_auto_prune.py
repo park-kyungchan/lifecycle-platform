@@ -520,7 +520,7 @@ class ApAutoPruneTest(unittest.TestCase):
         self.clear_logs(); self.seed_log([make_rec("cut3", state="restorable", size=900)])
         self.set_archive_cfg({"fail_after_pruned": {"cut3": 700}})
         out3 = self.run_runner()
-        self.assertEqual((out3["reason"], out3["freed_bytes"]), ("policy_changed", 700))
+        self.assertEqual((out3["status"], out3["reason"], out3["freed_bytes"]), ("degraded", "nothing_to_do", 700))
 
     # spec: specs/ap/archive.md#R65
     def test_busy_skips_class_and_error_records_failed_member(self):
@@ -923,6 +923,21 @@ class ApAutoPruneTest(unittest.TestCase):
         out = self.run_runner()
         self.assertEqual([c for c in self.archive_calls() if c[0] == "prune"], [])
         self.assertEqual(out["reason"], "stopped")
+
+    # spec: specs/ap/archive.md#R65
+    def test_policy_apply_refused_fails_archive_and_continues(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"fail_after_pruned": {"r1": 700}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], out["reason"], out["freed_bytes"]), ("degraded", "pruned", 900))
+        self.assertEqual((cs["error"], cs["pruned"], cs["failed_archives"]), (None, 1, 1))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "policy_apply_refused", "detail": ""}, members)
 
 
 if __name__ == "__main__":

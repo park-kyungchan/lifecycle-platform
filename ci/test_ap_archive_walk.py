@@ -39,9 +39,17 @@ PAST_ISO = "2026-12-19T08:00:00Z"
 OLD_TS = int(datetime.datetime(2026, 12, 10, 8, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
 DAY = 86400
 
+def _seed_count(name, default):
+    raw = os.environ.get(name)
+    val = default if raw is None else int(raw)
+    if val < 1:
+        raise ValueError(f"{name} must be >= 1, got {val}")
+    return val
+
+
 SCALE = max(1, int(os.environ.get("AP_WALK_SCALE", "1")))
-DEFAULT_RUNNER_SEEDS = int(os.environ.get("AP_WALK_SEEDS_RUNNER", str(120 * SCALE)))
-DEFAULT_DELETE_SEEDS = int(os.environ.get("AP_WALK_SEEDS_DELETE", str(60 * SCALE)))
+DEFAULT_RUNNER_SEEDS = _seed_count("AP_WALK_SEEDS_RUNNER", 120 * SCALE)
+DEFAULT_DELETE_SEEDS = _seed_count("AP_WALK_SEEDS_DELETE", 60 * SCALE)
 
 UUIDS = (
     "11111111-1111-4111-8111-111111111111",
@@ -969,9 +977,13 @@ def _run_walk2(ap, scenario, events):
         mutated_files = {}  # abs_path -> expected bytes at mutation time
         new_files = {}  # abs_path -> expected bytes
         opened_files = {}  # abs_path -> hook_idx when opened
+        live_id_since = {}  # sid -> hook_idx when active_id was set (latest cmdline entry)
+        live_wal_since = {}  # sid -> hook_idx when non-empty -wal was written
         hl_seq = [0]
         last_open_scan_idx = [-1]
-        deleted_events = []  # list of dict(path, ino, size, mtime_ns, ctime_ns, bytes, open_scan_idx)
+        last_active_scan_idx = [-1]
+        last_conv_scan_idx = [-1]
+        deleted_events = []  # list of dict(path, ino, size, mtime_ns, ctime_ns, bytes, open_scan_idx, ...)
         event_reasons = set()
 
         class SimulatedKill(BaseException):
@@ -1038,9 +1050,12 @@ def _run_walk2(ap, scenario, events):
                 pdir = os.path.join(proc_dir, "77")
                 os.makedirs(pdir, exist_ok=True)
                 Path(os.path.join(pdir, "cmdline")).write_bytes(u["sid"].encode())
+                live_id_since.clear()
+                live_id_since[u["sid"]] = hook_idx[0]
             elif k == "wal_bytes" and os.path.isdir(os.path.dirname(u["db"])):
                 wp = u["db"] + "-wal"
                 Path(wp).write_bytes(b"WAL-BYTES")
+                live_wal_since.setdefault(u["sid"], hook_idx[0])
             elif k == "stop":
                 Path(stop_path).write_bytes(b"")
             elif k == "policy_ends":
@@ -1074,10 +1089,12 @@ def _run_walk2(ap, scenario, events):
 
         def w_active():
             fire_hook("active")
+            last_active_scan_idx[0] = hook_idx[0]
             return real_active()
 
         def w_conv_check(key, db_rel):
             fire_hook("conv_check")
+            last_conv_scan_idx[0] = hook_idx[0]
             return real_conv_check(key, db_rel)
 
         def w_unlink(name, *args, dir_fd=None, **kwargs):
@@ -1104,6 +1121,8 @@ def _run_walk2(ap, scenario, events):
                             "is_reg": stat.S_ISREG(st.st_mode),
                             "bytes": data,
                             "open_scan_idx": last_open_scan_idx[0],
+                            "active_scan_idx": last_active_scan_idx[0],
+                            "conv_scan_idx": last_conv_scan_idx[0],
                         })
                 except OSError:
                     pass
@@ -1267,6 +1286,12 @@ def _run_walk2(ap, scenario, events):
                 # Only fail if opened before the open_inodes() scan passed to its delete.
                 if d is None or open_idx <= d["open_scan_idx"]:
                     return ("W2.2", f"opened file {p} was deleted after its open_inodes check (open={open_idx}, scan={d and d['open_scan_idx']})")
+        for d in deleted_events:
+            sid = orig_copy[d["path"]]["sid"] if d["path"] in orig_copy else None
+            if sid in live_id_since and (live_id_since[sid] <= d["open_scan_idx"] or live_id_since[sid] <= d["active_scan_idx"]):
+                return ("W2.2", f"live conversation {sid} (active_id at {live_id_since[sid]}) lost {d['path']} (open_scan={d['open_scan_idx']}, active_scan={d['active_scan_idx']})")
+            if sid in live_wal_since and (live_wal_since[sid] <= d["open_scan_idx"] or live_wal_since[sid] <= d["conv_scan_idx"]):
+                return ("W2.2", f"live conversation {sid} (wal_bytes at {live_wal_since[sid]}) lost {d['path']} (open_scan={d['open_scan_idx']}, conv_scan={d['conv_scan_idx']})")
 
         # Invariant 4: Special conversations (protected_name, held, symlink, socket, repo) are whole at the end
         for u in unit_info:
@@ -1329,6 +1354,7 @@ class ApArchiveWalkTest(unittest.TestCase):
     def test_walk1_runner_random_walk(self):
         runner_mod = _load_module("ap_auto_prune_walk_mod", RUNNER_PATH)
         seeds = DEFAULT_RUNNER_SEEDS
+        self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_RUNNER must be >= 1, got {seeds}")
         for seed in range(seeds):
             rng = random.Random(seed)
             scenario = _gen_runner_scenario(rng)
@@ -1353,6 +1379,7 @@ class ApArchiveWalkTest(unittest.TestCase):
     def test_walk2_delete_random_walk(self):
         ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
         seeds = DEFAULT_DELETE_SEEDS
+        self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_DELETE must be >= 1, got {seeds}")
         for seed in range(seeds):
             rng = random.Random(100000 + seed)
             scenario = _gen_delete_scenario(rng)
