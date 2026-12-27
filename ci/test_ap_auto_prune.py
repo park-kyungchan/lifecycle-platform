@@ -260,7 +260,7 @@ class ApAutoPruneTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R65
     def test_monday_lesson_hours_edges(self):
         self.seed_log([make_rec("g1", state="restorable")])
-        for ts, quiet in (("2026-12-28T04:59:59Z", False), ("2026-12-28T05:00:00Z", True),
+        for ts, quiet in (("2026-12-28T03:59:59Z", False), ("2026-12-28T04:00:00Z", True),
                           ("2026-12-28T12:59:59Z", True), ("2026-12-28T13:00:00Z", False)):
             with self.subTest(ts=ts):
                 self.clear_logs()
@@ -681,10 +681,10 @@ class ApAutoPruneTest(unittest.TestCase):
             make_rec("g2", state="restorable", size=200),
         ])
         self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        self.set_archive_cfg({"clock_after_prune": {"g1": "2026-12-28T05:00:05Z"}})
+        self.set_archive_cfg({"clock_after_prune": {"g1": "2026-12-28T04:00:05Z"}})
         clock_file = self.state / "fake_clock"
         def fake_epoch():
-            ts = clock_file.read_text(encoding="utf-8").strip() if clock_file.exists() else "2026-12-28T04:59:50Z"
+            ts = clock_file.read_text(encoding="utf-8").strip() if clock_file.exists() else "2026-12-28T03:59:50Z"
             return mod.parse_utc(ts)
         old_term, old_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
         buf = io.StringIO()
@@ -701,15 +701,15 @@ class ApAutoPruneTest(unittest.TestCase):
             signal.signal(signal.SIGINT, old_int)
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue().strip().splitlines()[-1])
-        self.assertEqual((out["status"], out["reason"], out["ended_at"]), ("ok", "lesson_hours", "2026-12-28T05:00:05Z"))
+        self.assertEqual((out["status"], out["reason"], out["ended_at"]), ("ok", "lesson_hours", "2026-12-28T04:00:05Z"))
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["g1"])
         # One function answers both stop and lesson hours, and wait_for_host_room uses it.
         fd = mod.open_state_dir(str(self.state))
         try:
-            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T05:00:05Z")):
+            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T04:00:05Z")):
                 self.assertEqual(mod.stop_reason(fd), "lesson_hours")
                 self.assertEqual(mod.wait_for_host_room(0.05, 0.01, fd), "lesson_hours")
-            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T04:59:50Z")):
+            with mock.patch.object(mod, "current_epoch", return_value=mod.parse_utc("2026-12-28T03:59:50Z")):
                 self.assertIsNone(mod.stop_reason(fd))
                 (self.state / "STOP").write_text("", encoding="utf-8")
                 self.assertEqual(mod.stop_reason(fd), "stopped")

@@ -35,7 +35,7 @@ def current_epoch():
     return p if p is not None else time.time()
 def in_lesson_hours(epoch):
     t = dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc)
-    return t.weekday() == 0 and 5 <= t.hour < 13
+    return t.weekday() == 0 and 4 <= t.hour < 13
 def _kill_pgid(pgid, grace):
     for sig, wait in ((signal.SIGTERM, max(0.0, grace)), (signal.SIGKILL, 2.0)):
         try: os.killpg(pgid, sig)
