@@ -1489,8 +1489,7 @@ def _run_walk2(ap, scenario, events):
             if cur.get("state") == "restorable":
                 pd = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
                 if cur.get("prune_begun"):
-                    u_list, _ = ap.agy_sessions_of(rows)
-                    pd = max(pd, sum(1 for _, _, _, _, rs in u_list for r in rs if ap.file_absent(r)))
+                    pd = max(pd, len({d["path"] for d in deleted_events if d["path"] in orig_copy}))
                 last_run_prior_del[0] = pd
             created_states = []
             real_state_cls = ap.State
