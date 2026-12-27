@@ -232,7 +232,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 
 ## Evolve
 
-`ap evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--max-iterations <1..5>] [--record] [--store <path>]`: `specs/ap/evolve.md`. Bounded baseline-vs-candidate evaluation runner enforcing a 1..=5 iteration cap (`iteration_cap_exceeded`), emitting a structured JSON Proposal (`accept` or `reject`, never accepting an accuracy regression), and optionally recording the outcome to the work store via `record_eval_run` under role `measure`.
+`ap evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--record] [--store <path>]`: `specs/ap/evolve.md`. Runs the suite twice per side in ABBA order (`baseline`, `candidate`, `candidate`, `baseline`), reports per-side `runs`, means, and `spread` with `runs_per_side: 2` and optional `model`, emits verdict `accept`, `reject`, or `not_decided` (exiting 0 for all three), and optionally records whole-number candidate means to the work store via `record_eval_run` under role `measure`.
 
 ## The merge train
 

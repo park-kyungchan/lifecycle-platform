@@ -1,5 +1,5 @@
-//! `ap evolve` (`specs/ap/evolve.md`): bounded baseline-vs-candidate evaluation proposal generator
-//! enforcing a 1..=5 iteration cap and optional `record_eval_run` store recording.
+//! `ap evolve` (`specs/ap/evolve.md`): two-run ABBA baseline-vs-candidate evaluation proposal
+//! generator with spread-aware verdicts and optional `record_eval_run` store recording.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -8,9 +8,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const MIN_ITERATIONS: u32 = 1;
-pub const MAX_ITERATIONS: u32 = 5;
-pub const DEFAULT_ITERATIONS: u32 = 3;
+pub const RUNS_PER_SIDE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,7 +43,6 @@ pub struct Config {
     pub candidate: String,
     pub goal: Goal,
     pub suite: String,
-    pub max_iterations: u32,
     pub record: bool,
     pub store: Option<String>,
 }
@@ -57,14 +54,34 @@ pub struct EvalMetrics {
     pub pass_rate: f64,
     pub elapsed_ms: u64,
     pub cost_usd_micros: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideSpread {
+    pub pass_rate: f64,
+    pub elapsed_ms: u64,
+    pub cost_usd_micros: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SideSummary {
+    pub passed: f64,
+    pub total: f64,
+    pub pass_rate: f64,
+    pub elapsed_ms: f64,
+    pub cost_usd_micros: f64,
+    pub spread: SideSpread,
+    pub runs: [EvalMetrics; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalDelta {
-    pub passed: i64,
+    pub passed: f64,
     pub pass_rate: f64,
-    pub elapsed_ms: i64,
-    pub cost_usd_micros: i64,
+    pub elapsed_ms: f64,
+    pub cost_usd_micros: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,9 +92,10 @@ pub struct Proposal {
     pub target: String,
     pub candidate_path: String,
     pub suite: String,
-    pub iterations_budget: u32,
-    pub baseline: EvalMetrics,
-    pub candidate: EvalMetrics,
+    pub runs_per_side: u32,
+    pub model: Option<String>,
+    pub baseline: SideSummary,
+    pub candidate: SideSummary,
     pub delta: EvalDelta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded: Option<Value>,
@@ -106,6 +124,46 @@ fn round6(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
 
+fn mean_u64(a: u64, b: u64) -> f64 {
+    (u128::from(a) + u128::from(b)) as f64 / 2.0
+}
+
+fn summarize(runs: [EvalMetrics; 2]) -> SideSummary {
+    let [r1, r2] = &runs;
+    let spread = SideSpread {
+        pass_rate: round6((r1.pass_rate - r2.pass_rate).abs()),
+        elapsed_ms: r1.elapsed_ms.abs_diff(r2.elapsed_ms),
+        cost_usd_micros: r1.cost_usd_micros.abs_diff(r2.cost_usd_micros),
+    };
+    SideSummary {
+        passed: mean_u64(r1.passed, r2.passed),
+        total: mean_u64(r1.total, r2.total),
+        pass_rate: round6((r1.pass_rate + r2.pass_rate) / 2.0),
+        elapsed_ms: mean_u64(r1.elapsed_ms, r2.elapsed_ms),
+        cost_usd_micros: mean_u64(r1.cost_usd_micros, r2.cost_usd_micros),
+        spread,
+        runs,
+    }
+}
+
+fn delta_of(baseline: &SideSummary, candidate: &SideSummary) -> EvalDelta {
+    EvalDelta {
+        passed: round6(candidate.passed - baseline.passed),
+        pass_rate: round6(candidate.pass_rate - baseline.pass_rate),
+        elapsed_ms: round6(candidate.elapsed_ms - baseline.elapsed_ms),
+        cost_usd_micros: round6(candidate.cost_usd_micros - baseline.cost_usd_micros),
+    }
+}
+
+fn common_model(runs: [&EvalMetrics; 4]) -> (Option<String>, bool) {
+    let first = runs[0].model.as_deref();
+    if runs[1..].iter().all(|r| r.model.as_deref() == first) {
+        (first.map(str::to_owned), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// Parse and validate `ap evolve` CLI arguments (`specs/ap/evolve.md` R1, R2).
 pub fn parse_args(argv: &[OsString]) -> Result<Config, EvolveError> {
     let mut words = Vec::with_capacity(argv.len());
@@ -125,7 +183,6 @@ pub fn parse_args(argv: &[OsString]) -> Result<Config, EvolveError> {
     let mut candidate: Option<String> = None;
     let mut goal: Option<Goal> = None;
     let mut suite: Option<String> = None;
-    let mut max_iterations: u32 = DEFAULT_ITERATIONS;
     let mut record = false;
     let mut store: Option<String> = None;
 
@@ -187,36 +244,6 @@ pub fn parse_args(argv: &[OsString]) -> Result<Config, EvolveError> {
                     ));
                 };
                 suite = Some(val.to_owned());
-            }
-            "--max-iterations" => {
-                i += 1;
-                let Some(raw) = words.get(i).copied() else {
-                    return Err(EvolveError::new(
-                        "invalid_input",
-                        "max_iterations",
-                        "missing --max-iterations value",
-                        2,
-                    ));
-                };
-                let parsed: i64 = raw.parse().map_err(|_| {
-                    EvolveError::new(
-                        "invalid_input",
-                        "max_iterations",
-                        "max-iterations must be an integer",
-                        2,
-                    )
-                })?;
-                if parsed < i64::from(MIN_ITERATIONS) || parsed > i64::from(MAX_ITERATIONS) {
-                    return Err(EvolveError::new(
-                        "iteration_cap_exceeded",
-                        "max_iterations",
-                        format!(
-                            "max-iterations must be between {MIN_ITERATIONS} and {MAX_ITERATIONS}"
-                        ),
-                        2,
-                    ));
-                }
-                max_iterations = parsed as u32;
             }
             "--record" => {
                 record = true;
@@ -306,64 +333,73 @@ pub fn parse_args(argv: &[OsString]) -> Result<Config, EvolveError> {
         candidate,
         goal,
         suite,
-        max_iterations,
         record,
         store,
     })
 }
 
-/// Evaluate verdict and delta from baseline and candidate metrics (`specs/ap/evolve.md` R4, R5).
+/// Evaluate verdict and delta from baseline and candidate summaries (`specs/ap/evolve.md` R4, R5).
 pub fn judge(
     goal: Goal,
-    baseline: &EvalMetrics,
-    candidate: &EvalMetrics,
+    baseline: &SideSummary,
+    candidate: &SideSummary,
 ) -> (String, String, EvalDelta) {
-    let delta = EvalDelta {
-        passed: candidate.passed as i64 - baseline.passed as i64,
-        pass_rate: round6(candidate.pass_rate - baseline.pass_rate),
-        elapsed_ms: candidate.elapsed_ms as i64 - baseline.elapsed_ms as i64,
-        cost_usd_micros: candidate.cost_usd_micros as i64 - baseline.cost_usd_micros as i64,
-    };
+    let delta = delta_of(baseline, candidate);
+    let acc_d = round6((candidate.pass_rate - baseline.pass_rate).abs());
+    let acc_s = baseline.spread.pass_rate.max(candidate.spread.pass_rate);
 
     if candidate.pass_rate < baseline.pass_rate {
-        return ("reject".to_owned(), "accuracy_regressed".to_owned(), delta);
+        let reason = if acc_s > acc_d {
+            ("not_decided", "accuracy_spread")
+        } else {
+            ("reject", "accuracy_regressed")
+        };
+        return (reason.0.to_owned(), reason.1.to_owned(), delta);
     }
 
-    let (accepted, reason) = match goal {
-        Goal::ImproveAccuracy => {
-            if candidate.pass_rate > baseline.pass_rate {
-                (true, "accuracy_improved")
-            } else {
-                (false, "no_accuracy_gain")
-            }
-        }
-        Goal::ReduceLatency => {
-            if candidate.elapsed_ms < baseline.elapsed_ms {
-                (true, "latency_reduced")
-            } else {
-                (false, "no_latency_reduction")
-            }
-        }
-        Goal::ReduceCost => {
-            if candidate.cost_usd_micros < baseline.cost_usd_micros {
-                (true, "cost_reduced")
-            } else {
-                (false, "no_cost_reduction")
-            }
-        }
+    let (gained, d, s, accept_reason, reject_reason) = match goal {
+        Goal::ImproveAccuracy => (
+            candidate.pass_rate > baseline.pass_rate,
+            acc_d,
+            acc_s,
+            "accuracy_improved",
+            "no_accuracy_gain",
+        ),
+        Goal::ReduceLatency => (
+            candidate.elapsed_ms < baseline.elapsed_ms,
+            (candidate.elapsed_ms - baseline.elapsed_ms).abs(),
+            baseline.spread.elapsed_ms.max(candidate.spread.elapsed_ms) as f64,
+            "latency_reduced",
+            "no_latency_reduction",
+        ),
+        Goal::ReduceCost => (
+            candidate.cost_usd_micros < baseline.cost_usd_micros,
+            (candidate.cost_usd_micros - baseline.cost_usd_micros).abs(),
+            baseline
+                .spread
+                .cost_usd_micros
+                .max(candidate.spread.cost_usd_micros) as f64,
+            "cost_reduced",
+            "no_cost_reduction",
+        ),
     };
 
-    (
-        if accepted { "accept" } else { "reject" }.to_owned(),
-        reason.to_owned(),
-        delta,
-    )
+    let (verdict, reason) = if !gained {
+        ("reject", reject_reason)
+    } else if s > d {
+        ("not_decided", "spread_exceeds_difference")
+    } else {
+        ("accept", accept_reason)
+    };
+
+    (verdict.to_owned(), reason.to_owned(), delta)
 }
 
 fn run_suite(
     cfg: &Config,
     role: &str,
     subject: &str,
+    run_no: u32,
 ) -> Result<(EvalMetrics, String), EvolveError> {
     let start = Instant::now();
     let mut cmd = if cfg.suite.ends_with(".py") {
@@ -375,11 +411,11 @@ fn run_suite(
     };
     let output = cmd
         .env("AP_EVOLVE_ROLE", role)
+        .env("AP_EVOLVE_RUN", run_no.to_string())
         .env("AP_EVOLVE_SUBJECT", subject)
         .env("AP_EVOLVE_TARGET", &cfg.target)
         .env("AP_EVOLVE_CANDIDATE", &cfg.candidate)
         .env("AP_EVOLVE_GOAL", cfg.goal.as_str())
-        .env("AP_EVOLVE_MAX_ITERATIONS", cfg.max_iterations.to_string())
         .stdin(Stdio::null())
         .output()
         .map_err(|_| {
@@ -430,6 +466,10 @@ fn run_suite(
     });
     let elapsed_ms = parsed["elapsed_ms"].as_u64().unwrap_or(wall_ms);
     let cost_usd_micros = parsed["cost_usd_micros"].as_u64().unwrap_or(0);
+    let model = parsed["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let suite_name = parsed["suite"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -443,6 +483,7 @@ fn run_suite(
             pass_rate: round6(pass_rate),
             elapsed_ms,
             cost_usd_micros,
+            model,
         },
         suite_name,
     ))
@@ -451,7 +492,8 @@ fn run_suite(
 fn record_to_ont(
     cfg: &Config,
     suite_name: &str,
-    metrics: &EvalMetrics,
+    model: Option<&str>,
+    metrics: &SideSummary,
 ) -> Result<Value, EvolveError> {
     let ont_bin = std::env::var_os("ONT_BIN")
         .filter(|v| !v.is_empty())
@@ -464,20 +506,24 @@ fn record_to_ont(
     cmd.args(["action", "apply", "--client", "ap"]);
     cmd.env_remove("ONT_AGENT").env_remove("ONT_ROLE");
 
-    let failed = metrics.total.saturating_sub(metrics.passed);
-    let score_bps = metrics
-        .passed
+    let passed = metrics.passed.round() as u64;
+    let total = metrics.total.round() as u64;
+    let failed = total.saturating_sub(passed);
+    let score_bps = passed
         .saturating_mul(10_000)
-        .checked_div(metrics.total)
+        .checked_div(total)
         .unwrap_or(0);
+    let cost_usd_micros = metrics.cost_usd_micros.round() as u64;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let req_id = format!("evolve-{now_secs}-{}", std::process::id());
-    let target_label = Path::new(&cfg.candidate)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("evolve-candidate");
+    let target_label = model.unwrap_or_else(|| {
+        Path::new(&cfg.candidate)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("evolve-candidate")
+    });
 
     let body = json!({
         "action_type": "record_eval_run",
@@ -489,11 +535,11 @@ fn record_to_ont(
             "suite": suite_name,
             "target_model": target_label,
             "effort": cfg.goal.as_str(),
-            "passed": metrics.passed,
+            "passed": passed,
             "failed": failed,
             "stopped": 0,
             "score_bps": score_bps,
-            "cost_usd_micros": metrics.cost_usd_micros,
+            "cost_usd_micros": cost_usd_micros,
         }
     });
 
@@ -533,12 +579,30 @@ fn record_to_ont(
 /// Run `ap evolve` end-to-end and return either a Proposal or an EvolveError (`specs/ap/evolve.md` R1..R6).
 pub fn execute(argv: &[OsString]) -> Result<Proposal, EvolveError> {
     let cfg = parse_args(argv)?;
-    let (baseline, suite_name) = run_suite(&cfg, "baseline", &cfg.target)?;
-    let (candidate, _) = run_suite(&cfg, "candidate", &cfg.candidate)?;
-    let (verdict, reason, delta) = judge(cfg.goal, &baseline, &candidate);
+    let (b1, suite_name) = run_suite(&cfg, "baseline", &cfg.target, 1)?;
+    let (c1, _) = run_suite(&cfg, "candidate", &cfg.candidate, 1)?;
+    let (c2, _) = run_suite(&cfg, "candidate", &cfg.candidate, 2)?;
+    let (b2, _) = run_suite(&cfg, "baseline", &cfg.target, 2)?;
+    let (model, models_same) = common_model([&b1, &c1, &c2, &b2]);
+    let baseline = summarize([b1, b2]);
+    let candidate = summarize([c1, c2]);
+    let (verdict, reason, delta) = if models_same {
+        judge(cfg.goal, &baseline, &candidate)
+    } else {
+        (
+            "not_decided".to_owned(),
+            "models_differ".to_owned(),
+            delta_of(&baseline, &candidate),
+        )
+    };
 
     let recorded = if cfg.record {
-        Some(record_to_ont(&cfg, &suite_name, &candidate)?)
+        Some(record_to_ont(
+            &cfg,
+            &suite_name,
+            model.as_deref(),
+            &candidate,
+        )?)
     } else {
         None
     };
@@ -550,7 +614,8 @@ pub fn execute(argv: &[OsString]) -> Result<Proposal, EvolveError> {
         target: cfg.target,
         candidate_path: cfg.candidate,
         suite: cfg.suite,
-        iterations_budget: cfg.max_iterations,
+        runs_per_side: RUNS_PER_SIDE,
+        model,
         baseline,
         candidate,
         delta,
