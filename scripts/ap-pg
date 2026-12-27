@@ -187,7 +187,8 @@ def _clean_pass_str(value, cap=128):
     return raw[:cap].decode("utf-8", errors="ignore")
 
 
-def emit_pass(verb, member_result, reason_code):
+_PASS_DETAIL = [""]
+def emit_pass(verb, member_result, reason_code, detail=""):
     """Emit one AP_PASS JSON line on stderr for dump/dump-hot when INVOCATION_ID is non-empty."""
     service = DUMP_SERVICES.get(verb)
     inv = os.environ.get("INVOCATION_ID") or ""
@@ -201,7 +202,7 @@ def emit_pass(verb, member_result, reason_code):
             "member": "pg_dump",
             "member_result": member_result,
             "reason_code": _clean_pass_str(reason_code or member_result, 128),
-            "detail": "",
+            "detail": _clean_pass_str(detail, 512),
         }],
     }
     sys.stderr.write("AP_PASS " + json.dumps(payload, separators=(",", ":")) + "\n")
@@ -950,7 +951,7 @@ def _read_regular_nofollow(path):
         os.close(fd)
 
 
-def _proved_pg_dumps():
+def _proved_pg_dumps(err=None):
     """Return {(path_without_leading_slash, size, mtime_ns)} proved in AP_ARCHIVE_STATE without taking the archive lock.
 
     Safe without the lock because log.jsonl is append-only (partial lines fail json.loads and count as unproved),
@@ -960,9 +961,11 @@ def _proved_pg_dumps():
     state_dir = os.environ.get("AP_ARCHIVE_STATE") or ARCHIVE_STATE_DEFAULT
     try:
         log_bytes = _read_regular_nofollow(os.path.join(state_dir, "log.jsonl"))
-    except OSError:
+    except OSError as e:
+        if err is not None and not isinstance(e, FileNotFoundError): err.append("unreadable")
         return set()
     if log_bytes is None:
+        if err is not None: err.append("unreadable")
         return set()
     records = {}
     for raw in log_bytes.splitlines():
@@ -1011,33 +1014,45 @@ def dump(_args):
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
     with dump_daily_lock(dumps):
-        check_disk_free(dumps)
-        names = shared_dump_names()
-        final = _write_dump_archive(dumps, names, "ap-pg")
-        found = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
-        candidates = found[:-KEEP] if len(found) > KEEP else []
-        proved = _proved_pg_dumps() if candidates else set()
-        removed, kept_not_on_drive = [], []
-        for n in candidates:
-            full = os.path.abspath(os.path.join(dumps, n))
-            rel_path = full[1:] if full.startswith("/") else full
-            try:
-                st = os.lstat(full)
-                is_proved = stat.S_ISREG(st.st_mode) and (rel_path, st.st_size, st.st_mtime_ns) in proved
-            except OSError:
-                is_proved = False
-            if is_proved:
-                os.unlink(full)
-                removed.append(n)
-            else:
-                kept_not_on_drive.append(n)
+        pre, log_err = [], []
+        try: check_disk_free(dumps); phases = ("post",)
+        except Fail as e:
+            if e.code != "low_disk": raise
+            phases = ("pre", "post")
+        for phase in phases:
+            if phase == "post":
+                names = shared_dump_names()
+                final = _write_dump_archive(dumps, names, "ap-pg")
+            found = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
+            candidates = found[:-KEEP] if len(found) > KEEP else []
+            proved = _proved_pg_dumps(log_err if phase == "post" else None) if candidates else set()
+            removed, kept_not_on_drive = [], []
+            for n in candidates:
+                full = os.path.abspath(os.path.join(dumps, n))
+                rel_path = full[1:] if full.startswith("/") else full
+                try:
+                    st = os.lstat(full)
+                    is_proved = stat.S_ISREG(st.st_mode) and (rel_path, st.st_size, st.st_mtime_ns) in proved
+                except OSError:
+                    is_proved = False
+                if is_proved:
+                    os.unlink(full)
+                    removed.append(n)
+                else:
+                    kept_not_on_drive.append(n)
+            if phase == "pre":
+                pre = removed
+                try: check_disk_free(dumps)
+                except Fail as e: raise Fail(e.code, e.detail, removed=pre, kept_not_on_drive=kept_not_on_drive) from None
         remaining = len(found) - len(removed)
+        removed = pre + removed
     if remaining > KEEP + 3:
         raise Fail(
             "dumps_not_on_drive",
             f"{remaining} full dumps remain (limit {KEEP + 3})",
-            kept_not_on_drive=kept_not_on_drive,
+            file=final, removed=removed, kept_not_on_drive=kept_not_on_drive,
         )
+    _PASS_DETAIL[0] = (f"kept_not_on_drive={len(kept_not_on_drive)}" + (" archive_log=unreadable" if log_err else "")) if kept_not_on_drive else ""
     emit({"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
           "removed": removed, "kept_not_on_drive": kept_not_on_drive})
     return 0
@@ -1698,6 +1713,7 @@ VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "dump
 
 
 def main(argv):
+    _PASS_DETAIL[0] = ""
     if not argv or argv[0] not in VERBS:
         emit({"ok": False, "error": "usage", "usage": USAGE})
         return 2
@@ -1722,7 +1738,7 @@ def main(argv):
     try:
         rc = VERBS[verb](args)
         if verb in DUMP_SERVICES:
-            emit_pass(verb, "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
+            emit_pass(verb, "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}", _PASS_DETAIL[0])
         return rc
     except Fail as e:
         emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail, **e.fields})
