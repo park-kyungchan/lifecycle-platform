@@ -4,6 +4,7 @@ it stays closed until he types his confirmation (gate.py open).
 watch.py [--dry] [--config PATH] [--state-dir PATH]"""
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import subprocess
@@ -53,7 +54,10 @@ def vm_cmd(vm, *args, timeout=180):
 
 def vm_stop(vm):
     try:
-        vm_cmd(vm, "stop", "--quiet", timeout=180)
+        r = vm_cmd(vm, "stop", "--quiet", timeout=180)
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout).strip().replace("\n", " ")[:240]
+            print(f"vm stop failed (exit {r.returncode}): {msg}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"vm stop error: {exc}")
 
@@ -120,7 +124,7 @@ def cfg_fixed_daily(cfg):
 
 
 def compute_live(cfg, state_dir, now):
-    row = query.run(
+    rows = query.run(
         "SELECT -SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.id LIKE 'FreeTrial%')) trial, "
         "-SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c WHERE c.type='PROMOTION' AND c.id NOT LIKE 'FreeTrial%')) monthly, "
         "SUM(cost)+SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c)) net, "
@@ -129,7 +133,13 @@ def compute_live(cfg, state_dir, now):
         "AND (sku.description LIKE '%PD Capacity%' OR sku.description LIKE '%Cloud NAT IP%' OR sku.description LIKE '%Cloud Nat Gateway Uptime%') "
         "THEN cost ELSE 0 END) / GREATEST(1.0, TIMESTAMP_DIFF(MAX(usage_end_time), TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 DAY), SECOND) / 86400.0) AS fixed_daily_krw "
         "FROM {t}"
-    )[0]
+    )
+    if not rows or rows[0].get("through") is None:
+        raise RuntimeError("empty billing export (no usage_end_time)")
+    row = rows[0]
+    through = int(float(row["through"]))
+    if through <= 0:
+        raise RuntimeError(f"invalid billing export usage_end_time: {through}")
     credits = cfg["credits"]
     use_monthly = "monthly" in credits and float(row.get("monthly") or 0) > 0
     active_keys = ("trial", "monthly") if use_monthly else ("trial",)
@@ -146,7 +156,6 @@ def compute_live(cfg, state_dir, now):
             have = 0.0
         size += orig
         left += have
-    through = int(float(row["through"]))
     vm = cfg["vm"]
     sp = hours.spans(vm["name"], state_dir, allow_fail=True)
     if sp is None:
@@ -191,18 +200,26 @@ def compute_live(cfg, state_dir, now):
     }
 
 
-def compute_projected(cfg, state, now, err):
+def compute_projected(cfg, state, state_dir, now, err):
     lg = state.get("last_good")
-    if not isinstance(lg, dict) or not lg.get("size"):
+    if not isinstance(lg, dict):
+        return None
+    if any(lg.get(k) is None for k in ("size", "through", "left_billed", "earliest_expires_ts")):
+        return None
+    size = float(lg["size"])
+    if size <= 0:
         return None
     vm = cfg["vm"]
     through = float(lg["through"])
-    size = float(lg["size"])
     earliest_exp = float(lg["earliest_expires_ts"])
     earliest_iso = lg.get("earliest_expires_iso") or dt.datetime.fromtimestamp(earliest_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     left_billed = 0.0 if earliest_exp < now + 86400 else float(lg["left_billed"])
     elapsed = max(0.0, now - through)
-    vm_krw = elapsed / 3600.0 * float(vm["krw_per_hour"])
+    sp = hours.spans(vm["name"], state_dir, allow_fail=True)
+    if sp is None or (not sp and vm_status(vm) != "TERMINATED"):
+        vm_krw = elapsed / 3600.0 * float(vm["krw_per_hour"])
+    else:
+        vm_krw = hours.seconds(sp, through, now, now=now) / 3600.0 * float(vm["krw_per_hour"])
     fixed_daily = max(cfg_fixed_daily(cfg), float(lg.get("fixed_daily_krw") or 0.0))
     fixed_krw = elapsed / 86400.0 * fixed_daily
     vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
@@ -243,11 +260,24 @@ def main(argv=None):
         sys.exit(str(exc))
     now = time.time()
     state_file = os.path.join(state_dir, "watch-state.json")
+    lock_fh = None
+    if not args.dry:
+        os.makedirs(state_dir, exist_ok=True)
+        lock_fh = open(os.path.join(state_dir, "watch.lock"), "a+", encoding="utf-8")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        return _run(args, cfg, cfg_p, state_dir, state_file, now)
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
+
+
+def _run(args, cfg, cfg_p, state_dir, state_file, now):
     state = read_state(state_file)
     try:
         res = compute_live(cfg, state_dir, now)
     except Exception as exc:
-        res = compute_projected(cfg, state, now, exc)
+        res = compute_projected(cfg, state, state_dir, now, exc)
         if res is None:
             print(f"watch: billing read failed and no last_good state exists: {str(exc)[:240]}", file=sys.stderr)
             return 1
@@ -298,7 +328,6 @@ def main(argv=None):
         if {"100", "card"} & set(steps):
             # Stop the VM FIRST so a hanging store/gate never leaves compute running.
             vm_stop(cfg["vm"])
-            vm_status(cfg["vm"])
             gate_ok = gate_close(cfg_p, state_dir)
             # Re-read VM status after gate close; stop again if it is still not terminated.
             status = vm_status(cfg["vm"])
@@ -316,14 +345,20 @@ def main(argv=None):
         disk_day = dt.datetime.fromtimestamp(disk_day_ts, dt.timezone.utc).strftime("%Y-%m-%d")
         open_disk_finding(disk_day, fixed_daily, used * 100.0, res["earliest_iso"])
 
+    state_dirty = False
+    if ok and steps:
+        new_passed = sorted(set(state.get("passed", [])) | (set(steps) - {"100", "card"}))
+        if new_passed != state.get("passed"):
+            state["passed"] = new_passed
+            state_dirty = True
     if not res["projected"]:
         state["last_good"] = res["last_good"]
-        if ok and steps:
-            state["passed"] = sorted(set(state.get("passed", [])) | (set(steps) - {"100", "card"}))
+        if ok and "card" in steps:
             state["card_seen"] = max(net, state.get("card_seen", 0))
+        state_dirty = True
+    if state_dirty:
         query.atomic_write_json(state_file, state)
-        return 0 if ok else 1
-    return 1
+    return (0 if ok else 1) if not res["projected"] else 1
 
 
 if __name__ == "__main__":

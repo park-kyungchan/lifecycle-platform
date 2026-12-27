@@ -57,7 +57,7 @@ def open_micros(lines, through, now):
         elif "release" in e and "submitted" not in e:
             continue
         elif "reserve" in e:
-            fresh = is_newer(e["reserve"], now - 3 * 86400)
+            fresh = is_newer(e["reserve"], min(through, now - 3 * 86400))
             if fresh is None:
                 unread += 1
                 fresh = True

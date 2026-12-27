@@ -82,12 +82,16 @@ class CloudCostWatchTest(unittest.TestCase):
         if last_good is not None:
             (state_dir / "watch-state.json").write_text(json.dumps({"passed": [], "last_good": last_good}), encoding="utf-8")
 
+        state_store = tmp / "store_state.json"
+        state_store.write_text(json.dumps({"holds": [], "floors": {"gcp-free-trial": 10000000}}), encoding="utf-8")
+
         feed_path = tmp / "fake_feed.py"
         feed_path.write_text(
             f"""
-import json
+import json, pathlib
 DATASET = "billing_export"
 RESULT_TABLE = "cloud_report_result"
+_STORE = pathlib.Path({str(state_store)!r})
 def gcloud(*args):
     if args[:2] == ("config", "get-value"): return "example-main-proj"
     return "fake-token"
@@ -98,11 +102,19 @@ def export_table(project, token):
 def bq(project, token, sql):
     if {bq_mode!r} == "403":
         raise RuntimeError("HTTP 403 Forbidden: billing export access denied")
+    if {bq_mode!r} == "empty":
+        return []
+    if {bq_mode!r} == "null_through":
+        return [{{"trial": 0.0, "monthly": 0.0, "net": 0.0, "through": None, "fixed_daily_krw": 0.0}}]
     if "invoice.month" in sql:
+        if {bq_mode!r} == "empty_gross":
+            return []
         return [{{"c": {gross!r}}}]
     return [{{"trial": {trial_used!r}, "monthly": 0.0, "net": {net!r}, "through": {through!r}, "fixed_daily_krw": {fixed_daily_krw!r}}}]
 def store_row(pool):
-    return {{"provider": "gcp", "pool_kind": "credit", "remaining_pct": 50, "remaining_units": "KRW-200000 of 400000", "priority": 1, "notes": "t", "budget_floor_usd_micros": 10000000}}
+    st = json.loads(_STORE.read_text(encoding="utf-8"))
+    floor = st["floors"].get(pool, 10000000)
+    return {{"provider": "gcp", "pool_kind": "credit", "remaining_pct": 50, "remaining_units": "KRW-200000 of 400000", "priority": 1, "notes": "t", "budget_floor_usd_micros": floor}}
 def request_of(item):
     return {{"parameters": {{"credit_pool": {{"object_type": "credit_pool", "native_key": item["pool"]}}, **{{k: v for k, v in item.items() if k != "pool"}}}}}}
 """,
@@ -132,17 +144,38 @@ elif args[:3] == ["compute", "instances", "describe"]:
         _write_exec(
             bin_dir / "ont",
             f"""#!/usr/bin/env python3
-import json, sys, time
+import json, pathlib, sys, time
+_STORE = pathlib.Path({str(state_store)!r})
 raw = sys.stdin.read()
 body = json.loads(raw) if raw.strip() else {{}}
 with open({str(call_log)!r}, "a") as fh:
     fh.write(json.dumps({{"t": time.time(), "tool": "ont", "args": sys.argv[1:], "body": body}}) + "\\n")
 if {ont_sleep!r} > 0 and body.get("action_type") in ("set_hold", "upsert_credit_pool"):
     time.sleep({ont_sleep!r})
+st = json.loads(_STORE.read_text(encoding="utf-8"))
 if sys.argv[1:] == ["search"]:
-    print(json.dumps({{"status": "ok", "result": {{"objects": []}}}}))
+    if body.get("object_type") == "hold":
+        print(json.dumps({{"status": "ok", "result": {{"objects": st["holds"]}}}}))
+    else:
+        print(json.dumps({{"status": "ok", "result": {{"objects": []}}}}))
 else:
-    print(json.dumps({{"status": "ok", "result": {{"edits": []}}}}))
+    at = body.get("action_type")
+    params = body.get("parameters", {{}})
+    edits = []
+    if at == "set_hold":
+        hid = {{"object_type": "hold", "native_key": f"hold-{{len(st['holds']) + 1}}"}}
+        st["holds"].append({{"id": hid, "effect": params.get("effect")}})
+        edits.append({{"id": hid}})
+    elif at == "grant_owner_word":
+        edits.append({{"id": {{"object_type": "owner_word", "native_key": "ow-1"}}}})
+    elif at == "lift_hold":
+        target = params.get("hold")
+        st["holds"] = [h for h in st["holds"] if h["id"] != target]
+    elif at == "upsert_credit_pool":
+        nk = params["credit_pool"]["native_key"]
+        st["floors"][nk] = params["budget_floor_usd_micros"]
+    _STORE.write_text(json.dumps(st), encoding="utf-8")
+    print(json.dumps({{"status": "ok", "result": {{"edits": edits}}}}))
 """,
         )
 
@@ -252,6 +285,64 @@ else:
             self.assertFalse(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls))
             self.assertFalse(any(c["tool"] == "ont" for c in calls))
 
+    def test_projected_90_closing_is_remembered_in_passed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            lg = {
+                "at_ts": now - 3600,
+                "through": now - 3600,
+                "left_billed": 40100.0,  # 1h VM (300) + disk (~29) -> ~90.08% used, < 98%
+                "size": 400000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 60 * 86400,
+                "earliest_expires_iso": _iso(now + 60 * 86400),
+            }
+            env, state_dir, call_log, _ = self._make_env(Path(tmp), bq_mode="403", last_good=lg)
+            r1 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r1.returncode, 1)
+            out1 = json.loads(r1.stdout.splitlines()[0])
+            self.assertTrue(out1["projected"])
+            self.assertEqual(out1["closes_now"], ["90"])
+            st1 = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertIn("90", st1["passed"])
+            self.assertEqual(st1["last_good"], lg)
+            set_holds_1 = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold"]
+            self.assertEqual(len(set_holds_1), 1)
+
+            # Next hour under 403 after owner opened gate: "90" must not close again.
+            r2 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 1)
+            out2 = json.loads(r2.stdout.splitlines()[0])
+            self.assertTrue(out2["projected"])
+            self.assertEqual(out2["closes_now"], [])
+            set_holds_2 = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold"]
+            self.assertEqual(len(set_holds_2), 1)
+
+        # Projected >= 98% ("100") must NOT be remembered in passed and must keep closing.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            lg_98 = {
+                "at_ts": now - 3600,
+                "through": now - 3600,
+                "left_billed": 7900.0,  # >= 98% even after r1 stops the VM
+                "size": 400000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 60 * 86400,
+                "earliest_expires_iso": _iso(now + 60 * 86400),
+            }
+            env, state_dir, call_log, _ = self._make_env(Path(tmp), bq_mode="403", last_good=lg_98)
+            r1 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r1.returncode, 1)
+            out1 = json.loads(r1.stdout.splitlines()[0])
+            self.assertIn("100", out1["closes_now"])
+            st1 = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertNotIn("100", st1["passed"])
+            self.assertEqual(st1["last_good"], lg_98)
+            r2 = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 1)
+            out2 = json.loads(r2.stdout.splitlines()[0])
+            self.assertIn("100", out2["closes_now"])
+
     def test_expiry_within_14_days_opens_disk_finding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env, _, call_log, now = self._make_env(Path(tmp), trial_used=100000.0, expires_in_days=10.0)
@@ -322,6 +413,143 @@ else:
         self.assertEqual(micros, 100)
         self.assertEqual(unread, 1)
         self.assertEqual(unpriced, 0)
+
+    def test_empty_bill_and_null_through_fallback_and_caps_fails_closed(self) -> None:
+        # Scenario 1: empty rows / NULL MAX(usage_end_time) fall back to projection without TypeError/IndexError.
+        for mode in ("empty", "null_through"):
+            with tempfile.TemporaryDirectory() as tmp:
+                now = time.time()
+                lg = {
+                    "at_ts": now - 3600,
+                    "through": now - 3600,
+                    "left_billed": 200000.0,
+                    "size": 400000.0,
+                    "net": 0.0,
+                    "earliest_expires_ts": now + 60 * 86400,
+                    "earliest_expires_iso": _iso(now + 60 * 86400),
+                }
+                env, _, _, _ = self._make_env(Path(tmp), bq_mode=mode, last_good=lg)
+                r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 1)
+                self.assertNotIn("Traceback", r.stderr)
+                out = json.loads(r.stdout.splitlines()[0])
+                self.assertTrue(out["projected"])
+                self.assertEqual(out["closes_now"], [])
+
+        # caps.py exits cleanly when gross query returns [].
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(Path(tmp), bq_mode="empty_gross")
+            r = subprocess.run([sys.executable, "-I", "-B", str(CAPS_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("empty gross billing response", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_stale_last_good_uses_hours_spans_and_reserve_cutoff(self) -> None:
+        # Scenario 2: 7-day-old last_good with VM off in events.json does NOT deduct 7*24h VM spend.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.time()
+            through = now - 7 * 86400
+            lg = {
+                "at_ts": through,
+                "through": through,
+                "left_billed": 100000.0,  # real used = 75%
+                "size": 400000.0,
+                "net": 0.0,
+                "earliest_expires_ts": now + 60 * 86400,
+                "earliest_expires_iso": _iso(now + 60 * 86400),
+            }
+            # Reserve 4 days ago is newer than through (7d ago) and must be counted.
+            res_4d = json.dumps({"rid": "old-open", "event": "reserve", "at": _iso(now - 4 * 86400), "usd_micros": 1_000_000})
+            env, state_dir, _, _ = self._make_env(Path(tmp), bq_mode="403", last_good=lg, ledger_lines=[res_4d])
+            (state_dir / "events.json").write_text(json.dumps([[through - 7200, through - 3600]]), encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertTrue(out["projected"])
+            self.assertEqual(out["closes_now"], [])
+            # 7d disk (~4900) + 1 USD vertex (1500) = ~6400, NOT +50400 VM.
+            self.assertLess(out["not_billed_yet"], 10000)
+            self.assertEqual(out["vertex_unbilled"], 1500)
+
+    def test_caps_month_boundary_query_uses_single_la_snapshot(self) -> None:
+        # Scenario 3: caps.py queries invoice.month with an explicit YYYYMM from its LA datetime snapshot.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(Path(tmp), trial_used=300000.0, gross=5000.0)
+            sql_log = Path(tmp) / "sql.log"
+            feed_path = Path(env["AP_CREDIT_FEED_PATH"])
+            orig = feed_path.read_text(encoding="utf-8")
+            feed_path.write_text(
+                orig.replace(
+                    'if "invoice.month" in sql:',
+                    f'if "invoice.month" in sql:\n        open({str(sql_log)!r}, "a").write(sql + "\\n")',
+                ),
+                encoding="utf-8",
+            )
+            r = subprocess.run([sys.executable, "-I", "-B", str(CAPS_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            q = sql_log.read_text(encoding="utf-8")
+            self.assertNotIn("CURRENT_DATE('America/Los_Angeles')", q)
+            self.assertRegex(q, r"invoice\.month='\d{6}'")
+
+    def test_concurrent_watch_and_gate_serialized_by_flock(self) -> None:
+        # Scenario 4: two concurrent watch.py runs do not lose passed; two gate.py close runs create 1 hold.
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, call_log, _ = self._make_env(Path(tmp), trial_used=365000.0)  # >90%, <98%
+            p1 = subprocess.Popen([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            o1, e1 = p1.communicate(timeout=20)
+            o2, e2 = p2.communicate(timeout=20)
+            self.assertEqual(p1.returncode, 0, o1 + e1)
+            self.assertEqual(p2.returncode, 0, o2 + e2)
+            st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertIn("90", st["passed"])
+            set_holds = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "set_hold"]
+            self.assertEqual(len(set_holds), 1)
+            store = json.loads((Path(tmp) / "store_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(store["holds"]), 1)
+
+    def test_gate_open_status_and_half_closed_detection(self) -> None:
+        # Scenario 5: status detects hold=None + floor=SHUT as "half closed" (not "open"); open lifts all holds.
+        gate_py = CC_DIR / "gate.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=365000.0)
+            store_path = Path(tmp) / "store_state.json"
+            store_path.write_text(json.dumps({"holds": [], "floors": {"gcp-free-trial": 1_000_000_000}}), encoding="utf-8")
+            rs = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "status"], env=env, capture_output=True, text=True)
+            self.assertEqual(rs.returncode, 0)
+            self.assertEqual(rs.stdout.strip(), "half closed")
+
+            # Seed 2 holds (simulating legacy duplicate) and confirm gate.py open lifts both and resets floor.
+            store_path.write_text(
+                json.dumps({
+                    "holds": [
+                        {"id": {"object_type": "hold", "native_key": "hold-1"}, "effect": "Paid Google use until the owner confirms the cost report"},
+                        {"id": {"object_type": "hold", "native_key": "hold-2"}, "effect": "Paid Google use until the owner confirms the cost report"},
+                    ],
+                    "floors": {"gcp-free-trial": 1_000_000_000},
+                }),
+                encoding="utf-8",
+            )
+            ro = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "open", "act-rq-0123456789abcdef0123456789abcdef"], env=env, capture_output=True, text=True)
+            self.assertEqual(ro.returncode, 0, ro.stdout + ro.stderr)
+            self.assertEqual(ro.stdout.strip(), "open")
+            after = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(after["holds"], [])
+            self.assertEqual(after["floors"]["gcp-free-trial"], 10_000_000)
+            self.assertTrue((state_dir / "opened").is_file())
+
+            # Short invalid request key refused.
+            rb = subprocess.run([sys.executable, "-I", "-B", str(gate_py), "open", "bad"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(rb.returncode, 0)
+
+    def test_card_seen_only_bumped_on_card_step(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # net=90 triggers only "90" (not "card" since 90 <= 0 + 100); card_seen must stay 0.
+            env, state_dir, _, _ = self._make_env(Path(tmp), trial_used=365000.0, net=90.0)
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            st = json.loads((state_dir / "watch-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st.get("card_seen", 0), 0)
 
 
 if __name__ == "__main__":

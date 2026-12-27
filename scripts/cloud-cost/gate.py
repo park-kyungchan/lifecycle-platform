@@ -7,6 +7,7 @@ gate.py open <act-rq-…> [--config PATH] [--state-dir PATH]
 gate.py status [--config PATH] [--state-dir PATH]
     prints open or closed"""
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -36,10 +37,13 @@ def apply(kind, params, rid):
     return ont(["action", "apply"], {"action_type": kind, "parameters": params, "request_id": rid, **WHO})
 
 
+def active_holds():
+    return ont(["search"], {"object_type": "hold", "where": {"all": [{"eq": ["status", "active"]}, {"eq": ["effect", EFFECT]}]}, "limit": 10})["objects"]
+
+
 def hold():
-    for o in ont(["search"], {"object_type": "hold", "where": {"all": [{"eq": ["status", "active"]}, {"eq": ["effect", EFFECT]}]}, "limit": 5})["objects"]:
-        return o["id"]
-    return None
+    objs = active_holds()
+    return objs[0]["id"] if objs else None
 
 
 def pools_from_config(cfg_path):
@@ -70,6 +74,11 @@ def closed(pools):
     return bool(hold()) and all((f.store_row(p) or {}).get("budget_floor_usd_micros") == SHUT for p in pools)
 
 
+def is_open(pools):
+    f = query.feed()
+    return (not hold()) and all((f.store_row(p) or {}).get("budget_floor_usd_micros") == USUAL for p in pools)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("cmd", nargs="?")
@@ -80,40 +89,63 @@ def main(argv=None):
     state_dir = query.state_dir_path(args.state_dir)
     pools = pools_from_config(args.config)
     cmd = args.cmd or ""
-    if cmd == "close":
-        if not hold():
-            apply(
-                "set_hold",
-                {
-                    "effect": EFFECT,
-                    "scope": "cloud VM and Vertex batches; the PC, this server and the subscriptions go on",
-                    "subject": {"object_type": "host", "namespace": NS, "native_key": "cloud"},
-                    "until": "the owner types that he has checked the cost report",
-                },
-                "cost-gate-close-%d" % time.time(),
-            )
-        floors(SHUT, pools)
-    elif cmd == "open" and args.request_key:
-        h = hold()
-        if h:
-            word = apply(
-                "grant_owner_word",
-                {"act_class": "hold_lift", "hold": h, "request": {"object_type": "request", "namespace": NS, "native_key": args.request_key}},
-                "cost-gate-word-" + args.request_key[7:39],
-            )
-            w = next(e["id"] for e in word["edits"] if e["id"]["object_type"] == "owner_word")
-            apply("lift_hold", {"hold": h, "owner_word": w, "reason": "the owner confirmed the cost report"}, "cost-gate-lift-" + args.request_key[7:39])
-        floors(USUAL, pools)
-        os.makedirs(state_dir, exist_ok=True)
-        opened = os.path.join(state_dir, "opened")
-        tmp = f"{opened}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(str(int(time.time())))
-        os.replace(tmp, opened)
-    elif cmd != "status":
+    if cmd not in ("close", "open", "status") or (cmd == "open" and not args.request_key):
         sys.exit(__doc__)
-    print("closed" if closed(pools) else "open" if not hold() else "half closed")
-    return 0
+    if cmd == "open" and (not args.request_key.startswith("act-rq-") or len(args.request_key) < 15):
+        sys.exit("gate: open requires a valid act-rq-... request key")
+
+    lock_fh = None
+    if cmd in ("close", "open"):
+        os.makedirs(state_dir, exist_ok=True)
+        lock_fh = open(os.path.join(state_dir, "gate.lock"), "a+", encoding="utf-8")
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        if cmd == "close":
+            if not hold():
+                apply(
+                    "set_hold",
+                    {
+                        "effect": EFFECT,
+                        "scope": "cloud VM and Vertex batches; the PC, this server and the subscriptions go on",
+                        "subject": {"object_type": "host", "namespace": NS, "native_key": "cloud"},
+                        "until": "the owner types that he has checked the cost report",
+                    },
+                    "cost-gate-close-%d" % time.time(),
+                )
+            floors(SHUT, pools)
+            ok = closed(pools)
+            print("closed" if ok else "half closed")
+            return 0 if ok else 1
+        elif cmd == "open":
+            holds = active_holds()
+            for idx, obj in enumerate(holds):
+                h = obj["id"]
+                suffix = "" if idx == 0 else f"-{idx}"
+                word = apply(
+                    "grant_owner_word",
+                    {"act_class": "hold_lift", "hold": h, "request": {"object_type": "request", "namespace": NS, "native_key": args.request_key}},
+                    "cost-gate-word-" + args.request_key[7:39] + suffix,
+                )
+                w = next((e["id"] for e in word["edits"] if e["id"]["object_type"] == "owner_word"), None)
+                if w is None:
+                    sys.exit("gate: grant_owner_word returned no owner_word edit")
+                apply("lift_hold", {"hold": h, "owner_word": w, "reason": "the owner confirmed the cost report"}, "cost-gate-lift-" + args.request_key[7:39] + suffix)
+            floors(USUAL, pools)
+            os.makedirs(state_dir, exist_ok=True)
+            opened = os.path.join(state_dir, "opened")
+            tmp = f"{opened}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(str(int(time.time())))
+            os.replace(tmp, opened)
+            ok = is_open(pools)
+            print("open" if ok else "half closed")
+            return 0 if ok else 1
+        else:
+            print("closed" if closed(pools) else "open" if is_open(pools) else "half closed")
+            return 0
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
 
 
 if __name__ == "__main__":

@@ -66,13 +66,15 @@ def main(argv=None):
         sys.exit("caps: watch.py failed, the caps stay as they are: " + (r.stderr or r.stdout)[-300:])
     state = json.loads(r.stdout)
     left = state["until_90_krw"] + state["credit_krw"] * 0.1  # already less what is not billed yet
-    gross = float(
-        query.run(
-            f"SELECT IFNULL(SUM(cost),0) c FROM {{t}} WHERE service.id='{vertex_service_id}' "
-            "AND invoice.month=FORMAT_DATE('%Y%m', CURRENT_DATE('America/Los_Angeles'))"
-        )[0]["c"]
-    )
     now = dt.datetime.now(zoneinfo.ZoneInfo("America/Los_Angeles"))
+    ym = now.strftime("%Y%m")
+    gross_rows = query.run(
+        f"SELECT IFNULL(SUM(cost),0) c FROM {{t}} WHERE service.id='{vertex_service_id}' "
+        f"AND invoice.month='{ym}'"
+    )
+    if not gross_rows or gross_rows[0].get("c") is None:
+        sys.exit("caps: empty gross billing response, the caps stay as they are")
+    gross = float(gross_rows[0]["c"])
     last = now.day == calendar.monthrange(now.year, now.month)[1] and now.hour >= 12
     room = max(0.0, left - reserve)
     unbilled = 0.0 if now.day <= 2 else float(state["vertex_unbilled"])
