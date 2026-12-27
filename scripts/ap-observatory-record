@@ -34,7 +34,8 @@ SKIP_DIRS = frozenset(("wt", "node_modules", ".git", "__pycache__", "target", "r
 MAX_BYTES, MAX_PAGES, DISK_LINE_GB, GATE_PCT = 400_000, 100, 15, 90
 PC_STALE, GATE_STALE, RUN_WIN, CLOSED_KEEP, LOG_OVERLAP, WIN_DAYS = 900, 7200, 10800, 259200, 300, 14
 MAX_WORKS, MAX_LEADS, MAX_EVENTS, MAX_WAITS, MAX_DISK, MAX_SRV_ALERTS, MAX_GH_ALERTS = 16, 24, 600, 32, 30, 32, 8
-EXPLAIN_VERSION, LEVEL_STEP_NAME = "observatory-sources/v1", "ci_wall_rust_s"
+EXPLAIN_VERSION, LEVELS_VERSION = "observatory-sources/v1", 1
+LEVELS_REPO, LEVELS_JOB_PREFIX, LEVELS_MIN_RUNS, LEVELS_MAX_RUNS, LEVELS_MAX_SECONDS = "park-kyungchan/lifecycle-platform", "CI/", 5, 20, 604_800
 EXPLAIN_ROOTS = ("/root/.agents", "/root/workspace/platforms/lifecycle-platform")
 EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
@@ -95,9 +96,10 @@ USE_DIR_RE, DIR_RE = re.compile(r"^research/use-[^/]+/"), re.compile(r"^[A-Za-z0
 
 def parse_ts(v: object) -> dt.datetime | None:
     if not isinstance(v, str) or not v: return None
-    try: d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
-    except ValueError: return None
-    return d.astimezone(dt.timezone.utc).replace(microsecond=0) if d.tzinfo else None
+    try:
+        d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
+        return d.astimezone(dt.timezone.utc).replace(microsecond=0) if d.tzinfo else None
+    except (ValueError, OverflowError): return None
 
 def fmt_ts(d: dt.datetime) -> str: return d.astimezone(dt.timezone.utc).strftime(AT_FORMAT)
 def norm_ts(v: object) -> str | None: return fmt_ts(d) if (d := parse_ts(v)) is not None else None
@@ -190,7 +192,7 @@ def load_json_bounded(path: str, max_bytes: int) -> object | None:
     got = _read_regular_bounded(path, max_bytes)
     if got is None: return None
     try: return json.loads(got[0].decode("utf-8"), parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
-    except (UnicodeDecodeError, ValueError): return None
+    except (UnicodeDecodeError, ValueError, RecursionError): return None
 
 def save_state(state_dir: str, name: str, data: object) -> None:
     write_atomic(os.path.join(state_dir, name), (json.dumps(data, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -745,21 +747,30 @@ def collect_explanations(path: str | None) -> dict | None:
     return {"items": out_items, "unexplained": count_unexplained(set(k_units), set(k_wfs))}
 
 def collect_levels(path: str | None) -> dict | None:
-    # R26: read ci-levels.json; keep only at, check_s, check_since
+    # R26: read ci-levels.json (watch.md R61); keep only at, check_s, check_since
     if not path: return None
     data = load_json_bounded(path, MAX_LEVELS_BYTES)
-    if not isinstance(data, dict): return None
-    at_str, steps = norm_ts(data.get("at")), data.get("steps")
-    if at_str is None or not isinstance(steps, list): return None
-    found = None
-    for s in steps:
-        if not isinstance(s, dict) or not isinstance(s.get("step"), str): return None
-        if found is None and s["step"] == LEVEL_STEP_NAME: found = s
-    if found is None: return None
-    ms, raw_ls = found.get("median_s"), found.get("level_since")
-    if not is_num(ms) or ms < 0: return None
-    if raw_ls is not None and norm_ts(raw_ls) is None: return None
-    return {"at": at_str, "check_s": int(ms), "check_since": norm_ts(raw_ls)}
+    if not isinstance(data, dict) or not is_int(v := data.get("version")) or v != LEVELS_VERSION: return None
+    repos = data.get("repositories")
+    repo = repos.get(LEVELS_REPO) if isinstance(repos, dict) else None
+    if not isinstance(repo, dict): return None
+    at_str, runs = norm_ts(repo.get("read_at")), repo.get("runs")
+    if at_str is None or not isinstance(runs, list): return None
+    ci_runs: list[tuple[dt.datetime, int, int]] = []
+    for row in runs:
+        if not isinstance(row, dict): return None
+        rid, row_dt, jobs = row.get("run"), parse_ts(row.get("at")), row.get("jobs")
+        if not is_int(rid) or rid < 0 or row_dt is None or not isinstance(jobs, dict): return None
+        ci_max: int | None = None
+        for jname, secs in jobs.items():
+            if not isinstance(jname, str) or not is_int(secs) or not (1 <= secs <= LEVELS_MAX_SECONDS): return None
+            if jname.startswith(LEVELS_JOB_PREFIX) and len(jname) > len(LEVELS_JOB_PREFIX):
+                if ci_max is None or secs > ci_max: ci_max = secs
+        if ci_max is not None: ci_runs.append((row_dt, rid, ci_max))
+    if len(ci_runs) < LEVELS_MIN_RUNS: return None
+    ci_runs.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    vals = sorted(t[2] for t in ci_runs[:LEVELS_MAX_RUNS])
+    return {"at": at_str, "check_s": vals[(len(vals) - 1) // 2], "check_since": None}
 
 def do_collect(state_dir: str, now_dt: dt.datetime | None = None, explanations_path: str | None = None, levels_path: str | None = None) -> tuple[dict, bool]:
     ensure_state_dir(state_dir)
@@ -1273,16 +1284,15 @@ def project_inputs(inputs: dict) -> dict:
 
     lv_in = inputs.get("levels")
     check_s: int | None = None
-    check_since: str | None = None
     if isinstance(lv_in, dict):
         lv_dt = parse_ts(lv_in.get("at"))
         raw_cs = lv_in.get("check_s")
-        if lv_dt is not None and (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
-            check_s, check_since = raw_cs, norm_ts(lv_in.get("check_since"))
+        if lv_dt is not None and 0 <= (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and 1 <= raw_cs <= LEVELS_MAX_SECONDS:
+            check_s = raw_cs
     first_looks = [e for e in events if e["what"] == "review" and e["end_at"] is not None and e["verdict"] is not None and e["round"] == 1][-MAX_LOOKS:]
     looks_n = len(first_looks) if first_looks else None
     repairs_n = sum(1 for e in first_looks if e["verdict"] == "repair") if first_looks else None
-    road_o = {"check_s": check_s, "check_since": check_since, "looks": looks_n, "repairs": repairs_n}
+    road_o = {"check_s": check_s, "check_since": None, "looks": looks_n, "repairs": repairs_n}
 
     # R2, R23: totals and exact schema key order
     return {
