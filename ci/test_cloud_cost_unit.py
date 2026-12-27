@@ -20,6 +20,33 @@ def _exec_script(svc: Path) -> str:
     return m.group(1).replace("$$", "$")
 
 
+ALLOWED_LARGE_NUMBERS = {
+    "86400",       # seconds in a day
+    "10000000",    # USUAL credit pool floor (usd_micros)
+    "1000000000",  # SHUT credit pool floor (usd_micros)
+}
+_PATTERNS = (
+    ("gcp project id", re.compile(r"\bproject-[0-9a-f]{8}(?:-[0-9a-f]+)+\b")),
+    ("gen-lang-client project id", re.compile(r"\bgen-lang-client-\d+\b")),
+    ("gcp billing service id", re.compile(r"\b[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}\b")),
+)
+_BARE_NUM = re.compile(r"(?<![A-Za-z0-9_.-])\d[\d_]{4,}(?![A-Za-z0-9_.-])")
+
+
+def _hygiene_violations(text: str) -> list[str]:
+    hits = []
+    if "/root/workspace/work/" in text:
+        hits.append("task dir path: /root/workspace/work/")
+    for label, pat in _PATTERNS:
+        for m in pat.findall(text):
+            hits.append(f"{label}: {m}")
+    for m in _BARE_NUM.findall(text):
+        digits = m.replace("_", "")
+        if len(digits) >= 5 and digits not in ALLOWED_LARGE_NUMBERS:
+            hits.append(f"large bare number: {m}")
+    return hits
+
+
 class CloudCostUnitTest(unittest.TestCase):
     def test_exec_start_runs_both_and_fails_if_either_fails(self) -> None:
         raw_script = _exec_script(SVC)
@@ -85,18 +112,25 @@ class CloudCostUnitTest(unittest.TestCase):
             self.assertEqual(r.returncode, 124)
 
     def test_no_project_ids_or_amounts_in_scripts_or_deploy(self) -> None:
-        forbidden = [
-            "project-" + "7a7ef156",
-            "gen-lang-" + "client-0984006571",
-            "403" + "070",
-            "/root/workspace/work/",
-        ]
         files = sorted(SCRIPTS.glob("*.py")) + [SVC, TMR]
         self.assertTrue(files)
         for path in files:
             text = path.read_text(encoding="utf-8")
-            for needle in forbidden:
-                self.assertNotIn(needle, text, f"forbidden string found in {path.relative_to(ROOT)}")
+            violations = _hygiene_violations(text)
+            self.assertEqual(violations, [], f"hygiene violation(s) in {path.relative_to(ROOT)}: {violations}")
+
+    def test_hygiene_patterns_catch_planted_invented_values(self) -> None:
+        planted = [
+            "project-deadbeef-1234-5678-9ab",
+            "gen-lang-client-1234567890",
+            "DEAD-BEEF-0123",
+            "limit = 123456",
+            "path = '/root/workspace/work/example'",
+        ]
+        for sample in planted:
+            self.assertTrue(_hygiene_violations(sample), f"expected violation for {sample!r}")
+        for allowed in ("DAY = 86400", "USUAL = 10_000_000", "SHUT = 1_000_000_000"):
+            self.assertEqual(_hygiene_violations(allowed), [], f"unexpected violation for {allowed!r}")
 
 
 if __name__ == "__main__":
