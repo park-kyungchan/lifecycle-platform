@@ -568,6 +568,46 @@ class SecondPassTest(unittest.TestCase):
         p = self._run_pr(wt=odd)
         self.assertEqual((p.returncode, shlex.quote(str(odd)) in p.stderr), (1, True))
 
+    def test_sensitive_endings_and_all_suffixes(self):
+        def add(rels, msg):
+            for r in rels:
+                p = self.wt / r; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x\n", encoding="utf-8")
+            _git(self.wt, "add", "."); _git(self.wt, "commit", "-qm", msg); return _git(self.wt, "rev-parse", "HEAD")
+        code = tuple(f"src/student.{ext}" for ext in ("py", "ts", "tsx", "rs", "js", "mjs", "sh"))
+        _git(self.wt, "checkout", "-qb", "code-exts", "origin/main")
+        self.assertEqual(self._run_pr(add(code, "code")).returncode, 0)
+        self.out.unlink(); Path(f"{self.out}.prompt.md").unlink()
+        bads = ("pupils.csv.gz", "students.csv.old", *(f"student.{e}" for e in "sql dump bak yaml yml gz xz zst tar 7z md html xml".split()))
+        for i, bad in enumerate(bads):
+            _git(self.wt, "checkout", "-qb", f"s-{i}", "origin/main")
+            p = self._run_pr(add((bad,), f"s-{i}"))
+            self.assertEqual((p.returncode, bad in p.stderr, any(e["cmd"] == "ap" for e in self._events())), (1, True, False), bad)
+
+    def test_fe_list_utf8_nonempty_and_ls_tree(self):
+        for name, raw in (("bad-utf8", b'{"paths": ["\xff"]}'), ("empty-paths", b'{"paths": []}')):
+            _git(self.wt, "checkout", "-qb", name, "main")
+            (self.wt / "ci").mkdir(exist_ok=True); (self.wt / "ci/front-end.json").write_bytes(raw)
+            _git(self.wt, "add", "."); _git(self.wt, "commit", "-qm", name)
+            h = _git(self.wt, "rev-parse", "HEAD"); _git(self.wt, "update-ref", "refs/remotes/origin/main", h)
+            p = self._run_pr(h)
+            self.assertEqual((p.returncode, any(e["cmd"] == "ap" for e in self._events())), (1, False), name)
+        gwrap = self.bin / "git"
+        gwrap.write_text(f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = ls-tree ] && exit 128; done\nexec {shlex.quote(shutil.which('git'))} \"$@\"\n", encoding="utf-8")
+        gwrap.chmod(0o755)
+        try:
+            _git(self.wt, "checkout", "-qb", "ls-fail", "main")
+            p = self._run_pr(_git(self.wt, "rev-parse", "HEAD"))
+            self.assertEqual((p.returncode, any(e["cmd"] == "ap" for e in self._events())), (1, False))
+        finally:
+            gwrap.unlink()
+
+    def test_empty_or_whitespace_goal_refused(self):
+        for body in ("", " \t\n\r\n"):
+            self.goal.write_text(body, encoding="utf-8")
+            p = self._run_pr()
+            self.assertEqual((p.returncode, any(e["cmd"] == "ap" for e in self._events())), (1, False), repr(body))
+            self.assertFalse(Path(f"{self.out}.prompt.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

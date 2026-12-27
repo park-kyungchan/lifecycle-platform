@@ -18,7 +18,7 @@ URL_REPO_RE = re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
 HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
 IGNORED_BUILD_DIRS = frozenset({"node_modules", "target", ".venv", "__pycache__", ".git"})
-DATA_EXTS = frozenset("csv tsv xls xlsx json jsonl ndjson txt pdf hwp hwpx doc docx db sqlite sqlite3 parquet zip png jpg jpeg webp heic mp3 m4a mp4 wav".split())
+DATA_EXTS = frozenset("csv tsv xls xlsx json jsonl ndjson txt pdf hwp hwpx doc docx db sqlite sqlite3 parquet zip png jpg jpeg webp heic mp3 m4a mp4 wav sql dump bak yaml yml gz xz zst tar 7z md html xml".split())
 FAULTS_LINE_RE = re.compile(r"^faults: ([0-9]+)$")
 FAULT_LINE_RE = re.compile(r"^FAULT [0-9]+ \(question ([0-9]+)\)")
 NONE_FOR_RE = re.compile(r"^none for ([1-6](?:\s*,\s*(?:and\s+)?[1-6]|\s+and\s+[1-6])*)(?=$|[:.\s*(])")
@@ -101,14 +101,21 @@ def load_fe(git):
         revs.append("refs/remotes/origin/main")
     docs = []
     for rev in revs:
-        if run([*git, "cat-file", "-e", f"{rev}:{FE_LIST}"]).returncode != 0:
+        lt = run_bytes([*git, "ls-tree", rev, "--", FE_LIST])
+        if lt.returncode != 0:
+            raise ValueError(f"cannot inspect {FE_LIST} at {rev}")
+        if not lt.stdout.strip():
             continue
-        proc = run([*git, "show", f"{rev}:{FE_LIST}"])
+        proc = run_bytes([*git, "show", f"{rev}:{FE_LIST}"])
         if proc.returncode != 0:
             raise ValueError(f"cannot read {FE_LIST} at {rev}")
-        data = json.loads(proc.stdout)
-        paths_ok = isinstance(data, dict) and isinstance(data.get("paths"), list)
-        if not paths_ok or not all(isinstance(x, str) for x in data["paths"]):
+        try:
+            text = proc.stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 in {FE_LIST} at {rev}") from exc
+        data = json.loads(text)
+        paths_ok = isinstance(data, dict) and isinstance(data.get("paths"), list) and bool(data["paths"])
+        if not paths_ok or not all(isinstance(x, str) and x for x in data["paths"]):
             raise ValueError(f"invalid {FE_LIST} at {rev}")
         nt = data.get("not")
         if nt is not None and (not isinstance(nt, list) or not all(isinstance(x, str) for x in nt)):
@@ -139,8 +146,8 @@ def is_sensitive_changed(path):
         return False
     if any(d.lower() == "private" or d.lower().startswith("private-") for d in parts[:-1]):
         return True
-    _, ext = os.path.splitext(parts[-1])
-    return ext.lstrip(".").lower() in DATA_EXTS and any(SENSITIVE_WORD_RE.search(p) for p in parts)
+    suffixes = parts[-1].lstrip(".").split(".")[1:]
+    return any(s.lower() in DATA_EXTS for s in suffixes) and any(SENSITIVE_WORD_RE.search(p) for p in parts)
 
 
 def find_sensitive_ignored(git):
@@ -326,6 +333,8 @@ def main(argv):
         goal = Path(args.goal_file).read_text(encoding="utf-8")
     except OSError as exc:
         return die(str(exc))
+    if not goal.strip():
+        return die(f"goal file is empty: {qpath(args.goal_file)}")
     if not all(k in tmpl for k in PLACEHOLDERS):
         return die(f"template missing placeholder: {qpath(TEMPLATE)}")
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
