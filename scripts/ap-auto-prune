@@ -307,7 +307,9 @@ def main(argv):
             if rc == 2 and err in GATE_CODES: block_gate(st, err); return True
             if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_") and err != "policy_apply_refused")):
                 stop_all = "stopped" if err == "stopped" else "policy_changed"; return False
-            if rc != 0: return fail_arch(st, rid, err or "prune_failed")
+            if rc != 0:
+                if err == "policy_apply_refused": fail_arch(st, rid, err); st["error"] = err; return False
+                return fail_arch(st, rid, err or "prune_failed")
             streak = 0; ok_ids.add(rid); attempted.add(rid); st["pruned"] += 1
             return True
 
@@ -319,7 +321,7 @@ def main(argv):
                     drain(in_turn(k for k, v in load_log(dir_fd).items() if v.get("class") == cls and v.get("state") == want), verb, st, cnt, f"{verb[-1]}_failed", per_arch=True)
             if not st["error"] and not st["skipped_busy"]:
                 recs = load_log(dir_fd)
-                for rid in in_turn(k for k, v in recs.items() if v.get("class") == cls and (v.get("state") == "restorable" or (v.get("state") == "pruned" and v.get("prune_policy_id")))):
+                for rid in sorted((k for k, v in recs.items() if v.get("class") == cls and (v.get("state") == "restorable" or (v.get("state") == "pruned" and v.get("prune_policy_id")))), key=lambda k: (recs[k].get("state") != "pruned", k in last_failed, k)):
                     if not handle_restorable(recs[rid], cls, st): break
             seen = set()
             while not st["error"] and not st["skipped_busy"] and not stop_all:

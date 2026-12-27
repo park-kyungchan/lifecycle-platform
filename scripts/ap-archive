@@ -3744,8 +3744,10 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
                 bst = None
             if bst is not None and (stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode)):
                 return "not_regular"
-            if held and bst is not None and isinstance(ex := _walk_unit_extra(bd, {r["path"] for r in rows}), list) and any(_path_matches_held(d, held, uc) for d in ex):
-                return "held"
+            if held and bst is not None:
+                ex = _walk_unit_extra(bd, {r["path"] for r in rows})
+                if not isinstance(ex, list): return ex
+                if any(_path_matches_held(d, held, uc) for d in ex): return "held"
             if bst is not None and dir_has_repo(bd):
                 return "repo"
         for r in rows:

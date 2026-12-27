@@ -472,6 +472,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
             begun_prunes = []
             pruned_this_pass = []
             failed_this_pass = set()
+            refused_store_write = None
             recorded_passes = []
             events_pending = list(pass_events)
             violation = None
@@ -491,7 +492,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                     violation = (rule, detail)
 
             def fake_run_archive(cmd, env, timeout, grace):
-                nonlocal busy_next, drive_away_left, timeout_next, partial_prune_next
+                nonlocal busy_next, drive_away_left, timeout_next, partial_prune_next, refused_store_write
                 # cmd = [py, "-I", "-B", ap_archive, *args]
                 args = cmd[4:]
                 snap_before_events = snapshot_env()
@@ -514,6 +515,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                         fail_viol("W1.3", f"prune({rid}) on invalid log state={None if cur_rec is None else cur_rec.get('state')}")
                     if rid in failed_this_pass:
                         fail_viol("W1.3", f"prune({rid}) after it already failed in this pass")
+                    if refused_store_write is not None:
+                        fail_viol("W1.7", f"prune({rid}) called after policy_apply_refused on {refused_store_write} in the same pass")
 
                 if timeout_next:
                     timeout_next = False
@@ -598,7 +601,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                                 fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
                         failed_this_pass.add(rid)
                         return 3, rec, "delete_failed"
-                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES)):
+                    if rid in archive_fail and (not calm or (archive_fail[rid][2] and archive_fail[rid][1] in PER_ARCHIVE_FAIL_CODES and read_log().get(rid, {}).get("state") != "pruned")):
                         rc, code, always = archive_fail[rid]
                         if not always:
                             del archive_fail[rid]
@@ -608,6 +611,8 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                                 if len(begun_prunes) > 1:
                                     fail_viol("W1.2", f"first enforced pass begun >1 prune: {begun_prunes}")
                         failed_this_pass.add(rid)
+                        if code == "policy_apply_refused" and refused_store_write is None:
+                            refused_store_write = rid
                         return rc, None, code
                     if pol_key not in already_enforced_keys:
                         begun_prunes.append(rid)
@@ -741,6 +746,11 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True):
                 pruned_member = any(m.get("reason_code") == "pruned" for m in members)
                 if pruned_member and not pruned_this_pass:
                     return ("W1.5", f"reason_code=pruned but nothing pruned: {members}")
+                if refused_store_write is not None and not any(
+                    m["member"] == f"archive:{refused_store_write}" and m["member_result"] == "failed" and m["reason_code"] == "policy_apply_refused"
+                    for m in members
+                ):
+                    return ("W1.7", f"policy_apply_refused on {refused_store_write} not reported as archive failure: {members}")
 
             return None
 
@@ -1397,6 +1407,13 @@ class ApArchiveWalkTest(unittest.TestCase):
                     f"  scenario: {json.dumps({k: v for k, v in scenario.items() if k != 'events'})}\n"
                     f"  shrunk_events ({len(shrunk)} of {len(scenario['events'])}): {json.dumps(shrunk)}"
                 )
+
+    # spec: specs/ap/archive.md#R64
+    def test_walk2_seed_90_live_check(self):
+        ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
+        scenario = _gen_delete_scenario(random.Random(100000 + 90))
+        res = _run_walk2(ap, scenario, scenario["events"])
+        self.assertIsNone(res, f"Walk 2 seed=90 failed: {res}")
 
 
 if __name__ == "__main__":
