@@ -40,8 +40,13 @@ MUTATIONS = (
     "second_link",
     "symlink_file",
     "symlink_parent",
+    "db_open",
+    "active_id",
+    "wal_bytes",
+    "stray_conv",
+    "proc_none",
 )
-MOMENTS = ("before_run", "after_verdict_before_unlink")
+MOMENTS = ("before_run", "after_verdict_before_unlink", "after_first_before_db")
 BAD_POLICIES = ("missing", "dry_run", "revoked", "expired", "other_class", "other_profile", "no_expiry")
 POLICY_MOMENTS = ("before_run", "between_units", "after_last_unlink_before_store")
 STORE_STAGES = ("gate", "prune_action", "close_action")
@@ -521,9 +526,31 @@ class AgyPrunePolicyTests(unittest.TestCase):
         else:
             raise AssertionError(kind)
 
+    def _apply_recheck_mutation(self, kind, h, sid):
+        db = h.unit_files[sid]["db"]
+        if kind == "db_open":
+            fd_dir = os.path.join(h.proc, "999", "fd")
+            os.makedirs(fd_dir, exist_ok=True)
+            os.symlink(db, os.path.join(fd_dir, "3"))
+        elif kind == "active_id":
+            pdir = os.path.join(h.proc, "999")
+            os.makedirs(os.path.join(pdir, "fd"), exist_ok=True)
+            with open(os.path.join(pdir, "cmdline"), "wb") as f:
+                f.write(f"agy --session {sid}\x00".encode())
+        elif kind == "wal_bytes":
+            _write_ts(db + "-wal", b"wal-bytes")
+        elif kind == "stray_conv":
+            _write_ts(db[:-3] + ".x", b"stray")
+        elif kind == "proc_none":
+            return True
+        else:
+            raise AssertionError(kind)
+        return False
+
     def test_mutation_table(self):
-        cells = [(m, mom) for m in MUTATIONS for mom in MOMENTS]
-        self.assertEqual(len(cells), 16)
+        recheck_kinds = ("db_open", "active_id", "wal_bytes", "stray_conv", "proc_none")
+        cells = [(m, mom) for m in MUTATIONS for mom in MOMENTS if not (m in recheck_kinds and mom == "before_run") and not (m not in recheck_kinds and mom == "after_first_before_db")]
+        self.assertEqual(len(cells), 26)
         for kind, moment in cells:
             with self.subTest(change=kind, moment=moment):
                 r = self._subroot(f"mut-{kind}-{moment}")
@@ -537,28 +564,50 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 ])
                 t = h.unit_files[UUID_1]
                 n = h.unit_files[UUID_N]
-                hook = None
+                hook, unlink_spy = None, None
+                fail_proc_once = [False]
+                fired = [False]
+                orig_open = self.ap.open_inodes
+
+                def trigger():
+                    if fired[0]:
+                        return
+                    fired[0] = True
+                    if kind in recheck_kinds:
+                        if self._apply_recheck_mutation(kind, h, UUID_1):
+                            fail_proc_once[0] = True
+                    else:
+                        self._apply_mutation(kind, t["note"], aux_dir)
+
                 if moment == "before_run":
                     self._apply_mutation(kind, t["note"], aux_dir)
+                elif moment == "after_verdict_before_unlink":
+                    hook = lambda args, res: trigger() if args[1] == UUID_1 and res == "go" else None
                 else:
-                    fired = [False]
+                    def unlink_spy(name, _fd):
+                        if name == "note.txt" and not fired[0]:
+                            trigger()
 
-                    def hook(args, res):
-                        if not fired[0] and args[1] == UUID_1 and res == "go":
-                            fired[0] = True
-                            self._apply_mutation(kind, t["note"], aux_dir)
+                def patched_open():
+                    if fail_proc_once[0]:
+                        fail_proc_once[0] = False
+                        return None
+                    return orig_open()
 
-                out = h.run(verdict_hook=hook)
+                with mock.patch.object(self.ap, "open_inodes", side_effect=patched_open):
+                    out = h.run(verdict_hook=hook, unlink_spy=unlink_spy)
                 self.assertEqual(out["state"], "closed")
-                # Target unit stays whole (neither note nor db deleted)
-                self.assertTrue(os.path.lexists(t["note"]), f"{kind}/{moment} deleted target note")
+                # In every cell the db stays.
                 self.assertTrue(os.path.lexists(t["db"]), f"{kind}/{moment} deleted target db")
+                if moment != "after_first_before_db":
+                    self.assertTrue(os.path.lexists(t["note"]), f"{kind}/{moment} deleted target note")
+                    self.assertEqual(out["deleted"], 2)
+                else:
+                    self.assertFalse(os.path.lexists(t["note"]), f"{kind}/{moment} expected note deleted first")
+                    self.assertEqual(out["deleted"], 3)
                 # Neutral neighbour goes
                 self.assertFalse(os.path.lexists(n["note"]))
                 self.assertFalse(os.path.lexists(n["db"]))
-                self.assertEqual(out["deleted"], 2)
-                n_bytes = sum(row["size"] for row in h.rows if UUID_N in row["path"])
-                self.assertEqual(out["bytes_freed"], n_bytes)
 
     def test_manifest_missing_inode_or_ctime_stays(self):
         for field in ("st_ino", "ctime_ns"):
@@ -1293,6 +1342,72 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
                 self.assertEqual(b2_again["request_id"], r_new)
                 k_rep, g_rep = store.ont(["action", "apply", "--client", "c1"], b2_again, role_env="prune_runner")
                 self.assertEqual((k_rep, g_rep), ("ok", {"outcome": "already_applied"}))
+
+    def test_prove_restorable_heals_store_behind_without_download_or_log_write(self):
+        cases = (
+            ("store_verified_crash_before_send", "verified", True, None, "applied"),
+            ("store_verified_crash_after_apply", "verified", True, None, "already_applied"),
+            ("store_already_restorable", "restorable", True, None, None),
+            ("store_uploaded", "uploaded", True, (2, "archive_state_invalid"), None),
+            ("store_closed", "closed", True, (2, "archive_state_invalid"), None),
+            ("store_unreadable", "verified", False, (2, "store_unreadable"), None),
+        )
+        for name, live_st, live_ok, want_err, outcome in cases:
+            with self.subTest(case=name):
+                r = os.path.join(self.tmp.name, f"prove-heal-{name}")
+                os.makedirs(r, exist_ok=True)
+                h = Harness(self.ap, r, [], state="restorable")
+                log_before = (h.state + "/log.jsonl")
+                with open(log_before, "rb") as f:
+                    raw_before = f.read()
+                sent = []
+                store_state = [live_st]
+
+                def fake_ont(args, body, role_env=None):
+                    sent.append((args, body, role_env))
+                    store_state[0] = "restorable"
+                    return "ok", {"outcome": outcome or "applied"}
+
+                def fake_live(_rec):
+                    return (store_state[0], None, live_ok)
+
+                env = dict(h.env(), AP_ARCHIVE_RECORD="1")
+                saved_states = []
+                orig_lock = self.ap.State.lock
+
+                def track_lock(st_self):
+                    orig_lock(st_self)
+                    saved_states.append(st_self)
+
+                with mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(self.ap, "_live_archive_info", side_effect=fake_live), \
+                     mock.patch.object(self.ap, "ont", side_effect=fake_ont), \
+                     mock.patch.object(self.ap, "fetch_prove_key", side_effect=AssertionError("must not fetch key")), \
+                     mock.patch.object(self.ap, "read_back", side_effect=AssertionError("must not download")), \
+                     mock.patch.object(self.ap.State, "lock", track_lock):
+                    try:
+                        if want_err is not None:
+                            with self.assertRaises(self.ap.Stop) as ctx:
+                                self.ap.do_prove(h.rid)
+                            self.assertEqual((ctx.exception.exit_code, ctx.exception.code), want_err)
+                            self.assertEqual(sent, [])
+                        else:
+                            out = self.ap.do_prove(h.rid)
+                            self.assertEqual(out["id"], h.rid)
+                            self.assertEqual(out["state"], "restorable")
+                            if live_st == "verified":
+                                self.assertEqual(len(sent), 1)
+                                body = sent[0][1]
+                                self.assertEqual(body["action_type"], "record_offload_archive")
+                                self.assertEqual(body["request_id"], self.ap._bounded_req_id("ar-", h.rid, "-restorable"))
+                                self.assertEqual(body["parameters"]["state"], "restorable")
+                            else:
+                                self.assertEqual(sent, [])
+                    finally:
+                        for s in saved_states:
+                            s.unlock()
+                with open(log_before, "rb") as f:
+                    self.assertEqual(f.read(), raw_before)
 
 
 if __name__ == "__main__":

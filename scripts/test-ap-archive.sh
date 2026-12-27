@@ -1713,12 +1713,12 @@ test_prove_fetches_pinned_key_and_cleans_up() {
     && [ "$gc" = "gcloud secrets versions access 1 --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46" ] \
     && [ "$(calls 'rclone cat ')" -eq 1 ] && [ "$(calls 'gpgconf ')" -ge 1 ] && [ -z "$(ls -A "$pshm")" ] && homes_gone; } \
     && ok "prove: fetches pinned version 1, verifies archive to restorable, kills gpg-agent and cleans /dev/shm" || bad "prove ok rc=$rc gc=[$gc] shm=[$(ls -A "$pshm")]"
-  # Already restorable or unknown id refuses before gcloud.
+  # Restorable without a readable store record refuses store_unreadable; unknown id refuses unknown_record (both before gcloud).
   reset; AP_DRILL_SHM_BASE=$pshm run prove "$pid"; local r1=$rc e1=$(cat "$t/err")
   run prove no-such-id
-  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"record_not_verified"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record \
+  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"store_unreadable"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record \
     && [ "$(calls 'gcloud ')" -eq 0 ] && [ -z "$(ls -A "$pshm")" ]; } \
-    && ok "prove refuses restorable (record_not_verified) and unknown id (unknown_record) without calling gcloud" || bad "prove refusals $r1 $rc"
+    && ok "prove refuses restorable without store record (store_unreadable) and unknown id (unknown_record) without calling gcloud" || bad "prove refusals $r1 $e1 $rc"
   rmdir -- "$pshm"
   state=$saved; export AP_ARCHIVE_STATE=$state
 }

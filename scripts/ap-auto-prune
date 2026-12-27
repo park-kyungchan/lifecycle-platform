@@ -8,6 +8,10 @@ SERVICE_UNIT, DUMP_CLASS = "ap-disk-auto-prune.service", "pg-dumps-old"
 HOST_OID = {"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "local"}
 CLASSES = ("agy-sessions",)
 GATE_CODES = ("grace_not_elapsed", "bytes_day_exceeded", "bytes_cycle_exceeded", "files_cycle_exceeded", "active_hold_blocks_prune")
+# Codes that can only be the host's, the store's or the configuration's. A lost or broken object gives remote_failed or
+# stream_failed too, so those count for the archive; Drive away ends the class by the streak.
+CLASS_STOP_CODES = ("remote_missing", "recipient_missing", "store_unreadable", "store_unqualified", "gate_unreadable", "proc_unreadable", "held_paths_unreadable", "state_write_failed", "spawn_failed")
+MAX_ARCHIVE_FAILURES, MAX_CONSECUTIVE_ARCHIVE_FAILURES = 20, 5
 MIN_MEM_BYTES, NEXT_DUE_SECS, MAX_CAPTURE = 1_000_000_000, 3 * 7200, 262144
 PROC_STAT_PATH = os.environ.get("AP_AUTO_PRUNE_PROC_STAT", "/proc/stat")
 CPU_SAMPLE_SECONDS = float(os.environ.get("AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS", "10"))
@@ -168,6 +172,12 @@ def load_log(dir_fd):
                 if isinstance(obj, dict) and isinstance(obj.get("id"), str): out[obj["id"]] = obj
             except ValueError: pass
     return out
+def load_last_failed(dir_fd):
+    """The archives that failed in the last pass: they come last in this one and do not count for the streak."""
+    try:
+        with os.fdopen(os.open(LAST_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd), "rb") as f: ids = json.load(f).get("failed_ids")
+        return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+    except (OSError, ValueError, AttributeError): return set()
 def write_status(dir_fd, obj):
     tmp = f".{LAST_NAME}.tmp.{os.getpid()}"
     try: os.unlink(tmp, dir_fd=dir_fd)
@@ -201,6 +211,10 @@ def main(argv):
             print(dumps({"status": "busy", "cycle_id": cycle_id}), flush=True); return 0
         summary = {"schema_version": 1, "cycle_id": cycle_id, "started_at": started_at, "ended_at": started_at, "status": "ok", "reason": None, "free_before": None, "free_after": None, "freed_bytes": 0, "policy": None, "classes": {}}
 
+        last_failed = load_last_failed(dir_fd)
+        summary["failed_ids"] = sorted(last_failed)
+        in_turn = lambda ids: sorted(ids, key=lambda k: (k in last_failed, k))
+
         def finish(members, reason, free_after=None):
             ended_ep = current_epoch()
             ended_at = utc_iso(ended_ep)
@@ -221,11 +235,20 @@ def main(argv):
         pol_obj = {k: policy[k] for k in ("key", "mode", "expires_at")} if policy else None
         summary["policy"] = pol_obj
         first_enforced = bool(policy and policy["mode"] == "enforce" and not any(r.get("prune_policy_id") == policy["key"] for r in load_log(dir_fd).values()))
-        failed, stop_all, attempted = [], None, set()
+        failed, arch_failed, failed_ids, ok_ids, stop_all, attempted, streak = [], [], set(), set(), None, set(), 0
         invoke = lambda va: run_archive([py, "-I", "-B", args.ap_archive] + va, env, args.verb_timeout, args.term_grace)
-        new_stats = lambda: {"verified": 0, "proved": 0, "uploaded": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "gate": {}, "skipped_busy": False, "error": None}
+        new_stats = lambda: {"verified": 0, "proved": 0, "uploaded": 0, "pruned": 0, "dry_run_eligible": 0, "gate_blocked": 0, "gate": {}, "failed_archives": 0, "failed_archives_more": 0, "skipped_busy": False, "error": None}
         stopped = lambda: stop_reason(dir_fd)
         def block_gate(st, code): st["gate_blocked"] += 1; st["gate"][code] = st["gate"].get(code, 0) + 1
+        def fail_arch(st, rid, code):
+            nonlocal streak
+            if code in CLASS_STOP_CODES: st["error"] = code; return False
+            if rid not in failed_ids:
+                failed_ids.add(rid); arch_failed.append((rid, code)); st["failed_archives"] += 1
+                if len(arch_failed) > MAX_ARCHIVE_FAILURES: st["failed_archives_more"] += 1
+            streak += rid not in last_failed
+            if streak >= MAX_CONSECUTIVE_ARCHIVE_FAILURES: st["error"] = code; return False
+            return True
 
         def step(va, st, fail):
             rc, out, err = invoke(va)
@@ -233,24 +256,40 @@ def main(argv):
             elif rc != 0: st["error"] = err or fail
             return rc == 0, out
 
-        def drain(rids, prefix, st, counter, fail, check_stop=False):
-            nonlocal stop_all
+        def drain(rids, prefix, st, counter, fail, check_stop=False, per_arch=False):
+            nonlocal stop_all, streak
             for rid in rids:
+                if per_arch and rid in failed_ids: continue
                 if check_stop and (r := stopped()): stop_all = r; return
-                if not step(prefix + [rid], st, fail)[0]: return
+                rc, _, err = invoke(prefix + [rid])
+                if rc == 2 and err == "busy": st["skipped_busy"] = True; return
+                if rc != 0:
+                    c = err or fail
+                    if not per_arch: st["error"] = c; return
+                    if not fail_arch(st, rid, c): return
+                    continue
+                if per_arch: streak = 0; ok_ids.add(rid)
                 st[counter] += 1
 
         def handle_restorable(rec, cls, st):
-            nonlocal stop_all
+            nonlocal stop_all, streak
             if not pol_obj: return True
             if r := stopped(): stop_all = r; return False
             pol = read_active_v3_policy(args.ont, env, current_epoch())
             if pol is None or cls not in pol["classes"]: return True
             if pol["key"] != pol_obj["key"]: stop_all = "policy_changed"; return False
-            if (rid := rec["id"]) in attempted or (not (dry := pol["mode"] == "dry_run") and first_enforced and st["pruned"] >= 1): return True
+            if (rid := rec["id"]) in attempted or rid in failed_ids or (not (dry := pol["mode"] == "dry_run") and first_enforced and st["pruned"] >= 1): return True
             if (rest := rec.get("state") == "restorable") and type(b := rec.get("bytes")) is int and b >= 0:
-                kind, data = ont_call(args.ont, ["fn", "sql_auto_prune_gate_ok"], {"parameters": {"policy_key": pol["key"], "archive_word_target": f"ap-archive:{cls}:{rid}", "bytes_freed": b}}, env)
+                ask_gate = lambda: ont_call(args.ont, ["fn", "sql_auto_prune_gate_ok"], {"parameters": {"policy_key": pol["key"], "archive_word_target": f"ap-archive:{cls}:{rid}", "bytes_freed": b}}, env)
+                kind, data = ask_gate()
                 if kind != "ok" or not isinstance(ans := data.get("answer"), str) or not ans: st["error"] = "gate_unreadable"; return False
+                if ans == "archive_state_invalid":
+                    rc, _, err = invoke(["prove", rid])
+                    if rc == 2 and err == "busy": st["skipped_busy"] = True; return False
+                    if rc != 0: return fail_arch(st, rid, err or "prove_failed")
+                    kind, data = ask_gate()
+                    if kind != "ok" or not isinstance(ans := data.get("answer"), str) or not ans: st["error"] = "gate_unreadable"; return False
+                    if ans == "archive_state_invalid": return fail_arch(st, rid, ans)
                 if ans != "ok" and not (dry and ans == "policy_not_enforced"): block_gate(st, ans); return True
             elif rest or dry: return True
             if dry: st["dry_run_eligible"] += 1; return True
@@ -263,8 +302,8 @@ def main(argv):
             if rc == 2 and err in GATE_CODES: block_gate(st, err); return True
             if rc in (2, 3) and (err == "stopped" or (isinstance(err, str) and err.startswith("policy_"))):
                 stop_all = "stopped" if err == "stopped" else "policy_changed"; return False
-            if rc != 0: st["error"] = err or "prune_failed"; return False
-            attempted.add(rid); st["pruned"] += 1
+            if rc != 0: return fail_arch(st, rid, err or "prune_failed")
+            streak = 0; ok_ids.add(rid); attempted.add(rid); st["pruned"] += 1
             return True
 
         for cls in CLASSES:
@@ -272,10 +311,10 @@ def main(argv):
             st = summary["classes"][cls] = new_stats()
             for want, verb, cnt in (("uploaded", ["upload", "--verify"], "verified"), ("verified", ["prove"], "proved")):
                 if not st["error"] and not st["skipped_busy"]:
-                    drain(sorted(k for k, v in load_log(dir_fd).items() if v.get("class") == cls and v.get("state") == want), verb, st, cnt, f"{verb[-1]}_failed")
+                    drain(in_turn(k for k, v in load_log(dir_fd).items() if v.get("class") == cls and v.get("state") == want), verb, st, cnt, f"{verb[-1]}_failed", per_arch=True)
             if not st["error"] and not st["skipped_busy"]:
                 recs = load_log(dir_fd)
-                for rid in sorted(k for k, v in recs.items() if v.get("class") == cls and (v.get("state") == "restorable" or (v.get("state") == "pruned" and v.get("prune_policy_id")))):
+                for rid in in_turn(k for k, v in recs.items() if v.get("class") == cls and (v.get("state") == "restorable" or (v.get("state") == "pruned" and v.get("prune_policy_id")))):
                     if not handle_restorable(recs[rid], cls, st): break
             seen = set()
             while not st["error"] and not st["skipped_busy"] and not stop_all:
@@ -290,13 +329,14 @@ def main(argv):
                 if (rc == 2 and err == "nothing_to_archive") or (rc == 0 and (up or {}).get("state") == "nothing_selected"): break
                 if rc != 0: st["error"] = err or "upload_failed"; break
                 rid, state = (up or {}).get("id"), (up or {}).get("state")
-                if not rid or rid in seen: break
+                if not rid or rid in seen or rid in failed_ids: break
                 seen.add(rid); st["uploaded"] += 1
                 for want, verb, cnt, nxt in (("uploaded", ["upload", "--verify"], "verified", "verified"), ("verified", ["prove"], "proved", "restorable")):
                     if state == want:
-                        ok, res = step(verb + [rid], st, f"{verb[-1]}_failed")
-                        if not ok: break
-                        st[cnt] += 1; state = (res or {}).get("state") or nxt
+                        rc, res, err = invoke(verb + [rid])
+                        if rc == 2 and err == "busy": st["skipped_busy"] = True; state = None; break
+                        if rc != 0: fail_arch(st, rid, err or f"{verb[-1]}_failed"); state = None; break
+                        streak = 0; st[cnt] += 1; state = (res or {}).get("state") or nxt
                 if not st["error"] and not st["skipped_busy"] and state == "restorable":
                     handle_restorable(load_log(dir_fd).get(rid) or dict(up, id=rid, state="restorable"), cls, st)
             if st["error"]: failed.append((cls, st["error"]))
@@ -311,6 +351,8 @@ def main(argv):
                     drain(by_st(load_log(dir_fd), "verified")[:1], ["prove"], ds, "proved", "prove_failed", True)
                 if ds["error"]: failed.append((DUMP_CLASS, ds["error"]))
 
+        open_ids = {k for k, v in load_log(dir_fd).items() if v.get("state") in ("uploaded", "verified", "restorable", "pruned")}
+        summary["failed_ids"] = sorted((failed_ids | (last_failed - ok_ids)) & open_ids)
         cs = [summary["classes"][c] for c in CLASSES if c in summary["classes"]]
         total_work = sum(s["uploaded"] + s["verified"] + s["proved"] + s["pruned"] for s in cs)
         if pol_obj:
@@ -321,6 +363,7 @@ def main(argv):
         else:
             members = [{"member": SERVICE_UNIT, "member_result": "failed" if (failed and not total_work) else "ok", "reason_code": "no_policy" if (failed and not total_work) else (stop_all or "no_policy"), "detail": ""}]
         members.extend({"member": f"class:{c}", "member_result": "failed", "reason_code": e, "detail": ""} for c, e in failed)
+        members.extend({"member": f"archive:{r}", "member_result": "failed", "reason_code": c, "detail": ""} for r, c in arch_failed[:MAX_ARCHIVE_FAILURES])
         return finish(members, stop_all or ("no_policy" if not pol_obj else members[0]["reason_code"]), free_bytes_of(args.free_bytes))
     finally:
         if lock_fd is not None: os.close(lock_fd)

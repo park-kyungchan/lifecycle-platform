@@ -93,6 +93,7 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "auto_prune_gate_refused",
     "policy_apply_refused",
     "stopped",
+    "archive_state_invalid",
 })
 
 HEALTHY_MOUNTINFO = (

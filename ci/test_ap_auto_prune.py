@@ -85,7 +85,12 @@ FAKE_ARCHIVE = textwrap.dedent("""\
     elif verb == "prove" and len(args) == 2:
         rid = args[1]
         if rid in cfg.get("busy_prove", []): err(2, "busy")
-        if rid in cfg.get("fail_prove", []): err(3, "restore_mismatch")
+        if rid in cfg.get("fail_prove", []): err(3, cfg.get("fail_prove_code", "restore_mismatch"))
+        if rid in cfg.get("heal_prove", []):
+            ont_p = os.path.join(state, "fake_ont.json")
+            oc = json.load(open(ont_p))
+            oc.get("gate_answers", {}).pop("ap-archive:agy-sessions:" + rid, None)
+            json.dump(oc, open(ont_p, "w"))
         rec = dict(read_log()[rid], state="restorable")
         append_log(rec); print(json.dumps(rec))
     elif verb == "prune" and len(args) >= 2:
@@ -648,8 +653,8 @@ class ApAutoPruneTest(unittest.TestCase):
                 self.set_archive_cfg({"refuse_prune": {"g1": [rc, code]}})
                 out = self.run_runner()
                 cs = out["classes"]["agy-sessions"]
-                self.assertEqual((out["status"], cs["error"], cs["gate_blocked"], cs["gate"]), ("degraded", code, 0, {}))
-                self.assertTrue(any(m["member"] == "class:agy-sessions" and m["member_result"] == "failed" for m in self.passes()[-1]["parameters"]["members"]))
+                self.assertEqual((out["status"], cs["error"], cs["gate_blocked"], cs["gate"]), ("degraded", None, 0, {}))
+                self.assertTrue(any(m["member"] == "archive:g1" and m["member_result"] == "failed" and m["reason_code"] == code for m in self.passes()[-1]["parameters"]["members"]))
 
     # spec: specs/ap/archive.md#R65
     def test_first_enforced_pass_blocked_record_does_not_count_as_the_one(self):
@@ -715,6 +720,138 @@ class ApAutoPruneTest(unittest.TestCase):
                 self.assertEqual(mod.stop_reason(fd), "stopped")
         finally:
             os.close(fd)
+
+    # spec: specs/ap/archive.md#R65
+    def test_bad_archive_continues_drive_stops_and_five_streak_stops(self):
+        # 1) prune readback_mismatch on first of three -> other two deleted, new uploaded, degraded naming first
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("a1", state="restorable", size=10),
+                       make_rec("a2", state="restorable", size=20),
+                       make_rec("a3", state="restorable", size=30)])
+        self.set_archive_cfg({"refuse_prune": {"a1": [2, "readback_mismatch"]},
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 3, 1))
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:a1", "member_result": "failed", "reason_code": "readback_mismatch", "detail": ""}, members)
+        self.assertEqual(len([c for c in self.archive_calls() if c[:2] == ["prune", "a1"]]), 1)
+
+        # 2) restore_mismatch in prove on first of three -> other two proved & deleted, new uploaded
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("p1", state="verified", size=10),
+                       make_rec("p2", state="verified", size=20),
+                       make_rec("p3", state="verified", size=30)])
+        self.set_archive_cfg({"fail_prove": ["p1"], "uploads": {"agy-sessions": [make_rec("n2", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["error"], cs["proved"], cs["pruned"], cs["uploaded"]), ("degraded", None, 3, 3, 1))
+        self.assertTrue(any(m["member"] == "archive:p1" and m["reason_code"] == "restore_mismatch" for m in self.passes()[-1]["parameters"]["members"]))
+
+        # 3) readback_mismatch in verify on first of three -> other two verified, proved & deleted, new uploaded
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("v1", state="uploaded", size=10),
+                       make_rec("v2", state="uploaded", size=20),
+                       make_rec("v3", state="uploaded", size=30)])
+        self.set_archive_cfg({"fail_verify": ["v1"], "uploads": {"agy-sessions": [make_rec("n3", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["error"], cs["verified"], cs["proved"], cs["pruned"], cs["uploaded"]), ("degraded", None, 2, 3, 3, 1))
+        self.assertTrue(any(m["member"] == "archive:v1" and m["reason_code"] == "readback_mismatch" for m in self.passes()[-1]["parameters"]["members"]))
+
+        # 4) A code that is the host's or the store's ends the class at the first
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("d1", state="restorable", size=10),
+                       make_rec("d2", state="restorable", size=20)])
+        self.set_archive_cfg({"refuse_prune": {"d1": [2, "store_unreadable"]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["error"], cs["pruned"]), ("degraded", "store_unreadable", 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["d1"])
+        self.assertTrue(any(m["member"] == "class:agy-sessions" and m["reason_code"] == "store_unreadable" for m in self.passes()[-1]["parameters"]["members"]))
+
+        # 4b) One lost or broken Drive object, or one that never comes to an end, is a failure of that archive
+        for code in ("remote_failed", "stream_failed", "store_record_failed"):
+            with self.subTest(code=code):
+                self.clear_logs()
+                self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                               make_rec("e1", state="restorable", size=10),
+                               make_rec("e2", state="restorable", size=20)])
+                self.set_archive_cfg({"refuse_prune": {"e1": [3, code]}})
+                out = self.run_runner()
+                cs = out["classes"]["agy-sessions"]
+                self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["failed_archives"]), ("degraded", None, 1, 1))
+
+        # 5) Five bad ones one after another end the class
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1")] +
+                      [make_rec(f"b{i}", state="restorable", size=10) for i in range(6)])
+        self.set_archive_cfg({"refuse_prune": {f"b{i}": [2, "readback_mismatch"] for i in range(6)}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual(cs["error"], "readback_mismatch")
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["b0", "b1", "b2", "b3", "b4"])
+
+        # 5b) The next pass takes what failed last; so many bad ones never keep a good one, or a new one, away
+        last = (self.state / "auto-prune-last.json").read_text()
+        self.clear_logs()
+        (self.state / "auto-prune-last.json").write_text(last)
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1")] +
+                      [make_rec(f"b{i}", state="restorable", size=10) for i in range(7)])
+        self.set_archive_cfg({"refuse_prune": {f"b{i}": [2, "readback_mismatch"] for i in range(6)},
+                              "uploads": {"agy-sessions": [make_rec("n5", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["b5", "b6", "b0", "b1", "b2", "b3", "b4", "n5"])
+        self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 2, 1))
+        self.assertEqual(out["failed_ids"], [f"b{i}" for i in range(6)])
+
+        # 6) Over 20 failed archives: at most 20 archive:<id> members and counts say how many more
+        self.clear_logs()
+        recs = [make_rec("old", state="closed", prune_policy_id="pol-v3-1")]
+        refuse = {}
+        for i in range(21):
+            recs.append(make_rec(f"x{i:02d}a", state="restorable", size=10))
+            recs.append(make_rec(f"x{i:02d}b", state="restorable", size=10))
+            refuse[f"x{i:02d}a"] = [2, "readback_mismatch"]
+        self.seed_log(recs)
+        self.set_archive_cfg({"refuse_prune": refuse})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        arch_members = [m for m in self.passes()[-1]["parameters"]["members"] if m["member"].startswith("archive:")]
+        self.assertEqual((out["status"], cs["error"], len(arch_members), cs["failed_archives"], cs["failed_archives_more"]), ("degraded", None, 20, 21, 1))
+
+    # spec: specs/ap/archive.md#R65
+    def test_gate_archive_state_invalid_heals_via_prove_or_fails_archive(self):
+        # Healed and deleted in the same pass
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("h1", state="restorable", size=100)])
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")],
+                          "gate_answers": {"ap-archive:agy-sessions:h1": "archive_state_invalid"}})
+        self.set_archive_cfg({"heal_prove": ["h1"]})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["gate_blocked"]), ("ok", None, 1, 0))
+        self.assertIn(["prove", "h1"], self.archive_calls())
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["h1"])
+
+        # Still archive_state_invalid after prove -> failure of this archive, never gate_blocked
+        self.clear_logs()
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("h2", state="restorable", size=100),
+                       make_rec("h3", state="restorable", size=200)])
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")],
+                          "gate_answers": {"ap-archive:agy-sessions:h2": "archive_state_invalid"}})
+        self.set_archive_cfg({})
+        out2 = self.run_runner()
+        cs2 = out2["classes"]["agy-sessions"]
+        self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["gate_blocked"]), ("degraded", None, 1, 0))
+        self.assertEqual(len([c for c in self.archive_calls() if c == ["prove", "h2"]]), 1)
+        self.assertTrue(any(m["member"] == "archive:h2" and m["reason_code"] == "archive_state_invalid" for m in self.passes()[-1]["parameters"]["members"]))
 
 
 if __name__ == "__main__":

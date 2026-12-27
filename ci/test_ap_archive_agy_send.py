@@ -662,6 +662,158 @@ class AgySendTableTest(unittest.TestCase):
                     self.assertEqual(ap.agy_unit_verdict(key_ok, UUID_S, None, None, bad_rows, (), set(), set(), {}),
                                      "bad_unit", bad_rows)
 
+    # spec: specs/ap/archive.md#R63
+    # spec: specs/ap/archive.md#R64
+    def test_send_delete_shape_invariant_table(self):
+        import socket
+        import gzip
+        shapes = (
+            ("link_to_file", False),
+            ("link_to_dir", False),
+            ("broken_link", False),
+            ("socket", False),
+            ("pipe", False),
+            ("empty_dir", True),
+            ("second_dir_clean", True),
+            ("second_dir_symlink", False),
+            ("hard_link", False),
+            ("unreadable_dir", False),
+        )
+        for shape, want_go in shapes:
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory(prefix=f"ap-agy-shp-{shape}-") as tmp:
+                env, st, pr, agy, rem = self._make_env(tmp)
+                neutral = os.path.join(tmp, "neutral")
+                os.makedirs(neutral, exist_ok=True)
+                files = _make_unit(agy, UUID_S, [f"file://{neutral}"], ts=OLD_TS, body=b"ok\n")
+                db_s, brain_s = _unit_paths(agy, UUID_S)
+                ext_file = _write_ts(os.path.join(tmp, "ext.txt"), b"ext", OLD_TS)
+                ext_dir = os.path.join(tmp, "ext-dir")
+                os.makedirs(ext_dir, exist_ok=True)
+                sock = None
+                unreadable_path = None
+                if shape == "link_to_file":
+                    os.symlink(ext_file, os.path.join(brain_s, "lf"))
+                elif shape == "link_to_dir":
+                    os.symlink(ext_dir, os.path.join(brain_s, "ld"))
+                elif shape == "broken_link":
+                    os.symlink(os.path.join(tmp, "nope"), os.path.join(brain_s, "lb"))
+                elif shape == "socket":
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    old_cwd = os.getcwd()
+                    try:
+                        os.chdir(brain_s)
+                        sock.bind("s.sock")
+                    finally:
+                        os.chdir(old_cwd)
+                    self.addCleanup(sock.close)
+                elif shape == "pipe":
+                    os.mkfifo(os.path.join(brain_s, "p.fifo"))
+                elif shape == "empty_dir":
+                    ed = os.path.join(brain_s, "empty-sub")
+                    os.makedirs(ed)
+                    os.utime(ed, (OLD_TS, OLD_TS))
+                elif shape == "second_dir_clean":
+                    b2 = brain_s + ".x"
+                    f2 = _write_ts(os.path.join(b2, "n2.txt"), b"two\n", OLD_TS)
+                    os.utime(b2, (OLD_TS, OLD_TS))
+                    files.append(f2)
+                elif shape == "second_dir_symlink":
+                    b2 = brain_s + ".x"
+                    f2 = _write_ts(os.path.join(b2, "n2.txt"), b"two\n", OLD_TS)
+                    os.symlink(ext_file, os.path.join(b2, "ln"))
+                    os.utime(b2, (OLD_TS, OLD_TS))
+                    files.append(f2)
+                elif shape == "hard_link":
+                    os.link(files[1], os.path.join(tmp, "hl.txt"))
+                elif shape == "unreadable_dir":
+                    unreadable_path = os.path.join(brain_s, "locked")
+                    os.makedirs(unreadable_path)
+                    os.utime(unreadable_path, (OLD_TS, OLD_TS))
+                os.utime(brain_s, (OLD_TS, OLD_TS))
+
+                orig_lsdir = ap.lsdir
+                def fake_lsdir(p):
+                    if unreadable_path and os.path.normpath(p) == os.path.normpath(unreadable_path):
+                        return None
+                    return orig_lsdir(p)
+
+                with mock.patch.dict(os.environ, env, clear=True):
+                    pre_selected = ap.select_agy_sessions(int(NOW.timestamp() - DAY) * 10**9)
+                with mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(ap, "lsdir", side_effect=fake_lsdir):
+                    selected = ap.select_agy_sessions(int(NOW.timestamp() - DAY) * 10**9)
+                    go, _cov, kept, _ls, _lb = ap._filter_agy_units(selected, (), set(), {"parents": {}})
+                    if shape == "unreadable_dir":
+                        # Dropped by select_agy_sessions (never sent), and kept_judged if seen by _filter_agy_units
+                        self.assertEqual(len(go), 0, f"{shape}: must not be sent")
+                        go2, _, kept2, _, _ = ap._filter_agy_units(pre_selected, (), set(), {"parents": {}})
+                        self.assertEqual((len(go2), kept2), (0, 1), f"{shape}: expected kept_judged")
+                    elif want_go:
+                        self.assertEqual((len(go), kept), (1, 0), f"{shape}: expected sent")
+                    else:
+                        self.assertEqual((len(go), kept), (0, 1), f"{shape}: expected kept_judged")
+
+                    # Now run real do_prune_policy against a manifest of the unit's regular files
+                    rows = []
+                    for p in files:
+                        mst = os.lstat(p)
+                        with open(p, "rb") as f:
+                            data = f.read()
+                        rows.append({"path": ap.rel(p), "size": mst.st_size, "mtime_ns": mst.st_mtime_ns,
+                                     "st_ino": mst.st_ino, "ctime_ns": mst.st_ctime_ns,
+                                     "sha256": hashlib.sha256(data).hexdigest()})
+                    rows.sort(key=lambda r: r["path"])
+                    man_bytes = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+                    rid = "agy-sessions-older-1d-20261220T080000Z-12345678"
+                    with gzip.open(os.path.join(st, f"{rid}.manifest.gz"), "wb") as gz:
+                        gz.write(man_bytes)
+                    os.chmod(os.path.join(st, f"{rid}.manifest.gz"), 0o600)
+                    rec = {
+                        "id": rid, "class": "agy-sessions", "state": "restorable", "cutoff": "2026-12-19T08:00:00Z",
+                        "sessions": 1, "files": len(rows), "bytes": sum(r["size"] for r in rows), "links_skipped": 0,
+                        "remote": f"r:vps-agy-sessions-enc/{rid}.tar.zst.gpg", "remote_id": "id-1",
+                        "md5": "0123456789abcdef0123456789abcdef", "remote_bytes": 100,
+                        "sha256": hashlib.sha256(man_bytes).hexdigest(), "recipient_sha256": "deadbeef",
+                    }
+                    with open(os.path.join(st, "log.jsonl"), "w", encoding="utf-8") as f:
+                        f.write(json.dumps(rec) + "\n")
+                    os.chmod(os.path.join(st, "log.jsonl"), 0o600)
+                    pol_obj = {
+                        "id": {"object_type": "standing_prune_policy", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "p1"},
+                        "head": 1,
+                        "observations": [{"revision": 1, "fields": {
+                            "policy_key": {"kind": "value", "value": "p1"},
+                            "status": {"kind": "value", "value": "active"},
+                            "mode": {"kind": "value", "value": "enforce"},
+                            "verification_profile": {"kind": "value", "value": "v3_host_restore"},
+                            "classes": {"kind": "value", "value": ["agy-sessions"]},
+                            "expires_at": {"kind": "value", "value": "2027-01-20T08:00:00Z"},
+                        }}],
+                    }
+                    def fake_env(args, body, role_env=None):
+                        oid = body.get("id") or {}
+                        if oid.get("object_type") == "standing_prune_policy":
+                            return "ok", {"status": "ok", "schema": {"work": {"version": 62}}, "result": {"objects": [pol_obj]}}
+                        return "ok", {"status": "ok", "schema": {"work": {"version": 62}}, "result": {"objects": [{"id": oid, "head": 1, "observations": [{"revision": 1, "fields": {"state": {"kind": "value", "value": "restorable"}}}]}]}}
+                    saved_states = []
+                    orig_lock = ap.State.lock
+                    def track_lock(st_self): orig_lock(st_self); saved_states.append(st_self)
+                    with mock.patch.object(ap, "ont_raw_envelope", side_effect=fake_env), \
+                         mock.patch.object(ap, "ont_fn", return_value=("ok", "ok")), \
+                         mock.patch.object(ap, "ont", return_value=("ok", {"outcome": "applied"})), \
+                         mock.patch.object(ap, "list_remote", return_value=[{"Name": f"{rid}.tar.zst.gpg", "ID": "id-1", "Size": 100, "Hashes": {"md5": "0123456789abcdef0123456789abcdef"}}]), \
+                         mock.patch.object(ap.State, "lock", track_lock):
+                        try:
+                            out = ap.do_prune_policy(rid, {"--policy": "p1", "--client": "c", "--agent": "a", "--session": "s"})
+                        finally:
+                            for s in saved_states: s.unlock()
+                    if want_go:
+                        self.assertEqual(out["deleted"], len(rows), f"{shape}: sent unit was not deleted")
+                        self.assertFalse(os.path.lexists(db_s), f"{shape}: db remained after prune")
+                    else:
+                        self.assertEqual(out["deleted"], 0, f"{shape}: kept unit was deleted")
+                        self.assertTrue(os.path.lexists(db_s), f"{shape}: db deleted on kept unit")
+
 
 if __name__ == "__main__":
     unittest.main()

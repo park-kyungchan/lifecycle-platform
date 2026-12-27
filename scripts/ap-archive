@@ -2107,69 +2107,52 @@ def _agy_db_uris(db_abs):
     return paths, had_error
 
 
+def _agy_conv_check(key, db_rel):
+    """Return 'ok', 'absent', or 'bad' for `conversations/<sid>*` (regular .db, empty/absent -wal, no stray files)."""
+    if not key or "/" not in key or not UUID_RE.fullmatch(sid := key.rsplit("/", 1)[1]): return "bad"
+    cli_root, sid_low = key.rsplit("/", 1)[0], sid.lower()
+    conv_rel = f"{cli_root}/conversations"
+    db_base = os.path.basename(db_rel or f"{conv_rel}/{sid_low}.db")
+    allowed = {db_base, db_base + "-wal", db_base + "-shm"}
+    conv_state, conv_fd = _open_dir_nofollow_rel(conv_rel)
+    if conv_state != "ok": return "absent" if conv_state == "absent" else "bad"
+    try:
+        try: disk = [n for n in os.listdir(conv_fd) if n.split(".", 1)[0].lower() == sid_low]
+        except OSError: return "bad"
+        if not disk: return "absent"
+        if any(n not in allowed for n in disk) or db_base not in disk: return "bad"
+        for n in disk:
+            try: est = os.lstat(n, dir_fd=conv_fd)
+            except OSError: return "bad"
+            if not stat.S_ISREG(est.st_mode) or (n == db_base + "-wal" and est.st_size != 0): return "bad"
+        try: db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+        except OSError: return "bad"
+        try: return "ok" if stat.S_ISREG(os.fstat(db_fd).st_mode) else "bad"
+        finally: os.close(db_fd)
+    finally: os.close(conv_fd)
+
+
 def _agy_session_held(key, rows, db_rel, held, cache, allow_absent=False):
     """True unless an `agy-sessions` unit proves its `.db` is a SQLite-readable regular file with no
     non-empty `-wal`, at least one well-formed absolute `file://` address, none matching `held`, and no
     `conversations/<sid>.*` file other than `.db`, empty `-wal` and `-shm` (R60)."""
-    if not key or "/" not in key:
+    cs = _agy_conv_check(key, db_rel)
+    if cs == "absent":
+        return not (allow_absent and all(file_absent(r) for r in rows))
+    if cs != "ok":
         return True
     cli_root, sid = key.rsplit("/", 1)
-    if not UUID_RE.fullmatch(sid):
-        return True
-    sid_low = sid.lower()
-    conv_rel = f"{cli_root}/conversations"
+    sid_low, conv_rel = sid.lower(), f"{cli_root}/conversations"
     db_check_rel = db_rel or f"{conv_rel}/{sid_low}.db"
     db_base = os.path.basename(db_check_rel)
     allowed_conv_names = {db_base, db_base + "-wal", db_base + "-shm"}
-    all_rows_absent = allow_absent and all(file_absent(r) for r in rows)
-
-    conv_state, conv_fd = _open_dir_nofollow_rel(conv_rel)
-    if conv_state == "error":
-        return True
-    if conv_state == "absent":
-        return not (allow_absent and all_rows_absent)
-    try:
-        try:
-            names = os.listdir(conv_fd)
-        except OSError:
-            return True
-        disk_entries = [n for n in names if n.split(".", 1)[0].lower() == sid_low]
-        if not disk_entries:
-            return not (allow_absent and all_rows_absent)
-        if any(n not in allowed_conv_names for n in disk_entries):
-            return True
-        for n in disk_entries:
-            try:
-                est = os.lstat(n, dir_fd=conv_fd)
-            except OSError:
+    conv_prefix = conv_rel + "/"
+    for r in rows:
+        rp = r["path"]
+        if rp.startswith(conv_prefix):
+            rest = rp[len(conv_prefix):]
+            if "/" in rest or (rest.split(".", 1)[0].lower() == sid_low and rest not in allowed_conv_names):
                 return True
-            if not stat.S_ISREG(est.st_mode):
-                return True
-            if n == db_base + "-wal" and est.st_size != 0:
-                return True
-        if db_base not in disk_entries:
-            return True
-        conv_prefix = conv_rel + "/"
-        for r in rows:
-            rp = r["path"]
-            if rp.startswith(conv_prefix):
-                rest = rp[len(conv_prefix):]
-                if "/" in rest:
-                    return True
-                if rest.split(".", 1)[0].lower() == sid_low and rest not in allowed_conv_names:
-                    return True
-        try:
-            db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
-        except OSError:
-            return True
-        try:
-            if not stat.S_ISREG(os.fstat(db_fd).st_mode):
-                return True
-        finally:
-            os.close(db_fd)
-    finally:
-        os.close(conv_fd)
-
     db_abs = db_check_rel if db_check_rel.startswith("/") else "/" + db_check_rel
     paths, had_error = _agy_db_uris(db_abs)
     if had_error or not paths:
@@ -2733,7 +2716,13 @@ def do_prove(rid):
     """Fetch a pinned key version into an ephemeral /dev/shm directory, run check-restore, and always clean up."""
     secret, project, version = prove_key_settings()
     base = shm_base()
-    state, remote, rec = readable_record(rid, ("verified",))
+    state, remote, rec = readable_record(rid, ("verified", "restorable"))
+    if rec.get("state") == "restorable":
+        live_st, _, ok = _live_archive_info(rec)
+        if not ok: raise refuse("store_unreadable")
+        if live_st == "restorable": return rec
+        if live_st != "verified": raise refuse("archive_state_invalid")
+        _record_store_or_fail(rec); return rec
     sweep_prove_shm(base)
     if manifest_rows(state, rec) is None:
         raise fail("restore_mismatch", rec)
@@ -3716,6 +3705,11 @@ def _cwd_protected_cached(path, cache):
     return cwds[path]
 
 
+def _agy_brain_dirs(key, brain_dir, rows):
+    bp = f"{key.rsplit('/', 1)[0]}/brain/"
+    return sorted(({brain_dir} if isinstance(brain_dir, str) and brain_dir else set()) | {"/" + bp + r["path"][len(bp):].split("/", 1)[0] for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"].startswith(bp)})
+
+
 def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_inos, cache):
     try:
         if not isinstance(sid, str) or not UUID_RE.fullmatch(sid) or not isinstance(key, str) or "/" not in key:
@@ -3743,11 +3737,7 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
             return "uri_unreadable"
         if any(_cwd_protected_cached(p, uc) for p in paths):
             return "protected_cwd"
-        bpref = f"{key.rsplit('/', 1)[0]}/brain/"
-        bdirs = {brain_dir} if isinstance(brain_dir, str) and brain_dir else set()
-        bdirs.update("/" + bpref + r["path"][len(bpref):].split("/", 1)[0]
-                     for r in rows if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"].startswith(bpref))
-        for bd in sorted(bdirs):
+        for bd in _agy_brain_dirs(key, brain_dir, rows):
             try:
                 bst = os.lstat(bd)
             except FileNotFoundError:
@@ -3794,9 +3784,13 @@ def _filter_agy_units(selected, held, covered, cache):
             excluded_cov += 1
             continue
         units, bad = agy_sessions_of([{"path": rel(p)} for p, _ in files])
-        if bad or len(units) != 1 or agy_unit_verdict(*units[0], held, active_ids, open_inos, cache) != "go":
-            kept_judged += 1
-            continue
+        if bad or len(units) != 1:
+            kept_judged += 1; continue
+        key, sid, db_rel, bdir, rs = units[0]
+        mpaths = {r["path"] for r in rs}
+        if any(not isinstance(_walk_unit_extra(bd, mpaths), list) for bd in _agy_brain_dirs(key, bdir, rs)) \
+                or agy_unit_verdict(key, sid, db_rel, bdir, rs, held, active_ids, open_inos, cache) != "go":
+            kept_judged += 1; continue
         go.append((sum(s for _, s in files), len(files), max(st.st_mtime_ns for st in sts), units[0][0], files, nlinks))
     go.sort(key=lambda u: (u[2], u[3]))
     taken, left_s, left_b = _cut_units(go, *archive_bounds())
@@ -4220,6 +4214,15 @@ def do_prune_policy(rid, opts):
         for _, s in seen:
             counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open", "same": "kept_with_session"}[s]] += 1
             if count_reasons: _add_r(s, 1)
+    def _keep_reason(reason, target):
+        nonlocal kept_held
+        if reason == "held": counts["kept_with_session"] += len(target); kept_held += len(target)
+        else: counts["kept_open" if reason == "open" else "kept_protected"] += len(target)
+        _add_r(reason, len(target))
+    def _live_block(key, sid, db_rel, open_inos):
+        try: act = _active_agy_session_ids()
+        except Stop: act = None
+        return "proc_unreadable" if (act is None or open_inos is None) else ("active" if sid.lower() in act else ("held" if _agy_conv_check(key, db_rel) != "ok" else None))
     try:
         for key, sid, db_rel, brain_dir, rs in units:
             if os.path.lexists(stop_path):
@@ -4237,22 +4240,29 @@ def do_prune_policy(rid, opts):
             if any(s in ("changed", "open") for _, s in seen): _keep_seen(seen, True); continue
             absent_n = sum(1 for _, s in seen if s == "absent"); todo = [r for r, s in seen if s == "same"]
             counts["already_absent"] += absent_n; _add_r("already_absent", absent_n)
+            bdirs = _agy_brain_dirs(key, brain_dir, rs)
             if not todo:
-                if not dry_run and isinstance(ex := _walk_unit_extra(brain_dir, set()), list): _remove_dirs_list(ex)
+                if not dry_run:
+                    for bd in bdirs:
+                        if isinstance(ex := _walk_unit_extra(bd, set()), list): _remove_dirs_list(ex)
                 continue
-            extra = _walk_unit_extra(brain_dir, {r["path"] for r in rs})
-            if isinstance(extra, str): counts["kept_protected"] += len(todo); _add_r(extra, len(todo)); continue
+            mpaths, extra = {r["path"] for r in rs}, []
+            bad_ex = next((ex for bd in bdirs if not isinstance(ex := _walk_unit_extra(bd, mpaths), list) or (extra.extend(ex) and False)), None)
+            if bad_ex is not None: counts["kept_protected"] += len(todo); _add_r(bad_ex, len(todo)); continue
             verdict = agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
-            if verdict != "go":
-                if verdict == "held": counts["kept_with_session"] += len(todo); kept_held += len(todo)
-                elif verdict == "open": counts["kept_open"] += len(todo)
-                else: counts["kept_protected"] += len(todo)
-                _add_r(verdict, len(todo)); continue
+            if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
+            open_inos = open_inodes()
+            if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
             if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
-            stopped = False
+            stopped, last_scan, per_file = False, time.monotonic(), len(todo) <= PRUNE_SESSION_PROC_BATCH
             for n, r in enumerate(todo):
+                is_db, now_m = r["path"] == db_rel, time.monotonic()
+                if is_db or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
+                    open_inos, last_scan = open_inodes(), now_m
+                    if open_inos is None: _keep_reason("proc_unreadable", todo[n:]); stopped = True; break
+                if is_db and (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo[n:]); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1
                 elif s == "deleted": counts["deleted"] += 1; counts["bytes_freed"] += r["size"]
