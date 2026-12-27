@@ -796,7 +796,7 @@ class ApAutoPruneTest(unittest.TestCase):
                               "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
         out = self.run_runner()
         cs = out["classes"]["agy-sessions"]
-        self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 3, 1))
+        self.assertEqual((out["status"], out["reason"], out["freed_bytes"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", "pruned", 90, None, 3, 1))
         members = self.passes()[-1]["parameters"]["members"]
         self.assertIn({"member": "archive:a1", "member_result": "failed", "reason_code": "readback_mismatch", "detail": ""}, members)
         self.assertEqual(len([c for c in self.archive_calls() if c[:2] == ["prune", "a1"]]), 1)
@@ -987,7 +987,7 @@ class ApAutoPruneTest(unittest.TestCase):
         out2 = self.run_runner()
         cs2 = out2["classes"]["agy-sessions"]
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
-        self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", None, 2, 0))
+        self.assertEqual((out2["status"], out2["reason"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", "pruned", None, 2, 0))
         log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual(log_by_id["r1"]["state"], "closed")
         self.assertEqual(log_by_id["r2"]["state"], "closed")

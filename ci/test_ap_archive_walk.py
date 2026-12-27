@@ -549,7 +549,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                     violation = (rule, detail)
 
             def fake_run_archive(cmd, env, timeout, grace):
-                nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, unrecorded_prune, left_begun, met_begun_non02
+                nonlocal busy_next, drive_away_left, timeout_next, timeout_mode, kill_next, kill_mode, partial_prune_next, unrecorded_prune, left_begun, met_begun_non02, upload_started
                 # cmd = [py, "-I", "-B", ap_archive, *args]
                 args = cmd[4:]
                 snap_before_events = snapshot_env()
@@ -925,6 +925,7 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                     if res is not None:
                         return res
                 final_log = read_log()
+                perm_bad = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in PER_ARCHIVE_FAIL_CODES}
                 begun_at_end = {rid for rid, rec in final_log.items() if rec.get("class") == "agy-sessions" and _is_begun(rec)}
                 perm_begun = {rid for rid, (_rc, code, always) in archive_fail.items() if always and code in (PER_ARCHIVE_FAIL_CODES + GATE_REFUSAL_CODES)}
                 # Phase A: if begun archives remain, the one(s) that stopped the last calm pass must be set to fail
@@ -958,6 +959,15 @@ def _run_walk1(runner_mod, scenario, events, check_starvation=True, stats=None):
                     for rid in sorted(blocking_begun):
                         if not (has_class_fail or rid in arch_failed_in_pass):
                             return ("W1.4", f"starvation: begun archive {rid} not reported as failed class/archive: {members}")
+                    for rid, rec in final_log.items():
+                        if rid in perm_bad:
+                            continue
+                        st = rec.get("state")
+                        if st in ("uploaded", "verified"):
+                            return ("W1.4", f"starvation: {rid} still in state={st} while begun archive failed")
+                    # With a begun pruned one, or with two that fail always, a healthy begun one may remain.
+                    if all(final_log[rid].get("state") == "restorable" for rid in begun_at_end) and len(begun_at_end & perm_bad) == 1 and len(begun_at_end) > 1:
+                        return ("W1.4", f"starvation: healthy begun archive left behind {sorted(begun_at_end & perm_bad)}: {sorted(begun_at_end)}")
                     # Phase B: the cause is mended by a person; remove permanent failures of begun archives and settle again
                     met_phase_b = True
                     max_rounds = len(final_log)
@@ -1665,6 +1675,8 @@ def _run_walk2(ap, scenario, events, stats=None):
         total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
         if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
             return ("W2.5", f"bytes_freed={final_rec.get('bytes_freed')} != actual_deleted_bytes={total_deleted_bytes}")
+        if final_rec.get("deleted") is not None and final_rec.get("deleted") != len(deleted_events):
+            return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
         if final_rec.get("state") in ("pruned", "closed"):
             if final_rec.get("deleted") != len(deleted_events):
                 return ("W2.5", f"cumulative deleted={final_rec.get('deleted')} != actual deleted={len(deleted_events)}")
