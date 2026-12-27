@@ -34,12 +34,13 @@ SKIP_DIRS = frozenset(("wt", "node_modules", ".git", "__pycache__", "target", "r
 MAX_BYTES, MAX_PAGES, DISK_LINE_GB, GATE_PCT = 400_000, 100, 15, 90
 PC_STALE, GATE_STALE, RUN_WIN, CLOSED_KEEP, LOG_OVERLAP, WIN_DAYS = 900, 7200, 10800, 259200, 300, 14
 MAX_WORKS, MAX_LEADS, MAX_EVENTS, MAX_WAITS, MAX_DISK, MAX_SRV_ALERTS, MAX_GH_ALERTS = 16, 24, 600, 32, 30, 32, 8
-EXPLAIN_VERSION, LEVEL_STEP_NAME = "observatory-sources/v1", "ci_wall_rust_s"
+EXPLAIN_VERSION, LEVELS_VERSION = "observatory-sources/v1", 1
+LEVELS_REPO, LEVELS_JOB_PREFIX, LEVELS_MIN_RUNS, LEVELS_MAX_RUNS = "park-kyungchan/lifecycle-platform", "CI/", 5, 20
 EXPLAIN_ROOTS = ("/root/.agents", "/root/workspace/platforms/lifecycle-platform")
 EXPLAIN_STATES = frozenset(("missing", "changed", "kept", "same"))
 EXPLAIN_STATE_ORDER = {"missing": 0, "changed": 1, "kept": 2, "same": 3}
 MAX_EXPLAINED, MAX_EXPLAIN_FILES, MAX_EXPLAIN_PASSAGES, MAX_LOOKS = 60, 20, 10, 40
-MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 1_000_000, 26 * 3600
+MAX_EXPLAIN_BYTES, MAX_EXPLAIN_FILE_BYTES, MAX_LEVELS_BYTES, LEVELS_STALE = 1_000_000, 2_000_000, 4_000_000, 26 * 3600
 TIMER_UNIT, MAX_TIMER_REST, TIMER_WINDOW_S = "ap-observatory-record.timer", 86_400, 10
 TRIGGER_FILE, MAX_TRIGGER_BYTES = "last-trigger", 64
 LAST_TRIGGER_RE = re.compile(r"LastTriggerUSec=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}) UTC")
@@ -745,21 +746,30 @@ def collect_explanations(path: str | None) -> dict | None:
     return {"items": out_items, "unexplained": count_unexplained(set(k_units), set(k_wfs))}
 
 def collect_levels(path: str | None) -> dict | None:
-    # R26: read ci-levels.json; keep only at, check_s, check_since
+    # R26: read ci-levels.json (watch.md R61); keep only at, check_s, check_since
     if not path: return None
     data = load_json_bounded(path, MAX_LEVELS_BYTES)
-    if not isinstance(data, dict): return None
-    at_str, steps = norm_ts(data.get("at")), data.get("steps")
-    if at_str is None or not isinstance(steps, list): return None
-    found = None
-    for s in steps:
-        if not isinstance(s, dict) or not isinstance(s.get("step"), str): return None
-        if found is None and s["step"] == LEVEL_STEP_NAME: found = s
-    if found is None: return None
-    ms, raw_ls = found.get("median_s"), found.get("level_since")
-    if not is_num(ms) or ms < 0: return None
-    if raw_ls is not None and norm_ts(raw_ls) is None: return None
-    return {"at": at_str, "check_s": int(ms), "check_since": norm_ts(raw_ls)}
+    if not isinstance(data, dict) or not is_int(v := data.get("version")) or v != LEVELS_VERSION: return None
+    repos = data.get("repositories")
+    repo = repos.get(LEVELS_REPO) if isinstance(repos, dict) else None
+    if not isinstance(repo, dict): return None
+    at_str, runs = norm_ts(repo.get("read_at")), repo.get("runs")
+    if at_str is None or not isinstance(runs, list): return None
+    ci_runs: list[tuple[dt.datetime, int, int]] = []
+    for row in runs:
+        if not isinstance(row, dict): return None
+        rid, row_dt, jobs = row.get("run"), parse_ts(row.get("at")), row.get("jobs")
+        if not is_int(rid) or rid < 0 or row_dt is None or not isinstance(jobs, dict): return None
+        ci_max: int | None = None
+        for jname, secs in jobs.items():
+            if not isinstance(jname, str) or not is_int(secs) or secs <= 0: return None
+            if jname.startswith(LEVELS_JOB_PREFIX) and len(jname) > len(LEVELS_JOB_PREFIX):
+                if ci_max is None or secs > ci_max: ci_max = secs
+        if ci_max is not None: ci_runs.append((row_dt, rid, ci_max))
+    if len(ci_runs) < LEVELS_MIN_RUNS: return None
+    ci_runs.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    vals = sorted(t[2] for t in ci_runs[:LEVELS_MAX_RUNS])
+    return {"at": at_str, "check_s": vals[(len(vals) - 1) // 2], "check_since": None}
 
 def do_collect(state_dir: str, now_dt: dt.datetime | None = None, explanations_path: str | None = None, levels_path: str | None = None) -> tuple[dict, bool]:
     ensure_state_dir(state_dir)
@@ -1277,7 +1287,7 @@ def project_inputs(inputs: dict) -> dict:
     if isinstance(lv_in, dict):
         lv_dt = parse_ts(lv_in.get("at"))
         raw_cs = lv_in.get("check_s")
-        if lv_dt is not None and (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
+        if lv_dt is not None and 0 <= (read_at_dt - lv_dt).total_seconds() <= LEVELS_STALE and is_int(raw_cs) and raw_cs >= 0:
             check_s, check_since = raw_cs, norm_ts(lv_in.get("check_since"))
     first_looks = [e for e in events if e["what"] == "review" and e["end_at"] is not None and e["verdict"] is not None and e["round"] == 1][-MAX_LOOKS:]
     looks_n = len(first_looks) if first_looks else None
