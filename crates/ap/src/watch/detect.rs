@@ -37,7 +37,7 @@ const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
 /// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
-pub const TIMERS: [(&str, u64); 20] = [
+pub const TIMERS: [(&str, u64); 21] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
@@ -45,6 +45,7 @@ pub const TIMERS: [(&str, u64); 20] = [
     ("ap-quota-feed", 3_600),
     ("ap-storage-check", 86_400),
     ("ap-disk-series", 86_400),
+    ("ap-disk-auto-prune", 7_200),
     ("ap-restore-drill", 2_678_400),
     ("ap-restore-drill-academy", 2_678_400),
     ("ap-pg-dump", 86_400),

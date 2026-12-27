@@ -303,10 +303,20 @@ class ProtectionRulesTest(unittest.TestCase):
         for tag, lines in (
             ("num", [json.dumps({"cwd": 123})]),
             ("obj", [json.dumps({"cwd": {"cwd": self.plain}})]),
-            ("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})]),
         ):
             k, rs = make_sess(tag, lines)
             self.assertIsNone(ap_archive._judge_session(rs, key=k), tag)
+        # Gone cwd dir: neutral name + neutral nearest parent passes; protected name, repo parent, or link parent keeps.
+        k, rs = make_sess("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})])
+        self.assertIsNotNone(ap_archive._judge_session(rs, key=k), "miss")
+        k, rs = make_sess("miss_name", [json.dumps({"cwd": os.path.join(self.base, "edu-gone")})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k), "miss_name")
+        k, rs = make_sess("miss_repo_par", [json.dumps({"cwd": os.path.join(repo_bad, "gone")})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k), "miss_repo_par")
+        link_bad = os.path.join(self.base, "neutral-par-link")
+        os.symlink(self.priv, link_bad)
+        k, rs = make_sess("miss_link_par", [json.dumps({"cwd": os.path.join(link_bad, "gone")})])
+        self.assertIsNone(ap_archive._judge_session(rs, key=k), "miss_link_par")
         reg = os.path.join(self.base, "afile")
         with open(reg, "w") as f:
             f.write("f")

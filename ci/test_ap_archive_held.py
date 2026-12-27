@@ -35,6 +35,8 @@ def _load_mod(name, path):
 
 
 ap = _load_mod("ap_archive_held_mod", TOOL)
+policy_t = _load_mod("test_ap_archive_policy_for_held", os.path.join(HERE, "test_ap_archive_policy.py"))
+keeps_t = _load_mod("test_ap_archive_keeps_for_held", os.path.join(HERE, "test_ap_archive_keeps.py"))
 
 
 def _varint(n):
@@ -248,7 +250,9 @@ class HeldPathsTest(unittest.TestCase):
                 ("plan", "pg-dumps-old"),
                 ("plan", "task-dirs"),
                 ("upload", "session-records"),
+                ("judge", "no-such-id"),
                 ("prune", "no-such-id", "--owner-word", "w", "--client", "c", "--agent", "a", "--session", "s"),
+                ("prune", "no-such-id", "--policy", "p", "--client", "c", "--agent", "a", "--session", "s"),
             ):
                 rc, out, err = self._cli(*args, extra_env=env)
                 self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'),
@@ -260,9 +264,11 @@ class HeldPathsTest(unittest.TestCase):
     def test_other_verbs_do_not_read_held_list(self):
         hp = os.path.join(self.state, "held-paths.json")
         os.unlink(hp)
-        # prune refuses held_paths_unreadable.
+        # judge and prune refuse held_paths_unreadable.
         for args in (
+            ("judge", "no-such-id"),
             ("prune", "no-such-id", "--owner-word", "w", "--client", "c", "--agent", "a", "--session", "s"),
+            ("prune", "no-such-id", "--policy", "p", "--client", "c", "--agent", "a", "--session", "s"),
         ):
             rc, out, err = self._cli(*args)
             self.assertEqual((rc, out, err), (2, "", '{"error":{"code":"held_paths_unreadable"}}'), args)
@@ -393,6 +399,56 @@ class HeldPathsTest(unittest.TestCase):
             plan = ap.do_plan("task-dirs", NOW)
         self.assertEqual(plan["sessions"], 1)
         self.assertEqual(plan["kept_held"], 1)
+
+    # spec: specs/ap/archive.md#R60
+    def test_proved_archive_held_later_stays_at_judge_and_prune(self):
+        # Policy judge + policy prune across session-records.
+        td1 = tempfile.TemporaryDirectory(prefix="ap-held-pol-")
+        try:
+            env = policy_t.PolicyEnv(td1.name)
+            j_held, p_held = env.make_session("-w-studio-x", "s1", [{"cwd": env.neutral}])
+            j_ok, p_ok = env.make_session("-w-studio-xy", "s2", [{"cwd": env.neutral}])
+            rec = env.make_record("session-records", p_held + p_ok)
+            rid = rec["id"]
+            _set_held(env.state, {"schema_version": 1, "held": ["/w/studio-x"]})
+            rc, out, err = env.run("judge", rid)
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out) if isinstance(out, str) else out
+            self.assertEqual(res["decisions"]["kept_protected"]["units"], 1)
+            self.assertEqual(res["decisions"]["go"]["units"], 1)
+            self.assertEqual(res["kept_held"], 1)
+            with open(res["path"], encoding="utf-8") as f:
+                verdicts = [json.loads(l) for l in f if l.strip()]
+            by_key = {os.path.basename(os.path.dirname(v["key"])): v for v in verdicts}
+            self.assertEqual((by_key["-w-studio-x"]["decision"], by_key["-w-studio-x"]["reason"]),
+                             ("kept_protected", "held"))
+            self.assertEqual(by_key["-w-studio-xy"]["decision"], "go")
+            rc, out, err = env.prune(rid)
+            self.assertEqual(rc, 0, err)
+            prec = json.loads(out) if isinstance(out, str) else out
+            self.assertEqual(prec["kept_protected"], 1)
+            self.assertEqual(prec["kept_held"], 1)
+            self.assertTrue(os.path.exists(j_held))
+            self.assertFalse(os.path.exists(j_ok))
+        finally:
+            td1.cleanup()
+        # Owner-word prune on task-dirs held after archive.
+        td2 = tempfile.TemporaryDirectory(prefix="ap-held-ow-")
+        try:
+            e = keeps_t.ArchiveEnv(td2.name)
+            f_held = _write_old(os.path.join(e.work, "t-held", "a.txt"), b"held")
+            f_ok = _write_old(os.path.join(e.work, "t-ok", "b.txt"), b"ok")
+            rid = e.upload_and_verify("task-dirs")
+            _set_held(e.state, {"schema_version": 1, "held": [os.path.join(e.work, "t-held", "nested")]})
+            rc, rec, err = e.prune_record(rid, cls="task-dirs")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(rec["kept_with_session"], 1)
+            self.assertEqual(rec["kept_held"], 1)
+            self.assertEqual(rec["deleted"], 1)
+            self.assertTrue(os.path.exists(f_held))
+            self.assertFalse(os.path.exists(f_ok))
+        finally:
+            td2.cleanup()
 
     # spec: specs/ap/archive.md#R60
     def test_archive_held_later_stays_at_prune(self):
@@ -930,6 +986,90 @@ class HeldPathsTest(unittest.TestCase):
         # Confirm _held_raw_needles and held_raw_needles were removed.
         self.assertFalse(hasattr(ap, "_held_raw_needles"))
         self.assertFalse(hasattr(ap, "held_raw_needles"))
+
+    # spec: specs/ap/archive.md#R26
+    # spec: specs/ap/archive.md#R57
+    # spec: specs/ap/archive.md#R59
+    def test_session_with_repo_and_cut_mark_parity(self):
+        def setup_policy(td):
+            env = policy_t.PolicyEnv(td)
+            j_repo, p_repo = env.make_session("-tmp-p", "s-repo", [{"cwd": env.neutral}], extra={"a.txt": "1"})
+            os.makedirs(os.path.join(env.roots, "projects", "-tmp-p", "s-repo", ".git"))
+            j_cut, p_cut = env.make_session("-tmp-p", "s-cut", [{"cwd": env.neutral}],
+                                            extra={"sub.jsonl": json.dumps({"cwd": env.neutral}) + "\n", "note.txt": "x"})
+            sub_cut = os.path.join(env.roots, "projects", "-tmp-p", "s-cut", "sub.jsonl")
+            j_nomark, p_nomark = env.make_session("-tmp-p", "s-nomark", [{"cwd": env.neutral}],
+                                                  extra={"sub.jsonl": json.dumps({"cwd": env.neutral}) + "\n", "note.txt": "y"})
+            sub_nomark = os.path.join(env.roots, "projects", "-tmp-p", "s-nomark", "sub.jsonl")
+            rec = env.make_record("session-records", p_repo + p_cut + p_nomark)
+            os.unlink(sub_cut)
+            os.unlink(sub_nomark)
+            cut_key = ap.rel(os.path.join(env.roots, "projects", "-tmp-p", "s-cut"))
+            mark = os.path.join(env.state, f"{rec['id']}.started.jsonl")
+            _write_old(mark, (json.dumps(cut_key) + "\n").encode("utf-8"))
+            return env, rec["id"], j_repo, j_cut, j_nomark, mark
+
+        # 1. judge
+        td_j = tempfile.TemporaryDirectory(prefix="ap-par-j-")
+        try:
+            env, rid, j_repo, j_cut, j_nomark, mark = setup_policy(td_j.name)
+            mark_before = open(mark, "rb").read()
+            rc, out, err = env.run("judge", rid)
+            self.assertEqual(rc, 0, err)
+            with open(out["path"], encoding="utf-8") as f:
+                by_sid = {os.path.basename(v["key"]): (v["decision"], v["reason"]) for v in (json.loads(l) for l in f if l.strip())}
+            self.assertEqual(by_sid["s-repo"], ("kept_protected", "repository"))
+            self.assertEqual(by_sid["s-cut"], ("go", "ok"))
+            self.assertEqual(by_sid["s-nomark"], ("kept_protected", "cwd"))
+            self.assertEqual(open(mark, "rb").read(), mark_before)
+            for p in (j_repo, j_cut, j_nomark):
+                self.assertTrue(os.path.exists(p), p)
+        finally:
+            td_j.cleanup()
+
+        # 2. prune --policy
+        td_p = tempfile.TemporaryDirectory(prefix="ap-par-p-")
+        try:
+            env, rid, j_repo, j_cut, j_nomark, mark = setup_policy(td_p.name)
+            rc, out, err = env.prune(rid)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out["state"], "closed")
+            self.assertEqual((out["deleted"], out["already_absent"], out["kept_protected"]), (2, 2, 4), out)
+            self.assertTrue(os.path.exists(j_repo))
+            self.assertFalse(os.path.exists(j_cut))
+            self.assertTrue(os.path.exists(j_nomark))
+            self.assertFalse(os.path.exists(mark))
+        finally:
+            td_p.cleanup()
+
+        # 3. prune --owner-word
+        td_o = tempfile.TemporaryDirectory(prefix="ap-par-o-")
+        try:
+            e = keeps_t.ArchiveEnv(td_o.name)
+            cwd = os.path.join(td_o.name, "neutral-cwd")
+            os.makedirs(cwd)
+            j_repo = e.make_session("-tmp-p", "s-repo", [{"cwd": cwd}], extra_files={"a.txt": "1"})
+            j_cut = e.make_session("-tmp-p", "s-cut", [{"cwd": cwd}],
+                                   extra_files={"sub.jsonl": json.dumps({"cwd": cwd}) + "\n", "note.txt": "x"})
+            j_nomark = e.make_session("-tmp-p", "s-nomark", [{"cwd": cwd}],
+                                      extra_files={"sub.jsonl": json.dumps({"cwd": cwd}) + "\n", "note.txt": "y"})
+            rid = e.upload_and_verify("session-records")
+            os.makedirs(os.path.join(e.root_a, "projects", "-tmp-p", "s-repo", ".git"))
+            os.unlink(os.path.join(e.root_a, "projects", "-tmp-p", "s-cut", "sub.jsonl"))
+            os.unlink(os.path.join(e.root_a, "projects", "-tmp-p", "s-nomark", "sub.jsonl"))
+            cut_key = ap.rel(os.path.join(e.root_a, "projects", "-tmp-p", "s-cut"))
+            mark = os.path.join(e.state, f"{rid}.started.jsonl")
+            _write_old(mark, (json.dumps(cut_key) + "\n").encode("utf-8"))
+            rc, out, err = e.prune_record(rid)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out["state"], "closed")
+            self.assertEqual((out["deleted"], out["already_absent"], out["kept_protected"]), (2, 2, 4), out)
+            self.assertTrue(os.path.exists(j_repo))
+            self.assertFalse(os.path.exists(j_cut))
+            self.assertTrue(os.path.exists(j_nomark))
+            self.assertFalse(os.path.exists(mark))
+        finally:
+            td_o.cleanup()
 
 
 if __name__ == "__main__":

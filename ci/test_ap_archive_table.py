@@ -144,8 +144,14 @@ def _build_table():
     cwd_row("cwd_outer_repo", dynamic_m2_m3=False,
             known_note="repo_protected(cwd) is not re-run when .jsonl is unchanged")
     cwd_row("cwd_missing", dynamic_m2_m3=True)
-    cwd_row("cwd_dir_gone", dynamic_m2_m3=False,
-            known_note="os.path.isdir(cwd) is not re-run when .jsonl is unchanged")
+    cwd_row("cwd_dir_gone", dynamic_m2_m3=False)
+    for r in ("cwd_dir_gone",):
+        put(r, "session-records", all_m("gone"))
+    cwd_row("cwd_dir_gone_name", dynamic_m2_m3=True)
+    cwd_row("cwd_dir_gone_parent_repo", dynamic_m2_m3=False,
+            known_note="repo_protected(nearest_parent) is not re-run when .jsonl is unchanged")
+    cwd_row("cwd_dir_gone_parent_link", dynamic_m2_m3=False,
+            known_note="nearest parent realpath is not re-run when .jsonl is unchanged")
     cwd_row("cwd_relative", dynamic_m2_m3=True)
 
     # Broken line & own .jsonl gone
@@ -234,6 +240,58 @@ def _rewrite_old(path, text):
     write_file(path, text, mtime=st.st_mtime)
 
 
+# Where `prune --policy` differs from `--owner-word`:
+# - m1/m4: ONLY in bucket name (R60): held paths count `kept_protected` (reason "held") under policy/judge.
+# - m2: `_walk_unit_extra` catches symlink / repo / unreadable right after judgement (bucket or kept-vs-gone).
+# - m3 open_file: R57 uses `proc_once_per_unit=True` (refreshes open_inodes once per unit and at most once/s).
+POLICY_EXPECT_OVERRIDES = {
+    ("held_equal", "session-records", "m1"): ("kept_held_prot", ""),
+    ("held_equal", "session-records", "m4"): ("kept_held_prot", ""),
+    ("held_equal", "task-dirs", "m1"): ("kept_held_prot", ""),
+    ("held_equal", "task-dirs", "m4"): ("kept_held_prot", ""),
+    ("held_above", "session-records", "m1"): ("kept_held_prot", ""),
+    ("held_above", "session-records", "m4"): ("kept_held_prot", ""),
+    ("held_above", "task-dirs", "m1"): ("kept_held_all_prot", "work_root is shared so neighbour is also below H"),
+    ("held_above", "task-dirs", "m4"): ("kept_held_all_prot", "work_root is shared so neighbour is also below H"),
+    ("held_below", "task-dirs", "m1"): ("kept_held_prot", ""),
+    ("held_below", "task-dirs", "m4"): ("kept_held_prot", ""),
+    ("symlink", "session-records", "m2"): (
+        "kept_changed_all", "KNOWN: _walk_unit_extra catches symlink before probe (3 kept_changed vs 2+1)"),
+    ("open_file", "session-records", "m3"): (
+        "gone", "KNOWN: R57 proc_once_per_unit skips open_inodes refresh between files (<1s); owner-word keeps s1.jsonl"),
+    ("open_file", "task-dirs", "m3"): (
+        "gone", "KNOWN: R57 proc_once_per_unit skips open_inodes refresh between files (<1s); owner-word keeps b.txt"),
+}
+for _r in ("repo_clone", "repo_linked_wt", "repo_submodule", "repo_bare", "repo_damaged", "unreadable"):
+    POLICY_EXPECT_OVERRIDES[(_r, "session-records", "m2")] = (
+        "kept_changed_all", "KNOWN: _walk_unit_extra catches extra files/unreadable before rule G check")
+    POLICY_EXPECT_OVERRIDES[(_r, "task-dirs", "m2")] = (
+        "kept_changed_all", "KNOWN: _walk_unit_extra keeps unit; owner-word deletes (rule G not re-checked)")
+
+
+def _policy_expect(reason, cls, moment, expect, note):
+    return POLICY_EXPECT_OVERRIDES.get((reason, cls, moment), (expect, note))
+
+
+def _judge_expect(expect):
+    return {
+        "gone": "go",
+        "file_absent": "go",
+        "unit_absent": "absent",
+        "kept_protected": "kept_protected",
+        "kept_protected_sym_m4": "kept_protected",
+        "kept_held": "kept_protected",
+        "kept_held_prot": "kept_protected",
+        "kept_held_all": "kept_protected",
+        "kept_held_all_prot": "kept_protected",
+        "kept_with_session": "kept_with_session",
+        "kept_changed": "kept_changed",
+        "kept_changed_dir": "kept_changed",
+        "kept_open": "kept_open",
+        "kept_open_last_only": "kept_open",
+    }[expect]
+
+
 def _setup_case(e, ap, reason, cls, moment):
     """Build unit + neutral neighbour, upload+verify, return (rid, ctx, pre_fn, mutate_fn, extra_patches)."""
     neutral_cwd = os.path.join(e.tmp, "neutral-cwd")
@@ -271,6 +329,26 @@ def _setup_case(e, ap, reason, cls, moment):
                 cwd_dir = os.path.join(e.tmp, "gone-cwd")
                 os.makedirs(cwd_dir, exist_ok=True)
                 line = {"cwd": cwd_dir}
+            elif reason == "cwd_dir_gone_name":
+                cwd_dir = os.path.join(e.tmp, "edu-gone-cwd")
+                os.makedirs(cwd_dir, exist_ok=True)
+                line = {"cwd": cwd_dir}
+            elif reason == "cwd_dir_gone_parent_repo":
+                par = e.init_repo(os.path.join(e.tmp, "gone-par-repo"))
+                e.git(["remote", "add", "origin", "https://example.com/edu-repo.git"], cwd=par)
+                cwd_dir = os.path.join(par, "gone-wt")
+                os.makedirs(cwd_dir, exist_ok=True)
+                line = {"cwd": cwd_dir}
+                ctx["cwd_parent"] = par
+            elif reason == "cwd_dir_gone_parent_link":
+                edu_real = os.path.join(e.tmp, "edu-real-par")
+                os.makedirs(edu_real, exist_ok=True)
+                par_link = os.path.join(e.tmp, "neutral-link-par")
+                os.symlink(edu_real, par_link)
+                cwd_dir = os.path.join(par_link, "gone-wt")
+                os.makedirs(cwd_dir, exist_ok=True)
+                line = {"cwd": cwd_dir}
+                ctx["cwd_parent"] = par_link
             elif reason == "cwd_relative":
                 cwd_dir = os.path.join(e.tmp, "plain-rel")
                 os.makedirs(cwd_dir, exist_ok=True)
@@ -281,9 +359,11 @@ def _setup_case(e, ap, reason, cls, moment):
         j_nb = e.make_session("-root-workspace-neutral", "sn", [{"cwd": neutral_cwd}])
         unit_dir = os.path.join(e.root_a, "projects", proj, "s1")
         unit_key = ap.rel(unit_dir)
+        nb_key = ap.rel(os.path.join(e.root_a, "projects", "-root-workspace-neutral", "sn"))
         files = [os.path.join(unit_dir, sub_a), os.path.join(unit_dir, "b.txt"), jpath]
         nb_files = [j_nb]
-        if reason in ("cwd_remote", "cwd_common_dir", "cwd_outer_repo", "cwd_dir_gone") and moment != "m1":
+        if reason in ("cwd_remote", "cwd_common_dir", "cwd_outer_repo", "cwd_dir_gone",
+                      "cwd_dir_gone_parent_repo", "cwd_dir_gone_parent_link") and moment != "m1":
             # Make a dedicated neutral dir for this session's cwd before upload.
             if reason == "cwd_outer_repo":
                 outer = os.path.join(e.tmp, "neutral-outer")
@@ -292,6 +372,15 @@ def _setup_case(e, ap, reason, cls, moment):
                 cwd_dir = os.path.join(e.tmp, "cwd-wt-slot")
             elif reason == "cwd_remote":
                 cwd_dir = e.init_repo(os.path.join(e.tmp, "cwd-rem"))
+            elif reason == "cwd_dir_gone_parent_repo":
+                par = e.init_repo(os.path.join(e.tmp, "gone-par-repo"))
+                cwd_dir = os.path.join(par, "gone-wt")
+                ctx["cwd_parent"] = par
+            elif reason == "cwd_dir_gone_parent_link":
+                par = os.path.join(e.tmp, "neutral-link-par")
+                os.makedirs(par, exist_ok=True)
+                cwd_dir = os.path.join(par, "gone-wt")
+                ctx["cwd_parent"] = par
             else:
                 cwd_dir = os.path.join(e.tmp, "gone-cwd")
             os.makedirs(cwd_dir, exist_ok=True)
@@ -310,8 +399,9 @@ def _setup_case(e, ap, reason, cls, moment):
         ]
         nb_files = [write_file(os.path.join(e.work, "ws-neighbor", "n.txt"), "nn")]
         unit_key = ap.rel(unit_dir)
+        nb_key = ap.rel(os.path.join(e.work, "ws-neighbor"))
 
-    ctx.update({"unit_dir": unit_dir, "unit_key": unit_key, "files": files, "nb_files": nb_files})
+    ctx.update({"unit_dir": unit_dir, "unit_key": unit_key, "nb_key": nb_key, "files": files, "nb_files": nb_files})
 
     if reason == "private_default":
         priv = os.path.dirname(unit_dir) if cls == "session-records" else unit_dir
@@ -381,6 +471,23 @@ def _setup_case(e, ap, reason, cls, moment):
                 _rewrite_old(ctx["jpath"], json.dumps({"msg": "no cwd"}) + "\n")
         elif reason == "cwd_dir_gone":
             shutil.rmtree(ctx["cwd_dir"])
+        elif reason == "cwd_dir_gone_name":
+            if moment != "m1":
+                bad = os.path.join(e.tmp, "edu-gone-cwd")
+                _rewrite_old(ctx["jpath"], json.dumps({"cwd": bad}) + "\n")
+            else:
+                shutil.rmtree(ctx["cwd_dir"])
+        elif reason == "cwd_dir_gone_parent_repo":
+            shutil.rmtree(ctx["cwd_dir"])
+            if moment != "m1":
+                e.git(["remote", "add", "origin", "https://example.com/edu-repo.git"], cwd=ctx["cwd_parent"])
+        elif reason == "cwd_dir_gone_parent_link":
+            shutil.rmtree(ctx["cwd_dir"])
+            if moment != "m1":
+                edu_real = os.path.join(e.tmp, "edu-real-par")
+                os.makedirs(edu_real, exist_ok=True)
+                shutil.rmtree(ctx["cwd_parent"])
+                os.symlink(edu_real, ctx["cwd_parent"])
         elif reason == "cwd_relative":
             if moment != "m1":
                 rel_d = os.path.join(e.tmp, "plain-rel")
@@ -434,14 +541,15 @@ def _setup_case(e, ap, reason, cls, moment):
     return rid, ctx, _mutate
 
 
-def _run_case(reason, cls, moment, expect, note):
+def _run_case(reason, cls, moment, expect, note, way="owner-word"):
     td = tempfile.TemporaryDirectory(prefix="ap-table-")
     try:
         e = ArchiveEnv(td.name)
         ap = keeps._load_ap_archive()
         rid, ctx, mutate = _setup_case(e, ap, reason, cls, moment)
         wkey = f"w-{rid[-12:]}"
-        e.add_word(wkey, f"ap-archive:{cls}:{rid}")
+        if way == "owner-word":
+            e.add_word(wkey, f"ap-archive:{cls}:{rid}")
 
         orig_default_priv = ap.DEFAULT_PRIVATE
         orig_scandir = os.scandir
@@ -451,6 +559,7 @@ def _run_case(reason, cls, moment, expect, note):
         orig_ont_search = ap.ont_search_all
         fired = {"done": False}
         unit_rel = ctx["unit_key"]
+        nb_rel = ctx["nb_key"]
 
         def fake_scandir(path="."):
             if ctx["scandir_deny"] is not None and not isinstance(path, int):
@@ -472,8 +581,8 @@ def _run_case(reason, cls, moment, expect, note):
                 mutate()
             return res
 
-        def hook_probe(row, held, delete=False):
-            res = orig_probe(row, held, delete=delete)
+        def hook_probe(row, held, delete=False, require_single_link=False):
+            res = orig_probe(row, held, delete=delete, require_single_link=require_single_link)
             rp = row["path"]
             is_unit = rp.startswith(unit_rel + "/") or rp == unit_rel + ".jsonl"
             if moment == "m3" and delete and res == "deleted" and is_unit and not fired["done"]:
@@ -488,6 +597,8 @@ def _run_case(reason, cls, moment, expect, note):
                 return list(ctx["hold_objs"])
             return orig_ont_search(ot)
 
+        log_path = os.path.join(e.state, "log.jsonl")
+        log_before = open(log_path, "rb").read()
         old_cwd = os.getcwd()
         env_patch = mock.patch.dict(os.environ, e.base_env(ctx["extra_env"]), clear=True)
         try:
@@ -501,13 +612,25 @@ def _run_case(reason, cls, moment, expect, note):
                     mutate()
                 if "cwd" in ctx:
                     os.chdir(ctx["cwd"])
-                rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+                if way == "owner-word":
+                    rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+                elif way == "policy":
+                    with mock.patch.object(ap, "check_policy", return_value=None), \
+                         mock.patch.object(ap, "check_auto_prune_gate", return_value=None), \
+                         mock.patch.object(ap, "settings", return_value=(None, "testremote")), \
+                         mock.patch.object(ap, "check_remote_object", return_value="remote-id-1"), \
+                         mock.patch.object(ap, "finish_policy_prune", side_effect=lambda _s, r, _p, _sess: dict(r, state="closed")):
+                        rec = ap.do_prune(rid, {"--policy": "pol-1", "--client": "cli", "--agent": "ag", "--session": "s1"})
+                elif way == "judge":
+                    rec = ap.do_judge(rid)
+                else:
+                    raise AssertionError(f"unknown way {way}")
         finally:
             ap.DEFAULT_PRIVATE = orig_default_priv
             os.chdir(old_cwd)
 
         if moment in ("m2", "m3"):
-            assert fired["done"], f"hook did not fire for {(reason, cls, moment)}"
+            assert fired["done"], f"hook did not fire for {(way, reason, cls, moment)}"
 
         files = ctx["files"]
         nb_files = ctx["nb_files"]
@@ -518,6 +641,30 @@ def _run_case(reason, cls, moment, expect, note):
         n_rem = len(rem_files)
         unit_alive = [p for p in rem_files if os.path.exists(p)]
         nb_alive = [p for p in nb_files if os.path.exists(p)]
+
+        if way == "judge":
+            assert open(log_path, "rb").read() == log_before, f"judge changed log.jsonl for {(reason, cls, moment)}"
+            exp_files_alive = n_rem - (1 if reason in ("file_absent", "own_jsonl_gone") else 0)
+            if reason == "unit_absent":
+                exp_files_alive = 0
+            assert len(unit_alive) == exp_files_alive, f"judge deleted unit files for {(reason, cls, moment)}: {unit_alive}"
+            assert len(nb_alive) == n_nb, f"judge deleted neighbour files for {(reason, cls, moment)}"
+            rows_j = [json.loads(line) for line in open(rec["path"], encoding="utf-8") if line.strip()]
+            by_key = {r["key"]: r for r in rows_j}
+            assert unit_rel in by_key and nb_rel in by_key, f"missing keys in judged.jsonl: {by_key}"
+            want_dec = _judge_expect(expect)
+            if reason == "file_absent" and cls == "task-dirs" and moment == "m4":
+                # task-dirs has 2 files; m4 removes files[0] and file_absent removes files[1].
+                want_dec = "absent"
+            got_dec = by_key[unit_rel]["decision"]
+            assert got_dec == want_dec, f"judge {(reason, cls, moment)}: got={by_key[unit_rel]} want={want_dec}"
+            if expect in ("kept_held_prot", "kept_held_all_prot", "kept_held", "kept_held_all"):
+                assert by_key[unit_rel]["reason"] == "held", by_key[unit_rel]
+                want_held = n_rem + (n_nb if expect in ("kept_held_all", "kept_held_all_prot") else 0)
+                assert rec.get("kept_held", 0) == want_held, f"judge kept_held mismatch: {rec} want={want_held}"
+            want_nb = "kept_protected" if expect in ("kept_held_all", "kept_held_all_prot") else "go"
+            assert by_key[nb_rel]["decision"] == want_nb, f"judge nb {(reason, cls, moment)}: {by_key[nb_rel]} want={want_nb}"
+            return f"judge:{got_dec}({by_key[unit_rel]['reason']})" + (f" ({note})" if note else "")
 
         got = {
             "deleted": rec.get("deleted", 0),
@@ -535,9 +682,15 @@ def _run_case(reason, cls, moment, expect, note):
                         already_absent=1 if moment == "m4" else 0)
             ok_files = len(unit_alive) == n_rem and len(nb_alive) == n_nb
             label = f"kept_with_session={n_rem + n_nb},kept_held={n_rem + n_nb} (all)"
+        elif expect == "kept_held_all_prot":
+            want = dict(deleted=0, kept_protected=n_rem + n_nb, kept_with_session=0,
+                        kept_changed=0, kept_open=0, kept_held=n_rem + n_nb,
+                        already_absent=1 if moment == "m4" else 0)
+            ok_files = len(unit_alive) == n_rem and len(nb_alive) == n_nb
+            label = f"kept_protected={n_rem + n_nb},kept_held={n_rem + n_nb} (all)"
         else:
             ok_nb = len(nb_alive) == 0
-            assert ok_nb, f"neutral neighbour survived for {(reason, cls, moment)}: {nb_alive} {got}"
+            assert ok_nb, f"neutral neighbour survived for {(way, reason, cls, moment)}: {nb_alive} {got}"
             exp_del = n_nb + (1 if moment == "m3" else 0)
             exp_abs = 1 if moment == "m4" else 0
             if expect == "kept_protected":
@@ -557,6 +710,16 @@ def _run_case(reason, cls, moment, expect, note):
                             kept_changed=0, kept_open=0, kept_held=n_rem, already_absent=exp_abs)
                 ok_files = len(unit_alive) == n_rem
                 label = f"kept_with_session={n_rem},kept_held={n_rem}"
+            elif expect == "kept_held_prot":
+                want = dict(deleted=exp_del, kept_protected=n_rem, kept_with_session=0,
+                            kept_changed=0, kept_open=0, kept_held=n_rem, already_absent=exp_abs)
+                ok_files = len(unit_alive) == n_rem
+                label = f"kept_protected={n_rem},kept_held={n_rem}"
+            elif expect == "kept_changed_all":
+                want = dict(deleted=exp_del, kept_protected=0, kept_with_session=0,
+                            kept_changed=n_rem, kept_open=0, kept_held=0, already_absent=exp_abs)
+                ok_files = len(unit_alive) == n_rem
+                label = f"kept_changed={n_rem}"
             elif expect == "kept_changed":
                 want = dict(deleted=exp_del, kept_protected=0, kept_with_session=n_rem - 1,
                             kept_changed=1, kept_open=0, kept_held=0, already_absent=exp_abs)
@@ -603,8 +766,8 @@ def _run_case(reason, cls, moment, expect, note):
             else:
                 raise AssertionError(f"unknown expect {expect}")
 
-        assert ok_files, f"{(reason, cls, moment)}: alive={unit_alive} expect={expect} got={got}"
-        assert got == want, f"{(reason, cls, moment)}: got={got} want={want}"
+        assert ok_files, f"{(way, reason, cls, moment)}: alive={unit_alive} expect={expect} got={got}"
+        assert got == want, f"{(way, reason, cls, moment)}: got={got} want={want}"
         return f"{label}" + (f" ({note})" if note else "")
     finally:
         td.cleanup()
@@ -615,12 +778,39 @@ class PruneTableTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R60
     def test_prune_table(self):
         for (reason, cls, moment), (expect, note) in TABLE.items():
-            with self.subTest(reason=reason, cls=cls, moment=moment):
+            with self.subTest(way="owner-word", reason=reason, cls=cls, moment=moment):
                 if expect == "n/a":
-                    _REPORT.append((reason, cls, moment, f"does not apply ({note})"))
+                    _REPORT.append(("owner-word", reason, cls, moment, f"does not apply ({note})"))
                     continue
-                res = _run_case(reason, cls, moment, expect, note)
-                _REPORT.append((reason, cls, moment, res))
+                res = _run_case(reason, cls, moment, expect, note, way="owner-word")
+                _REPORT.append(("owner-word", reason, cls, moment, res))
+
+    # spec: specs/ap/archive.md#R26
+    # spec: specs/ap/archive.md#R57
+    # spec: specs/ap/archive.md#R60
+    def test_prune_table_policy(self):
+        for (reason, cls, moment), (expect, note) in TABLE.items():
+            with self.subTest(way="policy", reason=reason, cls=cls, moment=moment):
+                if expect == "n/a":
+                    _REPORT.append(("policy", reason, cls, moment, f"does not apply ({note})"))
+                    continue
+                p_exp, p_note = _policy_expect(reason, cls, moment, expect, note)
+                res = _run_case(reason, cls, moment, p_exp, p_note, way="policy")
+                _REPORT.append(("policy", reason, cls, moment, res))
+
+    # spec: specs/ap/archive.md#R59
+    # spec: specs/ap/archive.md#R60
+    def test_judge_table(self):
+        for (reason, cls, moment), (expect, note) in TABLE.items():
+            if moment not in ("m1", "m4"):
+                continue
+            with self.subTest(way="judge", reason=reason, cls=cls, moment=moment):
+                if expect == "n/a":
+                    _REPORT.append(("judge", reason, cls, moment, f"does not apply ({note})"))
+                    continue
+                p_exp, p_note = _policy_expect(reason, cls, moment, expect, note)
+                res = _run_case(reason, cls, moment, p_exp, p_note, way="judge")
+                _REPORT.append(("judge", reason, cls, moment, res))
 
     # spec: specs/ap/archive.md#R5
     def test_upload_only_classes_refused(self):
@@ -641,7 +831,7 @@ class PruneTableTest(unittest.TestCase):
                             ap.do_prune(rid, {"--owner-word": "w", "--client": "c",
                                               "--agent": "a", "--session": "s"})
                     self.assertEqual((ctx.exception.exit_code, ctx.exception.code), (2, "upload_only_class"))
-                    _REPORT.append(("upload_only_class", cls, "m1", "refused upload_only_class (exit 2)"))
+                    _REPORT.append(("owner-word", "upload_only_class", cls, "m1", "refused upload_only_class (exit 2)"))
                 finally:
                     td.cleanup()
 
@@ -649,10 +839,10 @@ class PruneTableTest(unittest.TestCase):
 def _print_report():
     if not VERBOSE:
         return
-    print("\n=== ap-archive prune table (reason x class x moment: result) ===")
-    for reason, cls, moment, res in _REPORT:
-        print(f"{reason:<18} {cls:<16} {moment}  {res}")
-    known = [(r, c, m, res) for r, c, m, res in _REPORT if "KNOWN:" in res]
+    print("\n=== ap-archive prune table (way x reason x class x moment: result) ===")
+    for way, reason, cls, moment, res in _REPORT:
+        print(f"{way:<11} {reason:<26} {cls:<16} {moment}  {res}")
+    known = [(w, r, c, m, res) for w, r, c, m, res in _REPORT if "KNOWN:" in res]
     print(f"=== total={len(_REPORT)} known={len(known)} ===")
 
 

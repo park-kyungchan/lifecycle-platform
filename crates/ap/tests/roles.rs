@@ -497,6 +497,7 @@ fn every_service_names_its_role() {
         ("ap-restore-drill", "measure"),
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
+        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
