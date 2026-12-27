@@ -2197,6 +2197,21 @@ pub fn hook_cli(argv: &[OsString]) -> ExitCode {
 mod bind_tests {
     use super::*;
 
+    fn wait_until_refused(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match connect(path) {
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+                Ok(_) => {}
+                Err(e) => panic!("unexpected error connecting to {}: {e}", path.display()),
+            }
+            if Instant::now() >= deadline {
+                panic!("the dropped socket still answers");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn bind_with_mode_handles_long_socket_path_over_108_bytes() {
         let base = std::env::temp_dir().join(format!(
@@ -2222,6 +2237,7 @@ mod bind_tests {
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         drop(listener);
         // Stale socket at long path must be cleaned when unlink_stale is true.
+        wait_until_refused(&sock);
         let listener2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
         drop(listener2);
         let _ = fs::remove_dir_all(&base);
@@ -2239,6 +2255,7 @@ mod bind_tests {
         let err = bind_with_mode(&sock, Some(0o600), true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         drop(l1);
+        wait_until_refused(&sock);
         let l2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
         drop(l2);
         let _ = fs::remove_dir_all(&dir);
