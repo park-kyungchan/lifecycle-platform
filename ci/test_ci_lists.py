@@ -208,6 +208,7 @@ from pathlib import Path
 log_path = Path(os.environ["FAKE_CARGO_LOG"])
 with log_path.open("a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
+Path(f"{log_path}.threads").write_text(os.environ.get("RUST_TEST_THREADS", "unset"), encoding="utf-8")
 
 args = sys.argv[1:]
 target_dir = Path(os.environ.get("CARGO_TARGET_DIR", Path.cwd() / "target"))
@@ -365,7 +366,7 @@ class CheckShardDispatchTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-    def run_check(self, *args):
+    def run_check(self, *args, extra=None):
         self.cargo_log.unlink(missing_ok=True)
         self.steps_log.unlink(missing_ok=True)
         env = {
@@ -375,6 +376,7 @@ class CheckShardDispatchTest(unittest.TestCase):
             "HOST_CARGO_LOCK": str(self.root / "absent.lock"),
             "FAKE_CARGO_LOG": str(self.cargo_log),
             "FAKE_STEPS_LOG": str(self.steps_log),
+            **(extra or {}),
         }
         res = subprocess.run(
             ["bash", str(self.repo / "check"), *args],
@@ -401,6 +403,21 @@ class CheckShardDispatchTest(unittest.TestCase):
                     expected_args.extend(["--test", name])
                 self.assertEqual(cargo_calls, [expected_args])
                 self.assertEqual(steps, [])
+
+    # spec: specs/ap/ci.md#R2
+    def test_only_the_shard_run_in_ci_gets_eight_test_threads(self):
+        cases = [
+            ("run", {"CI": "true"}, "8"),
+            ("run", {"CI": "true", "RUST_TEST_THREADS": "3"}, "3"),
+            ("run", {}, "unset"),
+            ("unit-run", {"CI": "true"}, "unset"),
+            ("check", {"CI": "true"}, "unset"),
+        ]
+        for shard, extra, expected in cases:
+            with self.subTest(shard=shard, extra=extra):
+                res, _, _ = self.run_check("test", "--shard", shard, extra=extra)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(Path(f"{self.cargo_log}.threads").read_text(encoding="utf-8"), expected)
 
     # spec: specs/ap/ci.md#R2
     def test_tail_shard_runs_lib_bins_doc_and_all_other_test_steps(self):
