@@ -1278,15 +1278,20 @@ def _has_number_before(text: str, pos: int, *, allow_scale: bool = False) -> boo
             j -= 1
         else:
             matched_word = False
-            for word in _MONEY_SCALE_WORDS:
-                start = i - len(word) + 1
-                if start >= 0 and text[start : i + 1].lower() == word:
-                    if start > 0 and text[start - 1].isalpha():
-                        continue
-                    j = start - 1
-                    while j >= 0 and text[j].isspace():
-                        j -= 1
-                    matched_word = True
+            while j >= 0:
+                step = False
+                for word in _MONEY_SCALE_WORDS:
+                    start = j - len(word) + 1
+                    if start >= 0 and text[start : j + 1].lower() == word:
+                        if start > 0 and text[start - 1].isalpha():
+                            continue
+                        j = start - 1
+                        while j >= 0 and text[j].isspace():
+                            j -= 1
+                        matched_word = True
+                        step = True
+                        break
+                if not step:
                     break
             if not matched_word:
                 return False
@@ -1322,6 +1327,22 @@ def _skip_yeo_before(text: str, pos: int) -> int:
     return i
 
 
+def _korean_num_word_before(text: str, end: int, *, require_unit: bool = True) -> bool:
+    """True if text[:end + 1] ends in Korean number syllables with no letter directly before."""
+    w = end
+    has_unit = False
+    seen = False
+    while w >= 0 and _is_hangul(text[w]):
+        ch = text[w]
+        if ch in _MONEY_UNITS:
+            has_unit = True
+        if ch not in _MONEY_NUM_SYLLABLES:
+            return False
+        seen = True
+        w -= 1
+    return seen and (has_unit or not require_unit) and (w < 0 or not text[w].isalpha())
+
+
 def has_money(text: str) -> bool:
     """R13 money check in linear time without slow backtracking."""
     if _MONEY_SYMBOL_RE.search(text):
@@ -1343,39 +1364,18 @@ def has_money(text: str) -> bool:
             if text[i] in _MONEY_UNITS:
                 return True
         elif token in ("\uc6d0", "\ub2ec\ub7ec") and had_space:
-            w = i
-            has_unit = False
-            only_num_syl = True
-            yeo_skipped = False
-            seen_before_yeo = False
-            if w >= 0 and text[w] in _MONEY_UNITS:
-                has_unit = True
-                w -= 1
-                k = w
+            if _korean_num_word_before(text, i):
+                return True
+            if text[i] in _MONEY_UNITS:
+                k = i - 1
                 while k >= 0 and text[k].isspace():
                     k -= 1
                 if k >= 0 and text[k] == "\uc5ec":
-                    yeo_skipped = True
-                    w = k - 1
-                    while w >= 0 and text[w].isspace():
-                        w -= 1
-            while w >= 0 and _is_hangul(text[w]):
-                ch = text[w]
-                if ch in _MONEY_UNITS:
-                    has_unit = True
-                if ch not in _MONEY_NUM_SYLLABLES:
-                    only_num_syl = False
-                    break
-                if yeo_skipped:
-                    seen_before_yeo = True
-                w -= 1
-            if (
-                has_unit
-                and only_num_syl
-                and (not yeo_skipped or seen_before_yeo)
-                and (w < 0 or not text[w].isalpha())
-            ):
-                return True
+                    k -= 1
+                    while k >= 0 and text[k].isspace():
+                        k -= 1
+                    if _korean_num_word_before(text, k, require_unit=False):
+                        return True
         if _has_number_before(text, i + 1, allow_scale=token.lower() in ("krw", "usd")):
             return True
     return False

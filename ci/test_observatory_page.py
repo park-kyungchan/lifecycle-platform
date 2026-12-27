@@ -2891,6 +2891,65 @@ class ObservatoryWordsCliTest(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
 
     # spec: specs/ap/observatory-page.md#R13
+    def test_words_put_r13_yeo_ordinary_word_multi_scale_and_linear_time(self) -> None:
+        mod = _load_page_module()
+        refused = (
+            # Ordinary words ending in "여" before a Korean money word
+            "\ucc38\uc5ec \ub9cc \uc6d0",
+            "\uc774\uc5d0 \ub300\ud558\uc5ec \ub9cc \uc6d0\uc744 \ub0b8\ub2e4",
+            "\ud558\uc5ec \ubc31\ub9cc \uc6d0",
+            "\uc218\uc5ec \ub9cc \uc6d0",
+            # Approximation "여" still refused
+            "30\uc5ec\ub9cc \uc6d0",
+            "\uc218\uc2ed\uc5ec\ub9cc \uc6d0",
+            "30 \uc5ec \ub9cc \uc6d0",
+            "\uc57d \ubc31\uc5ec\ub9cc \uc6d0",
+            "\ubc31\ub9cc\uc5ec \ub2ec\ub7ec",
+            "5\ub9cc\uc5ec \uc6d0",
+            # Multiple scale words behind a number
+            "5 hundred thousand dollars",
+            "2 hundred million won",
+        )
+        allowed = (
+            # Scale word without currency or without leading number
+            "5 thousand rows",
+            "thousand dollars",
+            # Ordinary Korean sentences still pass
+            "DB\ub9cc \uc6d0\uc778\uc785\ub2c8\ub2e4",
+            "API\ub9cc \uc6d0\uc778\uc774\ub2e4",
+            "\ud558\uc9c0\ub9cc \uc6d0\uc778\uc740 \ub2e4\ub974\ub2e4",
+            "\uadf8\uac83\ub9cc \uc6d0\uc778\uc774\ub2e4",
+            "\uc774 \uc11c\ubc84\ub9cc \uc6d0\uc778\uc774\ub2e4",
+            "\ucc38\uc5ec \uc6d0\uc778",
+            "\uc5ec\ub7ec \uc6d0\uc778\uc774 \uc788\ub2e4",
+        )
+        old_root = os.environ.get("AP_OBSERVATORY_ROOT")
+        os.environ["AP_OBSERVATORY_ROOT"] = str(self.fs_root)
+        try:
+            for text in refused:
+                with self.subTest(refused=text):
+                    self.assertTrue(mod.has_money(text))
+                    err = mod.scan_word_texts([("what", text)])
+                    self.assertEqual(err, ("money", "what"))
+                    self.assertNotIn(text, json.dumps(err))
+            for text in allowed:
+                with self.subTest(allowed=text):
+                    self.assertFalse(mod.has_money(text))
+                    self.assertIsNone(mod.scan_word_texts([("what", text)]))
+        finally:
+            if old_root is None:
+                os.environ.pop("AP_OBSERVATORY_ROOT", None)
+            else:
+                os.environ["AP_OBSERVATORY_ROOT"] = old_root
+
+        # Repeated "여만 " (1200 chars) followed by "원" stays linear (< 0.1s)
+        yeo_man_repeat = ("\uc5ec\ub9cc " * 400) + "\uc6d0"
+        self.assertEqual(len(yeo_man_repeat), 1201)
+        t0 = time.monotonic()
+        self.assertFalse(mod.has_money(yeo_man_repeat))
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+    # spec: specs/ap/observatory-page.md#R13
     def test_words_put_r13_known_passing_sentences(self) -> None:
         sentences = (
             "The workbook printing cost fifty thousand won.",
