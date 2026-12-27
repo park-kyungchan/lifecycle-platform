@@ -51,7 +51,7 @@
     "park-kyungchan/bible-commentary-station": "public",
     "park-kyungchan/academy-platform": "private",
     "park-kyungchan/phone-harness-workspace": "private",
-    "park-kyungchan/studio": "private",
-    "park-kyungchan/kcpalantir-dashboard": "private"
+    "park-kyungchan/studio": "public",
+    "park-kyungchan/kcpalantir-dashboard": "public"
   }
 }

@@ -1002,8 +1002,8 @@ class Files(unittest.TestCase):
             "park-kyungchan/bible-commentary-station": "public",
             "park-kyungchan/academy-platform": "private",
             "park-kyungchan/phone-harness-workspace": "private",
-            "park-kyungchan/studio": "private",
-            "park-kyungchan/kcpalantir-dashboard": "private",
+            "park-kyungchan/studio": "public",
+            "park-kyungchan/kcpalantir-dashboard": "public",
         })
         # The archived repositories have no entry, and the two regrouped ones are named by their new names only.
         text = (HERE / "repositories.json").read_text()
