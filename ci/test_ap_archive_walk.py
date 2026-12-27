@@ -1589,7 +1589,7 @@ def _run_walk2(ap, scenario, events):
 
         # Validate invariants 1..7
         # Invariant 1: Every deleted file was in manifest with matching inode, size, times, and bytes
-        for d in deleted_events:
+        for d in deleted_events + unlink_failed_events:
             orig = orig_copy.get(d["path"])
             if orig is None:
                 return ("W2.1", f"deleted non-manifest file {d['path']}")
@@ -1626,7 +1626,7 @@ def _run_walk2(ap, scenario, events):
                 # Only fail if opened before the open_inodes() scan passed to its delete.
                 if d is None or open_idx <= d["open_scan_idx"]:
                     return ("W2.2", f"opened file {p} was deleted after its open_inodes check (open={open_idx}, scan={d and d['open_scan_idx']})")
-        for d in deleted_events:
+        for d in deleted_events + unlink_failed_events:
             sid = orig_copy[d["path"]]["sid"] if d["path"] in orig_copy else None
             if sid in live_id_since and (live_id_since[sid] <= d["open_scan_idx"] or live_id_since[sid] <= d["active_scan_idx"]):
                 return ("W2.2", f"live conversation {sid} (active_id at {live_id_since[sid]}) lost {d['path']} (open_scan={d['open_scan_idx']}, active_scan={d['active_scan_idx']})")
@@ -1729,8 +1729,8 @@ class ApArchiveWalkTest(unittest.TestCase):
                 f" phase_b={stats['phase_b']}",
                 flush=True,
             )
-        if SCALE >= 10:
-            self.assertGreater(stats["phase_b"], 0, "walk 1 never reached phase B at scale >= 10")
+        if seeds >= 120:
+            self.assertGreater(stats["phase_b"], 0, "walk 1 never reached phase B")
 
     # spec: specs/ap/archive.md#R60
     # spec: specs/ap/archive.md#R63

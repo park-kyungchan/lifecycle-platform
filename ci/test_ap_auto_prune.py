@@ -1256,6 +1256,40 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
 
     # spec: specs/ap/archive.md#R65
+    def test_prune_zero_freed_exit_zero_pruned_ends_class_and_runs_first_next_pass(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("old", state="closed", prune_policy_id="pol-v3-1"),
+                       make_rec("r1", state="restorable", size=900),
+                       make_rec("r2", state="restorable", size=200)])
+        self.set_archive_cfg({"prune_zero_freed": ["r1"],
+                              "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}})
+        out = self.run_runner()
+        cs = out["classes"]["agy-sessions"]
+        self.assertEqual((out["status"], out["freed_bytes"]), ("degraded", 0))
+        self.assertEqual((cs["error"], cs["pruned"], cs["failed_archives"], cs["uploaded"]),
+                         ("prune_unfinished", 0, 1, 0))
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1"])
+        self.assertEqual([c for c in self.archive_calls() if c == ["upload", "agy-sessions"]], [])
+        members = self.passes()[-1]["parameters"]["members"]
+        self.assertIn({"member": "archive:r1", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
+        self.assertIn({"member": "class:agy-sessions", "member_result": "failed", "reason_code": "prune_unfinished", "detail": ""}, members)
+        saved_log = (self.state / "log.jsonl").read_text()
+        saved_last = (self.state / "auto-prune-last.json").read_text()
+
+        # Next pass takes r1 (pruned with prune_policy_id) first, then r2
+        self.clear_logs()
+        (self.state / "log.jsonl").write_text(saved_log)
+        (self.state / "auto-prune-last.json").write_text(saved_last)
+        self.set_archive_cfg({"close_pruned": ["r1"]})
+        out2 = self.run_runner()
+        cs2 = out2["classes"]["agy-sessions"]
+        self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["r1", "r2"])
+        self.assertEqual((out2["status"], cs2["error"], cs2["pruned"], cs2["failed_archives"]), ("ok", None, 2, 0))
+        log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
+        self.assertEqual(log_by_id["r1"]["state"], "closed")
+        self.assertEqual(log_by_id["r2"]["state"], "closed")
+
+    # spec: specs/ap/archive.md#R65
     def test_dry_run_begun_failing_prove_continues_and_uploads(self):
         for name, arch_cfg, want_code in (
             ("prove_fails", {"fail_prove": ["r1"], "uploads": {"agy-sessions": [make_rec("n1", state="verified", size=40)]}}, "restore_mismatch"),
