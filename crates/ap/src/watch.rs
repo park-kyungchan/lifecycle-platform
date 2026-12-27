@@ -9,6 +9,7 @@
 //! credential values (R54, `record_scan::triage`).
 pub mod accounts;
 pub mod checks;
+pub mod ci;
 pub mod compliance;
 pub mod detect;
 pub mod drift;
@@ -44,8 +45,8 @@ pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
 ];
 /// The detectors in the order of a pass (R4): those of `DETECTORS`, then `storage` (R52), then
-/// `transcripts` (R50), then `compliance`, then `sessions`, then `holds` (R60).
-pub const PASS_ORDER: [&str; 14] = [
+/// `transcripts` (R50), then `compliance`, then `sessions`, then `holds` (R60), then `ci` (R61).
+pub const PASS_ORDER: [&str; 15] = [
     DETECTORS[0],
     DETECTORS[1],
     DETECTORS[2],
@@ -60,6 +61,7 @@ pub const PASS_ORDER: [&str; 14] = [
     "compliance",
     "sessions",
     "holds",
+    "ci",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
@@ -249,6 +251,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "compliance" => &compliance::FAMILIES,
         "sessions" => &sessions::FAMILIES,
         "holds" => &holds::FAMILIES,
+        "ci" => &ci::FAMILIES,
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -405,7 +408,7 @@ fn lock(dir: &Path, name: &str) -> Result<Option<Held>, Failure> {
     }
 }
 /// `bytes` written to `dir/name` by a rename of a temporary file of mode 0600.
-fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
@@ -1106,6 +1109,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "compliance" => compliance::detect(s, now, &policy, &mut runs_cache),
             "sessions" => sessions::detect(s, now),
             "holds" => holds::detect(s, now),
+            "ci" => ci::detect(s, dir, now, &policy),
             _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));
