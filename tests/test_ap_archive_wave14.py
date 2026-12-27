@@ -79,6 +79,20 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "word_other_target",
     "word_use_refused",
     "work_root_differs",
+    "policy_missing",
+    "policy_unreadable",
+    "policy_mismatch",
+    "policy_not_active",
+    "policy_not_enforced",
+    "policy_profile_invalid",
+    "policy_class_not_allowed",
+    "policy_expiry_missing",
+    "policy_expiry_invalid",
+    "policy_expired",
+    "archive_bytes_missing",
+    "auto_prune_gate_refused",
+    "policy_apply_refused",
+    "stopped",
 })
 
 HEALTHY_MOUNTINFO = (

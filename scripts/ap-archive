@@ -10,6 +10,7 @@ Usage:
   ap-archive prove <id>
   ap-archive restore <id> --into <dir> --key-file <path>
   ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
+  ap-archive prune <id> --policy <key> --client <name> --agent <name> --session <id> [--dry-run]
   ap-archive close <id> --client <name> --agent <name> --session <id>
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
@@ -172,7 +173,7 @@ def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
     known = {"plan": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
              "prove": (), "restore": ("--into", "--key-file"),
-             "prune": ("--owner-word", "--client", "--agent", "--session"),
+             "prune": ("--owner-word", "--policy", "--client", "--agent", "--session", "--dry-run"),
              "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
         return None
@@ -180,13 +181,16 @@ def parse_args(argv):
     while i < len(argv):
         w = argv[i]
         if w.startswith("--"):
-            if w not in known[verb] or w in opts or i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+            if w not in known[verb] or w in opts:
                 return None
-            opts[w] = argv[i + 1]
-            i += 2
+            if w == "--dry-run":
+                opts[w], i = True, i + 1
+            elif i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                return None
+            else:
+                opts[w], i = argv[i + 1], i + 2
         else:
-            words.append(w)
-            i += 1
+            words.append(w); i += 1
     if verb == "plan" and len(words) == 1 and not opts:
         return verb, words[0], opts
     if verb == "upload" and (
@@ -199,7 +203,11 @@ def parse_args(argv):
         return verb, words[0], opts
     if verb == "prove" and len(words) == 1 and not opts:
         return verb, words[0], opts
-    if verb in ("restore", "prune", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+    if verb == "prune":
+        base = {"--client", "--agent", "--session"}
+        ok = set(opts) in (base | {"--owner-word"}, base | {"--policy"}, base | {"--policy", "--dry-run"})
+        return (verb, words[0], opts) if len(words) == 1 and ok and all(opts.values()) else None
+    if verb in ("restore", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
         return verb, words[0], opts
     return None
@@ -3192,7 +3200,7 @@ def walk_parent(path):
     return fd, parts[-1]
 
 
-def probe(row, held, delete=False):
+def probe(row, held, delete=False, require_single_link=False, require_identity=False):
     """The state of one manifest file now: "absent", "changed", "open" or "same"; with `delete`, a file found "same"
     is deleted through the same descriptor of its directory, and "deleted" is answered."""
     got = walk_parent(row["path"])
@@ -3204,8 +3212,13 @@ def probe(row, held, delete=False):
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return "absent"
-        if not stat.S_ISREG(st.st_mode) or st.st_size != row["size"] or st.st_mtime_ns != row["mtime_ns"]:
+        if not stat.S_ISREG(st.st_mode) or st.st_size != row["size"] or st.st_mtime_ns != row["mtime_ns"] \
+                or (require_single_link and st.st_nlink != 1):
             return "changed"
+        if require_identity:
+            wi, wc = row.get("st_ino"), row.get("ctime_ns")
+            if type(wi) is not int or type(wc) is not int or st.st_ino != wi or st.st_ctime_ns != wc:
+                return "changed"
         if held is None or (st.st_dev, st.st_ino) in held:
             return "open"
         if not delete:
@@ -4032,6 +4045,207 @@ def do_close(rid, opts):
         state.remove_started(rid)
         return rec
     return use_word(state, rec, opts["--session"])
+
+
+POLICY_RECHECK_INTERVAL_S = 5.0
+_UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:[Zz]|\+00:00)")
+def _parse_utc_time(raw):
+    m = _UTC_RE.fullmatch(raw) if isinstance(raw, str) else None
+    if not m: return None
+    try:
+        us = int((m.group(3) + "000000")[:6]) if m.group(3) else 0
+        return datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00").replace(microsecond=us)
+    except ValueError: return None
+def ont_fn(name, parameters, role_env=None):
+    """One `ont fn <name>` call: ("ok", answer), ("refused", code) or ("unreadable", None)."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    if role_env: env["ONT_ROLE"] = role_env
+    try:
+        d = subprocess.run(["ont", "fn", name], input=dumps({"parameters": parameters}).encode(),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(d.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError): return "unreadable", None
+    if isinstance(v, dict) and v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v["code"]
+    return ("ok", v["answer"]) if isinstance(v, dict) and d.returncode == 0 and "answer" in v else ("unreadable", None)
+def policy_oid(key):
+    return {"object_type": "standing_prune_policy", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": key}
+def check_policy(policy_key, cls, now=None):
+    kind, env_v = ont_raw_envelope(["get"], {"id": policy_oid(policy_key)}, role_env="prune_runner")
+    if kind == "refused":
+        c = env_v.get("code"); raise refuse("policy_missing" if c == "unavailable" else f"policy_{c}")
+    if kind != "ok": raise refuse("policy_unreadable")
+    objs = (env_v.get("result") or {}).get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict): raise refuse("policy_missing")
+    obj = objs[0]; pk = head_field(obj, "policy_key")
+    if isinstance(pk, str) and pk != policy_key: raise refuse("policy_mismatch")
+    for field, want, code in (("status", "active", "policy_not_active"), ("mode", "enforce", "policy_not_enforced"),
+                              ("verification_profile", "v3_host_restore", "policy_profile_invalid")):
+        if head_field(obj, field) != want: raise refuse(code)
+    classes, exp, cur_now = head_field(obj, "classes"), head_field(obj, "expires_at"), now_utc() if now is None else now
+    if not isinstance(classes, list) or cls not in classes: raise refuse("policy_class_not_allowed")
+    if cur_now is None: raise refuse("usage")
+    if exp is None: raise refuse("policy_expiry_missing")
+    exp_dt = _parse_utc_time(exp)
+    if exp_dt is None: raise refuse("policy_expiry_invalid")
+    if exp_dt <= cur_now: raise refuse("policy_expired")
+    return obj
+def check_auto_prune_gate(policy_key, rec):
+    b = rec.get("bytes")
+    if type(b) is not int or b < 0: raise refuse("archive_bytes_missing")
+    kind, ans = ont_fn("sql_auto_prune_gate_ok", {"policy_key": policy_key, "archive_word_target": target_of(rec), "bytes_freed": b}, role_env="prune_runner")
+    if kind != "ok": raise refuse(ans if kind == "refused" else "store_unreadable")
+    if ans != "ok": raise refuse(ans if isinstance(ans, str) and ans else "auto_prune_gate_refused")
+def check_remote_object(rec, remote, fail_fn=fail, require_id=False):
+    listing = list_remote(remote, CLASSES[rec["class"]]["dir"])
+    if listing is None: raise fail_fn("remote_failed")
+    objs = [o for o in listing if o.get("Name") == object_name(rec["id"])]
+    if len(objs) != 1: raise fail_fn("readback_mismatch")
+    o = objs[0]; h = o.get("Hashes") if isinstance(o.get("Hashes"), dict) else {}
+    md5, want_md5, rid = h.get("md5") or h.get("MD5") or "", rec.get("md5"), o.get("ID") if isinstance(o.get("ID"), str) else ""
+    if not isinstance(md5, str) or not isinstance(want_md5, str) or not want_md5 or md5.lower() != want_md5.lower() \
+            or type(o.get("Size")) is not int or o.get("Size") != rec.get("remote_bytes") \
+            or (require_id and (not rec.get("remote_id") or rid != rec["remote_id"])):
+        raise fail_fn("readback_mismatch")
+    return rid
+def _policy_action_body(action_type, suffix, rec, policy_key, agent, session):
+    params = {"archive": archive_oid(rec), "agent": agent}
+    if action_type == "auto_prune_offload_archive":
+        params.update(policy=policy_oid(policy_key), policy_key=policy_key, deleted=rec.get("deleted", 0),
+                      bytes_freed=rec.get("bytes_freed", 0), client=rec.get("client", "ap-archive"))
+    else: params["prune_policy_id"] = policy_key
+    for k in ("kept_changed", "kept_open", "kept_with_session", "already_absent"):
+        if type(rec.get(k)) is int: params[k] = rec[k]
+    if isinstance(rec.get("unresolved_holds"), list): params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif type(rec.get("unresolved_hold_count")) is int: params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {"action_type": action_type, "request_id": _bounded_req_id("", rec["id"], suffix),
+            "agent": agent, "session": session, "role": "prune_runner", "parameters": params}
+def finish_policy_prune(state, rec, policy_key, client, agent, session):
+    live_st, _, ok = live_archive_state(rec)
+    if not ok: raise fail("policy_apply_refused", rec)
+    if live_st != "closed":
+        for at, suf in (("auto_prune_offload_archive", "-auto-prune"), ("close_offload_archive", "-close")):
+            if at == "auto_prune_offload_archive" and live_st == "pruned": continue
+            k, g = ont(["action", "apply", "--client", client],
+                       _policy_action_body(at, suf, dict(rec, client=client), policy_key, agent, session), role_env="prune_runner")
+            if k != "ok" or g.get("outcome") not in ("applied", "already_applied"): raise fail("policy_apply_refused", rec)
+    new = dict(rec, state="closed", prune_policy_id=policy_key, client=client, agent=agent)
+    state.append(new); return new
+def _walk_unit_extra(unit_dir, manifest_paths):
+    try: dst = os.lstat(unit_dir)
+    except FileNotFoundError: return []
+    except OSError: return "unreadable"
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+        return "symlink" if stat.S_ISLNK(dst.st_mode) else "extra_file"
+    dirs, stack = [rel(unit_dir)], [unit_dir]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None: return "unreadable"
+        for e in entries:
+            try: est = e.stat(follow_symlinks=False)
+            except OSError: return "unreadable"
+            if stat.S_ISLNK(est.st_mode): return "extra_link"
+            if stat.S_ISDIR(est.st_mode): dirs.append(rel(e.path)); stack.append(e.path)
+            elif not stat.S_ISREG(est.st_mode) or rel(e.path) not in manifest_paths: return "extra_file"
+    return dirs
+def _remove_dirs_list(dirs):
+    for d in sorted(set(dirs), key=lambda x: (-x.count("/"), x)):
+        got = walk_parent(d)
+        if not isinstance(got, str):
+            fd, name = got
+            try: os.rmdir(name, dir_fd=fd)
+            except OSError: pass
+            finally: os.close(fd)
+def do_prune_policy(rid, opts):
+    dry_run = bool(opts.get("--dry-run"))
+    policy_key, client, agent, session = opts["--policy"], opts["--client"], opts["--agent"], opts["--session"]
+    state = State(); held = load_held_paths(state)
+    if not dry_run: state.lock()
+    rec = state.records().get(rid)
+    if rec is None: raise refuse("unknown_record")
+    cls = rec.get("class")
+    if cls != "agy-sessions": raise refuse("upload_only_class")
+    raw_now_env, start_now, start_mono = os.environ.get("AP_ARCHIVE_NOW", ""), now_utc(), time.monotonic()
+    if start_now is None: raise refuse("usage")
+    if rec.get("state") == "pruned" and rec.get("prune_policy_id"):
+        check_policy(policy_key, cls, now=start_now); check_auto_prune_gate(policy_key, rec)
+        if dry_run: return {"id": rid, "state": "pruned", "dry_run": True, "units": 0, "files": 0, "bytes": 0, "reasons": {}}
+        return finish_policy_prune(state, rec, policy_key, client, agent, session)
+    rows = manifest_rows(state, rec) if rec.get("state") == "restorable" else None
+    if rows is None: raise refuse("record_not_restorable")
+    check_policy(policy_key, cls, now=start_now); last_policy_check = start_mono
+    check_auto_prune_gate(policy_key, rec)
+    _, remote = settings()
+    if remote is None: raise refuse("remote_missing")
+    check_remote_object(rec, remote, fail_fn=refuse, require_id=True)
+    prior_del = rec["deleted"] if type(rec.get("deleted")) is int and rec["deleted"] >= 0 else 0
+    prior_bytes = rec["bytes_freed"] if type(rec.get("bytes_freed")) is int and rec["bytes_freed"] >= 0 else 0
+    counts = {"deleted": prior_del, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
+              "kept_protected": 0, "already_absent": 0, "bytes_freed": prior_bytes}
+    kept_held, dry_units, dry_files, dry_bytes, reasons = 0, 0, 0, 0, {}
+    units, bad_rows = agy_sessions_of(rows)
+    stop_path, real_cache = os.path.join(state.dir, "STOP"), {"parents": {}}
+    _add_r = lambda k, n: reasons.__setitem__(k, reasons.get(k, 0) + n) if n > 0 else None
+    def _save_partial():
+        if dry_run or (counts["deleted"] <= prior_del and counts["bytes_freed"] <= prior_bytes): return rec
+        partial = dict(rec, state="restorable", **counts, **({"kept_held": kept_held} if kept_held else {}))
+        with _defer_cleanup_signals(): state.append(partial)
+        return partial
+    def _keep_seen(seen, count_reasons=False):
+        for _, s in seen:
+            counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open", "same": "kept_with_session"}[s]] += 1
+            if count_reasons: _add_r(s, 1)
+    try:
+        for key, sid, db_rel, brain_dir, rs in units:
+            if os.path.lexists(stop_path):
+                raise refuse("stopped") if dry_run else fail("stopped", _save_partial())
+            now_m = time.monotonic()
+            if now_m - last_policy_check > POLICY_RECHECK_INTERVAL_S:
+                cur_t = start_now + datetime.timedelta(seconds=max(0.0, now_m - start_mono)) if raw_now_env else now_utc()
+                try: check_policy(policy_key, cls, now=cur_t)
+                except Stop as s: raise refuse(s.code) if dry_run else fail(s.code, _save_partial())
+                last_policy_check = now_m
+            try: active_ids = _active_agy_session_ids()
+            except Stop: active_ids = None
+            open_inos = open_inodes()
+            seen = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in rs]
+            if any(s in ("changed", "open") for _, s in seen): _keep_seen(seen, True); continue
+            absent_n = sum(1 for _, s in seen if s == "absent"); todo = [r for r, s in seen if s == "same"]
+            counts["already_absent"] += absent_n; _add_r("already_absent", absent_n)
+            if not todo:
+                if not dry_run and isinstance(ex := _walk_unit_extra(brain_dir, set()), list): _remove_dirs_list(ex)
+                continue
+            extra = _walk_unit_extra(brain_dir, {r["path"] for r in rs})
+            if isinstance(extra, str): counts["kept_protected"] += len(todo); _add_r(extra, len(todo)); continue
+            verdict = agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
+            if verdict != "go":
+                if verdict == "held": counts["kept_with_session"] += len(todo); kept_held += len(todo)
+                elif verdict == "open": counts["kept_open"] += len(todo)
+                else: counts["kept_protected"] += len(todo)
+                _add_r(verdict, len(todo)); continue
+            if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
+            pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
+            if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
+            stopped = False
+            for n, r in enumerate(todo):
+                s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
+                if s == "absent": counts["already_absent"] += 1
+                elif s == "deleted": counts["deleted"] += 1; counts["bytes_freed"] += r["size"]
+                else:
+                    counts["kept_changed" if s == "changed" else "kept_open"] += 1
+                    counts["kept_with_session"] += len(todo) - n - 1; stopped = True; break
+            if not stopped: _remove_dirs_list(extra)
+    except Stop as s:
+        if s.line is not None or dry_run: raise
+        raise fail(s.code, _save_partial())
+    except BaseException: _save_partial(); raise
+    for r in bad_rows:
+        ab = file_absent(r); counts["already_absent" if ab else "kept_protected"] += 1
+        _add_r("already_absent" if ab else "bad_unit", 1)
+    if dry_run:
+        return {"id": rid, "state": "restorable", "dry_run": True, "units": dry_units, "files": dry_files, "bytes": dry_bytes, "reasons": reasons}
+    new = dict(rec, state="pruned", **counts, client=client, agent=agent, prune_policy_id=policy_key, **({"kept_held": kept_held} if kept_held else {}))
+    state.append(new); return finish_policy_prune(state, new, policy_key, client, agent, session)
 
 
 # ---- task-dirs (R40) ----
@@ -5169,6 +5383,8 @@ def main(argv):
             line = do_prove(word)
         elif verb == "restore":
             line = do_restore(word, opts["--into"], opts["--key-file"])
+        elif verb == "prune" and "--policy" in opts:
+            line = do_prune_policy(word, opts)
         elif verb == "prune":
             line = do_prune(word, opts)
         else:
