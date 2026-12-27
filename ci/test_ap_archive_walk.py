@@ -1034,7 +1034,7 @@ def _gen_delete_scenario(rng):
     return {"units": units, "events": events}
 
 
-def _run_walk2(ap, scenario, events):
+def _run_walk2(ap, scenario, events, stats=None):
     """Execute Walk 2 scenario with real files and intercepted hooks. Returns (rule, detail) or None."""
     with tempfile.TemporaryDirectory() as td:
         root = os.path.realpath(td)
@@ -1319,8 +1319,9 @@ def _run_walk2(ap, scenario, events):
             elif k == "store_fail":
                 store_fail_next = True
             elif k == "kill":
+                # Even file_idx keeps writes on kill (SIGTERM); odd file_idx drops them (SIGKILL).
                 kill_count[0] += 1
-                kill_drop_writes[0] = True
+                kill_drop_writes[0] = bool(ev["file_idx"] % 2)
                 raise SimulatedKill("killed")
 
         def fire_hook(name):
@@ -1487,7 +1488,15 @@ def _run_walk2(ap, scenario, events):
         def run_once():
             cur = read_log()
             if cur.get("state") == "restorable":
-                pd = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
+                rec_del = cur.get("deleted", 0) if type(cur.get("deleted")) is int and cur.get("deleted", 0) >= 0 else 0
+                if rec_del > 0 and any(
+                    any(not os.path.lexists(p) for p in u["files"] + [u["db"]])
+                    and any(os.path.lexists(p) for p in u["files"] + [u["db"]])
+                    for u in unit_info
+                ):
+                    if stats is not None:
+                        stats["resumed_mid_conv"] = stats.get("resumed_mid_conv", 0) + 1
+                pd = rec_del
                 if cur.get("prune_begun"):
                     pd = max(pd, len({d["path"] for d in deleted_events if d["path"] in orig_copy}))
                 last_run_prior_del[0] = pd
@@ -1654,7 +1663,7 @@ def _run_walk2(ap, scenario, events):
         # cumulative deleted == len(deleted_events) and bytes_freed == sum of deleted sizes.
         final_rec = read_log()
         total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
-        if final_rec.get("bytes_freed") is not None and final_rec.get("bytes_freed") != total_deleted_bytes:
+        if (final_rec.get("bytes_freed") is not None or (type(final_rec.get("deleted")) is int and final_rec["deleted"] > 0)) and final_rec.get("bytes_freed") != total_deleted_bytes:
             return ("W2.5", f"bytes_freed={final_rec.get('bytes_freed')} != actual_deleted_bytes={total_deleted_bytes}")
         if final_rec.get("state") in ("pruned", "closed"):
             if final_rec.get("deleted") != len(deleted_events):
@@ -1687,11 +1696,14 @@ def _run_walk2(ap, scenario, events):
             except ap.Stop as s:
                 return ("W2.6", f"calm follow-up stopped with {s.code} from state {fst}")
 
-        # Invariant 8: after a calm follow-up, bytes_freed is never less than the bytes really deleted
+        # Invariant 8: after a calm follow-up, bytes_freed and deleted equal what was really deleted
         total_deleted_bytes = sum(orig_copy[d["path"]]["size"] for d in deleted_events if d["path"] in orig_copy)
         end_bf = end_rec.get("bytes_freed") if type(end_rec.get("bytes_freed")) is int else 0
-        if end_bf < total_deleted_bytes:
-            return ("W2.8", f"bytes_freed={end_bf} < actual_deleted_bytes={total_deleted_bytes}")
+        if end_bf != total_deleted_bytes:
+            return ("W2.8", f"bytes_freed={end_bf} != actual_deleted_bytes={total_deleted_bytes}")
+        end_del = end_rec.get("deleted") if type(end_rec.get("deleted")) is int else 0
+        if end_del != len(deleted_events):
+            return ("W2.8", f"deleted={end_del} != actual_deleted={len(deleted_events)}")
 
         return None
 
@@ -1738,10 +1750,11 @@ class ApArchiveWalkTest(unittest.TestCase):
         ap = _load_module("ap_archive_walk_mod", ARCHIVE_PATH)
         seeds = DEFAULT_DELETE_SEEDS
         self.assertGreaterEqual(seeds, 1, f"AP_WALK_SEEDS_DELETE must be >= 1, got {seeds}")
+        stats = {"resumed_mid_conv": 0}
         for seed in range(seeds):
             rng = random.Random(100000 + seed)
             scenario = _gen_delete_scenario(rng)
-            res = _run_walk2(ap, scenario, scenario["events"])
+            res = _run_walk2(ap, scenario, scenario["events"], stats=stats)
             if res is not None:
                 shrunk = _shrink_events(
                     scenario["events"],
@@ -1755,6 +1768,14 @@ class ApArchiveWalkTest(unittest.TestCase):
                     f"  scenario: {json.dumps({k: v for k, v in scenario.items() if k != 'events'})}\n"
                     f"  shrunk_events ({len(shrunk)} of {len(scenario['events'])}): {json.dumps(shrunk)}"
                 )
+        if os.environ.get("AP_WALK_REPORT") == "1":
+            print(
+                f"walk2_report seeds={seeds}"
+                f" resumed_mid_conv={stats['resumed_mid_conv']}",
+                flush=True,
+            )
+        if seeds >= 60:
+            self.assertGreater(stats["resumed_mid_conv"], 0, "walk 2 never resumed mid-conversation with deleted > 0")
 
     # spec: specs/ap/archive.md#R64
     def test_walk2_seed_90_live_check(self):
