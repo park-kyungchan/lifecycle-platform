@@ -43,7 +43,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   (310 % with `system.slice` at 100 %) is over that and is kept down by the hour, not by the numbers.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-bypass-audit.service`, `ap-credit-feed.service`,
   `ap-deliver.service`, `ap-load-series.service`, `ap-merge.service`,
-  `ap-merge@.service`, `ap-pc-memory.service`, `ap-pg-dump-hot.service`, `ap-pupil-terms.service`,
+  `ap-merge@.service`, `ap-observatory-record.service`, `ap-pc-memory.service`, `ap-pg-dump-hot.service`, `ap-pupil-terms.service`,
   `ap-restore-drill.service`, `ap-restore-drill-academy.service`, `ont-backup.service`, `ont-backup-academy.service`,
   and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 % (no `Slice=` in `deploy/`): `ap-pg.service` (PostgreSQL),

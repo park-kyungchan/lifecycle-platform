@@ -497,6 +497,7 @@ fn every_service_names_its_role() {
         ("ap-restore-drill", "measure"),
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
+        ("ap-observatory-record", "verifier"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
     ]);
