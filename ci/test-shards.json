@@ -1,6 +1,12 @@
 {
   "run": [
-    "run",
+    "run"
+  ],
+  "unit-run": [
+    "routing",
+    "gate",
+    "deliver",
+    "deliver_atomic_marker",
     "version",
     "host",
     "help",
@@ -14,12 +20,6 @@
     "intent_draft_warnings",
     "review",
     "pc_author_view"
-  ],
-  "unit-run": [
-    "routing",
-    "gate",
-    "deliver",
-    "deliver_atomic_marker"
   ],
   "check": [
     "check",
