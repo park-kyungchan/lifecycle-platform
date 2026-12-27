@@ -13846,3 +13846,35 @@ fn r61_missing_levels_and_short_over_keep_finding_open() {
         assert_eq!(f3.finding(&fk(a))["state"], "open");
     }
 }
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_new_job_without_level_keeps_finding_open_under_200_rows() {
+    let repo = "example-owner/app";
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    let (mut f, _) = ci_seed_over(repo);
+    let t0 = f.now() - 18_000;
+    let ab = [("ci/a", 260), ("ci/b", 200)];
+    let rare = [("ci/b", 200), ("ci/rare", 200)];
+    let row = |i: u64, j: &[(&str, u64)]| ci_run_row(i + 1, t0 + i * 60, j);
+    assert_eq!(f.pass()["opened"], json!([fk.clone()]));
+    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
+    let mut rows: Vec<_> = (0..40)
+        .map(|i| row(i, if i == 0 { &ab[1..] } else { &ab }))
+        .collect();
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows.clone()));
+    for _ in 0..2 {
+        assert_eq!(f.pass()["closed"], json!([]));
+        assert_eq!(f.finding(&fk)["state"], "open");
+    }
+    rows.push(row(40, &ab));
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows));
+    assert_eq!(f.pass_close2()["closed"], json!([fk.clone()]));
+    let (mut f2, _) = ci_seed_over(repo);
+    assert_eq!(f2.pass()["opened"], json!([fk.clone()]));
+    let r200 = (0..200)
+        .map(|i| row(i, if i == 199 { &rare } else { &ab[1..] }))
+        .collect();
+    ci_write_levels(&f2, &ci_levels_with_runs(repo, f2.now(), r200));
+    assert_eq!(f2.pass_close2()["closed"], json!([fk]));
+}

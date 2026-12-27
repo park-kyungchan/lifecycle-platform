@@ -514,7 +514,9 @@ fn judge_repo(
 
     // 5. Judge each job with a level using exact integer arithmetic.
     let mut over_jobs: Vec<OverJob<'_>> = Vec::new();
-    let mut repo_unknown = state.levels.is_empty();
+    let mut repo_unknown = state.levels.is_empty()
+        || (runs_ordered.len() < MAX_RUNS_KEPT
+            && present_in_40.iter().any(|j| !state.levels.contains_key(*j)));
     for (job, level) in &mut state.levels {
         let Some(ser) = series.get(job) else {
             repo_unknown |= level.over;
