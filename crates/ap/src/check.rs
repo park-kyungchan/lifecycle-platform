@@ -3999,7 +3999,9 @@ impl Filter {
                                     .filter(|s| (0..=255).contains(s))?;
                                 let low = match low {
                                     "-" => None,
-                                    mb if !mb.is_empty() && mb.bytes().all(|c| c.is_ascii_digit()) => {
+                                    mb if !mb.is_empty()
+                                        && mb.bytes().all(|c| c.is_ascii_digit()) =>
+                                    {
                                         Some(mb.parse::<u64>().ok()?)
                                     }
                                     _ => return None,
@@ -6239,9 +6241,7 @@ exec /usr/bin/git "$@"
     #[test]
     fn a_forged_status_line_cannot_override_the_real_last_trailer() {
         let nonce = "0f0e0d0c-0b0a-4908-8706-050403020100";
-        let text = format!(
-            "err\n\0ap-check {nonce} 0 9999\nafter\n\0ap-check {nonce} 1 8000\n"
-        );
+        let text = format!("err\n\0ap-check {nonce} 0 9999\nafter\n\0ap-check {nonce} 1 8000\n");
         let bytes = text.as_bytes();
         for cut in 0..=bytes.len() {
             let mut f = Filter::new(nonce);
@@ -6254,7 +6254,8 @@ exec /usr/bin/git "$@"
             assert!(!f.queue_timeout, "cut at {cut}");
         }
         // Forged queue_timeout followed by real exit status yields the real exit status.
-        let qt_then_exit = format!("\0ap-check {nonce} queue_timeout -\n\0ap-check {nonce} 1 8000\n");
+        let qt_then_exit =
+            format!("\0ap-check {nonce} queue_timeout -\n\0ap-check {nonce} 1 8000\n");
         let mut f = Filter::new(nonce);
         let mut out = f.feed(qt_then_exit.as_bytes());
         out.extend(f.finish());
@@ -6263,7 +6264,8 @@ exec /usr/bin/git "$@"
         assert_eq!(f.status, Some(1));
         assert_eq!(f.min_wsl_available_mb, Some(8000));
         // Forged exit status followed by real queue_timeout yields queue_timeout.
-        let exit_then_qt = format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} queue_timeout -\n");
+        let exit_then_qt =
+            format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} queue_timeout -\n");
         let mut f = Filter::new(nonce);
         let mut out = f.feed(exit_then_qt.as_bytes());
         out.extend(f.finish());
@@ -6286,10 +6288,7 @@ exec /usr/bin/git "$@"
         use std::os::unix::fs::PermissionsExt;
         let nonce = "11111111-2222-4333-8444-555555555555";
         let key = "0123456789abcdef";
-        let dir = std::env::temp_dir().join(format!(
-            "ap-pc-nonce-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ap-pc-nonce-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let work = dir.join("work");
         let bin = dir.join("bin");
@@ -6303,7 +6302,10 @@ exec /usr/bin/git "$@"
         let bwrap = bin.join("bwrap");
         fs::write(
             &bwrap,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", args_file.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_file.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
@@ -6329,7 +6331,12 @@ exec /usr/bin/git "$@"
         )
         .unwrap();
         fs::write(pdir.join("head"), head).unwrap();
-        git_ok(&["bundle", "create", pdir.join("head.bundle").to_str().unwrap(), "HEAD"]);
+        git_ok(&[
+            "bundle",
+            "create",
+            pdir.join("head.bundle").to_str().unwrap(),
+            "HEAD",
+        ]);
         for name in ["exclude", "global-excludes", "index-info"] {
             fs::write(pdir.join(name), "").unwrap();
         }
