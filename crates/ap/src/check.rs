@@ -6428,6 +6428,28 @@ exec /usr/bin/git "$@"
             !args.iter().any(|a| a.contains(nonce)),
             "no bwrap argument may contain nonce: {args:?}"
         );
+        let repo_dir = work.join("repos").join(key);
+        let tree_dir = work.join("trees").join(key);
+        assert!(
+            !repo_dir.join("FETCH_HEAD").exists(),
+            "repo FETCH_HEAD must not exist after pc.sh run"
+        );
+        let mut stack = vec![repo_dir, tree_dir];
+        let nonce_bytes = nonce.as_bytes();
+        while let Some(cur) = stack.pop() {
+            for entry in fs::read_dir(&cur).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(bytes) = fs::read(&p) {
+                    assert!(
+                        !bytes.windows(nonce_bytes.len()).any(|w| w == nonce_bytes),
+                        "sandbox-visible file contains nonce: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
         assert!(
             !std::path::Path::new(tmp_bind).exists(),
             "random tmp dir must be cleaned up after exit: {tmp_bind}"
