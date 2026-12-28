@@ -328,6 +328,10 @@ struct W {
     scripts: BTreeMap<String, BTreeMap<String, Unit>>,
     /// `git ls-tree <commit> -- scripts/...` fails.
     scripts_fail: bool,
+    /// `schemas/` of each commit (none named: none): name, mode, object type, bytes.
+    schemas: BTreeMap<String, BTreeMap<String, Unit>>,
+    /// `git ls-tree <commit> -- schemas/...` fails.
+    schemas_fail: bool,
     pg_corpus_present: bool,
     pg_corpus_mode: Option<&'static str>,
     /// `git ls-tree <commit> deploy/` fails; a checkout fails.
@@ -598,6 +602,8 @@ impl W {
             deploy: BTreeMap::new(),
             scripts: BTreeMap::new(),
             scripts_fail: false,
+            schemas: BTreeMap::new(),
+            schemas_fail: false,
             pg_corpus_present: false,
             pg_corpus_mode: None,
             units_fail: false,
@@ -703,11 +709,31 @@ impl W {
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_str().unwrap().to_owned()
     }
-    /// The entry `deploy/<name>` of `commit`: its mode, object type and bytes.
+    /// The entry `deploy/<name>` (or `scripts/<name>` or `schemas/<name>`) of `commit`: its mode,
+    /// object type and bytes.
     fn unit_at(&self, commit: &str, name: &str) -> Option<Unit> {
-        match name.strip_prefix("scripts/") {
-            Some(n) => self.scripts.get(commit)?.get(n).cloned(),
-            None => self.deploy.get(commit)?.get(name).cloned(),
+        if let Some(n) = name.strip_prefix("scripts/") {
+            self.scripts.get(commit)?.get(n).cloned()
+        } else if let Some(n) = name.strip_prefix("schemas/") {
+            self.schemas.get(commit)?.get(n).cloned()
+        } else {
+            self.deploy.get(commit)?.get(name).cloned()
+        }
+    }
+    /// `schemas/<name>` with `bytes` and `mode` at each commit c(n) of `ns`.
+    fn schema(
+        &mut self,
+        ns: impl IntoIterator<Item = u32>,
+        name: &str,
+        mode: &'static str,
+        bytes: &str,
+    ) {
+        for n in ns {
+            let entry = (mode, "blob", bytes.as_bytes().to_vec());
+            self.schemas
+                .entry(c(n))
+                .or_default()
+                .insert(name.into(), entry);
         }
     }
     /// `scripts/<name>` with `bytes` and `mode` at each commit c(n) of `ns`.
@@ -1120,7 +1146,21 @@ impl W {
                     .collect();
                 Self::text(!self.scripts_fail, &lines)
             }
-            ["ls-tree", k, path] if path.starts_with("deploy/") || path.starts_with("scripts/") => {
+            ["ls-tree", k, "--", paths @ ..] if paths.iter().all(|p| p.starts_with("schemas/")) => {
+                let lines: String = paths
+                    .iter()
+                    .filter_map(|p| {
+                        let (mode, kind, b) = self.unit_at(k, p)?;
+                        Some(format!("{mode} {kind} {}\t{p}\n", &sha(&b)[..40]))
+                    })
+                    .collect();
+                Self::text(!self.schemas_fail, &lines)
+            }
+            ["ls-tree", k, path]
+                if path.starts_with("deploy/")
+                    || path.starts_with("scripts/")
+                    || path.starts_with("schemas/") =>
+            {
                 let line = self
                     .unit_at(k, path.strip_prefix("deploy/").unwrap_or(path))
                     .map_or(String::new(), |(mode, kind, b)| {
@@ -1243,10 +1283,14 @@ impl W {
                         true,
                         &json!({"format": 1, "version": self.tip_schema}).to_string(),
                     ),
-                    p if p.starts_with("scripts/") => match self.unit_at(commit, p) {
-                        Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
-                        _ => Self::text(false, ""),
-                    },
+                    p if p.starts_with("scripts/") || p.starts_with("schemas/") => {
+                        match self.unit_at(commit, p) {
+                            Some((_, "blob", b)) => {
+                                Self::text(true, &String::from_utf8(b).unwrap())
+                            }
+                            _ => Self::text(false, ""),
+                        }
+                    }
                     p if p.starts_with("deploy/") => match self.unit_at(commit, &p[7..]) {
                         _ if self.lost_units.iter().any(|n| p[7..] == **n) => Self::text(false, ""),
                         Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
@@ -2208,6 +2252,7 @@ impl System for W {
             ("AP_UNIT_DIR".into(), self.p("units")),
             ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
             ("AP_LIB_DIR".into(), self.p("lib")),
+            ("AP_SHARE_DIR".into(), self.p("share")),
             ("ONT_INSTALL_BIN_DIR".into(), self.p("ont-bin")),
             ("ONT_INSTALL_STATE_DIR".into(), self.p("ont-state")),
         ]
@@ -3667,7 +3712,7 @@ fn d12_rollback_exact_calls() {
             "parameters": {"install": id, "outcome": "installed", "to": back}}),
         ),
         index,
-        // The runners of A's `from` (R77).
+        // The runners and confined service scripts/schema of A's `from` (R77, R92).
         git(&[
             "ls-tree",
             &back,
@@ -3675,6 +3720,14 @@ fn d12_rollback_exact_calls() {
             "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+            "scripts/ap-dashboard-feed",
+            "scripts/ap-observatory-page",
+        ]),
+        git(&[
+            "ls-tree",
+            &back,
+            "--",
+            "schemas/lifecycle-arch-snapshot-v1.schema.json",
         ]),
         // backup-store.sh of A's `from`.
         git(&["ls-tree", &back, "--", "scripts/backup-store.sh"]),
@@ -4716,7 +4769,8 @@ fn d10_exact_calls_of_an_install() {
                 "rollback_binary": kept, "rollback_content": w.tarball()}}),
         ),
         index,
-        // The runners of T (R77), after the close and before the merges of R76.
+        // The runners and confined service scripts/schema of T (R77, R92), after the close and
+        // before the merges of R76.
         git(&[
             "ls-tree",
             &tip,
@@ -4724,6 +4778,14 @@ fn d10_exact_calls_of_an_install() {
             "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+            "scripts/ap-dashboard-feed",
+            "scripts/ap-observatory-page",
+        ]),
+        git(&[
+            "ls-tree",
+            &tip,
+            "--",
+            "schemas/lifecycle-arch-snapshot-v1.schema.json",
         ]),
         // Optional backup-store.sh and ont-pg-corpus probes (absent in mock repos).
         git(&["ls-tree", &tip, "--", "scripts/backup-store.sh"]),
@@ -6859,9 +6921,17 @@ fn r8_the_command_checks_makes_nothing_and_leaves_the_other_forms_alone() {
 // ---- The request and the service (specs/ap/deliver.md) ------------------------------------------
 
 // spec: specs/ap/deliver.md#R13
+// spec: specs/ap/deliver.md#R92
 #[test]
 fn deliver_r13_the_clone_may_not_take_a_name_of_the_state_directory() {
-    for name in [".", "..", "target", "last.json", "etc.tip"] {
+    for name in [
+        ".",
+        "..",
+        "target",
+        "last.json",
+        "etc.tip",
+        "observatory-page.restart-pending",
+    ] {
         let mut w = W::new();
         let mut r = w.request();
         r["repository"] = json!(format!("o/{name}"));
@@ -10953,7 +11023,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     let digest = |s: &str| json!(sha(s.as_bytes()));
@@ -11004,7 +11077,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "same"),
-            srow("ap-batch-vertex", "same")
+            srow("ap-batch-vertex", "same"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     // The copies of the day the delivery was first made (blobs of the history of T) are written on
@@ -11021,7 +11097,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(runner_mode(&w, "ap-batch-vertex"), 0o755);
@@ -11047,7 +11126,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11091,7 +11173,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "host_differs"),
-            srow("ap-batch-vertex", "host_differs")
+            srow("ap-batch-vertex", "host_differs"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11118,7 +11203,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "absent"),
             srow("ap-batch-claude", "absent"),
-            srow("ap-batch-vertex", "absent")
+            srow("ap-batch-vertex", "absent"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert!(!std::path::Path::new(&runner(&w, "ap-batch-claude")).exists());
@@ -11133,7 +11221,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "failed"),
             srow("ap-batch-claude", "failed"),
-            srow("ap-batch-vertex", "failed")
+            srow("ap-batch-vertex", "failed"),
+            srow("ap-dashboard-feed", "failed"),
+            srow("ap-observatory-page", "failed"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     // A script that is no blob (a tree) is `absent`, and the host's copy stays.
@@ -11152,7 +11243,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "absent"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11182,7 +11276,10 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
         [
             srow("ap-adhoc-run", "busy"),
             srow("ap-batch-claude", "busy"),
-            srow("ap-batch-vertex", "busy")
+            srow("ap-batch-vertex", "busy"),
+            srow("ap-dashboard-feed", "busy"),
+            srow("ap-observatory-page", "busy"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "busy")
         ]
     );
     assert_eq!(
@@ -11201,7 +11298,10 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
 }
@@ -13903,4 +14003,416 @@ fn r90_probe_timeout_kills_process_group() {
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!alive, "grandchild pid {pid} survived probe timeout");
+}
+
+// ---- R92 confined service scripts and paired schema sync ----------------------------------------
+
+const DASHBOARD_FEED: &str = "ap-dashboard-feed";
+const OBSERVATORY_PAGE: &str = "ap-observatory-page";
+const OBSERVATORY_PAGE_UNIT: &str = "ap-observatory-page.service";
+const OBSERVATORY_PAGE_MARKER: &str = "observatory-page.restart-pending";
+const DASHBOARD_SCHEMA: &str = "lifecycle-arch-snapshot-v1.schema.json";
+
+fn r92_setup_paired(w: &mut W) {
+    w.script(0..=1, DASHBOARD_FEED, "100755", "feed old\n");
+    w.script([2], DASHBOARD_FEED, "100755", "feed new\n");
+    w.schema(0..=1, DASHBOARD_SCHEMA, "100644", "{\"v\":1}\n");
+    w.schema([2], DASHBOARD_SCHEMA, "100644", "{\"v\":2}\n");
+}
+
+fn r92_share_path(w: &W, name: &str) -> String {
+    w.p(&format!("share/{name}"))
+}
+
+fn r92_host_schema(w: &W, bytes: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(w.p("share")).unwrap();
+    let p = r92_share_path(w, DASHBOARD_SCHEMA);
+    std::fs::write(&p, bytes).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn r92_mode(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn r92_row<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap_or_else(|| panic!("missing scripts row {name} in {v}"))
+}
+
+fn r92_marker_path(w: &W) -> String {
+    w.p(&format!("state/{OBSERVATORY_PAGE_MARKER}"))
+}
+
+// spec: specs/ap/deliver.md#R92
+// spec: specs/ap/deliver.md#R79
+#[test]
+fn r92_paired_dashboard_feed_and_schema_install_with_modes() {
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    // `AP_SHARE_DIR` does not exist yet: created with explicit 0755.
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-adhoc-run", "absent"),
+            srow("ap-batch-claude", "absent"),
+            srow("ap-batch-vertex", "absent"),
+            srow(DASHBOARD_FEED, "written"),
+            srow(OBSERVATORY_PAGE, "written"),
+            srow(DASHBOARD_SCHEMA, "written"),
+        ]
+    );
+    assert_eq!(r92_mode(&w.p("share")), 0o755);
+    assert_eq!(r92_mode(&r92_share_path(&w, DASHBOARD_SCHEMA)), 0o644);
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"v\":2}\n"
+    );
+    assert_eq!(r92_mode(&runner(&w, DASHBOARD_FEED)), 0o755);
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "feed new\n"
+    );
+    assert_eq!(r92_mode(&runner(&w, OBSERVATORY_PAGE)), 0o755);
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page new\n"
+    );
+    assert!(
+        w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+    // No temporary files left in either `AP_INSTALL_DIR` or `AP_SHARE_DIR`.
+    for d in [w.p("bin"), w.p("share")] {
+        let tmps: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files in {d}: {tmps:?}");
+    }
+    // Second run at `current` reports `same` and issues no `try-restart`.
+    let mut w2 = W::new();
+    r92_setup_paired(&mut w2);
+    w2.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w2.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    (w2.file, w2.tree, w2.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w2, DASHBOARD_FEED, "feed new\n", 0o755);
+    host_runner(&w2, OBSERVATORY_PAGE, "page new\n", 0o755);
+    r92_host_schema(&w2, "{\"v\":2}\n", 0o644);
+    std::fs::write(w2.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    let (v2, exit2) = w2.run();
+    assert_eq!((end(&v2), exit2), (("current", ""), 0), "{v2}");
+    assert_eq!(r92_row(&v2, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(r92_row(&v2, OBSERVATORY_PAGE)["result"], "same");
+    assert_eq!(r92_row(&v2, DASHBOARD_SCHEMA)["result"], "same");
+    assert!(
+        !w2.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_paired_sync_blocks_both_on_host_differs_and_absent() {
+    // 1) `ap-dashboard-feed` `host_differs` blocks schema creation and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    host_runner(&w, DASHBOARD_FEED, "hand edit\n", 0o755);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "host_differs");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(
+        r92_row(&v, DASHBOARD_FEED)["before"],
+        r92_row(&v, DASHBOARD_FEED)["after"]
+    );
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "hand edit\n"
+    );
+
+    // 2) `schema` `host_differs` blocks `ap-dashboard-feed` and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    r92_host_schema(&w, "{\"hand\":true}\n", 0o644);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "host_differs");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(
+        r92_row(&v, DASHBOARD_SCHEMA)["before"],
+        r92_row(&v, DASHBOARD_SCHEMA)["after"]
+    );
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["after"], Value::Null);
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"hand\":true}\n"
+    );
+
+    // 3) Schema with wrong git mode (`100755`) is `absent` and blocks `ap-dashboard-feed`.
+    let mut w = W::new();
+    w.script(0..=1, DASHBOARD_FEED, "100755", "feed old\n");
+    w.script([2], DASHBOARD_FEED, "100755", "feed new\n");
+    w.schema([2], DASHBOARD_SCHEMA, "100755", "{\"v\":2}\n");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "absent");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+
+    // 4) Schema `ls-tree` failure marks both `failed` and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    w.schemas_fail = true;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_share_dir_heals_0700_under_same_and_rejects_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    // 1) Even when both files already match (`same`), a `0700` `AP_SHARE_DIR` is healed to `0755`.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    r92_host_schema(&w, "{\"v\":2}\n", 0o644);
+    std::fs::set_permissions(w.p("share"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r92_mode(&w.p("share")), 0o700);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "same");
+    assert_eq!(r92_mode(&w.p("share")), 0o755);
+
+    // 2) `AP_SHARE_DIR` as a symlink fails schema, writes neither, and marks written feed failed.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    let real = w.p("share-real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, w.p("share")).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&format!("{real}/{DASHBOARD_SCHEMA}")).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_feed_write_failure_restores_previous_or_removes_new_schema() {
+    let feed_tmp =
+        |w: &W| w.p(&format!("bin/.{DASHBOARD_FEED}.ap-deliver-{}.tmp", std::process::id()));
+
+    // 1) Existing previous schema bytes are restored with mode `0644` when feed write fails.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    host_runner(&w, DASHBOARD_FEED, "feed old\n", 0o755);
+    r92_host_schema(&w, "{\"v\":1}\n", 0o644);
+    let blocker = feed_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"v\":1}\n"
+    );
+    assert_eq!(r92_mode(&r92_share_path(&w, DASHBOARD_SCHEMA)), 0o644);
+    assert_eq!(
+        r92_row(&v, DASHBOARD_SCHEMA)["after"],
+        json!(sha(b"{\"v\":1}\n"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "feed old\n"
+    );
+
+    // 2) Newly created schema is removed when feed write fails (`after` is null).
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    let blocker = feed_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert!(!std::path::Path::new(&r92_share_path(&w, DASHBOARD_SCHEMA)).exists());
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_marker_write_failure_leaves_binary_untouched() {
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    // Create a directory at the marker path so atomic rename fails even as root.
+    let marker = r92_marker_path(&w);
+    std::fs::create_dir_all(&marker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&marker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page old\n"
+    );
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_pending_marker_retries_and_clears_when_unit_absent() {
+    // 1) Failed `try-restart` keeps marker and marks row `failed` without altering overall end/exit.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    w.systemctl_fails
+        .push(format!("try-restart {OBSERVATORY_PAGE_UNIT}"));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page new\n"
+    );
+    assert!(std::path::Path::new(&r92_marker_path(&w)).exists());
+
+    // 2) Existing pending marker retries `try-restart` under `same`, `host_differs`, and `absent`.
+    for (case, host_bytes, tip_bytes, want_result) in [
+        ("same", Some("page new\n"), Some("page new\n"), "same"),
+        (
+            "host_differs",
+            Some("hand edit\n"),
+            Some("page new\n"),
+            "host_differs",
+        ),
+        ("absent", None, None, "absent"),
+    ] {
+        let mut w = W::new();
+        if let Some(tb) = tip_bytes {
+            w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+            w.script([2], OBSERVATORY_PAGE, "100755", tb);
+        }
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        if let Some(hb) = host_bytes {
+            host_runner(&w, OBSERVATORY_PAGE, hb, 0o755);
+        }
+        std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+        std::fs::create_dir_all(w.p("state")).unwrap();
+        std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{case}: {v}");
+        assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], want_result, "{case}");
+        assert!(
+            w.systemctl()
+                .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}")),
+            "{case}: expected try-restart"
+        );
+        assert!(
+            !std::path::Path::new(&r92_marker_path(&w)).exists(),
+            "{case}: marker should be cleared"
+        );
+    }
+
+    // 3) Unit absent under `AP_UNIT_DIR`: skip `try-restart` and remove marker.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, OBSERVATORY_PAGE, "page new\n", 0o755);
+    std::fs::create_dir_all(w.p("state")).unwrap();
+    std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "same");
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+}
+
+// spec: specs/ap/deliver.md#R80
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_pass_line_emits_explicit_script_and_schema_members() {
+    const CASE: &str = "AP_TEST_R92_PASS";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        r92_setup_paired(&mut w);
+        w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+        w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+        w.invocation = Some("inv-r92-pass".into());
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+        return;
+    }
+    let err = run_pass_case(
+        "r92_pass_line_emits_explicit_script_and_schema_members",
+        CASE,
+        "1",
+    );
+    let pass = parse_one_pass_line(&err);
+    assert!(
+        !pass["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["member"] == "scripts:unknown"),
+        "unexpected scripts:unknown in {pass}"
+    );
+    for (name, want_res, want_reason) in [
+        ("scripts:ap-dashboard-feed", "ok", "written"),
+        ("scripts:ap-observatory-page", "ok", "written"),
+        (
+            "scripts:lifecycle-arch-snapshot-v1.schema.json",
+            "ok",
+            "written",
+        ),
+    ] {
+        let m = pass_member(&pass, name);
+        assert_eq!(m["member_result"], want_res, "{m}");
+        assert_eq!(m["reason_code"], want_reason, "{m}");
+    }
 }

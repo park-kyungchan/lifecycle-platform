@@ -2,7 +2,7 @@
 //! of `main` and leaves its record in the store (README "Delivery"). Every program it starts goes
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
-//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
+//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51), the runners and confined service scripts of `scripts/` under `AP_INSTALL_DIR` and `schemas/lifecycle-arch-snapshot-v1.schema.json` under `AP_SHARE_DIR` (R77 to R79, R92). With the member `etc`
 //! (which names the delivered repository itself, R53 and R71 to R74) it also runs
 //! `host/scripts/install-etc.sh` of its clone at the tip T.
 mod release;
@@ -37,6 +37,8 @@ const MARKER: &str = "migrate.pending";
 const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
+/// Restart-pending marker for `ap-observatory-page.service` under `<state>` (R92).
+const OBSERVATORY_PAGE_RESTART_MARKER: &str = "observatory-page.restart-pending";
 const SCHEMA: &str = "ontology/work.schema.json";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
@@ -210,6 +212,9 @@ struct Call<'a> {
     install_lock: String,
     /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
+    /// `AP_SHARE_DIR`, the install directory for shared read-only assets such as the dashboard
+    /// snapshot schema (`specs/ap/deliver.md` R92).
+    share_dir: String,
     /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
     build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
@@ -394,6 +399,7 @@ fn check(r: &Value) -> Result<(), String> {
                     "last.json",
                     ETC_TIP,
                     DEPLOY_STATE,
+                    OBSERVATORY_PAGE_RESTART_MARKER,
                     release::ARTIFACT,
                 ]
                 .contains(n)
@@ -6135,67 +6141,101 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
         Value::Null
     }
 }
-/// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
-const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
-/// Whether the file at `path` is a regular file of mode 0755, without special bits.
-fn mode_755(path: &str) -> bool {
+/// The independent runners of the delivered commit that are installed beside `ap` (R77), by name.
+const RUNNERS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
+const DASHBOARD_FEED_NAME: &str = "ap-dashboard-feed";
+const OBSERVATORY_PAGE_NAME: &str = "ap-observatory-page";
+const OBSERVATORY_PAGE_UNIT: &str = "ap-observatory-page.service";
+const DASHBOARD_SCHEMA_NAME: &str = "lifecycle-arch-snapshot-v1.schema.json";
+const DASHBOARD_SCHEMA_PATH: &str = "schemas/lifecycle-arch-snapshot-v1.schema.json";
+/// Whether the file at `path` is a regular file of exact mode `mode`, without special bits.
+fn file_mode(path: &str, mode: u32) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == 0o755)
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == mode)
 }
-/// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
-/// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
-/// neither the outcome nor the end. Nothing is written when the lock `AP_INSTALL_LOCK` is busy
-/// (every row `busy`).
-fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
-    let dir = c.dir.clone();
-    let path = |n: &str| format!("{dir}/{n}");
-    let lock = take(&c.install_lock);
-    let listed = match lock {
-        Some(_) => git(
-            s,
-            c,
-            &[
-                "ls-tree",
-                to,
-                "--",
-                "scripts/ap-adhoc-run",
-                "scripts/ap-batch-claude",
-                "scripts/ap-batch-vertex",
-            ],
-        ),
-        None => None,
+/// Whether the file at `path` is a regular file of mode 0755, without special bits.
+fn mode_755(path: &str) -> bool {
+    file_mode(path, 0o755)
+}
+/// Ensure `share_dir` exists as a real non-symlink directory with mode `0755` (R92(b)).
+fn ensure_share_dir_0755(share_dir: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::symlink_metadata(share_dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return false;
+        }
+        if std::fs::create_dir_all(share_dir).is_err() {
+            return false;
+        }
+    }
+    let Ok(meta) = std::fs::symlink_metadata(share_dir) else {
+        return false;
     };
-    // One row per name: `failed` when the clone cannot answer, `busy` without the lock.
-    let mut rows: Vec<(&str, Value, &'static str, Option<Vec<u8>>)> = vec![];
-    for name in SCRIPTS {
-        let before = file_digest(&path(name));
-        let wanted = format!("scripts/{name}");
-        let mut bytes = None;
-        let result = match (&lock, &listed) {
-            (None, _) => "busy",
-            (Some(_), None) => "failed",
-            (Some(_), Some(l)) => {
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    std::fs::set_permissions(share_dir, std::fs::Permissions::from_mode(0o755)).is_ok()
+}
+/// Resolve one script or schema entry against the clone's objects and host path (R77, R78, R92).
+struct ResolvedAsset {
+    name: &'static str,
+    before: Value,
+    result: &'static str,
+    bytes: Option<Vec<u8>>,
+    prev_bytes: Option<Vec<u8>>,
+}
+struct AssetSpec<'a> {
+    name: &'static str,
+    repo_path: &'a str,
+    git_mode: &'a str,
+    file_mode_val: u32,
+    host_path: &'a str,
+    lock_held: bool,
+    listed: Option<&'a str>,
+}
+fn resolve_asset(
+    s: &mut impl System,
+    c: &Call,
+    base: &str,
+    to: &str,
+    spec: AssetSpec<'_>,
+) -> ResolvedAsset {
+    let before = file_digest(spec.host_path);
+    let mut bytes = None;
+    let mut prev_bytes = None;
+    let result = if !spec.lock_held {
+        "busy"
+    } else {
+        match spec.listed {
+            None => "failed",
+            Some(l) => {
                 let blob = l.lines().any(|x| {
                     x.split_once('\t').is_some_and(|(meta, p)| {
-                        p == wanted && meta.split(' ').take(2).eq(["100755", "blob"])
+                        p == spec.repo_path && meta.split(' ').take(2).eq([spec.git_mode, "blob"])
                     })
                 });
                 if !blob {
                     "absent"
-                } else if let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) {
-                    let host = entry(&path(name));
+                } else if let Some(w) =
+                    git_bytes(s, c, &["show", &format!("{to}:{}", spec.repo_path)])
+                {
+                    let host = entry(spec.host_path);
                     let result = match host {
                         Entry::Absent => "written",
                         Entry::File(b) if b == w => {
-                            if mode_755(&path(name)) {
+                            if file_mode(spec.host_path, spec.file_mode_val) {
                                 "same"
                             } else {
+                                prev_bytes = Some(b);
                                 "written"
                             }
                         }
-                        Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
-                            Some(true) => "written",
+                        Entry::File(b) => match had_path(s, c, base, spec.repo_path, &b) {
+                            Some(true) => {
+                                prev_bytes = Some(b);
+                                "written"
+                            }
                             Some(false) => "host_differs",
                             None => "failed",
                         },
@@ -6209,25 +6249,269 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
                     "failed"
                 }
             }
-        };
-        rows.push((name, before, result, bytes));
+        }
+    };
+    ResolvedAsset {
+        name: spec.name,
+        before,
+        result,
+        bytes,
+        prev_bytes,
     }
+}
+/// The runners and confined service scripts of `to` under `AP_INSTALL_DIR` and the paired
+/// dashboard snapshot schema under `AP_SHARE_DIR`, from `base` (R77, R78, R92): the record's
+/// `scripts`. It sets no code and changes neither the outcome nor the end. Nothing is written when
+/// the lock `AP_INSTALL_LOCK` is busy (every row `busy`).
+fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    let dir = c.dir.clone();
+    let share_dir = c.share_dir.clone();
+    let path = |n: &str| format!("{dir}/{n}");
+    let schema_path = format!("{share_dir}/{DASHBOARD_SCHEMA_NAME}");
+    let lock = take(&c.install_lock);
+    let lock_held = lock.is_some();
+    let listed = if lock_held {
+        git(
+            s,
+            c,
+            &[
+                "ls-tree",
+                to,
+                "--",
+                "scripts/ap-adhoc-run",
+                "scripts/ap-batch-claude",
+                "scripts/ap-batch-vertex",
+                "scripts/ap-dashboard-feed",
+                "scripts/ap-observatory-page",
+            ],
+        )
+    } else {
+        None
+    };
+    let schema_listed = if lock_held {
+        git(s, c, &["ls-tree", to, "--", DASHBOARD_SCHEMA_PATH])
+    } else {
+        None
+    };
     let mut out = vec![];
-    for (name, before, mut result, bytes) in rows {
-        if let Some(b) = &bytes
-            && !put(&dir, name, b, 0o755)
+    for name in RUNNERS {
+        let wanted = format!("scripts/{name}");
+        let host_path = path(name);
+        let row = resolve_asset(
+            s,
+            c,
+            base,
+            to,
+            AssetSpec {
+                name,
+                repo_path: &wanted,
+                git_mode: "100755",
+                file_mode_val: 0o755,
+                host_path: &host_path,
+                lock_held,
+                listed: listed.as_deref(),
+            },
+        );
+        let mut result = row.result;
+        if let Some(b) = &row.bytes
+            && !put(&dir, row.name, b, 0o755)
         {
             result = "failed";
         }
-        let after = file_digest(&path(name));
+        let after = file_digest(&host_path);
         if result == "written"
-            && (bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
-                || !mode_755(&path(name)))
+            && (row.bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
+                || !mode_755(&host_path))
         {
             result = "failed";
         }
-        out.push(json!({"name": name, "before": before, "after": after, "result": result}));
+        out.push(json!({"name": row.name, "before": row.before, "after": after, "result": result}));
     }
+    let feed_wanted = format!("scripts/{DASHBOARD_FEED_NAME}");
+    let feed_path = path(DASHBOARD_FEED_NAME);
+    let mut feed = resolve_asset(
+        s,
+        c,
+        base,
+        to,
+        AssetSpec {
+            name: DASHBOARD_FEED_NAME,
+            repo_path: &feed_wanted,
+            git_mode: "100755",
+            file_mode_val: 0o755,
+            host_path: &feed_path,
+            lock_held,
+            listed: listed.as_deref(),
+        },
+    );
+    let page_wanted = format!("scripts/{OBSERVATORY_PAGE_NAME}");
+    let page_path = path(OBSERVATORY_PAGE_NAME);
+    let mut page = resolve_asset(
+        s,
+        c,
+        base,
+        to,
+        AssetSpec {
+            name: OBSERVATORY_PAGE_NAME,
+            repo_path: &page_wanted,
+            git_mode: "100755",
+            file_mode_val: 0o755,
+            host_path: &page_path,
+            lock_held,
+            listed: listed.as_deref(),
+        },
+    );
+    let mut schema = resolve_asset(
+        s,
+        c,
+        base,
+        to,
+        AssetSpec {
+            name: DASHBOARD_SCHEMA_NAME,
+            repo_path: DASHBOARD_SCHEMA_PATH,
+            git_mode: "100644",
+            file_mode_val: 0o644,
+            host_path: &schema_path,
+            lock_held,
+            listed: schema_listed.as_deref(),
+        },
+    );
+
+    // Paired symmetric sync for `ap-dashboard-feed` and `lifecycle-arch-snapshot-v1.schema.json`
+    // (R92(b)).
+    if lock_held {
+        let feed_ok = matches!(feed.result, "same" | "written");
+        let schema_ok = matches!(schema.result, "same" | "written");
+        if !feed_ok || !schema_ok {
+            // Neither file is written: offending row keeps its result; peer reports `failed`.
+            if feed_ok {
+                feed.result = "failed";
+            }
+            if schema_ok {
+                schema.result = "failed";
+            }
+            feed.bytes = None;
+            schema.bytes = None;
+        } else if !ensure_share_dir_0755(&share_dir) {
+            schema.result = "failed";
+            schema.bytes = None;
+            if feed.result == "written" {
+                feed.result = "failed";
+            }
+            feed.bytes = None;
+        } else {
+            let mut schema_wrote = false;
+            if schema.result == "written"
+                && let Some(sb) = &schema.bytes
+            {
+                let wrote_ok = put(&share_dir, DASHBOARD_SCHEMA_NAME, sb, 0o644)
+                    && file_digest(&schema_path) == json!(digest(sb))
+                    && file_mode(&schema_path, 0o644);
+                if wrote_ok {
+                    schema_wrote = true;
+                } else {
+                    schema.result = "failed";
+                    feed.result = "failed";
+                    feed.bytes = None;
+                }
+            }
+            if matches!(schema.result, "same" | "written")
+                && feed.result == "written"
+                && let Some(fb) = &feed.bytes
+            {
+                let wrote_ok = put(&dir, DASHBOARD_FEED_NAME, fb, 0o755)
+                    && file_digest(&path(DASHBOARD_FEED_NAME)) == json!(digest(fb))
+                    && mode_755(&path(DASHBOARD_FEED_NAME));
+                if !wrote_ok {
+                    feed.result = "failed";
+                    if schema_wrote {
+                        match &schema.prev_bytes {
+                            Some(prev) => {
+                                let _ = put(&share_dir, DASHBOARD_SCHEMA_NAME, prev, 0o644);
+                            }
+                            None => {
+                                let _ = std::fs::remove_file(&schema_path);
+                            }
+                        }
+                        schema.result = "failed";
+                    }
+                }
+            }
+        }
+    }
+    let feed_after = file_digest(&path(DASHBOARD_FEED_NAME));
+    out.push(json!({
+        "name": feed.name,
+        "before": feed.before,
+        "after": feed_after,
+        "result": feed.result
+    }));
+
+    // `ap-observatory-page` with atomic restart-pending marker written before replace and retried
+    // whenever present (R92(c)).
+    if lock_held {
+        let marker_path = format!("{}/{OBSERVATORY_PAGE_RESTART_MARKER}", c.state);
+        let had_marker = std::fs::symlink_metadata(&marker_path).is_ok();
+        let mut replaced = false;
+        let mut marker_write_failed = false;
+        if page.result == "written"
+            && let Some(b) = &page.bytes
+        {
+            if write(&marker_path, to.as_bytes()).is_err() {
+                page.result = "failed";
+                marker_write_failed = true;
+            } else if put(&dir, OBSERVATORY_PAGE_NAME, b, 0o755) {
+                replaced = true;
+            } else {
+                page.result = "failed";
+            }
+        }
+        let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
+        if replaced
+            && (page.bytes.as_deref().map(|b| json!(digest(b))) != Some(page_after.clone())
+                || !mode_755(&path(OBSERVATORY_PAGE_NAME)))
+        {
+            page.result = "failed";
+        }
+        if (had_marker || replaced) && !marker_write_failed {
+            let unit_present = matches!(
+                entry(&format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units)),
+                Entry::File(_)
+            );
+            if !unit_present || systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some() {
+                if let Err(e) = std::fs::remove_file(&marker_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    page.result = "failed";
+                }
+            } else {
+                page.result = "failed";
+            }
+        }
+        out.push(json!({
+            "name": page.name,
+            "before": page.before,
+            "after": page_after,
+            "result": page.result
+        }));
+    } else {
+        let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
+        out.push(json!({
+            "name": page.name,
+            "before": page.before,
+            "after": page_after,
+            "result": page.result
+        }));
+    }
+
+    let schema_after = file_digest(&schema_path);
+    out.push(json!({
+        "name": schema.name,
+        "before": schema.before,
+        "after": schema_after,
+        "result": schema.result
+    }));
+
     c.rec["scripts"] = json!(out);
 }
 /// Installs `scripts/backup-store.sh` of `to` into `AP_LIB_DIR` (default
@@ -8003,6 +8287,11 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 "ap-adhoc-run" => "ap-adhoc-run",
                 "ap-batch-claude" => "ap-batch-claude",
                 "ap-batch-vertex" => "ap-batch-vertex",
+                "ap-dashboard-feed" => "ap-dashboard-feed",
+                "ap-observatory-page" => "ap-observatory-page",
+                "lifecycle-arch-snapshot-v1.schema.json" => {
+                    "lifecycle-arch-snapshot-v1.schema.json"
+                }
                 _ => "unknown",
             };
             let res = row["result"].as_str().unwrap_or("failed");
@@ -8234,6 +8523,7 @@ fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
+        share_dir: var(&env, "AP_SHARE_DIR", "/usr/local/share/agent-platform"),
         build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
@@ -8558,6 +8848,7 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
+            share_dir: "/tmp/share".into(),
             build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,
