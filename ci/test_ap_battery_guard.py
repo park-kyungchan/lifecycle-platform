@@ -8,8 +8,10 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -429,6 +431,310 @@ class BatteryGuardTests(unittest.TestCase):
         )
         readme = README.read_text(encoding="utf-8")
         self.assertIn("systemctl stop lead-battery-guard.service && systemctl start ap-battery-guard.service", readme)
+
+    # Wave 3 FAULT 1: pre-exec target errors vs post-exec SSH ambiguity
+    def test_windows_timeout_and_exit_255_enter_cancel_loop(self):
+        policy, _ = self._write_policy_and_target(
+            json.dumps({"ssh": "winuser@winhost.local", "identity": "/root/.ssh/id_win"})
+        )
+        # Direct check: TimeoutExpired returns -1
+        buf = io.StringIO()
+        with mock.patch.object(
+            self.mod.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ssh"], 40)
+        ), redirect_stdout(buf):
+            rc = self.mod.windows("/s /t 120", policy_path=str(policy))
+        self.assertEqual(rc, -1)
+        self.assertIn("TimeoutExpired", buf.getvalue())
+
+        for mode in ("timeout", "exit255"):
+            with self.subTest(mode=mode):
+                if (self.state_dir / "state.json").exists():
+                    (self.state_dir / "state.json").unlink()
+                readings = [
+                    (0, 10, 1, 10, 1),
+                    (0, 9, 1, 10, 1),
+                    (0, 9, 1, 10, 1),  # confirmed mains off before /s
+                    (1, 9, 1, 10, 0),  # mains returns during cancel loop
+                ]
+                win_cmds = []
+                saved_snapshots = []
+                real_save = self.mod.save_state
+
+                def capture_save(st, path=None):
+                    saved_snapshots.append(dict(st))
+                    real_save(st, path=path)
+
+                def fake_run(cmd, **kwargs):
+                    if cmd and cmd[0] == "ssh" and "--" in cmd:
+                        win_cmds.append(cmd[-1])
+                        if "/s " in cmd[-1]:
+                            if mode == "timeout":
+                                raise subprocess.TimeoutExpired(cmd, 40)
+                            return subprocess.CompletedProcess(cmd, 255, b"", b"lost")
+                        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    return subprocess.CompletedProcess(cmd, 0, "0\n", "")
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy)}), \
+                        mock.patch.object(self.mod, "read_battery", side_effect=readings), \
+                        mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                        mock.patch.object(self.mod, "save_state", side_effect=capture_save), \
+                        mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.object(self.mod.time, "sleep"), \
+                        redirect_stdout(buf):
+                    rc = self.mod.main([])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(win_cmds), 2)
+                self.assertIn("/s /t 120", win_cmds[0])
+                self.assertTrue(win_cmds[1].endswith("/a"))
+                expected_rc = -1 if mode == "timeout" else 255
+                self.assertTrue(
+                    any(s.get("shutdown_asked") is True and s.get("shutdown_rc") == expected_rc for s in saved_snapshots)
+                )
+                self.assertIn("entering cancel loop", buf.getvalue())
+                self.assertFalse((self.state_dir / "state.json").exists())
+
+    def test_windows_pre_exec_target_error_clears_state_without_cancel_loop(self):
+        missing_target = self.tmp / "does-not-exist.json"
+        policy = self.tmp / "policy-missing.json"
+        policy.write_text(json.dumps({"hosts": {"pc": {"windows": {"target": str(missing_target)}}}}), encoding="utf-8")
+        readings = [
+            (0, 10, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+        ]
+        win_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == "ssh" and "--" in cmd:
+                win_cmds.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, "0\n", "")
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy)}), \
+                mock.patch.object(self.mod, "read_battery", side_effect=readings), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(buf):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(win_cmds, [])
+        self.assertIn("target_missing", buf.getvalue())
+        self.assertIn("not entering cancel loop", buf.getvalue())
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+    # Wave 3 FAULT 2: fail-closed load_state()
+    def test_load_state_fails_closed_except_file_not_found(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        st_file = self.state_dir / "state.json"
+
+        # Absent -> None
+        self.assertIsNone(self.mod.load_state())
+
+        # Symlink (valid target) -> raises ValueError
+        real = self.tmp / "real-state.json"
+        real.write_text(json.dumps({"request_id": "pc-battery-hold-1"}), encoding="utf-8")
+        os.symlink(real, st_file)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(ValueError):
+                self.mod.load_state()
+        st_file.unlink()
+
+        # Dangling symlink -> raises ValueError
+        os.symlink(self.tmp / "nope.json", st_file)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                self.mod.load_state()
+        st_file.unlink()
+
+        # Non-regular (directory) -> raises ValueError
+        st_file.mkdir()
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                self.mod.load_state()
+        st_file.rmdir()
+
+        bad_payloads = [
+            b" " * (self.mod.MAX_STATE_BYTES + 1),
+            b"\xff\xfe",
+            b"{invalid json",
+            b"[]",
+            b'{"request_id": "   "}',
+            b"{}",
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload[:32]):
+                st_file.write_bytes(payload)
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ValueError):
+                        self.mod.load_state()
+
+        # Unreadable (EACCES) -> raises ValueError
+        st_file.write_text(json.dumps({"request_id": "pc-battery-hold-1"}), encoding="utf-8")
+        with mock.patch.object(self.mod.os, "open", side_effect=PermissionError("denied")), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                self.mod.load_state()
+
+        # main() exits non-zero on corrupt state without starting a duplicate incident
+        st_file.write_text("{corrupt", encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery") as rb_mock, \
+                mock.patch.object(self.mod, "hold") as hold_mock, \
+                mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                mock.patch.object(self.mod, "windows") as win_mock, \
+                redirect_stdout(buf):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 1)
+        rb_mock.assert_not_called()
+        hold_mock.assert_not_called()
+        notify_mock.assert_not_called()
+        win_mock.assert_not_called()
+        self.assertTrue(st_file.exists())
+
+    # Wave 3 FAULT 3: read_battery() bounds capacity to 0..100
+    def test_read_battery_bounds_capacity_to_0_100(self):
+        with mock.patch.object(
+            self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0 0 0 1000 0\n", "")
+        ):
+            self.assertEqual(self.mod.read_battery(), (0, 0, 0, 1000, 0))
+        with mock.patch.object(
+            self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "1 100 1000 1000 0\n", "")
+        ):
+            self.assertEqual(self.mod.read_battery(), (1, 100, 1000, 1000, 0))
+        for bad_out in (
+            "0 -1 0 1000 0\n",
+            "0 101 0 1000 0\n",
+            "0 -50 0 1000 0\n",
+            "0 250 0 1000 0\n",
+            "2 50 500 1000 0\n",
+        ):
+            with self.subTest(stdout=bad_out.strip()):
+                with mock.patch.object(
+                    self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, bad_out, "")
+                ):
+                    self.assertIsNone(self.mod.read_battery())
+
+    # Wave 3 FAULT 4: is_excluded_pane() fails closed on non-str, non-None cwd/foreground_cwd
+    def test_is_excluded_pane_fails_closed_on_malformed_cwd_fields(self):
+        malformed_panes = [
+            {"cwd": "/root/workspace/work/ws-lead", "foreground_cwd": 123},
+            {"cwd": "/root/workspace/work/ws-lead", "foreground_cwd": ["edu-example"]},
+            {"cwd": 123, "foreground_cwd": "/root/workspace/work/ws-lead"},
+            {"cwd": True, "foreground_cwd": "/root/workspace/work/ws-lead"},
+            {"cwd": "/root/workspace/work/ws-lead", "foreground_cwd": {}},
+        ]
+        for pane in malformed_panes:
+            with self.subTest(pane=pane):
+                self.assertTrue(self.mod.is_excluded_pane(pane))
+        self.assertFalse(self.mod.is_excluded_pane({"cwd": "/root/workspace/work/ws-lead", "foreground_cwd": None}))
+        self.assertFalse(self.mod.is_excluded_pane({"cwd": "/root/workspace/work/ws-lead", "foreground_cwd": "   "}))
+        payload = {
+            "panes": [
+                {"pane_id": "p1", "agent": "agy", "cwd": "/root/workspace/work/ws-lead", "foreground_cwd": 123},
+                {"pane_id": "p2", "agent": "agy", "cwd": "/root/workspace/work/ws-lead", "foreground_cwd": None},
+            ]
+        }
+        self.assertEqual(self.mod.parse_herdr_panes(json.dumps(payload)), ["p2"])
+
+    # Wave 3 FAULT 5: hold_done=True only when hold("apply") returns rc == 0
+    def test_hold_failure_keeps_hold_done_false_and_retries_same_request_id(self):
+        for label, first_hold in (
+            ("exception", subprocess.TimeoutExpired(["ont"], 60)),
+            ("nonzero", (2, "refused")),
+        ):
+            with self.subTest(case=label):
+                st_file = self.state_dir / "state.json"
+                if st_file.exists():
+                    st_file.unlink()
+                readings = [(0, 10, 1, 10, 1), (0, 9, 1, 10, 1)]
+                with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
+                        mock.patch.object(self.mod, "hold", side_effect=[first_hold]), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=["p1"]), \
+                        mock.patch.object(self.mod, "notify_panes", side_effect=RuntimeError("crash")), \
+                        mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
+                        mock.patch.object(self.mod.time, "sleep"), \
+                        redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError):
+                        self.mod.main([])
+
+                saved = self.mod.load_state()
+                self.assertIsNotNone(saved)
+                self.assertFalse(saved["hold_done"])
+                self.assertEqual(saved["hold_rc"], -1 if label == "exception" else 2)
+                req_id = saved["request_id"]
+
+                # Restart retries hold("apply") with the exact same request_id
+                saved_snapshots = []
+                real_save = self.mod.save_state
+
+                def capture_save(st, path=None):
+                    saved_snapshots.append(dict(st))
+                    real_save(st, path=path)
+
+                with mock.patch.object(self.mod, "read_battery", side_effect=[(1, 10, 1, 10, 0)]), \
+                        mock.patch.object(self.mod, "hold", return_value=(0, "ok")) as hold_mock, \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                        mock.patch.object(self.mod, "save_state", side_effect=capture_save), \
+                        mock.patch.object(self.mod.time, "sleep"), \
+                        redirect_stdout(io.StringIO()):
+                    rc = self.mod.main([])
+                self.assertEqual(rc, 0)
+                hold_mock.assert_called_once_with("apply", request_id=req_id)
+                self.assertTrue(any(s.get("hold_done") is True and s.get("hold_rc") == 0 for s in saved_snapshots))
+                self.assertFalse(st_file.exists())
+
+    # Wave 3 FAULT 6: acquire_lock() verifies lstat matches fstat (st_ino, st_dev)
+    def test_acquire_lock_retries_on_replaced_lock_and_fails_closed(self):
+        real_lstat = os.lstat
+        calls = [0]
+
+        def replace_once(path, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1 and str(path) == str(self.lock_file):
+                replacement = self.state_dir / "guard.lock.new"
+                replacement.write_bytes(b"")
+                os.replace(replacement, path)
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(self.mod.os, "lstat", side_effect=replace_once):
+            fd = self.mod.acquire_lock()
+        self.assertIsNotNone(fd)
+        try:
+            self.assertEqual(calls[0], 2)
+            fd_st = os.fstat(fd)
+            path_st = os.lstat(self.lock_file)
+            self.assertEqual((fd_st.st_dev, fd_st.st_ino), (path_st.st_dev, path_st.st_ino))
+            self.assertIsNone(self.mod.acquire_lock())
+        finally:
+            os.close(fd)
+
+        # Unlinked every attempt -> fails closed with ValueError("lock_replaced")
+        with mock.patch.object(self.mod.os, "lstat", side_effect=FileNotFoundError()) as lstat_mock:
+            with self.assertRaises(ValueError) as ctx:
+                self.mod.acquire_lock()
+        self.assertEqual(str(ctx.exception), "lock_replaced")
+        self.assertEqual(lstat_mock.call_count, self.mod.MAX_LOCK_ATTEMPTS)
+
+        # Persistent inode mismatch -> fails closed with ValueError("lock_replaced")
+        fake_other = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_ino=999999999, st_dev=999999999)
+        with mock.patch.object(self.mod.os, "lstat", return_value=fake_other) as lstat_mock:
+            with self.assertRaises(ValueError) as ctx:
+                self.mod.acquire_lock()
+        self.assertEqual(str(ctx.exception), "lock_replaced")
+        self.assertEqual(lstat_mock.call_count, self.mod.MAX_LOCK_ATTEMPTS)
+
+        # Symlink swapped in at lock path -> fails closed with ValueError("lock_replaced")
+        fake_link = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_ino=1, st_dev=1)
+        with mock.patch.object(self.mod.os, "lstat", return_value=fake_link) as lstat_mock:
+            with self.assertRaises(ValueError) as ctx:
+                self.mod.acquire_lock()
+        self.assertEqual(str(ctx.exception), "lock_replaced")
+        self.assertEqual(lstat_mock.call_count, self.mod.MAX_LOCK_ATTEMPTS)
 
 
 if __name__ == "__main__":

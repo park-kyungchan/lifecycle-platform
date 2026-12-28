@@ -43,6 +43,7 @@ EXCLUDED_PATH_TOKENS = ("edu-", "academy", "studio", "phone")
 MAX_TARGET_BYTES = 4096
 MAX_STATE_BYTES = 16384
 MAX_PATH_LEN = 1024
+MAX_LOCK_ATTEMPTS = 5
 CONFIRM_POLLS = 9
 CONFIRM_SLEEP_SECONDS = 10
 CANCEL_POLLS = 12
@@ -98,34 +99,47 @@ def say(text):
 
 
 def acquire_lock(path=None):
-    """Acquire a non-blocking exclusive flock; return fd, or None if already held."""
+    """Acquire a non-blocking exclusive flock on the live lock path; return fd, or None if held."""
     target = lock_path() if path is None else path
     parent = os.path.dirname(os.path.abspath(target))
     if parent:
         os.makedirs(parent, exist_ok=True)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(target, flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("lock_unsafe")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    except OSError as exc:
-        os.close(fd)
-        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-            return None
-        raise
-    except Exception:
-        os.close(fd)
-        raise
-    return fd
+    for _ in range(MAX_LOCK_ATTEMPTS):
+        fd = os.open(target, flags, 0o600)
+        keep_fd = False
+        try:
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise ValueError("lock_unsafe")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    return None
+                raise
+            try:
+                path_st = os.lstat(target)
+            except FileNotFoundError:
+                continue
+            if (
+                not stat.S_ISREG(path_st.st_mode)
+                or path_st.st_ino != fd_st.st_ino
+                or path_st.st_dev != fd_st.st_dev
+            ):
+                continue
+            keep_fd = True
+            return fd
+        finally:
+            if not keep_fd:
+                os.close(fd)
+    raise ValueError("lock_replaced")
 
 
 def load_state(path=None):
-    """Load persisted incident state from state.json, or return None if absent/invalid."""
+    """Load persisted incident state from state.json, return None only if absent, else raise ValueError."""
     target = state_path() if path is None else path
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -133,19 +147,27 @@ def load_state(path=None):
     except FileNotFoundError:
         return None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            say("state unsafe: symlink")
+            raise ValueError("state_unsafe") from None
         say(f"state unreadable: {type(exc).__name__}")
-        return None
+        raise ValueError("state_unreadable") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STATE_BYTES:
-            say("state unsafe or oversized")
-            return None
+        if not stat.S_ISREG(st.st_mode):
+            say("state unsafe: non-regular")
+            raise ValueError("state_unsafe")
+        if st.st_size > MAX_STATE_BYTES:
+            say("state oversized")
+            raise ValueError("state_oversized")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             raw = fh.read(MAX_STATE_BYTES + 1)
+    except ValueError:
+        raise
     except OSError as exc:
         say(f"state read error: {type(exc).__name__}")
-        return None
+        raise ValueError("state_unreadable") from None
     finally:
         if fd >= 0:
             try:
@@ -154,19 +176,19 @@ def load_state(path=None):
                 pass
     if len(raw) > MAX_STATE_BYTES:
         say("state oversized")
-        return None
+        raise ValueError("state_oversized")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         say("state invalid json")
-        return None
+        raise ValueError("state_invalid_json") from None
     if not isinstance(data, dict):
         say("state not object")
-        return None
+        raise ValueError("state_not_object")
     req_id = data.get("request_id")
     if not isinstance(req_id, str) or not req_id.strip():
         say("state missing request_id")
-        return None
+        raise ValueError("state_missing_request_id")
     return data
 
 
@@ -332,7 +354,7 @@ def read_battery():
         if r.returncode != 0:
             return None
         a, c, e, f, p = (int(x) for x in r.stdout.split())
-        if a not in (0, 1):
+        if a not in (0, 1) or not 0 <= c <= 100:
             return None
         return a, c, e, f, p
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -375,11 +397,15 @@ def hold(verb, request_id=None):
 
 
 def is_excluded_pane(pane):
-    """Return True if neither cwd/foreground_cwd is a non-empty string or any matches excluded tokens."""
+    """Return True if cwd/foreground_cwd is malformed, neither is a non-empty string, or any matches excluded tokens."""
     has_valid_path = False
     for key in ("cwd", "foreground_cwd"):
         val = pane.get(key)
-        if not isinstance(val, str) or not val.strip():
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            return True
+        if not val.strip():
             continue
         has_valid_path = True
         low = val.lower()
@@ -492,7 +518,10 @@ def windows(args, policy_path=None):
             timeout=40,
         )
         return r.returncode
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        say(f"windows ssh error: {type(exc).__name__}")
+        return -1
+    except OSError as exc:
         say(f"windows ssh error: {type(exc).__name__}")
         return 1
 
@@ -529,7 +558,11 @@ def main(argv=None):
 
     try:
         limit = battery_limit()
-        state = load_state()
+        try:
+            state = load_state()
+        except ValueError as exc:
+            say(f"state load failed: {exc}; exiting without starting a new incident")
+            return 1
         if state is None:
             last = None
             low = 0
@@ -585,7 +618,7 @@ def main(argv=None):
                 hold_rc = -1
                 say(f"hold error: {type(exc).__name__}")
             state["hold_rc"] = hold_rc
-            state["hold_done"] = True
+            state["hold_done"] = hold_rc == 0
             save_state(state)
 
         if not state.get("killed"):
@@ -634,13 +667,17 @@ def main(argv=None):
             rc = windows(notice)
             say("shutdown asked, rc=%s" % rc)
             state["shutdown_rc"] = rc
-            if rc != 0:
+            if rc == 0:
+                save_state(state)
+            elif rc in (-1, 255):
+                save_state(state)
+                say("shutdown status ambiguous (rc=%s); entering cancel loop" % rc)
+            else:
                 state["shutdown_asked"] = False
                 save_state(state)
                 say("shutdown command failed; not entering cancel loop")
                 clear_state()
                 return 0
-            save_state(state)
 
         logged_cancel_unreadable = False
         for _ in range(CANCEL_POLLS):
