@@ -293,10 +293,20 @@ class ServerFixture:
             env=env,
         )
 
+        started_event = threading.Event()
+
         def _drain() -> None:
             assert self.proc is not None and self.proc.stderr is not None
             for raw in self.proc.stderr:
-                self.stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\n"))
+                line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                self.stderr_lines.append(line)
+                if not started_event.is_set() and line.strip():
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("code") == "started":
+                        started_event.set()
 
         self._stderr_thread = threading.Thread(target=_drain, daemon=True)
         self._stderr_thread.start()
@@ -305,16 +315,10 @@ class ServerFixture:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise AssertionError(f"server exited early rc={self.proc.returncode}: {self.stderr_lines}")
-            if self.sock_path.exists():
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                        probe.settimeout(0.2)
-                        probe.connect(str(self.sock_path))
-                    return
-                except OSError:
-                    pass
+            if started_event.is_set() and self.sock_path.exists():
+                return
             time.sleep(0.02)
-        raise AssertionError("server socket did not accept connections within 5s")
+        raise AssertionError(f"server did not emit started with socket within 5s: {self.stderr_lines}")
 
     def stop(self) -> None:
         if self.proc is None:
