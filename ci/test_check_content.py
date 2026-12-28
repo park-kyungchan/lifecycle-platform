@@ -216,7 +216,7 @@ class OwnerRules(Scratch, unittest.TestCase):
                             ("- Keep SSH host-key checking", "SSH host keys and the Tailscale boundary stay"),
                             ("- Verify the recovery copy", "the recovery copy is verified before a deletion"),
                             ("- A change that is hard to undo", "hard-to-undo changes get a reviewed design"),
-                            ("- Before you settle an intent", "counsel of both families before a decision"),
+                            ("- Before you settle an intent", "Opus 5.6 counsel before a decision"),
                             ("Write to the user in Korean", "write to the user in Korean")):
             with self.subTest(rule=rule):
                 root = self.fixture()
@@ -247,6 +247,7 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
             ("AGENTS.md", "in a fresh run that did not write the change", "in any run", "the reviewer is always Opus 5.6 in a fresh run"),
             ("AGENTS.md", "and a guarded change written by Opus also needs the owner's word for that pull request", "on any pull request", "the reviewer is always Opus 5.6 in a fresh run"),
+            ("AGENTS.md", " Gemini gives no counsel; `agy-print` is for checking facts, not counsel.", "", "Opus 5.6 counsel before a decision"),
         )
         for name, old, new, rule in cases:
             with self.subTest(name=name, old=old):
