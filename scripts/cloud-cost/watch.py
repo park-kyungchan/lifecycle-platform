@@ -173,7 +173,7 @@ def compute_live(cfg, state_dir, now, prev=None):
     use_monthly = "monthly" in credits and used_by_credit.get("monthly", 0.0) > 0
     active_keys = ("trial", "monthly") if use_monthly else ("trial",)
     size, left = 0.0, 0.0
-    exp_times, credits_state = [], {}
+    exp_times, live_exp_times, credits_state = [], [], {}
     for k in active_keys:
         c = credits[k]
         orig = float(c["original_krw"])
@@ -186,6 +186,7 @@ def compute_live(cfg, state_dir, now, prev=None):
             have = 0.0
         else:
             size += orig
+            live_exp_times.append((exp_ts, c["expires_at"]))
         left += have
     vm = cfg["vm"]
     vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
@@ -196,7 +197,7 @@ def compute_live(cfg, state_dir, now, prev=None):
     left_now = left - vm_krw - fixed_krw - vertex_krw
     used = (1.0 - left_now / size) if size > 0 else 1.0
     net = float(row.get("net") or 0)
-    earliest_exp, earliest_iso = min(exp_times, key=lambda x: x[0])
+    earliest_exp, earliest_iso = min(live_exp_times or exp_times, key=lambda x: x[0])
     last_good = {
         "at_ts": now,
         "through": through,
@@ -242,8 +243,9 @@ def _projected_credits(lg, now, earliest_exp):
             left_b = sum(max(0.0, float(e["left"])) for e in live)
             has_orig = all(isinstance(e.get("original"), (int, float)) and not isinstance(e.get("original"), bool) and math.isfinite(e["original"]) for e in live)
             size_b = sum(max(0.0, float(e["original"])) for e in live) if (live and has_orig) else (0.0 if not live else float(lg["size"]))
-            return left_b, size_b
-    return (0.0, 0.0) if earliest_exp < now + 86400 else (float(lg["left_billed"]), float(lg["size"]))
+            eff_exp = min(float(e["expires_ts"]) for e in live) if live else earliest_exp
+            return left_b, size_b, eff_exp
+    return (0.0, 0.0, earliest_exp) if earliest_exp < now + 86400 else (float(lg["left_billed"]), float(lg["size"]), earliest_exp)
 
 
 def compute_projected(cfg, state, state_dir, now, err):
@@ -258,7 +260,10 @@ def compute_projected(cfg, state, state_dir, now, err):
     through = float(lg["through"])
     earliest_exp = float(lg["earliest_expires_ts"])
     earliest_iso = lg.get("earliest_expires_iso") or dt.datetime.fromtimestamp(earliest_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    left_billed, size = _projected_credits(lg, now, earliest_exp)
+    left_billed, size, eff_exp = _projected_credits(lg, now, earliest_exp)
+    if eff_exp != earliest_exp:
+        earliest_exp = eff_exp
+        earliest_iso = dt.datetime.fromtimestamp(eff_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     elapsed = max(0.0, now - through)
     vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
     fixed_daily = max(cfg_fixed_daily(cfg), float(lg.get("fixed_daily_krw") or 0.0))
