@@ -293,10 +293,20 @@ class ServerFixture:
             env=env,
         )
 
+        started_event = threading.Event()
+
         def _drain() -> None:
             assert self.proc is not None and self.proc.stderr is not None
             for raw in self.proc.stderr:
-                self.stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\n"))
+                line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                self.stderr_lines.append(line)
+                if not started_event.is_set() and line.strip():
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("code") == "started":
+                        started_event.set()
 
         self._stderr_thread = threading.Thread(target=_drain, daemon=True)
         self._stderr_thread.start()
@@ -305,10 +315,10 @@ class ServerFixture:
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise AssertionError(f"server exited early rc={self.proc.returncode}: {self.stderr_lines}")
-            if self.sock_path.exists():
+            if started_event.is_set() and self.sock_path.exists():
                 return
             time.sleep(0.02)
-        raise AssertionError("server socket did not appear within 5s")
+        raise AssertionError(f"server did not emit started with socket within 5s: {self.stderr_lines}")
 
     def stop(self) -> None:
         if self.proc is None:
@@ -362,6 +372,83 @@ class ObservatoryPageServerTest(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(res2.returncode, 2)
+
+    def test_fixture_waits_for_listen_not_socket_file_existence(self) -> None:
+        fake_server = self.root / "slow_listen_server.py"
+        fake_server.write_text(
+            "import os, signal, socket, sys, time\n"
+            "sock_path = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)\n"
+            "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "srv.bind(sock_path)\n"
+            "time.sleep(0.25)\n"
+            "srv.listen(8)\n"
+            "srv.settimeout(0.1)\n"
+            "stop = False\n"
+            "def _stop(*_args):\n"
+            "    global stop\n"
+            "    stop = True\n"
+            "signal.signal(signal.SIGTERM, _stop)\n"
+            'print(\'{"at":"2026-12-28T00:00:00Z","code":"started"}\', file=sys.stderr, flush=True)\n'
+            "while not stop:\n"
+            "    try:\n"
+            "        conn, _ = srv.accept()\n"
+            "        conn.close()\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "srv.close()\n",
+            encoding="utf-8",
+        )
+        fx = ServerFixture(self.root / "slow-listen")
+        self.addCleanup(fx.stop)
+        with mock.patch.object(sys.modules[__name__], "SCRIPT", fake_server):
+            fx.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1.0)
+            client.connect(str(fx.sock_path))
+
+    def test_foreign_peer_start_does_not_pollute_logs(self) -> None:
+        fx = ServerFixture(self.root / "foreign-idle", peer_exe="/nonexistent/tailscaled")
+        self.addCleanup(fx.stop)
+        fx.start()
+        time.sleep(0.15)
+        fx.stop()
+        codes = [json.loads(ln)["code"] for ln in fx.stderr_lines if ln.strip()]
+        self.assertEqual(codes, ["started"])
+
+    def test_fixture_waits_for_started_and_signal_handler(self) -> None:
+        fake_server = self.root / "slow_started_server.py"
+        fake_server.write_text(
+            "import os, signal, socket, sys, time\n"
+            "sock_path = sys.argv[sys.argv.index('--socket') + 1]\n"
+            "os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)\n"
+            "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "srv.bind(sock_path)\n"
+            "srv.listen(8)\n"
+            "srv.settimeout(0.1)\n"
+            "time.sleep(0.25)\n"
+            "stop = False\n"
+            "def _stop(*_args):\n"
+            "    global stop\n"
+            "    stop = True\n"
+            "signal.signal(signal.SIGTERM, _stop)\n"
+            'print(\'{"at":"2026-12-28T00:00:00Z","code":"started"}\', file=sys.stderr, flush=True)\n'
+            "while not stop:\n"
+            "    try:\n"
+            "        conn, _ = srv.accept()\n"
+            "        conn.close()\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "srv.close()\n",
+            encoding="utf-8",
+        )
+        fx = ServerFixture(self.root / "slow-started")
+        self.addCleanup(fx.stop)
+        with mock.patch.object(sys.modules[__name__], "SCRIPT", fake_server):
+            fx.start()
+        fx.stop()
+        codes = [json.loads(ln)["code"] for ln in fx.stderr_lines if ln.strip()]
+        self.assertIn("started", codes)
 
     # spec: specs/ap/observatory-page.md#R2
     # spec: specs/ap/observatory-page.md#R15
