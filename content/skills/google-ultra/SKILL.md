@@ -19,7 +19,7 @@ Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":
 
 ## 2. Six GCP credit axes
 
-1. Multimodal PDF/OCR & media ingestion (`ap-yt-transcribe` for YouTube audio + visual frames).
+1. Multimodal PDF/OCR & media ingestion (`ap-batch-vertex transcribe` for YouTube audio + visual frames; do **not** run bulk calls with the unmanaged legacy `/usr/local/bin/ap-yt-transcribe`).
 2. Batch evaluations.
 3. GCS & Drive cold archival (`gcloud storage`, managed remote MCP if configured, or `rclone` with dedicated user-owned GCP OAuth `client_id`).
 4. 24/7 PC-off VPS offload (overnight batch pipelines, indexing, verification).
