@@ -780,12 +780,13 @@ class PcPlacesTests(unittest.TestCase):
         env["PC_PLACES_DROP"] = str(nonexec_drop)
         env["PC_PLACES_WORTH"] = "0"
         r1 = subprocess.run(
-            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            [sys.executable, "-I", "-B", str(START), "--wait", "1", "any", "true"],
             text=True,
             capture_output=True,
             env=env,
         )
         self.assertEqual(r1.returncode, 75, r1.stderr)
+        self.assertIn("1000 MB free", r1.stderr)
         self.assertFalse(last_drop.exists())
 
         # Directory DROP must not create last-drop.
@@ -793,12 +794,13 @@ class PcPlacesTests(unittest.TestCase):
         dir_drop.mkdir()
         env["PC_PLACES_DROP"] = str(dir_drop)
         r2 = subprocess.run(
-            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            [sys.executable, "-I", "-B", str(START), "--wait", "1", "any", "true"],
             text=True,
             capture_output=True,
             env=env,
         )
         self.assertEqual(r2.returncode, 75, r2.stderr)
+        self.assertIn("1000 MB free", r2.stderr)
         self.assertFalse(last_drop.exists())
 
         # Failed Popen (e.g., timeout not found on PATH) must not create last-drop.
@@ -816,7 +818,7 @@ class PcPlacesTests(unittest.TestCase):
         env_no_timeout = env.copy()
         env_no_timeout["PATH"] = str(empty_bin)
         r3 = subprocess.run(
-            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            [sys.executable, "-I", "-B", str(START), "--wait", "1", "any", "true"],
             text=True,
             capture_output=True,
             env=env_no_timeout,
@@ -827,12 +829,13 @@ class PcPlacesTests(unittest.TestCase):
 
         # Successful Popen creates last-drop and passes PC_PLACES_DROP_LOCK_FD.
         r4 = subprocess.run(
-            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            [sys.executable, "-I", "-B", str(START), "--wait", "1", "any", "true"],
             text=True,
             capture_output=True,
             env=env,
         )
         self.assertEqual(r4.returncode, 75, r4.stderr)
+        self.assertIn("1000 MB free", r4.stderr)
         deadline = time.time() + 3.0
         while not captured_fd.exists() and time.time() < deadline:
             time.sleep(0.05)
