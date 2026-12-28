@@ -1762,6 +1762,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
     };
     let stage_tokens = crate::policy::stage_tokens(&value)?;
     let front_end = crate::policy::front_end(&value)?;
+    let _lead_planners = crate::policy::lead_planners(&value)?;
     Ok(Some(Policy {
         path,
         sha256,

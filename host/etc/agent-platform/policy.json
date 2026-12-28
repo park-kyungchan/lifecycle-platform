@@ -496,5 +496,12 @@
       "**/res/values*/**",
       "**/res/mipmap*/**"
     ]
+  },
+  "lead_planners": {
+    "agy": {
+      "models": [
+        "gemini-4-neon-high"
+      ]
+    }
   }
 }

@@ -3686,3 +3686,110 @@ fn a_star_stays_in_its_segment() {
     assert!(!m("**/*.css", ""));
     assert!(!m("**/*.css", "/a.css"));
 }
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R26
+#[test]
+fn lead_planners_is_read_by_its_form_and_guarded() {
+    use ap::policy::{Citations, changes, guard};
+    let plain = check(&Fake::json(&host()), None).unwrap();
+    let mut p = host();
+    p["models"]["never"] = json!(["*-contributor", "*-xhigh"]);
+    p["lead_planners"] = json!({"agy": {"models": ["gemini-4-neon-high"]}});
+    let with = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(with["readers"], plain["readers"]);
+    assert_eq!(with["status"], "ok");
+    assert_eq!(
+        ap::policy::lead_planners(&p).unwrap(),
+        Some(vec!["gemini-4-neon-high".to_owned()])
+    );
+    // Absent member passes as None.
+    assert!(ap::policy::lead_planners(&host()).unwrap().is_none());
+
+    // Tracked policy.json holds exactly gemini-4-neon-high under lead_planners.agy.models.
+    let tracked: Value =
+        serde_json::from_slice(include_bytes!("../../../host/etc/agent-platform/policy.json"))
+            .unwrap();
+    assert_eq!(
+        ap::policy::lead_planners(&tracked).unwrap(),
+        Some(vec!["gemini-4-neon-high".to_owned()])
+    );
+    assert!(
+        !tracked["models"]["allowed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.contains("neon")))
+    );
+
+    // Malformed, unknown key, empty, duplicate, wildcard, and models.never entries are refused.
+    let refuses = |v: Value| {
+        let mut bad_p = host();
+        bad_p["models"]["never"] = json!(["*-contributor", "*-xhigh"]);
+        bad_p["lead_planners"] = v;
+        let Refusal { reader, failure } = check(&Fake::json(&bad_p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code, failure.field.as_str()),
+            (Some("models"), "policy_invalid", "policy")
+        );
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("lead_planners"),
+            "{}",
+            failure.detail
+        );
+    };
+    for bad in [
+        json!(null),
+        json!([]),
+        json!("gemini-4-neon-high"),
+        json!({}),
+        json!({"claude": {"models": ["opus"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-high"]}, "extra": {}}),
+        json!({"agy": null}),
+        json!({"agy": []}),
+        json!({"agy": {}}),
+        json!({"agy": {"models": ["gemini-4-neon-high"], "extra": 1}}),
+        json!({"agy": {"models": []}}),
+        json!({"agy": {"models": [123]}}),
+        json!({"agy": {"models": [""]}}),
+        json!({"agy": {"models": ["gemini-4-neon-*"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-high", "gemini-4-neon-high"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-xhigh"]}}),
+        json!({"agy": {"models": ["gemini-4-contributor"]}}),
+        json!({"agy": {"models": (0..9).map(|i| format!("model-{i}")).collect::<Vec<_>>()}}),
+    ] {
+        refuses(bad);
+    }
+
+    // Owner-list guard (R26): unkeyed lead_planners.agy.models change is refused; keyed passes.
+    let base = host();
+    let mut head = host();
+    head["lead_planners"] = json!({"agy": {"models": ["gemini-4-neon-high"]}});
+    let c = changes(&base, &head);
+    assert_eq!(
+        (c.owner, c.qualification),
+        (vec!["lead_planners.agy.models".to_owned()], vec![])
+    );
+    let mut s = Store {
+        objects: vec![],
+        gets: vec![],
+    };
+    let e = guard(&mut s, None, &base, &head, &Citations::default(), false).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail["changed"]),
+        (
+            "model_list_requires_owner_request",
+            "request",
+            &json!(["lead_planners.agy.models"])
+        )
+    );
+    let cited = Citations {
+        requests: vec![OWNER.into()],
+        eval_runs: vec![],
+    };
+    let ok = guard(&mut s, None, &base, &head, &cited, false).unwrap();
+    assert_eq!(
+        (&ok["changed"], &ok["requests"]),
+        (&json!(["lead_planners.agy.models"]), &json!([OWNER]))
+    );
+}

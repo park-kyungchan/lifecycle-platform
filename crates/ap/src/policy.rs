@@ -1246,6 +1246,57 @@ pub fn front_end(policy: &Value) -> Result<Option<FrontEnd>, Failure> {
     }))
 }
 
+/// The optional top-level member `lead_planners` (`specs/ap/policy.md` Interface, R12, R26):
+/// exact model IDs admitted at launch as AGY Lead planners. Absent: `Ok(None)`. Any other form
+/// (non-object, unknown key, missing `agy` or `models`, empty list, >8 entries, wildcard/invalid
+/// name, duplicate, or match in `models.never`) is `policy_invalid`, detail beginning with
+/// `lead_planners`.
+pub fn lead_planners(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
+    let Some(obj) = member_object(policy, "lead_planners", &["agy"])? else {
+        return Ok(None);
+    };
+    let Some(agy_val) = obj.get("agy") else {
+        return Err(invalid("lead_planners.agy is missing".into()));
+    };
+    let agy = agy_val
+        .as_object()
+        .ok_or_else(|| invalid("lead_planners.agy is not an object".into()))?;
+    if let Some(k) = agy.keys().find(|k| k.as_str() != "models") {
+        return Err(invalid(format!(
+            "lead_planners.agy.{k} is not a member of lead_planners.agy"
+        )));
+    }
+    let models = agy
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=8).contains(&a.len()))
+        .ok_or_else(|| {
+            invalid("lead_planners.agy.models is not an array of 1 to 8 model names".into())
+        })?;
+    let never = policy["models"]["never"].as_array();
+    let mut out = Vec::with_capacity(models.len());
+    for (i, v) in models.iter().enumerate() {
+        let Some(name) = v.as_str().filter(|n| run::model_name(n, false)) else {
+            return Err(invalid(format!(
+                "lead_planners.agy.models.{i} is not a valid exact model name"
+            )));
+        };
+        if out.iter().any(|existing: &String| existing == name) {
+            return Err(invalid(format!(
+                "lead_planners.agy.models.{i} names a model given twice"
+            )));
+        }
+        let mut pats = never.into_iter().flatten().filter_map(Value::as_str);
+        if pats.any(|pat| run::glob(pat, name)) {
+            return Err(invalid(format!(
+                "lead_planners.agy.models.{i} matches models.never"
+            )));
+        }
+        out.push(name.to_owned());
+    }
+    Ok(Some(out))
+}
+
 /// The optional top-level member `roles` (R25): each lead role's entry, in the order of the keys.
 pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
     let Some(all) = member_object(policy, "roles", &ROLE_NAMES)? else {
@@ -1511,7 +1562,7 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 8] = [
+const OWNER_LISTS: [&str; 9] = [
     "models.allowed",
     "models.never",
     "routing.map",
@@ -1520,6 +1571,7 @@ const OWNER_LISTS: [&str; 8] = [
     "reviews.rank",
     "reviews.same_family_pairs",
     "front_end",
+    "lead_planners.agy.models",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;
