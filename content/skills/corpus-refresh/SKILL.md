@@ -31,7 +31,7 @@ python3 -I -B tools/refresh_all.py --cache "$CACHE" --source palantir-docs --sou
 - Sources: `palantir-docs`, `palantir-blog`, `palantir-talks` (report only), `anthropic`, `youtube` (reads `--dl` dirs).
 - **Delta-first default**: `anthropic` checks `lastmod > copied`, `palantir-docs` checks new/uncopied; summary prints `; not compared: N` when copies were skipped. Pass `--recheck` only for a periodic full crawl (1 req/s).
 - To inspect changed copies before applying, run **without** `--dry-run` or `--apply` (fetches and converts into `$CACHE/<source>/plan.jsonl`; add `--limit N` to sample). Passing `--dry-run` skips conversion.
-- Failed requests (non-zero curl, 429, 5xx) are not cached and abort before apply on complete sources; rerun after transient errors.
+- Failed requests: listing errors (sitemap, feed, nav) abort in two-phase `discover` before any fetch or apply; per-page transient failures (non-zero curl, `None`, 429, 5xx, truncated Wayback HTML, no-post snapshot, conversion exception) are never kept cached, stay `state: "failed", retryable: True` in `plan.jsonl`, and exit `1` so the next online run invalidates and retries them.
 - Drop a dry-run-only worktree with `git -C /root/workspace/external/reference-docs worktree remove "$WT"`.
 
 ## 2. Apply pages and posts
@@ -44,7 +44,7 @@ python3 -I -B tools/rebase.py
 - Update any registries the change touches (`<root>/index/conflicts.jsonl`, `aliases.jsonl`, decisions/routes).
 
 ### Single page or Scrapling fetch
-- Named URL(s) only (`--source` is required; restricts discover, fetch, convert, apply, and registry updates to those URLs):
+- Named URL(s) only (`--source` is required and must be exactly one of `palantir-docs`, `palantir-blog`, `anthropic`; cannot be combined with `--step` or `--no-recheck`; writes `complete: false` in `listing.json` so a follow-up `--step diff` never marks other pages `removed`):
   ```bash
   python3 -I -B tools/refresh_all.py --cache "$CACHE" --source <source> --url <url>
   ```
@@ -53,17 +53,16 @@ python3 -I -B tools/rebase.py
   ```bash
   "${SCRAPLING_PYTHON:-<scrapling-python>}" -I -B /root/.agents/skills/corpus-refresh/scripts/scrapling_seed.py "$CACHE" <url> [<url> ...]
   python3 -I -B tools/refresh_all.py --cache "$CACHE" --source anthropic --url <url>
-  python3 -I -B tools/compare_words.py <publisher-markdown> "$CACHE"/anthropic/out/<copy-path>
   ```
-  For `claude.dev` posts, compare against `<url without trailing slash>.md` (`tools/compare_words.py` strips YAML front matter). If a sitemap URL is missing from discovery, check `SCOPE` in `tools/refresh/anthropic.py`.
+  Compare the fetched publisher Markdown against `$CACHE/anthropic/out/<copy-path>` directly (for `claude.dev` posts, fetch `<url without trailing slash>.md` and strip YAML front matter; `tools/compare_words.py` is not shipped in `lifecycle-corpus`). If a sitemap URL is missing from discovery, check `SCOPE` in `tools/refresh/anthropic.py`.
 
 ## 3. Talks (Palantir) — manual
 - `python3 -I -B tools/refresh_all.py --cache "$CACHE" --source palantir-talks --dry-run` lists new individual session videos by playlist (no livestreams).
 - **By length** (same rule as Section 4): videos `<= 60 min` take the multimodal path under the spending rule below; videos `> 60 min` take free captions on the local PC (`yt-dlp`, `--sub-langs en-orig`). Local ASR is retired (Helium gate passed `2026-12-27`).
-- Format refined talk files following `references/talk-style.txt` and validate with `python3 -I -B tools/talk_validate.py <refined.md> <raw.txt>` (`>= 90%` word retention, `## Corrections log`). If neither multimodal nor captions work, record the video as left; never guess.
+- Format refined talk files following `references/talk-style.txt` and check front matter keys, required headings, monotonic timestamps, `>= 90%` word retention, and `## Corrections log` (`tools/talk_validate.py` is not shipped in `lifecycle-corpus`). If neither multimodal nor captions work, record the video as left; never guess.
 
 ## 4. YouTube channels
-Scope and allowlist live in `youtube/channels.yaml` (no livestreams).
+Scope and allowlist live in `youtube/channels.yaml` (no livestreams): `cloudxberry` (`@TheCloudXBerry`, from `2026-06-05`), `aidotengineer` (`@aiDotEngineer`, from `2026-06-05`), and `palantirdev` (`@palantirdevelopers`, from `2024-01-01`).
 - **Rule by video length** (approved `2026-12-27`):
   - **`<= 60 min`**: multimodal (audio + slides) under the single programmatic spending rule: (1) model admitted in `/etc/agent-platform/policy.json`, (2) reserved and settled in `/var/lib/agent-platform/api/vertex-ledger.jsonl`, (3) 90% credit gate open, and (4) `>= 30,000 KRW` remaining before 90% after reservation. Until the unified ledger-metered `ap-yt-transcribe` PR is installed, do **not** run bulk calls with the unmanaged `/usr/local/bin/ap-yt-transcribe`.
   - **`> 60 min`**: free captions only (no paid multimodal run unless the owner names the video).
@@ -76,7 +75,7 @@ Scope and allowlist live in `youtube/channels.yaml` (no livestreams).
      ```bash
      python3 -I -B tools/youtube_build.py <dl-dir> [<dl-dir> ...] [--de16 <file>]
      ```
-     (or `python3 -I -B tools/refresh_all.py --cache "$CACHE" --source youtube --dl <dl-dir> [--de16 <file>] --dry-run`, then `--apply`). Existing multimodal transcripts, captionless rows, and kept README lines are preserved when absent from `--dl`.
+     (or `python3 -I -B tools/refresh_all.py --cache "$CACHE" --source youtube --dl <dl-dir> [--de16 <file>] --dry-run`, then `--apply`). `--de16` is optional (falls back to kept lines of `youtube/README.md`); existing in-scope multimodal transcripts, captionless rows, and kept README lines are preserved when absent from `--dl`, while invalid, duplicate, or unparseable transcripts fail loudly instead of being overwritten or deleted.
 
 ## 5. Finish, review, merge
 - After manual edits only: `python3 -I -B ci/check_palantir.py --render && python3 -I -B ci/check_anthropic.py --render`.
