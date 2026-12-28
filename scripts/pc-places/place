@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """place <request.json> [--pc-only|--here-only]: ap run of one order in the first free place; ends with its exit code, 75 after 100 minutes.
 
-The PC first, then this server's small places (optional cloud-author when present). One request file serves both:
-for the PC it gets "host":"pc" and loses limits.write, because the patch comes back into its clean worktree. An
-order whose cwd is not a clean Git worktree, or that writes elsewhere, goes to this server only, named "host":"vps"
-(ap run refuses an author that names no host).
+The PC first, then this server's optional cloud-author fallback if installed (currently deprecated/omitted).
+One request file serves both: for the PC it gets "host":"pc" and loses limits.write, because the patch comes back
+into its clean worktree. An order whose cwd is not a clean Git worktree, that writes elsewhere, or that passes
+--here-only targets this server only as "host":"vps" when cloud-author is present; while cloud-author is absent,
+those orders exit 2 immediately with a deprecation notice (no VPS fallback).
 """
 import json
 import os
@@ -27,7 +28,10 @@ def pc_form(req):
     top = git("rev-parse", "--show-toplevel")
     if top.returncode or os.path.realpath(top.stdout.strip()) != cwd:
         return "its directory is no Git worktree"
-    if git("status", "--porcelain", "--ignore-submodules=all").stdout.strip():
+    status = git("status", "--porcelain", "--ignore-submodules=all")
+    if status.returncode != 0:
+        return "its worktree status could not be verified"
+    if status.stdout.strip():
         return "its worktree has changes"
     return {**req, "host": "pc", "limits": {k: v for k, v in limits.items() if k != "write"}}
 

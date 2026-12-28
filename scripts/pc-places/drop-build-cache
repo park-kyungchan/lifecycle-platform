@@ -7,7 +7,7 @@ STATE="${PC_PLACES_STATE_DIR:-${PC_PLACES_DIR:-/var/lib/agent-platform/pc-places
 mkdir -p "$STATE"
 FREE_FILE="$STATE/windows-free.txt"
 DROPS_LOG="$STATE/drops.log"
-WIN_FREE_CMD="${PC_WIN_FREE_CMD:-/root/workspace/work/ws-security-hardening/research/win-free-once.sh}"
+WIN_FREE_CMD="${PC_WIN_FREE_CMD:-${PC_PLACES_READ:-/root/workspace/work/ws-security-hardening/research/win-free-once.sh}}"
 SLEEP_SECS="${PC_DROP_SLEEP:-12}"
 
 if [ -f "$FREE_FILE" ]; then
