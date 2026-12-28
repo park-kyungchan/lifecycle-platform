@@ -1736,7 +1736,10 @@ fn r5_sdk_cli_entrypoint_under_work_is_adhoc_no_record() {
     assert_eq!(line_warm["files"]["cached"], 7);
     assert_eq!(f_warm.runs().len(), 6);
     assert_eq!(f_warm.run_of("session", "s-cli")["role"], "lead");
-    assert_eq!(f_warm.run_of("session", "s-sdk")["role"], "adhoc, no record");
+    assert_eq!(
+        f_warm.run_of("session", "s-sdk")["role"],
+        "adhoc, no record"
+    );
     assert_eq!(f_warm.run_of("session", "s-none")["role"], "lead");
     assert_eq!(
         f_warm.run_of("session", "s-wt-sdk")["role"],
