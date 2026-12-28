@@ -364,7 +364,8 @@ class PcPlacesTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
         mod = load_script("pc_places_place_status", PLACE)
 
-        def fake_run(cmd, capture_output=True, text=True):
+        def fake_run(cmd, capture_output=True, text=True, errors=None):
+            self.assertEqual(errors, "replace")
             if "rev-parse" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"{wt}\n", stderr="")
             if "status" in cmd:
@@ -642,6 +643,296 @@ class PcPlacesTests(unittest.TestCase):
                 with mod.gate_lock():
                     self.assertEqual(mod.better_waits("first-r3-1.lock", 3, 10, False, False), 2)
             bad_read.unlink()
+
+    def test_drop_build_cache_ssh_failure_exits_and_logs_without_sleeping(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / "windows-free.txt").write_text("2026-12-28T00:00:00Z 1400\n", encoding="utf-8")
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text("#!/bin/bash\necho 'ssh: connect failed' >&2\nexit 255\n", encoding="utf-8")
+        ssh_stub.chmod(0o755)
+        marker = self.tmp / "win-free-ran"
+        win_cmd = self.tmp / "win-free.sh"
+        win_cmd.write_text(f"#!/bin/bash\ntouch '{marker}'\n", encoding="utf-8")
+        win_cmd.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_DROP_SLEEP"] = "30"
+        env["PC_WIN_FREE_CMD"] = str(win_cmd)
+
+        t0 = time.monotonic()
+        r = subprocess.run(["bash", str(DROP)], capture_output=True, text=True, env=env, timeout=10)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 255, r.stderr)
+        self.assertLess(elapsed, 5.0)
+        self.assertFalse(marker.exists())
+        self.assertIn("ssh failed (exit 255)", r.stderr)
+        log = (state / "drops.log").read_text(encoding="utf-8")
+        self.assertIn("ERROR ssh exit 255", log)
+        self.assertIn("Windows 1400 -> unknown MB", log)
+
+    def test_drop_build_cache_mkdir_fails_closed_and_handles_leading_dash(self):
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        ssh_marker = self.tmp / "ssh-ran"
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            f"#!/bin/bash\ntouch '{ssh_marker}'\necho 'cache 500 -> 300 MB 2 files 0.1 s'\n",
+            encoding="utf-8",
+        )
+        ssh_stub.chmod(0o755)
+
+        # Unusable state path (parent is a regular file, fails even as root).
+        blocker = self.tmp / "blocker"
+        blocker.write_text("not a dir", encoding="utf-8")
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(blocker / "state")
+        env["PC_DROP_SLEEP"] = "0"
+        env["PC_WIN_FREE_CMD"] = str(self.tmp / "absent.sh")
+        r_bad = subprocess.run(["bash", str(DROP)], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertFalse(ssh_marker.exists())
+
+        # Leading-dash PC_PLACES_STATE_DIR works cleanly with mkdir -p --.
+        env["PC_PLACES_STATE_DIR"] = "-state"
+        r_dash = subprocess.run(["bash", str(DROP)], cwd=str(self.tmp), capture_output=True, text=True, env=env)
+        self.assertEqual(r_dash.returncode, 0, r_dash.stderr)
+        self.assertTrue(ssh_marker.exists())
+        self.assertTrue((self.tmp / "-state" / "drops.log").exists())
+
+    def test_drop_build_cache_flock_blocks_concurrent_and_reuses_inherited_fd(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        ssh_marker = self.tmp / "ssh-ran"
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            f"#!/bin/bash\ntouch '{ssh_marker}'\necho 'cache 500 -> 300 MB 2 files 0.1 s'\n",
+            encoding="utf-8",
+        )
+        ssh_stub.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_DROP_SLEEP"] = "0"
+        env["PC_WIN_FREE_CMD"] = str(self.tmp / "absent.sh")
+
+        # Direct invocation while drop.lock is held exits 75 without invoking SSH.
+        lock_path = state / "drop.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_busy = subprocess.run(["bash", str(DROP)], capture_output=True, text=True, env=env)
+            self.assertEqual(r_busy.returncode, 75, r_busy.stderr)
+            self.assertIn("drop.lock held", r_busy.stderr)
+            self.assertFalse(ssh_marker.exists())
+
+            # Inherited lock fd matching drop.lock (as passed by start's relieve()) succeeds.
+            env_fd = env.copy()
+            env_fd["PC_PLACES_DROP_LOCK_FD"] = str(fd)
+            r_ok = subprocess.run(
+                ["bash", str(DROP)],
+                capture_output=True,
+                text=True,
+                env=env_fd,
+                pass_fds=(fd,),
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertTrue(ssh_marker.exists())
+        finally:
+            os.close(fd)
+
+        # Symlink drop.lock is refused.
+        lock_path.unlink()
+        target = self.tmp / "real-lock"
+        target.write_text("", encoding="utf-8")
+        lock_path.symlink_to(target)
+        r_sym = subprocess.run(["bash", str(DROP)], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertIn("refusing symlink", r_sym.stderr)
+
+    def test_start_relieve_checks_executable_and_touches_last_drop_after_popen(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        low_reader = self.tmp / "low-read.sh"
+        low_reader.write_text(
+            '#!/bin/bash\n'
+            'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) 1000" >> "$PC_PLACES_STATE_DIR/windows-free.txt"\n',
+            encoding="utf-8",
+        )
+        low_reader.chmod(0o755)
+        last_drop = state / "last-drop"
+
+        # Non-executable DROP must not create last-drop.
+        nonexec_drop = self.tmp / "drop-nonexec.sh"
+        nonexec_drop.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        nonexec_drop.chmod(0o644)
+        env = os.environ.copy()
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_PLACES_READ"] = str(low_reader)
+        env["PC_PLACES_DROP"] = str(nonexec_drop)
+        env["PC_PLACES_WORTH"] = "0"
+        r1 = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(r1.returncode, 75, r1.stderr)
+        self.assertFalse(last_drop.exists())
+
+        # Directory DROP must not create last-drop.
+        dir_drop = self.tmp / "drop-dir"
+        dir_drop.mkdir()
+        env["PC_PLACES_DROP"] = str(dir_drop)
+        r2 = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(r2.returncode, 75, r2.stderr)
+        self.assertFalse(last_drop.exists())
+
+        # Failed Popen (e.g., timeout not found on PATH) must not create last-drop.
+        exec_drop = self.tmp / "drop-exec.sh"
+        captured_fd = self.tmp / "captured-fd.txt"
+        exec_drop.write_text(
+            '#!/bin/bash\nprintf "%s" "${PC_PLACES_DROP_LOCK_FD:-}" > "$PC_TEST_FD"\n',
+            encoding="utf-8",
+        )
+        exec_drop.chmod(0o755)
+        env["PC_PLACES_DROP"] = str(exec_drop)
+        env["PC_TEST_FD"] = str(captured_fd)
+        empty_bin = self.tmp / "empty-bin"
+        empty_bin.mkdir()
+        env_no_timeout = env.copy()
+        env_no_timeout["PATH"] = str(empty_bin)
+        r3 = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            text=True,
+            capture_output=True,
+            env=env_no_timeout,
+        )
+        self.assertEqual(r3.returncode, 75, r3.stderr)
+        self.assertIn("1000 MB free", r3.stderr)
+        self.assertFalse(last_drop.exists())
+
+        # Successful Popen creates last-drop and passes PC_PLACES_DROP_LOCK_FD.
+        r4 = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "0", "any", "true"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(r4.returncode, 75, r4.stderr)
+        deadline = time.time() + 3.0
+        while not captured_fd.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(last_drop.exists())
+        self.assertTrue(captured_fd.exists())
+        self.assertTrue(captured_fd.read_text(encoding="utf-8").isdigit())
+
+    def test_place_rejects_extra_args_and_unknown_flags(self):
+        wt = self.tmp / "repo"
+        wt.mkdir()
+        subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
+        req = self.tmp / "req.json"
+        req.write_text(json.dumps({"cwd": str(wt), "out": str(self.tmp / "out")}), encoding="utf-8")
+
+        for extra in ([], [str(req), "--pc-only", "--here-only"], [str(req), "--pc-only", "--typo"], [str(req), "--typo"]):
+            r = subprocess.run(
+                [sys.executable, "-I", "-B", str(PLACE), *extra],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 2, f"args={extra}: stdout={r.stdout!r} stderr={r.stderr!r}")
+            self.assertIn("place <request.json>", r.stderr)
+
+    def test_place_git_non_utf8_fails_closed_without_unicode_error(self):
+        wt = self.tmp / "repo-utf8"
+        wt.mkdir()
+        subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(wt), "config", "core.quotePath", "false"], check=True)
+        bad_path = os.path.join(os.fsencode(wt), b"bad-\xff-name")
+        with open(bad_path, "wb") as fh:
+            fh.write(b"dirty")
+        req = self.tmp / "req.json"
+        req.write_text(json.dumps({"cwd": str(wt), "out": str(self.tmp / "out")}), encoding="utf-8")
+
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", str(PLACE), str(req), "--pc-only"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("UnicodeDecodeError", r.stderr)
+        self.assertIn("its worktree has changes", r.stderr)
+
+    def test_better_waits_rejects_fifo_symlink_and_caps_read(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        mod = load_script("pc_places_start_safe_markers", START)
+        with mock.patch.object(mod, "STATE", str(state)):
+            # FIFO marker must not hang and must fail closed.
+            fifo = state / "first-r1-111.lock"
+            os.mkfifo(fifo)
+            done = threading.Event()
+            result = []
+
+            def run_check():
+                with mod.gate_lock():
+                    result.append(mod.better_waits("first-r3-1.lock", 3, 10, False, False))
+                done.set()
+
+            t = threading.Thread(target=run_check)
+            t.start()
+            self.assertTrue(done.wait(timeout=2.0), "better_waits hung on FIFO marker")
+            t.join(timeout=1.0)
+            self.assertEqual(result, [1])
+            fifo.unlink()
+
+            # Symlink marker must not follow target and must fail closed.
+            target = self.tmp / "large-target"
+            target.write_bytes(b"author" + b"x" * 1024)
+            sym = state / "first-r2-222.lock"
+            sym.symlink_to(target)
+            with mod.gate_lock():
+                self.assertEqual(mod.better_waits("first-r3-1.lock", 3, 10, False, False), 2)
+            self.assertTrue(target.exists())
+            sym.unlink()
+
+            # Regular marker >64 bytes reads at most 64 bytes with O_NOFOLLOW | O_NONBLOCK.
+            big = state / "first-r2-333.lock"
+            big.write_bytes(b"a" * 512)
+            seen_flags = []
+            seen_sizes = []
+            real_open = os.open
+            real_read = os.read
+
+            def spy_open(path, flags, *args):
+                if str(path) == str(big):
+                    seen_flags.append(flags)
+                return real_open(path, flags, *args)
+
+            def spy_read(fd, n):
+                seen_sizes.append(n)
+                return real_read(fd, n)
+
+            with mock.patch.object(mod.os, "open", side_effect=spy_open), mock.patch.object(mod.os, "read", side_effect=spy_read):
+                with mod.gate_lock():
+                    self.assertIsNone(mod.better_waits("first-r3-1.lock", 3, 10, False, False))
+            self.assertEqual(len(seen_flags), 1)
+            self.assertTrue(seen_flags[0] & os.O_NOFOLLOW)
+            self.assertTrue(seen_flags[0] & os.O_NONBLOCK)
+            self.assertEqual(seen_sizes, [64])
 
 
 if __name__ == "__main__":
