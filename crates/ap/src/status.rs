@@ -1101,6 +1101,85 @@ const SECTIONS: [(&str, &str, usize); 4] = [
 /// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
 /// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
 /// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
+type FrontDoorQueries = (
+    Result<Vec<Value>, Failure>,
+    Result<Vec<String>, Failure>,
+    Result<Option<String>, Failure>,
+    (Option<String>, Option<String>),
+);
+fn front_door_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    dir: &str,
+) -> Result<Vec<Value>, Failure> {
+    let asked = json!({ "directory": dir });
+    let door = store::function_with_default_role(s, store, "sql_front_door", &asked, "watch");
+    let mut rows = match door {
+        Err(f) if store::code(&f) == "unknown_function" => searched_rows(s, store, dir)?,
+        answer => {
+            let mut rows = answer?
+                .as_array()
+                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
+                .clone();
+            add_unit_rows(s, store, &mut rows)?;
+            add_hold_rows(s, store, &mut rows)?;
+            rows
+        }
+    };
+    drop_landed_prs(s, store, &mut rows)?;
+    Ok(rows)
+}
+fn run_front_door_queries<S: System, F: Fn() -> S + Sync>(
+    s: &mut impl System,
+    parallel: bool,
+    make_sys: F,
+    store: Option<&str>,
+    dir: &str,
+    now: u64,
+) -> FrontDoorQueries {
+    if parallel {
+        std::thread::scope(|scope| {
+            let h_rules = scope.spawn(|| {
+                let mut sys = make_sys();
+                rules_lines(&mut sys, store)
+            });
+            let h_parked = scope.spawn(|| {
+                let mut sys = make_sys();
+                parked_line(&mut sys, store)
+            });
+            let h_builders = scope.spawn(|| {
+                let mut sys = make_sys();
+                builders_line(&mut sys, store, now)
+            });
+            let rows_res = front_door_rows(s, store, dir);
+            let brief_res = h_rules
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "rules")));
+            let parked_res = h_parked
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "parked")));
+            let builders_res = h_builders
+                .join()
+                .unwrap_or_else(|_| (None, Some("process_failed".to_owned())));
+            (rows_res, brief_res, parked_res, builders_res)
+        })
+    } else {
+        let rows_res = front_door_rows(s, store, dir);
+        if rows_res.is_err() {
+            return (rows_res, Ok(vec![]), Ok(None), (None, None));
+        }
+        let brief_res = rules_lines(s, store);
+        if brief_res.is_err() {
+            return (rows_res, brief_res, Ok(None), (None, None));
+        }
+        let parked_res = parked_line(s, store);
+        if parked_res.is_err() {
+            return (rows_res, brief_res, parked_res, (None, None));
+        }
+        let builders_res = builders_line(s, store, now);
+        (rows_res, brief_res, parked_res, builders_res)
+    }
+}
 fn front_door(
     s: &mut impl System,
     store: Option<&str>,
@@ -1114,23 +1193,19 @@ fn front_door(
             cwd.to_str().ok_or_else(io)?.to_owned()
         }
     };
-    let asked = json!({ "directory": dir });
-    let door = store::function_with_default_role(s, store, "sql_front_door", &asked, "watch");
-    let mut rows = match door {
-        Err(f) if store::code(&f) == "unknown_function" => searched_rows(s, store, &dir)?,
-        answer => {
-            let mut rows = answer?
-                .as_array()
-                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
-                .clone();
-            add_unit_rows(s, store, &mut rows)?;
-            add_hold_rows(s, store, &mut rows)?;
-            rows
-        }
-    };
-    drop_landed_prs(s, store, &mut rows)?;
-    let mut brief = rules_lines(s, store)?;
-    let parked = parked_line(s, store)?;
+    let own = s
+        .work_root()
+        .to_str()
+        .is_some_and(|w| dir.starts_with(&format!("{w}/")));
+    let now = s
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (rows_res, brief_res, parked_res, (builders, builders_left)) =
+        run_front_door_queries(s, s.parallel_quota_probes(), || Host, store, &dir, now);
+    let mut rows = rows_res?;
+    let mut brief = brief_res?;
+    let parked = parked_res?;
     let record = delivery(s);
     let installed = match record {
         None => "installed: no record of a delivery can be read here".to_owned(),
@@ -1141,15 +1216,6 @@ fn front_door(
             cut(&one(text(&d["tip"])), 8).0
         ),
     };
-    let own = s
-        .work_root()
-        .to_str()
-        .is_some_and(|w| dir.starts_with(&format!("{w}/")));
-    let now = s
-        .wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (builders, builders_left) = builders_line(s, store, now);
     if let Some(code) = builders_left {
         rows.push(more_row("builders", &code));
     }
@@ -3215,4 +3281,209 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Default)]
+    struct MockFrontDoor {
+        fail_fn: BTreeMap<String, String>,
+        fail_search: BTreeMap<String, String>,
+        in_flight: Option<Arc<(AtomicUsize, AtomicUsize)>>,
+    }
+
+    impl MockFrontDoor {
+        fn reply_json(ok: bool, exit: i32, mut body: Value) -> Answer {
+            body["status"] = json!(if ok { "ok" } else { "refused" });
+            let bytes = serde_json::to_vec(&body).unwrap();
+            Ok(Reply {
+                success: ok,
+                exit: Some(exit),
+                bytes: bytes.clone(),
+                stdout: bytes,
+            })
+        }
+        fn note_enter(&self) {
+            if let Some(pair) = &self.in_flight {
+                let cur = pair.0.fetch_add(1, Ordering::SeqCst) + 1;
+                pair.1.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        fn note_exit(&self) {
+            if let Some(pair) = &self.in_flight {
+                pair.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl System for MockFrontDoor {
+        fn call(&mut self, _program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            self.note_enter();
+            let ans = match args[0].as_str() {
+                "fn" => {
+                    let name = args.get(1).map_or("", String::as_str);
+                    if let Some(code) = self.fail_fn.get(name) {
+                        Self::reply_json(false, 2, json!({"code": code, "function": name}))
+                    } else if name == "sql_front_door" {
+                        Self::reply_json(
+                            true,
+                            0,
+                            json!({
+                                "function": name,
+                                "domain": "work",
+                                "answer": [
+                                    {"section": "intent", "key": "alpha", "text": "next step", "at": "2026-12-28T00:00:00Z"}
+                                ],
+                                "elapsed_ms": 1
+                            }),
+                        )
+                    } else if name == "sql_builder_outcomes" {
+                        Self::reply_json(
+                            true,
+                            0,
+                            json!({
+                                "function": name,
+                                "domain": "work",
+                                "answer": [
+                                    {"model": "opus", "effort": "high", "repair": 1, "first_looks": 6}
+                                ],
+                                "elapsed_ms": 1
+                            }),
+                        )
+                    } else {
+                        Self::reply_json(
+                            false,
+                            2,
+                            json!({"code": "unknown_function", "function": name}),
+                        )
+                    }
+                }
+                "search" => {
+                    let kind = input["object_type"].as_str().unwrap_or("");
+                    if let Some(code) = self.fail_search.get(kind) {
+                        Self::reply_json(false, 2, json!({"code": code}))
+                    } else {
+                        let objects = match kind {
+                            "principle" => json!([{
+                                "id": {"object_type": "principle", "native_key": "p-one"},
+                                "head": {"fields": {
+                                    "order_key": {"kind": "value", "value": "00.01"},
+                                    "statement": {"kind": "value", "value": "One rule."}
+                                }}
+                            }]),
+                            "intent" => json!([{
+                                "id": {"object_type": "intent", "native_key": "old-intent"},
+                                "head": {"fields": {"status": {"kind": "value", "value": "retired"}}}
+                            }]),
+                            "finding" => json!([{
+                                "id": {"object_type": "finding", "native_key": "f-one"},
+                                "head": {"fields": {
+                                    "severity": {"kind": "value", "value": "act"},
+                                    "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "old-intent"}}
+                                }}
+                            }]),
+                            _ => json!([]),
+                        };
+                        Self::reply_json(
+                            true,
+                            0,
+                            json!({
+                                "domain": "work",
+                                "result": {
+                                    "basis": {"qualified": true},
+                                    "objects": objects,
+                                    "continuation": null
+                                }
+                            }),
+                        )
+                    }
+                }
+                other => panic!("unexpected store call: {other}"),
+            };
+            self.note_exit();
+            ans
+        }
+    }
+
+    #[test]
+    fn parallel_front_door_matches_serial_and_runs_concurrently() {
+        let mut serial_sys = MockFrontDoor::default();
+        let serial = run_front_door_queries(
+            &mut serial_sys,
+            false,
+            MockFrontDoor::default,
+            None,
+            "/tmp/dir",
+            1_766_900_000,
+        );
+        let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let make = {
+            let pair = Arc::clone(&pair);
+            move || MockFrontDoor {
+                in_flight: Some(Arc::clone(&pair)),
+                ..MockFrontDoor::default()
+            }
+        };
+        let mut par_sys = make();
+        let parallel =
+            run_front_door_queries(&mut par_sys, true, make, None, "/tmp/dir", 1_766_900_000);
+        assert!(
+            pair.1.load(Ordering::SeqCst) >= 2,
+            "expected concurrent calls"
+        );
+        assert_eq!(parallel.0.unwrap(), serial.0.unwrap());
+        assert_eq!(parallel.1.unwrap(), serial.1.unwrap());
+        assert_eq!(parallel.2.unwrap(), serial.2.unwrap());
+        assert_eq!(parallel.3, serial.3);
+    }
+
+    #[test]
+    fn parallel_front_door_preserves_error_precedence() {
+        let base = MockFrontDoor {
+            fail_fn: BTreeMap::from([("sql_front_door".into(), "err_rows".into())]),
+            fail_search: BTreeMap::from([
+                ("principle".into(), "err_rules".into()),
+                ("intent".into(), "err_parked".into()),
+            ]),
+            in_flight: None,
+        };
+        let mut sys = base.clone();
+        let res = run_front_door_queries(
+            &mut sys,
+            true,
+            || base.clone(),
+            None,
+            "/tmp/dir",
+            1_766_900_000,
+        );
+        assert_eq!(store::code(&res.0.unwrap_err()), "err_rows");
+        assert_eq!(store::code(&res.1.unwrap_err()), "err_rules");
+        assert_eq!(store::code(&res.2.unwrap_err()), "err_parked");
+
+        let only_builders = MockFrontDoor {
+            fail_fn: BTreeMap::from([("sql_builder_outcomes".into(), "err_builders".into())]),
+            ..MockFrontDoor::default()
+        };
+        let mut sys2 = only_builders.clone();
+        let res2 = run_front_door_queries(
+            &mut sys2,
+            true,
+            || only_builders.clone(),
+            None,
+            "/tmp/dir",
+            1_766_900_000,
+        );
+        assert!(res2.0.is_ok());
+        assert!(res2.1.is_ok());
+        assert!(res2.2.is_ok());
+        assert_eq!(res2.3, (None, Some("err_builders".to_owned())));
+    }
 }
