@@ -85,7 +85,7 @@ class CloudCostUnitTest(unittest.TestCase):
         exec_line = next(l for l in svc if l.startswith("ExecStart="))
         self.assertIn("/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/watch.py", exec_line)
         self.assertIn("/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/caps.py", exec_line)
-        self.assertIn("OnCalendar=*-*-* *:35:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* *:44:00 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
 
     def test_watch_timeout_bound_and_124(self) -> None:
