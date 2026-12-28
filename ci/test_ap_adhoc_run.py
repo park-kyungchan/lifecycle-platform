@@ -2730,6 +2730,67 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 side = json.loads(r.stdout)
                 self.assertEqual(side["cost_usd"], want)
 
+    def _claude_spy_run(self, tid: str, task: str, body: dict, *extra: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+        spy, pick, argv = self.t / "claude", self.t / "claude-pick", self.t / "claude-argv.json"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        envelope = {"type": "result", "is_error": False, "result": "ok", **body}
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(argv)!r}).write_text(json.dumps(sys.argv))\n"
+            f"print({json.dumps(json.dumps(envelope))})\n",
+            encoding="utf-8",
+        )
+        for f in (spy, pick):
+            f.chmod(0o755)
+        r = self._call(tid, "claude", task, *extra, env=self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick)))
+        return r, json.loads(argv.read_text(encoding="utf-8"))
+
+    def test_claude_stop_reason_decides_whether_the_answer_is_whole(self) -> None:
+        for stop, want in (
+            ("end_turn", None),
+            ("stop_sequence", None),
+            (None, None),
+            ("max_tokens", "claude_stop_max_tokens"),
+            ("model_context_window_exceeded", "claude_stop_model_context_window_exceeded"),
+            ("refusal", "claude_stop_refusal"),
+            ("schema_enforcement_failed", "claude_stop_schema_enforcement_failed"),
+        ):
+            with self.subTest(stop=stop):
+                self.out.unlink(missing_ok=True)
+                r, _ = self._claude_spy_run(f"stop-{stop}", "design", {"stop_reason": stop})
+                self.assertEqual(json.loads(r.stdout)["failure_reason"], want, r.stderr)
+                self.assertEqual((r.returncode, self.out.exists()), (0, True) if want is None else (1, False))
+
+    def test_claude_record_names_the_models_that_answered(self) -> None:
+        for tid, usage, want, warned in (
+            ("served-one", {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}, ["claude-haiku-5-5", "claude-opus-5-6"], False),
+            ("served-two", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}, ["claude-opus-5-5", "claude-opus-5-6"], True),
+            ("served-none", None, None, False),
+        ):
+            with self.subTest(tid=tid):
+                r, _ = self._claude_spy_run(tid, "design", {"modelUsage": usage})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout).get("served_models"), want)
+                self.assertEqual("answered by more than one opus" in r.stderr, warned, r.stderr)
+
+    def test_research_system_prompt_goes_to_lookup_and_counsel_only(self) -> None:
+        for tid, task, extra, want in (
+            ("rp-lookup", "lookup", (), True),
+            ("rp-counsel", "design", ("--role", "counsel"), True),
+            ("rp-full", "design", ("--role", "counsel", "--full-read"), False),
+            ("rp-design", "design", (), False),
+            ("rp-review", "review", (), False),
+            ("rp-review-role", "review", ("--role", "counsel"), False),
+        ):
+            with self.subTest(tid=tid):
+                r, argv = self._claude_spy_run(tid, task, {}, *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual("--append-system-prompt" in argv, want)
+                if want:
+                    self.assertIn("Keep each tool output small.", argv[argv.index("--append-system-prompt") + 1])
+
     def test_third_look_at_one_act_needs_a_lead_decision(self) -> None:
         # Spy that records whether the CLI or quota was touched.
         marker = self.t / "cli-called"
