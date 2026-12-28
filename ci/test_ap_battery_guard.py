@@ -178,7 +178,7 @@ class BatteryGuardTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                 mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
-                mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
                 mock.patch.object(self.mod, "windows") as win_mock, \
                 mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
                 mock.patch.object(self.mod.time, "sleep"), \
@@ -200,7 +200,7 @@ class BatteryGuardTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                 mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
-                mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
                 mock.patch.object(self.mod, "windows", return_value=0) as win_mock, \
                 mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
                 mock.patch.object(self.mod.time, "sleep"), \
@@ -267,7 +267,7 @@ class BatteryGuardTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                 mock.patch.object(self.mod, "hold", return_value=(0, "ok")) as hold_mock, \
-                mock.patch.object(self.mod, "discover_agy_panes", return_value=["p1"]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
                 mock.patch.object(self.mod, "notify_panes", side_effect=RuntimeError("boom")), \
                 mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
                 mock.patch.object(self.mod.time, "sleep"), \
@@ -384,7 +384,7 @@ class BatteryGuardTests(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                 mock.patch.object(self.mod, "hold", return_value=(2, "refused")), \
-                mock.patch.object(self.mod, "discover_agy_panes", return_value=["p1"]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
                 mock.patch.object(self.mod, "notify_panes") as notify_mock, \
                 mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
                 mock.patch.object(self.mod.time, "sleep"), \
@@ -478,7 +478,7 @@ class BatteryGuardTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy)}), \
                         mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                         mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
-                        mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
                         mock.patch.object(self.mod, "save_state", side_effect=capture_save), \
                         mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
                         mock.patch.object(self.mod.time, "sleep"), \
@@ -515,7 +515,7 @@ class BatteryGuardTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy)}), \
                 mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                 mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
-                mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
                 mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(self.mod.time, "sleep"), \
                 redirect_stdout(buf):
@@ -654,7 +654,7 @@ class BatteryGuardTests(unittest.TestCase):
                 readings = [(0, 10, 1, 10, 1), (0, 9, 1, 10, 1)]
                 with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
                         mock.patch.object(self.mod, "hold", side_effect=[first_hold]), \
-                        mock.patch.object(self.mod, "discover_agy_panes", return_value=["p1"]), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
                         mock.patch.object(self.mod, "notify_panes", side_effect=RuntimeError("crash")), \
                         mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
                         mock.patch.object(self.mod.time, "sleep"), \
@@ -678,7 +678,7 @@ class BatteryGuardTests(unittest.TestCase):
 
                 with mock.patch.object(self.mod, "read_battery", side_effect=[(1, 10, 1, 10, 0)]), \
                         mock.patch.object(self.mod, "hold", return_value=(0, "ok")) as hold_mock, \
-                        mock.patch.object(self.mod, "discover_agy_panes", return_value=[]), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
                         mock.patch.object(self.mod, "save_state", side_effect=capture_save), \
                         mock.patch.object(self.mod.time, "sleep"), \
                         redirect_stdout(io.StringIO()):
@@ -735,6 +735,285 @@ class BatteryGuardTests(unittest.TestCase):
                 self.mod.acquire_lock()
         self.assertEqual(str(ctx.exception), "lock_replaced")
         self.assertEqual(lstat_mock.call_count, self.mod.MAX_LOCK_ATTEMPTS)
+
+    # Wave 4 FAULT 1: cancel loop retries /a on transient -1 or 255
+    def test_cancel_loop_retries_transient_cancel_failures(self):
+        # Transient -1, then 255, then 0 -> stays in loop until rc == 0
+        readings = [
+            (0, 10, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+            (0, 9, 1, 10, 1),  # confirmed mains off before /s
+            (1, 9, 1, 10, 0),
+            (1, 10, 1, 10, 0),
+            (1, 10, 1, 10, 0),
+        ]
+        state_during_retry = []
+
+        win_rcs = iter([0, -1, 255, 0])
+        win_calls = []
+
+        def fake_windows(arg):
+            win_calls.append(arg)
+            rc = next(win_rcs)
+            if arg == "/a" and rc in (-1, 255):
+                state_during_retry.append((self.state_dir / "state.json").exists())
+            return rc
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery", side_effect=readings), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
+                mock.patch.object(self.mod, "windows", side_effect=fake_windows), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(buf):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(win_calls), 4)
+        self.assertTrue(win_calls[0].startswith("/s /t 120"))
+        self.assertEqual(win_calls[1:], ["/a", "/a", "/a"])
+        self.assertEqual(state_during_retry, [True, True])
+        self.assertFalse((self.state_dir / "state.json").exists())
+        self.assertIn("retrying", buf.getvalue())
+
+        # Persistent 255 across all CANCEL_POLLS -> retries every poll, then final post-wait attempt and clears state
+        readings_all = [
+            (0, 10, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+        ] + [(1, 10, 1, 10, 0)] * (self.mod.CANCEL_POLLS + 1)
+        win_calls2 = []
+
+        def fake_windows_always_255(arg):
+            win_calls2.append(arg)
+            return 0 if arg.startswith("/s ") else 255
+
+        buf2 = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery", side_effect=readings_all), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
+                mock.patch.object(self.mod, "windows", side_effect=fake_windows_always_255), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(buf2):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(win_calls2.count("/a"), self.mod.CANCEL_POLLS + 1)
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+        # Non-transient failure (rc=1) -> clears state and exits 0 immediately without retry
+        readings_perm = [
+            (0, 10, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+            (0, 9, 1, 10, 1),
+            (1, 10, 1, 10, 0),
+        ]
+        win_calls3 = []
+
+        def fake_windows_rc1(arg):
+            win_calls3.append(arg)
+            return 0 if arg.startswith("/s ") else 1
+
+        with mock.patch.object(self.mod, "read_battery", side_effect=readings_perm), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
+                mock.patch.object(self.mod, "windows", side_effect=fake_windows_rc1), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(io.StringIO()):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(win_calls3.count("/a"), 1)
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+    # Wave 4 FAULT 2: pkill rc checked and passed as killed_ok to build_notify_message()
+    def test_pkill_rc_controls_killed_state_and_notify_message(self):
+        # Message checks for killed_ok=False
+        for hrc in (0, 2):
+            msg_fail = self.mod.build_notify_message(hrc, killed_ok=False)
+            self.assertNotIn("checks there were ended", msg_fail)
+            self.assertIn("could not be confirmed", msg_fail)
+            msg_ok = self.mod.build_notify_message(hrc, killed_ok=True)
+            self.assertIn("checks there were ended", msg_ok)
+
+        # rc in (0, 1) -> killed=True
+        for ok_rc in (0, 1):
+            with self.subTest(ok_rc=ok_rc):
+                st_file = self.state_dir / "state.json"
+                if st_file.exists():
+                    st_file.unlink()
+                saved_snapshots = []
+                real_save = self.mod.save_state
+
+                def capture(st, path=None):
+                    saved_snapshots.append(dict(st))
+                    real_save(st, path=path)
+
+                with mock.patch.object(self.mod, "read_battery", side_effect=[(0, 10, 1, 10, 1), (0, 9, 1, 10, 1), (1, 10, 1, 10, 0)]), \
+                        mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
+                        mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                        mock.patch.object(self.mod, "save_state", side_effect=capture), \
+                        mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], ok_rc, "0\n", "")), \
+                        mock.patch.object(self.mod.time, "sleep"), \
+                        redirect_stdout(io.StringIO()):
+                    rc = self.mod.main([])
+                self.assertEqual(rc, 0)
+                self.assertTrue(any(s.get("killed") is True for s in saved_snapshots))
+                self.assertIn("checks there were ended", notify_mock.call_args[0][1])
+
+        # rc == 255 / other / exception -> killed=False and message does not claim checks ended
+        for label, effect in (
+            ("rc255", subprocess.CompletedProcess([], 255, "", "ssh lost")),
+            ("rc2", subprocess.CompletedProcess([], 2, "", "err")),
+            ("timeout", subprocess.TimeoutExpired(["ssh"], 60)),
+            ("oserror", OSError("boom")),
+        ):
+            with self.subTest(case=label):
+                st_file = self.state_dir / "state.json"
+                if st_file.exists():
+                    st_file.unlink()
+                saved_snapshots = []
+                real_save = self.mod.save_state
+
+                def capture(st, path=None):
+                    saved_snapshots.append(dict(st))
+                    real_save(st, path=path)
+
+                run_kwargs = {"side_effect": effect} if isinstance(effect, Exception) else {"return_value": effect}
+                with mock.patch.object(self.mod, "read_battery", side_effect=[(0, 10, 1, 10, 1), (0, 9, 1, 10, 1), (1, 10, 1, 10, 0)]), \
+                        mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                        mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
+                        mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                        mock.patch.object(self.mod, "save_state", side_effect=capture), \
+                        mock.patch.object(self.mod.subprocess, "run", **run_kwargs), \
+                        mock.patch.object(self.mod.time, "sleep"), \
+                        redirect_stdout(io.StringIO()):
+                    rc = self.mod.main([])
+                self.assertEqual(rc, 0)
+                self.assertTrue(all(s.get("killed") is False for s in saved_snapshots))
+                sent_msg = notify_mock.call_args[0][1]
+                self.assertNotIn("checks there were ended", sent_msg)
+                self.assertIn("could not be confirmed", sent_msg)
+
+    # Wave 4 FAULT 3: load_state() validates limit (int, not bool, 1..100) and safe request_id
+    def test_load_state_validates_limit_and_request_id(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        st_file = self.state_dir / "state.json"
+
+        # Valid without limit, and valid boundary limits
+        for obj in (
+            {"request_id": "pc-battery-hold-1"},
+            {"request_id": "pc.hold_2-A", "limit": 1},
+            {"request_id": "pc-battery-hold-3", "limit": 100},
+        ):
+            st_file.write_text(json.dumps(obj), encoding="utf-8")
+            self.assertEqual(self.mod.load_state(), obj)
+
+        # Invalid limit values
+        for bad_limit in ('10"; id #', None, True, False, 0, -1, 101, 10.5, [], {}):
+            with self.subTest(bad_limit=bad_limit):
+                st_file.write_text(json.dumps({"request_id": "pc-battery-hold-1", "limit": bad_limit}), encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ValueError) as ctx:
+                        self.mod.load_state()
+                self.assertEqual(str(ctx.exception), "state_invalid_limit")
+
+        # Invalid request_id values
+        for bad_req in ("pc;id", "pc hold", "pc-hold\n", "../bad", 'a"b', "pc/1", "가나다"):
+            with self.subTest(bad_req=bad_req):
+                st_file.write_text(json.dumps({"request_id": bad_req, "limit": 10}), encoding="utf-8")
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ValueError) as ctx:
+                        self.mod.load_state()
+                self.assertEqual(str(ctx.exception), "state_invalid_request_id")
+
+        # main() fails closed before any SSH/windows call on injected limit
+        st_file.write_text(json.dumps({"request_id": "pc-battery-hold-1", "limit": '10"; id #'}), encoding="utf-8")
+        with mock.patch.object(self.mod, "read_battery") as rb_mock, \
+                mock.patch.object(self.mod, "windows") as win_mock, \
+                redirect_stdout(io.StringIO()):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 1)
+        rb_mock.assert_not_called()
+        win_mock.assert_not_called()
+
+    # Wave 4 FAULT 4: discover_agy_panes() returns (panes, ok); notified stays False on failure
+    def test_discover_agy_panes_ok_flag_and_notified_retry(self):
+        # Failures return ([], False)
+        for label, run_kwargs in (
+            ("nonzero", {"return_value": subprocess.CompletedProcess([], 1, "", "err")}),
+            ("timeout", {"side_effect": subprocess.TimeoutExpired(["herdr"], 20)}),
+            ("oserror", {"side_effect": OSError("missing")}),
+            ("bad_json", {"return_value": subprocess.CompletedProcess([], 0, "{bad", "")}),
+            ("null_json", {"return_value": subprocess.CompletedProcess([], 0, "null", "")}),
+            ("missing_panes_key", {"return_value": subprocess.CompletedProcess([], 0, '{"error":"busy"}', "")}),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(self.mod.subprocess, "run", **run_kwargs), redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.mod.discover_agy_panes(), ([], False))
+
+        # Success with empty or populated list returns (panes, True)
+        with mock.patch.object(
+            self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"panes":[]}', "")
+        ):
+            self.assertEqual(self.mod.discover_agy_panes(), ([], True))
+
+        # main() keeps notified=False when discover_agy_panes() returns ([], False), and retries on restart
+        active_state = {
+            "request_id": "pc-battery-hold-55555",
+            "started_at": 55555,
+            "limit": 10,
+            "capacity": 9,
+            "hold_done": True,
+            "hold_rc": 0,
+            "killed": True,
+            "notified": False,
+            "shutdown_asked": False,
+            "shutdown_rc": None,
+        }
+        self.mod.save_state(active_state)
+        saved_fail = []
+        real_save = self.mod.save_state
+
+        def capture_fail(st, path=None):
+            saved_fail.append(dict(st))
+            real_save(st, path=path)
+
+        with mock.patch.object(self.mod, "read_battery", side_effect=[(0, 9, 1, 10, 1)]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], False)), \
+                mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                mock.patch.object(self.mod, "windows", side_effect=RuntimeError("crash")), \
+                mock.patch.object(self.mod, "save_state", side_effect=capture_fail), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.mod.main([])
+        notify_mock.assert_not_called()
+        self.assertTrue(all(s.get("notified") is False for s in saved_fail))
+        self.assertFalse(self.mod.load_state()["notified"])
+
+        # Restart after herdr recovers -> retries discovery, notifies, and sets notified=True
+        saved_ok = []
+
+        def capture_ok(st, path=None):
+            saved_ok.append(dict(st))
+            real_save(st, path=path)
+
+        with mock.patch.object(self.mod, "read_battery", side_effect=[(1, 10, 1, 10, 0)]), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p9"], True)), \
+                mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                mock.patch.object(self.mod, "windows", return_value=0) as win_mock, \
+                mock.patch.object(self.mod, "save_state", side_effect=capture_ok), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(io.StringIO()):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        notify_mock.assert_called_once()
+        self.assertEqual(notify_mock.call_args[0][0], ["p9"])
+        win_mock.assert_called_once_with("/a")
+        self.assertTrue(any(s.get("notified") is True for s in saved_ok))
+        self.assertFalse((self.state_dir / "state.json").exists())
 
 
 if __name__ == "__main__":

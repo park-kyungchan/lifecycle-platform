@@ -54,6 +54,7 @@ _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 _TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 _PANE_ID_RE = re.compile(r"\A[A-Za-z0-9:._][A-Za-z0-9:._-]*\Z")
+_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
 
 def state_dir():
@@ -189,6 +190,14 @@ def load_state(path=None):
     if not isinstance(req_id, str) or not req_id.strip():
         say("state missing request_id")
         raise ValueError("state_missing_request_id")
+    if not _REQUEST_ID_RE.fullmatch(req_id):
+        say("state invalid request_id")
+        raise ValueError("state_invalid_request_id")
+    if "limit" in data:
+        limit = data["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            say("state invalid limit")
+            raise ValueError("state_invalid_limit")
     return data
 
 
@@ -428,11 +437,11 @@ def parse_herdr_panes(raw_json):
         elif isinstance(data.get("panes"), list):
             panes = data["panes"]
         else:
-            panes = []
+            raise ValueError("herdr_invalid_panes")
     elif isinstance(data, list):
         panes = data
     else:
-        panes = []
+        raise ValueError("herdr_invalid_panes")
 
     targets = []
     for pane in panes:
@@ -449,29 +458,35 @@ def parse_herdr_panes(raw_json):
 
 
 def discover_agy_panes():
+    """Return (pane_ids, ok); ok is False when `herdr pane list` fails or returns unusable JSON."""
     try:
         r = subprocess.run(["herdr", "pane", "list"], capture_output=True, text=True, timeout=20)
         if r.returncode != 0:
             say(f"herdr pane list failed rc={r.returncode}")
-            return []
-        return parse_herdr_panes(r.stdout)
+            return [], False
+        return parse_herdr_panes(r.stdout), True
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         say(f"herdr pane list unavailable: {type(exc).__name__}")
-        return []
+        return [], False
 
 
-def build_notify_message(hold_rc):
+def build_notify_message(hold_rc, killed_ok=True):
+    kill_clause = (
+        "and your checks there were ended; that failure is no fault of your code."
+        if killed_ok
+        else "and stopping your checks there could not be confirmed (sandbox stop failed)."
+    )
     if hold_rc == 0:
         return (
             "ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
-            "the PC is held and your checks there were ended; that failure is no fault of your code. "
+            f"the PC is held {kill_clause} "
             "Use the free hosted check of the public repositories instead; no build or test on this server. "
             "What needs the PC is written into your HANDOVER-RESET.md as the next step."
         )
     return (
         f"ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
-        f"the hold on the PC failed or was refused (rc={hold_rc}), and your checks there were ended; "
-        "that failure is no fault of your code. Do not assume the PC is held; "
+        f"the hold on the PC failed or was refused (rc={hold_rc}), {kill_clause} "
+        "Do not assume the PC is held; "
         "use the free hosted check of the public repositories instead; no build or test on this server. "
         "What needs the PC is written into your HANDOVER-RESET.md as the next step."
     )
@@ -622,6 +637,7 @@ def main(argv=None):
             save_state(state)
 
         if not state.get("killed"):
+            killed_ok = False
             try:
                 r = subprocess.run(
                     SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
@@ -629,16 +645,22 @@ def main(argv=None):
                     text=True,
                     timeout=60,
                 )
-                say("sandboxes left on the PC: %s" % r.stdout.strip())
+                say("sandboxes left on the PC: %s (rc=%s)" % (r.stdout.strip(), r.returncode))
+                killed_ok = r.returncode in (0, 1)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 say(f"sandbox kill error: {type(exc).__name__}")
-            state["killed"] = True
+            state["killed"] = killed_ok
             save_state(state)
 
         if not state.get("notified"):
-            msg = build_notify_message(state.get("hold_rc"))
-            notify_panes(discover_agy_panes(), msg)
-            state["notified"] = True
+            msg = build_notify_message(state.get("hold_rc"), killed_ok=bool(state.get("killed")))
+            panes, discover_ok = discover_agy_panes()
+            if discover_ok:
+                notify_panes(panes, msg)
+                state["notified"] = True
+            else:
+                say("herdr discovery failed; keeping notified=False for retry")
+                state["notified"] = False
             save_state(state)
 
         if not state.get("shutdown_asked"):
@@ -691,6 +713,13 @@ def main(argv=None):
             logged_cancel_unreadable = False
             if reading[0] == 1:
                 rc = windows("/a")
+                if rc == 0:
+                    say("mains is back: shutdown called off, rc=%s" % rc)
+                    clear_state()
+                    return 0
+                if rc in (-1, 255):
+                    say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
+                    continue
                 say("mains is back: shutdown called off, rc=%s" % rc)
                 clear_state()
                 return 0
