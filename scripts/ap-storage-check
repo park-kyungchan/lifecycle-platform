@@ -978,12 +978,14 @@ def evaluate_latency_from_pg(
         "AND outcome = 'answered' "
         "AND LOWER(COALESCE(code, '')) NOT LIKE '%timeout%' "
         "AND LOWER(COALESCE(code, '')) NOT LIKE '%timed_out%' "
+        "AND LOWER(COALESCE(code, '')) <> 'function_step_bound' "
         f"ORDER BY seq DESC LIMIT {max_rows}; "
         "SELECT '__excluded_counts__', "
         "COUNT(*) FILTER (WHERE outcome = 'refused')::text, "
         "COUNT(*) FILTER ("
         "WHERE LOWER(COALESCE(code, '')) LIKE '%timeout%' "
         "OR LOWER(COALESCE(code, '')) LIKE '%timed_out%' "
+        "OR LOWER(COALESCE(code, '')) = 'function_step_bound' "
         "OR LOWER(COALESCE(outcome, '')) LIKE '%timeout%' "
         "OR LOWER(COALESCE(outcome, '')) LIKE '%timed_out%'"
         ") "
@@ -1028,6 +1030,7 @@ def evaluate_latency_from_pg(
         is_timeout = (
             "timeout" in code_low
             or "timed_out" in code_low
+            or code_low == "function_step_bound"
             or "timeout" in outcome_low
             or "timed_out" in outcome_low
         )

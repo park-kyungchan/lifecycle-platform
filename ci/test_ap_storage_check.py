@@ -696,7 +696,7 @@ class LatencyFromPgTests(unittest.TestCase):
             [["answered", "", 100]] * 18
             + [["answered", "", 550], ["answered", "", 620]]
             + [["refused", "invalid_parameter", 5], ["refused", "invalid_parameter", 7]]
-            + [["refused", "query_timeout", 5000]]
+            + [["refused", "function_step_bound", 5000]]
         )
 
         def handle(sql: str):
@@ -732,6 +732,9 @@ class LatencyFromPgTests(unittest.TestCase):
             self.assertEqual(lat["samples"], 20)
             self.assertEqual(lat["excluded_refused"], 3)
             self.assertEqual(lat["excluded_timed_out"], 1)
+            ans_sql, cnt_sql = lat_queries[0].split("SELECT '__excluded_counts__'", 1)
+            self.assertIn("LOWER(COALESCE(code, '')) <> 'function_step_bound'", ans_sql)
+            self.assertIn("LOWER(COALESCE(code, '')) = 'function_step_bound'", cnt_sql)
             self.assertIn("answered", lat["coverage"])
             self.assertEqual(data["unknown_metrics"], [])
             self.assertEqual([t["metric"] for t in data["stage3_triggers"]], ["latency_p95_ms"])
@@ -801,7 +804,7 @@ class LatencyFromPgTests(unittest.TestCase):
         domain_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
         table = (
             [["refused", "invalid_parameter", 5]] * 49
-            + [["refused", "query_timeout", 5000]]
+            + [["refused", "function_step_bound", 5000]]
             + [["answered", "", 900]] * 25
         )
 
@@ -814,13 +817,29 @@ class LatencyFromPgTests(unittest.TestCase):
             ans_pos = sql.find("outcome = 'answered'")
             if ans_pos == -1 or (lim_pos != -1 and ans_pos > lim_pos):
                 return table[:limit], None
+            ans_sql, cnt_sql = (
+                sql.split("SELECT '__excluded_counts__'", 1)
+                if "SELECT '__excluded_counts__'" in sql
+                else (sql, "")
+            )
             out = [
                 r
                 for r in table
-                if r[0] == "answered" and "timeout" not in r[1].lower() and "timed_out" not in r[1].lower()
+                if r[0] == "answered"
+                and "timeout" not in r[1].lower()
+                and "timed_out" not in r[1].lower()
+                and not ("function_step_bound" in ans_sql and r[1].lower() == "function_step_bound")
             ][:limit]
-            if "__excluded_counts__" in sql:
-                out.append(["__excluded_counts__", "50", "1"])
+            if cnt_sql:
+                ref_n = sum(1 for r in table if r[0] == "refused")
+                to_n = sum(
+                    1
+                    for r in table
+                    if "timeout" in r[1].lower()
+                    or "timed_out" in r[1].lower()
+                    or ("function_step_bound" in cnt_sql and r[1].lower() == "function_step_bound")
+                )
+                out.append(["__excluded_counts__", str(ref_n), str(to_n)])
             return out, None
 
         with tempfile.TemporaryDirectory() as tmp:
