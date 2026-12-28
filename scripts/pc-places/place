@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""place <request.json> [--pc-only|--here-only]: ap run of one order in the first free place; ends with its exit code, 75 after 100 minutes.
+
+The PC first, then this server's small places (optional cloud-author when present). One request file serves both:
+for the PC it gets "host":"pc" and loses limits.write, because the patch comes back into its clean worktree. An
+order whose cwd is not a clean Git worktree, or that writes elsewhere, goes to this server only, named "host":"vps"
+(ap run refuses an author that names no host).
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def pc_form(req):
+    """Return the request for the PC, or the reason why the PC cannot take this order."""
+    limits = req.get("limits") or {}
+    cwd = os.path.realpath(req.get("cwd") or ".")
+    if set(limits) - {"scratch", "write", "read_only"}:
+        return "limits other than scratch, write and read_only"
+    if any(os.path.realpath(w) != cwd for w in limits.get("write", [])):
+        return "it writes outside its worktree"
+    git = lambda *a: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True)
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode or os.path.realpath(top.stdout.strip()) != cwd:
+        return "its directory is no Git worktree"
+    if git("status", "--porcelain", "--ignore-submodules=all").stdout.strip():
+        return "its worktree has changes"
+    return {**req, "host": "pc", "limits": {k: v for k, v in limits.items() if k != "write"}}
+
+
+def run(command, body):
+    return subprocess.run(command, input=json.dumps(body).encode()).returncode
+
+
+def main(argv=None):
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    path, only = (raw_args + ["", ""])[:2]
+    if not os.path.isfile(path) or only not in ("", "--pc-only", "--here-only"):
+        sys.exit(__doc__)
+    with open(path, encoding="utf-8") as fh:
+        req = json.load(fh)
+    limits = req.get("limits") or {}
+    scratch = limits.get("scratch")
+    if scratch and os.path.lexists(scratch):
+        sys.exit(f"place: the scratch directory exists already: {scratch}")
+    if os.path.lexists(req.get("out", "") + ".run.json"):
+        sys.exit(f"place: this order has a record already: {req['out']}.run.json")
+
+    pc = "only here was asked" if only == "--here-only" else pc_form(req)
+    if isinstance(pc, str):
+        print(f"place: not for the PC: {pc}", file=sys.stderr)
+        if only == "--pc-only":
+            sys.exit(2)
+
+    cloud_author = os.path.join(HERE, "cloud-author")
+    has_cloud_author = os.path.isfile(cloud_author) and os.access(cloud_author, os.X_OK)
+    warned_cloud_absent = False
+    if only != "--pc-only" and not has_cloud_author:
+        print("pc-places: cloud-author is absent (deprecated); skipping VPS fallback", file=sys.stderr)
+        warned_cloud_absent = True
+        if not isinstance(pc, dict):
+            sys.exit(2)
+
+    end = time.time() + float(os.environ.get("PLACE_SECONDS", "6000"))
+    pause = os.environ.get("PLACE_PAUSE", "45")
+    while time.time() < end:
+        if isinstance(pc, dict):
+            code = run([os.path.join(HERE, "start"), "--wait", pause, "any", "ap", "run"], pc)
+            if code == 2 and not os.path.lexists(req.get("out", "") + ".run.json"):
+                pc = "ap run refused the PC form"
+                print(f"place: {pc}", file=sys.stderr)
+                if not has_cloud_author:
+                    sys.exit(2)
+                continue
+            if code != 75:
+                sys.exit(code)
+        if only != "--pc-only":
+            if has_cloud_author:
+                code = run([cloud_author], {**req, "host": "vps"})
+                if code != 75:
+                    sys.exit(code)
+            elif not warned_cloud_absent:
+                print("pc-places: cloud-author is absent (deprecated); skipping VPS fallback", file=sys.stderr)
+                warned_cloud_absent = True
+        if not isinstance(pc, dict):
+            time.sleep(float(pause))
+    sys.exit(75)
+
+
+if __name__ == "__main__":
+    main()
