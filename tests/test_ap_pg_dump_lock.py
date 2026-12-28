@@ -178,6 +178,12 @@ class ApPgDumpLockTests(unittest.TestCase):
                 self.pg._parse_lock_wait_sec(bad)
             self.assertEqual(ctx.exception.code, "usage")
 
+    def test_deploy_readme_unit_table_matches_hot_retention_4_6_2(self):
+        readme = (REPO / "deploy" / "README.md").read_text(encoding="utf-8")
+        rows = [ln for ln in readme.splitlines() if ln.startswith("| `ap-pg-dump-hot.service` |")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertIn("`4` recent, `6` hourly, `2` daily", rows[0])
+
 
 if __name__ == "__main__":
     unittest.main()
