@@ -68,7 +68,9 @@ elif args[:2] == ["tab", "create"]:
     }))
 elif args[:2] == ["pane", "run"]:
     state["ran"] = args[2:]
-    if state.get("scenario") == "trust_prompt":
+    if state.get("scenario") == "custom_trust":
+        state["phase"] = "custom_trust"
+    elif state.get("scenario") == "trust_prompt":
         state["phase"] = "trust"
     elif state.get("scenario") == "trust_prompt_wrong_dir":
         state["phase"] = "trust_wrong"
@@ -83,7 +85,9 @@ elif args[:2] == ["pane", "read"]:
     state["reads"] = state.get("reads", 0) + 1
     save()
     phase = state.get("phase", "shell")
-    if phase == "trust":
+    if phase == "custom_trust":
+        print(state["custom_screen"])
+    elif phase == "trust":
         print(f"Do you trust the contents of this project?\n  {state.get('trust_dir', state.get('created_cwd', ''))}\n> Yes, proceed")
     elif phase == "trust_wrong":
         print(
@@ -98,7 +102,7 @@ elif args[:2] == ["pane", "send-keys"]:
     pane_id = args[2]
     keys = args[3:]
     state.setdefault("sent_keys", []).append({"pane_id": pane_id, "keys": keys})
-    if state.get("phase") == "trust" and keys == ["Enter"]:
+    if state.get("phase") in ("trust", "custom_trust") and keys == ["Enter"]:
         state["phase"] = "working"
     save()
     print(json.dumps({"id": "cli:pane:send-keys", "result": {"ok": True}}))
@@ -146,12 +150,12 @@ class OpenAgyLeadTests(unittest.TestCase):
     def run_cmd(self, name="orch-test", extra_args=(), env_extra=None, avail_mb=3906, disk_mb=20000):
         env = dict(os.environ)
         env["HERDR_ENV"] = "1"
-        env["OPEN_AGY_LEAD_HERDR"] = str(self.herdr)
         env["OPEN_AGY_LEAD_SETTINGS"] = str(SETTINGS)
         env["FAKE_HERDR_STATE"] = str(self.state_file)
         env["FAKE_HERDR_LOG"] = str(self.log_file)
         env.pop("OPEN_AGY_LEAD_MEMINFO", None)
         env.pop("OPEN_AGY_LEAD_DISK_MB", None)
+        env.pop("OPEN_AGY_LEAD_HERDR", None)
         if env_extra:
             env.update(env_extra)
         mod = self.load_script()
@@ -161,11 +165,20 @@ class OpenAgyLeadTests(unittest.TestCase):
              mock.patch.object(mod, "read_available_mb", return_value=avail_mb), \
              mock.patch.object(mod, "read_free_disk_mb", return_value=disk_mb), \
              redirect_stdout(buf):
-            try:
-                mod.main(argv)
-                rc = 0
-            except SystemExit as exc:
-                rc = exc.code if isinstance(exc.code, int) else 1
+            if hasattr(mod, "HERDR_BIN"):
+                with mock.patch.object(mod, "HERDR_BIN", str(self.herdr)):
+                    try:
+                        mod.main(argv)
+                        rc = 0
+                    except SystemExit as exc:
+                        rc = exc.code if isinstance(exc.code, int) else 1
+            else:
+                os.environ["OPEN_AGY_LEAD_HERDR"] = str(self.herdr)
+                try:
+                    mod.main(argv)
+                    rc = 0
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
         return subprocess.CompletedProcess([str(SCRIPT), *argv], rc, buf.getvalue(), "")
 
     def test_settings_asset_has_neon_and_helium(self):
@@ -277,6 +290,68 @@ class OpenAgyLeadTests(unittest.TestCase):
         src = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("OPEN_AGY_LEAD_DISK_MB", src)
         self.assertNotIn("OPEN_AGY_LEAD_MEMINFO", src)
+        self.assertNotIn("OPEN_AGY_LEAD_HERDR", src)
+
+    def test_trust_tilde_without_absolute_path_refused(self):
+        self.write_state({
+            "scenario": "custom_trust",
+            "custom_screen": "Do you trust the contents of this project?\n  ~\n> Yes, proceed",
+            "new_pane_id": "w93:p50",
+            "new_tab_id": "w93:t50",
+            "tabs": [],
+            "panes": [],
+        })
+        res = self.run_cmd("orch-tilde", extra_args=["--timeout", "0.3", "--poll", "0.02"])
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["code"], "trust_directory_mismatch")
+        self.assertEqual([c for c in self.read_log() if c[:2] == ["pane", "send-keys"]], [])
+
+    def test_trust_other_dir_above_question_refused(self):
+        self.write_state({
+            "scenario": "custom_trust",
+            "custom_screen": "/some/other/dir\nDo you trust the contents of this project?\n> Yes",
+            "new_pane_id": "w93:p51",
+            "new_tab_id": "w93:t51",
+            "tabs": [],
+            "panes": [],
+        })
+        res = self.run_cmd("orch-above", extra_args=["--timeout", "0.3", "--poll", "0.02"])
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["code"], "trust_directory_mismatch")
+        self.assertEqual([c for c in self.read_log() if c[:2] == ["pane", "send-keys"]], [])
+
+    def test_trust_path_with_trailing_space_suffix_refused(self):
+        self.write_state({
+            "scenario": "custom_trust",
+            "custom_screen": f"Do you trust the contents of this project?\n  {self.proj} copy\n> Yes",
+            "new_pane_id": "w93:p52",
+            "new_tab_id": "w93:t52",
+            "tabs": [],
+            "panes": [],
+        })
+        res = self.run_cmd("orch-space", extra_args=["--timeout", "0.3", "--poll", "0.02"])
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(json.loads(res.stdout)["code"], "trust_directory_mismatch")
+        self.assertEqual([c for c in self.read_log() if c[:2] == ["pane", "send-keys"]], [])
+
+    def test_trust_option_line_matching_trust_re_still_accepts_real_dir(self):
+        self.write_state({
+            "scenario": "custom_trust",
+            "custom_screen": f"Do you trust the contents of this project?\n  {self.proj}\n> Yes, I trust this folder",
+            "new_pane_id": "w93:p53",
+            "new_tab_id": "w93:t53",
+            "tabs": [],
+            "panes": [],
+        })
+        res = self.run_cmd("orch-opt", extra_args=["--timeout", "1", "--poll", "0.02"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["status"], "working")
+        self.assertTrue(out["trust_answered"])
+        self.assertEqual(
+            [c for c in self.read_log() if c[:2] == ["pane", "send-keys"]],
+            [["pane", "send-keys", "w93:p53", "Enter"]],
+        )
 
     def test_refuses_when_four_agy_leads_running(self):
         self.write_state({

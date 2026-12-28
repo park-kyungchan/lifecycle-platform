@@ -22,10 +22,12 @@ MIN_FREE_DISK_MB = 12000
 MAX_AGY_LEADS = 4
 DEFAULT_TIMEOUT = 90.0
 DEFAULT_POLL = 0.5
+HERDR_BIN = "herdr"
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TRUST_RE = re.compile(r"do you trust the contents|trust this folder|trust the contents", re.I)
+CHOICE_RE = re.compile(r"^\s*(?:>|❯|yes\b|no\b|\d+[.)]\s)", re.I)
+SHELL_PROMPT_RE = re.compile(r"(?:^|\s)[#$]\s")
 WORKING_RE = re.compile(r"\bworking\b|\bthinking\b|Orchestrator\s*·\s*Gemini\s+Neon", re.I)
-PATH_RE = re.compile(r"(/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)")
 DEFAULT_GUIDE = "/root/.agents/skills/lead/references/agy-lead.md"
 
 
@@ -131,23 +133,29 @@ def extract_screen_text(raw):
 
 
 def trust_matches_target(screen, directory):
-    matches = list(TRUST_RE.finditer(screen))
-    if not matches:
+    lines = screen.splitlines()
+    q_indices = [i for i, line in enumerate(lines) if TRUST_RE.search(line) and not CHOICE_RE.match(line)]
+    if not q_indices:
         return False
-    block_lines = screen[matches[-1].start():].splitlines()
-    prompt_lines = []
-    for i, line in enumerate(block_lines):
-        if i > 0 and re.match(r"^\s*(?:>|❯|yes\b|no\b|\d+[.)]\s)", line, re.I):
+    q_idx = q_indices[-1]
+    above = lines[max(0, q_idx - 3):q_idx]
+    below = []
+    for line in lines[q_idx + 1:]:
+        if CHOICE_RE.match(line):
             break
-        prompt_lines.append(line)
-    block = "\n".join(prompt_lines)
+        below.append(line)
+    found_paths = []
+    for line in above + below:
+        s = line.strip()
+        if s.startswith("/") and not SHELL_PROMPT_RE.search(s):
+            found_paths.append(s)
+    if len(found_paths) != 1:
+        return False
     target_norm = os.path.normpath(directory)
     target_real = os.path.realpath(directory)
-    found_paths = [os.path.normpath(m.group(1)) for m in PATH_RE.finditer(block)]
-    if found_paths:
-        return len(found_paths) == 1 and (found_paths[0] == target_norm or found_paths[0] == target_real)
-    base = os.path.basename(target_norm)
-    return bool(base) and base in block
+    cand_norm = os.path.normpath(found_paths[0])
+    cand_real = os.path.realpath(found_paths[0])
+    return cand_norm == target_norm or cand_real == target_real
 
 
 def parse_args(argv):
@@ -197,7 +205,7 @@ def main(argv=None):
             min_mb=MIN_FREE_DISK_MB,
         )
 
-    herdr_bin = os.environ.get("OPEN_AGY_LEAD_HERDR", "herdr")
+    herdr_bin = HERDR_BIN
     tabs = extract_items(herdr_json(herdr_bin, ["tab", "list"]), "tabs")
     panes = extract_items(herdr_json(herdr_bin, ["pane", "list"]), "panes")
 
