@@ -7,7 +7,7 @@ least 90 s after the last start (20 s when it shows 3,200 MB) and shows at least
 command, which keeps the place until it ends; standard input goes to the command. Exit 75: no room in time.
 
 Runtime state (*.lock, windows-free.txt, last-start, last-drop, waits.log) lives in PC_PLACES_STATE_DIR
-(or PC_PLACES_DIR when explicitly set; default /var/lib/agent-platform/pc-places) so nothing writes into
+(or PC_PLACES_DIR when explicitly set; default /var/lib/agent-platform/pc-places-state) so nothing writes into
 the Git checkout.
 
 Order: intents listed in PC_PLACES_PRIORITY_INTENTS (comma-separated, empty by default) take ranks 0, 1, ...
@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 STATE = (
     os.environ.get("PC_PLACES_STATE_DIR")
     or os.environ.get("PC_PLACES_DIR")
-    or "/var/lib/agent-platform/pc-places"
+    or "/var/lib/agent-platform/pc-places-state"
 )
 NEED, FRESH, SETTLE = int(os.environ.get("PC_PLACES_NEED", "1500")), 300, 90
 AMPLE, SOON = 3200, 20
@@ -182,10 +182,24 @@ def any_free(holding, *places):
     return False
 
 
+def acquire_mark(mark, is_author):
+    """Acquire marker (caller must hold gate.lock) and always reset its contents."""
+    own = lock(mark)
+    if own is not None:
+        try:
+            os.ftruncate(own, 0)
+            os.lseek(own, 0, os.SEEK_SET)
+            os.write(own, b"author" if is_author else b"")
+        except OSError:
+            os.close(own)
+            raise
+    return own
+
+
 def better_waits(mark, mine, wait, is_author, name_c, holding=None):
     """Inspect waiting markers (caller must hold gate.lock) without recreating vanished markers."""
     best = None
-    for path in glob.glob(os.path.join(STATE, "first-*.lock")):
+    for path in glob.glob(os.path.join(glob.escape(STATE), "first-*.lock")):
         name = os.path.basename(path)
         if name == mark:
             continue
@@ -195,16 +209,23 @@ def better_waits(mark, mine, wait, is_author, name_c, holding=None):
             continue
         try:
             fd = os.open(path, os.O_RDWR)
-        except FileNotFoundError:
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+        except OSError:
+            best = level if best is None else min(best, level)
             continue
         try:
-            chunks = []
-            while True:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            content = b"".join(chunks).decode("utf-8", "replace")
+            try:
+                chunks = []
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                content = b"".join(chunks).decode("utf-8", "replace")
+            except OSError:
+                best = level if best is None else min(best, level)
+                continue
             if name_c and content != "author" and not any_free(holding, "a", "b"):
                 continue
             if not is_author and content == "author" and not any_free(holding, "c", "d", "a"):
@@ -293,7 +314,7 @@ def main(argv=None):
                     read_env = os.environ.copy()
                     read_env["PC_PLACES_STATE_DIR"] = STATE
                     subprocess.run(
-                        ["bash", READ],
+                        ["bash", "--", READ],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -360,9 +381,7 @@ def main(argv=None):
     own = None
     if mine < max(2, len(PRIORITY_INTENTS)) + 1:
         with gate_lock():
-            own = lock(mark)
-            if own is not None and body is not None:
-                os.write(own, b"author")
+            own = acquire_mark(mark, body is not None)
     end, said, holding = time.time() + wait, None, None
     while True:
         got, place = next(((n, fd) for n, fd in ((n, lock(n + ".lock")) for n in names) if fd is not None), (None, None))

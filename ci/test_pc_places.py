@@ -502,6 +502,147 @@ class PcPlacesTests(unittest.TestCase):
         self.assertIn("only here was asked", r.stderr)
         self.assertIn("cloud-author is absent", r.stderr)
 
+    def test_default_state_dir_avoids_ap_run_collision(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PC_PLACES_STATE_DIR", None)
+            os.environ.pop("PC_PLACES_DIR", None)
+            mod = load_script("pc_places_start_default_state", START)
+        self.assertEqual(mod.STATE, "/var/lib/agent-platform/pc-places-state")
+        self.assertNotEqual(mod.STATE, "/var/lib/agent-platform/pc-places")
+        start_src = START.read_text(encoding="utf-8")
+        drop_src = DROP.read_text(encoding="utf-8")
+        self.assertIn("/var/lib/agent-platform/pc-places-state", start_src)
+        self.assertIn("/var/lib/agent-platform/pc-places-state", drop_src)
+        self.assertNotRegex(start_src, r"/var/lib/agent-platform/pc-places(?![-\w])")
+        self.assertNotRegex(drop_src, r"/var/lib/agent-platform/pc-places(?![-\w])")
+
+    def test_start_acquire_mark_truncates_stale_author_on_pid_reuse(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        mod = load_script("pc_places_start_mark", START)
+        mark = "first-r2-777777.lock"
+        mark_path = state / mark
+        with mock.patch.object(mod, "STATE", str(state)):
+            # Stale marker left by a killed author must be truncated for non-author reuse.
+            mark_path.write_bytes(b"author")
+            with mod.gate_lock():
+                own = mod.acquire_mark(mark, False)
+            self.assertIsNotNone(own)
+            try:
+                self.assertEqual(mark_path.read_bytes(), b"")
+                # better_waits for a name_c caller sees non-author marker (""), so it skips yielding when a/b are busy.
+                a_fd = mod.lock("a.lock")
+                b_fd = mod.lock("b.lock")
+                try:
+                    with mod.gate_lock():
+                        self.assertIsNone(mod.better_waits("first-r3-1.lock", 3, 10, False, True))
+                finally:
+                    os.close(a_fd)
+                    os.close(b_fd)
+            finally:
+                os.close(own)
+
+            # Reacquiring as author writes exact b"author" without leftover bytes.
+            mark_path.write_bytes(b"author-stale-suffix")
+            with mod.gate_lock():
+                own2 = mod.acquire_mark(mark, True)
+            self.assertIsNotNone(own2)
+            try:
+                self.assertEqual(mark_path.read_bytes(), b"author")
+            finally:
+                os.close(own2)
+
+    def test_reader_paths_with_leading_dash_and_drop_reader_failure(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        dash_reader = self.tmp / "-read.sh"
+        dash_reader.write_text(
+            '#!/bin/bash\n'
+            'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) 4000" >> "$PC_PLACES_STATE_DIR/windows-free.txt"\n',
+            encoding="utf-8",
+        )
+        dash_reader.chmod(0o755)
+        env = os.environ.copy()
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_PLACES_READ"] = "-read.sh"
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "2", "any", "true"],
+            cwd=str(self.tmp),
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("4000", (state / "windows-free.txt").read_text(encoding="utf-8"))
+
+        # drop-build-cache handles leading-dash relative reader path cleanly.
+        (state / "windows-free.txt").write_text("2026-12-28T00:00:00Z 1400\n", encoding="utf-8")
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text("#!/bin/bash\necho 'cache 500 -> 300 MB 2 files 0.1 s'\n", encoding="utf-8")
+        ssh_stub.chmod(0o755)
+        denv = os.environ.copy()
+        denv["PATH"] = f"{fake_bin}:{denv.get('PATH', '')}"
+        denv["PC_PLACES_STATE_DIR"] = str(state)
+        denv["PC_DROP_SLEEP"] = "0"
+        denv["PC_WIN_FREE_CMD"] = "-read.sh"
+        rd = subprocess.run(["bash", str(DROP)], cwd=str(self.tmp), capture_output=True, text=True, env=denv)
+        self.assertEqual(rd.returncode, 0, rd.stderr)
+        self.assertIn("Windows 1400 -> 4000 MB", (state / "drops.log").read_text(encoding="utf-8").splitlines()[-1])
+
+        # Failing reader exits non-zero, writes stderr, and logs AFTER as unknown (not stale 4000).
+        fail_reader = self.tmp / "fail-read.sh"
+        fail_reader.write_text("#!/bin/bash\nexit 17\n", encoding="utf-8")
+        fail_reader.chmod(0o755)
+        denv["PC_WIN_FREE_CMD"] = str(fail_reader)
+        rf = subprocess.run(["bash", str(DROP)], cwd=str(self.tmp), capture_output=True, text=True, env=denv)
+        self.assertEqual(rf.returncode, 17, rf.stderr)
+        self.assertIn("win-free command failed (exit 17)", rf.stderr)
+        self.assertIn("Windows 4000 -> unknown MB", (state / "drops.log").read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_better_waits_escapes_glob_and_handles_dir_or_unreadable_marker(self):
+        state = self.tmp / "state[1]"
+        state.mkdir()
+        mod = load_script("pc_places_start_glob", START)
+        with mock.patch.object(mod, "STATE", str(state)):
+            # Live marker inside a directory with glob metacharacters must still block lower rank.
+            live_fd = mod.lock("first-r2-888888.lock")
+            try:
+                with mod.gate_lock():
+                    self.assertEqual(mod.better_waits("first-r3-1.lock", 3, 10, False, False), 2)
+            finally:
+                os.close(live_fd)
+            (state / "first-r2-888888.lock").unlink()
+
+            # A directory named like a marker must be skipped without crashing.
+            (state / "first-r2-999.lock").mkdir()
+            with mod.gate_lock():
+                self.assertIsNone(mod.better_waits("first-r3-1.lock", 3, 10, False, False))
+
+            # An unreadable marker (PermissionError / OSError) must fail closed without crashing.
+            unreadable = state / "first-r1-777.lock"
+            unreadable.write_bytes(b"")
+            real_open = os.open
+
+            def fake_open(path, flags, *args):
+                if str(path) == str(unreadable):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_open(path, flags, *args)
+
+            with mock.patch.object(mod.os, "open", side_effect=fake_open):
+                with mod.gate_lock():
+                    self.assertEqual(mod.better_waits("first-r3-1.lock", 3, 10, False, False), 1)
+            unreadable.unlink()
+
+            # An OSError while reading a marker must also fail closed without crashing.
+            bad_read = state / "first-r2-666.lock"
+            bad_read.write_bytes(b"")
+            with mock.patch.object(mod.os, "read", side_effect=OSError("I/O error")):
+                with mod.gate_lock():
+                    self.assertEqual(mod.better_waits("first-r3-1.lock", 3, 10, False, False), 2)
+            bad_read.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
