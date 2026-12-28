@@ -14229,8 +14229,12 @@ fn r92_share_dir_heals_0700_under_same_and_rejects_symlink() {
 // spec: specs/ap/deliver.md#R92
 #[test]
 fn r92_feed_write_failure_restores_previous_or_removes_new_schema() {
-    let feed_tmp =
-        |w: &W| w.p(&format!("bin/.{DASHBOARD_FEED}.ap-deliver-{}.tmp", std::process::id()));
+    let feed_tmp = |w: &W| {
+        w.p(&format!(
+            "bin/.{DASHBOARD_FEED}.ap-deliver-{}.tmp",
+            std::process::id()
+        ))
+    };
 
     // 1) Existing previous schema bytes are restored with mode `0644` when feed write fails.
     let mut w = W::new();
@@ -14343,7 +14347,11 @@ fn r92_observatory_page_pending_marker_retries_and_clears_when_unit_absent() {
         std::fs::write(r92_marker_path(&w), c(2)).unwrap();
         let (v, exit) = w.run();
         assert_eq!((end(&v), exit), (("current", ""), 0), "{case}: {v}");
-        assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], want_result, "{case}");
+        assert_eq!(
+            r92_row(&v, OBSERVATORY_PAGE)["result"],
+            want_result,
+            "{case}"
+        );
         assert!(
             w.systemctl()
                 .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}")),
