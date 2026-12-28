@@ -6415,7 +6415,7 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
             feed.bytes = None;
             schema.bytes = None;
         } else if let Some(dir_file) = ensure_share_dir_0755(&share_dir) {
-            use std::os::unix::fd::AsRawFd;
+            use std::os::fd::AsRawFd;
             let share_fd_path = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
             let share_fd_file = format!("{share_fd_path}/{DASHBOARD_SCHEMA_NAME}");
             let mut schema_wrote = false;
