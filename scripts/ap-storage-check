@@ -975,7 +975,20 @@ def evaluate_latency_from_pg(
         "SELECT outcome, COALESCE(code, ''), elapsed_ms "
         f'FROM "{pg_schema}"."fn_calls" '
         f"WHERE kind = 'sql' AND called_at >= {cutoff_epoch} "
+        "AND outcome = 'answered' "
+        "AND LOWER(COALESCE(code, '')) NOT LIKE '%timeout%' "
+        "AND LOWER(COALESCE(code, '')) NOT LIKE '%timed_out%' "
         f"ORDER BY seq DESC LIMIT {max_rows}; "
+        "SELECT '__excluded_counts__', "
+        "COUNT(*) FILTER (WHERE outcome = 'refused')::text, "
+        "COUNT(*) FILTER ("
+        "WHERE LOWER(COALESCE(code, '')) LIKE '%timeout%' "
+        "OR LOWER(COALESCE(code, '')) LIKE '%timed_out%' "
+        "OR LOWER(COALESCE(outcome, '')) LIKE '%timeout%' "
+        "OR LOWER(COALESCE(outcome, '')) LIKE '%timed_out%'"
+        ") "
+        f'FROM "{pg_schema}"."fn_calls" '
+        f"WHERE kind = 'sql' AND called_at >= {cutoff_epoch}; "
         "COMMIT;"
     )
     try:
@@ -997,6 +1010,19 @@ def evaluate_latency_from_pg(
         if len(row) != 3:
             return _fail("unexpected_row_shape")
         outcome, code, raw_ms = row[0] or "", row[1] or "", row[2]
+        if outcome == "__excluded_counts__":
+            if code == "" or raw_ms is None:
+                return _fail("invalid_excluded_counts")
+            try:
+                ref_n = int(code)
+                to_n = int(raw_ms)
+            except (ValueError, TypeError):
+                return _fail("invalid_excluded_counts")
+            if ref_n < 0 or to_n < 0:
+                return _fail("invalid_excluded_counts")
+            excluded_refused += ref_n
+            excluded_timed_out += to_n
+            continue
         code_low = code.lower()
         outcome_low = outcome.lower()
         is_timeout = (
