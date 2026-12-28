@@ -3,6 +3,7 @@ Description=ap-battery-guard: hold PC and cancelably power off Windows at low ba
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=!/run/systemd/transient/lead-battery-guard.service
 
 [Service]
 Type=simple

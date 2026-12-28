@@ -9,17 +9,25 @@ Acting:
   1. Apply a hold on host "pc" in the store (ap check then skips the PC, reason pc_held).
   2. Stop running check sandboxes on the PC (bwrap processes owned by apcheck only).
   3. Notify each open non-excluded AGY pane discovered dynamically via `herdr pane list`.
-  4. Schedule a cancelable 120-second Windows shutdown if mains power is still absent.
+  4. Schedule a cancelable 120-second Windows shutdown only on confirmed mains_online == 0.
 
 Lifting the hold requires the owner's word.
 """
+import errno
+import fcntl
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
 
+DEFAULT_STATE_DIR = "/var/lib/agent-platform/battery-guard"
 DEFAULT_LOG = "/var/lib/agent-platform/battery-guard/battery.log"
+DEFAULT_POLICY = "/etc/agent-platform/policy.json"
 DEFAULT_LIMIT = 10
 ACTOR = "ap-battery-guard"
 NS = {"instance": "vps://palantirkc", "account": "root"}
@@ -32,6 +40,31 @@ READ_CMD = (
 )
 SSH_PC = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "apcheck@ap-checks"]
 EXCLUDED_PATH_TOKENS = ("edu-", "academy", "studio", "phone")
+MAX_TARGET_BYTES = 4096
+MAX_STATE_BYTES = 16384
+MAX_PATH_LEN = 1024
+CONFIRM_POLLS = 9
+CONFIRM_SLEEP_SECONDS = 10
+CANCEL_POLLS = 12
+CANCEL_SLEEP_SECONDS = 10
+POST_SHUTDOWN_WAIT_SECONDS = 150
+
+_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+_TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
+_PANE_ID_RE = re.compile(r"\A[A-Za-z0-9:._][A-Za-z0-9:._-]*\Z")
+
+
+def state_dir():
+    return os.environ.get("AP_BATTERY_STATE_DIR") or DEFAULT_STATE_DIR
+
+
+def lock_path():
+    return os.environ.get("AP_BATTERY_LOCK") or os.path.join(state_dir(), "guard.lock")
+
+
+def state_path():
+    return os.path.join(state_dir(), "state.json")
 
 
 def log_path():
@@ -64,18 +97,249 @@ def say(text):
         fh.write(line + "\n")
 
 
+def acquire_lock(path=None):
+    """Acquire a non-blocking exclusive flock; return fd, or None if already held."""
+    target = lock_path() if path is None else path
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("lock_unsafe")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def load_state(path=None):
+    """Load persisted incident state from state.json, or return None if absent/invalid."""
+    target = state_path() if path is None else path
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        say(f"state unreadable: {type(exc).__name__}")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_STATE_BYTES:
+            say("state unsafe or oversized")
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_STATE_BYTES + 1)
+    except OSError as exc:
+        say(f"state read error: {type(exc).__name__}")
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > MAX_STATE_BYTES:
+        say("state oversized")
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        say("state invalid json")
+        return None
+    if not isinstance(data, dict):
+        say("state not object")
+        return None
+    req_id = data.get("request_id")
+    if not isinstance(req_id, str) or not req_id.strip():
+        say("state missing request_id")
+        return None
+    return data
+
+
+def save_state(state, path=None):
+    """Atomically write incident state via temp file + fsync + os.replace."""
+    target = state_path() if path is None else path
+    parent = os.path.dirname(os.path.abspath(target))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def clear_state(path=None):
+    target = state_path() if path is None else path
+    try:
+        os.unlink(target)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        say(f"state clear error: {type(exc).__name__}")
+
+
+def _has_bad_str(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def ssh_ok(value: object) -> bool:
+    if not isinstance(value, str) or "@" not in value:
+        return False
+    user, host = value.split("@", 1)
+    return bool(_SSH_USER_RE.match(user) and _SSH_HOST_RE.match(host))
+
+
+def target_path_ok(value: object) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_PATH_LEN
+        or not value.startswith("/")
+        or not _TARGET_PATH_RE.fullmatch(value)
+    ):
+        return False
+    parts = value[1:].split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def read_windows_target_path(policy_path=None) -> str:
+    """Return validated hosts.pc.windows.target from policy, or raise ValueError(short_kind)."""
+    path = policy_path or os.environ.get("AP_POLICY_FILE") or DEFAULT_POLICY
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        raise ValueError("policy_missing") from None
+    except OSError:
+        raise ValueError("policy_unreadable") from None
+    try:
+        policy = json.loads(raw)
+    except ValueError:
+        raise ValueError("policy_invalid_json") from None
+    if not isinstance(policy, dict):
+        raise ValueError("policy_not_object")
+    hosts = policy.get("hosts")
+    if not isinstance(hosts, dict):
+        raise ValueError("policy_hosts_invalid")
+    pc = hosts.get("pc")
+    if not isinstance(pc, dict):
+        raise ValueError("policy_hosts_pc_invalid")
+    win = pc.get("windows")
+    if not isinstance(win, dict) or "target" not in win:
+        raise ValueError("policy_hosts_pc_windows_invalid")
+    target_path = win["target"]
+    if not target_path_ok(target_path):
+        raise ValueError("policy_hosts_pc_windows_target_invalid")
+    return target_path
+
+
+def read_target_file(target_path: str) -> tuple[str, str]:
+    """Read (ssh, identity) from the local target file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise ValueError("target_missing") from None
+        if exc.errno in (
+            errno.ELOOP,
+            errno.EACCES,
+            errno.EPERM,
+            errno.EISDIR,
+            errno.ENOTDIR,
+        ):
+            raise ValueError("target_unsafe") from None
+        raise ValueError("target_missing") from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("target_unsafe")
+        if st.st_uid != os.geteuid():
+            raise ValueError("target_unsafe")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise ValueError("target_unsafe")
+        if st.st_size > MAX_TARGET_BYTES:
+            raise ValueError("target_invalid")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_TARGET_BYTES + 1)
+    except ValueError:
+        raise
+    except OSError:
+        raise ValueError("target_missing") from None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw) > MAX_TARGET_BYTES:
+        raise ValueError("target_invalid")
+    try:
+        text = raw.decode("utf-8")
+        data = json.loads(text)
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("target_invalid") from None
+    if not isinstance(data, dict) or set(data.keys()) != {"ssh", "identity"}:
+        raise ValueError("target_invalid")
+    ssh_target = data["ssh"]
+    identity = data["identity"]
+    if not isinstance(ssh_target, str) or _has_bad_str(ssh_target) or not ssh_ok(ssh_target):
+        raise ValueError("target_invalid")
+    if not isinstance(identity, str) or not identity.startswith("/") or _has_bad_str(identity):
+        raise ValueError("target_invalid")
+    return ssh_target, identity
+
+
 def read_battery():
     try:
         r = subprocess.run(SSH_PC + [READ_CMD], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             return None
         a, c, e, f, p = (int(x) for x in r.stdout.split())
+        if a not in (0, 1):
+            return None
         return a, c, e, f, p
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
-def build_hold_body(verb, now=None):
+def build_hold_body(verb, now=None, request_id=None):
     body = {
         "action_type": "set_hold",
         "parameters": {
@@ -89,13 +353,16 @@ def build_hold_body(verb, now=None):
         "role": "lead",
     }
     if verb == "apply":
-        ts = int(time.time() if now is None else now)
-        body["request_id"] = f"pc-battery-hold-{ts}"
+        if request_id is not None:
+            body["request_id"] = request_id
+        else:
+            ts = int(time.time() if now is None else now)
+            body["request_id"] = f"pc-battery-hold-{ts}"
     return body
 
 
-def hold(verb):
-    body = build_hold_body(verb)
+def hold(verb, request_id=None):
+    body = build_hold_body(verb, request_id=request_id)
     r = subprocess.run(
         ["ont", "action", verb],
         input=json.dumps(body),
@@ -108,15 +375,21 @@ def hold(verb):
 
 
 def is_excluded_pane(pane):
-    """Return True if a pane's cwd or foreground_cwd matches any excluded path token."""
+    """Return True if neither cwd/foreground_cwd is a non-empty string or any matches excluded tokens."""
+    has_valid_path = False
     for key in ("cwd", "foreground_cwd"):
         val = pane.get(key)
-        if not isinstance(val, str):
+        if not isinstance(val, str) or not val.strip():
             continue
+        has_valid_path = True
         low = val.lower()
         if any(tok in low for tok in EXCLUDED_PATH_TOKENS):
             return True
-    return False
+    return not has_valid_path
+
+
+def pane_id_ok(value):
+    return isinstance(value, str) and bool(_PANE_ID_RE.fullmatch(value))
 
 
 def parse_herdr_panes(raw_json):
@@ -144,8 +417,8 @@ def parse_herdr_panes(raw_json):
         if is_excluded_pane(pane):
             continue
         pane_id = pane.get("pane_id")
-        if isinstance(pane_id, str) and pane_id.strip():
-            targets.append(pane_id.strip())
+        if pane_id_ok(pane_id):
+            targets.append(pane_id)
     return targets
 
 
@@ -161,8 +434,28 @@ def discover_agy_panes():
         return []
 
 
+def build_notify_message(hold_rc):
+    if hold_rc == 0:
+        return (
+            "ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
+            "the PC is held and your checks there were ended; that failure is no fault of your code. "
+            "Use the free hosted check of the public repositories instead; no build or test on this server. "
+            "What needs the PC is written into your HANDOVER-RESET.md as the next step."
+        )
+    return (
+        f"ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
+        f"the hold on the PC failed or was refused (rc={hold_rc}), and your checks there were ended; "
+        "that failure is no fault of your code. Do not assume the PC is held; "
+        "use the free hosted check of the public repositories instead; no build or test on this server. "
+        "What needs the PC is written into your HANDOVER-RESET.md as the next step."
+    )
+
+
 def notify_panes(panes, message):
     for pane_id in panes:
+        if not pane_id_ok(pane_id):
+            say("skipped invalid pane_id")
+            continue
         try:
             q = subprocess.run(["herdr", "agent", "prompt", pane_id, message], capture_output=True, text=True, timeout=20)
             say(f"{pane_id} told rc={q.returncode}")
@@ -170,31 +463,38 @@ def notify_panes(panes, message):
             say(f"{pane_id} notify error: {type(exc).__name__}")
 
 
-def windows(args):
-    with open("/etc/agent-platform/policy.json", encoding="utf-8") as fh:
-        target_path = json.load(fh)["hosts"]["pc"]["windows"]["target"]
-    with open(target_path, encoding="utf-8") as fh:
-        target = json.load(fh)
-    r = subprocess.run(
-        [
-            "ssh",
-            "-i",
-            target["identity"],
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=12",
-            target["ssh"],
-            "/mnt/c/Windows/System32/shutdown.exe " + args,
-        ],
-        capture_output=True,
-        timeout=40,
-    )
-    return r.returncode
+def windows(args, policy_path=None):
+    try:
+        target_path = read_windows_target_path(policy_path=policy_path)
+        ssh_target, identity = read_target_file(target_path)
+    except ValueError as exc:
+        say(f"windows target error: {exc}")
+        return 1
+    try:
+        r = subprocess.run(
+            [
+                "ssh",
+                "-i",
+                identity,
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=12",
+                "--",
+                ssh_target,
+                "/mnt/c/Windows/System32/shutdown.exe " + args,
+            ],
+            capture_output=True,
+            timeout=40,
+        )
+        return r.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        say(f"windows ssh error: {type(exc).__name__}")
+        return 1
 
 
 def update_low_streak(reading, low_count, limit):
@@ -202,7 +502,7 @@ def update_low_streak(reading, low_count, limit):
     if reading is None:
         return 0, False
     mains_online, capacity = reading[0], reading[1]
-    if not mains_online and capacity <= limit:
+    if mains_online == 0 and capacity <= limit:
         nxt = low_count + 1
         return nxt, nxt >= 2
     return 0, False
@@ -218,64 +518,157 @@ def main(argv=None):
         sys.stderr.write(__doc__)
         return 2
 
-    limit = battery_limit()
-    last = None
-    low = 0
-    capacity = None
-    while True:
-        reading = read_battery()
-        if reading is None:
-            if last != "off":
-                say("PC does not answer")
-                last = "off"
-            low = 0
-            time.sleep(60)
-            continue
-        mains_online, capacity, energy_now, energy_full, power_now = reading
-        if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
-            mins = (
-                ""
-                if mains_online or not power_now
-                else ", about %d min to %d %%" % (max(0, (energy_now - energy_full * limit / 100) / power_now * 60), limit)
-            )
-            say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
-            last = (mains_online, capacity)
-        low, triggered = update_low_streak(reading, low, limit)
-        if triggered:
-            break
-        time.sleep(20 if low else 60)
-
-    say("LIMIT reached at %d %%" % capacity)
-    say("hold: %s" % (hold("apply"),))
-    r = subprocess.run(
-        SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    say("sandboxes left on the PC: %s" % r.stdout.strip())
-    msg = (
-        "ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
-        "the PC is held and your checks there were ended; that failure is no fault of your code. "
-        "Use the free hosted check of the public repositories instead; no build or test on this server. "
-        "What needs the PC is written into your HANDOVER-RESET.md as the next step."
-    )
-    notify_panes(discover_agy_panes(), msg)
-    reading = read_battery()
-    if reading and reading[0]:
-        say("mains is back: power stays on")
+    try:
+        lock_fd = acquire_lock()
+    except (OSError, ValueError) as exc:
+        say(f"lock error: {type(exc).__name__}")
+        return 1
+    if lock_fd is None:
+        say("another instance holds the lock; exiting")
         return 0
-    notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
-    say("shutdown asked, rc=%s" % windows(notice))
-    for _ in range(9):
-        time.sleep(10)
+
+    try:
+        limit = battery_limit()
+        state = load_state()
+        if state is None:
+            last = None
+            low = 0
+            capacity = None
+            while True:
+                reading = read_battery()
+                if reading is None:
+                    if last != "off":
+                        say("PC does not answer")
+                        last = "off"
+                    low = 0
+                    time.sleep(60)
+                    continue
+                mains_online, capacity, energy_now, energy_full, power_now = reading
+                if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
+                    mins = (
+                        ""
+                        if mains_online or not power_now
+                        else ", about %d min to %d %%"
+                        % (max(0, (energy_now - energy_full * limit / 100) / power_now * 60), limit)
+                    )
+                    say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
+                    last = (mains_online, capacity)
+                low, triggered = update_low_streak(reading, low, limit)
+                if triggered:
+                    break
+                time.sleep(20 if low else 60)
+
+            now_ts = int(time.time())
+            state = {
+                "request_id": f"pc-battery-hold-{now_ts}",
+                "started_at": now_ts,
+                "limit": limit,
+                "capacity": capacity,
+                "hold_done": False,
+                "hold_rc": None,
+                "killed": False,
+                "notified": False,
+                "shutdown_asked": False,
+                "shutdown_rc": None,
+            }
+            save_state(state)
+            say("LIMIT reached at %d %%" % capacity)
+        else:
+            limit = state.get("limit", limit)
+            say("resuming active incident %s" % state["request_id"])
+
+        if not state.get("hold_done"):
+            try:
+                hold_rc, hold_detail = hold("apply", request_id=state["request_id"])
+                say("hold: (%s, %r)" % (hold_rc, hold_detail))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                hold_rc = -1
+                say(f"hold error: {type(exc).__name__}")
+            state["hold_rc"] = hold_rc
+            state["hold_done"] = True
+            save_state(state)
+
+        if not state.get("killed"):
+            try:
+                r = subprocess.run(
+                    SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                say("sandboxes left on the PC: %s" % r.stdout.strip())
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                say(f"sandbox kill error: {type(exc).__name__}")
+            state["killed"] = True
+            save_state(state)
+
+        if not state.get("notified"):
+            msg = build_notify_message(state.get("hold_rc"))
+            notify_panes(discover_agy_panes(), msg)
+            state["notified"] = True
+            save_state(state)
+
+        if not state.get("shutdown_asked"):
+            notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
+            logged_unreadable = False
+            reading = None
+            for attempt in range(CONFIRM_POLLS):
+                reading = read_battery()
+                if reading is not None:
+                    break
+                if not logged_unreadable:
+                    say("battery unreadable after notify; waiting for confirmed mains state before shutdown")
+                    logged_unreadable = True
+                if attempt + 1 < CONFIRM_POLLS:
+                    time.sleep(CONFIRM_SLEEP_SECONDS)
+            if reading is None:
+                say("battery still unreadable after notify; not scheduling Windows shutdown")
+                clear_state()
+                return 0
+            if reading[0] == 1:
+                say("mains is back: power stays on")
+                clear_state()
+                return 0
+            state["shutdown_asked"] = True
+            save_state(state)
+            rc = windows(notice)
+            say("shutdown asked, rc=%s" % rc)
+            state["shutdown_rc"] = rc
+            if rc != 0:
+                state["shutdown_asked"] = False
+                save_state(state)
+                say("shutdown command failed; not entering cancel loop")
+                clear_state()
+                return 0
+            save_state(state)
+
+        logged_cancel_unreadable = False
+        for _ in range(CANCEL_POLLS):
+            time.sleep(CANCEL_SLEEP_SECONDS)
+            reading = read_battery()
+            if reading is None:
+                if not logged_cancel_unreadable:
+                    say("battery unreadable during shutdown countdown; continuing to poll for mains return")
+                    logged_cancel_unreadable = True
+                continue
+            logged_cancel_unreadable = False
+            if reading[0] == 1:
+                rc = windows("/a")
+                say("mains is back: shutdown called off, rc=%s" % rc)
+                clear_state()
+                return 0
+        time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
         reading = read_battery()
-        if reading and reading[0]:
-            say("mains is back: shutdown called off, rc=%s" % windows("/a"))
+        if reading is not None and reading[0] == 1:
+            rc = windows("/a")
+            say("mains is back: shutdown called off, rc=%s" % rc)
+            clear_state()
             return 0
-    time.sleep(150)
-    say("PC still answers" if read_battery() else "PC is off")
-    return 0
+        say("PC still answers" if reading is not None else "PC is off")
+        clear_state()
+        return 0
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
