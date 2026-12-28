@@ -118,6 +118,7 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertIn("Restart=on-failure", lines)
         self.assertIn("RestartSec=30", lines)
         self.assertIn('Environment="HOME=/root"', lines)
+        self.assertIn("Environment=ONT_ROLE=lead", lines)
         self.assertIn(
             "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-battery-guard",
             lines,
