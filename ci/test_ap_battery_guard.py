@@ -64,8 +64,12 @@ class BatteryGuardTests(unittest.TestCase):
 
     def _write_policy_and_target(self, target_content, target_mode=0o600, symlink=False):
         target = self.tmp / "win-target.json"
+        if target.is_symlink() or target.exists():
+            target.unlink()
         if symlink:
             real = self.tmp / "win-target-real.json"
+            if real.is_symlink() or real.exists():
+                real.unlink()
             real.write_bytes(target_content if isinstance(target_content, bytes) else target_content.encode("utf-8"))
             os.chmod(real, target_mode)
             os.symlink(real, target)
