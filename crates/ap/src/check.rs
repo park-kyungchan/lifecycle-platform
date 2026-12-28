@@ -4029,7 +4029,13 @@ impl Filter {
         }
     }
     /// At the end of the stream: what was held back, unless it was the status line.
+    /// An unterminated final trailer fails closed instead of leaving an earlier one standing.
     pub fn finish(&mut self) -> Vec<u8> {
+        if self.pending.starts_with(&self.marker) {
+            self.status = None;
+            self.min_wsl_available_mb = None;
+            self.queue_timeout = false;
+        }
         std::mem::take(&mut self.pending)
     }
 }
@@ -6280,6 +6286,24 @@ exec /usr/bin/git "$@"
         assert!(out.is_empty());
         assert!(!f.queue_timeout);
         assert_eq!(f.status, None);
+        // Unterminated final trailer cut at every byte after its marker fails closed.
+        let marker = format!("\0ap-check {nonce} ");
+        let final_trailer = format!("{marker}1 8000\n");
+        for forged in [
+            format!("{marker}0 9999\n"),
+            format!("{marker}queue_timeout -\n"),
+        ] {
+            for end in marker.len()..final_trailer.len() {
+                let mut stream = forged.clone();
+                stream.push_str(&final_trailer[..end]);
+                let mut f = Filter::new(nonce);
+                let _ = f.feed(stream.as_bytes());
+                let _ = f.finish();
+                assert_eq!(f.status, None, "forged={forged:?} end={end}");
+                assert_eq!(f.min_wsl_available_mb, None, "forged={forged:?} end={end}");
+                assert!(!f.queue_timeout, "forged={forged:?} end={end}");
+            }
+        }
     }
 
     // spec: specs/ap/check.md#R8

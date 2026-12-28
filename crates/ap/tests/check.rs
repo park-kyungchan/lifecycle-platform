@@ -5223,7 +5223,14 @@ fn r10_r11_pc_cmd_timeout_buffer_and_term_trailer_never_reruns_locally() {
         "expected exactly one trailer, got: {err_text:?}"
     );
     assert!(!work.join(format!("tmp/{nonce}.in")).exists());
-    assert!(!work.join(format!("tmp/{nonce}")).exists());
+    let tmp_entries: Vec<_> = fs::read_dir(work.join("tmp"))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        tmp_entries.is_empty(),
+        "work/tmp must be empty after SIGTERM, found: {tmp_entries:?}"
+    );
     // 4. Pre-start SIGTERM (while blocked on per-key flock) emits NO trailer (keeps pc_lost fallback).
     let nonce2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     fs::create_dir_all(work.join("locks")).unwrap();
