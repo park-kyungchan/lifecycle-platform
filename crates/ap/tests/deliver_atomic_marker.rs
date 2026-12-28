@@ -87,6 +87,7 @@ fn scratch_dir(label: &str) -> PathBuf {
         "ont-bin",
         "ont-state/ont/v2",
         "units",
+        "share",
     ] {
         fs::create_dir_all(d.join(sub)).unwrap();
     }
@@ -618,6 +619,7 @@ impl System for Mock {
     fn environment(&self) -> Vec<(String, String)> {
         let mut env = vec![
             ("AP_INSTALL_DIR".into(), self.p("bin")),
+            ("AP_SHARE_DIR".into(), self.p("share")),
             ("AP_BACKUP_DIR".into(), self.p("backup")),
             ("AP_CONTENT_DST".into(), self.p("dst")),
             ("AP_CONTENT_BACKUP_DIR".into(), self.p("content-backup")),
