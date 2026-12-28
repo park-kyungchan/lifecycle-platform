@@ -1073,6 +1073,120 @@ class AgyPrunePolicyTests(unittest.TestCase):
         self.assertGreater(out["reasons"].get("changed", 0), 0)
         self.assertGreater(out["reasons"].get("extra_file", 0), 0)
 
+    # spec: specs/ap/archive.md#R64
+    def test_prune_never_deletes_outside_the_conversations(self):
+        def rewrite_manifest(h, rows):
+            rows = sorted(rows, key=lambda row: row["path"])
+            h.rows = rows
+            man_bytes = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
+            h.sha = hashlib.sha256(man_bytes).hexdigest()
+            with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+                gz.write(man_bytes)
+            os.chmod(os.path.join(h.state, f"{h.rid}.manifest.gz"), 0o600)
+            h.rec.update(files=len(rows), bytes=sum(row["size"] for row in rows), sha256=h.sha)
+            h.write_log([h.rec])
+
+        def read_bytes(path):
+            self.assertTrue(os.path.lexists(path), f"missing {path}")
+            self.assertFalse(os.path.islink(path), f"unexpected symlink {path}")
+            with open(path, "rb") as f:
+                return f.read()
+
+        with self.subTest(cell="a_outside_rows_beside_good_conversation"):
+            r = self._subroot("outside-a")
+            nd = os.path.join(r, "work", "plain")
+            os.makedirs(nd, exist_ok=True)
+            protected = [
+                (".claude-api/x", b"claude-api-bytes"),
+                (".hindsight-recovery/x", b"hindsight-bytes"),
+                ("platforms/agent-vps-operations/AGENTS.md", b"agents-md-bytes"),
+                (".gemini/other/x", b"gemini-other-bytes"),
+                (".gemini/antigravity-cli/settings.json", b'{"settings":true}'),
+            ]
+            prot_files = [(_write_ts(os.path.join(r, rel_p), body), body) for rel_p, body in protected]
+            h = Harness(self.ap, r, [(UUID_N, [f"file://{nd}"], b"good-bytes")])
+            rewrite_manifest(h, h.rows + [_manifest_row(p) for p, _ in prot_files])
+
+            out = h.run()
+            self.assertEqual(out["state"], "closed")
+            for p, body in prot_files:
+                self.assertEqual(read_bytes(p), body, f"outside file altered or missing: {p}")
+            self.assertFalse(os.path.lexists(h.unit_files[UUID_N]["note"]))
+            self.assertFalse(os.path.lexists(h.unit_files[UUID_N]["db"]))
+            self.assertFalse(os.path.lexists(h.unit_files[UUID_N]["brain"]))
+            self.assertEqual(out["deleted"], 2)
+            self.assertEqual(out["kept_protected"], len(prot_files))
+
+        with self.subTest(cell="b_dotdot_row_from_conversation"):
+            r = self._subroot("outside-b")
+            nd = os.path.join(r, "work", "plain")
+            os.makedirs(nd, exist_ok=True)
+            target_body = b"outside-dotdot-target"
+            target = _write_ts(os.path.join(r, ".hindsight-recovery", "target.txt"), target_body)
+            h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"unit-note")])
+            brain = h.unit_files[UUID_1]["brain"]
+            rel_up = os.path.relpath(target, brain)
+            self.assertIn("..", rel_up.split("/"))
+            dotdot_path = f"{brain.lstrip('/')}/{rel_up}"
+            self.assertEqual(os.path.normpath("/" + dotdot_path), os.path.normpath(target))
+            dotdot_row = _manifest_row(target)
+            dotdot_row["path"] = dotdot_path
+            rewrite_manifest(h, h.rows + [dotdot_row])
+
+            out = h.run()
+            self.assertEqual(out["state"], "closed")
+            self.assertEqual(read_bytes(target), target_body)
+            self.assertEqual(out["deleted"], 0)
+            self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
+            self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["note"]))
+
+        with self.subTest(cell="c_brain_dir_replaced_by_symlink"):
+            r = self._subroot("outside-c")
+            nd = os.path.join(r, "work", "plain")
+            os.makedirs(nd, exist_ok=True)
+            note_body = b"behind-symlink-bytes"
+            h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], note_body)])
+            brain = h.unit_files[UUID_1]["brain"]
+            orig_note_row = next(row for row in h.rows if row["path"].endswith("note.txt"))
+            outside_dir = os.path.join(r, ".hindsight-recovery", "moved-brain")
+            os.makedirs(os.path.dirname(outside_dir), exist_ok=True)
+            os.rename(brain, outside_dir)
+            os.symlink(outside_dir, brain)
+            outside_note = os.path.join(outside_dir, "sub", "note.txt")
+            st_after = os.lstat(outside_note)
+            self.assertEqual(
+                (st_after.st_ino, st_after.st_size, st_after.st_mtime_ns, st_after.st_ctime_ns),
+                (orig_note_row["st_ino"], orig_note_row["size"], orig_note_row["mtime_ns"], orig_note_row["ctime_ns"]),
+            )
+
+            out = h.run()
+            self.assertEqual(out["state"], "closed")
+            self.assertEqual(read_bytes(outside_note), note_body)
+            self.assertTrue(os.path.islink(brain))
+            self.assertEqual(out["deleted"], 0)
+            self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
+
+        with self.subTest(cell="d_second_hard_link_in_hindsight_recovery"):
+            r = self._subroot("outside-d")
+            nd = os.path.join(r, "work", "plain")
+            os.makedirs(nd, exist_ok=True)
+            note_body = b"hardlinked-bytes"
+            h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], note_body)])
+            note = h.unit_files[UUID_1]["note"]
+            second = os.path.join(r, ".hindsight-recovery", "linked-note.txt")
+            os.makedirs(os.path.dirname(second), exist_ok=True)
+            os.link(note, second)
+            rewrite_manifest(h, [_manifest_row(note), _manifest_row(h.unit_files[UUID_1]["db"])])
+            self.assertEqual(os.lstat(note).st_nlink, 2)
+            self.assertEqual(os.lstat(note).st_ino, os.lstat(second).st_ino)
+
+            out = h.run()
+            self.assertEqual(out["state"], "closed")
+            self.assertEqual(read_bytes(note), note_body)
+            self.assertEqual(read_bytes(second), note_body)
+            self.assertEqual(out["deleted"], 0)
+            self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
+
 
 import re as _re
 
@@ -1510,6 +1624,476 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
                             s.unlock()
                 with open(log_before, "rb") as f:
                     self.assertEqual(f.read(), raw_before)
+
+    # spec: specs/ap/archive.md#R64
+    def _setup_restorable(self, name):
+        r = os.path.join(self.tmp.name, name)
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"delete-me")], state="restorable")
+        store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        return h, store, "pol-ok"
+
+    def _run_restorable(self, h, store, cli_key, unlink_hook=None, dry_run=False, append_hook=None):
+        ap = self.ap
+        orig_unlink = os.unlink
+        orig_append = ap.State.append
+        unlinked, saved_states = [], []
+
+        def spy_unlink(path, *a, **kw):
+            if unlink_hook is not None:
+                unlink_hook(path, unlinked)
+            unlinked.append(path)
+            return orig_unlink(path, *a, **kw)
+
+        def spy_append(st_self, rec):
+            if append_hook is not None:
+                return append_hook(st_self, rec, orig_append)
+            return orig_append(st_self, rec)
+
+        def track_lock(st_self):
+            orig_lock = ap.State.lock.__wrapped__ if hasattr(ap.State.lock, "__wrapped__") else orig_state_lock
+            orig_lock(st_self)
+            saved_states.append(st_self)
+
+        orig_state_lock = ap.State.lock
+        patches = [
+            mock.patch.dict(os.environ, h.env(), clear=True),
+            mock.patch.object(ap, "ont_raw_envelope", side_effect=store.raw_envelope),
+            mock.patch.object(ap, "ont_fn", side_effect=store.ont_fn),
+            mock.patch.object(ap, "ont", side_effect=store.ont),
+            mock.patch.object(ap, "list_remote", side_effect=h.fake_list_remote),
+            mock.patch.object(ap.os, "unlink", side_effect=spy_unlink),
+            mock.patch.object(ap.State, "append", spy_append),
+            mock.patch.object(ap.State, "lock", track_lock),
+        ]
+        try:
+            for p in patches:
+                p.start()
+            try:
+                out = ap.do_prune_policy(h.rid, h.opts(cli_key, "c1", "a1", "s1", dry_run))
+                return "ok", out, unlinked
+            except ap.Stop as s:
+                return "stop", s, unlinked
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            for s in saved_states:
+                s.unlock()
+
+    def test_prune_begun_mark_lifecycle(self):
+        # 1) Mark is in log.jsonl at the moment of the first unlink
+        h, store, cli_key = self._setup_restorable("mark-first-unlink")
+        seen_at_first = []
+
+        def check_first(_path, unlinked):
+            if not unlinked:
+                seen_at_first.append(h.last_rec())
+
+        kind, res, _ = self._run_restorable(h, store, cli_key, unlink_hook=check_first)
+        self.assertEqual(kind, "ok")
+        self.assertEqual(res["state"], "closed")
+        self.assertEqual(res.get("prune_begun"), cli_key)
+        self.assertEqual(len(seen_at_first), 1)
+        self.assertEqual((seen_at_first[0]["state"], seen_at_first[0].get("prune_begun")), ("restorable", cli_key))
+
+        # 2) SystemExit(143) right after first unlink: mark stays, follow-up finishes to closed
+        h2, store2, cli_key2 = self._setup_restorable("mark-sig-after-unlink")
+        real_unlink = os.unlink
+        hit = []
+
+        def sig_after_first(path, *a, **kw):
+            real_unlink(path, *a, **kw)
+            if not hit:
+                hit.append(path)
+                raise SystemExit(143)
+
+        orig_state_lock = self.ap.State.lock
+        saved2 = []
+        with mock.patch.dict(os.environ, h2.env(), clear=True), \
+             mock.patch.object(self.ap, "ont_raw_envelope", side_effect=store2.raw_envelope), \
+             mock.patch.object(self.ap, "ont_fn", side_effect=store2.ont_fn), \
+             mock.patch.object(self.ap, "ont", side_effect=store2.ont), \
+             mock.patch.object(self.ap, "list_remote", side_effect=h2.fake_list_remote), \
+             mock.patch.object(self.ap.os, "unlink", side_effect=sig_after_first), \
+             mock.patch.object(self.ap.State, "lock", lambda s: (orig_state_lock(s), saved2.append(s))):
+            try:
+                with self.assertRaises(SystemExit) as ctx:
+                    self.ap.do_prune_policy(h2.rid, h2.opts(cli_key2, "c1", "a1", "s1"))
+            finally:
+                for s in saved2:
+                    s.unlock()
+        self.assertEqual(ctx.exception.code, 143)
+        after_kill = h2.last_rec()
+        self.assertEqual((after_kill["state"], after_kill.get("prune_begun")), ("restorable", cli_key2))
+        kind_f, res_f, _ = self._run_restorable(h2, store2, cli_key2)
+        self.assertEqual((kind_f, res_f["state"], res_f.get("prune_begun")), ("ok", "closed", cli_key2))
+
+        # 3) SystemExit(143) between end of loop and "pruned" line: mark stays
+        h3, store3, cli_key3 = self._setup_restorable("mark-sig-before-pruned")
+
+        def sig_before_pruned(st_self, rec, orig_append):
+            if rec.get("state") == "pruned":
+                raise SystemExit(143)
+            return orig_append(st_self, rec)
+
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_restorable(h3, store3, cli_key3, append_hook=sig_before_pruned)
+        self.assertEqual(ctx.exception.code, 143)
+        self.assertEqual((h3.last_rec()["state"], h3.last_rec().get("prune_begun")), ("restorable", cli_key3))
+
+        # 4) delete_failed on the very first file: no mark afterwards, record as before
+        h4, store4, cli_key4 = self._setup_restorable("mark-delete-failed-first")
+        orig_rec4 = dict(h4.last_rec())
+
+        def fail_first_unlink(_path, _unlinked):
+            raise OSError(13, "permission denied")
+
+        kind4, res4, _ = self._run_restorable(h4, store4, cli_key4, unlink_hook=fail_first_unlink)
+        self.assertEqual((kind4, res4.exit_code, res4.code), ("stop", 3, "delete_failed"))
+        self.assertEqual(h4.last_rec(), orig_rec4)
+        self.assertNotIn("prune_begun", h4.last_rec())
+
+        # 5) Same with a mark from an earlier run: it stays
+        h5, store5, cli_key5 = self._setup_restorable("mark-prior-stays")
+        prior_rec = dict(h5.last_rec(), prune_begun="pol-earlier")
+        h5.write_log([prior_rec])
+        kind5, res5, _ = self._run_restorable(h5, store5, cli_key5, unlink_hook=fail_first_unlink)
+        self.assertEqual((kind5, res5.exit_code, res5.code), ("stop", 3, "delete_failed"))
+        self.assertEqual(h5.last_rec().get("prune_begun"), "pol-earlier")
+
+        # 6) Append of the mark failing: no file deleted
+        h6, store6, cli_key6 = self._setup_restorable("mark-append-fails")
+
+        def fail_mark_append(st_self, rec, orig_append):
+            if rec.get("prune_begun"):
+                raise OSError(28, "no space")
+            return orig_append(st_self, rec)
+
+        with self.assertRaises(OSError):
+            self._run_restorable(h6, store6, cli_key6, append_hook=fail_mark_append)
+        self.assertNotIn("prune_begun", h6.last_rec())
+        for uf in h6.unit_files.values():
+            self.assertTrue(os.path.exists(uf["note"]))
+            self.assertTrue(os.path.exists(uf["db"]))
+
+        # 7) Torn last line: mark is readable (newline prepended)
+        h7, store7, cli_key7 = self._setup_restorable("mark-torn-line")
+        log7 = os.path.join(h7.state, "log.jsonl")
+        torn = b'{"id":"torn","state":"restor'
+        with open(log7, "ab") as f:
+            f.write(torn)
+        kind7, res7, _ = self._run_restorable(h7, store7, cli_key7)
+        self.assertEqual((kind7, res7["state"], res7.get("prune_begun")), ("ok", "closed", cli_key7))
+        with open(log7, "rb") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(json.loads(lines[-1]).get("prune_begun"), cli_key7)
+        self.assertIn(torn, lines)
+        st7 = self.ap.State()
+        st7.dir = h7.state
+        st7.log = log7
+        self.assertEqual(st7.records().get(h7.rid, {}).get("prune_begun"), cli_key7)
+        self.assertTrue(any(json.loads(l).get("prune_begun") == cli_key7 for l in lines if l.startswith(b'{"id":"agy-')))
+
+        # 8) Dry run: log is byte for byte the same
+        h8, store8, cli_key8 = self._setup_restorable("mark-dry-run")
+        log8 = os.path.join(h8.state, "log.jsonl")
+        with open(log8, "rb") as f:
+            raw8 = f.read()
+        kind8, res8, unlinked8 = self._run_restorable(h8, store8, cli_key8, dry_run=True)
+        self.assertEqual((kind8, unlinked8, res8["dry_run"]), ("ok", [], True))
+        with open(log8, "rb") as f:
+            self.assertEqual(f.read(), raw8)
+
+        # 9) Short write in State.append raises OSError
+        h9, _, _ = self._setup_restorable("mark-short-write")
+        st9 = self.ap.State()
+        st9.dir = h9.state
+        st9.log = os.path.join(h9.state, "log.jsonl")
+        with mock.patch.object(self.ap.os, "write", return_value=1):
+            with self.assertRaises(OSError):
+                st9.append({"id": "short", "state": "restorable"})
+
+    # spec: specs/ap/archive.md#R64
+    def test_k8_cell_a_file_rewritten_during_mark_write_stays(self):
+        r = os.path.join(self.tmp.name, "k8-cell-a")
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"orig")], state="restorable")
+        brain = h.unit_files[UUID_1]["brain"]
+        note = h.unit_files[UUID_1]["note"]
+        db = h.unit_files[UUID_1]["db"]
+        first_file = _write_ts(os.path.join(brain, "aaa.txt"), b"first-before-note", ts=OLD_TS)
+        os.utime(brain, (OLD_TS, OLD_TS))
+        h.rows.append(_manifest_row(first_file))
+        h.rows.sort(key=lambda row: row["path"])
+        man_bytes = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in h.rows).encode()
+        h.sha = hashlib.sha256(man_bytes).hexdigest()
+        with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+            gz.write(man_bytes)
+        os.chmod(os.path.join(h.state, f"{h.rid}.manifest.gz"), 0o600)
+        h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
+        h.write_log([h.rec])
+        store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        new_bytes = b"rewritten-much-longer-payload"
+        fired = [False]
+
+        def rewrite_on_mark(st_self, rec, orig_append):
+            res = orig_append(st_self, rec)
+            if rec.get("prune_begun") and not fired[0]:
+                fired[0] = True
+                _write_ts(note, new_bytes, ts=OLD_TS + 100)
+            return res
+
+        kind, out, _ = self._run_restorable(h, store, "pol-ok", append_hook=rewrite_on_mark)
+        self.assertTrue(fired[0])
+        self.assertEqual(kind, "ok")
+        self.assertTrue(os.path.exists(first_file))
+        self.assertTrue(os.path.exists(note))
+        with open(note, "rb") as f:
+            self.assertEqual(f.read(), new_bytes)
+        self.assertTrue(os.path.exists(db))
+        self.assertEqual(out["deleted"], 0)
+
+    # spec: specs/ap/archive.md#R64
+    def test_k8_cell_b_active_or_wal_during_mark_write_stays(self):
+        for mode in ("active", "wal"):
+            with self.subTest(mode=mode):
+                r = os.path.join(self.tmp.name, f"k8-cell-b-{mode}")
+                nd = os.path.join(r, "work", "plain")
+                os.makedirs(nd, exist_ok=True)
+                h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"orig")], state="restorable")
+                store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+                note = h.unit_files[UUID_1]["note"]
+                db = h.unit_files[UUID_1]["db"]
+                fired = [False]
+
+                def live_on_mark(st_self, rec, orig_append):
+                    res = orig_append(st_self, rec)
+                    if rec.get("prune_begun") and not fired[0]:
+                        fired[0] = True
+                        if mode == "active":
+                            pdir = os.path.join(h.proc, "777")
+                            os.makedirs(os.path.join(pdir, "fd"), exist_ok=True)
+                            with open(os.path.join(pdir, "cmdline"), "wb") as f:
+                                f.write(f"agy --session {UUID_1}\x00".encode())
+                        else:
+                            _write_ts(db + "-wal", b"wal-grew", ts=OLD_TS + 100)
+                    return res
+
+                kind, out, _ = self._run_restorable(h, store, "pol-ok", append_hook=live_on_mark)
+                self.assertTrue(fired[0])
+                self.assertEqual(kind, "ok")
+                self.assertTrue(os.path.exists(note))
+                self.assertTrue(os.path.exists(db))
+                self.assertEqual(out["deleted"], 0)
+
+    # spec: specs/ap/archive.md#R64
+    def test_k8_cell_c_killed_runs_count_all_deleted_bytes(self):
+        class SilentKill(BaseException):
+            pass
+
+        def setup_two(name):
+            r = os.path.join(self.tmp.name, name)
+            nd = os.path.join(r, "work", "plain")
+            os.makedirs(nd, exist_ok=True)
+            h = Harness(self.ap, r, [
+                (UUID_1, [f"file://{nd}"], b"first-bytes"),
+                (UUID_2, [f"file://{nd}"], b"second-bytes"),
+            ], state="restorable")
+            store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+            total = sum(row["size"] for row in h.rows)
+            return h, store, total
+
+        def run_raw_unlink(h, store, on_unlink=None, append_hook=None):
+            ap = self.ap
+            real_unlink = os.unlink
+            orig_append = ap.State.append
+            orig_lock = ap.State.lock
+            saved = []
+
+            def spy_unlink(path, *a, **kw):
+                ret = real_unlink(path, *a, **kw)
+                if on_unlink is not None:
+                    on_unlink(path)
+                return ret
+
+            def spy_append(st_self, rec):
+                if append_hook is not None:
+                    return append_hook(st_self, rec, orig_append)
+                return orig_append(st_self, rec)
+
+            with mock.patch.dict(os.environ, h.env(), clear=True), \
+                 mock.patch.object(ap, "ont_raw_envelope", side_effect=store.raw_envelope), \
+                 mock.patch.object(ap, "ont_fn", side_effect=store.ont_fn), \
+                 mock.patch.object(ap, "ont", side_effect=store.ont), \
+                 mock.patch.object(ap, "list_remote", side_effect=h.fake_list_remote), \
+                 mock.patch.object(ap.os, "unlink", side_effect=spy_unlink), \
+                 mock.patch.object(ap.State, "append", spy_append), \
+                 mock.patch.object(ap.State, "lock", lambda s: (orig_lock(s), saved.append(s))):
+                try:
+                    return ap.do_prune_policy(h.rid, h.opts("pol-ok", "c1", "a1", "s1"))
+                finally:
+                    for s in saved:
+                        s.unlock()
+
+        # c1: SystemExit(143) after first unlink before anything is counted
+        h1, store1, total1 = setup_two("k8-cell-c1")
+        hit1 = []
+        with self.assertRaises(SystemExit) as ctx1:
+            run_raw_unlink(h1, store1, on_unlink=lambda p: (hit1.append(p), (_ for _ in ()).throw(SystemExit(143))) if not hit1 else None)
+        self.assertEqual(ctx1.exception.code, 143)
+        self.assertEqual(h1.last_rec().get("prune_begun"), "pol-ok")
+        out1 = run_raw_unlink(h1, store1)
+        self.assertEqual(out1["state"], "closed")
+        self.assertEqual(out1["bytes_freed"], total1)
+        self.assertEqual(out1["deleted"], 4)
+
+        # c2: SystemExit(143) between end of loop and pruned
+        h2, store2, total2 = setup_two("k8-cell-c2")
+        def sig_before_pruned(st_self, rec, orig_append):
+            if rec.get("state") == "pruned":
+                raise SystemExit(143)
+            return orig_append(st_self, rec)
+        with self.assertRaises(SystemExit) as ctx2:
+            run_raw_unlink(h2, store2, append_hook=sig_before_pruned)
+        self.assertEqual(ctx2.exception.code, 143)
+        out2 = run_raw_unlink(h2, store2)
+        self.assertEqual(out2["state"], "closed")
+        self.assertEqual(out2["bytes_freed"], total2)
+        self.assertEqual(out2["deleted"], 4)
+
+        # c3: BaseException kill at second unlink with State.append failing in _save_partial
+        h3, store3, total3 = setup_two("k8-cell-c3")
+        hit3, append_failed3 = [], []
+        def kill_on_second(p):
+            hit3.append(p)
+            if len(hit3) == 2:
+                raise SilentKill("kill")
+        def fail_append_after_mark(st_self, rec, orig_append):
+            if hit3:
+                append_failed3.append(rec)
+                raise OSError(28, "no space")
+            return orig_append(st_self, rec)
+        with self.assertRaises(OSError):
+            run_raw_unlink(
+                h3, store3,
+                on_unlink=kill_on_second,
+                append_hook=fail_append_after_mark,
+            )
+        self.assertEqual(len(hit3), 2)
+        self.assertEqual(len(append_failed3), 1)
+        self.assertEqual(h3.last_rec().get("prune_begun"), "pol-ok")
+        self.assertIsNone(h3.last_rec().get("bytes_freed"))
+        out3 = run_raw_unlink(h3, store3)
+        self.assertEqual(out3["state"], "closed")
+        self.assertEqual(out3["bytes_freed"], total3)
+        self.assertEqual(out3["deleted"], 4)
+
+        # c4: raised counts are saved when cut before deleting anything more
+        h4, store4, _ = setup_two("k8-cell-c4")
+        u1_note = h4.unit_files[UUID_1]["note"]
+        u1_note_size = next(row["size"] for row in h4.rows if row["path"].endswith(f"{UUID_1}/sub/note.txt"))
+        os.unlink(u1_note)
+        h4.write_log([dict(h4.last_rec(), prune_begun="pol-ok")])
+        _write_ts(os.path.join(h4.state, "STOP"), b"")
+        kind4, res4, _ = self._run_restorable(h4, store4, "pol-ok")
+        self.assertEqual((kind4, res4.exit_code, res4.code), ("stop", 3, "stopped"))
+        self.assertEqual(h4.last_rec().get("deleted"), 1)
+        self.assertEqual(h4.last_rec().get("bytes_freed"), u1_note_size)
+
+    # spec: specs/ap/archive.md#R64
+    def test_k8_cell_d_stop_before_first_unlink_and_after_one_deleted(self):
+        # d1: STOP between mark and first unlink -> last record is as before the run
+        r1 = os.path.join(self.tmp.name, "k8-cell-d1")
+        nd1 = os.path.join(r1, "work", "plain")
+        os.makedirs(nd1, exist_ok=True)
+        h1 = Harness(self.ap, r1, [(UUID_1, [f"file://{nd1}"], b"one")], state="restorable")
+        store1 = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        orig_rec1 = dict(h1.last_rec())
+
+        def stop_before_unlink(_path, _unlinked):
+            raise self.ap.Stop(3, "stopped")
+
+        kind1, res1, unlinked1 = self._run_restorable(h1, store1, "pol-ok", unlink_hook=stop_before_unlink)
+        self.assertEqual((kind1, res1.exit_code, res1.code), ("stop", 3, "stopped"))
+        self.assertEqual(unlinked1, [])
+        self.assertEqual(h1.last_rec(), orig_rec1)
+        self.assertNotIn("prune_begun", h1.last_rec())
+
+        # d1b: real STOP file on unit 2 after unit 1 set mark and skipped (0 deleted)
+        r1b = os.path.join(self.tmp.name, "k8-cell-d1b")
+        nd1b = os.path.join(r1b, "work", "plain")
+        os.makedirs(nd1b, exist_ok=True)
+        h1b = Harness(self.ap, r1b, [
+            (UUID_1, [f"file://{nd1b}"], b"one"),
+            (UUID_2, [f"file://{nd1b}"], b"two"),
+        ], state="restorable")
+        store1b = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        orig_rec1b = dict(h1b.last_rec())
+        stop_file = os.path.join(h1b.state, "STOP")
+        fired1b = [False]
+
+        def skip_u1_and_stop(st_self, rec, orig_append):
+            res = orig_append(st_self, rec)
+            if rec.get("prune_begun") and not fired1b[0]:
+                fired1b[0] = True
+                _write_ts(h1b.unit_files[UUID_1]["note"], b"changed-during-mark", ts=OLD_TS + 50)
+                _write_ts(stop_file, b"")
+            return res
+
+        kind1b, res1b, unlinked1b = self._run_restorable(h1b, store1b, "pol-ok", append_hook=skip_u1_and_stop)
+        self.assertEqual((kind1b, res1b.exit_code, res1b.code), ("stop", 3, "stopped"))
+        self.assertEqual(unlinked1b, [])
+        self.assertEqual(h1b.last_rec(), orig_rec1b)
+        self.assertNotIn("prune_begun", h1b.last_rec())
+
+        # d2: STOP after one deleted file -> mark stays
+        r2 = os.path.join(self.tmp.name, "k8-cell-d2")
+        nd2 = os.path.join(r2, "work", "plain")
+        os.makedirs(nd2, exist_ok=True)
+        h2 = Harness(self.ap, r2, [(UUID_1, [f"file://{nd2}"], b"one")], state="restorable")
+        store2 = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+
+        def stop_on_second(_path, unlinked):
+            if len(unlinked) == 1:
+                raise self.ap.Stop(3, "stopped")
+
+        kind2, res2, unlinked2 = self._run_restorable(h2, store2, "pol-ok", unlink_hook=stop_on_second)
+        self.assertEqual((kind2, res2.exit_code, res2.code), ("stop", 3, "stopped"))
+        self.assertEqual(len(unlinked2), 1)
+        self.assertEqual(h2.last_rec().get("prune_begun"), "pol-ok")
+        self.assertEqual(h2.last_rec().get("deleted"), 1)
+
+    # spec: specs/ap/archive.md#R64
+    def test_k8_cell_e_partial_record_not_counted_twice(self):
+        r = os.path.join(self.tmp.name, "k8-cell-e")
+        nd = os.path.join(r, "work", "plain")
+        os.makedirs(nd, exist_ok=True)
+        h = Harness(self.ap, r, [
+            (UUID_1, [f"file://{nd}"], b"first-bytes"),
+            (UUID_2, [f"file://{nd}"], b"second-bytes"),
+        ], state="restorable")
+        store = SchemaFakeStore("restorable", prune_policy_id=None, policies={"pol-ok": _policy_obj("pol-ok")})
+        total = sum(row["size"] for row in h.rows)
+        u1_bytes = sum(row["size"] for row in h.rows if UUID_1 in row["path"])
+        stop_file = os.path.join(h.state, "STOP")
+
+        def stop_after_u1(_path, unlinked):
+            if len(unlinked) == 1:
+                _write_ts(stop_file, b"")
+
+        kind1, res1, _ = self._run_restorable(h, store, "pol-ok", unlink_hook=stop_after_u1)
+        self.assertEqual((kind1, res1.exit_code, res1.code), ("stop", 3, "stopped"))
+        mid = h.last_rec()
+        self.assertEqual((mid["prune_begun"], mid["deleted"], mid["bytes_freed"]), ("pol-ok", 2, u1_bytes))
+        os.unlink(stop_file)
+        kind2, out2, _ = self._run_restorable(h, store, "pol-ok")
+        self.assertEqual(kind2, "ok")
+        self.assertEqual(out2["state"], "closed")
+        self.assertEqual(out2["deleted"], 4)
+        self.assertEqual(out2["bytes_freed"], total)
+        self.assertEqual(out2["already_absent"], 2)
 
 
 if __name__ == "__main__":
