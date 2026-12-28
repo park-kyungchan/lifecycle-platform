@@ -13,6 +13,7 @@
     "ap-credit-feed.timer":      {"group": "hourly", "n": 168,  "p95_sec": 34.6},
     "ap-measure-sessions.timer": {"group": "4hourly", "n": 168,  "p95_sec": 206.3},
     "ap-watch.timer":            {"group": "5min",   "n": 2016, "p95_sec": 88.4},
-    "ap-load-series.timer":      {"group": "1min",   "n": 10080,"p95_sec": 1.8}
+    "ap-load-series.timer":      {"group": "1min",   "n": 10080,"p95_sec": 1.8},
+    "ap-cloud-cost.timer":       {"group": "hourly", "n": 1,    "p95_sec": 32.0}
   }
 }

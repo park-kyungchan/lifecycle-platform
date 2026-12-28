@@ -46,6 +46,17 @@ def hold():
     return objs[0]["id"] if objs else None
 
 
+def verify_request(request_key):
+    objs = ont(["get"], {"id": {"object_type": "request", "namespace": NS, "native_key": request_key}}).get("objects") or []
+    if not objs:
+        sys.exit("gate: request %s not found" % request_key)
+    obs = objs[0].get("observations") or []
+    head = [o for o in obs if o.get("revision") == objs[0].get("head")] or obs[-1:]
+    fields = {k: v.get("value") for k, v in head[0].get("fields", {}).items() if v.get("kind") == "value"}
+    if fields.get("status") != "current" or fields.get("words_verified") is not True or not fields.get("record") or fields.get("kind") not in ("order", "decision", "answer"):
+        sys.exit("gate: request %s is not a current verified order/decision/answer" % request_key)
+
+
 def pools_from_config(cfg_path):
     try:
         cfg = query.load_config(cfg_path)
@@ -126,6 +137,8 @@ def main(argv=None):
             return 0 if (ok and lock_ok) else 1
         elif cmd == "open":
             holds = active_holds()
+            if not holds:
+                verify_request(args.request_key)
             for idx, obj in enumerate(holds):
                 h = obj["id"]
                 suffix = "" if idx == 0 else f"-{idx}"

@@ -25,6 +25,7 @@ CALENDAR_12 = (
     "ap-measure-sessions.timer",
     "ap-watch.timer",
     "ap-load-series.timer",
+    "ap-cloud-cost.timer",
 )
 
 # Verified non-lock-sharing overlap allowlist (Design v2 §0.1 M5):
