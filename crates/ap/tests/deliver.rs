@@ -14305,6 +14305,98 @@ fn r92_observatory_page_marker_write_failure_leaves_binary_untouched() {
 
 // spec: specs/ap/deliver.md#R92
 #[test]
+fn r92_observatory_page_put_failure_clears_new_marker() {
+    let page_tmp = |w: &W| {
+        w.p(&format!(
+            "bin/.{OBSERVATORY_PAGE}.ap-deliver-{}.tmp",
+            std::process::id()
+        ))
+    };
+
+    // 1) When no marker existed beforehand and `put` fails after writing the marker, remove the
+    //    newly written marker so the next call does not spuriously restart the old binary.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    let blocker = page_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page old\n"
+    );
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+
+    // 2) When a marker already existed before `put` failed, do not drop the pre-existing marker.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    std::fs::create_dir_all(w.p("state")).unwrap();
+    std::fs::write(r92_marker_path(&w), c(1)).unwrap();
+    w.systemctl_fails
+        .push(format!("try-restart {OBSERVATORY_PAGE_UNIT}"));
+    let blocker = page_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert!(
+        w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(std::path::Path::new(&r92_marker_path(&w)).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_non_regular_unit_keeps_marker_and_fails() {
+    for case in ["symlink", "directory"] {
+        let mut w = W::new();
+        w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+        w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        host_runner(&w, OBSERVATORY_PAGE, "page new\n", 0o755);
+        match case {
+            "symlink" => {
+                let target = w.p("unit-target.service");
+                std::fs::write(&target, "[Unit]\n").unwrap();
+                std::os::unix::fs::symlink(&target, w.host(OBSERVATORY_PAGE_UNIT)).unwrap();
+            }
+            _ => {
+                std::fs::create_dir_all(w.host(OBSERVATORY_PAGE_UNIT)).unwrap();
+            }
+        }
+        std::fs::create_dir_all(w.p("state")).unwrap();
+        std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{case}: {v}");
+        assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed", "{case}");
+        assert!(
+            !w.systemctl()
+                .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}")),
+            "{case}: must not run try-restart"
+        );
+        assert!(
+            std::path::Path::new(&r92_marker_path(&w)).exists(),
+            "{case}: marker must stay"
+        );
+    }
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
 fn r92_observatory_page_pending_marker_retries_and_clears_when_unit_absent() {
     // 1) Failed `try-restart` keeps marker and marks row `failed` without altering overall end/exit.
     let mut w = W::new();

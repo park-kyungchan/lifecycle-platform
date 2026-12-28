@@ -5928,6 +5928,7 @@ fn put(dir: &str, name: &str, bytes: &[u8], mode: u32) -> bool {
             .write(true)
             .create_new(true)
             .mode(mode)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -6158,24 +6159,45 @@ fn file_mode(path: &str, mode: u32) -> bool {
 fn mode_755(path: &str) -> bool {
     file_mode(path, 0o755)
 }
-/// Ensure `share_dir` exists as a real non-symlink directory with mode `0755` (R92(b)).
-fn ensure_share_dir_0755(share_dir: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+/// Ensure `share_dir` exists as a real non-symlink directory with mode `0755` (R92(b)),
+/// returning the opened directory handle (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) so callers
+/// chmod via `fchmod` and verify `(dev, ino)` before writing.
+fn ensure_share_dir_0755(share_dir: &str) -> Option<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Err(e) = std::fs::symlink_metadata(share_dir) {
         if e.kind() != std::io::ErrorKind::NotFound {
-            return false;
+            return None;
         }
-        if std::fs::create_dir_all(share_dir).is_err() {
-            return false;
-        }
+        std::fs::create_dir_all(share_dir).ok()?;
     }
-    let Ok(meta) = std::fs::symlink_metadata(share_dir) else {
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC)
+                .bits() as i32,
+        )
+        .open(share_dir)
+        .ok()?;
+    if !dir_file.metadata().ok()?.file_type().is_dir() {
+        return None;
+    }
+    dir_file
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .ok()?;
+    Some(dir_file)
+}
+/// Whether `path` is still a real non-symlink directory with the same `(dev, ino)` as `dir_file`.
+fn same_real_dir(path: &str, dir_file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(cur) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.file_type().is_dir() {
+    let Ok(opened) = dir_file.metadata() else {
         return false;
-    }
-    std::fs::set_permissions(share_dir, std::fs::Permissions::from_mode(0o755)).is_ok()
+    };
+    cur.file_type().is_dir() && cur.dev() == opened.dev() && cur.ino() == opened.ino()
 }
 /// Resolve one script or schema entry against the clone's objects and host path (R77, R78, R92).
 struct ResolvedAsset {
@@ -6392,21 +6414,19 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
             }
             feed.bytes = None;
             schema.bytes = None;
-        } else if !ensure_share_dir_0755(&share_dir) {
-            schema.result = "failed";
-            schema.bytes = None;
-            if feed.result == "written" {
-                feed.result = "failed";
-            }
-            feed.bytes = None;
-        } else {
+        } else if let Some(dir_file) = ensure_share_dir_0755(&share_dir) {
+            use std::os::unix::fd::AsRawFd;
+            let share_fd_path = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
+            let share_fd_file = format!("{share_fd_path}/{DASHBOARD_SCHEMA_NAME}");
             let mut schema_wrote = false;
             if schema.result == "written"
                 && let Some(sb) = &schema.bytes
             {
-                let wrote_ok = put(&share_dir, DASHBOARD_SCHEMA_NAME, sb, 0o644)
-                    && file_digest(&schema_path) == json!(digest(sb))
-                    && file_mode(&schema_path, 0o644);
+                let wrote_ok = same_real_dir(&share_dir, &dir_file)
+                    && put(&share_fd_path, DASHBOARD_SCHEMA_NAME, sb, 0o644)
+                    && same_real_dir(&share_dir, &dir_file)
+                    && file_digest(&share_fd_file) == json!(digest(sb))
+                    && file_mode(&share_fd_file, 0o644);
                 if wrote_ok {
                     schema_wrote = true;
                 } else {
@@ -6425,18 +6445,27 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
                 if !wrote_ok {
                     feed.result = "failed";
                     if schema_wrote {
-                        match &schema.prev_bytes {
-                            Some(prev) => {
-                                let _ = put(&share_dir, DASHBOARD_SCHEMA_NAME, prev, 0o644);
-                            }
-                            None => {
-                                let _ = std::fs::remove_file(&schema_path);
+                        if same_real_dir(&share_dir, &dir_file) {
+                            match &schema.prev_bytes {
+                                Some(prev) => {
+                                    let _ = put(&share_fd_path, DASHBOARD_SCHEMA_NAME, prev, 0o644);
+                                }
+                                None => {
+                                    let _ = std::fs::remove_file(&share_fd_file);
+                                }
                             }
                         }
                         schema.result = "failed";
                     }
                 }
             }
+        } else {
+            schema.result = "failed";
+            schema.bytes = None;
+            if feed.result == "written" {
+                feed.result = "failed";
+            }
+            feed.bytes = None;
         }
     }
     let feed_after = file_digest(&path(DASHBOARD_FEED_NAME));
@@ -6464,6 +6493,9 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
                 replaced = true;
             } else {
                 page.result = "failed";
+                if !had_marker {
+                    let _ = std::fs::remove_file(&marker_path);
+                }
             }
         }
         let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
@@ -6474,11 +6506,15 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
             page.result = "failed";
         }
         if (had_marker || replaced) && !marker_write_failed {
-            let unit_present = matches!(
-                entry(&format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units)),
-                Entry::File(_)
-            );
-            if !unit_present || systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some() {
+            let unit_path = format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units);
+            let clear_marker = match std::fs::symlink_metadata(&unit_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(m) if m.file_type().is_file() => {
+                    systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some()
+                }
+                _ => false,
+            };
+            if clear_marker {
                 if let Err(e) = std::fs::remove_file(&marker_path)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -6504,7 +6540,12 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
         }));
     }
 
-    let schema_after = file_digest(&schema_path);
+    let schema_dir_ok = std::fs::symlink_metadata(&share_dir).is_ok_and(|m| m.file_type().is_dir());
+    let schema_after = if schema_dir_ok {
+        file_digest(&schema_path)
+    } else {
+        Value::Null
+    };
     out.push(json!({
         "name": schema.name,
         "before": schema.before,
