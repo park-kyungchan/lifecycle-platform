@@ -31,6 +31,7 @@
     "scripts/ap-adhoc-run",
     "scripts/ap-batch-claude",
     "scripts/ap-batch-vertex",
+    "scripts/ap-battery-guard",
     "scripts/ap-expect",
     "scripts/ap-observatory-page",
     "scripts/ap-observatory-record",
