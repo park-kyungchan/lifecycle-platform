@@ -3707,9 +3707,10 @@ fn lead_planners_is_read_by_its_form_and_guarded() {
     assert!(ap::policy::lead_planners(&host()).unwrap().is_none());
 
     // Tracked policy.json holds exactly gemini-4-neon-high under lead_planners.agy.models.
-    let tracked: Value =
-        serde_json::from_slice(include_bytes!("../../../host/etc/agent-platform/policy.json"))
-            .unwrap();
+    let tracked: Value = serde_json::from_slice(include_bytes!(
+        "../../../host/etc/agent-platform/policy.json"
+    ))
+    .unwrap();
     assert_eq!(
         ap::policy::lead_planners(&tracked).unwrap(),
         Some(vec!["gemini-4-neon-high".to_owned()])
@@ -3733,7 +3734,11 @@ fn lead_planners_is_read_by_its_form_and_guarded() {
             (Some("models"), "policy_invalid", "policy")
         );
         assert!(
-            failure.detail.as_str().unwrap().starts_with("lead_planners"),
+            failure
+                .detail
+                .as_str()
+                .unwrap()
+                .starts_with("lead_planners"),
             "{}",
             failure.detail
         );
