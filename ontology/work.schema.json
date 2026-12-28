@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 63,
+ "version": 64,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -12088,6 +12088,11 @@
       "ref": "subject"
      },
      "required": false
+    },
+    "summary": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
     }
    },
    "submission_criteria": [
@@ -12117,6 +12122,7 @@
       "evidence": "$evidence",
       "severity": "$severity",
       "subject": "$subject",
+      "summary": "$summary",
       "last_seen_at": "$now"
      }
     }
@@ -12141,6 +12147,11 @@
       "ref": "subject"
      },
      "required": false
+    },
+    "summary": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
     }
    },
    "submission_criteria": [
@@ -12170,6 +12181,7 @@
       "evidence": "$evidence",
       "state": "open",
       "subject": "$subject",
+      "summary": "$summary",
       "last_seen_at": "$now"
      }
     }

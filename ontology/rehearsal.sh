@@ -3281,6 +3281,75 @@ for aid, cls in (("dr-ok", "deliver-reviews-gt7d"), ("uc-ok", "units-closed-gt7d
         "archive": oid("offload_archive", aid), "policy": P_W63, "policy_key": P_W63_ID, "deleted": 3, "bytes_freed": 400,
     }, role="prune_runner", now=W63_T_GATE)
 
+# 38. work@64: see_finding_again and reopen_finding refresh optional summary.
+def w64_get(fid):
+    rc, ans = ont_raw(["get"], body={"id": fid})
+    assert rc == 0 and ans.get("status") == "ok", (fid, rc, ans)
+    fields = ans["result"]["objects"][0]["observations"][-1]["fields"]
+    return {k: v.get("value") for k, v in fields.items()}
+
+w64_f = oid("finding", "w64-refresh")
+apply("open_finding", "w64-open", {
+    "finding": w64_f, "kind": "incident", "detector": "watch:checks",
+    "severity": "act", "summary": "dependabot o/r: 1 open, highest medium",
+    "evidence": "open alerts: 1, highest severity: medium",
+}, role="watch")
+got = w64_get(w64_f)
+assert got["summary"] == "dependabot o/r: 1 open, highest medium", got
+assert got["evidence"] == "open alerts: 1, highest severity: medium", got
+
+# Omitting summary on see_finding_again leaves the stored summary unchanged.
+apply("see_finding_again", "w64-see-omit", {
+    "finding": w64_f, "evidence": "open alerts: 2, highest severity: high",
+}, role="watch")
+got = w64_get(w64_f)
+assert got["summary"] == "dependabot o/r: 1 open, highest medium", got
+assert got["evidence"] == "open alerts: 2, highest severity: high", got
+
+# Supplying summary on see_finding_again refreshes summary and evidence together.
+apply("see_finding_again", "w64-see-set", {
+    "finding": w64_f, "summary": "dependabot o/r: 2 open, highest high",
+    "evidence": "open alerts: 2, highest severity: high",
+}, role="watch")
+got = w64_get(w64_f)
+assert got["summary"] == "dependabot o/r: 2 open, highest high", got
+assert got["evidence"] == "open alerts: 2, highest severity: high", got
+
+# Summary over 600 bytes is refused invalid_parameter.
+refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+        role_env="watch",
+        body={"action_type": "see_finding_again", "request_id": "w64-see-long",
+              "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
+              "parameters": {"finding": w64_f, "summary": "x" * 601, "evidence": "e"}})
+
+# Close, then reopen WITHOUT summary leaves stored summary unchanged.
+apply("close_finding", "w64-close-1", {"finding": w64_f, "reason": "cleared"}, role="watch")
+apply("reopen_finding", "w64-reopen-omit", {
+    "finding": w64_f, "evidence": "open alerts: 3, highest severity: critical",
+}, role="watch")
+got = w64_get(w64_f)
+assert got["state"] == "open", got
+assert got["summary"] == "dependabot o/r: 2 open, highest high", got
+assert got["evidence"] == "open alerts: 3, highest severity: critical", got
+
+# Close, then verify over-600-byte summary is refused on reopen_finding.
+apply("close_finding", "w64-close-2", {"finding": w64_f, "reason": "cleared"}, role="watch")
+refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+        role_env="watch",
+        body={"action_type": "reopen_finding", "request_id": "w64-reopen-long",
+              "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
+              "parameters": {"finding": w64_f, "summary": "y" * 601, "evidence": "e"}})
+
+# Reopen WITH summary refreshes summary and evidence together.
+apply("reopen_finding", "w64-reopen-set", {
+    "finding": w64_f, "summary": "dependabot o/r: 3 open, highest critical",
+    "evidence": "open alerts: 3, highest severity: critical",
+}, role="watch")
+got = w64_get(w64_f)
+assert got["state"] == "open", got
+assert got["summary"] == "dependabot o/r: 3 open, highest critical", got
+assert got["evidence"] == "open alerts: 3, highest severity: critical", got
+
 print("work schema rehearsal: ok")
 
 PY

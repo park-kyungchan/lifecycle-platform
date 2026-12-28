@@ -1120,17 +1120,20 @@ fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<()
             ),
             Some("open" | "planned") => push(
                 actions::SeeFindingAgain::NAME,
-                json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
+                json!({"finding": finding, "summary": cut(summary, SUMMARY),
+                    "evidence": evidence, "severity": "urgent"}),
             ),
             Some("closed") => {
                 push(
                     actions::ReopenFinding::NAME,
-                    json!({"finding": finding.clone(), "evidence": evidence}),
+                    json!({"finding": finding.clone(), "summary": cut(summary, SUMMARY),
+                        "evidence": evidence}),
                 );
                 if f.is_some_and(|f| f["severity"] != "urgent") {
                     push(
                         actions::SeeFindingAgain::NAME,
-                        json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
+                        json!({"finding": finding, "summary": cut(summary, SUMMARY),
+                            "evidence": evidence, "severity": "urgent"}),
                     );
                 }
             }
