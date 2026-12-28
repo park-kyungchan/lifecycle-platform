@@ -33,7 +33,9 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
   dump                          pg_dump -Fc of every database but the private one and the scratch ones into
                                 dumps/ap-pg-<UTC stamp>.dump, each followed by <database>.counts.json counted from the
                                 same snapshot (retry once without --snapshot if it fails; omit, list in
-                                counts_missing on snapshot/count fail); keeps the newest 3
+                                counts_missing on snapshot/count fail); keeps the newest 3 and deletes an older one only
+                                when the archive log proves it on Drive (pg-dumps-old in restorable, pruned or closed
+                                with a matching manifest); fails dumps_not_on_drive when more than 6 remain
   dump-hot                      pg_dump -Fc -N public -Z zstd:9 of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
                                 followed by <database>.counts.json (public excluded; omitted and listed in
                                 counts_missing if export or counting fails); tiered retention: newest 8 dumps, plus
@@ -55,10 +57,12 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 <container>-dump.timer), remove the container; keep AP_PG_DIR unless
                                 --remove-data --confirm
 
-Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
-(systemd's, default /run/ap-pg: where the bootstrap password and the socket directory lie), AP_PG_WAIT (seconds roles
-waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (export/count limit in s, default 120, max 3600),
-AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl are found on PATH.
+Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), AP_ARCHIVE_STATE
+(default /var/lib/agent-platform/archive: archive log and manifests read by dump without taking its lock),
+RUNTIME_DIRECTORY (systemd's, default /run/ap-pg: where the bootstrap password and the socket directory lie),
+AP_PG_WAIT (seconds roles waits for the server, default 480), AP_PG_SNAPSHOT_TIMEOUT (export/count limit in s, default
+120, max 3600), AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl
+are found on PATH.
 
 psql and pg_dump run in the container as its OS user postgres, admitted by peer on its local socket.
 No password is ever put in argv, stdout, stderr or a record: psql reads SQL on stdin, and roles sends SCRAM-SHA-256
@@ -70,6 +74,7 @@ import base64
 import contextlib
 import datetime as dt
 import fcntl
+import gzip
 import hashlib
 import hmac
 import io
@@ -88,6 +93,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 USERS = ("postgres", "corpus_writer", "corpus_reader")
 DATABASE = "corpus"
@@ -143,6 +149,8 @@ HBA_RULES = HBA.count("\n")
 SECRETS = "secrets.json"
 BOOTSTRAP = "bootstrap-password"
 KEEP = 3
+ARCHIVE_STATE_DEFAULT = "/var/lib/agent-platform/archive"
+ARCHIVE_PROVED_STATES = frozenset({"restorable", "pruned", "closed"})
 KEEP_RECENT = 8
 KEEP_HOURLY = 24
 KEEP_DAILY = 3
@@ -168,10 +176,11 @@ DUMP_SERVICES = {
 
 
 class Fail(Exception):
-    def __init__(self, code, detail=None):
+    def __init__(self, code, detail=None, **fields):
         super().__init__(code)
         self.code = code
         self.detail = detail
+        self.fields = fields
 
 
 def emit(obj):
@@ -187,7 +196,8 @@ def _clean_pass_str(value, cap=128):
     return raw[:cap].decode("utf-8", errors="ignore")
 
 
-def emit_pass(verb, member_result, reason_code):
+_PASS_DETAIL = [""]
+def emit_pass(verb, member_result, reason_code, detail=""):
     """Emit one AP_PASS JSON line on stderr for dump/dump-hot when INVOCATION_ID is non-empty."""
     service = DUMP_SERVICES.get(verb)
     inv = os.environ.get("INVOCATION_ID") or ""
@@ -201,7 +211,7 @@ def emit_pass(verb, member_result, reason_code):
             "member": "pg_dump",
             "member_result": member_result,
             "reason_code": _clean_pass_str(reason_code or member_result, 128),
-            "detail": "",
+            "detail": _clean_pass_str(detail, 512),
         }],
     }
     sys.stderr.write("AP_PASS " + json.dumps(payload, separators=(",", ":")) + "\n")
@@ -1172,20 +1182,135 @@ def shared_dump_names():
     return names
 
 
+def _whole_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _read_regular_nofollow(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _proved_pg_dumps(err=None):
+    """Return {(path_without_leading_slash, size, mtime_ns)} proved in AP_ARCHIVE_STATE without taking the archive lock.
+
+    Safe without the lock because log.jsonl is append-only (partial lines fail json.loads and count as unproved),
+    record states never move backwards, and <id>.manifest.gz is written once (O_EXCL + fsync) before uploading and
+    verified by SHA-256 against the record's sha256. Also avoids inverting AP_ARCHIVE_STATE/lock -> .dump-daily.lock.
+    """
+    state_dir = os.environ.get("AP_ARCHIVE_STATE") or ARCHIVE_STATE_DEFAULT
+    try:
+        log_bytes = _read_regular_nofollow(os.path.join(state_dir, "log.jsonl"))
+    except OSError as e:
+        if err is not None and not isinstance(e, FileNotFoundError): err.append("unreadable")
+        return set()
+    if log_bytes is None:
+        if err is not None: err.append("unreadable")
+        return set()
+    records = {}
+    for raw in log_bytes.splitlines():
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+            records[rec["id"]] = rec
+    if log_bytes and not records and err is not None:
+        err.append("unreadable")
+    proved = set()
+    for rid, rec in records.items():
+        if not isinstance(rec.get("class"), str) or not isinstance(rec.get("state"), str) or rec["class"] != "pg-dumps-old" or rec["state"] not in ARCHIVE_PROVED_STATES:
+            continue
+        if not rid or rid in (".", "..") or "/" in rid or "\\" in rid or "\x00" in rid:
+            continue
+        expected_sha = rec.get("sha256")
+        if not isinstance(expected_sha, str):
+            continue
+        try:
+            gz = _read_regular_nofollow(os.path.join(state_dir, f"{rid}.manifest.gz"))
+            if gz is None:
+                continue
+            manifest = gzip.decompress(gz)
+            if hashlib.sha256(manifest).hexdigest() != expected_sha:
+                continue
+            rows = [json.loads(line) for line in manifest.decode().splitlines()]
+        except (OSError, EOFError, gzip.BadGzipFile, zlib.error, ValueError):
+            continue
+        ok = all(
+            isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+            and _whole_int(r.get("size")) and _whole_int(r.get("mtime_ns"))
+            and isinstance(r.get("sha256"), str)
+            and (r.get("st_ino") is None or _whole_int(r.get("st_ino")))
+            and (r.get("ctime_ns") is None or _whole_int(r.get("ctime_ns")))
+            for r in rows
+        )
+        if not ok:
+            continue
+        for r in rows:
+            proved.add((r["path"], r["size"], r["mtime_ns"]))
+    return proved
+
+
 def dump(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
     with dump_daily_lock(dumps):
-        check_disk_free(dumps)
-        names = shared_dump_names()
-        final, counts_missing = _write_dump_archive(dumps, names, "ap-pg")
-        kept = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
-        removed = kept[:-KEEP] if len(kept) > KEEP else []
-        for n in removed:
-            os.unlink(os.path.join(dumps, n))
+        pre, log_err = [], []
+        try: check_disk_free(dumps); phases = ("post",)
+        except Fail as e:
+            if e.code != "low_disk": raise
+            phases = ("pre", "post")
+        for phase in phases:
+            if phase == "post":
+                _PASS_DETAIL[0] = ""
+                names = shared_dump_names()
+                final, counts_missing = _write_dump_archive(dumps, names, "ap-pg")
+            found = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
+            candidates = found[:-KEEP] if len(found) > KEEP else []
+            log_err.clear()
+            proved = _proved_pg_dumps(log_err) if candidates else set()
+            removed, kept_not_on_drive = [], []
+            for n in candidates:
+                full = os.path.abspath(os.path.join(dumps, n))
+                rel_path = full[1:] if full.startswith("/") else full
+                try:
+                    st = os.lstat(full)
+                    is_proved = stat.S_ISREG(st.st_mode) and (rel_path, st.st_size, st.st_mtime_ns) in proved
+                except OSError:
+                    is_proved = False
+                if is_proved:
+                    os.unlink(full)
+                    removed.append(n)
+                else:
+                    kept_not_on_drive.append(n)
+            _PASS_DETAIL[0] = (f"kept_not_on_drive={len(kept_not_on_drive)}" + (" archive_log=unreadable" if log_err else "")) if kept_not_on_drive else ""
+            if phase == "pre":
+                pre = removed
+                try: check_disk_free(dumps)
+                except Fail as e: raise Fail(e.code, e.detail + (" archive_log=unreadable" if log_err else ""), removed=pre, kept_not_on_drive=kept_not_on_drive) from None
+        remaining = len(found) - len(removed)
+        removed = pre + removed
+    if remaining > KEEP + 3:
+        raise Fail(
+            "dumps_not_on_drive",
+            f"{remaining} full dumps remain (limit {KEEP + 3})" + (" archive_log=unreadable" if log_err else ""),
+            file=final, removed=removed, kept_not_on_drive=kept_not_on_drive,
+            **({"counts_missing": counts_missing} if counts_missing else {}),
+        )
     payload = {"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
-               "removed": removed}
+               "removed": removed, "kept_not_on_drive": kept_not_on_drive}
     if counts_missing:
         payload["counts_missing"] = counts_missing
     emit(payload)
@@ -1850,6 +1975,7 @@ VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "dump
 
 
 def main(argv):
+    _PASS_DETAIL[0] = ""
     if not argv or argv[0] not in VERBS:
         emit({"ok": False, "error": "usage", "usage": USAGE})
         return 2
@@ -1874,12 +2000,12 @@ def main(argv):
     try:
         rc = VERBS[verb](args)
         if verb in DUMP_SERVICES:
-            emit_pass(verb, "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
+            emit_pass(verb, "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}", _PASS_DETAIL[0])
         return rc
     except Fail as e:
-        emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail})
+        emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail, **e.fields})
         if verb in DUMP_SERVICES:
-            emit_pass(verb, "failed", e.code)
+            emit_pass(verb, "failed", e.code, _PASS_DETAIL[0])
         return 2 if e.code == "usage" else 1
     except OSError as e:
         emit({"ok": False, "verb": verb, "error": "os_error", "detail": f"{e.strerror}: {e.filename}"})
