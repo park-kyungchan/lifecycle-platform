@@ -200,12 +200,15 @@ def main(argv=None):
                 and (early or (now >= last_start() + SETTLE and (now - at > 100 or at < last_start() + SETTLE)))
             ):
                 try:
+                    read_env = os.environ.copy()
+                    read_env["PC_PLACES_STATE_DIR"] = STATE
                     subprocess.run(
                         ["bash", READ],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=30,
+                        env=read_env,
                     )
                 except (OSError, subprocess.SubprocessError):
                     pass

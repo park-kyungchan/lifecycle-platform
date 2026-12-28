@@ -141,6 +141,29 @@ class PcPlacesTests(unittest.TestCase):
         last_line = (state / "drops.log").read_text(encoding="utf-8").splitlines()[-1]
         self.assertIn("Windows 1400 -> 2200 MB", last_line)
 
+    def test_start_passes_state_dir_to_read_cmd(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        reader = self.tmp / "read-free.sh"
+        reader.write_text(
+            '#!/bin/bash\n'
+            'echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) 4000" >> "$PC_PLACES_STATE_DIR/windows-free.txt"\n',
+            encoding="utf-8",
+        )
+        reader.chmod(0o755)
+        env = os.environ.copy()
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_PLACES_READ"] = str(reader)
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", str(START), "--wait", "2", "any", "true"],
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        reading = (state / "windows-free.txt").read_text(encoding="utf-8")
+        self.assertIn("4000", reading)
+
     def test_executable_modes_and_helper_syntax(self):
         for p in (START, PLACE, DROP):
             mode = stat.S_IMODE(p.stat().st_mode)
