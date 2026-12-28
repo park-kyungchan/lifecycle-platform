@@ -28,6 +28,9 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
    The design is keyed by its --target-artifact path without the revision suffix, never by --role.
 10. A third review run of one act is refused (look_limit) unless the call names a Lead decision (--lead-decision).
 11. A 21st headless Claude run in one series is refused (series_limit) unless the call names a Lead decision (--lead-decision).
+12. A claude answer that its `stop_reason` marks as cut short or declined is a failure (claude_stop_<reason>), and the record names
+    the models that answered (`served_models`), because a safeguard can pass a run on to an older model.
+13. A claude lookup or counsel gets RESEARCH_SYSTEM_PROMPT unless the call says --full-read; a review never does.
 """
 from __future__ import annotations
 
@@ -1467,6 +1470,15 @@ def _read_head_text(path: Path, limit: int = 4096) -> str:
         return ""
 
 
+# `stop_reason` values of a claude result whose text is not the whole answer
+# (anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:466, 471).
+CLAUDE_INCOMPLETE_STOPS = ("max_tokens", "model_context_window_exceeded", "refusal", "schema_enforcement_failed")
+# Word for word from anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:480, which keeps it away from coding agents.
+RESEARCH_SYSTEM_PROMPT = (
+    "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. "
+    "Widen only if the first look misses. The reader sees only your final answer, not your research, so anything you "
+    "found and left out is lost to them."
+)
 EMPTY_OUTPUT_REASONS = (
     "empty_output_jetski_no_output",
     "empty_output",
@@ -1640,6 +1652,23 @@ def _extract_claude_result_envelope(text: str) -> tuple[dict[str, int | None], s
             found_usage = True
             _merge_tokens(tokens, extracted)
     return tokens, native_session, found_usage, cost_usd
+
+
+def _claude_result_meta(raw: bytes) -> tuple[str | None, list[str]]:
+    """Return (incomplete stop reason or None, models that answered) of a claude `type == "result"` envelope."""
+    try:
+        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except ValueError:
+        return None, []
+    if not isinstance(obj, dict) or obj.get("type") != "result":
+        return None, []
+    stop = obj.get("stop_reason")
+    usage = obj.get("modelUsage")
+    return (stop if stop in CLAUDE_INCOMPLETE_STOPS else None), sorted(usage) if isinstance(usage, dict) else []
+
+
+def _wants_research_prompt(args: argparse.Namespace) -> bool:
+    return not args.full_read and (args.task == "lookup" or (args.task != "review" and args.role == "counsel"))
 
 
 def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool, float | None]:
@@ -2238,6 +2267,7 @@ def run_attempt(
     log_path: Path,
     traceparent: str | None = None,
     sig_state: dict | None = None,
+    served_models: list[str] | None = None,
 ) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str], float | None]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
@@ -2401,6 +2431,8 @@ def run_attempt(
                 "--output-format",
                 "json",
             ]
+            if _wants_research_prompt(args):
+                cmd += ["--append-system-prompt", RESEARCH_SYSTEM_PROMPT]
             with open(prompt_path, "rb") as in_fh, open(attempt_out, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
@@ -2419,12 +2451,16 @@ def run_attempt(
     try:
         raw_out = b""
         claude_head = ""
+        claude_stop: str | None = None
         claude_tokens, claude_session, claude_measured, claude_error, claude_cost_usd = _empty_tokens(), None, False, False, None
         if runtime == "claude" and attempt_out.is_file():
             try:
                 raw_out = attempt_out.read_bytes()
             except OSError:
                 raw_out = b""
+            claude_stop, answered = _claude_result_meta(raw_out)
+            if served_models is not None:
+                served_models[:] = answered
             claude_tokens, claude_session, claude_measured, claude_error, claude_cost_usd = _unwrap_claude_result(attempt_out)
             claude_head = _read_head_text(attempt_out, 4096)
 
@@ -2546,6 +2582,8 @@ def run_attempt(
         elif exit_code == 0:
             if claude_error:
                 invalid_reason = "claude_result_error"
+            elif claude_stop is not None:
+                invalid_reason = f"claude_stop_{claude_stop}"
             elif codex_diag is not None and codex_events[4]:
                 invalid_reason = "codex_turn_failed"
             else:
@@ -2652,6 +2690,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help=f"Protected timeout seconds (1..{MAX_TIMEOUT_SECONDS}).")
     p.add_argument("--session", default=None, help="Session label (defaults to trace-id).")
     p.add_argument("--output-format", choices=("text", "stream-json"), default="text", help="agy --output-format value.")
+    p.add_argument("--full-read", action="store_true", help="Leave the small-tool-output system prompt out of a claude lookup or counsel, when a source must be read in full.")
     p.add_argument("--dry-run", action="store_true", help="Resolve picker and write dry-run sidecar without invoking the CLI.")
     return p
 
@@ -2902,6 +2941,7 @@ def main(argv: list[str] | None = None) -> int:
         final_native_session: str | None = None
         final_refused_paths: list[str] = []
         final_cost_usd: float | None = None
+        served_models: list[str] = []
         attempts: list[dict] = []
 
         if not args.dry_run:
@@ -2980,6 +3020,7 @@ def main(argv: list[str] | None = None) -> int:
                         out_path, log_path,
                         traceparent=child_traceparent,
                         sig_state=sig_state,
+                        served_models=served_models,
                     )
                     attempts.append({
                         "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",
@@ -3087,6 +3128,10 @@ def main(argv: list[str] | None = None) -> int:
         }
         if earlier is not None:
             sidecar["earlier"] = earlier
+        if served_models and runtime == "claude":
+            sidecar["served_models"] = served_models
+            if len([m for m in served_models if m.startswith(f"claude-{model}-")]) > 1:
+                print(f"answered by more than one {model}: {', '.join(served_models)}", file=sys.stderr)
         if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
             sidecar["refused_paths"] = final_refused_paths
             print(
