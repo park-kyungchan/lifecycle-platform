@@ -6281,6 +6281,19 @@ fn resolve_asset(
         prev_bytes,
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerState {
+    Present,
+    Absent,
+    Error,
+}
+fn marker_state(path: &str) -> MarkerState {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => MarkerState::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Absent,
+        Err(_) => MarkerState::Error,
+    }
+}
 /// The runners and confined service scripts of `to` under `AP_INSTALL_DIR` and the paired
 /// dashboard snapshot schema under `AP_SHARE_DIR`, from `base` (R77, R78, R92): the record's
 /// `scripts`. It sets no code and changes neither the outcome nor the end. Nothing is written when
@@ -6383,28 +6396,49 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
             listed: listed.as_deref(),
         },
     );
-    let mut schema = resolve_asset(
-        s,
-        c,
-        base,
-        to,
-        AssetSpec {
+    let share_dir_usable = match std::fs::symlink_metadata(&share_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(m) if m.file_type().is_dir() => true,
+        _ => false,
+    };
+    let mut schema = if share_dir_usable {
+        resolve_asset(
+            s,
+            c,
+            base,
+            to,
+            AssetSpec {
+                name: DASHBOARD_SCHEMA_NAME,
+                repo_path: DASHBOARD_SCHEMA_PATH,
+                git_mode: "100644",
+                file_mode_val: 0o644,
+                host_path: &schema_path,
+                lock_held,
+                listed: schema_listed.as_deref(),
+            },
+        )
+    } else {
+        ResolvedAsset {
             name: DASHBOARD_SCHEMA_NAME,
-            repo_path: DASHBOARD_SCHEMA_PATH,
-            git_mode: "100644",
-            file_mode_val: 0o644,
-            host_path: &schema_path,
-            lock_held,
-            listed: schema_listed.as_deref(),
-        },
-    );
+            before: Value::Null,
+            result: if lock_held { "failed" } else { "busy" },
+            bytes: None,
+            prev_bytes: None,
+        }
+    };
 
     // Paired symmetric sync for `ap-dashboard-feed` and `lifecycle-arch-snapshot-v1.schema.json`
     // (R92(b)).
     if lock_held {
         let feed_ok = matches!(feed.result, "same" | "written");
         let schema_ok = matches!(schema.result, "same" | "written");
-        if !feed_ok || !schema_ok {
+        if !share_dir_usable {
+            if feed.result == "written" {
+                feed.result = "failed";
+            }
+            feed.bytes = None;
+            schema.bytes = None;
+        } else if !feed_ok || !schema_ok {
             // Neither file is written: offending row keeps its result; peer reports `failed`.
             if feed_ok {
                 feed.result = "failed";
@@ -6480,50 +6514,59 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
     // whenever present (R92(c)).
     if lock_held {
         let marker_path = format!("{}/{OBSERVATORY_PAGE_RESTART_MARKER}", c.state);
-        let had_marker = std::fs::symlink_metadata(&marker_path).is_ok();
-        let mut replaced = false;
-        let mut marker_write_failed = false;
-        if page.result == "written"
-            && let Some(b) = &page.bytes
-        {
-            if write(&marker_path, to.as_bytes()).is_err() {
+        let page_after = match marker_state(&marker_path) {
+            MarkerState::Error => {
                 page.result = "failed";
-                marker_write_failed = true;
-            } else if put(&dir, OBSERVATORY_PAGE_NAME, b, 0o755) {
-                replaced = true;
-            } else {
-                page.result = "failed";
-                if !had_marker {
-                    let _ = std::fs::remove_file(&marker_path);
-                }
+                file_digest(&path(OBSERVATORY_PAGE_NAME))
             }
-        }
-        let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
-        if replaced
-            && (page.bytes.as_deref().map(|b| json!(digest(b))) != Some(page_after.clone())
-                || !mode_755(&path(OBSERVATORY_PAGE_NAME)))
-        {
-            page.result = "failed";
-        }
-        if (had_marker || replaced) && !marker_write_failed {
-            let unit_path = format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units);
-            let clear_marker = match std::fs::symlink_metadata(&unit_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Ok(m) if m.file_type().is_file() => {
-                    systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some()
+            state => {
+                let had_marker = matches!(state, MarkerState::Present);
+                let mut replaced = false;
+                let mut marker_write_failed = false;
+                if page.result == "written"
+                    && let Some(b) = &page.bytes
+                {
+                    if write(&marker_path, to.as_bytes()).is_err() {
+                        page.result = "failed";
+                        marker_write_failed = true;
+                    } else if put(&dir, OBSERVATORY_PAGE_NAME, b, 0o755) {
+                        replaced = true;
+                    } else {
+                        page.result = "failed";
+                        if !had_marker {
+                            let _ = std::fs::remove_file(&marker_path);
+                        }
+                    }
                 }
-                _ => false,
-            };
-            if clear_marker {
-                if let Err(e) = std::fs::remove_file(&marker_path)
-                    && e.kind() != std::io::ErrorKind::NotFound
+                let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
+                if replaced
+                    && (page.bytes.as_deref().map(|b| json!(digest(b))) != Some(page_after.clone())
+                        || !mode_755(&path(OBSERVATORY_PAGE_NAME)))
                 {
                     page.result = "failed";
                 }
-            } else {
-                page.result = "failed";
+                if (had_marker || replaced) && !marker_write_failed {
+                    let unit_path = format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units);
+                    let clear_marker = match std::fs::symlink_metadata(&unit_path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Ok(m) if m.file_type().is_file() => {
+                            systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some()
+                        }
+                        _ => false,
+                    };
+                    if clear_marker {
+                        if let Err(e) = std::fs::remove_file(&marker_path)
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            page.result = "failed";
+                        }
+                    } else {
+                        page.result = "failed";
+                    }
+                }
+                page_after
             }
-        }
+        };
         out.push(json!({
             "name": page.name,
             "before": page.before,
@@ -10359,5 +10402,14 @@ mod pg_ddl_tests {
         assert!(!tree_at(&mut host, &call, &c_without));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/deliver.md#R92
+    #[test]
+    fn marker_state_reports_error_for_non_notfound() {
+        assert_eq!(
+            marker_state("/dev/null/observatory-page.restart-pending"),
+            MarkerState::Error
+        );
     }
 }

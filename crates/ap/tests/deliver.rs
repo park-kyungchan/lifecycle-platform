@@ -14228,6 +14228,54 @@ fn r92_share_dir_heals_0700_under_same_and_rejects_symlink() {
 
 // spec: specs/ap/deliver.md#R92
 #[test]
+fn r92_share_dir_symlink_with_file_and_regular_file_fail_closed() {
+    // (a) `AP_SHARE_DIR` is a symlink to a directory containing the schema file while
+    // `ap-dashboard-feed` is already installed (`same`): schema bytes are never read through the
+    // symlink, `before`/`after` are null, schema reports `failed`, feed keeps `same`, and the
+    // target file is untouched.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    let real = w.p("share-real");
+    let target = format!("{real}/{DASHBOARD_SCHEMA}");
+    assert!(std::fs::create_dir_all(&real).is_ok());
+    assert!(std::fs::write(&target, "{\"hand\":true}\n").is_ok());
+    assert!(std::os::unix::fs::symlink(&real, w.p("share")).is_ok());
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(
+        std::fs::read_to_string(&target).ok().as_deref(),
+        Some("{\"hand\":true}\n")
+    );
+
+    // (b) `AP_SHARE_DIR` is a regular file while `ap-dashboard-feed` is `same`: `ENOTDIR` fails
+    // closed (`before`/`after` null, schema `failed`), feed keeps `same`, and the regular file is
+    // untouched.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    let share = w.p("share");
+    assert!(std::fs::write(&share, "not a directory\n").is_ok());
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(
+        std::fs::read_to_string(&share).ok().as_deref(),
+        Some("not a directory\n")
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
 fn r92_feed_write_failure_restores_previous_or_removes_new_schema() {
     let feed_tmp = |w: &W| {
         w.p(&format!(
