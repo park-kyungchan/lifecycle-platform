@@ -25,7 +25,7 @@ use std::{
 /// The default mtime+size cache of parsed session JSONL summaries (used when `--store` is unset or
 /// `AP_SESSIONS_CACHE` names a path). Holds only numeric/metadata aggregates, never message text or tool inputs.
 const DEFAULT_CACHE: &str = "/var/lib/agent-platform/measure/sessions-cache.json";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// The prices `ap` was built with (R2).
 const PRICES: &str = include_str!("../../../../evals/prices.tsv");
@@ -577,6 +577,8 @@ struct OldLine<'a> {
     timestamp: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    entrypoint: Option<Cow<'a, str>>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SessionCache {
@@ -598,6 +600,8 @@ struct CachedFile {
     #[serde(default)]
     first_cwds: BTreeMap<String, (String, String)>,
     #[serde(default)]
+    first_entrypoints: BTreeMap<String, (String, String)>,
+    #[serde(default)]
     accounts: BTreeMap<String, String>,
     #[serde(default)]
     messages: BTreeMap<String, Message>,
@@ -615,6 +619,7 @@ struct Read {
     shown: BTreeMap<String, Shown>,
     start: BTreeMap<String, String>,
     first_cwd: BTreeMap<String, (String, String)>,
+    first_entrypoint: BTreeMap<String, (String, String)>,
     account: BTreeMap<String, String>,
     files: u64,
     cached: u64,
@@ -668,6 +673,17 @@ impl Read {
                 if first.is_none_or(|(t, c)| (ts, cwd) < (t.as_str(), c.as_str())) {
                     self.first_cwd
                         .insert(sid.to_owned(), (ts.to_owned(), cwd.to_owned()));
+                }
+            }
+            if let Some(ep) = o
+                .get("entrypoint")
+                .and_then(Value::as_str)
+                .filter(|e| !e.is_empty())
+            {
+                let first = self.first_entrypoint.get(sid);
+                if first.is_none_or(|(t, e)| (ts, ep) < (t.as_str(), e.as_str())) {
+                    self.first_entrypoint
+                        .insert(sid.to_owned(), (ts.to_owned(), ep.to_owned()));
                 }
             }
         }
@@ -776,7 +792,14 @@ impl Read {
             _ => {}
         }
     }
-    fn note_meta(&mut self, sid: &str, ts: &str, cwd: Option<&str>, account: &str) {
+    fn note_meta(
+        &mut self,
+        sid: &str,
+        ts: &str,
+        cwd: Option<&str>,
+        entrypoint: Option<&str>,
+        account: &str,
+    ) {
         if !sid.is_empty() && !ts.is_empty() {
             let start = self
                 .start
@@ -790,6 +813,13 @@ impl Read {
                 if first.is_none_or(|(t, c)| (ts, cwd) < (t.as_str(), c.as_str())) {
                     self.first_cwd
                         .insert(sid.to_owned(), (ts.to_owned(), cwd.to_owned()));
+                }
+            }
+            if let Some(ep) = entrypoint.filter(|e| !e.is_empty()) {
+                let first = self.first_entrypoint.get(sid);
+                if first.is_none_or(|(t, e)| (ts, ep) < (t.as_str(), e.as_str())) {
+                    self.first_entrypoint
+                        .insert(sid.to_owned(), (ts.to_owned(), ep.to_owned()));
                 }
             }
         }
@@ -820,6 +850,18 @@ impl Read {
                 Entry::Occupied(mut o) => {
                     if (ts.as_str(), cwd.as_str()) < (o.get().0.as_str(), o.get().1.as_str()) {
                         *o.get_mut() = (ts, cwd);
+                    }
+                }
+            }
+        }
+        for (sid, (ts, ep)) in entry.first_entrypoints {
+            match self.first_entrypoint.entry(sid) {
+                Entry::Vacant(v) => {
+                    v.insert((ts, ep));
+                }
+                Entry::Occupied(mut o) => {
+                    if (ts.as_str(), ep.as_str()) < (o.get().0.as_str(), o.get().1.as_str()) {
+                        *o.get_mut() = (ts, ep);
                     }
                 }
             }
@@ -877,6 +919,7 @@ impl Read {
             domain_clis_sha256: domain_clis_sha256.to_owned(),
             starts: self.start,
             first_cwds: self.first_cwd,
+            first_entrypoints: self.first_entrypoint,
             accounts: self.account,
             messages: if full { self.messages } else { BTreeMap::new() },
             calls: if full { self.calls } else { BTreeMap::new() },
@@ -1021,6 +1064,7 @@ fn read_sessions(
                         line.session_id.as_deref().unwrap_or_default(),
                         line.timestamp.as_deref().unwrap_or_default(),
                         line.cwd.as_deref(),
+                        line.entrypoint.as_deref(),
                         account,
                     );
                 }
@@ -1135,7 +1179,7 @@ fn route_of(cwd: &str, o: &Options, stage: Option<&Stage>) -> &'static str {
     }
 }
 /// The read-out's `role_without_stage` with no `--lead-cwd`.
-fn role_without_stage(cwd: &str, o: &Options) -> &'static str {
+fn role_without_stage(cwd: &str, entrypoint: Option<&str>, o: &Options) -> &'static str {
     let work = format!("{}/", o.work_root.trim_end_matches('/'));
     let platforms = format!("{}/", o.platforms_root.trim_end_matches('/'));
     let lesson = format!("{}/edu-lessons/", o.work_root.trim_end_matches('/'));
@@ -1145,10 +1189,12 @@ fn role_without_stage(cwd: &str, o: &Options) -> &'static str {
         return "worker, no record";
     }
     if here.starts_with(&work) && here != work && !here.starts_with(&lesson) {
-        "lead"
-    } else {
-        "interactive"
+        if entrypoint == Some("sdk-cli") {
+            return "adhoc, no record";
+        }
+        return "lead";
     }
+    "interactive"
 }
 
 /// USD at list price in millionths (the read-out's `cost`): the `+long` rate past `long_over_tokens`,
@@ -1289,6 +1335,12 @@ impl Pass<'_> {
             .get(session)
             .map_or_else(|| fallback.to_owned(), |(_, c)| c.clone())
     }
+    fn entrypoint(&self, session: &str) -> Option<&str> {
+        self.read
+            .first_entrypoint
+            .get(session)
+            .map(|(_, e)| e.as_str())
+    }
     /// The key of the run of a line of `session` at `ts` when its route is recorded (`engineering`,
     /// or `lesson` with `AP_MEASURE_INCLUDE_ACADEMY=1`, R5), its run made when absent; a run of
     /// another route is noted in `skipped_route` and has none.
@@ -1309,7 +1361,7 @@ impl Pass<'_> {
             }
             None => (
                 Key::Session(session.to_owned()),
-                role_without_stage(&cwd, self.o).to_owned(),
+                role_without_stage(&cwd, self.entrypoint(session), self.o).to_owned(),
                 route_of(&cwd, self.o, None),
             ),
         };
@@ -3760,7 +3812,7 @@ mod tests {
             (f3.clone(), "acc-a".to_owned()),
         ];
 
-        // Cold pass writes version-3 cache and counts the invalid UTF-8 line.
+        // Cold pass writes version-4 cache and counts the invalid UTF-8 line.
         let r1 = read_sessions(&files, since_epoch, "2026-12-20", Some(&cache), &clis, "d0");
         assert_eq!(r1.files, 3);
         assert_eq!(r1.cached, 0);
@@ -3924,6 +3976,7 @@ mod tests {
         assert_eq!(r_cold.account, r_none.account);
         assert_eq!(r_cold.start, r_none.start);
         assert_eq!(r_cold.first_cwd, r_none.first_cwd);
+        assert_eq!(r_cold.first_entrypoint, r_none.first_entrypoint);
         assert_eq!(r_cold.unreadable, r_none.unreadable);
         assert_eq!(r_cold.messages.len(), r_none.messages.len());
         assert_eq!(r_cold.calls.len(), r_none.calls.len());
@@ -3935,6 +3988,7 @@ mod tests {
         assert_eq!(r_warm.account, r_none.account);
         assert_eq!(r_warm.start, r_none.start);
         assert_eq!(r_warm.first_cwd, r_none.first_cwd);
+        assert_eq!(r_warm.first_entrypoint, r_none.first_entrypoint);
         assert_eq!(r_warm.unreadable, r_none.unreadable);
         assert_eq!(r_warm.messages.len(), r_none.messages.len());
         assert_eq!(r_warm.calls.len(), r_none.calls.len());

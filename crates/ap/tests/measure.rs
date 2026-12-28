@@ -1647,6 +1647,113 @@ fn r5_a_session_of_a_temporary_or_other_directory_is_not_recorded() {
 
 // spec: specs/ap/measure.md#R5
 #[test]
+fn r5_sdk_cli_entrypoint_under_work_is_adhoc_no_record() {
+    let bed = Bed::new();
+    let with_entrypoint = |mut line: Value, ep: &str| {
+        line["entrypoint"] = json!(ep);
+        line
+    };
+    let work_dir = bed.work("task-a");
+    let wt_dir = bed.work("task-a/wt/lifecycle-platform");
+    let lesson_dir = bed.work("edu-lessons/sample");
+
+    bed.file(
+        "accounts/claude-a/projects/p/s-cli.jsonl",
+        &[with_entrypoint(
+            msg("s-cli", "2026-11-18T10:00:00Z", &work_dir, "ep1"),
+            "cli",
+        )],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-sdk.jsonl",
+        &[with_entrypoint(
+            msg("s-sdk", "2026-11-18T10:00:00Z", &work_dir, "ep2"),
+            "sdk-cli",
+        )],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-none.jsonl",
+        &[msg("s-none", "2026-11-18T10:00:00Z", &work_dir, "ep3")],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-wt-sdk.jsonl",
+        &[with_entrypoint(
+            msg("s-wt-sdk", "2026-11-18T10:00:00Z", &wt_dir, "ep4"),
+            "sdk-cli",
+        )],
+        "2026-11-18T10:00:01Z",
+    );
+    // Old transcript line carries `entrypoint: "sdk-cli"`; newer continuation omits it.
+    bed.file(
+        "accounts/claude-a/projects/p/s-old-sdk-a.jsonl",
+        &[with_entrypoint(
+            msg("s-old-sdk", "2026-11-17T09:00:00Z", &work_dir, "ep5a"),
+            "sdk-cli",
+        )],
+        "2026-11-17T09:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-old-sdk-b.jsonl",
+        &[msg("s-old-sdk", "2026-11-18T10:00:00Z", &work_dir, "ep5b")],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p-lesson/s-lesson-sdk.jsonl",
+        &[with_entrypoint(
+            msg("s-lesson-sdk", "2026-11-18T10:00:00Z", &lesson_dir, "ep6"),
+            "sdk-cli",
+        )],
+        "2026-11-18T10:00:01Z",
+    );
+
+    let mut f = Fake::new(&bed.dir);
+    let cache = bed.dir.path("sessions-cache.json");
+    // Seed a stale version-3 cache to prove the version bump invalidates it.
+    std::fs::write(&cache, json!({"version": 3, "files": {}}).to_string()).unwrap();
+    f.env.push(("AP_SESSIONS_CACHE".into(), cache.clone()));
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["skipped_route"], 1);
+    assert_eq!(f.runs().len(), 5);
+    assert_eq!(f.run_of("session", "s-cli")["role"], "lead");
+    assert_eq!(f.run_of("session", "s-sdk")["role"], "adhoc, no record");
+    assert_eq!(f.run_of("session", "s-none")["role"], "lead");
+    assert_eq!(f.run_of("session", "s-wt-sdk")["role"], "worker, no record");
+    assert_eq!(f.run_of("session", "s-old-sdk")["role"], "adhoc, no record");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(saved["version"], 4);
+
+    // Warm cache pass keeps the old-line entrypoint classification and includes lesson when opted in.
+    let mut f_warm = Fake::new(&bed.dir);
+    f_warm.env.push(("AP_SESSIONS_CACHE".into(), cache));
+    f_warm
+        .env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    let line_warm = bed.pass(&mut f_warm, "2026-11-18");
+    assert_eq!(line_warm["skipped_route"], 0);
+    assert_eq!(line_warm["files"]["cached"], 7);
+    assert_eq!(f_warm.runs().len(), 6);
+    assert_eq!(f_warm.run_of("session", "s-cli")["role"], "lead");
+    assert_eq!(
+        f_warm.run_of("session", "s-sdk")["role"],
+        "adhoc, no record"
+    );
+    assert_eq!(f_warm.run_of("session", "s-none")["role"], "lead");
+    assert_eq!(
+        f_warm.run_of("session", "s-wt-sdk")["role"],
+        "worker, no record"
+    );
+    assert_eq!(
+        f_warm.run_of("session", "s-old-sdk")["role"],
+        "adhoc, no record"
+    );
+    assert_eq!(f_warm.run_of("session", "s-lesson-sdk")["role"], "lesson");
+}
+
+// spec: specs/ap/measure.md#R5
+#[test]
 fn r5_a_session_run_takes_the_intent_of_its_directory_or_its_lead() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
