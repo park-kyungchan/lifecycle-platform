@@ -3315,7 +3315,12 @@ got = w64_get(w64_f)
 assert got["summary"] == "dependabot o/r: 2 open, highest high", got
 assert got["evidence"] == "open alerts: 2, highest severity: high", got
 
-# Summary over 600 bytes is refused invalid_parameter.
+# Summary empty string or over 600 bytes is refused invalid_parameter.
+refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+        role_env="watch",
+        body={"action_type": "see_finding_again", "request_id": "w64-see-empty",
+              "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
+              "parameters": {"finding": w64_f, "summary": "", "evidence": "e"}})
 refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
         role_env="watch",
         body={"action_type": "see_finding_again", "request_id": "w64-see-long",
@@ -3332,8 +3337,13 @@ assert got["state"] == "open", got
 assert got["summary"] == "dependabot o/r: 2 open, highest high", got
 assert got["evidence"] == "open alerts: 3, highest severity: critical", got
 
-# Close, then verify over-600-byte summary is refused on reopen_finding.
+# Close, then verify empty string or over-600-byte summary is refused on reopen_finding.
 apply("close_finding", "w64-close-2", {"finding": w64_f, "reason": "cleared"}, role="watch")
+refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+        role_env="watch",
+        body={"action_type": "reopen_finding", "request_id": "w64-reopen-empty",
+              "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
+              "parameters": {"finding": w64_f, "summary": "", "evidence": "e"}})
 refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
         role_env="watch",
         body={"action_type": "reopen_finding", "request_id": "w64-reopen-long",

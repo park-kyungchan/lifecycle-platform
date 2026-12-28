@@ -12090,7 +12090,9 @@
      "required": false
     },
     "summary": {
-     "type": "string",
+     "type": {
+      "value_type": "nonempty_text"
+     },
      "required": false,
      "max_bytes": 600
     }
@@ -12149,7 +12151,9 @@
      "required": false
     },
     "summary": {
-     "type": "string",
+     "type": {
+      "value_type": "nonempty_text"
+     },
      "required": false,
      "max_bytes": 600
     }

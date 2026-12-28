@@ -941,6 +941,6 @@ Additive and not breaking.
 
 Additive and not breaking.
 
-- `see_finding_again` and `reopen_finding` gain optional parameter `summary` (`string`, `max_bytes: 600`); each rule sets `summary` to `$summary` when supplied and leaves the stored text unchanged when omitted (`engine/specs/ont/action.md` R65).
+- `see_finding_again` and `reopen_finding` gain optional parameter `summary` (`nonempty_text`, `max_bytes: 600`; empty string refused `invalid_parameter`, omitted keeps prior summary); each rule sets `summary` to `$summary` when supplied and leaves the stored text unchanged when omitted (`engine/specs/ont/action.md` R65).
 - `ap watch` passes `cut(&sig.summary, SUMMARY)` on `see_finding_again`, `reopen_finding`, and the severity follow-up `see_finding_again` after reopen (and in `ap watch --triage-records`), keeping the existing `>57 min` / severity-rise gate.
 - `ontology/migrate` carries nothing for the pair `63 64`.
