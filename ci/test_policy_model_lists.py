@@ -78,7 +78,7 @@ class Files(unittest.TestCase):
             ("reviews.rank", {"reviews": {"rank": [["opus"]]}}),
             ("reviews.same_family_pairs", {"reviews": {"same_family_pairs": [["opus", "opus"]]}}),
             ("front_end", {"front_end": {"writers": ["opus"], "paths": ["**/*.css"]}}),
-            ("lead_planners.agy.models", {"lead_planners": {"agy": {"models": ["gemini-4-neon-high"]}}}),
+            ("lead_planners", {"lead_planners": {"agy": {"models": ["gemini-4-neon-high"]}}}),
         ]
         for member, change in cases:
             with self.subTest(member=member):
@@ -90,6 +90,23 @@ class Files(unittest.TestCase):
                 self.assertEqual(out["error"]["detail"]["changed"], [member])
                 rc, out = self.run_guard(policy(), head, "--request", REQUEST)
                 self.assertEqual((rc, out["changed"], out["requests"]), (0, [member], [REQUEST]))
+
+    # spec: specs/ap/policy.md#R26
+    def test_lead_planners_extra_members_need_an_owner_request(self):
+        base = policy(lead_planners={"agy": {"models": ["gemini-4-neon-high"]}})
+        for extra in (
+            {"agy": {"models": ["gemini-4-neon-high"]}, "claude": {"models": ["opus"]}},
+            {"agy": {"models": ["gemini-4-neon-high"], "extra": 1}},
+        ):
+            with self.subTest(extra=extra):
+                head = policy(lead_planners=extra)
+                rc, out = self.run_guard(base, head)
+                self.assertEqual(rc, 2)
+                self.assertEqual(out["error"]["code"], "model_list_requires_owner_request")
+                self.assertEqual(out["error"]["field"], "request")
+                self.assertEqual(out["error"]["detail"]["changed"], ["lead_planners"])
+                rc, out = self.run_guard(base, head, "--request", REQUEST)
+                self.assertEqual((rc, out["changed"], out["requests"]), (0, ["lead_planners"], [REQUEST]))
 
     # spec: specs/ap/policy.md#R26
     def test_a_qualification_list_needs_an_eval_run_too(self):
@@ -220,10 +237,10 @@ class GitForm(unittest.TestCase):
         self.commit(added, "admit neon as agy lead planner")
         rc, out = self.run_git_form()
         self.assertEqual((rc, out["error"]["code"]), (2, "model_list_requires_owner_request"))
-        self.assertEqual(out["error"]["detail"]["changed"], ["lead_planners.agy.models"])
+        self.assertEqual(out["error"]["detail"]["changed"], ["lead_planners"])
         self.commit(added, f"cite the owner request {REQUEST}", extra=("NOTE.md", "ok\n"))
         rc, out = self.run_git_form()
-        self.assertEqual((rc, out["base"], out["changed"], out["requests"]), (0, self.base, ["lead_planners.agy.models"], [REQUEST]))
+        self.assertEqual((rc, out["base"], out["changed"], out["requests"]), (0, self.base, ["lead_planners"], [REQUEST]))
 
     # spec: specs/ap/policy.md#R27
     def test_other_changes_of_the_policy_pass(self):

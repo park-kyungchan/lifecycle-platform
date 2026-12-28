@@ -3759,21 +3759,48 @@ fn lead_planners_is_read_by_its_form_and_guarded() {
         json!({"agy": {"models": [""]}}),
         json!({"agy": {"models": ["gemini-4-neon-*"]}}),
         json!({"agy": {"models": ["gemini-4-neon-high", "gemini-4-neon-high"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-high", "Gemini-4-neon-high"]}}),
         json!({"agy": {"models": ["gemini-4-neon-xhigh"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-XHIGH"]}}),
         json!({"agy": {"models": ["gemini-4-contributor"]}}),
         json!({"agy": {"models": (0..9).map(|i| format!("model-{i}")).collect::<Vec<_>>()}}),
     ] {
         refuses(bad);
     }
 
-    // Owner-list guard (R26): unkeyed lead_planners.agy.models change is refused; keyed passes.
+    // Calling lead_planners directly fails closed when models.never is absent or not string[].
+    for missing_never in [
+        json!({"lead_planners": {"agy": {"models": ["gemini-4-neon-xhigh"]}}}),
+        json!({
+            "models": {"allowed": ["opus"]},
+            "lead_planners": {"agy": {"models": ["gemini-4-neon-xhigh"]}}
+        }),
+        json!({
+            "models": {"never": "*-xhigh"},
+            "lead_planners": {"agy": {"models": ["gemini-4-neon-xhigh"]}}
+        }),
+        json!({
+            "models": {"never": ["*-xhigh", 123]},
+            "lead_planners": {"agy": {"models": ["gemini-4-neon-xhigh"]}}
+        }),
+    ] {
+        let err = ap::policy::lead_planners(&missing_never).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), ("policy_invalid", "policy"));
+        assert!(
+            err.detail.as_str().unwrap().starts_with("lead_planners"),
+            "{}",
+            err.detail
+        );
+    }
+
+    // Owner-list guard (R26): unkeyed lead_planners change is refused; keyed passes.
     let base = host();
     let mut head = host();
     head["lead_planners"] = json!({"agy": {"models": ["gemini-4-neon-high"]}});
     let c = changes(&base, &head);
     assert_eq!(
         (c.owner, c.qualification),
-        (vec!["lead_planners.agy.models".to_owned()], vec![])
+        (vec!["lead_planners".to_owned()], vec![])
     );
     let mut s = Store {
         objects: vec![],
@@ -3785,7 +3812,7 @@ fn lead_planners_is_read_by_its_form_and_guarded() {
         (
             "model_list_requires_owner_request",
             "request",
-            &json!(["lead_planners.agy.models"])
+            &json!(["lead_planners"])
         )
     );
     let cited = Citations {
@@ -3795,6 +3822,29 @@ fn lead_planners_is_read_by_its_form_and_guarded() {
     let ok = guard(&mut s, None, &base, &head, &cited, false).unwrap();
     assert_eq!(
         (&ok["changed"], &ok["requests"]),
-        (&json!(["lead_planners.agy.models"]), &json!([OWNER]))
+        (&json!(["lead_planners"]), &json!([OWNER]))
     );
+
+    // Extra members under lead_planners also trigger the whole-member guard.
+    for extra in [
+        json!({"agy": {"models": ["gemini-4-neon-high"]}, "claude": {"models": ["opus"]}}),
+        json!({"agy": {"models": ["gemini-4-neon-high"], "extra": 1}}),
+    ] {
+        let mut h2 = head.clone();
+        h2["lead_planners"] = extra;
+        let c2 = changes(&head, &h2);
+        assert_eq!(
+            (c2.owner, c2.qualification),
+            (vec!["lead_planners".to_owned()], vec![])
+        );
+        let e2 = guard(&mut s, None, &head, &h2, &Citations::default(), false).unwrap_err();
+        assert_eq!(
+            (e2.code, e2.field.as_str(), &e2.detail["changed"]),
+            (
+                "model_list_requires_owner_request",
+                "request",
+                &json!(["lead_planners"])
+            )
+        );
+    }
 }

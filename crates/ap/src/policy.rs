@@ -1249,7 +1249,8 @@ pub fn front_end(policy: &Value) -> Result<Option<FrontEnd>, Failure> {
 /// The optional top-level member `lead_planners` (`specs/ap/policy.md` Interface, R12, R26):
 /// exact model IDs admitted at launch as AGY Lead planners. Absent: `Ok(None)`. Any other form
 /// (non-object, unknown key, missing `agy` or `models`, empty list, >8 entries, wildcard/invalid
-/// name, duplicate, or match in `models.never`) is `policy_invalid`, detail beginning with
+/// name, ASCII case-insensitive duplicate, absent or non-string-array `models.never`, or ASCII
+/// case-insensitive match in `models.never`) is `policy_invalid`, detail beginning with
 /// `lead_planners`.
 pub fn lead_planners(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
     let Some(obj) = member_object(policy, "lead_planners", &["agy"])? else {
@@ -1273,25 +1274,39 @@ pub fn lead_planners(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
         .ok_or_else(|| {
             invalid("lead_planners.agy.models is not an array of 1 to 8 model names".into())
         })?;
-    let never = policy["models"]["never"].as_array();
+    let never = policy
+        .get("models")
+        .and_then(|m| m.get("never"))
+        .and_then(Value::as_array)
+        .filter(|a| a.iter().all(Value::is_string))
+        .ok_or_else(|| {
+            invalid("lead_planners requires models.never to be an array of strings".into())
+        })?;
+    let never_lower: Vec<String> = never
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
     let mut out = Vec::with_capacity(models.len());
+    let mut seen = Vec::with_capacity(models.len());
     for (i, v) in models.iter().enumerate() {
         let Some(name) = v.as_str().filter(|n| run::model_name(n, false)) else {
             return Err(invalid(format!(
                 "lead_planners.agy.models.{i} is not a valid exact model name"
             )));
         };
-        if out.iter().any(|existing: &String| existing == name) {
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
             return Err(invalid(format!(
                 "lead_planners.agy.models.{i} names a model given twice"
             )));
         }
-        let mut pats = never.into_iter().flatten().filter_map(Value::as_str);
-        if pats.any(|pat| run::glob(pat, name)) {
+        if never_lower.iter().any(|pat| run::glob(pat, &lower)) {
             return Err(invalid(format!(
                 "lead_planners.agy.models.{i} matches models.never"
             )));
         }
+        seen.push(lower);
         out.push(name.to_owned());
     }
     Ok(Some(out))
@@ -1571,7 +1586,7 @@ const OWNER_LISTS: [&str; 9] = [
     "reviews.rank",
     "reviews.same_family_pairs",
     "front_end",
-    "lead_planners.agy.models",
+    "lead_planners",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;
