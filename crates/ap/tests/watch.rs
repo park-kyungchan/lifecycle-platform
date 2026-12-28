@@ -4795,7 +4795,10 @@ fn r24_checks_dependabot_alerts_off_vs_open_vs_other_403() {
     let kd = k("checks", &format!("dependabot {r1}"));
     assert_eq!(v["opened"], json!([kd]));
     let summary = f.finding(&kd)["summary"].as_str().unwrap();
-    assert_eq!(summary, format!("dependabot {r1}: 2 open, highest critical"));
+    assert_eq!(
+        summary,
+        format!("dependabot {r1}: 2 open, highest critical")
+    );
     assert!(summary.len() <= 64, "{summary}");
     let ev = f.finding(&kd)["evidence"].as_str().unwrap();
     assert!(ev.contains('2') && ev.contains("critical"), "{ev}");
@@ -14030,10 +14033,7 @@ fn r5_summary_refreshes_on_reopen_with_and_without_severity_change() {
     );
     f.gh_alerts.insert(
         r1.into(),
-        json_reply(
-            true,
-            &json!([{"severity": "medium"}, {"severity": "high"}]),
-        ),
+        json_reply(true, &json!([{"severity": "medium"}, {"severity": "high"}])),
     );
     f.reset();
     let v = f.pass();
@@ -14153,7 +14153,12 @@ fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
     let now = f.now();
     let secret = github_secret();
     let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
-    put_record(&f, ".claude/projects/-root-work/s1.jsonl", &format!("{line}\n"), now - 60);
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{line}\n"),
+        now - 60,
+    );
     f.at(5);
     assert_eq!(f.pass()["opened"].as_array().unwrap().len(), 1);
     f.files
@@ -14173,19 +14178,30 @@ fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
     );
 
     // Second record appears -> see_finding_again refreshes summary and evidence.
-    put_record(&f, ".claude/projects/-root-work/s2.jsonl", &format!("{line}\n"), now - 30);
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s2.jsonl",
+        &format!("{line}\n"),
+        now - 30,
+    );
     f.at(10);
     f.pass();
     f.reset();
     let (v, exit) = triage(&mut f, &creds);
     assert_eq!(exit, 0, "{v}");
     let want_2 = format!("credential match {label}: rotation owed (2 hits in 2 records)");
-    assert_eq!(f.batches.borrow()[0]["actions"][0]["action_type"], "see_finding_again");
-    assert_eq!(f.batches.borrow()[0]["actions"][0]["parameters"]["summary"], want_2);
+    let batch2 = f.batches.borrow()[1]["actions"][0].clone();
+    assert_eq!(batch2["action_type"], "see_finding_again");
+    assert_eq!(batch2["parameters"]["summary"], want_2);
     assert_eq!(f.finding(&kt)["summary"], want_2);
 
     // Closed with non-urgent severity -> reopen_finding and follow-up see_finding_again both carry summary.
-    put_record(&f, ".claude/projects/-root-work/s3.jsonl", &format!("{line}\n"), now - 20);
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s3.jsonl",
+        &format!("{line}\n"),
+        now - 20,
+    );
     f.at(15);
     f.pass();
     f.findings.get_mut(&kt).unwrap()["state"] = json!("closed");
@@ -14195,7 +14211,7 @@ fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
     let (v, exit) = triage(&mut f, &creds);
     assert_eq!(exit, 0, "{v}");
     let want_3 = format!("credential match {label}: rotation owed (3 hits in 3 records)");
-    let actions = f.batches.borrow()[0]["actions"].as_array().unwrap().clone();
+    let actions = f.batches.borrow()[2]["actions"].as_array().unwrap().clone();
     assert_eq!(actions.len(), 2, "{actions:?}");
     assert_eq!(actions[0]["action_type"], "reopen_finding");
     assert_eq!(actions[0]["parameters"]["summary"], want_3);
