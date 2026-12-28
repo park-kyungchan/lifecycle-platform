@@ -1166,12 +1166,34 @@ class TestVertexBatchRunner(unittest.TestCase):
         ont_path.write_text(script, encoding="utf-8")
         ont_path.chmod(0o755)
 
+    def write_watch_log(self, until_90_krw: int = 200000, at: str | None = None, closes_now: list[str] | None = None) -> Path:
+        wl = self.base / "watch.log"
+        row = {
+            "at": at or self.NOW,
+            "credit_krw": 403070,
+            "until_90_krw": until_90_krw,
+            "left_billed": 150000,
+            "not_billed_yet": 0,
+            "used_pct": 60.0,
+            "card_krw": 0,
+            "closes_now": closes_now or [],
+            "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
+        }
+        wl.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        return wl
+
     def vertex_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        wl = self.base / "watch.log"
+        if not wl.exists():
+            self.write_watch_log()
         merged = {
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
             "AP_POLICY_FILE": str(self.policy),
             "AP_VERTEX_PRICES": str(self.prices),
             "AP_VERTEX_BATCH_LEDGER": str(self.ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(wl),
             "AP_BATCH_NOW": self.NOW,
             "VERTEX_BATCH_LOCATION": "",
             "VERTEX_PROJECT": "",
@@ -3077,11 +3099,33 @@ class TestBatchInputScan(unittest.TestCase):
         ont_path.chmod(0o755)
 
     def _vertex_env(self, offline: bool = False) -> dict[str, str]:
+        wl = self.base / "watch.log"
+        if not wl.exists():
+            wl.write_text(
+                json.dumps(
+                    {
+                        "at": self.NOW,
+                        "credit_krw": 403070,
+                        "until_90_krw": 200000,
+                        "left_billed": 150000,
+                        "not_billed_yet": 0,
+                        "used_pct": 60.0,
+                        "card_krw": 0,
+                        "closes_now": [],
+                        "vertex_batches": "allowed",
+                        "ledger_unread": 0,
+                        "ledger_unpriced": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
         return {
             "PATH": str(self.empty_bin) if offline else f"{self.bin_dir}:{os.environ.get('PATH', '')}",
             "AP_POLICY_FILE": str(self.policy),
             "AP_VERTEX_PRICES": str(self.prices),
             "AP_VERTEX_BATCH_LEDGER": str(self.vertex_ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(wl),
             "AP_BATCH_NOW": self.NOW,
             "VERTEX_BATCH_LOCATION": "",
             "VERTEX_PROJECT": "",
@@ -3448,6 +3492,497 @@ class TestBatchInputScan(unittest.TestCase):
             "scripts/ap-batch-claude",
         ):
             self.assertIn(phrase, h3)
+
+
+class TestVertexTranscribeAndRule61(unittest.TestCase):
+    """Offline tests for shared Rule 6.1 (F2/F4) and ap-batch-vertex transcribe (F1/F3/F4/F5)."""
+
+    NOW = "2026-12-27T12:30:00Z"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        self.bin_dir.mkdir()
+        self.policy = self.base / "policy.json"
+        self.prices = self.base / "prices.tsv"
+        self.ledger = self.base / "vertex-ledger.jsonl"
+        self.watch_log = self.base / "watch.log"
+        self.policy.write_text(
+            json.dumps(
+                {
+                    "batch": {
+                        "vertex": {
+                            "models": ["gemini-helium", "gemini-4-neon", "gemini-embedding-001"],
+                            "day_cap_usd": 25,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.prices.write_text(
+            "gemini-helium@global\tinput\t1.5\n"
+            "gemini-helium@global\toutput\t7.5\n"
+            "gemini-helium@global\tcache_read\t0.15\n",
+            encoding="utf-8",
+        )
+        self.write_watch_log()
+        self.write_fake_ont()
+
+    def write_watch_log(self, until_90_krw: int = 68592, at: str | None = None, closes_now: list[str] | None = None) -> None:
+        self.watch_log.write_text(
+            json.dumps(
+                {
+                    "at": at or self.NOW,
+                    "credit_krw": 403070,
+                    "until_90_krw": until_90_krw,
+                    "left_billed": 118142,
+                    "not_billed_yet": 9244,
+                    "used_pct": 73.0,
+                    "card_krw": 0,
+                    "closes_now": closes_now or [],
+                    "vertex_batches": "allowed",
+                    "ledger_unread": 0,
+                    "ledger_unpriced": 0,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def write_fake_ont(self) -> None:
+        pools = {
+            "gcp-gdp-monthly": {
+                "remaining_pct": 50,
+                "remaining_units": "KRW-150000 of 300000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-27 10:00:00+00",
+                "updated_at": "2026-12-27T11:00:00Z",
+            },
+            "gcp-free-trial": {
+                "remaining_pct": 75,
+                "remaining_units": "KRW-300000 of 400000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-27 10:00:00+00",
+                "updated_at": "2026-12-27T11:00:00Z",
+                "expires_at": "2027-03-09T00:00:00Z",
+            },
+        }
+        pf = self.base / "pools.json"
+        pf.write_text(json.dumps(pools), encoding="utf-8")
+        ont = self.bin_dir / "ont"
+        ont.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"pools = json.load(open({str(pf)!r}, encoding='utf-8'))\n"
+            "k = ((json.loads(sys.stdin.read() or '{}').get('id') or {}).get('native_key'))\n"
+            "r = pools.get(k)\n"
+            "f = {a: {'kind': 'value', 'value': b} for a, b in r.items()}\n"
+            "print(json.dumps({'status': 'ok', 'result': {'objects': [{'head': 'r1', 'observations': [{'revision': 'r1', 'fields': f}]}]}}))\n",
+            encoding="utf-8",
+        )
+        ont.chmod(0o755)
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        e = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_VERTEX_PRICES": str(self.prices),
+            "AP_VERTEX_BATCH_LEDGER": str(self.ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(self.watch_log),
+            "AP_BATCH_NOW": self.NOW,
+        }
+        if extra:
+            e.update(extra)
+        return e
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_cli_guardrails_and_dry_run(self) -> None:
+        out_md = self.base / "out.md"
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://example.com/v", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "invalid_url"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=33eOel6132A", "--duration", "107", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "video_too_short"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=33eOel6132A", "--duration", "107", "--out", str(out_md), "--allow-short", "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["chunks"], [[0, 107]])
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "4000", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "video_too_long"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--model", "gemini-3-flash-preview", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "unsupported_model"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "1200", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["chunks"], [[0, 600], [600, 1200]])
+        for k in ("prompt_version", "fps", "resolution", "chunk_seconds", "covered_seconds"):
+            self.assertIn(k, out)
+        self.assertFalse(self.ledger.exists())
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_rule_61_watch_log_stale_closed_floor_and_per_rid_delta(self) -> None:
+        out_md = self.base / "out.md"
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env({"AP_CLOUD_COST_WATCH_LOG": str(self.base / "nope.log")}))
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+        self.assertIn("watch", str(out.get("detail", "")).lower())
+        self.write_watch_log(at="2026-12-27T09:00:00Z")
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+        self.write_watch_log(closes_now=["gcp-free-trial"])
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "gate_closed"))
+        self.write_watch_log(until_90_krw=30100)
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "reserve_floor_exceeded"))
+        # Per-rid delta: reserved 400_000 BEFORE watch.at, settled 100_000 AFTER watch.at (delta -450 KRW, NOT +150 KRW)
+        self.write_watch_log(until_90_krw=30600, at="2026-12-27T12:00:00Z")
+        rows = [
+            {"event": "reserve", "at": "2026-12-27T11:50:00Z", "rid": "r-old", "model": "gemini-helium", "usd_micros": 400000, "priced": True},
+            {"event": "settle", "at": "2026-12-27T12:10:00Z", "rid": "r-old", "model": "gemini-helium", "usd_micros": 100000, "priced": True},
+            {"event": "reserve", "at": "2026-12-27T12:05:00Z", "rid": "r-rel", "model": "gemini-helium", "usd_micros": 5000000, "priced": True},
+            {"event": "release", "at": "2026-12-27T12:06:00Z", "rid": "r-rel", "reason": "vertex_http_429"},
+        ]
+        self.ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        # Settle with usd_micros: null falls back to reserve amount
+        mod = load_vertex()
+        null_rows = [
+            {"event": "reserve", "at": "2026-12-27T12:05:00Z", "rid": "r-null", "model": "gemini-helium", "usd_micros": 2000000, "priced": True},
+            {"event": "settle", "at": "2026-12-27T12:10:00Z", "rid": "r-null", "model": "gemini-helium", "usd_micros": None, "priced": False},
+        ]
+        self.assertEqual(mod.ledger_committed_by_rid(null_rows)["r-null"], 2000000)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_offsets_100pct_pricing_split_unknown_settle_and_orphans(self) -> None:
+        mod = load_vertex()
+        self.ledger.write_text(
+            json.dumps({
+                "event": "reserve",
+                "at": "2026-12-27T10:00:00Z",
+                "rid": "orphan-1",
+                "source": "ap-yt-transcribe",
+                "model": "gemini-helium",
+                "location": "global",
+                "requests": 1,
+                "usd_micros": 300000,
+                "priced": True,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        seen_payloads: list[dict] = []
+
+        def fake_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            seen_payloads.append(body)
+            vm = body["contents"][0]["parts"][0]["videoMetadata"]
+            s = int(vm["startOffset"].rstrip("s"))
+            e = int(vm["endOffset"].rstrip("s"))
+            if (s, e) == (0, 300):
+                return 200, json.dumps({
+                    "candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": f"[{s//60:02d}:{s%60:02d}] cut"}]}}],
+                    "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 500, "thoughtsTokenCount": 100},
+                }).encode("utf-8")
+            text = (
+                f"[{s//60:02d}:{s%60:02d}] Spoken start.\n\n"
+                f"[VISUAL @ {s//60:02d}:{s%60:02d}] Slide text.\n\n"
+                f"[{e//60:02d}:{e%60:02d}] End of clip"
+            )
+            return 200, json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 10000, "candidatesTokenCount": 2000, "thoughtsTokenCount": 3000},
+            }).encode("utf-8")
+
+        out_md = self.base / "merged.md"
+        outdir = self.base / "chunks"
+        old_env = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            args = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "300", "--chunk-sec", "300", "--concurrency", "1",
+                "--out", str(out_md), "--outdir", str(outdir),
+            ])
+            buf = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=fake_http), \
+                 mock.patch.object(sys, "stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_transcribe(args)
+                self.assertEqual(cm.exception.code, 0, buf.getvalue())
+            res = json.loads(buf.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        self.assertEqual(len(seen_payloads), 3)
+        for p in seen_payloads:
+            vm = p["contents"][0]["parts"][0]["videoMetadata"]
+            self.assertIn("startOffset", vm)
+            self.assertIn("endOffset", vm)
+            self.assertEqual(p["generationConfig"]["temperature"], 1.0)
+        self.assertTrue((outdir / "0-150.md").is_file())
+        self.assertTrue((outdir / "150-300.md").is_file())
+        for k in ("prompt_version", "fps", "resolution", "chunk_seconds", "covered_seconds"):
+            self.assertIn(k, res)
+        self.assertEqual(res["covered_seconds"], "300")
+        self.assertEqual(res["usd_micros"], 111000)
+        lrows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        orphan_settles = [r for r in lrows if r.get("event") == "settle" and r.get("rid") == "orphan-1"]
+        self.assertEqual(len(orphan_settles), 1)
+        self.assertEqual(orphan_settles[0]["outcome"], "unknown")
+        self.assertEqual(orphan_settles[0]["usd_micros"], 300000)
+
+        def boom_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            return 503, b"unavailable"
+
+        out_md2 = self.base / "merged2.md"
+        outdir2 = self.base / "chunks2"
+        os.environ.update(self.env())
+        try:
+            args2 = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "200", "--out", str(out_md2), "--outdir", str(outdir2),
+            ])
+            buf2 = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=boom_http), \
+                 mock.patch.object(sys, "stdout", buf2):
+                with self.assertRaises(SystemExit) as cm2:
+                    mod.cmd_transcribe(args2)
+                self.assertNotEqual(cm2.exception.code, 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        lrows2 = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        unk = [r for r in lrows2 if r.get("event") == "settle" and r.get("outcome") == "unknown" and r.get("rid") != "orphan-1"]
+        self.assertEqual(len(unk), 1)
+        self.assertGreater(unk[0]["usd_micros"], 0)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_timestamp_range_check_and_429_release(self) -> None:
+        mod = load_vertex()
+        ok, err = mod.check_chunk_timestamps("[05:00] ok\n\n[VISUAL @ 05:30] slide\n\n[09:59] End of clip", 300, 600)
+        self.assertTrue(ok, err)
+        bad, err = mod.check_chunk_timestamps("[00:10] wrong offset\n\n[09:59] End of clip", 300, 600)
+        self.assertFalse(bad)
+        self.assertIn("out of range", err)
+
+        def rate_limit_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            return 429, b"rate limited"
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            args = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "200", "--out", str(self.base / "rl.md"), "--outdir", str(self.base / "rl_chunks"),
+            ])
+            buf = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=rate_limit_http), \
+                 mock.patch.object(sys, "stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_transcribe(args)
+                self.assertNotEqual(cm.exception.code, 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        lrows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rels = [r for r in lrows if r.get("event") == "release"]
+        self.assertEqual(len(rels), 1)
+        self.assertEqual(rels[0]["reason"], "vertex_http_429")
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_default_watch_log_path_matches_ap_cloud_cost(self) -> None:
+        mod = load_vertex()
+        self.assertEqual(mod.DEFAULT_WATCH_LOG_PATH, "/var/lib/agent-platform/cloud-cost/watch.log")
+        self.assertIn("ap-cloud-cost.timer", mod.WATCH_RESTART_HINT)
+        self.assertIn("scripts/cloud-cost/watch.py", mod.WATCH_RESTART_HINT)
+        self.assertNotIn("ws-opus56-brain", mod.DEFAULT_WATCH_LOG_PATH)
+        self.assertNotIn("cloud-cost-gate.timer", mod.WATCH_RESTART_HINT)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_missing_usage_metadata_settles_unknown_no_split(self) -> None:
+        mod = load_vertex()
+        bad_bodies = (
+            "{}",
+            json.dumps({"usageMetadata": {}}),
+            json.dumps({"usageMetadata": "bad"}),
+            json.dumps({"usageMetadata": {"promptTokenCount": True}}),
+            json.dumps({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": "x"}}),
+        )
+        for idx, raw_body in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                self.ledger.unlink(missing_ok=True)
+                calls: list[int] = []
+
+                def bad_http(method, url, token, project, body=None, content_type="application/json", timeout=120, _b=raw_body):
+                    calls.append(1)
+                    return 200, _b.encode("utf-8")
+
+                old_env = dict(os.environ)
+                os.environ.update(self.env())
+                try:
+                    args = mod.build_parser().parse_args([
+                        "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                        "--duration", "300", "--chunk-sec", "300", "--concurrency", "1",
+                        "--out", str(self.base / f"u{idx}.md"), "--outdir", str(self.base / f"u{idx}_chunks"),
+                    ])
+                    buf = io.StringIO()
+                    with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                         mock.patch.object(mod, "http_json", side_effect=bad_http), \
+                         mock.patch.object(sys, "stdout", buf):
+                        with self.assertRaises(SystemExit) as cm:
+                            mod.cmd_transcribe(args)
+                        self.assertEqual(cm.exception.code, 3, buf.getvalue())
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                self.assertEqual(len(calls), 1, "must not split/retry on missing usageMetadata")
+                rows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+                reserves = [r for r in rows if r.get("event") == "reserve"]
+                settles = [r for r in rows if r.get("event") == "settle"]
+                self.assertEqual((len(reserves), len(settles)), (1, 1))
+                self.assertEqual(settles[0].get("outcome"), "unknown")
+                self.assertEqual(settles[0]["usd_micros"], reserves[0]["usd_micros"])
+                self.assertGreater(settles[0]["usd_micros"], 0)
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_rule_61_fail_closed_edge_snapshots_floor_override_and_submit(self) -> None:
+        base_snap = {
+            "at": self.NOW,
+            "credit_krw": 403070,
+            "until_90_krw": 200000,
+            "left_billed": 150000,
+            "not_billed_yet": 0,
+            "used_pct": 60.0,
+            "card_krw": 0,
+            "closes_now": [],
+            "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
+        }
+        bad_snaps = [
+            ("future_at", {**base_snap, "at": "2027-01-01T00:00:00Z"}),
+            ("missing_closes_now", {k: v for k, v in base_snap.items() if k != "closes_now"}),
+            ("null_closes_now", {**base_snap, "closes_now": None}),
+            ("string_closes_now", {**base_snap, "closes_now": "gcp-free-trial"}),
+            ("projected_true", {**base_snap, "projected": True}),
+            ("ledger_unread_pos", {**base_snap, "ledger_unread": 1}),
+            ("missing_ledger_unread", {k: v for k, v in base_snap.items() if k != "ledger_unread"}),
+            ("ledger_unpriced_pos", {**base_snap, "ledger_unpriced": 1}),
+            ("missing_ledger_unpriced", {k: v for k, v in base_snap.items() if k != "ledger_unpriced"}),
+        ]
+        req_file = self.base / "reqs.jsonl"
+        req_file.write_text(json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}) + "\n", encoding="utf-8")
+        out_md = self.base / "fc.md"
+        for label, snap in bad_snaps:
+            with self.subTest(snap=label):
+                self.watch_log.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+                rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
+                self.assertEqual((rc, out["code"]), (2, "balance_unknown"), (label, out))
+                rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+                self.assertEqual((rc_s, out_s["code"]), (2, "balance_unknown"), (label, out_s))
+
+        # submit R16 refusals: gate_closed and reserve_floor_exceeded
+        self.watch_log.write_text(json.dumps({**base_snap, "closes_now": ["90"]}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "gate_closed"), out_s)
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 30020}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "reserve_floor_exceeded"), out_s)
+
+        # AP_CLOUD_COST_RESERVE_FLOOR_KRW cannot lower/disable the 30,000 KRW floor, and invalid values fail closed.
+        self.watch_log.write_text(json.dumps(base_snap) + "\n", encoding="utf-8")
+        for bad_floor in ("0", "10000", "-5", "abc"):
+            with self.subTest(floor=bad_floor):
+                rc_f, out_f = run_cmd(
+                    [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+                    env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": bad_floor}),
+                )
+                self.assertEqual((rc_f, out_f["code"]), (2, "floor_invalid"), (bad_floor, out_f))
+        # Raising the floor above 30,000 KRW is honored.
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 45000}) + "\n", encoding="utf-8")
+        rc_hi, out_hi = run_cmd(
+            [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+            env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": "50000"}),
+        )
+        self.assertEqual((rc_hi, out_hi["code"]), (2, "reserve_floor_exceeded"), out_hi)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_chunk_cache_checks_full_key(self) -> None:
+        mod = load_vertex()
+        calls: list[str] = []
+
+        def fake_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            uri = body["contents"][0]["parts"][0]["fileData"]["fileUri"]
+            res = body["generationConfig"]["mediaResolution"]
+            tag = f"{uri}:{res}"
+            calls.append(tag)
+            text = f"[00:00] {tag}\n\n[03:20] End of clip"
+            return 200, json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 50, "thoughtsTokenCount": 10},
+            }).encode("utf-8")
+
+        def run_one(vid: str, resolution: str, out_name: str, outdir: Path) -> str:
+            old_env = dict(os.environ)
+            os.environ.update(self.env())
+            out_path = self.base / out_name
+            try:
+                args = mod.build_parser().parse_args([
+                    "transcribe", "--url", f"https://www.youtube.com/watch?v={vid}",
+                    "--duration", "200", "--resolution", resolution,
+                    "--out", str(out_path), "--outdir", str(outdir),
+                ])
+                buf = io.StringIO()
+                with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                     mock.patch.object(mod, "http_json", side_effect=fake_http), \
+                     mock.patch.object(sys, "stdout", buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_transcribe(args)
+                    self.assertEqual(cm.exception.code, 0, buf.getvalue())
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+            return out_path.read_text(encoding="utf-8")
+
+        shared = self.base / "shared_chunks"
+        t_a = run_one("AAAAAAAAAAA", "medium", "a.md", shared)
+        self.assertIn("AAAAAAAAAAA:MEDIA_RESOLUTION_MEDIUM", t_a)
+        self.assertEqual(len(calls), 1)
+        # Same inputs hit cache (0 new calls).
+        t_a2 = run_one("AAAAAAAAAAA", "medium", "a2.md", shared)
+        self.assertEqual(t_a2, t_a)
+        self.assertEqual(len(calls), 1)
+        # Different video sharing --outdir must NOT reuse video A's cache.
+        t_b = run_one("BBBBBBBBBBB", "medium", "b.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_MEDIUM", t_b)
+        self.assertEqual(len(calls), 2)
+        # Different resolution for same video must NOT reuse medium cache.
+        t_b_hi = run_one("BBBBBBBBBBB", "high", "b_hi.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_HIGH", t_b_hi)
+        self.assertEqual(len(calls), 3)
+        # Legacy chunk without .meta.json must NOT be trusted.
+        legacy = self.base / "legacy_chunks"
+        legacy.mkdir()
+        (legacy / "0-200.md").write_text("[00:00] stale legacy\n\n[03:20] End of clip\n", encoding="utf-8")
+        t_leg = run_one("CCCCCCCCCCC", "medium", "leg.md", legacy)
+        self.assertIn("CCCCCCCCCCC:MEDIA_RESOLUTION_MEDIUM", t_leg)
+        self.assertEqual(len(calls), 4)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_estimate_has_audio_floor_and_resolution_scaling(self) -> None:
+        from decimal import Decimal
+        mod = load_vertex()
+        price_row = {"input": Decimal("1.5"), "output": Decimal("7.5")}
+        est_in_tiny, est_micros_tiny = mod.estimate_transcribe_micros(600, 0.001, 1, price_row, "medium")
+        self.assertGreaterEqual(est_in_tiny, 600 * 64 + 1000)
+        self.assertGreater(est_micros_tiny, 50000)
+        low_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "low")
+        med_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "medium")
+        hi_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "high")
+        self.assertGreaterEqual(hi_in, med_in)
+        self.assertGreaterEqual(med_in, low_in)
+        self.assertGreater(hi_in, low_in)
 
 
 if __name__ == "__main__":
