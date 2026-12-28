@@ -1678,6 +1678,116 @@ fn r10_here_deadline_kills_child_in_its_own_process_group() {
     );
 }
 
+fn run_kill_tree_case(name: &str, token: &str, check: &str, py: &str) {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let (w, _c) = (World::new(), Cleanup(token.to_owned()));
+    w.no_policy();
+    let (d, started, script) = (
+        w.dir(),
+        w.p(&format!("{name}-s")),
+        w.p(&format!("{name}.py")),
+    );
+    write(&script, py, 0o644);
+    let args = [
+        &d[..],
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "python3",
+        script.to_str().unwrap(),
+        token,
+        started.to_str().unwrap(),
+    ];
+    assert_eq!(w.ap(&args).status.code(), Some(124), "{name}");
+    assert!(started.exists(), "{name}: helper did not start");
+    let end = Instant::now() + Duration::from_secs(2);
+    while running(check) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!running(check), "{name}: descendant survived deadline");
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_group_whose_leader_exited() {
+    run_kill_tree_case(
+        "dead-leader",
+        "ap-check-dead-leader-e6",
+        "ap-check-dead-leader-e6-m",
+        "import os,sys,time\nt,m=sys.argv[1:]\nr1,w1=os.pipe();r2,w2=os.pipe();r3,w3=os.pipe()\n\
+         l=os.fork()\nif l==0:\n os.setpgid(0,0);os.close(r1);os.close(w2);os.close(r3);os.close(w3);os.write(w1,b'1');os.close(w1);os.read(r2,1);os._exit(0)\n\
+         os.close(w1);os.close(r2);os.read(r1,1);os.close(r1)\np=os.fork()\n\
+         if p==0:\n os.setpgid(0,l);os.close(w2);os.close(r3);os.write(w3,b'2');os.close(w3);os.execv(sys.executable,[sys.executable,'-c','import time;time.sleep(60)',t+'-m'])\n\
+         os.close(w3);os.read(r3,1);os.close(r3);os.close(w2);os.waitpid(l,0);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_with_non_utf8_comm() {
+    run_kill_tree_case(
+        "nonutf8-comm",
+        "ap-check-nonutf8-comm-e7",
+        "ap-check-nonutf8-comm-e7",
+        "import ctypes,os,sys,time\nt,m=sys.argv[1:]\nr,w=os.pipe()\np=os.fork()\n\
+         if p==0:\n os.close(r);os.setpgid(0,0);ctypes.CDLL(None).prctl(15,b'ap\\xffname\\x00',0,0,0);os.write(w,b'1');os.close(w);time.sleep(60)\n\
+         os.close(w);os.read(r,1);os.close(r);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_keeps_group_of_living_outside_leader() {
+    struct Guard(std::process::Child, String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = Command::new("pkill").args(["-9", "-f", &self.1]).status();
+        }
+    }
+    let (w, tok) = (World::new(), "ap-check-outside-leader-e8");
+    w.no_policy();
+    let (d, rdy, jnd, scr) = (w.dir(), w.p("out-r"), w.p("out-j"), w.p("out.py"));
+    let py = "import os,sys,time;os.setpgid(0,0);open(sys.argv[1],'w').close();time.sleep(60)";
+    let lead = Command::new("python3")
+        .args(["-c", py, rdy.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (gid, mut guard) = (lead.id().to_string(), Guard(lead, tok.to_owned()));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !rdy.exists() && guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rdy.exists() && guard.0.try_wait().unwrap().is_none());
+    let body = "import os,sys,time\ng,t,m=sys.argv[1:]\np=os.fork()\n\
+        if p==0:\n os.setpgid(0,int(g));os.execv(sys.executable,[sys.executable,'-c',\
+        'import os,sys,time;assert os.getpgrp()==int(sys.argv[1]);open(sys.argv[2],\"w\").close();time.sleep(60)',g,m,t])\n\
+        time.sleep(60)\n";
+    write(&scr, body, 0o644);
+    let head = [&d[..], "--timeout", "2", "--here", "--", "python3"];
+    let tail = [scr.to_str().unwrap(), &gid, tok, jnd.to_str().unwrap()];
+    let out = w.ap(&[&head[..], &tail[..]].concat());
+    assert_eq!(out.status.code(), Some(124));
+    assert!(jnd.exists(), "descendant did not join outside group");
+    let end = Instant::now() + Duration::from_millis(500);
+    while guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(guard.0.try_wait().unwrap().is_none(), "outside leader died");
+}
+
 // spec: specs/ap/check.md#R14
 #[test]
 fn r14_bad_interpreter_is_not_started() {
@@ -2312,6 +2422,7 @@ fn r15_each_call_appends_one_record_line() {
         "pc_windows_available_mb",
         "pc_windows_unknown",
         "pc_wsl_available_mb",
+        "policy_file",
         "reason",
         "repository",
         "scope",
@@ -2322,6 +2433,10 @@ fn r15_each_call_appends_one_record_line() {
     for v in &r {
         assert_eq!(keys(v), want);
         assert_eq!(v["dir"], d.as_str());
+        assert_eq!(
+            v["policy_file"],
+            w.p("policy.json").to_string_lossy().as_ref()
+        );
         assert_eq!(v["repository"], "example/repo");
         assert_eq!(v["head"], head.as_str());
         assert!(v["seconds"].as_f64().unwrap() >= 0.0);
@@ -5108,7 +5223,14 @@ fn r10_r11_pc_cmd_timeout_buffer_and_term_trailer_never_reruns_locally() {
         "expected exactly one trailer, got: {err_text:?}"
     );
     assert!(!work.join(format!("tmp/{nonce}.in")).exists());
-    assert!(!work.join(format!("tmp/{nonce}")).exists());
+    let tmp_entries: Vec<_> = fs::read_dir(work.join("tmp"))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        tmp_entries.is_empty(),
+        "work/tmp must be empty after SIGTERM, found: {tmp_entries:?}"
+    );
     // 4. Pre-start SIGTERM (while blocked on per-key flock) emits NO trailer (keeps pc_lost fallback).
     let nonce2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     fs::create_dir_all(work.join("locks")).unwrap();
@@ -5733,7 +5855,14 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
                 err.starts_with("whole_suite_refused:"),
                 "{role} {args:?}: {err}"
             );
-            for needle in ["content", "python", "lint", "engine", "test --shard <name>"] {
+            for needle in [
+                "content",
+                "python",
+                "shell",
+                "lint",
+                "engine",
+                "test --shard <name>",
+            ] {
                 assert!(
                     err.contains(needle),
                     "{role} {args:?} missing {needle:?}: {err}"
@@ -5800,11 +5929,12 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
             "{role:?} {args:?}: {err}"
         );
     };
-    // All 5 permitted partial modes pass R41 in every stage role and reach the first step.
+    // All 6 permitted partial modes pass R41 in every stage role and reach the first step.
     for role in ["implementer", "fixer", "verifier"] {
         for args in [
             &["content"][..],
             &["python"][..],
+            &["shell"][..],
             &["lint"][..],
             &["engine"][..],
             &["test", "--shard", "check"][..],
@@ -6785,6 +6915,7 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert_eq!(r["pc_probe"]["windows_available_mb"], 500);
 
     // PC answers with null Windows reading and low Linux memory -> cloud takes it, keeping pc_windows_unknown.
     meminfo(&w, 1_048_576);
@@ -6796,6 +6927,8 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["wsl_available_mb"], 1024);
     assert!(
         lines(&out.stderr).iter().any(|l| {
             l == "check: the free memory of Windows is unknown (null); its floor was not applied"

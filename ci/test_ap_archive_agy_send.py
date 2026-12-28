@@ -828,6 +828,30 @@ class AgySendTableTest(unittest.TestCase):
                             self.assertTrue(os.path.lexists(held_dir), f"{shape}: held dir removed")
                             self.assertEqual(out.get("kept_held", 0), len(rows), f"{shape}: expected kept_held")
 
+    # spec: specs/ap/archive.md#R63
+    def test_agy_unit_verdict_held_walk_word_keeps_unit(self):
+        with tempfile.TemporaryDirectory(prefix="ap-agy-held-word-") as tmp:
+            env, st, pr, agy, rem = self._make_env(tmp)
+            neutral = os.path.join(tmp, "neutral")
+            held_other = os.path.join(tmp, "held-other")
+            os.makedirs(neutral, exist_ok=True)
+            os.makedirs(held_other, exist_ok=True)
+            _set_held(st, [held_other])
+            files = _make_unit(agy, UUID_S, [f"file://{neutral}"], ts=OLD_TS, body=b"ok\n")
+            units, bad = ap.agy_sessions_of([{"path": ap.rel(p)} for p in files])
+            self.assertEqual(bad, [])
+            key, sid, db_rel, brain_dir, rs = units[0]
+            with mock.patch.dict(os.environ, env, clear=True):
+                held = ap.load_held_paths(ap.State())
+            for word in ("unreadable", "extra_file", "extra_link", "symlink"):
+                with self.subTest(word=word), \
+                     mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(ap, "_walk_unit_extra", return_value=word):
+                    self.assertEqual(
+                        ap.agy_unit_verdict(key, sid, db_rel, brain_dir, rs, held, set(), set(), {}),
+                        word,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

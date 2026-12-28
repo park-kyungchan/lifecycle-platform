@@ -1,0 +1,13 @@
+[Unit]
+Description=ap-cloud-cost every hour at :44:00 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* *:44:00 UTC
+RandomizedDelaySec=0s
+AccuracySec=1s
+# A run missed while the host was down is made up at once, because the VM and its costs go on without this host.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

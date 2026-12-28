@@ -1,0 +1,1809 @@
+#!/usr/bin/env python3
+"""Serve the observatory page over a Unix socket and manage wait words (specs/ap/observatory-page.md).
+
+  python3 -I -B scripts/ap-observatory-page serve --socket <path> --release <dir> --record <file> --state <dir> --words <dir> --allow <file> [--peer <path>]
+  python3 -I -B scripts/ap-observatory-page words put --words <dir>
+  python3 -I -B scripts/ap-observatory-page words drop <id> --words <dir>
+  python3 -I -B scripts/ap-observatory-page words list --words <dir>
+
+Reads host roster paths under AP_OBSERVATORY_ROOT (default "/"). Standard library only.
+Reuses scripts/ap-pupil-terms (rosters), scripts/ap-batch-claude (secret/email scan), and
+scripts/ap-dashboard-feed (credential patterns) by lazy sibling load for `words put`.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import errno
+import gzip
+import hashlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+
+AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+DEFAULT_PEER_EXE = "/usr/sbin/tailscaled"
+RECORD_SERVICE = "ap-observatory-record.service"
+RECORD_COPY_NAME = "record-copy.json"
+SEEN_NAME = "seen.jsonl"
+SEEN_ROTATE_NAME = "seen.jsonl.1"
+SEEN_MAX_BYTES = 1_000_000
+SEEN_MIN_INTERVAL = 5.0
+START_MIN_INTERVAL = 60.0
+SHOW_CACHE_TTL = 2.0
+STALE_AFTER_SECONDS = 120.0
+FUTURE_SKEW_SECONDS = 5.0
+SYSTEMCTL_TIMEOUT = 5.0
+SOCKET_TIMEOUT = 10.0
+ACCEPT_ERROR_BACKOFF = 0.05
+SEND_CHUNK_BYTES = 65536
+CONN_SNDBUF_BYTES = 65536
+MAX_CONCURRENT = 16
+MAX_REQ_LINE_BYTES = 4096
+MAX_HEADERS_BYTES = 16384
+MAX_ALLOW_BYTES = 65536
+MAX_RECORD_BYTES = 2 * 1024 * 1024
+MAX_RELEASE_META_BYTES = 65536
+MAX_WORD_FILE_BYTES = 65536
+MAX_STDIN_BYTES = 256 * 1024
+GZIP_MIN_BYTES = 1024
+LOG_RATE_SECONDS = 1.0
+
+SECURITY_HEADERS = (
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    ),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+)
+
+CONTENT_TYPES = {
+    "html": "text/html; charset=utf-8",
+    "js": "text/javascript; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "woff2": "font/woff2",
+    "svg": "image/svg+xml",
+    "png": "image/png",
+}
+TEXT_EXTS = frozenset(("html", "js", "css", "svg"))
+ALLOWED_EXTS = frozenset(CONTENT_TYPES)
+
+PATH_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+WAIT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+ROLE_RE = re.compile(r"^lead-[a-z0-9-]{1,60}$")
+DID_WORD_RE = re.compile(r"^[a-z]{1,16}$")
+DIGITS_RE = re.compile(r"^[0-9]+$")
+INT_1_20000_RE = re.compile(r"^[0-9]{1,5}$")
+_MONEY_NUM_SYLLABLES = frozenset(
+    "\uc77c\uc774\uc0bc\uc0ac\uc624\uc721\ub959\uce60\ud314\uad6c"
+    "\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870\uc218\uba87"
+)
+_MONEY_UNITS = frozenset("\uc2ed\ubc31\ucc9c\ub9cc\uc5b5\uc870")
+_MONEY_END_CHARS = frozenset("0123456789") | _MONEY_UNITS
+_MONEY_BODY_CHARS = frozenset("0123456789,.") | _MONEY_UNITS
+_MONEY_SCALE_WORDS = ("hundred", "thousand", "million", "billion", "trillion")
+_MONEY_UNIT_END_RE = re.compile(r"\uc6d0|\ub2ec\ub7ec|(?:KRW|USD)(?![A-Za-z])", re.IGNORECASE)
+_MONEY_AFTER_RE = re.compile(
+    r"(?:(?:(?<![A-Za-z])|(?<=[0-9][kmb])|(?<=[0-9]bn))(?:won|dollars?)(?![A-Za-z]|['\u2019][A-Za-z])|[\u20a9\uffe6]|\$(?![A-Za-z_{]|\([A-Za-z]))",
+    re.IGNORECASE,
+)
+_MONEY_SYMBOL_RE = re.compile(
+    r"(?:[\u20a9\uffe6$][\s\-+:=]*(?:[0-9][0-9,]*(?:\.[0-9]+)?|\.[0-9]+)|(?<![A-Za-z])(?:KRW|USD)[\s\-+:=]*[0-9][0-9,]*(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+KR_MOBILE_INTL_RE = re.compile(
+    r"(?<![0-9])(?:(?:\+82|\(\+82\))[ .-]*(?:(?:0|\(0\))[ .-]*)?|0)1[016789][ .-]*[0-9]{3,4}[ .-]*[0-9]{4}(?![0-9])"
+)
+AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+IPV4_RE = re.compile(
+    r"(?<![0-9])(?<![0-9]\.)(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
+    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])"
+)
+# Credential-only entries reused from scripts/ap-dashboard-feed TRIPWIRE_PATTERNS.
+DASHBOARD_CRED_NAMES = frozenset(
+    (
+        "anthropic_or_openai_key",
+        "google_api_key",
+        "github_token",
+        "tailscale_key",
+        "bearer_header",
+        "private_key",
+        "jwt",
+    )
+)
+PERSON_NUMBER_FORMS = frozenset(("kr_mobile", "rrn"))
+
+WORD_REQUIRED_LIMITS = {
+    "title": 120,
+    "short": 40,
+    "what": 1200,
+    "silent": 1200,
+}
+WORD_OPTIONAL_LIMITS = {
+    "happened": 1200,
+    "why": 1200,
+    "how": 1200,
+    "holds": 1200,
+    "mark": 40,
+}
+WORD_ALLOWED_KEYS = frozenset(
+    {"id", "to", "link", "answers"} | set(WORD_REQUIRED_LIMITS) | set(WORD_OPTIONAL_LIMITS)
+)
+ANSWER_LIMITS = {"label": 40, "paste": 1200, "then": 400}
+ANSWER_KEYS = frozenset(ANSWER_LIMITS)
+
+HTTP_REASONS = {
+    200: "OK",
+    304: "Not Modified",
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    500: "Internal Server Error",
+    503: "Service Unavailable",
+}
+
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+_NOFOLLOW_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+_SIBLING_CACHE: dict[str, object] = {}
+
+
+def fmt_ts(now: dt.datetime | None = None) -> str:
+    d = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    return d.astimezone(dt.timezone.utc).strftime(AT_FORMAT)
+
+
+def parse_ts(v: object) -> dt.datetime | None:
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        d = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
+        return d.astimezone(dt.timezone.utc) if d.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_put_at(v: object) -> str | None:
+    """Return v only when it fully matches AT_FORMAT by shape and calendar parsing."""
+    if not isinstance(v, str) or not AT_RE.fullmatch(v):
+        return None
+    try:
+        dt.datetime.strptime(v, AT_FORMAT)
+    except (ValueError, OverflowError):
+        return None
+    return v
+
+
+def root_path(p: str) -> str:
+    return os.path.join(os.environ.get("AP_OBSERVATORY_ROOT") or "/", p.lstrip("/"))
+
+
+def _load_sibling(mod_name: str, filename: str):
+    if mod_name in _SIBLING_CACHE:
+        return _SIBLING_CACHE[mod_name]
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), filename)
+    loader = importlib.machinery.SourceFileLoader(mod_name, path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError(f"{mod_name}_spec")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    _SIBLING_CACHE[mod_name] = module
+    return module
+
+
+def read_regular_nofollow(path: str, max_bytes: int, *, private_uid: int | None = None) -> bytes:
+    """Read a regular non-symlink file with bounded size; optionally enforce owner and mode 0700-clean."""
+    fd = -1
+    try:
+        fd = os.open(path, _NOFOLLOW_FLAGS)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not regular")
+        if private_uid is not None and (st.st_uid != private_uid or (st.st_mode & 0o077) != 0):
+            raise PermissionError("unsafe mode or owner")
+        if st.st_size > max_bytes:
+            raise ValueError("too_large")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("too_large")
+        return data
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def ensure_private_dir(path: str) -> None:
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory")
+    else:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory")
+    os.chmod(path, 0o700)
+
+
+def _is_private_dir_stat(st: os.stat_result) -> bool:
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and (st.st_mode & 0o077) == 0
+
+
+def _trim_words_dir(path: str) -> str:
+    """Strip ending '/' and '/.' parts without collapsing '..'; keep '/' itself."""
+    if not path:
+        return ""
+    while True:
+        if path.endswith("/") and path != "/":
+            path = path.rstrip("/") or "/"
+            continue
+        if path.endswith("/."):
+            path = path[:-1] or "/"
+            continue
+        break
+    return path
+
+
+def _ensure_words_dir(path: str) -> str | None:
+    """R12: create an absent words dir (0700); refuse an existing unsafe one without chmod."""
+    if not path:
+        return "words_unsafe"
+    created = False
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=False)
+            created = True
+        except FileExistsError:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return "write_failed"
+        except OSError:
+            return "write_failed"
+        else:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return "write_failed"
+    except OSError:
+        return "write_failed"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return "words_unsafe"
+    if created:
+        try:
+            os.chmod(path, 0o700)
+            st = os.lstat(path)
+        except OSError:
+            return "write_failed"
+    if not _is_private_dir_stat(st):
+        return "words_unsafe"
+    return None
+
+
+def write_atomic(path: str, payload: bytes, mode: int = 0o600, *, create_dir: bool = True) -> None:
+    parent = os.path.dirname(path) or "."
+    if create_dir:
+        ensure_private_dir(parent)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate_key")
+        out[k] = v
+    return out
+
+
+def _no_json_constant(token: str) -> object:
+    raise ValueError(f"invalid_constant:{token}")
+
+
+def parse_json_object_bytes(raw: bytes) -> dict[str, object] | None:
+    try:
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_no_json_constant,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _parse_ip(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse one IPv4 or IPv6 address (no zone index); IPv4-mapped IPv6 counts as its IPv4."""
+    if not isinstance(value, str) or not value or "%" in value:
+        return None
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def accepts_gzip(values: list[str]) -> bool:
+    for raw in values:
+        for item in raw.split(","):
+            parts = [p.strip() for p in item.split(";")]
+            if not parts or parts[0].lower() != "gzip":
+                continue
+            q = 1.0
+            valid = True
+            for param in parts[1:]:
+                if "=" not in param:
+                    continue
+                pk, pv = param.split("=", 1)
+                if pk.strip().lower() == "q":
+                    try:
+                        q = float(pv.strip())
+                    except ValueError:
+                        valid = False
+                        break
+            if valid and q > 0.0:
+                return True
+    return False
+
+
+def etag_matches(values: list[str], etag: str) -> bool:
+    def norm(tag: str) -> str:
+        t = tag.strip()
+        if t.startswith("W/"):
+            t = t[2:].strip()
+        return t
+
+    target = norm(etag)
+    for raw in values:
+        for part in raw.split(","):
+            t = part.strip()
+            if t == "*" or norm(t) == target:
+                return True
+    return False
+
+
+def parse_seen_query(query: str) -> dict[str, object] | None:
+    """R11: keep only valid {w, h, touch, ms, did}; drop every other query without a word."""
+    if not query:
+        return None
+    counts: dict[str, int] = {}
+    vals: dict[str, str] = {}
+    for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=False):
+        if k not in ("w", "h", "touch", "ms", "did"):
+            continue
+        counts[k] = counts.get(k, 0) + 1
+        vals[k] = v
+    if any(c > 1 for c in counts.values()):
+        return None
+    if "w" not in vals or "h" not in vals:
+        return None
+    ws, hs = vals["w"], vals["h"]
+    if not INT_1_20000_RE.fullmatch(ws) or not INT_1_20000_RE.fullmatch(hs):
+        return None
+    w, h = int(ws), int(hs)
+    if not (1 <= w <= 20_000 and 1 <= h <= 20_000):
+        return None
+    touch: int | None = None
+    if "touch" in vals:
+        if vals["touch"] not in ("0", "1"):
+            return None
+        touch = int(vals["touch"])
+    ms: int | None = None
+    if "ms" in vals and vals["ms"] != "":
+        if not DIGITS_RE.fullmatch(vals["ms"]):
+            return None
+        ms_val = int(vals["ms"])
+        if not (0 <= ms_val <= 10_000):
+            return None
+        ms = ms_val
+    did: str | None = None
+    if "did" in vals and vals["did"] != "":
+        parts = vals["did"].split(".")
+        if len(parts) > 12 or not all(DID_WORD_RE.fullmatch(p) for p in parts):
+            return None
+        did = vals["did"]
+    return {"w": w, "h": h, "touch": touch, "ms": ms, "did": did}
+
+
+class RateLogger:
+    """R15: one JSON line per event, at most one line a second for each refusal code."""
+
+    def __init__(self, stream=None) -> None:
+        self._stream = stream if stream is not None else sys.stderr
+        self._lock = threading.Lock()
+        self._last: dict[str, float] = {}
+
+    def started(self) -> None:
+        line = json.dumps({"at": fmt_ts(), "code": "started"}, separators=(",", ":")) + "\n"
+        with self._lock:
+            try:
+                self._stream.write(line)
+                self._stream.flush()
+            except OSError:
+                pass
+
+    def refused(self, code: str) -> None:
+        now_m = time.monotonic()
+        with self._lock:
+            prev = self._last.get(code)
+            if prev is not None and (now_m - prev) < LOG_RATE_SECONDS:
+                return
+            self._last[code] = now_m
+            line = json.dumps({"at": fmt_ts(), "code": code}, separators=(",", ":")) + "\n"
+            try:
+                self._stream.write(line)
+                self._stream.flush()
+            except OSError:
+                pass
+
+
+class ObservatoryPageApp:
+    def __init__(
+        self,
+        *,
+        release: str,
+        record: str,
+        state: str,
+        words: str,
+        allow: str,
+        peer_exe: str,
+        logger: RateLogger | None = None,
+    ) -> None:
+        self.release = release
+        self.record = record
+        self.state = state
+        self.words = words
+        self.allow = allow
+        self.peer_exe = peer_exe
+        self.peer_exe_real = os.path.realpath(peer_exe)
+        self.logger = logger if logger is not None else RateLogger()
+
+        self._lock = threading.Lock()
+        self._systemctl_lock = threading.Lock()
+        self._copy_lock = threading.Lock()
+        self._last_show_mono: float | None = None
+        self._last_show_state: tuple[str, str, str, str, bool] = ("", "", "", "", False)
+        self._last_start_mono: float | None = None
+        self._last_start_failed: bool = False
+        self._last_seen_mono: float | None = None
+        self._copy_digest: str | None = None
+
+    def peer_allowed(self, conn: socket.socket) -> bool:
+        try:
+            raw = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"))
+            pid, _uid, _gid = struct.unpack("3i", raw)
+            if pid <= 0:
+                return False
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return False
+        return exe == self.peer_exe or exe == self.peer_exe_real
+
+    def check_login(self, headers: list[tuple[str, str]]) -> str | None:
+        """R3: return None when allowed, else refusal code. Never logs or returns login or address text."""
+        logins = [v for k, v in headers if k == "tailscale-user-login"]
+        if len(logins) == 0:
+            return "login_missing"
+        if len(logins) > 1:
+            return "login_multiple"
+        login = logins[0]
+        if not login:
+            return "login_missing"
+        froms = [v for k, v in headers if k == "x-forwarded-for"]
+        if len(froms) == 0 or not froms[0]:
+            return "from_missing"
+        if len(froms) > 1:
+            return "from_refused"
+        from_addr = _parse_ip(froms[0])
+        if from_addr is None:
+            return "from_refused"
+        try:
+            raw = read_regular_nofollow(self.allow, MAX_ALLOW_BYTES, private_uid=os.geteuid())
+        except (OSError, ValueError):
+            return "allow_unreadable"
+        data = parse_json_object_bytes(raw)
+        if data is None or set(data.keys()) != {"logins", "refuse_from"}:
+            return "allow_unreadable"
+        allowed = data.get("logins")
+        if (
+            not isinstance(allowed, list)
+            or not allowed
+            or not all(isinstance(x, str) and x for x in allowed)
+        ):
+            return "allow_unreadable"
+        refused_raw = data.get("refuse_from")
+        if not isinstance(refused_raw, list) or not refused_raw:
+            return "allow_unreadable"
+        refused_addrs: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+        for item in refused_raw:
+            parsed = _parse_ip(item)
+            if parsed is None:
+                return "allow_unreadable"
+            refused_addrs.add(parsed)
+        if from_addr in refused_addrs:
+            return "from_refused"
+        if login not in allowed:
+            return "login_refused"
+        return None
+
+    def _resolve_release_meta(self) -> str | None:
+        """Resolve release.json inside the current release directory without escaping via symlinks."""
+        try:
+            release_real = os.path.realpath(self.release)
+            if not os.path.isdir(release_real):
+                return None
+            candidate = os.path.join(release_real, "release.json")
+            target_real = os.path.realpath(candidate)
+            if not target_real.startswith(release_real + os.sep):
+                return None
+            return target_real
+        except OSError:
+            return None
+
+    def _resolve_site_file(self, rel_parts: tuple[str, ...]) -> str | None:
+        """Resolve a request path strictly inside site/ of the current release without escaping via symlinks."""
+        if not rel_parts:
+            return None
+        try:
+            release_real = os.path.realpath(self.release)
+            if not os.path.isdir(release_real):
+                return None
+            site_dir = os.path.join(release_real, "site")
+            site_real = os.path.realpath(site_dir)
+            if not site_real.startswith(release_real + os.sep) or not os.path.isdir(site_real):
+                return None
+            candidate = os.path.join(site_dir, *rel_parts)
+            target_real = os.path.realpath(candidate)
+            if not target_real.startswith(site_real + os.sep):
+                return None
+            return target_real
+        except OSError:
+            return None
+
+    def _read_release_forms(self) -> set[str] | None:
+        target_real = self._resolve_release_meta()
+        if target_real is None:
+            return None
+        try:
+            raw = read_regular_nofollow(target_real, MAX_RELEASE_META_BYTES)
+        except (OSError, ValueError):
+            return None
+        data = parse_json_object_bytes(raw)
+        if data is None:
+            return None
+        forms = data.get("forms")
+        if not isinstance(forms, list) or not all(isinstance(x, str) and x for x in forms):
+            return None
+        return set(forms)
+
+    def _copy_path(self) -> str:
+        return os.path.join(self.state, RECORD_COPY_NAME)
+
+    def _save_record_copy_locked(self, raw: bytes) -> None:
+        dig = hashlib.sha256(raw).hexdigest()
+        copy_path = self._copy_path()
+        if self._copy_digest == dig and os.path.isfile(copy_path):
+            return
+        try:
+            write_atomic(copy_path, raw, mode=0o600)
+            self._copy_digest = dig
+        except OSError:
+            pass
+
+    def _load_record_copy(self) -> tuple[bytes, dict[str, object]] | None:
+        try:
+            raw = read_regular_nofollow(self._copy_path(), MAX_RECORD_BYTES)
+        except (OSError, ValueError):
+            return None
+        obj = parse_json_object_bytes(raw)
+        if obj is None:
+            return None
+        return raw, obj
+
+    def resolve_record(self) -> tuple[bytes | None, dict[str, object] | None, bool]:
+        """R7: return (bytes, parsed_obj, used_copy). (None, None, True) when 503."""
+        forms = self._read_release_forms()
+        if forms is not None:
+            with self._copy_lock:
+                try:
+                    raw = read_regular_nofollow(self.record, MAX_RECORD_BYTES)
+                    obj = parse_json_object_bytes(raw)
+                except (OSError, ValueError):
+                    raw, obj = None, None
+                if raw is not None and obj is not None:
+                    v = obj.get("v")
+                    if isinstance(v, str) and v in forms:
+                        self._save_record_copy_locked(raw)
+                        return raw, obj, False
+        fallback = self._load_record_copy()
+        if fallback is not None:
+            return fallback[0], fallback[1], True
+        return None, None, True
+
+    def _record_is_fresh(self, obj: dict[str, object] | None, used_copy: bool, now: dt.datetime) -> bool:
+        if obj is None or used_copy:
+            return False
+        made_at = parse_ts(obj.get("made_at"))
+        if made_at is None:
+            return False
+        age = (now - made_at).total_seconds()
+        return -FUTURE_SKEW_SECONDS <= age <= STALE_AFTER_SECONDS
+
+    def _record_is_stale(self, obj: dict[str, object] | None, now: dt.datetime) -> bool:
+        if obj is None:
+            return True
+        made_at = parse_ts(obj.get("made_at"))
+        if made_at is None:
+            return True
+        age = (now - made_at).total_seconds()
+        return age > STALE_AFTER_SECONDS or age < -FUTURE_SKEW_SECONDS
+
+    def _systemctl_show_locked(self) -> tuple[str, str, str, str, bool]:
+        """R10: read ActiveState, Result, ConditionResult, ConditionTimestampMonotonic at most once per 2s."""
+        now_m = time.monotonic()
+        with self._lock:
+            if self._last_show_mono is not None and (now_m - self._last_show_mono) < SHOW_CACHE_TTL:
+                return self._last_show_state
+        active_state, result, cond_result, cond_ts_mono, failed = "", "", "", "", False
+        try:
+            proc = subprocess.run(
+                [
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "Result",
+                    "-p",
+                    "ConditionResult",
+                    "-p",
+                    "ConditionTimestampMonotonic",
+                    RECORD_SERVICE,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+                timeout=SYSTEMCTL_TIMEOUT,
+            )
+            if proc.returncode != 0:
+                failed = True
+            else:
+                for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                    if line.startswith("ActiveState="):
+                        active_state = line[12:].strip()
+                    elif line.startswith("Result="):
+                        result = line[7:].strip()
+                    elif line.startswith("ConditionResult="):
+                        cond_result = line[16:].strip()
+                    elif line.startswith("ConditionTimestampMonotonic="):
+                        cond_ts_mono = line[28:].strip()
+        except (OSError, subprocess.TimeoutExpired):
+            failed = True
+        state = (active_state, result, cond_result, cond_ts_mono, failed)
+        with self._lock:
+            self._last_show_mono = time.monotonic()
+            self._last_show_state = state
+        return state
+
+    def _maybe_start_record_locked(self) -> tuple[bool, bool]:
+        """R9: start ap-observatory-record.service at most once in 60s (caller holds _systemctl_lock)."""
+        now_m = time.monotonic()
+        with self._lock:
+            if self._last_start_mono is not None and (now_m - self._last_start_mono) < START_MIN_INTERVAL:
+                return False, self._last_start_failed
+            self._last_start_mono = now_m
+        try:
+            proc = subprocess.run(
+                ["systemctl", "start", "--no-block", RECORD_SERVICE],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+                timeout=SYSTEMCTL_TIMEOUT,
+            )
+            if proc.returncode == 0:
+                # R10: void the cached pre-start unit reading so answers say writing until the next show.
+                with self._lock:
+                    self._last_start_failed = False
+                    self._last_show_mono = time.monotonic()
+                    self._last_show_state = ("activating", "", "", "", False)
+                return True, False
+            with self._lock:
+                self._last_start_failed = True
+            return False, True
+        except (OSError, subprocess.TimeoutExpired):
+            with self._lock:
+                self._last_start_failed = True
+            return False, True
+
+    def _unit_state_and_maybe_start(
+        self, *, allow_start: bool, needs_start: bool
+    ) -> tuple[str, str, str, str, bool, bool, bool]:
+        """R9/R10: hold one lock across show and start, re-checking cached state inside."""
+        with self._systemctl_lock:
+            active_state, result, cond_result, cond_ts_mono, show_failed = self._systemctl_show_locked()
+            running = active_state in ("active", "activating", "reloading", "deactivating")
+            if allow_start and not running and needs_start:
+                just_started, start_failed = self._maybe_start_record_locked()
+            else:
+                with self._lock:
+                    just_started, start_failed = False, self._last_start_failed
+            return active_state, result, cond_result, cond_ts_mono, show_failed, just_started, start_failed
+
+    def _record_seen(self, query: str) -> None:
+        """R11: rate-limited append of validated query metrics to seen.jsonl (0600), rotated at 1 MB."""
+        parsed = parse_seen_query(query)
+        if parsed is None:
+            return
+        now_m = time.monotonic()
+        with self._lock:
+            if self._last_seen_mono is not None and (now_m - self._last_seen_mono) < SEEN_MIN_INTERVAL:
+                return
+            self._last_seen_mono = now_m
+            entry = {
+                "at": fmt_ts(),
+                "w": parsed["w"],
+                "h": parsed["h"],
+                "touch": parsed["touch"],
+                "ms": parsed["ms"],
+                "did": parsed["did"],
+            }
+            line = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
+            try:
+                ensure_private_dir(self.state)
+                seen_path = os.path.join(self.state, SEEN_NAME)
+                rotate_path = os.path.join(self.state, SEEN_ROTATE_NAME)
+                try:
+                    st = os.lstat(seen_path)
+                    if stat.S_ISREG(st.st_mode) and st.st_size >= SEEN_MAX_BYTES:
+                        os.replace(seen_path, rotate_path)
+                    elif not stat.S_ISREG(st.st_mode):
+                        return
+                except FileNotFoundError:
+                    pass
+                fd = os.open(
+                    seen_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+    def _build_waits_payload(self, obj: dict[str, object]) -> bytes:
+        waits_raw = obj.get("waits")
+        out: dict[str, object] = {}
+        if isinstance(waits_raw, list):
+            try:
+                words_real = os.path.realpath(self.words)
+            except OSError:
+                words_real = ""
+            seen_ids: set[str] = set()
+            for item in waits_raw:
+                if not isinstance(item, dict):
+                    continue
+                wid = item.get("id")
+                if not isinstance(wid, str) or wid in seen_ids or not WAIT_ID_RE.fullmatch(wid):
+                    continue
+                seen_ids.add(wid)
+                if not words_real or not os.path.isdir(words_real):
+                    continue
+                candidate = os.path.join(words_real, f"{wid}.json")
+                try:
+                    target_real = os.path.realpath(candidate)
+                except OSError:
+                    continue
+                if not target_real.startswith(words_real + os.sep):
+                    continue
+                try:
+                    raw = read_regular_nofollow(target_real, MAX_WORD_FILE_BYTES)
+                except (OSError, ValueError):
+                    continue
+                entry = parse_json_object_bytes(raw)
+                if entry is not None:
+                    # R8: leave out any entry that cannot be written as JSON in UTF-8 in its place.
+                    try:
+                        json.dumps(
+                            {"waits": {wid: entry}},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        ).encode("utf-8")
+                    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+                        continue
+                    out[wid] = entry
+        return json.dumps({"waits": out}, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    def _make_response(
+        self,
+        status: int,
+        *,
+        body: bytes = b"",
+        headers: list[tuple[str, str]] | None = None,
+        is_head: bool = False,
+        compress: bool = False,
+        accept_enc: list[str] | None = None,
+    ) -> tuple[bytes, bytes]:
+        hdrs: list[tuple[str, str]] = list(SECURITY_HEADERS)
+        has_cc = False
+        if headers:
+            has_cc = any(k.lower() == "cache-control" for k, _ in headers)
+            hdrs.extend(headers)
+        if not has_cc:
+            hdrs.append(("Cache-Control", "no-store"))
+        out_body = body
+        if compress and len(body) >= GZIP_MIN_BYTES and accept_enc is not None:
+            hdrs.append(("Vary", "Accept-Encoding"))
+            if accepts_gzip(accept_enc):
+                out_body = gzip.compress(body, mtime=0)
+                hdrs.append(("Content-Encoding", "gzip"))
+        if status != 304:
+            hdrs.append(("Content-Length", str(len(out_body))))
+        hdrs.append(("Connection", "close"))
+        reason = HTTP_REASONS.get(status, "Error")
+        head = f"HTTP/1.1 {status} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs) + "\r\n"
+        return head.encode("ascii"), (b"" if (is_head or status == 304) else out_body)
+
+    def handle_request(self, method: str, target: str, headers: list[tuple[str, str]]) -> tuple[bytes, bytes]:
+        is_head = method == "HEAD"
+        accept_enc = [v for k, v in headers if k == "accept-encoding"]
+        ifm = [v for k, v in headers if k == "if-none-match"]
+
+        if "?" in target:
+            raw_path, query = target.split("?", 1)
+        else:
+            raw_path, query = target, ""
+
+        if raw_path == "/record.json":
+            if not is_head:
+                self._record_seen(query)
+            raw_rec, obj, used_copy = self.resolve_record()
+            now = dt.datetime.now(dt.timezone.utc)
+            needs_start = used_copy or self._record_is_stale(obj, now)
+            active_state, result, cond_result, cond_ts_mono, show_failed, just_started, start_failed = (
+                self._unit_state_and_maybe_start(allow_start=(not is_head), needs_start=needs_start)
+            )
+            running = active_state in ("active", "activating", "reloading", "deactivating")
+            is_fresh = self._record_is_fresh(obj, used_copy, dt.datetime.now(dt.timezone.utc))
+            cond_skipped = (
+                cond_result == "no"
+                and bool(DIGITS_RE.fullmatch(cond_ts_mono))
+                and any(ch != "0" for ch in cond_ts_mono)
+            )
+            if running or just_started:
+                x_obs = "writing"
+            elif is_fresh and not used_copy:
+                x_obs = "fresh"
+            elif result == "exec-condition" or cond_skipped:
+                x_obs = "resting"
+            elif show_failed or start_failed or result != "success" or used_copy:
+                x_obs = "failed"
+            else:
+                x_obs = "old"
+            extra = [("Cache-Control", "no-store"), ("X-Observatory", x_obs)]
+            if raw_rec is None:
+                return self._make_response(503, headers=extra, is_head=is_head)
+            extra.append(("Content-Type", "application/json; charset=utf-8"))
+            return self._make_response(
+                200,
+                body=raw_rec,
+                headers=extra,
+                is_head=is_head,
+                compress=True,
+                accept_enc=accept_enc,
+            )
+
+        if raw_path == "/waits.json":
+            _raw_rec, obj, _used_copy = self.resolve_record()
+            extra = [("Cache-Control", "no-store")]
+            if obj is None:
+                return self._make_response(503, headers=extra, is_head=is_head)
+            payload = self._build_waits_payload(obj)
+            extra.append(("Content-Type", "application/json; charset=utf-8"))
+            return self._make_response(
+                200,
+                body=payload,
+                headers=extra,
+                is_head=is_head,
+                compress=True,
+                accept_enc=accept_enc,
+            )
+
+        # R5: static assets below site/
+        if raw_path == "/":
+            rel_parts: tuple[str, ...] = ("index.html",)
+            ext = "html"
+        elif not raw_path.startswith("/") or "\\" in raw_path:
+            return self._make_response(404, is_head=is_head)
+        else:
+            segs = raw_path[1:].split("/")
+            if not segs or not all(PATH_PART_RE.fullmatch(s) for s in segs):
+                return self._make_response(404, is_head=is_head)
+            leaf = segs[-1]
+            if "." not in leaf:
+                return self._make_response(404, is_head=is_head)
+            ext = leaf.rsplit(".", 1)[1]
+            if ext not in ALLOWED_EXTS:
+                return self._make_response(404, is_head=is_head)
+            rel_parts = tuple(segs)
+
+        target_real = self._resolve_site_file(rel_parts)
+        if target_real is None:
+            return self._make_response(404, is_head=is_head)
+        try:
+            data = read_regular_nofollow(target_real, MAX_RECORD_BYTES)
+        except (OSError, ValueError):
+            return self._make_response(404, is_head=is_head)
+
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        extra = [("Cache-Control", "no-cache"), ("ETag", etag)]
+        if ifm and etag_matches(ifm, etag):
+            if ext in TEXT_EXTS:
+                extra.append(("Vary", "Accept-Encoding"))
+            return self._make_response(304, headers=extra, is_head=is_head)
+        extra.append(("Content-Type", CONTENT_TYPES[ext]))
+        return self._make_response(
+            200,
+            body=data,
+            headers=extra,
+            is_head=is_head,
+            compress=(ext in TEXT_EXTS),
+            accept_enc=accept_enc,
+        )
+
+    def _read_http_request(
+        self, conn: socket.socket
+    ) -> tuple[str, str, list[tuple[str, str]], bool] | tuple[None, None, None, str]:
+        """Return (method, target, headers, has_extra_bytes) or (None, None, None, error_code)."""
+        buf = bytearray()
+        while True:
+            sep_idx = buf.find(b"\r\n\r\n")
+            if sep_idx != -1:
+                break
+            first_nl = buf.find(b"\r\n")
+            if first_nl != -1:
+                if first_nl > MAX_REQ_LINE_BYTES:
+                    return None, None, None, "bad_request"
+                if len(buf) - (first_nl + 2) > MAX_HEADERS_BYTES + 2:
+                    return None, None, None, "bad_request"
+            elif len(buf) > MAX_REQ_LINE_BYTES + 1 or (
+                len(buf) == MAX_REQ_LINE_BYTES + 1 and not buf.endswith(b"\r")
+            ):
+                return None, None, None, "bad_request"
+            try:
+                chunk = conn.recv(4096)
+            except socket.timeout:
+                return None, None, None, "timeout"
+            except OSError:
+                return None, None, None, "bad_request"
+            if not chunk:
+                return None, None, None, "empty"
+            buf.extend(chunk)
+            if len(buf) > MAX_REQ_LINE_BYTES + MAX_HEADERS_BYTES + 8:
+                return None, None, None, "bad_request"
+
+        head_raw = bytes(buf[:sep_idx])
+        extra = bytes(buf[sep_idx + 4 :])
+        lines = head_raw.split(b"\r\n")
+        req_line_raw = lines[0]
+        if len(req_line_raw) > MAX_REQ_LINE_BYTES:
+            return None, None, None, "bad_request"
+        hdr_lines_raw = lines[1:]
+        hdr_bytes_len = sum(len(ln) + 2 for ln in hdr_lines_raw)
+        if hdr_bytes_len > MAX_HEADERS_BYTES:
+            return None, None, None, "bad_request"
+        try:
+            req_line = req_line_raw.decode("ascii")
+        except UnicodeDecodeError:
+            return None, None, None, "bad_request"
+        parts = req_line.split(" ")
+        if len(parts) != 3:
+            return None, None, None, "bad_request"
+        method, target, version = parts
+        if not method or not target or version not in ("HTTP/1.0", "HTTP/1.1"):
+            return None, None, None, "bad_request"
+        headers: list[tuple[str, str]] = []
+        for raw_ln in hdr_lines_raw:
+            if not raw_ln:
+                continue
+            try:
+                ln = raw_ln.decode("latin-1")
+            except UnicodeDecodeError:
+                return None, None, None, "bad_request"
+            if ":" not in ln:
+                return None, None, None, "bad_request"
+            name, value = ln.split(":", 1)
+            if not name or any(ch.isspace() for ch in name):
+                return None, None, None, "bad_request"
+            headers.append((name.lower(), value.strip(" \t")))
+        return method, target, headers, bool(extra)
+
+    def _has_request_body(self, headers: list[tuple[str, str]], has_extra: bool) -> bool:
+        if has_extra:
+            return True
+        if any(k == "transfer-encoding" for k, _ in headers):
+            return True
+        cl_vals = [v for k, v in headers if k == "content-length"]
+        if not cl_vals:
+            return False
+        for v in cl_vals:
+            if not DIGITS_RE.fullmatch(v) or len(v) > 4300 or any(ch != "0" for ch in v):
+                return True
+        return False
+
+    def _send_bytes(self, conn: socket.socket, data: bytes) -> bool:
+        """R4: send in bounded pieces, each with its own SOCKET_TIMEOUT."""
+        view = memoryview(data)
+        total = len(view)
+        offset = 0
+        while offset < total:
+            conn.settimeout(SOCKET_TIMEOUT)
+            try:
+                sent = conn.send(view[offset : offset + SEND_CHUNK_BYTES])
+            except socket.timeout:
+                self.logger.refused("timeout")
+                return False
+            except OSError:
+                return False
+            if sent <= 0:
+                return False
+            offset += sent
+        return True
+
+    def _send_response(self, conn: socket.socket, head: bytes, body: bytes) -> None:
+        if not self._send_bytes(conn, head):
+            return
+        if body:
+            self._send_bytes(conn, body)
+
+    def serve_connection(self, conn: socket.socket) -> None:
+        peer_ok = False
+        try:
+            conn.settimeout(SOCKET_TIMEOUT)
+            # R2: verify SO_PEERCRED before sending or reading a single byte.
+            if not self.peer_allowed(conn):
+                self.logger.refused("peer_refused")
+                return
+            peer_ok = True
+            method, target, headers, extra_or_err = self._read_http_request(conn)
+            if method is None:
+                if extra_or_err == "empty":
+                    return
+                if extra_or_err == "timeout":
+                    self.logger.refused("timeout")
+                    return
+                self.logger.refused("bad_request")
+                head, body = self._make_response(400)
+                self._send_response(conn, head, body)
+                return
+            assert target is not None and headers is not None
+            login_err = self.check_login(headers)
+            if login_err is not None:
+                self.logger.refused(login_err)
+                head, body = self._make_response(403, is_head=(method == "HEAD"))
+                self._send_response(conn, head, body)
+                return
+            if method not in ("GET", "HEAD"):
+                self.logger.refused("method_refused")
+                head, body = self._make_response(405, headers=[("Allow", "GET, HEAD")])
+                self._send_response(conn, head, body)
+                return
+            if self._has_request_body(headers, bool(extra_or_err)):
+                self.logger.refused("bad_request")
+                head, body = self._make_response(400, is_head=(method == "HEAD"))
+                self._send_response(conn, head, body)
+                return
+            head, body = self.handle_request(method, target, headers)
+            self._send_response(conn, head, body)
+        except Exception:
+            self.logger.refused("internal")
+            if peer_ok:
+                try:
+                    head, body = self._make_response(500)
+                    self._send_response(conn, head, body)
+                except Exception:
+                    pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _accept_loop(
+    srv: socket.socket,
+    pool: concurrent.futures.ThreadPoolExecutor,
+    app: ObservatoryPageApp,
+    stop_event: threading.Event,
+    max_concurrent: int,
+) -> None:
+    """R4: acquire a slot before accept; release on every path; rest briefly on accept OSError."""
+    slots = threading.BoundedSemaphore(max_concurrent)
+
+    def _serve_with_slot(conn: socket.socket, claim: threading.Lock) -> None:
+        if not claim.acquire(blocking=False):
+            return
+        try:
+            app.serve_connection(conn)
+        finally:
+            slots.release()
+
+    while not stop_event.is_set():
+        if not slots.acquire(timeout=0.2):
+            continue
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            slots.release()
+            continue
+        except OSError:
+            slots.release()
+            if stop_event.is_set():
+                break
+            time.sleep(ACCEPT_ERROR_BACKOFF)
+            continue
+        try:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, CONN_SNDBUF_BYTES)
+        except OSError:
+            pass
+        claim = threading.Lock()
+        try:
+            pool.submit(_serve_with_slot, conn, claim)
+        except Exception:
+            if claim.acquire(blocking=False):
+                slots.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+
+def serve_forever(args: argparse.Namespace) -> int:
+    sock_path = os.path.abspath(args.socket)
+    sock_dir = os.path.dirname(sock_path)
+    try:
+        ensure_private_dir(sock_dir)
+    except OSError:
+        print(json.dumps({"at": fmt_ts(), "code": "socket_dir_failed"}, separators=(",", ":")), file=sys.stderr, flush=True)
+        return 1
+    if os.path.lexists(sock_path):
+        st = os.lstat(sock_path)
+        if not stat.S_ISSOCK(st.st_mode):
+            print(json.dumps({"at": fmt_ts(), "code": "socket_not_socket"}, separators=(",", ":")), file=sys.stderr, flush=True)
+            return 1
+        os.unlink(sock_path)
+
+    app = ObservatoryPageApp(
+        release=args.release,
+        record=args.record,
+        state=args.state,
+        words=args.words,
+        allow=args.allow,
+        peer_exe=args.peer,
+    )
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o177)
+    try:
+        srv.bind(sock_path)
+    except OSError:
+        srv.close()
+        os.umask(old_umask)
+        print(json.dumps({"at": fmt_ts(), "code": "socket_bind_failed"}, separators=(",", ":")), file=sys.stderr, flush=True)
+        return 1
+    finally:
+        os.umask(old_umask)
+    try:
+        os.chmod(sock_path, 0o600)
+    except OSError:
+        srv.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        return 1
+    srv.listen(64)
+    srv.settimeout(0.2)
+
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _on_signal)
+
+    app.logger.started()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT) as pool:
+            _accept_loop(srv, pool, app, stop_event, MAX_CONCURRENT)
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            if os.path.lexists(sock_path) and stat.S_ISSOCK(os.lstat(sock_path).st_mode):
+                os.unlink(sock_path)
+        except OSError:
+            pass
+    return 0
+
+
+def _has_bad_char(text: str) -> bool:
+    return any(unicodedata.category(ch) in ("Cc", "Cs") for ch in text)
+
+
+def _is_hangul(ch: str) -> bool:
+    return "\uac00" <= ch <= "\ud7a3"
+
+
+def _has_number_before(text: str, pos: int, *, allow_scale: bool = False) -> bool:
+    i = pos - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if allow_scale and text[i] not in _MONEY_END_CHARS:
+        j = i
+        if j >= 1 and text[j - 1 : j + 1].lower() == "bn":
+            j -= 2
+            while j >= 0 and text[j].isspace():
+                j -= 1
+        elif text[j].lower() in ("k", "m", "b"):
+            j -= 1
+            while j >= 0 and text[j].isspace():
+                j -= 1
+        else:
+            matched_word = False
+            while j >= 0:
+                step = False
+                for word in _MONEY_SCALE_WORDS:
+                    start = j - len(word) + 1
+                    if start >= 0 and text[start : j + 1].lower() == word:
+                        if start > 0 and text[start - 1].isalpha():
+                            continue
+                        j = start - 1
+                        while j >= 0 and text[j].isspace():
+                            j -= 1
+                        matched_word = True
+                        step = True
+                        break
+                if not step:
+                    break
+            if not matched_word:
+                return False
+        if j < 0 or not ("0" <= text[j] <= "9"):
+            return False
+        i = j
+    if i >= 0 and text[i] in _MONEY_UNITS:
+        k = i - 1
+        while k >= 0 and text[k].isspace():
+            k -= 1
+        if k >= 0 and text[k] == "\uc5ec":
+            i = k - 1
+            while i >= 0 and text[i].isspace():
+                i -= 1
+    if i < 0 or text[i] not in _MONEY_END_CHARS:
+        return False
+    while i >= 0 and (text[i] in _MONEY_BODY_CHARS or text[i].isspace()):
+        if "0" <= text[i] <= "9":
+            return True
+        i -= 1
+    return False
+
+
+def _skip_yeo_before(text: str, pos: int) -> int:
+    """Return index after skipping trailing spaces, optional single approximation suffix, and spaces."""
+    i = pos - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i >= 0 and text[i] == "\uc5ec":
+        i -= 1
+        while i >= 0 and text[i].isspace():
+            i -= 1
+    return i
+
+
+def _korean_num_word_before(text: str, end: int, *, require_unit: bool = True) -> bool:
+    """True if text[:end + 1] ends in Korean number syllables with no letter directly before."""
+    w = end
+    has_unit = False
+    seen = False
+    while w >= 0 and _is_hangul(text[w]):
+        ch = text[w]
+        if ch in _MONEY_UNITS:
+            has_unit = True
+        if ch not in _MONEY_NUM_SYLLABLES:
+            return False
+        seen = True
+        w -= 1
+    return seen and (has_unit or not require_unit) and (w < 0 or not text[w].isalpha())
+
+
+def has_money(text: str) -> bool:
+    """R13 money check in linear time without slow backtracking."""
+    if _MONEY_SYMBOL_RE.search(text):
+        return True
+    for m in _MONEY_AFTER_RE.finditer(text):
+        token = m.group(0)
+        token_low = token.lower()
+        is_latin = token_low in ("won", "dollar", "dollars")
+        i = _skip_yeo_before(text, m.start())
+        if is_latin and i >= 0 and text[i] == "-":
+            i -= 1
+        saw_us = False
+        if (
+            token_low in ("$", "dollar", "dollars")
+            and i >= 1
+            and text[i - 1 : i + 1].lower() == "us"
+            and (i < 2 or not text[i - 2].isalpha())
+        ):
+            saw_us = True
+            i -= 2
+            while i >= 0 and text[i].isspace():
+                i -= 1
+        if i >= 0 and _has_number_before(text, i + 1, allow_scale=is_latin or saw_us):
+            return True
+    for m in _MONEY_UNIT_END_RE.finditer(text):
+        token = m.group(0)
+        had_space = m.start() > 0 and text[m.start() - 1].isspace()
+        i = _skip_yeo_before(text, m.start())
+        if i < 0:
+            continue
+        if token in ("\uc6d0", "\ub2ec\ub7ec") and not had_space:
+            if text[i] in _MONEY_UNITS:
+                return True
+        elif token in ("\uc6d0", "\ub2ec\ub7ec") and had_space:
+            if _korean_num_word_before(text, i):
+                return True
+            if text[i] in _MONEY_UNITS:
+                k = i - 1
+                while k >= 0 and text[k].isspace():
+                    k -= 1
+                if k >= 0 and text[k] == "\uc5ec":
+                    k -= 1
+                    while k >= 0 and text[k].isspace():
+                        k -= 1
+                    if _korean_num_word_before(text, k, require_unit=False):
+                        return True
+        is_latin = token.lower() in ("krw", "usd")
+        if is_latin and text[i] == "-":
+            i -= 1
+        if _has_number_before(text, i + 1, allow_scale=is_latin):
+            return True
+    return False
+
+
+def _check_text_field(val: object, field: str, max_len: int) -> tuple[str | None, tuple[str, str] | None]:
+    if not isinstance(val, str) or not val or not val.strip() or len(val) > max_len or _has_bad_char(val):
+        return None, ("invalid_words", field)
+    return val, None
+
+
+def validate_word_object(data: object) -> tuple[dict[str, object] | None, list[tuple[str, str]], tuple[str, str] | None]:
+    """R12: validate one wait-word JSON object. Returns (clean_obj, text_fields, error)."""
+    if not isinstance(data, dict):
+        return None, [], ("invalid_words", "$")
+    for k in data:
+        if k not in WORD_ALLOWED_KEYS:
+            return None, [], ("invalid_words", "$")
+
+    wid = data.get("id")
+    if not isinstance(wid, str) or not WAIT_ID_RE.fullmatch(wid):
+        return None, [], ("invalid_words", "id")
+
+    clean: dict[str, object] = {"id": wid}
+    texts: list[tuple[str, str]] = [("id", wid)]
+
+    for field, limit in WORD_REQUIRED_LIMITS.items():
+        if field not in data:
+            return None, [], ("invalid_words", field)
+        val, err = _check_text_field(data[field], field, limit)
+        if err is not None:
+            return None, [], err
+        assert val is not None
+        clean[field] = val
+        texts.append((field, val))
+
+    for field, limit in WORD_OPTIONAL_LIMITS.items():
+        if field in data:
+            val, err = _check_text_field(data[field], field, limit)
+            if err is not None:
+                return None, [], err
+            assert val is not None
+            clean[field] = val
+            texts.append((field, val))
+
+    if "to" in data:
+        to_val = data["to"]
+        if not isinstance(to_val, str) or not ROLE_RE.fullmatch(to_val):
+            return None, [], ("invalid_words", "to")
+        clean["to"] = to_val
+        texts.append(("to", to_val))
+
+    has_link = False
+    if "link" in data:
+        link_val = data["link"]
+        if (
+            not isinstance(link_val, str)
+            or not link_val.startswith("https://")
+            or len(link_val) <= len("https://")
+            or len(link_val) > 2000
+            or _has_bad_char(link_val)
+            or any(ch.isspace() for ch in link_val)
+        ):
+            return None, [], ("invalid_words", "link")
+        clean["link"] = link_val
+        texts.append(("link", link_val))
+        has_link = True
+
+    answers_clean: list[dict[str, str]] = []
+    if "answers" in data:
+        raw_answers = data["answers"]
+        if not isinstance(raw_answers, list) or len(raw_answers) > 3:
+            return None, [], ("invalid_words", "answers")
+        for idx, ans in enumerate(raw_answers):
+            if not isinstance(ans, dict):
+                return None, [], ("invalid_words", f"answers[{idx}]")
+            for ak in ans:
+                if ak not in ANSWER_KEYS:
+                    return None, [], ("invalid_words", f"answers[{idx}]")
+            ans_clean: dict[str, str] = {}
+            for ak, limit in ANSWER_LIMITS.items():
+                if ak not in ans:
+                    return None, [], ("invalid_words", f"answers[{idx}].{ak}")
+                val, err = _check_text_field(ans[ak], f"answers[{idx}].{ak}", limit)
+                if err is not None:
+                    return None, [], err
+                assert val is not None
+                ans_clean[ak] = val
+                texts.append((f"answers[{idx}].{ak}", val))
+            answers_clean.append(ans_clean)
+        clean["answers"] = answers_clean
+
+    if not answers_clean and not has_link:
+        return None, [], ("invalid_words", "answers")
+
+    return clean, texts, None
+
+
+def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
+    """Load first and optional second rosters using scripts/ap-pupil-terms."""
+    try:
+        pupil_terms = _load_sibling("ap_pupil_terms", "ap-pupil-terms")
+    except Exception:
+        return None
+    roster_path = root_path(pupil_terms.DEFAULT_TARGET)
+    second_path = os.path.join(os.path.dirname(roster_path), pupil_terms.SECOND_ROSTER_NAME)
+    try:
+        raw1 = read_regular_nofollow(roster_path, 16 * 1024 * 1024)
+        data1 = json.loads(raw1.decode("utf-8"), parse_int=str, parse_float=str)
+        terms1 = pupil_terms.extract_roster_terms(data1)
+    except (OSError, ValueError, TypeError):
+        return None
+    terms2: set[str] = set()
+    if os.path.lexists(second_path):
+        try:
+            raw2 = read_regular_nofollow(second_path, 16 * 1024 * 1024)
+            data2 = json.loads(raw2.decode("utf-8"), parse_int=str, parse_float=str)
+            terms2 = pupil_terms.extract_roster_terms(data2)
+        except (OSError, ValueError, TypeError):
+            return None
+    expanded1 = {form for t in terms1 for form in (t, unicodedata.normalize("NFC", t))}
+    expanded2 = {form for t in terms2 for form in (t, unicodedata.normalize("NFC", t))}
+    t1_bytes = tuple(t.encode("utf-8") for t in sorted(expanded1) if t and "\n" not in t and "\x00" not in t)
+    t2_bytes = tuple(t.encode("utf-8") for t in sorted(expanded2) if t and "\n" not in t and "\x00" not in t)
+    if not t1_bytes:
+        return None
+    return t1_bytes, t2_bytes
+
+
+def _text_variants(field: str, text: str) -> list[str]:
+    base: list[str] = []
+    base_seen: set[str] = set()
+
+    def _add(s: str) -> None:
+        if s not in base_seen:
+            base_seen.add(s)
+            base.append(s)
+
+    _add(text)
+    if field == "link":
+        starts = [text]
+        if "+" in text:
+            plus_text = text.replace("+", " ")
+            _add(plus_text)
+            starts.append(plus_text)
+        for cur in starts:
+            for _ in range(len(text)):
+                nxt = urllib.parse.unquote(cur, errors="replace")
+                if nxt == cur:
+                    break
+                _add(nxt)
+                if "+" in nxt:
+                    _add(nxt.replace("+", " "))
+                cur = nxt
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in base:
+        for form in (
+            item,
+            unicodedata.normalize("NFC", item),
+            unicodedata.normalize("NFKC", item),
+        ):
+            if form not in seen:
+                seen.add(form)
+                out.append(form)
+    return out
+
+
+def scan_word_texts(texts: list[tuple[str, str]]) -> tuple[str, str | None] | None:
+    """R13: check rosters, credentials, person numbers, money, email, and IPv4. Never returns matched text."""
+    rosters = _load_rosters()
+    if rosters is None:
+        return ("roster_unreadable", None)
+    terms1, terms2 = rosters
+    try:
+        pupil_terms = _load_sibling("ap_pupil_terms", "ap-pupil-terms")
+        batch_claude = _load_sibling("ap_batch_claude", "ap-batch-claude")
+        dashboard_feed = _load_sibling("ap_dashboard_feed", "ap-dashboard-feed")
+    except Exception:
+        return ("roster_unreadable", None)
+
+    dash_cred_res = [
+        pat for name, pat in dashboard_feed.TRIPWIRE_PATTERNS if name in DASHBOARD_CRED_NAMES
+    ]
+
+    for field, text in texts:
+        for variant in _text_variants(field, text):
+            raw = variant.encode("utf-8")
+            if any(t in raw for t in terms1):
+                return ("pupil_term", field)
+            if terms2:
+                for line in raw.splitlines():
+                    if pupil_terms.line_has_second_term(line, terms2):
+                        return ("pupil_term", field)
+            hit = batch_claude._scan_string(variant)
+            if hit in batch_claude.SECRET_FORMS:
+                return ("credential", field)
+            if any(pat.search(variant) for pat in dash_cred_res):
+                return ("credential", field)
+            if hit in PERSON_NUMBER_FORMS or KR_MOBILE_INTL_RE.search(variant):
+                return ("person_number", field)
+            if has_money(variant):
+                return ("money", field)
+            if batch_claude._EMAIL_RE.search(variant) or IPV4_RE.search(variant):
+                return ("address", field)
+    return None
+
+
+def _emit_json(obj: dict[str, object], rc: int) -> int:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return rc
+
+
+def cmd_words_put(words_dir: str) -> int:
+    if not words_dir:
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+    raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+    if len(raw) > MAX_STDIN_BYTES:
+        return _emit_json({"ok": False, "code": "invalid_words", "field": "$"}, 1)
+    data = parse_json_object_bytes(raw)
+    if data is None:
+        return _emit_json({"ok": False, "code": "invalid_words", "field": "$"}, 1)
+    clean, texts, err = validate_word_object(data)
+    if err is not None:
+        return _emit_json({"ok": False, "code": err[0], "field": err[1]}, 1)
+    assert clean is not None
+    scan_err = scan_word_texts(texts)
+    if scan_err is not None:
+        code, field = scan_err
+        out: dict[str, object] = {"ok": False, "code": code}
+        if field is not None:
+            out["field"] = field
+        return _emit_json(out, 1)
+    wid = str(clean["id"])
+    at_str = fmt_ts()
+    clean["at"] = at_str
+    payload = (json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    dir_err = _ensure_words_dir(words_dir)
+    if dir_err is not None:
+        return _emit_json({"ok": False, "code": dir_err}, 1)
+    try:
+        target = os.path.join(words_dir, f"{wid}.json")
+        if os.path.lexists(target) and stat.S_ISLNK(os.lstat(target).st_mode):
+            return _emit_json({"ok": False, "code": "write_failed", "field": "id"}, 1)
+        write_atomic(target, payload, mode=0o600, create_dir=False)
+    except OSError:
+        return _emit_json({"ok": False, "code": "write_failed"}, 1)
+    return _emit_json({"ok": True, "id": wid, "at": at_str}, 0)
+
+
+def cmd_words_drop(wid: str, words_dir: str) -> int:
+    if not words_dir:
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+    if not WAIT_ID_RE.fullmatch(wid):
+        return _emit_json({"ok": False, "code": "invalid_words", "field": "id"}, 1)
+    try:
+        dir_st = os.lstat(words_dir)
+    except FileNotFoundError:
+        return _emit_json({"ok": False, "code": "not_found"}, 1)
+    except OSError:
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+    if not _is_private_dir_stat(dir_st):
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+    target = os.path.join(words_dir, f"{wid}.json")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return _emit_json({"ok": False, "code": "not_found"}, 1)
+    except OSError:
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    try:
+        os.unlink(target)
+    except OSError:
+        return _emit_json({"ok": False, "code": "drop_failed"}, 1)
+    return _emit_json({"ok": True, "id": wid}, 0)
+
+
+def cmd_words_list(words_dir: str) -> int:
+    if not words_dir:
+        return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+    items: list[dict[str, object]] = []
+    try:
+        st = os.lstat(words_dir)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return _emit_json({"ok": False, "code": "list_failed"}, 1)
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+        if not _is_private_dir_stat(st):
+            return _emit_json({"ok": False, "code": "words_unsafe"}, 1)
+        try:
+            entries = sorted(os.scandir(words_dir), key=lambda e: e.name)
+        except OSError:
+            return _emit_json({"ok": False, "code": "list_failed"}, 1)
+        for e in entries:
+            if e.name.startswith(".") or not e.name.endswith(".json"):
+                continue
+            wid = e.name[:-5]
+            if not WAIT_ID_RE.fullmatch(wid):
+                continue
+            try:
+                is_reg = e.is_file(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_reg:
+                continue
+            at_out: str | None = None
+            try:
+                raw = read_regular_nofollow(e.path, MAX_WORD_FILE_BYTES)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ELOOP, errno.EINVAL, errno.EISDIR):
+                    continue
+                raw = None
+            except ValueError:
+                raw = None
+            if raw is not None:
+                obj = parse_json_object_bytes(raw)
+                if obj is not None:
+                    at_out = _parse_put_at(obj.get("at"))
+            items.append({"id": wid, "at": at_out})
+    items.sort(key=lambda x: str(x["id"]))
+    return _emit_json({"ok": True, "words": items}, 0)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ap-observatory-page",
+        description="Serve the observatory page over a Unix socket and manage wait words.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve")
+    p_serve.add_argument("--socket", required=True)
+    p_serve.add_argument("--release", required=True)
+    p_serve.add_argument("--record", required=True)
+    p_serve.add_argument("--state", required=True)
+    p_serve.add_argument("--words", required=True)
+    p_serve.add_argument("--allow", required=True)
+    p_serve.add_argument("--peer", default=DEFAULT_PEER_EXE)
+
+    p_words = sub.add_parser("words")
+    wsub = p_words.add_subparsers(dest="words_cmd", required=True)
+
+    p_put = wsub.add_parser("put")
+    p_put.add_argument("--words", required=True)
+
+    p_drop = wsub.add_parser("drop")
+    p_drop.add_argument("id")
+    p_drop.add_argument("--words", required=True)
+
+    p_list = wsub.add_parser("list")
+    p_list.add_argument("--words", required=True)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "serve":
+        return serve_forever(args)
+    words_dir = _trim_words_dir(args.words)
+    if args.words_cmd == "put":
+        return cmd_words_put(words_dir)
+    if args.words_cmd == "drop":
+        return cmd_words_drop(args.id, words_dir)
+    if args.words_cmd == "list":
+        return cmd_words_list(words_dir)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1520,6 +1520,7 @@ fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Clos
             run: &shared.stage.run,
             head_reported: r.head.clone(),
             probe: r.given.probe.as_ref(),
+            policy_file: shared.policy.as_deref(),
         },
     );
     Closing::Exit(0)

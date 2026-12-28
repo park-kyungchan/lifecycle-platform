@@ -1192,7 +1192,7 @@ class Dump(Bed):
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(
             dumped,
-            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public",
+            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-Z", "zstd:9",
               f"--snapshot=snap-{db}-1", "-U", "postgres", "-d", db]
              for db in ("corpus", "postgres")],
         )
@@ -1780,6 +1780,23 @@ class PrivateDatabase(Bed):
         with tarfile.open(path) as tar:
             self.assertEqual(tar.getnames(), ["academy.dump", "academy.counts.json"])
         self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n.endswith(".dump")], [])
+
+    def test_dump_hot_alone_passes_zstd9(self):
+        self.created()
+        for verb, want_zstd in (("dump", False), ("dump-hot", True), ("dump-private", False)):
+            with self.subTest(verb=verb):
+                before = len(self.calls("docker"))
+                code, out, _ = self.ap_pg(verb)
+                self.assertEqual((code, out["ok"]), (0, True), out)
+                dumped = [c["argv"] for c in self.calls("docker")[before:] if "pg_dump" in c["argv"]]
+                self.assertTrue(dumped, verb)
+                for argv in dumped:
+                    if want_zstd:
+                        idx = argv.index("-Z")
+                        self.assertEqual(argv[idx + 1], "zstd:9", argv)
+                    else:
+                        self.assertNotIn("-Z", argv, argv)
+                        self.assertNotIn("zstd:9", argv, argv)
 
     def test_restore_handles_tar_with_counts_member(self):
         # spec: specs/ap/archive.md#R62

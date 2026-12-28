@@ -697,9 +697,10 @@ class ObservatoryTestBase(unittest.TestCase):
             + "\n",
         )
         self._write_host_file(
-            "root/workspace/work/ws-opus56-brain/cloud-cost/watch.log",
+            "var/lib/agent-platform/cloud-cost/watch.log",
             json.dumps({"at": at_offset(READ_AT, minutes=-10), "used_pct": 12.5, "usd": 99.99}) + "\n",
         )
+        (self.fs_root / "root/workspace/work").mkdir(parents=True, exist_ok=True)
         (self.fs_root / "root/workspace/platforms/lifecycle-platform").mkdir(parents=True, exist_ok=True)
 
     def _install_fakes(self) -> None:
@@ -1093,6 +1094,9 @@ class TestCliAndSafety(ObservatoryTestBase):
             self.assertEqual(call["argv"][:2], ["agent", "list"])
         for call in systemctl_calls:
             self.assertEqual(call["argv"][0], "show")
+        result_calls = [c["argv"] for c in systemctl_calls if "Result" in c["argv"]]
+        self.assertEqual(result_calls, [["show", "-p", "Result", "ap-cloud-cost.service"]])
+        self.assertTrue((REPO_ROOT / "deploy" / result_calls[0][-1]).is_file())
         for call in git_calls:
             self.assertEqual(call["argv"][0], "-C")
             self.assertIn("diff", call["argv"])
@@ -2589,7 +2593,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                     "etc/agent-platform/policy.json",
                     json.dumps({"hosts": {"pc": {"windows": {"target": phrase, "min_free_mb": phrase}}, "cloud": {"monthly_hours": phrase}}, "note": phrase}) + "\n",
                 )
-                self._write_host_file("root/workspace/work/ws-opus56-brain/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
+                self._write_host_file("var/lib/agent-platform/cloud-cost/watch.log", json.dumps({"at": phrase, "used_pct": phrase, "usd": phrase, "note": phrase}) + "\n")
 
             self.set_ont_fixture(ont_data)
 
@@ -3578,7 +3582,7 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
         self.assertEqual(rec_g1["gate"]["service"], "unknown")
 
         self._install_fakes()
-        (self.fs_root / "root/workspace/work/ws-opus56-brain/cloud-cost/watch.log").unlink()
+        (self.fs_root / "var/lib/agent-platform/cloud-cost/watch.log").unlink()
         res_g2 = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
         self.assertEqual(res_g2.returncode, 0, res_g2.stderr)
         rec_g2 = json.loads(self.out.read_text(encoding="utf-8"))
@@ -4504,57 +4508,174 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         self.assertIsInstance(rec_e["unexplained"]["workflows"], int)
 
     # spec: specs/ap/observatory.md#R26
-    def test_levels_fresh_stale_27h_and_invalid(self) -> None:
-        since_ts = "2026-12-25T10:00:00Z"
-        lv_ok = self.root / "levels-ok.json"
-        lv_ok.write_text(json.dumps({
-            "at": at_offset(READ_AT, minutes=-10),
-            "steps": [
-                {"repository": "secret-repo", "step": "other_step", "n": 3, "median_s": 10, "level_s": 12, "level_since": since_ts},
-                {"repository": "secret-repo", "step": "ci_wall_rust_s", "n": 8, "median_s": 123.9, "level_s": 120, "level_since": since_ts},
-            ],
-        }), encoding="utf-8")
-        res = self.run_cli(["collect", "--state", str(self.state), "--now", READ_AT, "--levels", str(lv_ok)])
-        self.assertEqual((res.returncode, res.stderr), (0, ""))
-        self.assertNotIn("secret-repo", res.stdout)
-        _, rec = self.project(json.loads(res.stdout))
-        self.assertEqual(rec["road"], {"check_s": 123, "check_since": since_ts, "looks": None, "repairs": None})
+    def test_levels_ci_state_file_calculation_and_failures(self) -> None:
+        repo_key = "park-kyungchan/lifecycle-platform"
+        base_ts = "2026-12-25T10:00:00Z"
 
-        # Exactly 26h old is kept; 27h old gives null for both check_s and check_since.
-        for label, hrs, exp in (("26h", -26, (123, since_ts)), ("27h", -27, (None, None))):
+        def run_row(run_id: int, mins: int, jobs: dict, *, at: str | None = None) -> dict:
+            return {"run": run_id, "at": at if at is not None else at_offset(base_ts, minutes=mins), "jobs": jobs}
+
+        def levels_doc(
+            runs: list,
+            *,
+            read_at: str | None = None,
+            version: object = 1,
+            repo: str | None = repo_key,
+            extra_repos: dict | None = None,
+            extra_repo_fields: dict | None = None,
+        ) -> dict:
+            repos: dict = dict(extra_repos or {})
+            if repo is not None:
+                entry: dict = {
+                    "read_at": read_at if read_at is not None else at_offset(READ_AT, minutes=-10),
+                    "generation": 1,
+                    "asked": False,
+                    "runs": runs,
+                    "levels": {},
+                }
+                if extra_repo_fields:
+                    entry.update(extra_repo_fields)
+                repos[repo] = entry
+            return {"version": version, "repositories": repos}
+
+        def collect_with(label: str, body: str | None) -> tuple[dict, dict]:
+            p = self.root / f"levels-{label}.json"
+            if body is not None:
+                p.write_text(body, encoding="utf-8")
+            r = self.run_cli(["collect", "--state", str(self.root / f"st-lv-{label}"), "--now", READ_AT, "--levels", str(p)])
+            self.assertEqual((r.returncode, r.stderr), (0, ""), label)
+            inp = json.loads(r.stdout)
+            _, rec = self.project(inp)
+            return inp, rec
+
+        # Longest CI/<job> (not the sum), other workflows ignored, no extra text leaks into inputs or record.
+        sentinel_job = f"UNIQUE-JOB-{SENTINEL_EMAIL}"
+        sentinel_repo = f"other-org/{SENTINEL_SENTENCE}"
+        sentinel_level = f"LEVEL-{SENTINEL_PATH}"
+        rich_runs = [
+            run_row(1, 1, {"CI/rust": 120, "CI/lint": 45, "CI/test": 80, f"Other/{sentinel_job}": 900, "CI-extra/slow": 999}),
+            run_row(2, 2, {"CI/rust": 100, "CI/lint": 50}),
+            run_row(3, 3, {"CI/rust": 140, "CI/test": 90}),
+            run_row(4, 4, {"CI/rust": 110, "CI/lint": 20}),
+            run_row(5, 5, {"CI/rust": 130}),
+            run_row(6, 6, {"Other/only": 777}),
+            run_row(7, 7, {}),
+        ]
+        rich_doc = levels_doc(
+            rich_runs,
+            extra_repos={sentinel_repo: {"read_at": READ_AT, "generation": 1, "runs": [run_row(99, 1, {"CI/rust": 9999})], "levels": {}}},
+            extra_repo_fields={"levels": {f"CI/{sentinel_level}": {"base": 10, "since": base_ts, "over": False}}},
+        )
+        p_rich = self.root / "levels-rich.json"
+        p_rich.write_text(json.dumps(rich_doc), encoding="utf-8")
+        res_rich = self.run_cli(["collect", "--state", str(self.state), "--now", READ_AT, "--levels", str(p_rich)])
+        self.assertEqual((res_rich.returncode, res_rich.stderr), (0, ""))
+        raw_rec, rec_rich = self.project(json.loads(res_rich.stdout))
+        self.assertEqual(rec_rich["road"], {"check_s": 120, "check_since": None, "looks": None, "repairs": None})
+        combined = res_rich.stdout + res_rich.stderr + raw_rec.stdout + raw_rec.stderr
+        for leaked in (repo_key, "CI/rust", "CI/lint", "CI/test", "Other/", "CI-extra/", sentinel_job, sentinel_repo, sentinel_level, SENTINEL_EMAIL, SENTINEL_SENTENCE, SENTINEL_PATH):
+            self.assertNotIn(leaked, combined, f"leaked {leaked!r}")
+
+        # Odd (5) vs even (6 -> lower middle) medians with unsorted rows; 4 rows (plus non-CI rows) -> null.
+        odd_runs = [run_row(i + 1, i, {"CI/a": s}) for i, s in enumerate((50, 10, 40, 20, 30))]
+        _, rec_odd = collect_with("odd-5", json.dumps(levels_doc(odd_runs)))
+        self.assertEqual(rec_odd["road"]["check_s"], 30)
+        even_runs = [run_row(i + 1, i, {"CI/a": s}) for i, s in enumerate((60, 10, 50, 20, 40, 30))]
+        inp_even, rec_even = collect_with("even-6", json.dumps(levels_doc(even_runs)))
+        self.assertEqual(inp_even["levels"], {"at": at_offset(READ_AT, minutes=-10), "check_s": 30, "check_since": None})
+        self.assertEqual(rec_even["road"]["check_s"], 30)
+        four_runs = [run_row(i + 1, i, {"CI/a": s}) for i, s in enumerate((10, 20, 30, 40))] + [
+            run_row(10, 10, {"Other/a": 99}),
+            run_row(11, 11, {}),
+            run_row(12, 12, {"CI/": 55}),
+        ]
+        inp_four, rec_four = collect_with("four", json.dumps(levels_doc(four_runs)))
+        self.assertIsNone(inp_four["levels"])
+        self.assertEqual((rec_four["road"]["check_s"], rec_four["road"]["check_since"]), (None, None))
+
+        # Only the newest 20 CI rows count (by at then run); non-CI rows do not consume the 20.
+        # 21 rows: oldest=500, middle 10=200, newest 10=100 -> top 20 give index 9 == 100 (all 21 or oldest 20 give 200).
+        twenty_one_by_at = (
+            [run_row(1, 0, {"CI/a": 500})]
+            + [run_row(i, i - 1, {"CI/a": 200}) for i in range(2, 12)]
+            + [run_row(i, i - 1, {"CI/a": 100}) for i in range(12, 22)]
+        )
+        _, rec_20_at = collect_with("newest-20-at", json.dumps(levels_doc(twenty_one_by_at)))
+        self.assertEqual(rec_20_at["road"]["check_s"], 100)
+        # 11 older=200 + 9 newer=100 + 5 newest Other/x -> index 9 == 200 (if Other/x consumed slots, 15 rows give 100).
+        non_ci_skipped = (
+            [run_row(i, i, {"CI/a": 200}) for i in range(1, 12)]
+            + [run_row(i, i, {"CI/a": 100}) for i in range(12, 21)]
+            + [run_row(i, i, {"Other/x": 500}) for i in range(21, 26)]
+        )
+        _, rec_non_ci = collect_with("non-ci-skipped", json.dumps(levels_doc(non_ci_skipped)))
+        self.assertEqual(rec_non_ci["road"]["check_s"], 200)
+        # With tied timestamps, higher run id is newer: run 1=500 dropped -> top 20 give index 9 == 100.
+        tied_ts = "2026-12-25T12:00:00Z"
+        twenty_one_by_run = (
+            [run_row(1, 0, {"CI/a": 500}, at=tied_ts)]
+            + [run_row(i, 0, {"CI/a": 200}, at=tied_ts) for i in range(2, 12)]
+            + [run_row(i, 0, {"CI/a": 100}, at=tied_ts) for i in range(12, 22)]
+        )
+        _, rec_20_run = collect_with("newest-20-run", json.dumps(levels_doc(twenty_one_by_run)))
+        self.assertEqual(rec_20_run["road"]["check_s"], 100)
+
+        # Size boundary: 1,000,000 bytes allowed; 1,000,001 bytes yields null.
+        raw_ok = json.dumps(levels_doc(odd_runs))
+        inp_1m, rec_1m = collect_with("size-1m", raw_ok + (" " * (1_000_000 - len(raw_ok))))
+        self.assertIsNotNone(inp_1m["levels"])
+        self.assertEqual(rec_1m["road"]["check_s"], 30)
+        inp_over, rec_over = collect_with("size-over", raw_ok + (" " * (1_000_001 - len(raw_ok))))
+        self.assertIsNone(inp_over["levels"])
+        self.assertIsNone(rec_over["road"]["check_s"])
+
+        # read_at: exactly 26h old is kept; 27h old and in the future give null.
+        for label, delta_kw, exp in (
+            ("26h", {"hours": -26}, 30),
+            ("27h", {"hours": -27}, None),
+            ("future-1s", {"seconds": 1}, None),
+            ("future-1h", {"hours": 1}, None),
+        ):
             with self.subTest(age=label):
-                p = self.root / f"levels-{label}.json"
-                p.write_text(json.dumps({
-                    "at": at_offset(READ_AT, hours=hrs),
-                    "steps": [{"repository": "r", "step": "ci_wall_rust_s", "n": 5, "median_s": 123, "level_s": 120, "level_since": since_ts}],
-                }), encoding="utf-8")
-                r = self.run_cli(["collect", "--state", str(self.root / f"st-lv-{label}"), "--now", READ_AT, "--levels", str(p)])
-                self.assertEqual((r.returncode, r.stderr), (0, ""))
-                inp = json.loads(r.stdout)
-                self.assertIsNotNone(inp["levels"])
-                _, rc = self.project(inp)
-                self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), exp)
+                inp_a, rc_a = collect_with(f"age-{label}", json.dumps(levels_doc(odd_runs, read_at=at_offset(READ_AT, **delta_kw))))
+                self.assertIsNotNone(inp_a["levels"])
+                self.assertEqual((rc_a["road"]["check_s"], rc_a["road"]["check_since"]), (exp, None))
 
-        # Absent, malformed, or missing step -> both null.
-        for label, body in (
+        # Absent, malformed, old form, version 2 / bool, absent repo, and broken rows all yield null.
+        good_five = [run_row(i + 1, i + 10, {"CI/a": 100}) for i in range(5)]
+        bad_cases: list[tuple[str, str | None]] = [
             ("absent", None),
             ("bad-json", "{bad"),
-            ("no-step", json.dumps({"at": READ_AT, "steps": []})),
-            ("bad-median", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": "no", "level_since": since_ts}]})),
-            ("bad-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 10, "level_since": "nope"}]})),
-            ("null-since", json.dumps({"at": READ_AT, "steps": [{"step": "ci_wall_rust_s", "median_s": 55, "level_since": None}]})),
-        ):
+            ("old-form", json.dumps({
+                "at": at_offset(READ_AT, minutes=-10),
+                "steps": [{"repository": "r", "step": "ci_wall_rust_s", "n": 5, "median_s": 123, "level_s": 120, "level_since": base_ts}],
+            })),
+            ("version-2", json.dumps(levels_doc(good_five, version=2))),
+            ("version-bool", json.dumps(levels_doc(good_five, version=True))),
+            ("repo-absent", json.dumps(levels_doc(good_five, repo="other/repo"))),
+            ("bad-read-at", json.dumps(levels_doc(good_five, read_at="nope"))),
+            ("naive-read-at", json.dumps(levels_doc(good_five, read_at="2026-12-26T03:00:00"))),
+            ("runs-not-list", json.dumps(levels_doc({}, repo=repo_key))),  # type: ignore[arg-type]
+            ("row-not-dict", json.dumps(levels_doc(good_five + ["bad"]))),
+            ("row-bad-at", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": 10}, at="nope")]))),
+            ("row-naive-at", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": 10}, at="2026-12-25T10:00:00")]))),
+            ("row-neg-run", json.dumps(levels_doc(good_five + [run_row(-1, 99, {"CI/a": 10})]))),
+            ("row-bool-run", json.dumps(levels_doc(good_five + [{"run": True, "at": base_ts, "jobs": {"CI/a": 10}}]))),
+            ("row-jobs-not-dict", json.dumps(levels_doc(good_five + [run_row(99, 99, [])]))),  # type: ignore[arg-type]
+            ("job-zero", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": 0})]))),
+            ("job-neg", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": -5})]))),
+            ("job-float", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": 12.5})]))),
+            ("job-bool-true", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": True})]))),
+            ("job-bool-false", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": False})]))),
+            ("job-str", json.dumps(levels_doc(good_five + [run_row(99, 99, {"CI/a": "10"})]))),
+            ("other-job-zero", json.dumps(levels_doc(good_five + [run_row(99, 99, {"Other/x": 0})]))),
+            ("old-row-broken", json.dumps(levels_doc([run_row(0, 0, {"CI/a": 0})] + [run_row(i + 10, i + 10, {"CI/a": 100}) for i in range(20)]))),
+        ]
+        for label, body in bad_cases:
             with self.subTest(case=label):
-                p = self.root / f"lv-{label}.json"
-                if body is not None:
-                    p.write_text(body, encoding="utf-8")
-                r = self.run_cli(["collect", "--state", str(self.root / f"st-lvb-{label}"), "--now", READ_AT, "--levels", str(p)])
-                self.assertEqual((r.returncode, r.stderr), (0, ""))
-                _, rc = self.project(json.loads(r.stdout))
-                if label == "null-since":
-                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (55, None))
-                else:
-                    self.assertEqual((rc["road"]["check_s"], rc["road"]["check_since"]), (None, None))
+                inp_b, rc_b = collect_with(f"bad-{label}", body)
+                self.assertIsNone(inp_b["levels"], label)
+                self.assertEqual((rc_b["road"]["check_s"], rc_b["road"]["check_since"]), (None, None), label)
 
     # spec: specs/ap/observatory.md#R26
     def test_road_41_first_looks_keeps_newest_40(self) -> None:
@@ -4583,6 +4704,7 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         self.assertEqual(rec["road"]["repairs"], 5)
 
     # spec: specs/ap/observatory.md#R28
+    # spec: specs/ap/observatory.md#R26
     # spec: specs/ap/observatory.md#R20
     # spec: specs/ap/observatory.md#R2
     def test_old_record_passes_check_and_new_members_enforce_schema_and_r20(self) -> None:
@@ -4638,6 +4760,7 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         self.assertEqual(rec["explained"], [{"id": "kept-item", "state": "same", "since": None}])
         self.assertEqual(rec["unexplained"], {"units": 1, "workflows": 2})
         self.assertEqual(rec["road"]["check_s"], 42)
+        self.assertIsNone(rec["road"]["check_since"])
         self.assertNotIn(SENTINEL_PATH, raw.stdout)
         self.assertNotIn(SENTINEL_SENTENCE, raw.stdout)
         self.assertNotIn(SENTINEL_HEX40, raw.stdout)
@@ -4758,6 +4881,134 @@ class TestExplanationsAndRoad(ObservatoryTestBase):
         for bad_json_p in (str(exp_fifo), str(self.root / "bad\x00.json"), str(self.root / "bad\ud800.json"), str(self.root / "bad\udc80.json")):
             with self.subTest(json_path=repr(bad_json_p)):
                 self.assertIsNone(mod.load_json_bounded(bad_json_p, 1024))
+
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_overflow_timestamps_and_deep_nesting_give_null(self) -> None:
+        mod = self._mod()
+        overflow_hi = "9999-12-31T23:59:59-01:00"
+        overflow_lo = "0001-01-01T00:00:00+01:00"
+        for ts in (overflow_hi, overflow_lo):
+            with self.subTest(parse_ts=ts):
+                self.assertIsNone(mod.parse_ts(ts))
+
+        deep_path = self.root / "levels-deep.json"
+        deep_path.write_text("[" * 100_000, encoding="utf-8")
+        self.assertIsNone(mod.load_json_bounded(str(deep_path), mod.MAX_LEVELS_BYTES))
+
+        repo_key = "park-kyungchan/lifecycle-platform"
+        base_ts = "2026-12-25T10:00:00Z"
+        good_five = [{"run": i + 1, "at": at_offset(base_ts, minutes=i), "jobs": {"CI/a": 100}} for i in range(5)]
+
+        def levels_body(read_at: str, runs: list[dict]) -> str:
+            return json.dumps({
+                "version": 1,
+                "repositories": {
+                    repo_key: {
+                        "read_at": read_at,
+                        "generation": 1,
+                        "asked": False,
+                        "runs": runs,
+                        "levels": {},
+                    }
+                },
+            })
+
+        ok_read_at = at_offset(READ_AT, minutes=-10)
+        cases = (
+            ("read-at-overflow-hi", levels_body(overflow_hi, good_five)),
+            ("read-at-overflow-lo", levels_body(overflow_lo, good_five)),
+            ("run-at-overflow-hi", levels_body(ok_read_at, good_five + [{"run": 99, "at": overflow_hi, "jobs": {"CI/a": 10}}])),
+            ("run-at-overflow-lo", levels_body(ok_read_at, good_five + [{"run": 99, "at": overflow_lo, "jobs": {"CI/a": 10}}])),
+            ("deep-nesting", None),
+        )
+        for label, body in cases:
+            with self.subTest(case=label):
+                if body is None:
+                    lv_path = deep_path
+                else:
+                    lv_path = self.root / f"levels-{label}.json"
+                    lv_path.write_text(body, encoding="utf-8")
+                st = self.root / f"st-{label}"
+                res_c = self.run_cli(["collect", "--state", str(st), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_c.returncode, res_c.stderr), (0, ""), label)
+                inp = json.loads(res_c.stdout)
+                self.assertIsNone(inp["levels"], label)
+
+                out_p = self.out_dir / f"record-{label}.json"
+                res_r = self.run_cli(["run", "--state", str(st), "--out", str(out_p), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_r.returncode, res_r.stderr), (0, ""), label)
+                rec = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(rec["road"], {"check_s": None, "check_since": None, "looks": None, "repairs": None}, label)
+
+    # spec: specs/ap/observatory.md#R26
+    def test_levels_job_time_bound(self) -> None:
+        repo_key = "park-kyungchan/lifecycle-platform"
+        base_ts = "2026-12-25T10:00:00Z"
+        ok_read_at = at_offset(READ_AT, minutes=-10)
+
+        def levels_body(runs: list[dict]) -> str:
+            return json.dumps({
+                "version": 1,
+                "repositories": {
+                    repo_key: {
+                        "read_at": ok_read_at,
+                        "generation": 1,
+                        "asked": False,
+                        "runs": runs,
+                        "levels": {},
+                    }
+                },
+            })
+
+        def five_rows(secs: int, job: str = "CI/a") -> list[dict]:
+            return [{"run": i + 1, "at": at_offset(base_ts, minutes=i), "jobs": {job: secs}} for i in range(5)]
+
+        def five_ci_plus_other(secs: int) -> list[dict]:
+            return five_rows(100) + [{"run": 99, "at": at_offset(base_ts, minutes=10), "jobs": {"Other/x": secs}}]
+
+        cases = (
+            ("huge-10e400", five_rows(10**400), None),
+            ("over-max-604801", five_rows(604_801), None),
+            ("at-max-604800", five_rows(604_800), 604_800),
+            ("other-over-max-604801", five_ci_plus_other(604_801), None),
+            ("other-huge-10e400", five_ci_plus_other(10**400), None),
+        )
+        for label, runs, exp in cases:
+            with self.subTest(case=label):
+                lv_path = self.root / f"levels-bound-{label}.json"
+                lv_path.write_text(levels_body(runs), encoding="utf-8")
+                st = self.root / f"st-bound-{label}"
+                res_c = self.run_cli(["collect", "--state", str(st), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_c.returncode, res_c.stderr), (0, ""), label)
+                inp = json.loads(res_c.stdout)
+                if exp is None:
+                    self.assertIsNone(inp["levels"], label)
+                else:
+                    self.assertEqual(inp["levels"], {"at": ok_read_at, "check_s": exp, "check_since": None}, label)
+
+                out_p = self.out_dir / f"record-bound-{label}.json"
+                res_r = self.run_cli(["run", "--state", str(st), "--out", str(out_p), "--now", READ_AT, "--levels", str(lv_path)])
+                self.assertEqual((res_r.returncode, res_r.stderr), (0, ""), label)
+                rec = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(rec["road"], {"check_s": exp, "check_since": None, "looks": None, "repairs": None}, label)
+
+        for label, raw_cs, exp in (
+            ("zero", 0, None),
+            ("huge-10e400", 10**400, None),
+            ("over-max-604801", 604_801, None),
+            ("at-max-604800", 604_800, 604_800),
+            ("min-1", 1, 1),
+        ):
+            with self.subTest(project_check_s=label):
+                inp_p = self.root / f"inputs-check-s-{label}.json"
+                inp_p.write_text(
+                    json.dumps(make_inputs(levels={"at": ok_read_at, "check_s": raw_cs, "check_since": None})),
+                    encoding="utf-8",
+                )
+                res_p = self.run_cli(["project", "--inputs", str(inp_p)])
+                self.assertEqual((res_p.returncode, res_p.stderr), (0, ""), label)
+                rec_p = json.loads(res_p.stdout)
+                self.assertEqual(rec_p["road"]["check_s"], exp, label)
 
 
 class TestTimerRest(ObservatoryTestBase):

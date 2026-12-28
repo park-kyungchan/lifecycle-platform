@@ -47,7 +47,7 @@ slot_wait_seconds=$((10#$slot_wait_seconds))
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
 case $start in '' | *[!0-9]*) say "clock"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
-in=$work/tmp/$nonce.in tmp=$work/tmp/$nonce
+in=$work/tmp/$nonce.in tmp=
 bun_cache=$work/bun-cache/$key
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
@@ -90,17 +90,17 @@ emit_trailer() {
   local lmb
   lmb=$(lowest_mb)
   printf '\0ap-check %s %s %s\n' "$nonce" "$trc" "$lmb" >&2
-  clean "$in" "$tmp"
+  clean "$in" ${tmp:+"$tmp"}
   trap - EXIT TERM HUP
 }
-trap 'unsample; clean "$in" "$tmp"' EXIT
+trap 'unsample; clean "$in" ${tmp:+"$tmp"}' EXIT
 # The bound ran out before any command (the lock wait of R9, the step of R18): the call ends with 124 and `-`.
 out_of_time() {
   [ "$emitted" -eq 0 ] || exit 0
   emitted=1
   trap '' TERM HUP
   printf '\0ap-check %s %s -\n' "$nonce" 124 >&2
-  clean "$in" "$tmp"; trap - EXIT TERM HUP
+  clean "$in" ${tmp:+"$tmp"}; trap - EXIT TERM HUP
   exit 0
 }
 queue_timeout() {
@@ -109,10 +109,11 @@ queue_timeout() {
   trap '' TERM HUP
   printf 'check: pc: pc_queue_timeout\n' >&2
   printf '\0ap-check %s queue_timeout -\n' "$nonce" >&2
-  clean "$in" "$tmp"; trap - EXIT TERM HUP
+  clean "$in" ${tmp:+"$tmp"}; trap - EXIT TERM HUP
   exit 75
 }
-mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/bun-cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
+mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/bun-cache" "$work/locks" "$work/used" "$work/tmp" "$in" || { say "work directory"; exit 3; }
+tmp=$(mktemp -d "$work/tmp/run.XXXXXXXXXX") || { say "work directory"; exit 3; }
 tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
@@ -240,13 +241,13 @@ if [ -L "$repo" ] || [ ! -d "$repo" ] || [ ! -f "$repo/HEAD" ] || [ -L "$repo/HE
   clean "$repo"
   git -c init.defaultBranch=main -c core.hooksPath=/dev/null init -q --bare -- "$repo" || { say "git init"; exit 3; }
 fi
-clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" "$repo/objects/info/http-alternates" "$repo/index"
+clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" "$repo/objects/info/http-alternates" "$repo/index" "$repo/FETCH_HEAD"
 mkdir -p -- "$repo/info" && cp -- "$in/exclude" "$repo/info/exclude" && cp -- "$in/global-excludes" "$repo/ap-check-excludes" &&
   printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config" ||
   { say "repository"; exit 3; }
 head=$(cat -- "$in/head")
 if [ -f "$in/head.bundle" ]; then
-  g fetch -q --no-tags "$in/head.bundle" "+HEAD:refs/ap-check/head" || { say "bundle"; exit 3; }
+  g fetch -q --no-tags --no-write-fetch-head "$in/head.bundle" "+HEAD:refs/ap-check/head" || { say "bundle"; exit 3; }
 fi
 g update-ref --no-deref HEAD "$head" && [ "$(g rev-parse -q --verify HEAD)" = "$head" ] || { say "head"; exit 3; }
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done

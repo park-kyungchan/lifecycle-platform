@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Run a fresh Gemini second pass on a PR worktree before lead-review (advice only)."""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+FE_LIST = "ci/front-end.json"
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+URL_REPO_RE = re.compile(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$")
+HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+SENSITIVE_WORD_RE = re.compile(r"(?:^|[-_.])(?:private|pupils?|students?)(?:$|[-_.])", re.IGNORECASE)
+IGNORED_BUILD_DIRS = frozenset({"node_modules", "target", ".venv", "__pycache__", ".git"})
+DATA_EXTS = frozenset("csv tsv xls xlsx json jsonl ndjson txt pdf hwp hwpx doc docx db sqlite sqlite3 parquet zip png jpg jpeg webp heic mp3 m4a mp4 wav sql dump bak yaml yml gz xz zst tar 7z md html xml".split())
+FAULTS_LINE_RE = re.compile(r"^faults: ([0-9]+)$")
+FAULT_LINE_RE = re.compile(r"^FAULT [0-9]+ \(question ([0-9]+)\)")
+NONE_FOR_RE = re.compile(r"^none for ([1-6](?:\s*,\s*(?:and\s+)?[1-6]|\s+and\s+[1-6])*)(?=$|[:.\s*(])")
+TOKEN_KEYS = ("input", "output", "cache_read", "cache_creation")
+PLACEHOLDERS = ("{{base}}", "{{head}}", "{{goal}}")
+TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "second-pass.md"
+
+
+def die(msg):
+    print(f"second-pass: {msg}", file=sys.stderr)
+    return 1
+
+
+def fmt_path(path):
+    clean = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return clean.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def qpath(path):
+    return shlex.quote(fmt_path(str(path)))
+
+
+def run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, errors="replace", **kw)
+
+
+def run_bytes(argv):
+    return subprocess.run(argv, capture_output=True)
+
+
+def seg_match(pat, text):
+    pi = 0
+    ti = 0
+    mark = 0
+    star = None
+    while ti < len(text):
+        if pi < len(pat) and pat[pi] == "*":
+            star = pi
+            mark = ti
+            pi += 1
+        elif pi < len(pat) and pat[pi] == text[ti]:
+            pi += 1
+            ti += 1
+        elif star is not None:
+            mark += 1
+            pi = star + 1
+            ti = mark
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+
+
+def fe_match(pattern, path):
+    if not path or path.startswith("/"):
+        return False
+    ps = pattern.split("/")
+    ts = path.split("/")
+    n = len(ps)
+    m = len(ts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[n][m] = True
+    for i in range(n - 1, -1, -1):
+        if ps[i] == "**":
+            for j in range(m, -1, -1):
+                if i == n - 1:
+                    dp[i][j] = j < m
+                else:
+                    dp[i][j] = dp[i + 1][j] or (j < m and dp[i][j + 1])
+        else:
+            for j in range(m - 1, -1, -1):
+                dp[i][j] = seg_match(ps[i], ts[j]) and dp[i + 1][j + 1]
+    return dp[0][0]
+
+
+def load_fe(git):
+    revs = ["HEAD"]
+    if run([*git, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"]).returncode == 0:
+        revs.append("refs/remotes/origin/main")
+    docs = []
+    for rev in revs:
+        lt = run_bytes([*git, "ls-tree", rev, "--", FE_LIST])
+        if lt.returncode != 0:
+            raise ValueError(f"cannot inspect {FE_LIST} at {rev}")
+        if not lt.stdout.strip():
+            continue
+        proc = run_bytes([*git, "show", f"{rev}:{FE_LIST}"])
+        if proc.returncode != 0:
+            raise ValueError(f"cannot read {FE_LIST} at {rev}")
+        try:
+            text = proc.stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 in {FE_LIST} at {rev}") from exc
+        data = json.loads(text)
+        paths_ok = isinstance(data, dict) and isinstance(data.get("paths"), list) and bool(data["paths"])
+        if not paths_ok or not all(isinstance(x, str) and x for x in data["paths"]):
+            raise ValueError(f"invalid {FE_LIST} at {rev}")
+        nt = data.get("not")
+        if nt is not None and (not isinstance(nt, list) or not all(isinstance(x, str) for x in nt)):
+            raise ValueError(f"invalid {FE_LIST} `not` at {rev}")
+        docs.append((data["paths"], nt))
+    if docs:
+        paths = list(dict.fromkeys([*(x for ps, _ in docs for x in ps), FE_LIST]))
+        if all(nt is not None for _, nt in docs):
+            nots = list(set.intersection(*(set(nt) for _, nt in docs)))
+        else:
+            nots = []
+        return paths, nots
+    policy_path = Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json")
+    try:
+        doc = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"no readable front-end list ({FE_LIST} absent, {qpath(policy_path)} unreadable: {fmt_path(str(exc))})") from exc
+    fe = doc.get("front_end") if isinstance(doc, dict) else None
+    paths = fe.get("paths") if isinstance(fe, dict) else None
+    if isinstance(paths, list) and paths and all(isinstance(x, str) and x for x in paths):
+        return list(paths), []
+    raise ValueError(f"no valid front_end.paths in {qpath(policy_path)} and no {FE_LIST}")
+
+
+def is_sensitive_changed(path):
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return False
+    if any(d.lower() == "private" or d.lower().startswith("private-") for d in parts[:-1]):
+        return True
+    suffixes = parts[-1].lstrip(".").split(".")[1:]
+    return any(s.lower() in DATA_EXTS for s in suffixes) and any(SENSITIVE_WORD_RE.search(p) for p in parts)
+
+
+def find_sensitive_ignored(git):
+    proc = run_bytes([*git, "-c", "core.quotePath=false", "ls-files", "-o", "-i", "--exclude-standard", "-z"])
+    if proc.returncode != 0:
+        raise RuntimeError("git ls-files ignored check failed")
+    hits = []
+    for raw in proc.stdout.split(b"\0"):
+        path = raw.decode("utf-8", "surrogateescape")
+        for part in (p for p in path.rstrip("/").split("/") if p):
+            if part in IGNORED_BUILD_DIRS:
+                break
+            if SENSITIVE_WORD_RE.search(part):
+                hits.append(path)
+                break
+    return hits
+
+
+def check_answer(answer):
+    lines = answer.splitlines()
+    fl = [(i, int(m.group(1))) for i, ln in enumerate(lines) if (m := FAULTS_LINE_RE.fullmatch(ln.rstrip()))]
+    if len(fl) != 1:
+        return "answer has multiple 'faults: <number>' lines" if fl else "answer missing 'faults: <number>' line"
+    idx, declared = fl[0]
+    faults, covered = 0, set()
+    for ln in lines[:idx]:
+        body = ln.lstrip("*-# ")
+        if (mf := FAULT_LINE_RE.match(body)):
+            faults += 1
+            covered.add(int(mf.group(1)))
+        elif (mn := NONE_FOR_RE.match(body)):
+            covered.update(int(d) for d in re.findall(r"[1-6]", mn.group(1)))
+    missing = [str(q) for q in range(1, 7) if q not in covered]
+    if missing:
+        return f"answer missing question(s) {', '.join(missing)}"
+    if faults != declared:
+        return f"answer says faults: {declared} but has {faults} FAULT line(s)"
+    return None if any(ln.strip() for ln in lines[idx + 1:]) else "answer missing line after 'faults: <number>'"
+
+
+def render(template, values):
+    out = []
+    i = 0
+    while i < len(template):
+        hit = next(((k, v) for k, v in values.items() if template.startswith(k, i)), None)
+        if hit:
+            out.append(hit[1])
+            i += len(hit[0])
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+def parse_rfc3339(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def elapsed_seconds(rec):
+    start = parse_rfc3339(rec.get("start"))
+    end = parse_rfc3339(rec.get("end"))
+    if start is None or end is None:
+        return None
+    return max(0, int((end - start).total_seconds()))
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def format_usage(rec):
+    secs = elapsed_seconds(rec)
+    secs_txt = f"{secs}s" if secs is not None else "seconds=unknown"
+    parts = [secs_txt]
+    tokens = rec.get("tokens")
+    if isinstance(tokens, dict):
+        tok_parts = [f"{k}={tokens[k]}" for k in TOKEN_KEYS if is_int(tokens.get(k))]
+        if tok_parts:
+            parts.append("tokens " + " ".join(tok_parts))
+        else:
+            parts.append("tokens=unknown")
+    else:
+        parts.append("tokens=unknown")
+    turns = rec.get("turns")
+    if is_int(turns):
+        parts.append(f"turns={turns}")
+    return ", ".join(parts)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description="Run a fresh Gemini second pass on a PR worktree.")
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--goal-file", required=True)
+    parser.add_argument("--worktree", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--effort", choices=("medium", "high"), default="high")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    if args.pr < 1:
+        return die("pull request number must be positive")
+    wt = os.path.abspath(args.worktree)
+    qwt = qpath(wt)
+    out_path = os.path.abspath(args.out)
+    prompt_path = f"{out_path}.prompt.md"
+    for existing in (out_path, *(f"{out_path}{s}" for s in (".prompt.md", ".run.json", ".stream.jsonl", ".err", ".patch"))):
+        try:
+            os.lstat(existing)
+            return die(f"output file exists: {qpath(existing)}; give another --out")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return die(f"cannot stat {qpath(existing)}: {fmt_path(str(exc))}; give another --out")
+    if not os.path.isdir(wt):
+        return die(f"worktree does not exist: {qwt}")
+    git = ["git", "--no-optional-locks", "-C", wt]
+    st = run([*git, "status", "--porcelain", "--ignore-submodules=all"])
+    if st.returncode != 0:
+        return die(f"cannot read worktree: run git -C {qwt} status")
+    if st.stdout:
+        return die(f"worktree is dirty: run git -C {qwt} status and commit or stash changes")
+    hd = run([*git, "rev-parse", "--verify", "HEAD"])
+    head = hd.stdout.strip()
+    if hd.returncode != 0 or not HEX_RE.match(head):
+        return die(f"cannot read HEAD: run git -C {qwt} status")
+    repo = args.repo
+    if not repo:
+        origin = run([*git, "config", "--get", "remote.origin.url"])
+        if origin.returncode != 0:
+            return die("cannot determine --repo owner/name")
+        match = URL_REPO_RE.search(origin.stdout.strip())
+        repo = match.group(1) if match else ""
+    if not REPO_RE.match(repo) or any(s in (".", "..") for s in repo.split("/")):
+        return die("cannot determine --repo owner/name")
+    gh = run(["gh", "pr", "view", str(args.pr), "-R", repo, "--json", "headRefOid"])
+    if gh.returncode != 0:
+        lines = (gh.stderr or gh.stdout).strip().splitlines()
+        reason = lines[0] if lines else f"exit {gh.returncode}"
+        return die(f"gh pr view failed: {reason}")
+    try:
+        pr_head = json.loads(gh.stdout).get("headRefOid", "")
+    except ValueError:
+        return die("gh pr view returned invalid JSON")
+    if not isinstance(pr_head, str) or not HEX_RE.match(pr_head):
+        return die("gh pr view returned no headRefOid")
+    if head != pr_head:
+        hint = f"git -C {qwt} fetch origin pull/{args.pr}/head && git -C {qwt} checkout --detach FETCH_HEAD"
+        return die(f"HEAD {head[:12]} != PR #{args.pr} head {pr_head[:12]}: run {hint}")
+    mb = run([*git, "merge-base", "origin/main", "HEAD"])
+    base = mb.stdout.strip()
+    if mb.returncode != 0 or not HEX_RE.match(base):
+        return die(f"cannot compute merge-base with origin/main: run git -C {qwt} fetch origin main")
+    diff = run_bytes([*git, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", "-z", base, head])
+    if diff.returncode != 0:
+        return die("git diff --name-only failed")
+    changed = [x.decode("utf-8", "surrogateescape") for x in diff.stdout.split(b"\0") if x]
+    private_hits = [p for p in changed if is_sensitive_changed(p)]
+    if private_hits:
+        return die(f"private path in change: {', '.join(qpath(p) for p in private_hits[:5])}")
+    try:
+        ignored_hits = find_sensitive_ignored(git)
+    except RuntimeError as exc:
+        return die(str(exc))
+    if ignored_hits:
+        return die(f"ignored path may hold pupil data: {', '.join(qpath(p) for p in ignored_hits[:5])}")
+    try:
+        fe_paths, fe_not = load_fe(git)
+    except (OSError, ValueError) as exc:
+        return die(str(exc))
+    fe_hits = [f for f in changed if any(fe_match(p, f) for p in fe_paths) and not any(fe_match(p, f) for p in fe_not)]
+    if fe_hits:
+        return die(f"front-end change gets no Gemini second pass: {', '.join(qpath(p) for p in fe_hits[:5])}")
+    try:
+        tmpl = TEMPLATE.read_text(encoding="utf-8")
+        goal = Path(args.goal_file).read_text(encoding="utf-8")
+    except OSError as exc:
+        return die(str(exc))
+    if not goal.strip():
+        return die(f"goal file is empty: {qpath(args.goal_file)}")
+    if not all(k in tmpl for k in PLACEHOLDERS):
+        return die(f"template missing placeholder: {qpath(TEMPLATE)}")
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    rendered = render(tmpl, {"{{base}}": base, "{{head}}": head, "{{goal}}": goal})
+    try:
+        with open(prompt_path, "x", encoding="utf-8") as fh:
+            fh.write(rendered)
+    except FileExistsError:
+        return die(f"output file exists: {qpath(prompt_path)}; give another --out")
+    except OSError as exc:
+        return die(f"cannot write {qpath(prompt_path)}: {fmt_path(str(exc))}")
+    tmp = tempfile.mkdtemp(prefix="second-pass-")
+    try:
+        req = {
+            "role": "reviewer",
+            "runtime": "agy",
+            "model": f"gemini-helium-{args.effort}",
+            "effort": args.effort,
+            "host": "pc",
+            "account": "/root/.agy-accounts/a",
+            "cwd": wt,
+            "prompt": prompt_path,
+            "out": out_path,
+            "timeout_seconds": 1500,
+            "place_wait_seconds": 3600,
+            "limits": {"scratch": os.path.join(os.path.realpath(tmp), "scratch")},
+        }
+        try:
+            proc = run(["ap", "run"], input=json.dumps(req))
+        except OSError as exc:
+            return die(f"not looked at: cannot start ap run: {exc}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        rec = json.loads(proc.stdout) if proc.stdout.strip() else None
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        lines = proc.stderr.strip().splitlines()
+        reason = lines[0] if lines else f"ap run exit {proc.returncode}"
+        return die(f"not looked at: {reason}")
+    if rec.get("state") != "ok" or proc.returncode != 0:
+        cause = rec.get("cause") or rec.get("unmet") or rec.get("host_reason") or ""
+        if isinstance(cause, dict):
+            c_txt = f"{cause.get('code')} ({cause.get('at')})"
+        else:
+            c_txt = str(cause)
+        state_txt = str(rec.get("state", "unknown"))
+        detail = f"{state_txt}: {c_txt}" if c_txt else state_txt
+        return die(f"not looked at: {detail}")
+    try:
+        answer = Path(out_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        return die(f"not looked at: {fmt_path(str(exc))} ({qpath(out_path)})")
+    problem = "empty answer" if not answer.strip() else check_answer(answer)
+    if problem:
+        return die(f"not looked at: {problem} ({qpath(out_path)})")
+    print(f"second-pass: {format_usage(rec)}", file=sys.stderr)
+    sys.stdout.write(answer)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

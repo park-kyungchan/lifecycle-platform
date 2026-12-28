@@ -1165,9 +1165,35 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
-/// Kills `root`'s process group and any further group led by a living descendant found through
-/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
-/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+/// Returns further process groups (never 0, `own`, or `root`) holding a living descendant in
+/// `tree` whose leader is in `tree` or absent from `present` (confirmed dead or zombie). A leader
+/// listed in `present` outside `tree`—including one whose `stat` could not be read for any reason
+/// other than `NotFound` or failed to parse—is spared.
+fn groups_to_kill(
+    tree: &BTreeSet<u32>,
+    present: &BTreeSet<u32>,
+    procs: &[(u32, u32, u32)],
+    own: u32,
+    root: u32,
+) -> BTreeSet<u32> {
+    procs
+        .iter()
+        .filter(|&&(pid, _, g)| {
+            tree.contains(&pid)
+                && (tree.contains(&g) || !present.contains(&g))
+                && g > 0
+                && g != own
+                && g != root
+        })
+        .map(|&(_, _, g)| g)
+        .collect()
+}
+/// Kills `root`'s process group and any further group (never 0 or this process's own) containing
+/// a living descendant found through `/proc/<pid>/stat` whose leader is in `tree` or confirmed
+/// dead/zombie (absent from `/proc`, `NotFound` reading `stat`, or state `Z`). A leader listed in
+/// `/proc` whose `stat` fails to read for any other reason, or fails to parse, counts as present
+/// and its group is spared. Reads again until no new living descendant appears, at most 8 times;
+/// if `/proc` cannot be read, kills only `root`'s group.
 fn kill_tree(ctx: &Ctx, root: u32) {
     let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     if root == 0 || root == own {
@@ -1181,20 +1207,47 @@ fn kill_tree(ctx: &Ctx, root: u32) {
             }
             break;
         };
-        let procs: Vec<(u32, u32, u32)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let s = e.file_name().into_string().ok()?;
-                let pid = s
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| s.parse().ok())??;
-                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
-                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
-                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
-            })
-            .collect();
+        let mut present = BTreeSet::new();
+        let mut procs: Vec<(u32, u32, u32)> = Vec::new();
+        for e in entries.flatten() {
+            let Ok(s) = e.file_name().into_string() else {
+                continue;
+            };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = s.parse::<u32>() else {
+                continue;
+            };
+            match fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat_bytes) => {
+                    let stat = String::from_utf8_lossy(&stat_bytes);
+                    let parsed = stat.rsplit_once(')').and_then(|(_, rest)| {
+                        let mut f = rest.split_whitespace();
+                        let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                        if st == "Z" {
+                            Some(None)
+                        } else {
+                            Some(Some((ppid.parse().ok()?, pgrp.parse().ok()?)))
+                        }
+                    });
+                    match parsed {
+                        Some(None) => {}
+                        Some(Some((ppid, pgrp))) => {
+                            present.insert(pid);
+                            procs.push((pid, ppid, pgrp));
+                        }
+                        None => {
+                            present.insert(pid);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    present.insert(pid);
+                }
+            }
+        }
         let mut found_new = false;
         while procs.iter().fold(false, |a, &(p, pp, _)| {
             a | (tree.contains(&pp) && tree.insert(p))
@@ -1204,18 +1257,42 @@ fn kill_tree(ctx: &Ctx, root: u32) {
         if killed_root && !found_new {
             break;
         }
-        let groups: BTreeSet<u32> = procs
-            .iter()
-            .filter(|&&(pid, _, g)| {
-                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
-            })
-            .map(|&(_, _, g)| g)
-            .collect();
+        let groups = groups_to_kill(&tree, &present, &procs, own, root);
         ctx.kill_group(root);
         killed_root = true;
         for pgid in groups {
             ctx.kill_group(pgid);
         }
+    }
+}
+#[cfg(test)]
+mod kill_tree_tests {
+    use super::*;
+    #[test]
+    fn groups_to_kill_spares_unreadable_and_outside_leaders() {
+        let own = 10;
+        let root = 20;
+        let tree = BTreeSet::from([root, 21, 22, 23, 24, 25]);
+        // 30: present but not in procs (unreadable stat) -> spared
+        // 40: present and in procs outside tree -> spared
+        // 50: absent from present (confirmed dead/zombie) -> killed
+        // 22: in tree -> killed
+        let present = BTreeSet::from([own, root, 21, 22, 23, 24, 25, 30, 40]);
+        let procs = vec![
+            (21, root, 30),
+            (22, root, 22),
+            (23, root, 40),
+            (24, root, 50),
+            (25, root, own),
+            (40, 1, 40),
+        ];
+        assert_eq!(
+            groups_to_kill(&tree, &present, &procs, own, root),
+            BTreeSet::from([22, 50])
+        );
+        // g == 0 and g == root are never returned.
+        let special = vec![(21, root, 0), (22, root, root)];
+        assert!(groups_to_kill(&tree, &present, &special, own, root).is_empty());
     }
 }
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
@@ -1581,6 +1658,8 @@ pub enum Place {
     },
     Cloud {
         probe: Probe,
+        /// The PC's probe readings when the PC answered before fallback to `cloud` (R15).
+        pc_probe: Option<Probe>,
         head: Option<String>,
         reason: &'static str,
     },
@@ -1900,6 +1979,7 @@ fn place_after_pc_detailed(
         (
             Place::Cloud {
                 probe: mut cloud_probe,
+                pc_probe: _,
                 head,
                 reason,
             },
@@ -1909,6 +1989,7 @@ fn place_after_pc_detailed(
             (
                 Place::Cloud {
                     probe: cloud_probe,
+                    pc_probe: probe,
                     head,
                     reason,
                 },
@@ -3110,6 +3191,7 @@ fn place_cloud<S: System>(
     } else {
         Place::Cloud {
             probe: ans.probe,
+            pc_probe: None,
             head: ans.head,
             reason: pc_reason,
         }
@@ -3877,7 +3959,6 @@ pub(crate) fn payload(
 pub struct Filter {
     marker: Vec<u8>,
     pending: Vec<u8>,
-    done: bool,
     pub status: Option<i32>,
     pub min_wsl_available_mb: Option<u64>,
     pub queue_timeout: bool,
@@ -3887,65 +3968,74 @@ impl Filter {
         Filter {
             marker: format!("\0ap-check {nonce} ").into_bytes(),
             pending: vec![],
-            done: false,
             status: None,
             min_wsl_available_mb: None,
             queue_timeout: false,
         }
     }
     /// The bytes to pass on now; a tail that may begin the status line is held back.
+    /// Keeps scanning to EOF so only the last matching trailer decides the result.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.done {
-            return vec![];
-        }
         self.pending.extend_from_slice(chunk);
         let m = self.marker.len();
-        if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
-            let emit = self.pending[..i].to_vec();
-            let tail = &self.pending[i + m..];
-            if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
-                if &tail[..nl] == b"queue_timeout -" {
-                    self.queue_timeout = true;
-                    self.done = true;
-                    self.pending.clear();
-                    return emit;
-                }
-                let fields = std::str::from_utf8(&tail[..nl])
-                    .ok()
-                    .and_then(|s| s.split_once(' '))
-                    .and_then(|(status, low)| {
-                        let status = status
-                            .parse::<i32>()
+        let mut emit = Vec::new();
+        loop {
+            if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
+                emit.extend_from_slice(&self.pending[..i]);
+                let tail = &self.pending[i + m..];
+                if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
+                    if &tail[..nl] == b"queue_timeout -" {
+                        self.queue_timeout = true;
+                        self.status = None;
+                        self.min_wsl_available_mb = None;
+                    } else {
+                        let fields = std::str::from_utf8(&tail[..nl])
                             .ok()
-                            .filter(|s| (0..=255).contains(s))?;
-                        let low = match low {
-                            "-" => None,
-                            mb if !mb.is_empty() && mb.bytes().all(|c| c.is_ascii_digit()) => {
-                                Some(mb.parse::<u64>().ok()?)
-                            }
-                            _ => return None,
-                        };
-                        Some((status, low))
-                    });
-                self.status = fields.map(|f| f.0);
-                self.min_wsl_available_mb = fields.and_then(|f| f.1);
-                self.done = true;
-                self.pending.clear();
-            } else {
+                            .and_then(|s| s.split_once(' '))
+                            .and_then(|(status, low)| {
+                                let status = status
+                                    .parse::<i32>()
+                                    .ok()
+                                    .filter(|s| (0..=255).contains(s))?;
+                                let low = match low {
+                                    "-" => None,
+                                    mb if !mb.is_empty()
+                                        && mb.bytes().all(|c| c.is_ascii_digit()) =>
+                                    {
+                                        Some(mb.parse::<u64>().ok()?)
+                                    }
+                                    _ => return None,
+                                };
+                                Some((status, low))
+                            });
+                        self.queue_timeout = false;
+                        self.status = fields.map(|f| f.0);
+                        self.min_wsl_available_mb = fields.and_then(|f| f.1);
+                    }
+                    self.pending.drain(..i + m + nl + 1);
+                    continue;
+                }
                 self.pending.drain(..i);
+                return emit;
             }
+            let most = (m - 1).min(self.pending.len());
+            let keep = (1..=most)
+                .rev()
+                .find(|k| self.pending.ends_with(&self.marker[..*k]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            emit.extend(self.pending.drain(..cut));
             return emit;
         }
-        let most = (m - 1).min(self.pending.len());
-        let keep = (1..=most)
-            .rev()
-            .find(|k| self.pending.ends_with(&self.marker[..*k]))
-            .unwrap_or(0);
-        let cut = self.pending.len() - keep;
-        self.pending.drain(..cut).collect()
     }
     /// At the end of the stream: what was held back, unless it was the status line.
+    /// An unterminated final trailer fails closed instead of leaving an earlier one standing.
     pub fn finish(&mut self) -> Vec<u8> {
+        if self.pending.starts_with(&self.marker) {
+            self.status = None;
+            self.min_wsl_available_mb = None;
+            self.queue_timeout = false;
+        }
         std::mem::take(&mut self.pending)
     }
 }
@@ -4473,6 +4563,26 @@ fn skipped_ids(rest: &[u8]) -> Named {
     }
 }
 
+const DEFAULT_POLICY_FILE: &str = "/etc/agent-platform/policy.json";
+
+/// Returns `path` as a UTF-8 string when it is present, non-empty, and differs from the default policy path.
+fn non_default_policy_path(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && p != DEFAULT_POLICY_FILE)
+}
+
+/// Serializes the PC's probe readings preserved across a cloud fallback (R15).
+fn probe_json(p: &Probe) -> Value {
+    json!({
+        "cpus": p.cpus,
+        "load": p.load_value(),
+        "wsl_available_mb": p.wsl_mb,
+        "windows_available_mb": p.windows_mb,
+        "windows_unknown": p.windows_unknown,
+        "available_mb": p.available_mb(),
+    })
+}
+
 /// The record line (R15); a write that fails is said on standard error and changes no exit status.
 /// A row the door appends for a call the PC ran has `door`: the stage's run record and the head
 /// the stage sent, its `run` and `head_reported`.
@@ -4491,6 +4601,8 @@ fn record(
     call: &Call,
     exit: i32,
     probe: Option<&Probe>,
+    pc_probe: Option<&Probe>,
+    policy_file: Option<&Path>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
     failed: Option<Vec<String>>,
@@ -4520,6 +4632,14 @@ fn record(
         "lock_wait_seconds": lock_wait,
         "failed_tests": failed,
     });
+    if host == "cloud"
+        && let Some(pc) = pc_probe
+    {
+        line["pc_probe"] = probe_json(pc);
+    }
+    if let Some(pf) = non_default_policy_path(policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4557,6 +4677,8 @@ pub(crate) struct Reported<'a> {
     /// What the door's probe read for the `check` request that gave the call, None where it was
     /// not probed or the probe did not answer.
     pub probe: Option<&'a Probe>,
+    /// The policy file the door actually loaded (`System::policy_file`), None when using default.
+    pub policy_file: Option<&'a Path>,
 }
 /// The row of a call the door left to the stage, appended by the door from the stage's report (R15):
 /// host `local`, or `not_run` when the command did not start, what the door's probe read,
@@ -4592,6 +4714,9 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(pf) = non_default_policy_path(r.policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = r.cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4909,6 +5034,7 @@ pub(crate) fn for_door(
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None, None),
     };
+    let policy_file = policy.clone();
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
@@ -4965,6 +5091,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             probe,
+                            None,
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5019,6 +5147,8 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             None,
+                            policy_file.as_deref(),
+                            None,
                             None,
                             Some(failed),
                             Some(door),
@@ -5031,6 +5161,7 @@ pub(crate) fn for_door(
         }
         Place::Cloud {
             probe,
+            pc_probe,
             head,
             reason: pc_reason,
         } => {
@@ -5054,6 +5185,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5085,6 +5218,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             None,
                             None,
                             Some(failed),
@@ -5525,98 +5660,133 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
-    let (probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) = match &configured {
-        _ if call.here => (None, None, None, local("here_asked")),
-        None => (None, None, None, local("no_pc_in_policy")),
-        Some(configured) => {
-            let pin = worktree_engine(&ctx, &tree.dir);
-            let store_req = json!({});
-            let scratch = ctx.temp_dir();
-            let placement = Placement {
-                key: &key,
-                pin: pin.as_deref(),
-                repository: &tree.repository,
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            };
-            let (placed, cloud_reason, ran) =
-                place_and_run(&ctx, configured, &placement, &call, &tree);
-            match placed {
-                Place::Here(reason, probe) => (probe, None, cloud_reason, fallback(reason)),
-                Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
-                    Ok((exit, low, _, failed)) => {
-                        let reason = (exit == 124).then_some("pc_cmd_timeout");
-                        (Some(probe), low, None, ("pc", reason, exit, None, failed))
+    let (probe, pc_probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) =
+        match &configured {
+            _ if call.here => (None, None, None, None, local("here_asked")),
+            None => (None, None, None, None, local("no_pc_in_policy")),
+            Some(configured) => {
+                let pin = worktree_engine(&ctx, &tree.dir);
+                let store_req = json!({});
+                let scratch = ctx.temp_dir();
+                let placement = Placement {
+                    key: &key,
+                    pin: pin.as_deref(),
+                    repository: &tree.repository,
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                };
+                let (placed, cloud_reason, ran) =
+                    place_and_run(&ctx, configured, &placement, &call, &tree);
+                match placed {
+                    Place::Here(reason, probe) => {
+                        (probe, None, None, cloud_reason, fallback(reason))
                     }
-                    Err(PcErr::Lost) => (Some(probe), None, cloud_reason, fallback("pc_lost")),
-                    Err(PcErr::QueueTimeout) => (
-                        Some(probe),
-                        None,
-                        cloud_reason,
-                        fallback("pc_queue_timeout"),
-                    ),
-                    Err(PcErr::Dropped { exit, failed }) => {
-                        ctx.say(&format!(
-                            "check: pc: pc_ssh_dropped ({} failed tests seen)",
-                            failed.len()
-                        ));
-                        (
+                    Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
+                        Ok((exit, low, _, failed)) => {
+                            let reason = (exit == 124).then_some("pc_cmd_timeout");
+                            (
+                                Some(probe),
+                                None,
+                                low,
+                                None,
+                                ("pc", reason, exit, None, failed),
+                            )
+                        }
+                        Err(PcErr::Lost) => {
+                            (Some(probe), None, None, cloud_reason, fallback("pc_lost"))
+                        }
+                        Err(PcErr::QueueTimeout) => (
                             Some(probe),
                             None,
                             None,
-                            ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
-                        )
-                    }
-                },
-                Place::Cloud {
-                    probe,
-                    head,
-                    reason: pc_reason,
-                } => {
-                    if let Some(cloud) = &configured.cloud {
-                        let cloud_pc = cloud.as_pc();
-                        say(&on_host_line("cloud", &probe));
-                        match on_pc(
-                            &ctx,
-                            &cloud_pc,
-                            &call,
-                            &tree,
-                            &key,
-                            head.as_deref(),
-                            deadline,
-                        ) {
-                            Ok((exit, low, _, failed)) => (
+                            cloud_reason,
+                            fallback("pc_queue_timeout"),
+                        ),
+                        Err(PcErr::Dropped { exit, failed }) => {
+                            ctx.say(&format!(
+                                "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                                failed.len()
+                            ));
+                            (
                                 Some(probe),
-                                low,
                                 None,
-                                ("cloud", Some(pc_reason), exit, None, failed),
-                            ),
-                            Err(PcErr::Lost) => (Some(probe), None, None, fallback("cloud_lost")),
-                            Err(PcErr::QueueTimeout) => {
-                                (Some(probe), None, None, fallback("cloud_queue_timeout"))
-                            }
-                            Err(PcErr::Dropped { exit, failed }) => {
-                                ctx.say(&format!(
-                                    "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
-                                    failed.len()
-                                ));
-                                (
-                                    Some(probe),
-                                    None,
-                                    None,
-                                    ("cloud", Some("cloud_ssh_dropped"), exit, None, Some(failed)),
-                                )
-                            }
+                                None,
+                                None,
+                                ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
+                            )
                         }
-                    } else {
-                        (Some(probe), None, None, fallback("cloud_unreachable"))
+                    },
+                    Place::Cloud {
+                        probe,
+                        pc_probe,
+                        head,
+                        reason: pc_reason,
+                    } => {
+                        if let Some(cloud) = &configured.cloud {
+                            let cloud_pc = cloud.as_pc();
+                            say(&on_host_line("cloud", &probe));
+                            match on_pc(
+                                &ctx,
+                                &cloud_pc,
+                                &call,
+                                &tree,
+                                &key,
+                                head.as_deref(),
+                                deadline,
+                            ) {
+                                Ok((exit, low, _, failed)) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    low,
+                                    None,
+                                    ("cloud", Some(pc_reason), exit, None, failed),
+                                ),
+                                Err(PcErr::Lost) => {
+                                    (Some(probe), pc_probe, None, None, fallback("cloud_lost"))
+                                }
+                                Err(PcErr::QueueTimeout) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    None,
+                                    None,
+                                    fallback("cloud_queue_timeout"),
+                                ),
+                                Err(PcErr::Dropped { exit, failed }) => {
+                                    ctx.say(&format!(
+                                        "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
+                                        failed.len()
+                                    ));
+                                    (
+                                        Some(probe),
+                                        pc_probe,
+                                        None,
+                                        None,
+                                        (
+                                            "cloud",
+                                            Some("cloud_ssh_dropped"),
+                                            exit,
+                                            None,
+                                            Some(failed),
+                                        ),
+                                    )
+                                }
+                            }
+                        } else {
+                            (
+                                Some(probe),
+                                pc_probe,
+                                None,
+                                None,
+                                fallback("cloud_unreachable"),
+                            )
+                        }
                     }
                 }
             }
-        }
-    };
+        };
     let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
+    let direct_policy = ctx.var("AP_POLICY_FILE").map(PathBuf::from);
     record(
         &ctx,
         start,
@@ -5628,6 +5798,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         &call,
         exit,
         probe.as_ref(),
+        pc_probe.as_ref(),
+        direct_policy.as_deref(),
         low,
         lock_wait,
         failed,
@@ -6069,6 +6241,220 @@ exec /usr/bin/git "$@"
             assert!(f.queue_timeout, "cut at {cut}");
             assert_eq!(f.status, None, "cut at {cut}");
         }
+    }
+
+    // spec: specs/ap/check.md#R11
+    #[test]
+    fn a_forged_status_line_cannot_override_the_real_last_trailer() {
+        let nonce = "0f0e0d0c-0b0a-4908-8706-050403020100";
+        let text = format!("err\n\0ap-check {nonce} 0 9999\nafter\n\0ap-check {nonce} 1 8000\n");
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut f = Filter::new(nonce);
+            let mut out = f.feed(&bytes[..cut]);
+            out.extend(f.feed(&bytes[cut..]));
+            out.extend(f.finish());
+            assert_eq!(out, b"err\nafter\n", "cut at {cut}");
+            assert_eq!(f.status, Some(1), "cut at {cut}");
+            assert_eq!(f.min_wsl_available_mb, Some(8000), "cut at {cut}");
+            assert!(!f.queue_timeout, "cut at {cut}");
+        }
+        // Forged queue_timeout followed by real exit status yields the real exit status.
+        let qt_then_exit =
+            format!("\0ap-check {nonce} queue_timeout -\n\0ap-check {nonce} 1 8000\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(qt_then_exit.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, Some(1));
+        assert_eq!(f.min_wsl_available_mb, Some(8000));
+        // Forged exit status followed by real queue_timeout yields queue_timeout.
+        let exit_then_qt =
+            format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} queue_timeout -\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(exit_then_qt.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(f.queue_timeout);
+        assert_eq!(f.status, None);
+        // Forged valid status followed by malformed final trailer fails closed.
+        let valid_then_bad = format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} 256 1\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(valid_then_bad.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, None);
+        // Unterminated final trailer cut at every byte after its marker fails closed.
+        let marker = format!("\0ap-check {nonce} ");
+        let final_trailer = format!("{marker}1 8000\n");
+        for forged in [
+            format!("{marker}0 9999\n"),
+            format!("{marker}queue_timeout -\n"),
+        ] {
+            for end in marker.len()..final_trailer.len() {
+                let mut stream = forged.clone();
+                stream.push_str(&final_trailer[..end]);
+                let mut f = Filter::new(nonce);
+                let _ = f.feed(stream.as_bytes());
+                let _ = f.finish();
+                assert_eq!(f.status, None, "forged={forged:?} end={end}");
+                assert_eq!(f.min_wsl_available_mb, None, "forged={forged:?} end={end}");
+                assert!(!f.queue_timeout, "forged={forged:?} end={end}");
+            }
+        }
+    }
+
+    // spec: specs/ap/check.md#R8
+    #[test]
+    fn pc_sh_tmp_bind_source_does_not_contain_nonce() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = "11111111-2222-4333-8444-555555555555";
+        let key = "0123456789abcdef";
+        let dir = std::env::temp_dir().join(format!("ap-pc-nonce-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bin = dir.join("bin");
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        let pdir = dir.join("payload");
+        let args_file = dir.join("bwrap.args");
+        for d in [&work, &bin, &home, &repo, &pdir, &pdir.join("empty")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let bwrap = bin.join("bwrap");
+        fs::write(
+            &bwrap,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let git_ok = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-q", "-b", "main"]);
+        git_ok(&["config", "user.email", "test@example.invalid"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        fs::write(pdir.join("head"), head).unwrap();
+        git_ok(&[
+            "bundle",
+            "create",
+            pdir.join("head.bundle").to_str().unwrap(),
+            "HEAD",
+        ]);
+        for name in ["exclude", "global-excludes", "index-info"] {
+            fs::write(pdir.join(name), "").unwrap();
+        }
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args(["-cf", "tree.tar", "-C", "empty", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args([
+                    "-cf",
+                    "payload.tar",
+                    "head",
+                    "head.bundle",
+                    "exclude",
+                    "global-excludes",
+                    "index-info",
+                    "tree.tar",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let payload = fs::File::open(pdir.join("payload.tar")).unwrap();
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                PC_SCRIPT,
+                "ap-check",
+                work.to_str().unwrap(),
+                key,
+                nonce,
+                "60",
+                "true",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(payload)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pc.sh failed: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args_text = fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = args_text.lines().collect();
+        let tmp_bind = args
+            .windows(3)
+            .find(|w| w[0] == "--bind" && w[2] == "/tmp")
+            .map(|w| w[1])
+            .expect("pc.sh must bind a source directory to /tmp");
+        assert!(
+            !tmp_bind.contains(nonce),
+            "bound /tmp source must not contain nonce: {tmp_bind}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains(nonce)),
+            "no bwrap argument may contain nonce: {args:?}"
+        );
+        let repo_dir = work.join("repos").join(key);
+        let tree_dir = work.join("trees").join(key);
+        assert!(
+            !repo_dir.join("FETCH_HEAD").exists(),
+            "repo FETCH_HEAD must not exist after pc.sh run"
+        );
+        let mut stack = vec![repo_dir, tree_dir];
+        let nonce_bytes = nonce.as_bytes();
+        while let Some(cur) = stack.pop() {
+            for entry in fs::read_dir(&cur).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(bytes) = fs::read(&p) {
+                    assert!(
+                        !bytes.windows(nonce_bytes.len()).any(|w| w == nonce_bytes),
+                        "sandbox-visible file contains nonce: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            !std::path::Path::new(tmp_bind).exists(),
+            "random tmp dir must be cleaned up after exit: {tmp_bind}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // spec: specs/ap/check.md#R2
@@ -7394,6 +7780,7 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
@@ -7632,6 +8019,7 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
@@ -10528,5 +10916,378 @@ exec /usr/bin/git "$@"
             "must not ping or ssh PC: {:?}",
             sys.launches
         );
+    }
+
+    fn temp_log_ctx(log_path: &Path, policy_file: Option<&str>) -> Ctx {
+        struct Sink;
+        impl Io for Sink {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, _bytes: &[u8]) {}
+        }
+        let mut vars = vec![(
+            "AP_CHECKS_LOG".to_owned(),
+            log_path.to_string_lossy().into_owned(),
+        )];
+        if let Some(pf) = policy_file {
+            vars.push(("AP_POLICY_FILE".to_owned(), pf.to_owned()));
+        }
+        Ctx::of(Arc::new(vars), Arc::new(Sink))
+    }
+
+    fn sample_tree_call() -> (Tree, Call) {
+        (
+            Tree {
+                dir: "/tmp/repo".into(),
+                repository: "example/repo".into(),
+                head: "a".repeat(40),
+                dirty: false,
+                worktree_tree: None,
+            },
+            Call {
+                dir: "/tmp/repo".into(),
+                timeout: 60,
+                command: vec!["true".into()],
+                here: false,
+                no_wait: false,
+                cloud_only: false,
+                reason: None,
+            },
+        )
+    }
+
+    fn sample_reported(end: SystemTime, policy_file: Option<&'static Path>) -> Reported<'static> {
+        Reported {
+            end,
+            seconds: 0.25,
+            reason: "here_asked",
+            cloud_reason: None,
+            dir: "/tmp/repo",
+            head: Some("a".repeat(40)),
+            repository: Some("example/repo".into()),
+            command: &[],
+            exit: Some(0),
+            lock_wait: None,
+            run: "/tmp/run.json",
+            head_reported: None,
+            probe: None,
+            policy_file,
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_default_policy_omits_policy_file() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-default-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        for pf in [None, Some(""), Some("/etc/agent-platform/policy.json")] {
+            let ctx = temp_log_ctx(&log, None);
+            let policy_path = pf.map(Path::new);
+            record(
+                &ctx,
+                now,
+                0.1,
+                "local",
+                Some("here_asked"),
+                None,
+                &tree,
+                &call,
+                0,
+                None,
+                None,
+                policy_path,
+                None,
+                None,
+                None,
+                None,
+            );
+            record_reported(&ctx, &sample_reported(now, policy_path));
+        }
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert!(row.get("policy_file").is_none(), "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_non_default_policy_file_recorded() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nondefault-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        // Leave AP_POLICY_FILE unset in ctx to prove record/record_reported read the passed policy path.
+        let ctx = temp_log_ctx(&log, None);
+        let policy_path = Some(Path::new("/tmp/custom-policy.json"));
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.1,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            None,
+            None,
+            policy_path,
+            None,
+            None,
+            None,
+            None,
+        );
+        record_reported(&ctx, &sample_reported(now, policy_path));
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["policy_file"], "/tmp/custom-policy.json", "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_fallback_preserves_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let pc_p = Probe {
+            cpus: 22,
+            load: "0.50".into(),
+            wsl_mb: 12000,
+            windows_mb: Some(1200),
+            windows_unknown: None,
+        };
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (placed, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_memory_low", Some(pc_p.clone())),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe,
+            reason,
+            ..
+        } = placed
+        else {
+            panic!("expected Place::Cloud, got {placed:?}");
+        };
+        assert_eq!(reason, "pc_memory_low");
+        assert_eq!(cloud_p.cpus, 12);
+        assert_eq!(pc_probe.as_ref(), Some(&pc_p));
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-pcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.5,
+            "cloud",
+            Some(reason),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        // Non-cloud rows must never emit pc_probe even if Some is passed.
+        record(
+            &ctx,
+            now,
+            0.5,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            None,
+            None,
+            Some(vec![]),
+            None,
+        );
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pc_cpus"], 12);
+        assert_eq!(rows[0]["pc_available_mb"], 24576);
+        assert_eq!(rows[0]["pc_windows_available_mb"], Value::Null);
+        assert_eq!(
+            rows[0]["pc_probe"],
+            json!({
+                "cpus": 22,
+                "load": 0.5,
+                "wsl_available_mb": 12000,
+                "windows_available_mb": 1200,
+                "windows_unknown": Value::Null,
+                "available_mb": 12000,
+            })
+        );
+        assert!(rows[1].get("pc_probe").is_none(), "{}", rows[1]);
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_only_and_pc_unreachable_omit_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let cloud = hosts.cloud.as_ref().unwrap();
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p_only = place_cloud_only_noted(
+            &mut sys,
+            cloud,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe: pc_only,
+            ..
+        } = p_only
+        else {
+            panic!("expected Place::Cloud for cloud_only, got {p_only:?}");
+        };
+        assert_eq!(pc_only, None);
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (p_unreach, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_unreachable", None),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            pc_probe: pc_unreach,
+            ..
+        } = p_unreach
+        else {
+            panic!("expected Place::Cloud for pc_unreachable, got {p_unreach:?}");
+        };
+        assert_eq!(pc_unreach, None);
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nopcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        record(
+            &ctx,
+            SystemTime::now(),
+            0.5,
+            "cloud",
+            Some("pc_unreachable"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_unreach.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        let row: Value = serde_json::from_str(fs::read_to_string(&log).unwrap().trim()).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(row.get("pc_probe").is_none(), "{row}");
     }
 }

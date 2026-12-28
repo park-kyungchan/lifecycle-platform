@@ -794,9 +794,10 @@ class State:
         return out
 
     def append(self, record):
-        fd = os.open(self.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(self.log, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, (dumps(record) + "\n").encode())
+            data = (b"\n" if (sz := os.fstat(fd).st_size) and os.pread(fd, 1, sz - 1) != b"\n" else b"") + (dumps(record) + "\n").encode()
+            if os.write(fd, data) != len(data): raise OSError(errno.EIO, "short write")
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -3744,8 +3745,10 @@ def agy_unit_verdict(key, sid, db_rel, brain_dir, rows, held, active_ids, open_i
                 bst = None
             if bst is not None and (stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode)):
                 return "not_regular"
-            if held and bst is not None and isinstance(ex := _walk_unit_extra(bd, {r["path"] for r in rows}), list) and any(_path_matches_held(d, held, uc) for d in ex):
-                return "held"
+            if held and bst is not None:
+                ex = _walk_unit_extra(bd, {r["path"] for r in rows})
+                if not isinstance(ex, list): return ex
+                if any(_path_matches_held(d, held, uc) for d in ex): return "held"
             if bst is not None and dir_has_repo(bd):
                 return "repo"
         for r in rows:
@@ -4203,10 +4206,11 @@ def do_prune_policy(rid, opts):
     check_remote_object(rec, remote, fail_fn=refuse, require_id=True)
     prior_del = rec["deleted"] if type(rec.get("deleted")) is int and rec["deleted"] >= 0 else 0
     prior_bytes = rec["bytes_freed"] if type(rec.get("bytes_freed")) is int and rec["bytes_freed"] >= 0 else 0
-    counts = {"deleted": prior_del, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
-              "kept_protected": 0, "already_absent": 0, "bytes_freed": prior_bytes}
     kept_held, dry_units, dry_files, dry_bytes, reasons = 0, 0, 0, 0, {}
     units, bad_rows = agy_sessions_of(rows)
+    absent_rows = [r for _, _, _, _, rs in units for r in rs if file_absent(r)] if not dry_run and rec.get("prune_begun") else ()
+    counts = {"deleted": max(prior_del, len(absent_rows)), "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
+              "kept_protected": 0, "already_absent": 0, "bytes_freed": max(prior_bytes, sum(r["size"] for r in absent_rows))}
     stop_path, real_cache = os.path.join(state.dir, "STOP"), {"parents": {}}
     _add_r = lambda k, n: reasons.__setitem__(k, reasons.get(k, 0) + n) if n > 0 else None
     def _save_partial():
@@ -4227,15 +4231,16 @@ def do_prune_policy(rid, opts):
         try: act = _active_agy_session_ids()
         except Stop: act = None
         return "proc_unreadable" if (act is None or open_inos is None) else ("active" if sid.lower() in act else ("held" if _agy_conv_check(key, db_rel) != "ok" else None))
+    orig_rec, marked = rec, False
     try:
         for key, sid, db_rel, brain_dir, rs in units:
             if os.path.lexists(stop_path):
-                raise refuse("stopped") if dry_run else fail("stopped", _save_partial())
+                raise refuse("stopped") if dry_run else fail("stopped")
             now_m = time.monotonic()
             if now_m - last_policy_check > POLICY_RECHECK_INTERVAL_S:
                 cur_t = start_now + datetime.timedelta(seconds=max(0.0, now_m - start_mono)) if raw_now_env else now_utc()
                 try: check_policy(policy_key, cls, now=cur_t)
-                except Stop as s: raise refuse(s.code) if dry_run else fail(s.code, _save_partial())
+                except Stop as s: raise refuse(s.code) if dry_run else fail(s.code)
                 last_policy_check = now_m
             try: active_ids = _active_agy_session_ids()
             except Stop: active_ids = None
@@ -4256,6 +4261,7 @@ def do_prune_policy(rid, opts):
             verdict = agy_unit_verdict(key, sid, db_rel, brain_dir, todo, held, active_ids, open_inos, real_cache)
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
+            if not rec.get("prune_begun"): m = dict(rec, prune_begun=policy_key); state.append(m); rec, marked = m, True
             open_inos = open_inodes()
             if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
@@ -4275,6 +4281,9 @@ def do_prune_policy(rid, opts):
             if not stopped: _remove_dirs_list(extra, held, real_cache)
     except Stop as s:
         if s.line is not None or dry_run: raise
+        if marked and counts["deleted"] == prior_del and not any(file_absent(r) for r in todo):
+            with _defer_cleanup_signals(): state.append(orig_rec)
+            raise fail(s.code, orig_rec)
         raise fail(s.code, _save_partial())
     except BaseException: _save_partial(); raise
     for r in bad_rows:

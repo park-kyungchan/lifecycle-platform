@@ -27,10 +27,13 @@ The file names three repositories. Two are the repositories of the host, by the 
 is the repository of the corpus of design sources, whose clone is under /root/workspace/external.
 
 The top-level `visibility` map declares the expected visibility of seven repositories:
-`park-kyungchan/lifecycle-platform`, `park-kyungchan/lifecycle-corpus` and
-`park-kyungchan/bible-commentary-station` are `public`; `park-kyungchan/academy-platform`,
-`park-kyungchan/phone-harness-workspace`, `park-kyungchan/studio` and
-`park-kyungchan/kcpalantir-dashboard` are `private`. Every repository under `repositories` must stand in
+`park-kyungchan/lifecycle-platform`, `park-kyungchan/lifecycle-corpus`,
+`park-kyungchan/bible-commentary-station`, `park-kyungchan/studio` and
+`park-kyungchan/kcpalantir-dashboard` are `public`; `park-kyungchan/academy-platform` and
+`park-kyungchan/phone-harness-workspace` are `private`. `park-kyungchan/studio` and
+`park-kyungchan/kcpalantir-dashboard` became `public` on 2026-12-27 (`act-rq-66ec7260790cd820f4d3199ca35f105e`),
+and secret scanning and push protection were switched on for both (read back live via `GET repos/<r>`
+`security_and_analysis`). Every repository under `repositories` must stand in
 `visibility`. The four repositories that stand in `visibility` alone are read with one `GET repos/<r>`
 for their `visibility` comparison and never written. Each entry under `repositories` wants the
 same: the four merge settings; the Actions policy

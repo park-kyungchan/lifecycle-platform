@@ -2219,7 +2219,7 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 22] = [
+const REPORTED_KEYS: [&str; 23] = [
     "command",
     "dir",
     "end",
@@ -2236,6 +2236,7 @@ const REPORTED_KEYS: [&str; 22] = [
     "pc_windows_available_mb",
     "pc_windows_unknown",
     "pc_wsl_available_mb",
+    "policy_file",
     "reason",
     "reported_by",
     "repository",

@@ -36,7 +36,7 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 counts_missing on snapshot/count fail); keeps the newest 3 and deletes an older one only
                                 when the archive log proves it on Drive (pg-dumps-old in restorable, pruned or closed
                                 with a matching manifest); fails dumps_not_on_drive when more than 6 remain
-  dump-hot                      pg_dump -Fc -N public of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
+  dump-hot                      pg_dump -Fc -N public -Z zstd:9 of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump, each
                                 followed by <database>.counts.json (public excluded; omitted and listed in
                                 counts_missing if export or counting fails); tiered retention: newest 8 dumps, plus
                                 newest 1 per UTC hour (24 hours), plus newest 1 per UTC day (3 days)
@@ -1340,7 +1340,7 @@ def dump_hot(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
-    return _tiered_dump("dump-hot", dumps, shared_dump_names, "ap-pg-hot", HOT_DUMP_NAME, ("-N", "public"))
+    return _tiered_dump("dump-hot", dumps, shared_dump_names, "ap-pg-hot", HOT_DUMP_NAME, ("-N", "public", "-Z", "zstd:9"))
 
 
 def private_dumps_dir():
