@@ -1119,8 +1119,7 @@ fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<()
                     "summary": summary, "evidence": evidence, "severity": "urgent"}),
             ),
             Some("open" | "planned") => {
-                let mut p =
-                    json!({"finding": finding, "evidence": evidence, "severity": "urgent"});
+                let mut p = json!({"finding": finding, "evidence": evidence, "severity": "urgent"});
                 let summary = cut(summary, SUMMARY);
                 if !summary.is_empty() {
                     p["summary"] = json!(summary);
