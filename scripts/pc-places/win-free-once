@@ -6,7 +6,11 @@
 set -euo pipefail
 
 STATE="${PC_PLACES_STATE_DIR:-${PC_PLACES_DIR:-/var/lib/agent-platform/pc-places-state}}"
-OUT="$STATE/windows-free.txt"
+# Strip trailing slashes so POSIX lstat checks see the symlink itself.
+while [ "$STATE" != "/" ] && [ "${STATE%/}" != "$STATE" ]; do
+  STATE="${STATE%/}"
+done
+OUT="${STATE%/}/windows-free.txt"
 
 if [ -L "$STATE" ]; then
   echo "pc-places: refusing symlink state dir" >&2
@@ -173,7 +177,7 @@ import re
 import stat
 import sys
 
-state, out = sys.argv[1], sys.argv[2]
+state = sys.argv[1].rstrip("/") or "/"
 raw = sys.stdin.read()
 line_re = re.compile(r"^\"[^\"]+\",\"([0-9]+(?:\.[0-9]+)?)\"$")
 values = []
@@ -188,22 +192,44 @@ if len(values) != 1:
 if os.path.islink(state):
     print("pc-places: refusing symlink state dir", file=sys.stderr)
     sys.exit(1)
-os.makedirs(state, exist_ok=True)
-if os.path.islink(out):
-    print("pc-places: refusing symlink output file", file=sys.stderr)
+try:
+    os.makedirs(state, exist_ok=True)
+except FileExistsError:
+    pass
+except OSError as exc:
+    print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
     sys.exit(1)
 
-flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 try:
-    fd = os.open(out, flags, 0o644)
+    dir_fd = os.open(state, dir_flags)
 except OSError as exc:
     if exc.errno == errno.ELOOP:
-        print("pc-places: refusing symlink output file", file=sys.stderr)
+        print("pc-places: refusing symlink state dir", file=sys.stderr)
+    elif exc.errno == errno.ENOTDIR:
+        print("pc-places: refusing non-directory state dir", file=sys.stderr)
     else:
         print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
     sys.exit(1)
 
+fd = -1
 try:
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | os.O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open("windows-free.txt", file_flags, 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print("pc-places: refusing symlink output file", file=sys.stderr)
+        else:
+            print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
+        sys.exit(1)
+
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         print("pc-places: refusing non-regular output file", file=sys.stderr)
         sys.exit(1)
@@ -211,5 +237,7 @@ try:
     payload = f"{at} {values[0]}\n".encode("ascii")
     os.write(fd, payload)
 finally:
-    os.close(fd)
-' "$STATE" "$OUT" <<<"$RAW"
+    if fd >= 0:
+        os.close(fd)
+    os.close(dir_fd)
+' "$STATE" <<<"$RAW"

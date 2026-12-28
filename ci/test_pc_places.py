@@ -1024,6 +1024,20 @@ class PcPlacesTests(unittest.TestCase):
         self.assertNotEqual(r_sdir.returncode, 0)
         self.assertIn("refusing symlink", r_sdir.stderr)
 
+        # Symlink state directory with trailing slash is rejected without touching target dir.
+        sym_target = self.tmp / "wf-sym-target"
+        sym_target.mkdir()
+        sym_dir_slash = self.tmp / "wf-sym-dir-slash"
+        sym_dir_slash.symlink_to(sym_target)
+        ssh_args_log.unlink(missing_ok=True)
+        env_sym_slash = env.copy()
+        env_sym_slash["PC_PLACES_STATE_DIR"] = f"{sym_dir_slash}/"
+        r_sdir_slash = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_sym_slash)
+        self.assertNotEqual(r_sdir_slash.returncode, 0)
+        self.assertIn("refusing symlink", r_sdir_slash.stderr)
+        self.assertEqual(list(sym_target.iterdir()), [])
+        self.assertFalse(ssh_args_log.exists())
+
         # Policy target file fallback works without PC_WIN_SSH_TARGET.
         pol_state = self.tmp / "wf-pol"
         win_target = self.tmp / "win-target.json"
