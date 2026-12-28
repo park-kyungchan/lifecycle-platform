@@ -43,11 +43,11 @@ DEFAULT_BUCKET = "ap-vertex-batch-7a7ef156"
 
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_LEDGER_PATH = "/var/lib/agent-platform/api/vertex-ledger.jsonl"
-DEFAULT_WATCH_LOG_PATH = "/root/workspace/work/ws-opus56-brain/cloud-cost/watch.log"
+DEFAULT_WATCH_LOG_PATH = "/var/lib/agent-platform/cloud-cost/watch.log"
 DEFAULT_RESERVE_FLOOR_KRW = 30000
 MAX_WATCH_AGE_SECONDS = 2 * 3600
 WATCH_RESTART_HINT = (
-    "restart cloud-cost watch timer (systemctl --user restart cloud-cost-gate.timer or run cloud-cost/watch.py)"
+    "restart ap-cloud-cost timer (systemctl restart ap-cloud-cost.timer or run scripts/cloud-cost/watch.py)"
 )
 LIFECYCLE_REPO_KEY = "park-kyungchan/lifecycle-platform"
 

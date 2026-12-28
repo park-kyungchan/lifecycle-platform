@@ -3784,6 +3784,15 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
         self.assertEqual(len(rels), 1)
         self.assertEqual(rels[0]["reason"], "vertex_http_429")
 
+    # spec: specs/ap/batch-runners.md#R16
+    def test_default_watch_log_path_matches_ap_cloud_cost(self) -> None:
+        mod = load_vertex()
+        self.assertEqual(mod.DEFAULT_WATCH_LOG_PATH, "/var/lib/agent-platform/cloud-cost/watch.log")
+        self.assertIn("ap-cloud-cost.timer", mod.WATCH_RESTART_HINT)
+        self.assertIn("scripts/cloud-cost/watch.py", mod.WATCH_RESTART_HINT)
+        self.assertNotIn("ws-opus56-brain", mod.DEFAULT_WATCH_LOG_PATH)
+        self.assertNotIn("cloud-cost-gate.timer", mod.WATCH_RESTART_HINT)
+
 
 if __name__ == "__main__":
     unittest.main()
