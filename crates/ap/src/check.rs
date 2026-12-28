@@ -3959,7 +3959,6 @@ pub(crate) fn payload(
 pub struct Filter {
     marker: Vec<u8>,
     pending: Vec<u8>,
-    done: bool,
     pub status: Option<i32>,
     pub min_wsl_available_mb: Option<u64>,
     pub queue_timeout: bool,
@@ -3969,62 +3968,63 @@ impl Filter {
         Filter {
             marker: format!("\0ap-check {nonce} ").into_bytes(),
             pending: vec![],
-            done: false,
             status: None,
             min_wsl_available_mb: None,
             queue_timeout: false,
         }
     }
     /// The bytes to pass on now; a tail that may begin the status line is held back.
+    /// Keeps scanning to EOF so only the last matching trailer decides the result.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.done {
-            return vec![];
-        }
         self.pending.extend_from_slice(chunk);
         let m = self.marker.len();
-        if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
-            let emit = self.pending[..i].to_vec();
-            let tail = &self.pending[i + m..];
-            if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
-                if &tail[..nl] == b"queue_timeout -" {
-                    self.queue_timeout = true;
-                    self.done = true;
-                    self.pending.clear();
-                    return emit;
-                }
-                let fields = std::str::from_utf8(&tail[..nl])
-                    .ok()
-                    .and_then(|s| s.split_once(' '))
-                    .and_then(|(status, low)| {
-                        let status = status
-                            .parse::<i32>()
+        let mut emit = Vec::new();
+        loop {
+            if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
+                emit.extend_from_slice(&self.pending[..i]);
+                let tail = &self.pending[i + m..];
+                if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
+                    if &tail[..nl] == b"queue_timeout -" {
+                        self.queue_timeout = true;
+                        self.status = None;
+                        self.min_wsl_available_mb = None;
+                    } else {
+                        let fields = std::str::from_utf8(&tail[..nl])
                             .ok()
-                            .filter(|s| (0..=255).contains(s))?;
-                        let low = match low {
-                            "-" => None,
-                            mb if !mb.is_empty() && mb.bytes().all(|c| c.is_ascii_digit()) => {
-                                Some(mb.parse::<u64>().ok()?)
-                            }
-                            _ => return None,
-                        };
-                        Some((status, low))
-                    });
-                self.status = fields.map(|f| f.0);
-                self.min_wsl_available_mb = fields.and_then(|f| f.1);
-                self.done = true;
-                self.pending.clear();
-            } else {
+                            .and_then(|s| s.split_once(' '))
+                            .and_then(|(status, low)| {
+                                let status = status
+                                    .parse::<i32>()
+                                    .ok()
+                                    .filter(|s| (0..=255).contains(s))?;
+                                let low = match low {
+                                    "-" => None,
+                                    mb if !mb.is_empty() && mb.bytes().all(|c| c.is_ascii_digit()) => {
+                                        Some(mb.parse::<u64>().ok()?)
+                                    }
+                                    _ => return None,
+                                };
+                                Some((status, low))
+                            });
+                        self.queue_timeout = false;
+                        self.status = fields.map(|f| f.0);
+                        self.min_wsl_available_mb = fields.and_then(|f| f.1);
+                    }
+                    self.pending.drain(..i + m + nl + 1);
+                    continue;
+                }
                 self.pending.drain(..i);
+                return emit;
             }
+            let most = (m - 1).min(self.pending.len());
+            let keep = (1..=most)
+                .rev()
+                .find(|k| self.pending.ends_with(&self.marker[..*k]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            emit.extend(self.pending.drain(..cut));
             return emit;
         }
-        let most = (m - 1).min(self.pending.len());
-        let keep = (1..=most)
-            .rev()
-            .find(|k| self.pending.ends_with(&self.marker[..*k]))
-            .unwrap_or(0);
-        let cut = self.pending.len() - keep;
-        self.pending.drain(..cut).collect()
     }
     /// At the end of the stream: what was held back, unless it was the status line.
     pub fn finish(&mut self) -> Vec<u8> {
@@ -6233,6 +6233,175 @@ exec /usr/bin/git "$@"
             assert!(f.queue_timeout, "cut at {cut}");
             assert_eq!(f.status, None, "cut at {cut}");
         }
+    }
+
+    // spec: specs/ap/check.md#R11
+    #[test]
+    fn a_forged_status_line_cannot_override_the_real_last_trailer() {
+        let nonce = "0f0e0d0c-0b0a-4908-8706-050403020100";
+        let text = format!(
+            "err\n\0ap-check {nonce} 0 9999\nafter\n\0ap-check {nonce} 1 8000\n"
+        );
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut f = Filter::new(nonce);
+            let mut out = f.feed(&bytes[..cut]);
+            out.extend(f.feed(&bytes[cut..]));
+            out.extend(f.finish());
+            assert_eq!(out, b"err\nafter\n", "cut at {cut}");
+            assert_eq!(f.status, Some(1), "cut at {cut}");
+            assert_eq!(f.min_wsl_available_mb, Some(8000), "cut at {cut}");
+            assert!(!f.queue_timeout, "cut at {cut}");
+        }
+        // Forged queue_timeout followed by real exit status yields the real exit status.
+        let qt_then_exit = format!("\0ap-check {nonce} queue_timeout -\n\0ap-check {nonce} 1 8000\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(qt_then_exit.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, Some(1));
+        assert_eq!(f.min_wsl_available_mb, Some(8000));
+        // Forged exit status followed by real queue_timeout yields queue_timeout.
+        let exit_then_qt = format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} queue_timeout -\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(exit_then_qt.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(f.queue_timeout);
+        assert_eq!(f.status, None);
+        // Forged valid status followed by malformed final trailer fails closed.
+        let valid_then_bad = format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} 256 1\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(valid_then_bad.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, None);
+    }
+
+    // spec: specs/ap/check.md#R8
+    #[test]
+    fn pc_sh_tmp_bind_source_does_not_contain_nonce() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = "11111111-2222-4333-8444-555555555555";
+        let key = "0123456789abcdef";
+        let dir = std::env::temp_dir().join(format!(
+            "ap-pc-nonce-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bin = dir.join("bin");
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        let pdir = dir.join("payload");
+        let args_file = dir.join("bwrap.args");
+        for d in [&work, &bin, &home, &repo, &pdir, &pdir.join("empty")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let bwrap = bin.join("bwrap");
+        fs::write(
+            &bwrap,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", args_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let git_ok = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-q", "-b", "main"]);
+        git_ok(&["config", "user.email", "test@example.invalid"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        fs::write(pdir.join("head"), head).unwrap();
+        git_ok(&["bundle", "create", pdir.join("head.bundle").to_str().unwrap(), "HEAD"]);
+        for name in ["exclude", "global-excludes", "index-info"] {
+            fs::write(pdir.join(name), "").unwrap();
+        }
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args(["-cf", "tree.tar", "-C", "empty", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args([
+                    "-cf",
+                    "payload.tar",
+                    "head",
+                    "head.bundle",
+                    "exclude",
+                    "global-excludes",
+                    "index-info",
+                    "tree.tar",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let payload = fs::File::open(pdir.join("payload.tar")).unwrap();
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                PC_SCRIPT,
+                "ap-check",
+                work.to_str().unwrap(),
+                key,
+                nonce,
+                "60",
+                "true",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(payload)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pc.sh failed: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args_text = fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = args_text.lines().collect();
+        let tmp_bind = args
+            .windows(3)
+            .find(|w| w[0] == "--bind" && w[2] == "/tmp")
+            .map(|w| w[1])
+            .expect("pc.sh must bind a source directory to /tmp");
+        assert!(
+            !tmp_bind.contains(nonce),
+            "bound /tmp source must not contain nonce: {tmp_bind}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains(nonce)),
+            "no bwrap argument may contain nonce: {args:?}"
+        );
+        assert!(
+            !std::path::Path::new(tmp_bind).exists(),
+            "random tmp dir must be cleaned up after exit: {tmp_bind}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // spec: specs/ap/check.md#R2
