@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for content/skills/lead/scripts/open-agy-lead using a fake herdr binary."""
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import stat
@@ -7,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "content" / "skills" / "lead" / "scripts" / "open-agy-lead"
@@ -81,7 +86,10 @@ elif args[:2] == ["pane", "read"]:
     if phase == "trust":
         print(f"Do you trust the contents of this project?\n  {state.get('trust_dir', state.get('created_cwd', ''))}\n> Yes, proceed")
     elif phase == "trust_wrong":
-        print("Do you trust the contents of this project?\n  /some/other/dir\n> Yes, proceed")
+        print(
+            f"root@host:{state.get('created_cwd', '/')}# agy-a --dangerously-skip-permissions\n"
+            "Do you trust the contents of this project?\n  /some/other/dir\n> Yes, proceed"
+        )
     elif phase == "working":
         print("Orchestrator · Gemini Neon · high\nWorking... reading order")
     else:
@@ -127,25 +135,38 @@ class OpenAgyLeadTests(unittest.TestCase):
         lines = [ln for ln in self.log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
         return [json.loads(ln) for ln in lines]
 
-    def run_cmd(self, name="orch-test", extra_args=(), env_extra=None):
+    def load_script(self):
+        self.assertTrue(SCRIPT.is_file(), f"missing script: {SCRIPT}")
+        loader = importlib.machinery.SourceFileLoader("open_agy_lead_under_test", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def run_cmd(self, name="orch-test", extra_args=(), env_extra=None, avail_mb=3906, disk_mb=20000):
         env = dict(os.environ)
         env["HERDR_ENV"] = "1"
         env["OPEN_AGY_LEAD_HERDR"] = str(self.herdr)
-        env["OPEN_AGY_LEAD_MEMINFO"] = str(self.meminfo)
-        env["OPEN_AGY_LEAD_DISK_MB"] = "20000"
         env["OPEN_AGY_LEAD_SETTINGS"] = str(SETTINGS)
         env["FAKE_HERDR_STATE"] = str(self.state_file)
         env["FAKE_HERDR_LOG"] = str(self.log_file)
+        env.pop("OPEN_AGY_LEAD_MEMINFO", None)
+        env.pop("OPEN_AGY_LEAD_DISK_MB", None)
         if env_extra:
             env.update(env_extra)
-        self.assertTrue(SCRIPT.is_file(), f"missing script: {SCRIPT}")
-        return subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT), name, str(self.proj), str(self.order), *extra_args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        mod = self.load_script()
+        buf = io.StringIO()
+        argv = [name, str(self.proj), str(self.order), *extra_args]
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(mod, "read_available_mb", return_value=avail_mb), \
+             mock.patch.object(mod, "read_free_disk_mb", return_value=disk_mb), \
+             redirect_stdout(buf):
+            try:
+                mod.main(argv)
+                rc = 0
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+        return subprocess.CompletedProcess([str(SCRIPT), *argv], rc, buf.getvalue(), "")
 
     def test_settings_asset_has_neon_and_helium(self):
         self.assertTrue(SETTINGS.is_file(), f"missing settings asset: {SETTINGS}")
@@ -233,9 +254,8 @@ class OpenAgyLeadTests(unittest.TestCase):
         self.assertNotEqual(out.get("status"), "working")
 
     def test_refuses_memory_below_1500_mb_with_number_read(self):
-        self.meminfo.write_text("MemTotal:        8130560 kB\nMemAvailable:    1400000 kB\n", encoding="utf-8")
         self.write_state({"tabs": [], "panes": []})
-        res = self.run_cmd("orch-mem")
+        res = self.run_cmd("orch-mem", avail_mb=1367)
         self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         out = json.loads(res.stdout)
         self.assertEqual(out["code"], "memory_low")
@@ -245,13 +265,18 @@ class OpenAgyLeadTests(unittest.TestCase):
 
     def test_refuses_disk_below_12000_mb_with_number_read(self):
         self.write_state({"tabs": [], "panes": []})
-        res = self.run_cmd("orch-disk", env_extra={"OPEN_AGY_LEAD_DISK_MB": "11500"})
+        res = self.run_cmd("orch-disk", disk_mb=11500)
         self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         out = json.loads(res.stdout)
         self.assertEqual(out["code"], "disk_low")
         self.assertEqual(out["free_disk_mb"], 11500)
         self.assertIn("11500", out["detail"])
         self.assertEqual([c for c in self.read_log() if c[:2] == ["tab", "create"]], [])
+
+    def test_env_overrides_are_removed(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("OPEN_AGY_LEAD_DISK_MB", src)
+        self.assertNotIn("OPEN_AGY_LEAD_MEMINFO", src)
 
     def test_refuses_when_four_agy_leads_running(self):
         self.write_state({

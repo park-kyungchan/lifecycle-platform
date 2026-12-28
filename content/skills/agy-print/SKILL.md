@@ -5,7 +5,7 @@ description: "One headless Antigravity run (\"agy로\", \"helium에게 시켜\",
 
 # agy-print
 
-One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have Helium read, extract and check facts in bulk. Counsel over a work comes from a fresh Opus (skill [claude-print](../claude-print/SKILL.md)), and nothing that a person sees or handles is designed, proposed, repaired or judged here (skill [front-end](../front-end/SKILL.md)). For interactive AGY Leads (not headless `agy-print`), see [agy-lead.md](../lead/references/agy-lead.md) (`act-rq-1573c8f8d965fdf110c89186ec2b1e3f`, until `2026-12-29T15:00Z`). [forms.md](../lead/references/forms.md) says what each form needs in its prompt, and which way to take for work that writes files or takes many steps. This page holds only how to run it.
+One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have Helium read, extract and check facts in bulk. Counsel over a work comes from a fresh Opus (skill [claude-print](../claude-print/SKILL.md)), and nothing that a person sees or handles is designed, proposed, repaired or judged here (skill [front-end](../front-end/SKILL.md)). For interactive AGY Leads (not headless `agy-print`), see [agy-lead.md](../lead/references/agy-lead.md) for current authority. [forms.md](../lead/references/forms.md) says what each form needs in its prompt, and which way to take for work that writes files or takes many steps. This page holds only how to run it.
 
 ## Choose the model and the account
 

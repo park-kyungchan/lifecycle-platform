@@ -14,7 +14,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 
 - Hooks of Claude Code and Antigravity record the user's messages with `ap request`. Codex has no hooks: record the user's message there yourself, as `specs/ap/request.md` of `lifecycle-platform` says. Set `AP_REQUEST_SKIP=1` for a headless run whose prompt you wrote, and never switch hooks off globally.
 - An Antigravity account runs with its own `HOME` under `/root/.agy-accounts/`. Put `HOME=/root` before `gh`, `git push`, `gcloud` and `rclone` there, or they find no login; say so in the brief of an Antigravity worker.
-- Start an interactive Antigravity session with `ag-a`. For one headless run use the skills `agy-print` and `claude-print`, or `ap-adhoc-run`.
+- Start an interactive Antigravity worker with `ag-a` (which runs `agy-a --dangerously-skip-permissions`; `agy-a` alone sets account A's `HOME` and ADC without skipping permission prompts). Open an AGY Lead with `/root/.agents/skills/lead/scripts/open-agy-lead`. For one headless run use the skills `agy-print` and `claude-print`, or `ap-adhoc-run`.
 - Resume a session by its exact id, never "the last one", which may belong to somebody else. A record of another session is evidence to read, not a session to continue.
 - Read the quota of every account with `ap status --quota --text` and with nothing else: all callers share its one reading.
 - The SSH targets of the PC and the cloud, user included, stand in `hosts` of `/etc/agent-platform/policy.json`. A name without its user logs in as root and is refused.

@@ -40,7 +40,7 @@ def refuse(code, detail, **extra):
     emit(payload, 2)
 
 
-def read_available_mb(meminfo_path):
+def read_available_mb(meminfo_path="/proc/meminfo"):
     try:
         text = Path(meminfo_path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -54,15 +54,6 @@ def read_available_mb(meminfo_path):
 
 
 def read_free_disk_mb():
-    override = os.environ.get("OPEN_AGY_LEAD_DISK_MB")
-    if override is not None:
-        try:
-            val = int(override)
-        except ValueError:
-            refuse("disk_unreadable", f"invalid OPEN_AGY_LEAD_DISK_MB: {override!r}")
-        if val < 0:
-            refuse("disk_unreadable", f"negative OPEN_AGY_LEAD_DISK_MB: {val}")
-        return val
     try:
         st = os.statvfs("/")
         return (st.f_bavail * st.f_frsize) // (1024 * 1024)
@@ -140,13 +131,23 @@ def extract_screen_text(raw):
 
 
 def trust_matches_target(screen, directory):
+    matches = list(TRUST_RE.finditer(screen))
+    if not matches:
+        return False
+    block_lines = screen[matches[-1].start():].splitlines()
+    prompt_lines = []
+    for i, line in enumerate(block_lines):
+        if i > 0 and re.match(r"^\s*(?:>|❯|yes\b|no\b|\d+[.)]\s)", line, re.I):
+            break
+        prompt_lines.append(line)
+    block = "\n".join(prompt_lines)
     target_norm = os.path.normpath(directory)
     target_real = os.path.realpath(directory)
-    found_paths = [os.path.normpath(m.group(1)) for m in PATH_RE.finditer(screen)]
+    found_paths = [os.path.normpath(m.group(1)) for m in PATH_RE.finditer(block)]
     if found_paths:
-        return any(p == target_norm or p == target_real for p in found_paths)
+        return len(found_paths) == 1 and (found_paths[0] == target_norm or found_paths[0] == target_real)
     base = os.path.basename(target_norm)
-    return bool(base) and base in screen
+    return bool(base) and base in block
 
 
 def parse_args(argv):
@@ -178,8 +179,7 @@ def main(argv=None):
     settings_in = args.settings or os.environ.get("OPEN_AGY_LEAD_SETTINGS") or str(default_settings)
     settings_path, planner, executor = load_settings(settings_in)
 
-    meminfo_path = os.environ.get("OPEN_AGY_LEAD_MEMINFO", "/proc/meminfo")
-    available_mb = read_available_mb(meminfo_path)
+    available_mb = read_available_mb("/proc/meminfo")
     if available_mb < MIN_AVAILABLE_MB:
         refuse(
             "memory_low",

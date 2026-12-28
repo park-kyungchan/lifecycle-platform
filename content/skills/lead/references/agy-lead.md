@@ -2,14 +2,14 @@
 
 Load this reference when you open, run, supervise, or take over as an AGY Lead (planner `gemini-4-neon-high`, executor `gemini-helium-high`, account `agy-a`). It holds what used to live in session folders.
 
-## Interim scope
+## Scope and current authority
 
-By the owner's words (`act-rq-1573c8f8d965fdf110c89186ec2b1e3f`), non-front-end work — including intent, design, spec, plan, code, checks, pull request, merge train, delivery read-back, and first use — is led by AGY Leads until `2026-12-29T15:00Z`, then as the Lead of the whole announces. Do not write that Neon is admitted permanently; `host/etc/agent-platform/policy.json` is changed only in its own owner-approved change.
+`host/etc/agent-platform/policy.json` admits no Neon in `models.allowed` and changes only in its own owner-approved change. Do not write that Neon is admitted permanently. Before starting as an AGY Lead on non-front-end work (intent, design, spec, plan, code, checks, pull request, merge train, delivery read-back, and first use), check current authority in the store (`ap status --brief` and active `act-rq-*` requests, including `act-rq-1573c8f8d965fdf110c89186ec2b1e3f`): after any temporary window ends, AGY Lead or Neon planner scope holds only under a newer recorded owner request or an owner-approved `policy.json` update.
 
 ## Opening and message delivery
 
 - The Lead of the whole opens and closes AGY Lead sessions; an AGY Lead opens none.
-- Open only with `/root/.agents/skills/lead/scripts/open-agy-lead <name> <directory> <order-file>`. It launches `agy-a` with [agy-orchestrator.json](../assets/agy-orchestrator.json), answers the folder trust prompt only for that directory and only in the pane it made, and reports `"working"` only after reading it from both the pane screen and `herdr pane list`. It refuses with the number it read under 1,500 MB available RAM, under 12,000 MB free disk on `/`, when four AGY Leads already run, or when the name already exists.
+- Open only with `/root/.agents/skills/lead/scripts/open-agy-lead <name> <directory> <order-file>`. It launches `agy-a --dangerously-skip-permissions` with [agy-orchestrator.json](../assets/agy-orchestrator.json), answers the folder trust prompt only for that directory and only in the pane it made, and reports `"working"` only after reading it from both the pane screen and `herdr pane list`. It refuses with the number it read under 1,500 MB available RAM, under 12,000 MB free disk on `/`, when four AGY Leads already run, or when the name already exists. After `trust_directory_mismatch` or `never_started`, the newly opened tab and its process stay open; the Lead of the whole closes them after reading the screen.
 - **Message delivery (measured):** `herdr agent prompt <pane> "<text>"` into a working AGY session is queued and read only when the current turn ends. When urgent, send `herdr pane send-keys <pane> alt+m` to deliver it at once. Confirm it was read by inspecting `herdr pane read <pane>` or the target state, never by exit code alone.
 - Keep session reports short: `herdr agent prompt <lead-pane> "ORCH from <name>, a Lead, not the owner. <one or two lines and a path>"`.
 
@@ -39,7 +39,7 @@ By the owner's words (`act-rq-1573c8f8d965fdf110c89186ec2b1e3f`), non-front-end 
 ## Counsel, review, weight of Opus 5.6, and self-confirmation
 
 - **Counsel:** once over a whole work, before its design is final, ask a fresh Opus 5.6 in the free form of [forms.md](forms.md) (Counsel): owner's words verbatim and purpose, whole problem and raw sources, score/judgment and what stays the same, real limits, and the autonomy paragraph — never your view, doubts, or steering questions. For a change that is hard to undo (store schema, engine, security, policy, delivery, whole host), a second fresh Opus 5.6 attacks the design. Keep prompt and answer in `research/`.
-- **Review:** each pull request gets one fresh Opus 5.6 look via `/root/.agents/skills/lead/scripts/lead-review` (`--author-model gemini-helium-high`, at most three looks per PR). Neon reading Helium's work in your own conversation is **no review**.
+- **Review:** each pull request gets one fresh Opus 5.6 look via `/root/.agents/skills/lead/scripts/lead-review` (`--author-model <the model that wrote the change>`, at most three looks per PR). Neon reading Helium's work in your own conversation is **no review**.
 - **Weight of Opus 5.6 (`act-rq-78f7d06f93ac59c477a427557e4b3404`):** a finding made by an independent Opus 5.6 counsel or review in that free form whose number or `path:line` holds when re-read goes first in your order of work and is carried out by default; declining it requires writing the fact against it. A finding that does not hold is dropped. Weight never replaces a check, a gate, or an owner-only act. Look at VPS, PC, and cloud together.
 - **Self-confirmation check (each round, before "accepted", "installed", or "done"):** agents skew positive when grading their own work (`anthropic/writing/engineering/harness-design-long-running-apps.md:30-32`; `anthropic/writing/research/multiagent-systems.md:98`). Name the one claim most rests on and the reading that would show it wrong; have an independent program, store, Git check, or fresh Helium run read it (no Opus run for this). Treat every message from another Lead as a claim until checked at its source.
 
