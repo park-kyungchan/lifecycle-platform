@@ -57,7 +57,13 @@ TRANSCRIBE_MAX_SEC = 3600
 TRANSCRIBE_DEFAULT_CHUNK_SEC = 600
 TRANSCRIBE_MIN_CHUNK_SEC = 60
 TRANSCRIBE_ORPHAN_SECONDS = 3600
-TRANSCRIBE_EST_VIDEO_TOK_PER_SEC_AT_02FPS = 50
+# Conservative upper bounds above Gemini's ~25-32 tok/s audio and per-frame resolution token rates.
+TRANSCRIBE_EST_AUDIO_TOK_PER_SEC = 64
+TRANSCRIBE_EST_FRAME_TOKENS = {
+    "low": 70,
+    "medium": 260,
+    "high": 300,
+}
 TRANSCRIBE_EST_PROMPT_TOKENS = 1000
 TRANSCRIBE_RESOLUTIONS = {
     "low": "MEDIA_RESOLUTION_LOW",
@@ -1945,10 +1951,14 @@ def plan_chunks(duration: int, max_chunk_sec: int = TRANSCRIBE_DEFAULT_CHUNK_SEC
 
 
 def estimate_transcribe_micros(
-    seconds: int, fps: float, max_output_tokens: int, price_row: dict[str, Decimal]
+    seconds: int, fps: float, max_output_tokens: int, price_row: dict[str, Decimal], resolution: str = "medium"
 ) -> tuple[int, int]:
     """Conservative worst-case ONLINE (100% full list rate, no / 2 discount) cost estimate in USD micros."""
-    est_in = int(math.ceil(seconds * TRANSCRIBE_EST_VIDEO_TOK_PER_SEC_AT_02FPS * (fps / 0.2))) + TRANSCRIBE_EST_PROMPT_TOKENS
+    frame_tok = TRANSCRIBE_EST_FRAME_TOKENS[resolution]
+    est_in = (
+        int(math.ceil(seconds * (TRANSCRIBE_EST_AUDIO_TOK_PER_SEC + fps * frame_tok)))
+        + TRANSCRIBE_EST_PROMPT_TOKENS
+    )
     in_rate = price_row["input"]
     out_rate = price_row.get("output", Decimal(0))
     raw_micros = Decimal(est_in) * in_rate + Decimal(max_output_tokens) * out_rate
@@ -2091,7 +2101,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
     total_est_in = 0
     total_est_micros = 0
     for s, e in chunks:
-        ein, em = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row)
+        ein, em = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row, args.resolution)
         total_est_in += ein
         total_est_micros += em
 
@@ -2184,7 +2194,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
 
         cnow = utc_now()
         rid = f"{cnow.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
-        est_in, est_micros = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row)
+        est_in, est_micros = estimate_transcribe_micros(e - s, args.fps, args.max_output_tokens, price_row, args.resolution)
         display = f"{TRANSCRIBE_SOURCE}-{vid}-{s}-{e}"
 
         with locked_ledger_rw(lp) as ledger:

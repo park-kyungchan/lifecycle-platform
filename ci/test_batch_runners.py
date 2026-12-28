@@ -3969,6 +3969,21 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
         self.assertIn("CCCCCCCCCCC:MEDIA_RESOLUTION_MEDIUM", t_leg)
         self.assertEqual(len(calls), 4)
 
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_estimate_has_audio_floor_and_resolution_scaling(self) -> None:
+        from decimal import Decimal
+        mod = load_vertex()
+        price_row = {"input": Decimal("1.5"), "output": Decimal("7.5")}
+        est_in_tiny, est_micros_tiny = mod.estimate_transcribe_micros(600, 0.001, 1, price_row, "medium")
+        self.assertGreaterEqual(est_in_tiny, 600 * 64 + 1000)
+        self.assertGreater(est_micros_tiny, 50000)
+        low_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "low")
+        med_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "medium")
+        hi_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "high")
+        self.assertGreaterEqual(hi_in, med_in)
+        self.assertGreaterEqual(med_in, low_in)
+        self.assertGreater(hi_in, low_in)
+
 
 if __name__ == "__main__":
     unittest.main()
