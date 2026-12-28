@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""PC battery guard: at <= LIMIT % without mains (two readings), hold the PC and stop PC checks.
+
+ap-battery-guard          reads the PC's battery every minute; at <= LIMIT % without mains (two readings)
+                          it acts once and ends.
+ap-battery-guard check    one reading and a dry validation of the hold action, no effect.
+
+Acting:
+  1. Apply a hold on host "pc" in the store (ap check then skips the PC, reason pc_held).
+  2. Stop running check sandboxes on the PC (bwrap processes owned by apcheck only).
+  3. Notify each open non-excluded AGY pane discovered dynamically via `herdr pane list`.
+  4. Schedule a cancelable 120-second Windows shutdown if mains power is still absent.
+
+Lifting the hold requires the owner's word.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+DEFAULT_LOG = "/var/lib/agent-platform/battery-guard/battery.log"
+DEFAULT_LIMIT = 10
+ACTOR = "ap-battery-guard"
+NS = {"instance": "vps://palantirkc", "account": "root"}
+READ_CMD = (
+    "cat /sys/class/power_supply/AC1/online "
+    "/sys/class/power_supply/BAT1/capacity "
+    "/sys/class/power_supply/BAT1/energy_now "
+    "/sys/class/power_supply/BAT1/energy_full "
+    "/sys/class/power_supply/BAT1/power_now"
+)
+SSH_PC = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "apcheck@ap-checks"]
+EXCLUDED_PATH_TOKENS = ("edu-", "academy", "studio", "phone")
+
+
+def log_path():
+    return os.environ.get("AP_BATTERY_LOG") or DEFAULT_LOG
+
+
+def battery_limit():
+    raw = os.environ.get("AP_BATTERY_LIMIT", str(DEFAULT_LIMIT)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"AP_BATTERY_LIMIT must be an integer in 1..100, got {raw!r}") from exc
+    if not 1 <= value <= 100:
+        raise ValueError(f"AP_BATTERY_LIMIT must be in 1..100, got {value}")
+    return value
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+
+
+def say(text):
+    path = log_path()
+    line = time.strftime("%Y-%m-%dT%H:%M:%SZ ", time.gmtime()) + text
+    print(line, flush=True)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def read_battery():
+    try:
+        r = subprocess.run(SSH_PC + [READ_CMD], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        a, c, e, f, p = (int(x) for x in r.stdout.split())
+        return a, c, e, f, p
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def build_hold_body(verb, now=None):
+    body = {
+        "action_type": "set_hold",
+        "parameters": {
+            "subject": {"object_type": "host", "namespace": NS, "native_key": "pc"},
+            "effect": "Work on the PC while its battery is low",
+            "scope": "checks, stages and measurements on the PC; VPS and cloud go on",
+            "until": "the PC has mains power again and the owner says so",
+        },
+        "agent": ACTOR,
+        "session": ACTOR,
+        "role": "lead",
+    }
+    if verb == "apply":
+        ts = int(time.time() if now is None else now)
+        body["request_id"] = f"pc-battery-hold-{ts}"
+    return body
+
+
+def hold(verb):
+    body = build_hold_body(verb)
+    r = subprocess.run(
+        ["ont", "action", verb],
+        input=json.dumps(body),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=clean_env(),
+    )
+    return r.returncode, (r.stdout or r.stderr)[:500]
+
+
+def is_excluded_pane(pane):
+    """Return True if a pane's cwd or foreground_cwd matches any excluded path token."""
+    for key in ("cwd", "foreground_cwd"):
+        val = pane.get(key)
+        if not isinstance(val, str):
+            continue
+        low = val.lower()
+        if any(tok in low for tok in EXCLUDED_PATH_TOKENS):
+            return True
+    return False
+
+
+def parse_herdr_panes(raw_json):
+    """Return list of non-excluded open AGY pane IDs from `herdr pane list` JSON output."""
+    data = json.loads(raw_json)
+    if isinstance(data, dict):
+        result = data.get("result")
+        if isinstance(result, dict) and isinstance(result.get("panes"), list):
+            panes = result["panes"]
+        elif isinstance(data.get("panes"), list):
+            panes = data["panes"]
+        else:
+            panes = []
+    elif isinstance(data, list):
+        panes = data
+    else:
+        panes = []
+
+    targets = []
+    for pane in panes:
+        if not isinstance(pane, dict):
+            continue
+        if pane.get("agent") != "agy":
+            continue
+        if is_excluded_pane(pane):
+            continue
+        pane_id = pane.get("pane_id")
+        if isinstance(pane_id, str) and pane_id.strip():
+            targets.append(pane_id.strip())
+    return targets
+
+
+def discover_agy_panes():
+    try:
+        r = subprocess.run(["herdr", "pane", "list"], capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            say(f"herdr pane list failed rc={r.returncode}")
+            return []
+        return parse_herdr_panes(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        say(f"herdr pane list unavailable: {type(exc).__name__}")
+        return []
+
+
+def notify_panes(panes, message):
+    for pane_id in panes:
+        try:
+            q = subprocess.run(["herdr", "agent", "prompt", pane_id, message], capture_output=True, text=True, timeout=20)
+            say(f"{pane_id} told rc={q.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            say(f"{pane_id} notify error: {type(exc).__name__}")
+
+
+def windows(args):
+    with open("/etc/agent-platform/policy.json", encoding="utf-8") as fh:
+        target_path = json.load(fh)["hosts"]["pc"]["windows"]["target"]
+    with open(target_path, encoding="utf-8") as fh:
+        target = json.load(fh)
+    r = subprocess.run(
+        [
+            "ssh",
+            "-i",
+            target["identity"],
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=12",
+            target["ssh"],
+            "/mnt/c/Windows/System32/shutdown.exe " + args,
+        ],
+        capture_output=True,
+        timeout=40,
+    )
+    return r.returncode
+
+
+def update_low_streak(reading, low_count, limit):
+    """Return (new_low_count, triggered) for a (mains_online, capacity, ...) tuple."""
+    if reading is None:
+        return 0, False
+    mains_online, capacity = reading[0], reading[1]
+    if not mains_online and capacity <= limit:
+        nxt = low_count + 1
+        return nxt, nxt >= 2
+    return 0, False
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args == ["check"]:
+        print(read_battery())
+        print(hold("validate"))
+        return 0
+    if args:
+        sys.stderr.write(__doc__)
+        return 2
+
+    limit = battery_limit()
+    last = None
+    low = 0
+    capacity = None
+    while True:
+        reading = read_battery()
+        if reading is None:
+            if last != "off":
+                say("PC does not answer")
+                last = "off"
+            low = 0
+            time.sleep(60)
+            continue
+        mains_online, capacity, energy_now, energy_full, power_now = reading
+        if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
+            mins = (
+                ""
+                if mains_online or not power_now
+                else ", about %d min to %d %%" % (max(0, (energy_now - energy_full * limit / 100) / power_now * 60), limit)
+            )
+            say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
+            last = (mains_online, capacity)
+        low, triggered = update_low_streak(reading, low, limit)
+        if triggered:
+            break
+        time.sleep(20 if low else 60)
+
+    say("LIMIT reached at %d %%" % capacity)
+    say("hold: %s" % (hold("apply"),))
+    r = subprocess.run(
+        SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    say("sandboxes left on the PC: %s" % r.stdout.strip())
+    msg = (
+        "ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
+        "the PC is held and your checks there were ended; that failure is no fault of your code. "
+        "Use the free hosted check of the public repositories instead; no build or test on this server. "
+        "What needs the PC is written into your HANDOVER-RESET.md as the next step."
+    )
+    notify_panes(discover_agy_panes(), msg)
+    reading = read_battery()
+    if reading and reading[0]:
+        say("mains is back: power stays on")
+        return 0
+    notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
+    say("shutdown asked, rc=%s" % windows(notice))
+    for _ in range(9):
+        time.sleep(10)
+        reading = read_battery()
+        if reading and reading[0]:
+            say("mains is back: shutdown called off, rc=%s" % windows("/a"))
+            return 0
+    time.sleep(150)
+    say("PC still answers" if read_battery() else "PC is off")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
