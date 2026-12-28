@@ -1178,6 +1178,8 @@ class TestVertexBatchRunner(unittest.TestCase):
             "card_krw": 0,
             "closes_now": closes_now or [],
             "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
         }
         wl.write_text(json.dumps(row) + "\n", encoding="utf-8")
         return wl
@@ -3111,6 +3113,8 @@ class TestBatchInputScan(unittest.TestCase):
                         "card_krw": 0,
                         "closes_now": [],
                         "vertex_batches": "allowed",
+                        "ledger_unread": 0,
+                        "ledger_unpriced": 0,
                     }
                 )
                 + "\n",
@@ -3540,6 +3544,8 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
                     "card_krw": 0,
                     "closes_now": closes_now or [],
                     "vertex_batches": "allowed",
+                    "ledger_unread": 0,
+                    "ledger_unpriced": 0,
                 }
             )
             + "\n",
@@ -3792,6 +3798,176 @@ class TestVertexTranscribeAndRule61(unittest.TestCase):
         self.assertIn("scripts/cloud-cost/watch.py", mod.WATCH_RESTART_HINT)
         self.assertNotIn("ws-opus56-brain", mod.DEFAULT_WATCH_LOG_PATH)
         self.assertNotIn("cloud-cost-gate.timer", mod.WATCH_RESTART_HINT)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_missing_usage_metadata_settles_unknown_no_split(self) -> None:
+        mod = load_vertex()
+        bad_bodies = (
+            "{}",
+            json.dumps({"usageMetadata": {}}),
+            json.dumps({"usageMetadata": "bad"}),
+            json.dumps({"usageMetadata": {"promptTokenCount": True}}),
+            json.dumps({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": "x"}}),
+        )
+        for idx, raw_body in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                self.ledger.unlink(missing_ok=True)
+                calls: list[int] = []
+
+                def bad_http(method, url, token, project, body=None, content_type="application/json", timeout=120, _b=raw_body):
+                    calls.append(1)
+                    return 200, _b.encode("utf-8")
+
+                old_env = dict(os.environ)
+                os.environ.update(self.env())
+                try:
+                    args = mod.build_parser().parse_args([
+                        "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                        "--duration", "300", "--chunk-sec", "300", "--concurrency", "1",
+                        "--out", str(self.base / f"u{idx}.md"), "--outdir", str(self.base / f"u{idx}_chunks"),
+                    ])
+                    buf = io.StringIO()
+                    with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                         mock.patch.object(mod, "http_json", side_effect=bad_http), \
+                         mock.patch.object(sys, "stdout", buf):
+                        with self.assertRaises(SystemExit) as cm:
+                            mod.cmd_transcribe(args)
+                        self.assertEqual(cm.exception.code, 3, buf.getvalue())
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                self.assertEqual(len(calls), 1, "must not split/retry on missing usageMetadata")
+                rows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+                reserves = [r for r in rows if r.get("event") == "reserve"]
+                settles = [r for r in rows if r.get("event") == "settle"]
+                self.assertEqual((len(reserves), len(settles)), (1, 1))
+                self.assertEqual(settles[0].get("outcome"), "unknown")
+                self.assertEqual(settles[0]["usd_micros"], reserves[0]["usd_micros"])
+                self.assertGreater(settles[0]["usd_micros"], 0)
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_rule_61_fail_closed_edge_snapshots_floor_override_and_submit(self) -> None:
+        base_snap = {
+            "at": self.NOW,
+            "credit_krw": 403070,
+            "until_90_krw": 200000,
+            "left_billed": 150000,
+            "not_billed_yet": 0,
+            "used_pct": 60.0,
+            "card_krw": 0,
+            "closes_now": [],
+            "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
+        }
+        bad_snaps = [
+            ("future_at", {**base_snap, "at": "2027-01-01T00:00:00Z"}),
+            ("missing_closes_now", {k: v for k, v in base_snap.items() if k != "closes_now"}),
+            ("null_closes_now", {**base_snap, "closes_now": None}),
+            ("string_closes_now", {**base_snap, "closes_now": "gcp-free-trial"}),
+            ("projected_true", {**base_snap, "projected": True}),
+            ("ledger_unread_pos", {**base_snap, "ledger_unread": 1}),
+            ("missing_ledger_unread", {k: v for k, v in base_snap.items() if k != "ledger_unread"}),
+            ("ledger_unpriced_pos", {**base_snap, "ledger_unpriced": 1}),
+            ("missing_ledger_unpriced", {k: v for k, v in base_snap.items() if k != "ledger_unpriced"}),
+        ]
+        req_file = self.base / "reqs.jsonl"
+        req_file.write_text(json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}) + "\n", encoding="utf-8")
+        out_md = self.base / "fc.md"
+        for label, snap in bad_snaps:
+            with self.subTest(snap=label):
+                self.watch_log.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+                rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
+                self.assertEqual((rc, out["code"]), (2, "balance_unknown"), (label, out))
+                rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+                self.assertEqual((rc_s, out_s["code"]), (2, "balance_unknown"), (label, out_s))
+
+        # submit R16 refusals: gate_closed and reserve_floor_exceeded
+        self.watch_log.write_text(json.dumps({**base_snap, "closes_now": ["90"]}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "gate_closed"), out_s)
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 30020}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "reserve_floor_exceeded"), out_s)
+
+        # AP_CLOUD_COST_RESERVE_FLOOR_KRW cannot lower/disable the 30,000 KRW floor, and invalid values fail closed.
+        self.watch_log.write_text(json.dumps(base_snap) + "\n", encoding="utf-8")
+        for bad_floor in ("0", "10000", "-5", "abc"):
+            with self.subTest(floor=bad_floor):
+                rc_f, out_f = run_cmd(
+                    [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+                    env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": bad_floor}),
+                )
+                self.assertEqual((rc_f, out_f["code"]), (2, "floor_invalid"), (bad_floor, out_f))
+        # Raising the floor above 30,000 KRW is honored.
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 45000}) + "\n", encoding="utf-8")
+        rc_hi, out_hi = run_cmd(
+            [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+            env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": "50000"}),
+        )
+        self.assertEqual((rc_hi, out_hi["code"]), (2, "reserve_floor_exceeded"), out_hi)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_chunk_cache_checks_full_key(self) -> None:
+        mod = load_vertex()
+        calls: list[str] = []
+
+        def fake_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            uri = body["contents"][0]["parts"][0]["fileData"]["fileUri"]
+            res = body["generationConfig"]["mediaResolution"]
+            tag = f"{uri}:{res}"
+            calls.append(tag)
+            text = f"[00:00] {tag}\n\n[03:20] End of clip"
+            return 200, json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 50, "thoughtsTokenCount": 10},
+            }).encode("utf-8")
+
+        def run_one(vid: str, resolution: str, out_name: str, outdir: Path) -> str:
+            old_env = dict(os.environ)
+            os.environ.update(self.env())
+            out_path = self.base / out_name
+            try:
+                args = mod.build_parser().parse_args([
+                    "transcribe", "--url", f"https://www.youtube.com/watch?v={vid}",
+                    "--duration", "200", "--resolution", resolution,
+                    "--out", str(out_path), "--outdir", str(outdir),
+                ])
+                buf = io.StringIO()
+                with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                     mock.patch.object(mod, "http_json", side_effect=fake_http), \
+                     mock.patch.object(sys, "stdout", buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_transcribe(args)
+                    self.assertEqual(cm.exception.code, 0, buf.getvalue())
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+            return out_path.read_text(encoding="utf-8")
+
+        shared = self.base / "shared_chunks"
+        t_a = run_one("AAAAAAAAAAA", "medium", "a.md", shared)
+        self.assertIn("AAAAAAAAAAA:MEDIA_RESOLUTION_MEDIUM", t_a)
+        self.assertEqual(len(calls), 1)
+        # Same inputs hit cache (0 new calls).
+        t_a2 = run_one("AAAAAAAAAAA", "medium", "a2.md", shared)
+        self.assertEqual(t_a2, t_a)
+        self.assertEqual(len(calls), 1)
+        # Different video sharing --outdir must NOT reuse video A's cache.
+        t_b = run_one("BBBBBBBBBBB", "medium", "b.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_MEDIUM", t_b)
+        self.assertEqual(len(calls), 2)
+        # Different resolution for same video must NOT reuse medium cache.
+        t_b_hi = run_one("BBBBBBBBBBB", "high", "b_hi.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_HIGH", t_b_hi)
+        self.assertEqual(len(calls), 3)
+        # Legacy chunk without .meta.json must NOT be trusted.
+        legacy = self.base / "legacy_chunks"
+        legacy.mkdir()
+        (legacy / "0-200.md").write_text("[00:00] stale legacy\n\n[03:20] End of clip\n", encoding="utf-8")
+        t_leg = run_one("CCCCCCCCCCC", "medium", "leg.md", legacy)
+        self.assertIn("CCCCCCCCCCC:MEDIA_RESOLUTION_MEDIUM", t_leg)
+        self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

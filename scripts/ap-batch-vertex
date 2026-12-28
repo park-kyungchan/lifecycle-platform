@@ -350,10 +350,14 @@ def reserve_floor_krw() -> int:
     if env:
         try:
             val = int(env)
-            if val >= 0:
-                return val
         except ValueError:
-            pass
+            fail("floor_invalid", f"AP_CLOUD_COST_RESERVE_FLOOR_KRW={env!r} is not an integer")
+        if val < DEFAULT_RESERVE_FLOOR_KRW:
+            fail(
+                "floor_invalid",
+                f"AP_CLOUD_COST_RESERVE_FLOOR_KRW={val} is below minimum {DEFAULT_RESERVE_FLOOR_KRW}",
+            )
+        return val
     return DEFAULT_RESERVE_FLOOR_KRW
 
 
@@ -438,11 +442,22 @@ def check_watch_rule(
     watch_at = parse_utc_time(watch_at_raw)
     if watch_at is None:
         fail("balance_unknown", f"watch.log invalid at timestamp; {WATCH_RESTART_HINT}")
+    if watch_at > now:
+        fail("balance_unknown", f"watch.log timestamp in future ({watch_at_raw}); {WATCH_RESTART_HINT}")
     if (now - watch_at).total_seconds() > MAX_WATCH_AGE_SECONDS:
         fail("balance_unknown", f"watch.log stale ({watch_at_raw}); {WATCH_RESTART_HINT}")
     closes_now = snap.get("closes_now")
-    if isinstance(closes_now, list) and closes_now:
+    if not isinstance(closes_now, list):
+        fail("balance_unknown", f"watch.log missing or invalid closes_now; {WATCH_RESTART_HINT}")
+    if closes_now:
         fail("gate_closed", {"closes_now": closes_now})
+    projected = snap.get("projected")
+    if projected is not None and projected is not False:
+        fail("balance_unknown", f"watch.log snapshot is projected; {WATCH_RESTART_HINT}")
+    for field in ("ledger_unread", "ledger_unpriced"):
+        val = snap.get(field)
+        if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+            fail("balance_unknown", f"watch.log incomplete ({field}={val!r}); {WATCH_RESTART_HINT}")
 
     now_map = ledger_committed_by_rid(ledger_rows, as_of=None)
     at_map = ledger_committed_by_rid(ledger_rows, as_of=watch_at)
@@ -2145,12 +2160,27 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
                 for k in ("input", "output", "cache_read"):
                     totals[k] += tok.get(k, 0)
 
+    cache_key_base = {
+        "video_id": vid,
+        "model": short_model,
+        "prompt_version": TRANSCRIBE_PROMPT_VERSION,
+        "fps": recipe["fps"],
+        "resolution": args.resolution,
+    }
+
     def run_chunk_range(s: int, e: int) -> list[tuple[int, int, str]]:
         cached = outdir / f"{s}-{e}.md"
-        if cached.is_file():
-            body = cached.read_text(encoding="utf-8").strip()
-            if body:
-                return [(s, e, body)]
+        meta_path = outdir / f"{s}-{e}.meta.json"
+        expected_meta = {**cache_key_base, "start": s, "end": e}
+        if cached.is_file() and meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = None
+            if meta == expected_meta:
+                body = cached.read_text(encoding="utf-8").strip()
+                if body:
+                    return [(s, e, body)]
 
         cnow = utc_now()
         rid = f"{cnow.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
@@ -2226,11 +2256,28 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
             record_call(rid, None, est_micros)
             raise RunnerError("vertex_transcribe_failed", f"invalid JSON on {s}-{e}s: {exc}", exit_code=3) from exc
 
-        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-        prompt_tok = parse_nonneg_int(usage.get("promptTokenCount"))
-        cached_tok = parse_nonneg_int(usage.get("cachedContentTokenCount"))
-        cand_tok = parse_nonneg_int(usage.get("candidatesTokenCount"))
-        thoughts_tok = parse_nonneg_int(usage.get("thoughtsTokenCount"))
+        usage = data.get("usageMetadata") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            _settle_unknown(lp, rid, short_model, location, est_micros, "missing_usage_metadata")
+            record_call(rid, None, est_micros)
+            raise RunnerError("vertex_transcribe_failed", f"missing usageMetadata on {s}-{e}s", exit_code=3)
+
+        def _strict_tok(name: str, required: bool = False) -> int | None:
+            raw_v = usage.get(name)
+            if raw_v is None:
+                return None if required else 0
+            if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < 0:
+                return None
+            return raw_v
+
+        prompt_tok = _strict_tok("promptTokenCount", required=True)
+        cached_tok = _strict_tok("cachedContentTokenCount")
+        cand_tok = _strict_tok("candidatesTokenCount")
+        thoughts_tok = _strict_tok("thoughtsTokenCount")
+        if prompt_tok is None or cached_tok is None or cand_tok is None or thoughts_tok is None:
+            _settle_unknown(lp, rid, short_model, location, est_micros, "invalid_usage_metadata")
+            record_call(rid, None, est_micros)
+            raise RunnerError("vertex_transcribe_failed", f"invalid usageMetadata on {s}-{e}s", exit_code=3)
         tok = {
             "input": max(0, prompt_tok - cached_tok),
             "output": cand_tok + thoughts_tok,
@@ -2276,6 +2323,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
             raise RunnerError("chunk_failed", f"chunk {s}-{e}s failed validation ({why})", exit_code=1)
 
         _atomic_write_text(cached, text + "\n")
+        _atomic_write_text(meta_path, json.dumps(expected_meta, sort_keys=True) + "\n")
         return [(s, e, text)]
 
     all_parts: list[tuple[int, int, str]] = []
