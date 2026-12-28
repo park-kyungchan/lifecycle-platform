@@ -795,6 +795,65 @@ class LatencyFromPgTests(unittest.TestCase):
             self.assertTrue(any(m["metric"] == "latency_p95" for m in data["measurement_failed"]))
             self.assertTrue(any(u["metric"] == "latency_p95" for u in data["unknown_metrics"]))
 
+    def test_latency_from_pg_refused_burst_does_not_mask_answered_p95_breach(self):
+        import re
+
+        domain_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
+        table = (
+            [["refused", "invalid_parameter", 5]] * 49
+            + [["refused", "query_timeout", 5000]]
+            + [["answered", "", 900]] * 25
+        )
+
+        def handle(sql: str):
+            if "fn_calls" not in sql:
+                return [domain_row], None
+            m = re.search(r"LIMIT\s+(\d+)", sql, re.I)
+            limit = int(m.group(1)) if m else len(table)
+            lim_pos = sql.lower().find("limit")
+            ans_pos = sql.find("outcome = 'answered'")
+            if ans_pos == -1 or (lim_pos != -1 and ans_pos > lim_pos):
+                return table[:limit], None
+            out = [
+                r
+                for r in table
+                if r[0] == "answered" and "timeout" not in r[1].lower() and "timed_out" not in r[1].lower()
+            ][:limit]
+            if "__excluded_counts__" in sql:
+                out.append(["__excluded_counts__", "50", "1"])
+            return out, None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store_dir, sock_dir, releases_dir, fake_ont = self._make_pg_fixture(Path(tmp))
+            with _MultiQueryPgServer(sock_dir, 5432, handle):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                        "--latency-from-pg", "work",
+                        "--latency-max-rows", "50",
+                        "--latency-window-hours", "24",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            lat = data["latency_p95"]
+            self.assertEqual(lat["status"], "breach", lat)
+            self.assertEqual(lat["samples"], 25, lat)
+            self.assertEqual(lat["p95_ms"], 900.0, lat)
+            self.assertEqual(lat["excluded_refused"], 50, lat)
+            self.assertEqual(lat["excluded_timed_out"], 1, lat)
+            self.assertTrue(any(t["metric"] == "latency_p95_ms" for t in data["stage3_triggers"]), data["stage3_triggers"])
+
+    def test_deploy_readme_unit_table_matches_latency_from_pg(self):
+        readme = (REPO_ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
+        rows = [ln for ln in readme.splitlines() if ln.startswith("| `ap-storage-check.service` |")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertIn("--latency-from-pg work", rows[0])
+
 
 if __name__ == "__main__":
     unittest.main()
