@@ -55,9 +55,12 @@ FAKE_ARCHIVE = textwrap.dedent("""\
     def maybe_sleep(mapping, key):
         if key in mapping:
             def _h(sig, _):
-                open(os.path.join(state, "got_term"), "w").write(str(sig))
+                with open(os.path.join(state, "got_term"), "w") as f:
+                    f.write(str(sig))
                 sys.exit(143)
             signal.signal(signal.SIGTERM, _h)
+            with open(os.path.join(state, "sleep_ready"), "w") as f:
+                f.write(key)
             time.sleep(mapping[key])
 
     verb = args[0] if args else ""
@@ -460,16 +463,17 @@ class ApAutoPruneTest(unittest.TestCase):
         self.seed_log([make_rec("g1", state="restorable", size=100)])
         self.set_archive_cfg({"sleep_prune": {"g1": 10}})
         env = dict(os.environ, AP_ARCHIVE_STATE=str(self.state), AP_BACKUP_CONFIG=str(self.cfg_path),
-                   AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS="0")
+                   AP_ARCHIVE_NOW=NOW_ISO, AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS="0")
         proc = subprocess.Popen(
             [sys.executable, "-I", "-B", str(RUNNER), "--state", str(self.state), "--config", str(self.cfg_path),
              "--ap-archive", str(self.fake_arch), "--ont", str(self.fake_ont), "--free-bytes", "10000000000", "--term-grace", "2"],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        calls_file = self.state / "archive_calls.jsonl"
+        ready_file = self.state / "sleep_ready"
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not (calls_file.exists() and '"prune"' in calls_file.read_text()):
+        while time.monotonic() < deadline and not ready_file.exists():
             time.sleep(0.05)
+        self.assertTrue(ready_file.exists())
         proc.send_signal(signal.SIGTERM)
         proc.communicate(timeout=5)
         self.assertTrue((self.state / "got_term").exists())
