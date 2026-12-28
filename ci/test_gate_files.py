@@ -43,7 +43,6 @@ LEFT_OUT_ON_PURPOSE = {
     "scripts/ap-academy-move": "production script under test by ci/test_ap_academy_move.py and ci/test_private_database.py, not a check",
     "scripts/ap-academy-rehearse": "production script under test by ci/test_ap_academy_rehearse.py and ci/test_private_database.py, not a check",
     "scripts/ap-auto-prune": "production script under test by ci/test_ap_auto_prune.py, not a check",
-    "scripts/ap-battery-guard": "production script under test by ci/test_ap_battery_guard.py, not a check",
     "scripts/ap-archive": "production script under test by scripts/test-ap-archive.sh and tests/test_ap_archive*.py (also exercised by ci/test_live_copy.py and imported by tests/test_ap_pg_dump_lock.py), not a check",
     "scripts/ap-bypass-audit": "production script under test by ci/test_bypass_audit.py, not a check",
     "scripts/ap-credit-feed": "production script under test by ci/test_credit_feed.py (named in comments of ci/test_batch_runners.py and scripts/ap-batch-claude), not a check",

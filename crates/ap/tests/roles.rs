@@ -504,7 +504,7 @@ fn every_service_names_its_role() {
         ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
-        ("ap-battery-guard", "lead"),
+        ("ap-battery-guard", "watch"),
     ]);
     let none_services: Vec<&str> = table
         .iter()

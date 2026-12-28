@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from contextlib import redirect_stdout
@@ -230,7 +231,7 @@ class BatteryGuardTests(unittest.TestCase):
     def test_restart_resumes_cancel_loop_without_refiring_actions(self):
         active_state = {
             "request_id": "pc-battery-hold-99999",
-            "started_at": 99999,
+            "started_at": int(time.time()),
             "limit": 10,
             "capacity": 8,
             "hold_done": True,
@@ -269,7 +270,7 @@ class BatteryGuardTests(unittest.TestCase):
                 mock.patch.object(self.mod, "hold", return_value=(0, "ok")) as hold_mock, \
                 mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
                 mock.patch.object(self.mod, "notify_panes", side_effect=RuntimeError("boom")), \
-                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "0\n", "")), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "0\n", "")), \
                 mock.patch.object(self.mod.time, "sleep"), \
                 redirect_stdout(buf):
             with self.assertRaises(RuntimeError):
@@ -424,7 +425,11 @@ class BatteryGuardTests(unittest.TestCase):
         self.assertIn("Restart=on-failure", lines)
         self.assertIn("RestartSec=30", lines)
         self.assertIn('Environment="HOME=/root"', lines)
-        self.assertIn("Environment=ONT_ROLE=lead", lines)
+        self.assertIn("Environment=ONT_ROLE=watch", lines)
+        self.assertIn(
+            "Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            lines,
+        )
         self.assertIn(
             "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-battery-guard",
             lines,
@@ -836,34 +841,33 @@ class BatteryGuardTests(unittest.TestCase):
             msg_ok = self.mod.build_notify_message(hrc, killed_ok=True)
             self.assertIn("checks there were ended", msg_ok)
 
-        # rc in (0, 1) -> killed=True
-        for ok_rc in (0, 1):
-            with self.subTest(ok_rc=ok_rc):
-                st_file = self.state_dir / "state.json"
-                if st_file.exists():
-                    st_file.unlink()
-                saved_snapshots = []
-                real_save = self.mod.save_state
+        # pgrep -c exits 1 when zero matching bwrap processes remain -> killed=True
+        st_file = self.state_dir / "state.json"
+        if st_file.exists():
+            st_file.unlink()
+        saved_snapshots = []
+        real_save = self.mod.save_state
 
-                def capture(st, path=None):
-                    saved_snapshots.append(dict(st))
-                    real_save(st, path=path)
+        def capture(st, path=None):
+            saved_snapshots.append(dict(st))
+            real_save(st, path=path)
 
-                with mock.patch.object(self.mod, "read_battery", side_effect=[(0, 10, 1, 10, 1), (0, 9, 1, 10, 1), (1, 10, 1, 10, 0)]), \
-                        mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
-                        mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
-                        mock.patch.object(self.mod, "notify_panes") as notify_mock, \
-                        mock.patch.object(self.mod, "save_state", side_effect=capture), \
-                        mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], ok_rc, "0\n", "")), \
-                        mock.patch.object(self.mod.time, "sleep"), \
-                        redirect_stdout(io.StringIO()):
-                    rc = self.mod.main([])
-                self.assertEqual(rc, 0)
-                self.assertTrue(any(s.get("killed") is True for s in saved_snapshots))
-                self.assertIn("checks there were ended", notify_mock.call_args[0][1])
+        with mock.patch.object(self.mod, "read_battery", side_effect=[(0, 10, 1, 10, 1), (0, 9, 1, 10, 1), (1, 10, 1, 10, 0)]), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=(["p1"], True)), \
+                mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                mock.patch.object(self.mod, "save_state", side_effect=capture), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(io.StringIO()):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(s.get("killed") is True for s in saved_snapshots))
+        self.assertIn("checks there were ended", notify_mock.call_args[0][1])
 
-        # rc == 255 / other / exception -> killed=False and message does not claim checks ended
+        # pgrep -c exits 0 when bwrap processes are still running, and 255 / other / exception -> killed=False
         for label, effect in (
+            ("rc0_still_running", subprocess.CompletedProcess([], 0, "2\n", "")),
             ("rc255", subprocess.CompletedProcess([], 255, "", "ssh lost")),
             ("rc2", subprocess.CompletedProcess([], 2, "", "err")),
             ("timeout", subprocess.TimeoutExpired(["ssh"], 60)),
@@ -962,7 +966,7 @@ class BatteryGuardTests(unittest.TestCase):
         # main() keeps notified=False when discover_agy_panes() returns ([], False), and retries on restart
         active_state = {
             "request_id": "pc-battery-hold-55555",
-            "started_at": 55555,
+            "started_at": int(time.time()),
             "limit": 10,
             "capacity": 9,
             "hold_done": True,
@@ -1014,6 +1018,92 @@ class BatteryGuardTests(unittest.TestCase):
         win_mock.assert_called_once_with("/a")
         self.assertTrue(any(s.get("notified") is True for s in saved_ok))
         self.assertFalse((self.state_dir / "state.json").exists())
+
+    # Opus blocking fix: resumed state.json validates started_at age and fresh capacity <= effective limit
+    def test_resumed_incident_with_high_capacity_clears_state_without_shutdown(self):
+        class _ReturnedToMonitor(Exception):
+            pass
+
+        active_state = {
+            "request_id": "pc-battery-hold-fresh",
+            "started_at": int(time.time()),
+            "limit": 10,
+            "capacity": 9,
+            "hold_done": True,
+            "hold_rc": 0,
+            "killed": True,
+            "notified": True,
+            "shutdown_asked": False,
+            "shutdown_rc": None,
+        }
+        self.mod.save_state(active_state)
+        buf = io.StringIO()
+        with mock.patch.object(
+            self.mod, "read_battery", side_effect=[(0, 95, 95, 100, 1), _ReturnedToMonitor()]
+        ) as rb_mock, \
+                mock.patch.object(self.mod, "hold") as hold_mock, \
+                mock.patch.object(self.mod, "windows") as win_mock, \
+                mock.patch.object(self.mod.time, "sleep"), \
+                redirect_stdout(buf):
+            with self.assertRaises(_ReturnedToMonitor):
+                self.mod.main([])
+        self.assertEqual(rb_mock.call_count, 2)
+        hold_mock.assert_not_called()
+        win_mock.assert_not_called()
+        self.assertFalse((self.state_dir / "state.json").exists())
+        self.assertIn("above limit", buf.getvalue())
+
+    def test_resumed_incident_with_stale_or_invalid_started_at_clears_state_without_shutdown(self):
+        class _ReturnedToMonitor(Exception):
+            pass
+
+        now = 1_800_000_000
+        self.assertTrue(self.mod.incident_age_ok({"started_at": now}, now=now))
+        self.assertTrue(self.mod.incident_age_ok({"started_at": now - self.mod.MAX_INCIDENT_AGE_SECONDS}, now=now))
+        self.assertTrue(self.mod.incident_age_ok({"started_at": now + self.mod.MAX_FUTURE_SKEW_SECONDS}, now=now))
+        for bad_state in (
+            {},
+            {"started_at": None},
+            {"started_at": True},
+            {"started_at": False},
+            {"started_at": "1800000000"},
+            {"started_at": float("nan")},
+            {"started_at": float("inf")},
+            {"started_at": now + self.mod.MAX_FUTURE_SKEW_SECONDS + 1},
+            {"started_at": now - self.mod.MAX_INCIDENT_AGE_SECONDS - 1},
+        ):
+            with self.subTest(bad_state=bad_state):
+                self.assertFalse(self.mod.incident_age_ok(bad_state, now=now))
+
+        stale_state = {
+            "request_id": "pc-battery-hold-stale",
+            "started_at": int(time.time()) - self.mod.MAX_INCIDENT_AGE_SECONDS - 1,
+            "limit": 10,
+            "capacity": 9,
+            "hold_done": True,
+            "hold_rc": 0,
+            "killed": True,
+            "notified": True,
+            "shutdown_asked": False,
+            "shutdown_rc": None,
+        }
+        self.mod.save_state(stale_state)
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery", side_effect=[_ReturnedToMonitor()]) as rb_mock, \
+                mock.patch.object(self.mod, "hold") as hold_mock, \
+                mock.patch.object(self.mod, "notify_panes") as notify_mock, \
+                mock.patch.object(self.mod, "windows") as win_mock, \
+                mock.patch.object(self.mod.subprocess, "run") as run_mock, \
+                redirect_stdout(buf):
+            with self.assertRaises(_ReturnedToMonitor):
+                self.mod.main([])
+        rb_mock.assert_called_once()
+        hold_mock.assert_not_called()
+        notify_mock.assert_not_called()
+        win_mock.assert_not_called()
+        run_mock.assert_not_called()
+        self.assertFalse((self.state_dir / "state.json").exists())
+        self.assertIn("stale or invalid incident", buf.getvalue())
 
 
 if __name__ == "__main__":

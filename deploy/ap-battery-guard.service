@@ -14,8 +14,8 @@ StateDirectory=agent-platform/battery-guard
 StateDirectoryMode=0700
 Environment=TZ=UTC
 Environment="HOME=/root"
-Environment=ONT_ROLE=lead
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NoNewPrivileges=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

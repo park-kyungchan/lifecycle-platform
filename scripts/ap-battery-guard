@@ -44,6 +44,8 @@ MAX_TARGET_BYTES = 4096
 MAX_STATE_BYTES = 16384
 MAX_PATH_LEN = 1024
 MAX_LOCK_ATTEMPTS = 5
+MAX_INCIDENT_AGE_SECONDS = 1800
+MAX_FUTURE_SKEW_SECONDS = 60
 CONFIRM_POLLS = 9
 CONFIRM_SLEEP_SECONDS = 10
 CANCEL_POLLS = 12
@@ -552,6 +554,16 @@ def update_low_streak(reading, low_count, limit):
     return 0, False
 
 
+def incident_age_ok(state, now=None):
+    """Return True only when state['started_at'] is numeric (not bool) within MAX_INCIDENT_AGE_SECONDS."""
+    started_at = state.get("started_at")
+    if isinstance(started_at, bool) or not isinstance(started_at, (int, float)):
+        return False
+    cur = time.time() if now is None else now
+    age = cur - started_at
+    return -MAX_FUTURE_SKEW_SECONDS <= age <= MAX_INCIDENT_AGE_SECONDS
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     if args == ["check"]:
@@ -572,167 +584,185 @@ def main(argv=None):
         return 0
 
     try:
-        limit = battery_limit()
+        base_limit = battery_limit()
         try:
             state = load_state()
         except ValueError as exc:
             say(f"state load failed: {exc}; exiting without starting a new incident")
             return 1
-        if state is None:
-            last = None
-            low = 0
-            capacity = None
-            while True:
+        while True:
+            limit = base_limit
+            if state is None:
+                resumed = False
+                last = None
+                low = 0
+                capacity = None
+                while True:
+                    reading = read_battery()
+                    if reading is None:
+                        if last != "off":
+                            say("PC does not answer")
+                            last = "off"
+                        low = 0
+                        time.sleep(60)
+                        continue
+                    mains_online, capacity, energy_now, energy_full, power_now = reading
+                    if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
+                        mins = (
+                            ""
+                            if mains_online or not power_now
+                            else ", about %d min to %d %%"
+                            % (max(0, (energy_now - energy_full * limit / 100) / power_now * 60), limit)
+                        )
+                        say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
+                        last = (mains_online, capacity)
+                    low, triggered = update_low_streak(reading, low, limit)
+                    if triggered:
+                        break
+                    time.sleep(20 if low else 60)
+
+                now_ts = int(time.time())
+                state = {
+                    "request_id": f"pc-battery-hold-{now_ts}",
+                    "started_at": now_ts,
+                    "limit": limit,
+                    "capacity": capacity,
+                    "hold_done": False,
+                    "hold_rc": None,
+                    "killed": False,
+                    "notified": False,
+                    "shutdown_asked": False,
+                    "shutdown_rc": None,
+                }
+                save_state(state)
+                say("LIMIT reached at %d %%" % capacity)
+            else:
+                resumed = True
+                if not incident_age_ok(state):
+                    say("clearing stale or invalid incident %s; returning to normal monitoring" % state["request_id"])
+                    clear_state()
+                    state = None
+                    continue
+                limit = state.get("limit", base_limit)
+                say("resuming active incident %s" % state["request_id"])
+
+            if not state.get("hold_done"):
+                try:
+                    hold_rc, hold_detail = hold("apply", request_id=state["request_id"])
+                    say("hold: (%s, %r)" % (hold_rc, hold_detail))
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    hold_rc = -1
+                    say(f"hold error: {type(exc).__name__}")
+                state["hold_rc"] = hold_rc
+                state["hold_done"] = hold_rc == 0
+                save_state(state)
+
+            if not state.get("killed"):
+                killed_ok = False
+                try:
+                    r = subprocess.run(
+                        SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    say("sandboxes left on the PC: %s (rc=%s)" % (r.stdout.strip(), r.returncode))
+                    # pgrep -c exits 1 when zero matching processes remain (success), 0 when some remain.
+                    killed_ok = r.returncode == 1
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    say(f"sandbox kill error: {type(exc).__name__}")
+                state["killed"] = killed_ok
+                save_state(state)
+
+            if not state.get("notified"):
+                msg = build_notify_message(state.get("hold_rc"), killed_ok=bool(state.get("killed")))
+                panes, discover_ok = discover_agy_panes()
+                if discover_ok:
+                    notify_panes(panes, msg)
+                    state["notified"] = True
+                else:
+                    say("herdr discovery failed; keeping notified=False for retry")
+                    state["notified"] = False
+                save_state(state)
+
+            if not state.get("shutdown_asked"):
+                notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
+                logged_unreadable = False
+                reading = None
+                for attempt in range(CONFIRM_POLLS):
+                    reading = read_battery()
+                    if reading is not None:
+                        break
+                    if not logged_unreadable:
+                        say("battery unreadable after notify; waiting for confirmed mains state before shutdown")
+                        logged_unreadable = True
+                    if attempt + 1 < CONFIRM_POLLS:
+                        time.sleep(CONFIRM_SLEEP_SECONDS)
+                if reading is None:
+                    say("battery still unreadable after notify; not scheduling Windows shutdown")
+                    clear_state()
+                    return 0
+                if reading[0] == 1:
+                    say("mains is back: power stays on")
+                    clear_state()
+                    return 0
+                if resumed and reading[1] > limit:
+                    say(
+                        "resumed incident battery %d %% is above limit %d %%; clearing state and returning to normal monitoring"
+                        % (reading[1], limit)
+                    )
+                    clear_state()
+                    state = None
+                    continue
+                state["shutdown_asked"] = True
+                save_state(state)
+                rc = windows(notice)
+                say("shutdown asked, rc=%s" % rc)
+                state["shutdown_rc"] = rc
+                if rc == 0:
+                    save_state(state)
+                elif rc in (-1, 255):
+                    save_state(state)
+                    say("shutdown status ambiguous (rc=%s); entering cancel loop" % rc)
+                else:
+                    state["shutdown_asked"] = False
+                    save_state(state)
+                    say("shutdown command failed; not entering cancel loop")
+                    clear_state()
+                    return 0
+
+            logged_cancel_unreadable = False
+            for _ in range(CANCEL_POLLS):
+                time.sleep(CANCEL_SLEEP_SECONDS)
                 reading = read_battery()
                 if reading is None:
-                    if last != "off":
-                        say("PC does not answer")
-                        last = "off"
-                    low = 0
-                    time.sleep(60)
+                    if not logged_cancel_unreadable:
+                        say("battery unreadable during shutdown countdown; continuing to poll for mains return")
+                        logged_cancel_unreadable = True
                     continue
-                mains_online, capacity, energy_now, energy_full, power_now = reading
-                if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
-                    mins = (
-                        ""
-                        if mains_online or not power_now
-                        else ", about %d min to %d %%"
-                        % (max(0, (energy_now - energy_full * limit / 100) / power_now * 60), limit)
-                    )
-                    say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
-                    last = (mains_online, capacity)
-                low, triggered = update_low_streak(reading, low, limit)
-                if triggered:
-                    break
-                time.sleep(20 if low else 60)
-
-            now_ts = int(time.time())
-            state = {
-                "request_id": f"pc-battery-hold-{now_ts}",
-                "started_at": now_ts,
-                "limit": limit,
-                "capacity": capacity,
-                "hold_done": False,
-                "hold_rc": None,
-                "killed": False,
-                "notified": False,
-                "shutdown_asked": False,
-                "shutdown_rc": None,
-            }
-            save_state(state)
-            say("LIMIT reached at %d %%" % capacity)
-        else:
-            limit = state.get("limit", limit)
-            say("resuming active incident %s" % state["request_id"])
-
-        if not state.get("hold_done"):
-            try:
-                hold_rc, hold_detail = hold("apply", request_id=state["request_id"])
-                say("hold: (%s, %r)" % (hold_rc, hold_detail))
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                hold_rc = -1
-                say(f"hold error: {type(exc).__name__}")
-            state["hold_rc"] = hold_rc
-            state["hold_done"] = hold_rc == 0
-            save_state(state)
-
-        if not state.get("killed"):
-            killed_ok = False
-            try:
-                r = subprocess.run(
-                    SSH_PC + ["pkill -TERM -u apcheck bwrap; sleep 12; pkill -KILL -u apcheck bwrap; pgrep -c -u apcheck bwrap"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                say("sandboxes left on the PC: %s (rc=%s)" % (r.stdout.strip(), r.returncode))
-                killed_ok = r.returncode in (0, 1)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                say(f"sandbox kill error: {type(exc).__name__}")
-            state["killed"] = killed_ok
-            save_state(state)
-
-        if not state.get("notified"):
-            msg = build_notify_message(state.get("hold_rc"), killed_ok=bool(state.get("killed")))
-            panes, discover_ok = discover_agy_panes()
-            if discover_ok:
-                notify_panes(panes, msg)
-                state["notified"] = True
-            else:
-                say("herdr discovery failed; keeping notified=False for retry")
-                state["notified"] = False
-            save_state(state)
-
-        if not state.get("shutdown_asked"):
-            notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
-            logged_unreadable = False
-            reading = None
-            for attempt in range(CONFIRM_POLLS):
-                reading = read_battery()
-                if reading is not None:
-                    break
-                if not logged_unreadable:
-                    say("battery unreadable after notify; waiting for confirmed mains state before shutdown")
-                    logged_unreadable = True
-                if attempt + 1 < CONFIRM_POLLS:
-                    time.sleep(CONFIRM_SLEEP_SECONDS)
-            if reading is None:
-                say("battery still unreadable after notify; not scheduling Windows shutdown")
-                clear_state()
-                return 0
-            if reading[0] == 1:
-                say("mains is back: power stays on")
-                clear_state()
-                return 0
-            state["shutdown_asked"] = True
-            save_state(state)
-            rc = windows(notice)
-            say("shutdown asked, rc=%s" % rc)
-            state["shutdown_rc"] = rc
-            if rc == 0:
-                save_state(state)
-            elif rc in (-1, 255):
-                save_state(state)
-                say("shutdown status ambiguous (rc=%s); entering cancel loop" % rc)
-            else:
-                state["shutdown_asked"] = False
-                save_state(state)
-                say("shutdown command failed; not entering cancel loop")
-                clear_state()
-                return 0
-
-        logged_cancel_unreadable = False
-        for _ in range(CANCEL_POLLS):
-            time.sleep(CANCEL_SLEEP_SECONDS)
-            reading = read_battery()
-            if reading is None:
-                if not logged_cancel_unreadable:
-                    say("battery unreadable during shutdown countdown; continuing to poll for mains return")
-                    logged_cancel_unreadable = True
-                continue
-            logged_cancel_unreadable = False
-            if reading[0] == 1:
-                rc = windows("/a")
-                if rc == 0:
+                logged_cancel_unreadable = False
+                if reading[0] == 1:
+                    rc = windows("/a")
+                    if rc == 0:
+                        say("mains is back: shutdown called off, rc=%s" % rc)
+                        clear_state()
+                        return 0
+                    if rc in (-1, 255):
+                        say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
+                        continue
                     say("mains is back: shutdown called off, rc=%s" % rc)
                     clear_state()
                     return 0
-                if rc in (-1, 255):
-                    say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
-                    continue
+            time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
+            reading = read_battery()
+            if reading is not None and reading[0] == 1:
+                rc = windows("/a")
                 say("mains is back: shutdown called off, rc=%s" % rc)
                 clear_state()
                 return 0
-        time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
-        reading = read_battery()
-        if reading is not None and reading[0] == 1:
-            rc = windows("/a")
-            say("mains is back: shutdown called off, rc=%s" % rc)
+            say("PC still answers" if reading is not None else "PC is off")
             clear_state()
             return 0
-        say("PC still answers" if reading is not None else "PC is off")
-        clear_state()
-        return 0
     finally:
         os.close(lock_fd)
 
