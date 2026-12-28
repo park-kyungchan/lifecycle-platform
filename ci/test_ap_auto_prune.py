@@ -872,7 +872,7 @@ class ApAutoPruneTest(unittest.TestCase):
         cs = out["classes"]["agy-sessions"]
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["b5", "b6", "b0", "b1", "b2", "b3", "b4", "n5"])
         self.assertEqual((out["status"], cs["error"], cs["pruned"], cs["uploaded"]), ("degraded", None, 2, 1))
-        self.assertEqual(out["failed_ids"], [f"b{i}" for i in range(6)])
+        self.assertEqual(out["failed_ids"], ["b5", "b0", "b1", "b2", "b3", "b4"])
 
         # 5a) First enforced pass: a prune that began and then failed is the one: no second archive is pruned.
         # Sending goes on, else one archive that always fails would keep every new one on this disk (walk, seed 5724).
@@ -1340,9 +1340,35 @@ class ApAutoPruneTest(unittest.TestCase):
         (out1, p1), (out2, p2), (out3, p3) = results
         self.assertEqual((p1, out1["failed_ids"]), (["f1"], ["f1"]))
         self.assertEqual((p2, out2["failed_ids"]), (["f2"], ["f1", "f2"]))
-        self.assertEqual((p3, out3["failed_ids"]), (["h", "f1"], ["f1", "f2"]))
+        self.assertEqual((p3, out3["failed_ids"]), (["h", "f1"], ["f2", "f1"]))
         log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
         self.assertEqual((log_by_id["f1"]["state"], log_by_id["f2"]["state"], log_by_id["h"]["state"]), ("pruned", "pruned", "closed"))
+
+    # spec: specs/ap/archive.md#R65
+    def test_failing_pruned_and_once_failing_healthy_pruned_rotate_and_close_healthy(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("f0", state="pruned", size=100, prune_policy_id="pol-v3-1"),
+                       make_rec("h1", state="pruned", size=100, prune_policy_id="pol-v3-1")])
+        cfgs = [
+            {"fail_prune": ["f0"], "close_pruned": ["h1"]},
+            {"fail_prune": ["f0", "h1"], "close_pruned": ["h1"]},
+            {"fail_prune": ["f0"], "close_pruned": ["h1"]},
+            {"fail_prune": ["f0"], "close_pruned": ["h1"]},
+        ]
+        results = []
+        for cfg in cfgs:
+            self.set_archive_cfg(cfg)
+            (self.state / "archive_calls.jsonl").unlink(missing_ok=True)
+            (self.state / "ont_calls.jsonl").unlink(missing_ok=True)
+            out = self.run_runner()
+            results.append((out, [c[1] for c in self.archive_calls() if c[0] == "prune"]))
+        (o1, p1), (o2, p2), (o3, p3), (o4, p4) = results
+        self.assertEqual((p1, o1["failed_ids"]), (["f0"], ["f0"]))
+        self.assertEqual((p2, o2["failed_ids"]), (["h1"], ["f0", "h1"]))
+        self.assertEqual((p3, o3["failed_ids"]), (["f0"], ["h1", "f0"]))
+        self.assertEqual((p4, o4["failed_ids"]), (["h1", "f0"], ["f0"]))
+        log_by_id = {o["id"]: o for o in (json.loads(l) for l in (self.state / "log.jsonl").read_text().splitlines() if l.strip())}
+        self.assertEqual((log_by_id["f0"]["state"], log_by_id["h1"]["state"]), ("pruned", "closed"))
 
 
 if __name__ == "__main__":
