@@ -53,6 +53,10 @@ def is_closed_ok(rc, res, expected_verdict=None):
             and (expected_verdict is None or res.get("verdict") == expected_verdict))
 def gate_lists_valid(res, keys):
     return all(isinstance(res.get(k), list) and all(isinstance(x, str) and x for x in res[k]) for k in keys)
+def needs_block(weak_items):
+    return "## Needs the owner's word\n" + "\n".join(f"- {it['file']}: {it['answer']}" for it in weak_items) + "\n\n"
+def weakened_block(weakened):
+    return ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
 LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
 if a.lead_decision is not None and not LEAD_DECISION_RE.fullmatch(a.lead_decision):
     fail("lead_decision_invalid", a.lead_decision)
@@ -383,10 +387,10 @@ def check_same_family_guard(has_gates):
                 f"{a.author_model} wrote a guarded change on {repo}#{a.pr}; pass --owner-word <key> "
                 f"(target {repo}#{a.pr}:same_family_review, class bypass_merge)",
             )
-def check_store_for_admit(report_sha, prompt_sha, on_fail=None):
+def check_store_for_admit(report_sha, prompt_sha, repair_sha, on_fail=None):
     if on_fail is None: on_fail = fail
     q = {"object_type": "review", "where": {"all": [{"eq": ["kind", "packet"]}, {"eq": ["head", head]}, {"eq": ["status", "closed"]}]}, "limit": 200}
-    seen, matching_abandoned, repairs = set(), [], []
+    seen, matching_words, repairs = set(), [], []
     for _ in range(20):
         or_r = run(["ont", "search"], input=json.dumps(q))
         if or_r.returncode != 0 or not or_r.stdout.strip():
@@ -420,18 +424,20 @@ def check_store_for_admit(report_sha, prompt_sha, on_fail=None):
                     key = (o.get("id") or {}).get("native_key") if isinstance(o.get("id"), dict) else "unknown"
                     on_fail("already_admitted", f"report {report_sha[:12]} already accepted as {key}")
             if rv_repo.lower() == repo.lower() and type(rv_pr) is int and rv_pr == a.pr:
-                if rv_verdict == "abandoned" and rv_prompt_sha == prompt_sha:
-                    matching_abandoned.append(parse_utc_ts(rv_closed or rv_started))
-                elif rv_verdict == "repair":
-                    repairs.append(parse_utc_ts(rv_closed or rv_started))
+                if rv_verdict == "repair":
+                    ts = parse_utc_ts(rv_closed or rv_started)
+                    if rv_prompt_sha == prompt_sha and rv_sha == repair_sha:
+                        matching_words.append(ts)
+                    else:
+                        repairs.append(ts)
         cont = res.get("continuation")
         if not cont:
-            if not matching_abandoned:
-                on_fail("word_review_missing", f"no abandoned review for {repo}#{a.pr} head {head[:8]} with prompt_sha256 {prompt_sha[:12]}")
+            if not matching_words:
+                on_fail("word_review_missing", f"no repair review for {repo}#{a.pr} head {head[:8]} with prompt_sha256 {prompt_sha[:12]}")
             if repairs:
-                if any(t is None for t in matching_abandoned) or any(t is None for t in repairs):
+                if any(t is None for t in matching_words) or any(t is None for t in repairs):
                     on_fail("head_superseded", f"repair review exists on {repo}#{a.pr} head {head[:8]} and timestamp could not be compared")
-                if max(repairs) >= min(matching_abandoned):
+                if max(repairs) >= min(matching_words):
                     on_fail("head_superseded", f"newer repair review exists on {repo}#{a.pr} head {head[:8]}")
             return
         if not isinstance(cont, str) or cont in seen: on_fail("store_unreadable", "store lookup continuation invalid")
@@ -531,6 +537,10 @@ def run_admit():
     if sorted(gres["weakened"]) != sorted(w["file"] for w in m_weak):
         fail("gate_list_changed", f"weakened files changed: recorded {sorted(w['file'] for w in m_weak)}, live {sorted(gres['weakened'])}")
     check_same_family_guard(gate_files)
+    prefix_b = f"Verdict: accept\n{head}\n\n{needs_block(m_weak)}".encode("utf-8")
+    if not rep_bytes.startswith(prefix_b) or not rep_bytes.endswith(b"\n"):
+        fail("word_meta_invalid", "report header does not match weakened metadata")
+    repair_sha = sha256_bytes(f"Verdict: repair\n{head}\n\n{weakened_block(sorted(gres['weakened']))}".encode("utf-8") + rep_bytes[len(prefix_b):])
     lock_path = f"{os.path.realpath(admit_rep)}.admit.lock"
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -538,7 +548,7 @@ def run_admit():
         fail("admit_lock_failed", str(exc))
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        check_store_for_admit(m_rep_sha, m_prompt_sha)
+        check_store_for_admit(m_rep_sha, m_prompt_sha, repair_sha)
         base_req = {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": m_effort, "prompt": m_prompt, "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"again": a.again} if a.again else {})}
         attempts = [m_round if m_round > 1 else None] + list(range(max(2, m_round + 1), 100))
         for att in attempts:
@@ -551,10 +561,10 @@ def run_admit():
                 break
             ecode = (started.get("error") or {}).get("code", "start_refused")
             if ecode != "review_already_closed": fail(ecode, json.dumps(started))
-            check_store_for_admit(m_rep_sha, m_prompt_sha)
+            check_store_for_admit(m_rep_sha, m_prompt_sha, repair_sha)
         else:
             fail("review_already_closed", "no free attempt left (2..99)")
-        check_store_for_admit(m_rep_sha, m_prompt_sha, on_fail=abandon)
+        check_store_for_admit(m_rep_sha, m_prompt_sha, repair_sha, on_fail=abandon)
         close_or_abandon("accept", a.gate_word, retry_unread=True, gate_notes=gres)
     finally:
         try: fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -922,8 +932,7 @@ def finish_word(body, weak_files, gate_notes):
     if any(i not in part_served for i in range(len(parts))):
         abandon("model_downgraded", "missing verified reviewer model record for one or more parts")
     weak_items = weakened_items_from(body, weak_files)
-    needs = "## Needs the owner's word\n" + "\n".join(f"- {it['file']}: {it['answer']}" for it in weak_items) + "\n\n"
-    rep_text = f"Verdict: accept\n{head}\n\n{needs}{body}\n"
+    rep_text = f"Verdict: accept\n{head}\n\n{needs_block(weak_items)}{body}\n"
     rep_bytes = rep_text.encode("utf-8")
     try: write_atomic(rep, rep_bytes)
     except OSError as exc: abandon("word_write_failed", str(exc))
@@ -941,14 +950,23 @@ def finish_word(body, weak_files, gate_notes):
         abandon("model_downgraded", "missing served_models for word review")
     trace_ids = sorted(set(list(part_traces.values()) + gate_traces))
     meta = {"repository": repo, "pull_request": a.pr, "head": head, "base": base, "report": os.path.abspath(rep), "report_sha256": sha256_bytes(rep_bytes), "prompt": os.path.abspath(prompt_path), "prompt_sha256": prompt_sha, "goal_sha256": goal_sha256, "intent": a.intent, "unit": a.unit, "round": a.round, "effort": effort, "verdict": "accept", "reviewer_model": model, "reviewer_family": model_family, "author_model": a.author_model, "author_family": author_family, "model_downgraded": False, "served_models": served, "trace_ids": trace_ids, "unread_parts": [], "gate_files": sorted(check_res["files"]), "weakened": weak_items}
-    sidecar_path = rep + ".word.json"
-    try: write_atomic(sidecar_path, json.dumps(meta, indent=2) + "\n")
-    except OSError as exc: abandon("word_write_failed", str(exc))
-    arc, ares = ap("close", {**who, "verdict": "abandoned"})
-    if not is_closed_ok(arc, ares, "abandoned"):
+    sidecar_path, repair_rep = rep + ".word.json", rep + ".repair.md"
+    try:
+        write_atomic(sidecar_path, json.dumps(meta, indent=2) + "\n")
+        write_atomic(repair_rep, f"Verdict: repair\n{head}\n\n{weakened_block(weak_files)}{body}\n")
+    except OSError as exc:
+        for fp in (sidecar_path, repair_rep):
+            try: os.unlink(fp)
+            except OSError: pass
+        abandon("word_write_failed", str(exc))
+    try: arc, ares = ap("close", {**who, "report": repair_rep})
+    finally:
+        try: os.unlink(repair_rep)
+        except OSError: pass
+    if not is_closed_ok(arc, ares, "repair"):
         try: os.unlink(sidecar_path)
         except OSError: pass
-        fail((ares.get("error") or {}).get("code", "close_refused"), f"word report kept at {rep}; close abandoned failed: {json.dumps(ares)}")
+        fail((ares.get("error") or {}).get("code", "close_refused"), f"word report kept at {rep}; close repair failed: {json.dumps(ares)}")
     if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": "word"}), encoding="utf-8")
     print(rep_text, end="")
     if gate_notes:
@@ -971,8 +989,7 @@ def ask_missing_gates(i, text, miss):
     cleaned = defuse_gates(text, miss)
     return (close_fence(cleaned) + "\n\n" + extra).strip() if extra else cleaned
 def write_rep(v, body, weakened=()):
-    findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
-    Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+    Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{weakened_block(weakened)}{body}\n", encoding="utf-8")
 def gate_read_refused_msg(err):
     code, payload = err
     if code == "gate_files_unread":
