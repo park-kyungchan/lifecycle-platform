@@ -956,7 +956,7 @@ class AgyPrunePolicyTests(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R64
     def test_reopened_mid_delete_stops_after_two_files(self):
-        for kind in ("active_id", "wal_bytes"):
+        for kind in ("active_id", "wal_bytes", "db_open"):
             with self.subTest(kind=kind):
                 r = self._subroot(f"reopen-{kind}")
                 nd = os.path.join(r, "work", "plain")
@@ -980,16 +980,26 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
                 h.write_log([h.rec])
 
-                unlinked = []
-                fired = [False]
+                clock, holder, unlinked, fired = [100.0], [], [], [False]
 
                 def spy(name, _fd):
                     unlinked.append(name)
                     if len(unlinked) == 2 and not fired[0]:
                         fired[0] = True
-                        self._apply_recheck_mutation(kind, h, UUID_1)
+                        if kind == "db_open":
+                            p = subprocess.Popen([sys.executable, "-c", "import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); print('r',flush=True); sys.stdin.readline()", h.unit_files[UUID_1]["db"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                            assert p.stdout.readline().strip() == "r"
+                            holder.append(p)
+                        else:
+                            self._apply_recheck_mutation(kind, h, UUID_1)
+                        if kind == "active_id":
+                            clock[0] += 1.0
 
-                out = h.run(unlink_spy=spy)
+                try:
+                    out = h.run(mono_fn=lambda: clock[0], unlink_spy=spy)
+                finally:
+                    for p in holder:
+                        p.stdin.close(); p.stdout.close(); p.wait(timeout=5)
                 all_paths = extra_files + [h.unit_files[UUID_1]["db"]]
                 gone = [p for p in all_paths if not os.path.lexists(p)]
                 kept = [p for p in all_paths if os.path.lexists(p)]
@@ -998,7 +1008,7 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 self.assertEqual(len(gone), 2, f"{kind}: gone={gone}")
                 self.assertEqual(len(kept), 5, f"{kind}: kept={kept}")
                 self.assertTrue(os.path.lexists(h.unit_files[UUID_1]["db"]))
-                if kind == "active_id":
+                if kind in ("active_id", "db_open"):
                     self.assertEqual(out["kept_protected"], 5)
                     self.assertEqual(out.get("kept_held", 0), 0)
                 else:
@@ -2133,7 +2143,7 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
                 self.assertTrue(os.path.lexists(target) and os.path.lexists(h.unit_files[UUID_1]["db"]), out)
                 self.assertEqual((out["deleted"], out["kept_open"], out["kept_with_session"], out["kept_protected"]), (0, 0, 0, 3) if mode == "error" else (1, 1, 1, 0), out)
         h, scans, orig_open = _prep("proc-scan-300", 299), [0], self.ap.open_inodes
-        with mock.patch.object(self.ap, "open_inodes", side_effect=lambda: (scans.__setitem__(0, scans[0] + 1) or orig_open())): out = h.run()
+        with mock.patch.object(self.ap, "open_inodes", side_effect=lambda: (scans.__setitem__(0, scans[0] + 1) or orig_open())): out = h.run(mono_fn=lambda: 100.0)
         self.assertEqual((out["deleted"], scans[0]), (300, 3), out)
 
 

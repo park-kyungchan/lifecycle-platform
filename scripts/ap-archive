@@ -4084,6 +4084,7 @@ def do_close(rid, opts):
 
 
 POLICY_RECHECK_INTERVAL_S = 5.0
+PRUNE_SESSION_PROC_INTERVAL_S = 1.0
 _UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:[Zz]|\+00:00)")
 def _parse_utc_time(raw):
     m = _UTC_RE.fullmatch(raw) if isinstance(raw, str) else None
@@ -4255,6 +4256,13 @@ def do_prune_policy(rid, opts):
         try: act = _active_agy_session_ids()
         except Stop: act = None
         return "proc_unreadable" if (act is None or open_inos is None) else ("active" if sid.lower() in act else ("held" if _agy_conv_check(key, db_rel) != "ok" else None))
+    def _db_block(key, db_rel):
+        if not db_rel or isinstance(got := walk_parent(db_rel), str): return "held"
+        fd, name = got
+        try: st = os.stat(name, dir_fd=fd, follow_symlinks=False); lres = _lease_free(fd, name, st) if stat.S_ISREG(st.st_mode) else "changed"
+        except OSError: return "held"
+        finally: os.close(fd)
+        return {"open": "active", "proc_unreadable": "proc_unreadable"}.get(lres, "held") if lres != "free" else ("held" if _agy_conv_check(key, db_rel) != "ok" else None)
     orig_rec, marked = rec, False
     try:
         for key, sid, db_rel, brain_dir, rs in units:
@@ -4286,15 +4294,17 @@ def do_prune_policy(rid, opts):
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
             if not rec.get("prune_begun"): m = dict(rec, prune_begun=policy_key); state.append(m); rec, marked = m, True
-            open_inos = open_inodes()
+            last_scan, open_inos = time.monotonic(), open_inodes()
             if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
             if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
             stopped = False
             for n, r in enumerate(todo):
-                if r["path"] == db_rel:
-                    open_inos = open_inodes()
-                    if (blk := "proc_unreadable" if open_inos is None else _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo[n:]); stopped = True; break
+                now_m, is_db, blk = time.monotonic(), r["path"] == db_rel, None
+                if is_db or (n > 0 and now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S):
+                    last_scan, open_inos = now_m, open_inodes()
+                    blk = "proc_unreadable" if open_inos is None else _live_block(key, sid, db_rel, open_inos)
+                if (blk := blk or (None if is_db else _db_block(key, db_rel))): _keep_reason(blk, todo[n:]); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1
                 elif s == "deleted": counts["deleted"] += 1; counts["bytes_freed"] += r["size"]

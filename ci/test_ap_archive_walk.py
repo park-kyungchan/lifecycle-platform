@@ -1957,13 +1957,13 @@ class ApArchiveWalkTest(unittest.TestCase):
             ],
         }
         events = [
-            # Run 1: unit 0 deletes f0.txt (hook 12), kept kill at db open_inodes (hook 13).
-            {"at_hook": 13, "kind": "kill", "unit_idx": 0, "file_idx": 0},
-            # Run 2: unit 0 deletes db (hook 28), dropped kill at unit 1 active (hook 29).
-            {"at_hook": 29, "kind": "kill", "unit_idx": 1, "file_idx": 1},
-            # Run 3: unit 0 enters active (hook 32), stop written; unit 0 has no files left,
+            # Run 1: unit 0 deletes f0.txt (hook 13), kept kill at db open_inodes (hook 14).
+            {"at_hook": 14, "kind": "kill", "unit_idx": 0, "file_idx": 0},
+            # Run 2: unit 0 deletes db (hook 29), dropped kill at unit 1 active (hook 30).
+            {"at_hook": 30, "kind": "kill", "unit_idx": 1, "file_idx": 1},
+            # Run 3: unit 0 enters active (hook 33), stop written; unit 0 has no files left,
             # so unit 1 hits STOP before any new delete.
-            {"at_hook": 32, "kind": "stop", "unit_idx": 0, "file_idx": 0},
+            {"at_hook": 33, "kind": "stop", "unit_idx": 0, "file_idx": 0},
         ]
         stats = {"kill_dropped_excused": 0, "runs": []}
         res = _run_walk2(ap, scenario, events, stats=stats)
@@ -2014,10 +2014,10 @@ class ApArchiveWalkTest(unittest.TestCase):
             ],
         }
         events = [
-            # Run 1: unit 0 deletes f0.txt (hook 12), dropped kill at db open_inodes (hook 13).
-            {"at_hook": 13, "kind": "kill", "unit_idx": 0, "file_idx": 1},
-            # Run 2: kept kill in first ont_raw (hook 14), before the try.
-            {"at_hook": 14, "kind": "kill", "unit_idx": 0, "file_idx": 0},
+            # Run 1: unit 0 deletes f0.txt (hook 13), dropped kill at db open_inodes (hook 14).
+            {"at_hook": 14, "kind": "kill", "unit_idx": 0, "file_idx": 1},
+            # Run 2: kept kill in first ont_raw (hook 15), before the try.
+            {"at_hook": 15, "kind": "kill", "unit_idx": 0, "file_idx": 0},
         ]
         stats = {"kill_dropped_excused": 0, "runs": []}
         res = _run_walk2(ap, scenario, events, stats=stats)
