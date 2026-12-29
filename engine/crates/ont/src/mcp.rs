@@ -140,6 +140,7 @@ pub(crate) fn catch_call_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 enum ToolOp {
     Read(Op),
     ListActions,
+    ActionOptions,
     Validate,
     Apply,
 }
@@ -163,13 +164,13 @@ fn tools() -> Vec<Tool> {
         Tool {
             op: ToolOp::Read(Op::Describe),
             spec: json!({"name":"ont_describe",
-         "description":"Call first: {} indexes what this caller may read; details by scope (domain, object_type, action_type, function, view), paged by continuation. Includes schema pins and authorization_revision.",
+         "description":"Call first: {} indexes readable schema; args scope/page.",
          "inputSchema":{"type":"object","properties":{"domain":s,"object_type":s,"action_type":s,"function":s,"view":s,"continuation":s}}}),
         },
         Tool {
             op: ToolOp::Read(Op::Get),
             spec: json!({"name":"ont_get",
-         "description":"Head and newest 100 observations in append order, head last; result.basis.older_omitted counts older ones left out. id: objects[].id from ont_search. Hidden and missing both return unavailable. Includes schema pins and authorization_revision.",
+         "description":"Head + newest 100 obs, head last; basis.older_omitted counts older. id: objects[].id. Hidden/missing: unavailable.",
          "inputSchema":{"type":"object","required":["id"],"properties":{"id":id}}}),
         },
         Tool {
@@ -186,15 +187,24 @@ fn tools() -> Vec<Tool> {
         Tool {
             op: ToolOp::Read(Op::Index),
             spec: json!({"name":"ont_index",
-         "description":"Index installed sources and append what changed; counts per source; failed source gives isError. sources: names (default all). One run at a time (index_busy). Includes schema pins and authorization_revision.",
+         "description":"Index sources, append what changed (default all). Failed: isError; busy: index_busy.",
          "inputSchema":{"type":"object","properties":{"sources":{"type":"array","items":s,"minItems":1}}}}),
         },
         Tool {
             op: ToolOp::ListActions,
             spec: json!({
                 "name":"ont_action_list",
-                "description":"List action types with parameters and criteria codes; optional domain from ont_describe. Use this list for action_type and parameter names in ont_action_validate and ont_action_apply. Object ids come from ont_search.",
+                "description":"List action types with parameters and criteria codes; domain from ont_describe.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"domain":s}}
+            }),
+        },
+        Tool {
+            op: ToolOp::ActionOptions,
+            spec: json!({
+                "name":"ont_action_options",
+                "description":"Object options (criteria only, rules not checked): open, blocked, ambiguous. Use ont_action_validate for rules.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],
+                    "properties":{"id":id,"action_type":s,"role":actor}}
             }),
         },
         Tool {
@@ -219,7 +229,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Read(Op::Log),
             spec: json!({
                 "name":"ont_log",
-                "description":"Applied actions (outcome applied, default) or recorded refusals (outcome refused, with code and failed criteria), newest first. Filters: action_type, since/until (UTC 2026-11-17T00:00:00Z), actor members e.g. {\"role\":\"verifier\"}, actor_trust (uid|door|self_reported); parameters:true adds parameters; limit 1-1000 (default 100); continuation pages. Rows outside your grants count in withheld.",
+                "description":"applied (default) or refused (with code, failed criteria), newest first. since/until: UTC 2026-11-17T00:00:00Z; actor e.g. {\"role\":\"verifier\"}; parameters:true adds parameters; default limit 100; continuation pages. Unseen rows count in withheld.",
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"outcome":{"enum":["applied","refused"]},"action_type":s,"since":s,"until":s,
                         "actor":{"type":"object","additionalProperties":s},"actor_trust":{"enum":["uid","door","self_reported"]},"parameters":{"type":"boolean"},
@@ -230,7 +240,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Read(Op::Fn),
             spec: json!({
                 "name":"ont_fn",
-                "description":"Call a function from ont_describe functions: name, parameters as declared there, domain when several domains declare it. Answers {function,domain,answer,elapsed_ms}; reads only.",
+                "description":"Call ont_describe fn; domain if shared. {function,domain,answer,elapsed_ms}; read-only.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["name"],
                     "properties":{"name":s,"domain":s,"parameters":{"type":"object"}}}
             }),
@@ -477,11 +487,13 @@ impl<'a> Server<'a> {
         // before the request struct parses the rest (`Err` for a wrong type).
         let mut arguments = arguments.clone();
         let role = match (op, arguments.as_object_mut()) {
-            (ToolOp::Validate | ToolOp::Apply, Some(object)) => match object.remove("role") {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(role)) => Ok(Some(role)),
-                Some(_) => Err(()),
-            },
+            (ToolOp::ActionOptions | ToolOp::Validate | ToolOp::Apply, Some(object)) => {
+                match object.remove("role") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(role)) => Ok(Some(role)),
+                    Some(_) => Err(()),
+                }
+            }
             _ => Ok(None),
         };
         // The server's role: `X-Ont-Role` remotely, else `ONT_ROLE`.
@@ -555,6 +567,7 @@ impl<'a> Server<'a> {
             ToolOp::Read(Op::Log) => crate::usage::Command::Log,
             ToolOp::Read(Op::Fn) => crate::usage::Command::Fn,
             ToolOp::ListActions => crate::usage::Command::ActionList,
+            ToolOp::ActionOptions => crate::usage::Command::ActionOptions,
             ToolOp::Validate => crate::usage::Command::ActionValidate,
             ToolOp::Apply => crate::usage::Command::ActionApply,
         };
@@ -571,6 +584,11 @@ impl<'a> Server<'a> {
                 ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
                     .map_err(Failure::from)
                     .and_then(|req| crate::action::list_actions(&ctx, &req)),
+                ToolOp::ActionOptions => check_role().and_then(|()| {
+                    crate::action::ActionOptionsRequest::parse(request.as_bytes())
+                        .map_err(Failure::from)
+                        .and_then(|req| crate::action::action_options(&ctx, &req))
+                }),
                 ToolOp::Validate => check_request_id(arguments, false)
                     .and_then(|()| check_role())
                     .and_then(|()| {
@@ -660,6 +678,11 @@ impl Server<'_> {
             ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
                 .map_err(Failure::from)
                 .and_then(|req| crate::action::list_actions_sql(ctx, &req, dir)),
+            ToolOp::ActionOptions => check_role().and_then(|()| {
+                crate::action::ActionOptionsRequest::parse(request.as_bytes())
+                    .map_err(Failure::from)
+                    .and_then(|req| crate::action::action_options_sql(ctx, &req, dir))
+            }),
             ToolOp::Validate => check_request_id(arguments, false)
                 .and_then(|()| check_role())
                 .and_then(|()| {
