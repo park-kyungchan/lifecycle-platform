@@ -21,7 +21,12 @@
 #      restored_counts_differ, dump_counts_missing or dump_counts_invalid) and fills local_counts from it,
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
-#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
+#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed),
+#   6. for domain `work` (and database `corpus` on PostgreSQL) only, before cleanup: streams the newest
+#      live-copy-*.tar.gz.gpg from <remote>:vps-live-copy-enc through gpg and gzip without unpacking to disk,
+#      verifies remote size/MD5 and filename SHA-256 prefix, and requires RESTORE.txt, archive-state/log.jsonl
+#      and host-state/ (recording live_copy; failing live_copy_old when >26 hours old or live_copy_unreadable
+#      after the database drill records its result).
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
 # through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure) in the store of the settings,
 # or in the one that AP_DRILL_RECORD_STORE names: the store of the Academy has no such action.
@@ -833,6 +838,103 @@ PY
   fi
 fi
 
+# 6c. For domain `work` (and database `corpus` on PostgreSQL) only, stream-verify the newest encrypted live copy before cleanup.
+# Failure sets fail_code only after step 8 so the DB drill keeps its own eval_run and summary fields.
+live_copy_json=""
+live_copy_code=""
+if [ "$domain" = work ] && { [ "$store_backend" != postgresql ] || [ "$pg_database" = corpus ]; } && [ -z "$fail_code" ] && [ -n "$work_dir" ]; then
+  rm -f -- "$enc_local" "$plain_local"
+  warm_gpg_agent "$work_dir/gnupg"
+  live_copy_json=$(python3 -I - "${remote%%:*}:vps-live-copy-enc" "$at" "$work_dir" <<'PY'
+import datetime as dt, gzip, hashlib, json, os, re, subprocess, sys, tarfile
+
+live_remote, now_raw, work_dir = sys.argv[1:4]
+NAME_RE = re.compile(r"^live-copy-([0-9]{8}T[0-9]{6}Z)-([0-9a-f]{12})\.tar\.gz\.gpg$")
+enc_path = os.path.join(work_dir, "live-copy.tar.gz.gpg")
+
+def emit(ok, code=None, reason=None, age_hours=None, size=None, files=None):
+    obj = {"ok": ok, **({} if code is None else {"code": code}), **({} if reason is None else {"reason": reason}),
+           **({} if age_hours is None else {"age_hours": round(age_hours, 1)}),
+           **({} if size is None else {"bytes": size}), **({} if files is None else {"files": files})}
+    print(json.dumps(obj, separators=(",", ":")))
+    sys.exit(0)
+
+class HashingReader:
+    def __init__(self, stream): self.stream, self.h, self.n = stream, hashlib.sha256(), 0
+    def read(self, size=-1):
+        chunk = self.stream.read(size)
+        if chunk: self.h.update(chunk); self.n += len(chunk)
+        return chunk
+
+try:
+    ls = subprocess.run(["rclone", "lsf", live_remote, "--include", "live-copy-*.tar.gz.gpg", "--format", "hsp", "--hash", "MD5"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    if ls.returncode != 0: emit(False, "live_copy_unreadable", "list_failed")
+    records = {}
+    for line in ls.stdout.splitlines():
+        parts = line.split(";", 2)
+        if len(parts) != 3:
+            if NAME_RE.fullmatch(line.strip()): emit(False, "live_copy_unreadable", "bad_record")
+            continue
+        if NAME_RE.fullmatch(parts[2]): records.setdefault(parts[2], []).append((parts[1].strip(), parts[0].strip().lower()))
+    if not records: emit(False, "live_copy_unreadable", "no_live_copy")
+    name = sorted(records)[-1]
+    m = NAME_RE.fullmatch(name)
+    try:
+        age_s = (dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ") - dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ")).total_seconds()
+    except ValueError: emit(False, "live_copy_unreadable", "bad_stamp")
+    age_h = age_s / 3600.0
+    if age_s > 26 * 3600: emit(False, "live_copy_old", "too_old", age_h)
+    if age_s < -3600: emit(False, "live_copy_unreadable", "future_stamp", age_h)
+    rows = records[name]
+    try:
+        rec_size, rec_md5 = int(rows[0][0]), rows[0][1]
+        if rec_size <= 0 or len(rec_md5) != 32 or any(int(s) != rec_size or h != rec_md5 for s, h in rows):
+            emit(False, "live_copy_unreadable", "bad_record", age_h)
+    except ValueError: emit(False, "live_copy_unreadable", "bad_record", age_h)
+    cp = subprocess.run(["rclone", "copyto", f"{live_remote}/{name}", enc_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, check=False)
+    if cp.returncode != 0 or not os.path.isfile(enc_path) or os.path.getsize(enc_path) == 0:
+        emit(False, "live_copy_unreadable", "copy_failed", age_h)
+    if os.path.getsize(enc_path) != rec_size: emit(False, "live_copy_unreadable", "size_mismatch", age_h)
+    with open(enc_path, "rb") as ef:
+        if hashlib.file_digest(ef, "md5").hexdigest() != rec_md5: emit(False, "live_copy_unreadable", "md5_mismatch", age_h)
+    gpg_env = {k: v for k, v in os.environ.items() if k not in ("GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    gpg_env["GNUPGHOME"] = os.path.join(work_dir, "gnupg")
+    proc = subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--ignore-time-conflict", "--ignore-valid-from", "--decrypt", enc_path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gpg_env)
+    files, seen, tar_err, hr = 0, set(), False, HashingReader(proc.stdout)
+    try:
+        with gzip.GzipFile(fileobj=hr, mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if member.isfile():
+                        files += 1
+                        if member.name == "RESTORE.txt": seen.add("restore")
+                        elif member.name == "archive-state/log.jsonl": seen.add("archive")
+                        elif member.name.startswith("host-state/") and member.name != "host-state/ABSENT.txt": seen.add("host")
+            while gz.read(65536): pass
+        while hr.read(65536): pass
+    except Exception: tar_err = True
+    finally:
+        if proc.stdout is not None: proc.stdout.close()
+        try: rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired: proc.kill(); rc = proc.wait(timeout=5)
+    if rc != 0 or hr.n == 0: emit(False, "live_copy_unreadable", "decrypt_failed", age_h)
+    if hr.h.hexdigest()[:12] != m.group(2): emit(False, "live_copy_unreadable", "sha_mismatch", age_h)
+    if tar_err: emit(False, "live_copy_unreadable", "bad_archive", age_h)
+    if len(seen) != 3: emit(False, "live_copy_unreadable", "missing_required", age_h, hr.n, files)
+    emit(True, age_hours=age_h, size=hr.n, files=files)
+except Exception: emit(False, "live_copy_unreadable", "internal_error")
+finally:
+    try:
+        if os.path.exists(enc_path): os.unlink(enc_path)
+    except OSError: pass
+PY
+  ) || live_copy_json='{"ok":false,"code":"live_copy_unreadable","reason":"internal_error"}'
+  live_copy_code=$(python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); print("" if d.get("ok") else (d.get("code") or "live_copy_unreadable"))' "$live_copy_json" 2> /dev/null) || live_copy_code=live_copy_unreadable
+fi
+
 # 7. Remove ephemeral key material and decrypted database from /dev/shm before recording to the store.
 cleanup
 work_dir=""
@@ -902,11 +1004,15 @@ elif [ -z "$fail_code" ]; then
   fail_code=record_eval_failed
 fi
 
+if [ -z "$fail_code" ] && [ -n "$live_copy_code" ]; then
+  fail_code=$live_copy_code
+fi
+
 # Emit one compact JSON summary line (no secrets or raw command stderr).
-python3 -I - "$at" "$fail_code" "$remote_file" "$sha_prefix" "$inspect_json" "$eval_recorded" "$archive_json" <<'PY'
+python3 -I - "$at" "$fail_code" "$remote_file" "$sha_prefix" "$inspect_json" "$eval_recorded" "$archive_json" "$live_copy_json" <<'PY'
 import json, sys
 
-at, fail_code, remote_file, sha_prefix, inspect_raw, eval_rec, archive_raw = sys.argv[1:8]
+at, fail_code, remote_file, sha_prefix, inspect_raw, eval_rec, archive_raw, live_copy_raw = sys.argv[1:9]
 insp = json.loads(inspect_raw) if inspect_raw else {}
 arch = json.loads(archive_raw) if archive_raw else None
 out = {
@@ -927,6 +1033,8 @@ out = {
 if "count_differences" in insp:
     out["count_differences"] = insp["count_differences"]
     out["count_differences_total"] = insp["count_differences_total"]
+if live_copy_raw:
+    out["live_copy"] = json.loads(live_copy_raw)
 print(json.dumps(out, separators=(",", ":")))
 PY
 
