@@ -5774,6 +5774,144 @@ mod tests {
         assert_eq!(blocked[0]["code"], "revision_conflict", "{result}");
     }
 
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn apply_and_batch_own_domain_replay_skips_other_domain_snapshot() {
+        // spec: specs/ont/action-sql.md#R5
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ont-action-replay-order-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desk = |version: u64, with_note: bool| {
+            let mut props = serde_json::Map::new();
+            props.insert("text".into(), json!({"type": "string", "required": true}));
+            if with_note {
+                props.insert("note".into(), json!({"type": "string", "required": false}));
+            }
+            serde_json::to_vec(&json!({
+                "format": "ontology-schema/v1",
+                "domain": "desk",
+                "version": version,
+                "namespace": {"instance": "vps://palantirkc", "account": "desk"},
+                "scope_keys": [],
+                "object_types": {
+                    "memo": {
+                        "description": "A memo.",
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "title": "text",
+                        "properties": props
+                    }
+                },
+                "action_types": {
+                    "write_memo": {
+                        "description": "Write a memo.",
+                        "parameters": {"text": {"type": "string", "required": true}},
+                        "submission_criteria": [],
+                        "rules": [{"create_object": "memo", "set": {"text": "$text"}}]
+                    }
+                },
+                "grants": [{
+                    "principal": "agent",
+                    "scope": {},
+                    "read": ["memo"],
+                    "derive": ["memo"],
+                    "actions": ["write_memo"]
+                }]
+            }))
+            .unwrap()
+        };
+        let work_bytes = include_bytes!("../tests/fixtures/action-work.json");
+        {
+            let mut s = ont_sql::Store::open(&dir).unwrap();
+            s.install_schema(
+                work_bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+            s.install_schema(
+                &desk(1, false),
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        }
+        let ctx = Context::new(dir.join("no-store").join("store.sqlite"), 1000);
+        let identity = ctx.identity().unwrap();
+        let req = ApplyActionRequest {
+            op: None,
+            action_type: "create_tag".into(),
+            domain: None,
+            parameters: json!({"label": "a"}),
+            agent: None,
+            session: None,
+            expected: None,
+            request_id: Some("own-1".into()),
+        };
+        let batch_req = ApplyBatchRequest {
+            op: None,
+            domain: None,
+            request_id: "batch-1".into(),
+            agent: None,
+            session: None,
+            actions: vec![BatchItem {
+                action_type: "create_tag".into(),
+                parameters: json!({"label": "b"}),
+                expected: None,
+                request_id: "i-1".into(),
+            }],
+        };
+        apply_action_sql(&ctx, &req, &dir).unwrap();
+        apply_batch_sql(&ctx, &batch_req, &dir).unwrap();
+        // Open store pinning desk v1, then advance desk to v2 so store.snapshot("desk") is store_busy.
+        let mut stale = crate::sql::open(&dir).unwrap();
+        ont_sql::Store::open(&dir)
+            .unwrap()
+            .install_schema(
+                &desk(2, true),
+                &ont_sql::Install {
+                    installed_at: 2,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let mut found = None;
+        let mut calls = FunctionCalls::default();
+        let ans = apply_found_sql(
+            &ctx, &identity, &req, &dir, &mut stale, &mut found, &mut calls,
+        )
+        .unwrap();
+        match ans {
+            Answer::Enveloped { result, .. } => assert_eq!(result["outcome"], "already_applied"),
+            other => panic!("expected already_applied, got {other:?}"),
+        }
+        let mut batch_found = BatchFound::default();
+        let bans = batch_found_sql(
+            &ctx,
+            &identity,
+            &batch_req,
+            &dir,
+            &mut stale,
+            &mut batch_found,
+        )
+        .unwrap();
+        match bans {
+            Answer::Enveloped { result, .. } => assert_eq!(result["outcome"], "already_applied"),
+            other => panic!("expected already_applied, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // spec: specs/ont/action-sql.md#R8
     #[test]
     fn apply_and_batch_report_schema_version_from_tx_and_skip_store_commit_unknown_refusal() {

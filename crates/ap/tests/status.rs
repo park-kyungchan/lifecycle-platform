@@ -808,6 +808,7 @@ fn status(args: &[&str]) -> (Option<i32>, Vec<u8>, Value) {
         .arg("status")
         .args(args)
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -2239,6 +2240,7 @@ fn r23_an_intent_the_store_does_not_have_is_unknown_exit_2_at_once() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["status", "--wait", "nobody"])
         .env("PATH", &bin)
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -6547,6 +6549,7 @@ fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
             .arg("--store")
             .arg(&dir)
             .env("PATH", dir.join("bin"))
+            .env("AP_CALLS_LOG", "")
             .env_remove("AP_STORE_URL")
             .env("AP_POLICY_FILE", dir.join("no-policy.json"))
             .stdin(std::process::Stdio::piped())

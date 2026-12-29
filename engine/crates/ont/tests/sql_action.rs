@@ -3048,3 +3048,107 @@ fn action_options_work_schema_parity_and_role_filtering() {
     assert_eq!(body["code"], "role_not_admitted", "{body}");
     assert_eq!(body["detail"], "not_server_role", "{body}");
 }
+
+#[test]
+fn cross_domain_replay_sees_commit_made_while_waiting_for_write_lock() {
+    // spec: specs/ont/action-sql.md#R5
+    let t = Pair::new();
+    t.install(FIXTURE);
+    t.install(&desk_schema());
+    let dir = t.dir();
+    let work_db = dir.join("work.sqlite");
+    // Hold work's write lock so the apply on work blocks inside Store::write.
+    let holder = Connection::open_with_flags(&work_db, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let worker_dir = dir.clone();
+    let handle = std::thread::spawn(move || {
+        let args = vec![
+            "--sql-store".to_string(),
+            worker_dir.display().to_string(),
+            "--now".to_string(),
+            NOW.to_string(),
+            "action".to_string(),
+            "apply".to_string(),
+        ];
+        let body = serde_json::to_vec(&json!({
+            "action_type": "create_tag",
+            "parameters": {"label": "a"},
+            "request_id": "race-rid"
+        }))
+        .unwrap();
+        ont::run(&args, body.as_slice(), 0, 0)
+    });
+    // Let the worker pass open and block on work's write lock.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Commit the same request_id in desk while work's write lock is still held.
+    let desk_args = vec![
+        "--sql-store".to_string(),
+        dir.display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "apply".to_string(),
+    ];
+    let desk_body = serde_json::to_vec(&json!({
+        "action_type": "write_memo",
+        "parameters": {"text": "m"},
+        "request_id": "race-rid"
+    }))
+    .unwrap();
+    let desk_out = ont::run(&desk_args, desk_body.as_slice(), 0, 0);
+    assert_eq!(desk_out.code, 0, "{} {}", desk_out.stdout, desk_out.stderr);
+    // Release work's write lock so the worker enters its transaction and checks replay.
+    holder.execute_batch("COMMIT").unwrap();
+    drop(holder);
+    let work_out = handle.join().unwrap();
+    let work_ans: Value = serde_json::from_str(work_out.stdout.trim()).unwrap();
+    assert_eq!(
+        (work_out.code, work_ans["code"].as_str()),
+        (2, Some("request_id_reused")),
+        "{work_ans}"
+    );
+}
+
+// spec: specs/ont/action-sql.md#R19
+#[test]
+fn validate_skips_busy_import_when_lock_is_held() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Pair::new();
+    t.install(include_bytes!("fixtures/action-work.json"));
+    let busy_path = t.dir().join("busy.jsonl");
+    let busy_bytes = b"{\"domain\":\"work\"}\n".to_vec();
+    std::fs::write(&busy_path, &busy_bytes).unwrap();
+    std::fs::set_permissions(&busy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_path = t.dir().join("busy.jsonl.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let start = std::time::Instant::now();
+    let args = vec![
+        "--sql-store".to_string(),
+        t.dir().display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "validate".to_string(),
+    ];
+    let body = serde_json::to_vec(&json!({
+        "action_type": "create_tag",
+        "parameters": {"label": "a"}
+    }))
+    .unwrap();
+    let out = ont::run(&args, body.as_slice(), 0, 0);
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "validate blocked on busy.jsonl.lock for {:?}",
+        start.elapsed()
+    );
+    assert_eq!(std::fs::read(&busy_path).unwrap(), busy_bytes);
+    drop(lock_file);
+}
