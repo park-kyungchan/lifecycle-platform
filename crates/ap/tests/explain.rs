@@ -99,8 +99,56 @@ fn r1_a_rule_is_printed_for_each_way_to_name_it() {
     assert!(said.len() <= BYTES && said.len() > 1200, "{}", said.len());
     assert!(
         said.contains("sentence.\n[")
-            && said.ends_with(" more bytes: grep -n '^- R3' specs/ap/long.md]\n"),
+            && said.ends_with(" more bytes: sed -n '1p' specs/ap/long.md]\n"),
         "{said}"
+    );
+    // A wrapped rule names its line range and commit, and the printed command returns the whole rule.
+    let wrapped = format!(
+        "# Long\n\n- R3: First.\n{}  Final sentence of R3.\n",
+        "  Another wrapped sentence.\n".repeat(80)
+    );
+    let mut g = delivered();
+    g.answers.insert(
+        "/state/house".into(),
+        (true, printed(&[("specs/ap/long.md", &wrapped)])),
+    );
+    let commit = "a".repeat(40);
+    let said = explain(&read(&mut g, false).unwrap(), "long R3").unwrap();
+    assert!(said.len() <= BYTES && said.len() > 1200, "{}", said.len());
+    assert!(
+        said.ends_with(&format!(
+            " more bytes: git -C /state/house show {commit}:specs/ap/long.md | sed -n '3,84p']\n"
+        )),
+        "{said}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["explain", "--here", "ci", "R18"])
+        .env("AP_CALLS_LOG", "")
+        .current_dir(ROOT)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        said.starts_with("specs/ap/ci.md#R18 (HEAD here)\n") && said.len() <= BYTES,
+        "{}",
+        said.len()
+    );
+    let last = said.lines().last().unwrap();
+    let cmd = last
+        .split_once(" more bytes: ")
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("{last}"));
+    let shown = Command::new("sh")
+        .args(["-c", cmd])
+        .current_dir(ROOT)
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(0), "{cmd}");
+    let body = String::from_utf8(shown.stdout).unwrap();
+    assert!(
+        body.contains("In every change, compared or not") && body.contains("spec_trace_unreadable"),
+        "{cmd}\n{body}"
     );
 }
 
