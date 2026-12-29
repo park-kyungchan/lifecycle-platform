@@ -2009,8 +2009,8 @@ enum Unsynced {
     Refused(String),
 }
 /// Brings the engine of a worker to this host's (R19): under the deliver lock (not waited for), the
-/// reviewed-attempt gated push of `specs/ap/deliver.md` R62, R63 and R69 once, under the timer's limits
-/// (R41, no Lead `by`), then one probe, whose answer names the worktree's engine.
+/// plain copy of `specs/ap/deliver.md` R62 and R63 once, then one probe, whose answer names the
+/// worktree's engine.
 fn sync_engine(
     s: &mut impl System,
     env: &[(String, String)],
@@ -2035,12 +2035,7 @@ fn sync_engine(
             store_req: p.store_req,
             env,
             scratch: p.scratch,
-            by: &json!("timer:ap-check"),
-            reason: &Value::Null,
-            default_repo: p.repository,
-            enforce_timer_limits: true,
             expected_pin: p.pin,
-            close_dead_first: true,
         },
     );
     drop(deliver_lock);
@@ -2957,18 +2952,6 @@ fn place_cloud<S: System>(
         }
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
-    // Do not wake a stopped/stopping VM when timer limits over all `cloud` host attempts suppress
-    // an automatic push (R4, R19): waking it would only fail suppressed.
-    if !already_up(&desc.status)
-        && let Some(pin) = p.pin
-        && let Some(limit_code) =
-            crate::deliver::remote_pin_suppressed(s, p.store_req, "cloud", pin)
-    {
-        note(&format!(
-            "check: cloud engine sync refused (pre_wake: {limit_code})"
-        ));
-        return (Place::Here("cloud_engine_differs", None), None);
-    }
     while desc.status == "STOPPING" {
         let now = s.now();
         if now >= wait_end {
@@ -6994,11 +6977,7 @@ exec /usr/bin/git "$@"
         ssh_replies: std::collections::VecDeque<(i32, String)>,
         local_ont_bytes: Vec<u8>,
         local_ont_pin: String,
-        accepted_review: bool,
-        prior_cloud_attempts: Vec<Value>,
         start_install_hosts: Vec<String>,
-        start_install_params: Vec<Value>,
-        close_install_outcomes: Vec<String>,
         open_finding_params: Vec<Value>,
         /// The `credit_pool` rows `ont get` answers, by native key (R35); any other is `unavailable`.
         credit_pools: BTreeMap<String, Value>,
@@ -7049,11 +7028,7 @@ exec /usr/bin/git "$@"
                 ssh_replies: std::collections::VecDeque::new(),
                 local_ont_bytes: b"fake-ont-binary".to_vec(),
                 local_ont_pin: pin.to_owned(),
-                accepted_review: true,
-                prior_cloud_attempts: vec![],
                 start_install_hosts: vec![],
-                start_install_params: vec![],
-                close_install_outcomes: vec![],
                 open_finding_params: vec![],
                 credit_pools: BTreeMap::new(),
                 held_hosts: std::collections::BTreeSet::new(),
@@ -7196,43 +7171,11 @@ exec /usr/bin/git "$@"
                     });
                 }
                 if argv.first().map(String::as_str) == Some("search") {
-                    let clauses = input.pointer("/where/all").and_then(Value::as_array);
-                    let is_running = clauses.is_some_and(|a| {
-                        a.iter().any(|c| c == &json!({"eq": ["status", "running"]}))
-                    });
-                    let has_commit = clauses.is_some_and(|a| {
-                        a.iter()
-                            .any(|c| c.pointer("/eq/0").and_then(Value::as_str) == Some("commit"))
-                    });
-                    let mut objects = vec![];
-                    if !is_running {
-                        if !has_commit {
-                            // Timer-limit search over all attempts of target `/usr/local/bin/ont`.
-                            objects.extend(self.prior_cloud_attempts.clone());
-                        } else if self.accepted_review {
-                            objects.push(json!({
-                                "id": crate::host::id("install", "local-1"),
-                                "head": {
-                                    "fields": {
-                                        "host": {"value": crate::host::id("host", "local")},
-                                        "status": {"value": "closed"},
-                                        "outcome": {"value": "installed"},
-                                        "started_at": {"value": "2026-12-09T01:00:00Z"},
-                                        "closed_at": {"value": "2026-12-09T01:01:00Z"},
-                                        "head": {"value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                                        "review": {"value": crate::host::id("review", "rev-1")},
-                                        "reviews": {"value": [crate::host::id("review", "rev-1")]},
-                                        "repository": {"value": "park-kyungchan/lifecycle-platform"},
-                                    }
-                                }
-                            }));
-                        }
-                    }
                     let body = json!({
                         "status": "ok",
                         "result": {
                             "basis": {"qualified": true},
-                            "objects": objects,
+                            "objects": [],
                             "continuation": null
                         }
                     })
@@ -7254,7 +7197,6 @@ exec /usr/bin/git "$@"
                         {
                             self.start_install_hosts.push(h.to_owned());
                         }
-                        self.start_install_params.push(input["parameters"].clone());
                         let body = json!({
                             "status": "ok",
                             "result": {
@@ -7275,11 +7217,6 @@ exec /usr/bin/git "$@"
                         });
                     }
                     if action_type == "close_install" {
-                        if let Some(o) =
-                            input.pointer("/parameters/outcome").and_then(Value::as_str)
-                        {
-                            self.close_install_outcomes.push(o.to_owned());
-                        }
                         let body =
                             json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
                                 .to_string()
@@ -7637,14 +7574,17 @@ exec /usr/bin/git "$@"
                 0,
                 format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
             ),
-            (0, "RESULT installed ok -\n".into()),
+            (0, "RESULT installed ok\n".into()),
             pc_probe(8192, NEW),
         ]);
         let (place, said, waited) = placed_within(&mut sys, 180, 2700);
         assert!(matches!(place, Place::Pc { .. }), "{place:?}");
         assert_eq!((said, waited), (vec![], 0));
-        assert_eq!(sys.start_install_hosts, ["pc"]);
-        assert_eq!(sys.close_install_outcomes, ["installed"]);
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.launches.iter().any(|(a, _)| {
+            a.get(1).map(String::as_str) == Some("ssh")
+                && a.iter().any(|w| w.contains("ap-deliver-pc "))
+        }));
     }
 
     // spec: specs/ap/check.md#R44
@@ -7705,14 +7645,14 @@ exec /usr/bin/git "$@"
                 0,
                 format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
             ),
+            (1, "RESULT failed_restored sha256_mismatch\n".into()),
             pc_probe(8192, NEW),
         ]);
-        sys.accepted_review = false;
         let (place, said, waited) = placed_within(&mut sys, 180, 2700);
         assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
         assert_eq!(
             said,
-            ["check: pc engine sync refused (not_accepted: no_local_installed_attempt)"]
+            ["check: pc engine sync refused (failed_restored: sha256_mismatch)"]
         );
         assert_eq!(waited, 0);
         assert!(sys.start_install_hosts.is_empty());
@@ -7964,9 +7904,8 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R19
     // spec: specs/ap/deliver.md#R63
-    // spec: specs/ap/deliver.md#R69
     #[test]
-    fn cloud_engine_differs_runs_gated_push_then_places_or_falls_back_when_unaccepted() {
+    fn cloud_engine_differs_runs_plain_copy_then_places_or_falls_back_on_failure() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});
         let old_pin = "0000000000000000000000000000000000000001";
@@ -7974,7 +7913,7 @@ exec /usr/bin/git "$@"
         let head = "2222222222222222222222222222222222222222";
         let hosts = FakeCloudSys::hosts_with_cloud(240);
 
-        // 1. Accepted local install -> gated push succeeds (host "cloud") -> re-probe matches -> Place::Cloud.
+        // 1. Plain copy succeeds (no install attempt) -> re-probe matches -> Place::Cloud.
         let mut sys = FakeCloudSys::new(new_pin);
         // Probe 1: old engine on cloud.
         sys.ssh_replies.push_back((
@@ -7987,10 +7926,8 @@ exec /usr/bin/git "$@"
             format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
         ));
         // deliver::PC_INSTALL_SCRIPT: reports installed.
-        sys.ssh_replies.push_back((
-            0,
-            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
-        ));
+        sys.ssh_replies
+            .push_back((0, "RESULT installed ok\n".into()));
         // Re-probe: now reports new_pin!
         sys.ssh_replies.push_back((
             0,
@@ -8024,12 +7961,14 @@ exec /usr/bin/git "$@"
                 reason: "pc_unreachable",
             }
         );
-        assert_eq!(sys.start_install_hosts, vec!["cloud"]);
-        assert_eq!(sys.close_install_outcomes, vec!["installed"]);
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.launches.iter().any(|(a, _)| {
+            a.get(1).map(String::as_str) == Some("ssh")
+                && a.iter().any(|w| w.contains("ap-deliver-pc "))
+        }));
 
-        // 2. No accepted local install -> review gate refuses push -> cloud_engine_differs with probe kept.
+        // 2. Push fails (sha256 mismatch) -> cloud_engine_differs with probe kept.
         let mut sys = FakeCloudSys::new(new_pin);
-        sys.accepted_review = false;
         sys.ssh_replies.push_back((
             0,
             format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n{head}\n"),
@@ -8038,6 +7977,8 @@ exec /usr/bin/git "$@"
             0,
             format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
         ));
+        sys.ssh_replies
+            .push_back((1, "RESULT failed_restored sha256_mismatch\n".into()));
         let deadline = sys.now() + Duration::from_secs(2700);
         let placed = place_hosts(
             &mut sys,
@@ -8368,217 +8309,6 @@ exec /usr/bin/git "$@"
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec: specs/ap/check.md#R4
-    // spec: specs/ap/check.md#R19
-    // Review N1 failing input B (reused from /tmp/gce-r2-repro.patch): after a cloud push at
-    // `new_pin` ends `failed_restored`, repeated calls with the PC off and VM stopped must
-    // NOT wake the VM (zero `gcloud start`/`resume` calls) and return `cloud_engine_differs`.
-    #[test]
-    fn cloud_suppressed_pin_never_wakes_stopped_vm_failing_input_b() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let old_pin = "0000000000000000000000000000000000000001";
-        let new_pin = "1111111111111111111111111111111111111111";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-prev-fail"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": new_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "failed_restored"},
-                "started_at": {"value": "2026-12-09T02:00:00Z"},
-            }}
-        }));
-        let mut starts = 0usize;
-        for _ in 0..48 {
-            let before = sys.calls.len();
-            let deadline = sys.now() + Duration::from_secs(2700);
-            let p = place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            );
-            assert_eq!(p, Place::Here("cloud_engine_differs", None));
-            starts += sys.calls[before..]
-                .iter()
-                .filter(|(prog, a)| {
-                    prog == "gcloud"
-                        && matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-                })
-                .count();
-            sys.clock += Duration::from_secs(900);
-            sys.wall += Duration::from_secs(900);
-        }
-        assert_eq!(starts, 0, "suppressed pin must never wake the stopped VM");
-
-        // Also holds when SUSPENDED (no gcloud resume).
-        sys.gcloud_describe = Ok(describe_json("SUSPENDED", None, None));
-        let before = sys.calls.len();
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "suppressed pin must not resume a SUSPENDED VM"
-        );
-
-        // Moving the worktree to a different pin (`old_pin`) while the newest ended cloud attempt
-        // failed (`failed_restored`) must ALSO skip waking the stopped VM (timer limits over all
-        // host attempts, R4/R19).
-        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
-        let before = sys.calls.len();
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts_noted(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(old_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-                &mut |line| notes.push(line.to_owned()),
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "moved pin must not wake stopped VM while host is suppressed"
-        );
-        assert_eq!(
-            notes,
-            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
-        );
-
-        // `held_by_rollback` on the host also skips waking a stopped VM without starting it.
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-rollback"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "rollback"},
-                "commit": {"value": old_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T02:30:00Z"},
-            }}
-        }));
-        let before = sys.calls.len();
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts_noted(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-                &mut |line| notes.push(line.to_owned()),
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "held_by_rollback must not wake stopped VM"
-        );
-        assert_eq!(
-            notes,
-            vec!["check: cloud engine sync refused (pre_wake: held_by_rollback)"]
-        );
-
-        // Once a newer `installed` attempt for `new_pin` clears suppression, `new_pin` wakes again
-        // (because the VM is already at `new_pin`) and a brand-new pin wakes normally too.
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-lead-ok"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": new_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T03:00:00Z"},
-            }}
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {new_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert!(matches!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Cloud { .. }
-        ));
-        let next_pin = "2222222222222222222222222222222222222222";
-        sys.ssh_replies
-            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {next_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert!(matches!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(next_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Cloud { .. }
-        ));
-    }
-
     // spec: specs/ap/deliver.md#R62
     // spec: specs/ap/check.md#R19
     #[test]
@@ -8631,95 +8361,6 @@ exec /usr/bin/git "$@"
             sys.calls
         );
         drop(held);
-    }
-
-    // spec: specs/ap/deliver.md#R41
-    // spec: specs/ap/deliver.md#R62
-    // spec: specs/ap/check.md#R19
-    #[test]
-    fn cloud_engine_push_enforces_timer_limits_and_uses_timer_by() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let old_pin = "0000000000000000000000000000000000000001";
-        let new_pin = "1111111111111111111111111111111111111111";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-
-        // 1. A prior cloud `failed_restored` attempt suppresses automatic ap check pushes.
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-prev-fail"),
-            "head": {
-                "fields": {
-                    "host": {"value": crate::host::id("host", "cloud")},
-                    "kind": {"value": "forward"},
-                    "commit": {"value": new_pin},
-                    "status": {"value": "closed"},
-                    "outcome": {"value": "failed_restored"},
-                    "started_at": {"value": "2026-12-09T02:00:00Z"},
-                }
-            }
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
-        sys.ssh_replies.push_back((
-            0,
-            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
-        ));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(new_pin),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(
-            placed,
-            Place::Here("cloud_engine_differs", Some(_))
-        ));
-        assert!(
-            sys.start_install_hosts.is_empty(),
-            "suppressed push must not start a new install attempt"
-        );
-
-        // 2. When not suppressed, start_install uses automatic `timer:ap-check` `by` (no Lead override).
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
-        sys.ssh_replies.push_back((
-            0,
-            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
-        ));
-        sys.ssh_replies.push_back((
-            0,
-            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
-        ));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {new_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(new_pin),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
-        assert_eq!(sys.start_install_params.len(), 1);
-        assert_eq!(sys.start_install_params[0]["by"], "timer:ap-check");
-        assert!(sys.start_install_params[0].get("reason").is_none());
     }
 
     // spec: specs/ap/check.md#R4
@@ -9332,13 +8973,14 @@ exec /usr/bin/git "$@"
         let new_pin = "1111111111111111111111111111111111111111";
         let hosts = FakeCloudSys::hosts_with_cloud(60);
 
-        // 1. Review gate refusal -> `not_accepted: no_local_installed_attempt`.
+        // 1. Failed push -> `failed_restored: sha256_mismatch`.
         let mut sys = FakeCloudSys::new(new_pin);
         sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
-        sys.accepted_review = false;
         sys.ssh_replies
             .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
         sys.ssh_replies.push_back((0, "ABSENT\n".into()));
+        sys.ssh_replies
+            .push_back((1, "RESULT failed_restored sha256_mismatch\n".into()));
         let mut notes = vec![];
         let deadline = sys.now() + Duration::from_secs(2700);
         let placed = place_hosts_noted(
@@ -9360,7 +9002,7 @@ exec /usr/bin/git "$@"
         ));
         assert_eq!(
             notes,
-            vec!["check: cloud engine sync refused (not_accepted: no_local_installed_attempt)"]
+            vec!["check: cloud engine sync refused (failed_restored: sha256_mismatch)"]
         );
 
         // 2. Deliver lock busy -> `deliver_lock_busy`.
@@ -9409,7 +9051,6 @@ exec /usr/bin/git "$@"
         // 3. Push installed, but re-probe still sees no `ont` -> `reprobe_mismatch`.
         let mut sys = FakeCloudSys::new(new_pin);
         sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
-        sys.accepted_review = true;
         sys.ssh_replies
             .push_back((0, "12 0.10 25165824 \n\n".into())); // initial probe: no ont
         sys.ssh_replies.push_back((0, "ABSENT\n".into())); // push probe
@@ -9823,112 +9464,6 @@ exec /usr/bin/git "$@"
             Some("2026-12-12T04:10:00Z"),
             "intermediate stop > 3h10m must also be capped: {:?}",
             u2.spans
-        );
-    }
-
-    // spec: specs/ap/check.md#R4
-    // spec: specs/ap/check.md#R19
-    // Review R1 finding 3: pre-wake suppression applies ONLY when a push would be needed. When
-    // the newest ended cloud attempt left the VM at the requested pin (e.g. `failed_restored` to
-    // P1 after a failed push of P2), the stopped VM must still wake and run without pushing.
-    #[test]
-    fn cloud_prewake_allows_wake_when_newest_ended_attempt_left_vm_at_pin() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let p1 = "1111111111111111111111111111111111111111";
-        let p2 = "2222222222222222222222222222222222222222";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-
-        // 1. Cloud attempts: installed P1 (02:00Z), then failed_restored P2 (from P1, to P1, 03:00Z).
-        // Worktree is back at P1 -> VM already holds P1, so it MUST wake and place on cloud.
-        let mut sys = FakeCloudSys::new(p1);
-        sys.gcloud_describe_seq
-            .push_back(Ok(describe_json("TERMINATED", None, None)));
-        sys.gcloud_describe = Ok(describe_json("RUNNING", Some("2026-12-09T04:00:00Z"), None));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "c1"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": p1},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T02:00:00Z"},
-            }}
-        }));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "c2"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": p2},
-                "from": {"value": p1},
-                "status": {"value": "closed"},
-                "outcome": {"value": "failed_restored"},
-                "to": {"value": p1},
-                "started_at": {"value": "2026-12-09T03:00:00Z"},
-            }}
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {p1}\n")));
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts_noted(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(p1),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-            &mut |line| notes.push(line.to_owned()),
-        );
-        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
-        assert!(
-            sys.calls
-                .iter()
-                .any(|(prog, a)| prog == "gcloud" && a.get(2).map(String::as_str) == Some("start")),
-            "stopped VM already at P1 must wake"
-        );
-        assert!(
-            sys.start_install_hosts.is_empty(),
-            "no push should be attempted when VM already holds P1"
-        );
-        assert!(notes.is_empty(), "unexpected notes: {notes:?}");
-
-        // 2. With the exact same history, requesting P2 (which WOULD need a push) still skips
-        // waking the stopped VM with `pre_wake: suppressed`.
-        sys.gcloud_describe_seq
-            .push_back(Ok(describe_json("TERMINATED", None, None)));
-        let before = sys.calls.len();
-        let mut notes2 = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed2 = place_hosts_noted(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(p2),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-            &mut |line| notes2.push(line.to_owned()),
-        );
-        assert_eq!(placed2, Place::Here("cloud_engine_differs", None));
-        assert!(
-            sys.calls[before..]
-                .iter()
-                .all(|(prog, a)| prog != "gcloud" || a.get(2).map(String::as_str) != Some("start")),
-            "requesting P2 must stay suppressed before wake"
-        );
-        assert_eq!(
-            notes2,
-            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
         );
     }
 
