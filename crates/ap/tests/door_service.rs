@@ -983,11 +983,11 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
     env.write_roles(json!({ "uid:65534": ["watch", "rule"] }), 0o644);
     let _daemon = env.start_daemon();
 
-    // Non-root `ap status --sql-brief` has PATH without `ont`; it can only succeed by routing over AP_DOOR_SERVICE.
+    // Non-root `ap status --all` has PATH without `ont`; it can only succeed by routing over AP_DOOR_SERVICE.
     let output = env.run_ap_as_nobody(
         &[
             "status",
-            "--sql-brief",
+            "--all",
             "--store",
             env.store_dir.to_str().unwrap(),
         ],
@@ -1007,11 +1007,7 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
             .iter()
             .all(|c| c["assertion"] == json!({"principal": "uid:65534"}))
     );
-    assert!(
-        calls
-            .iter()
-            .any(|c| c["argv"][0] == "fn" && c["argv"][1] == "sql_work_brief")
-    );
+    assert!(calls.iter().any(|c| c["argv"][0] == "search"));
 }
 
 // spec: specs/ap/door.md#R11
