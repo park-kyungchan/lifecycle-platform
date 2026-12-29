@@ -2139,9 +2139,6 @@ fn action_options_categories_fn_failure_and_validate_parity() {
             },
             "iface_ready_action": {
                 "parameters": {"target": {"type": {"ref": "labeled"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "iface_open", "message": "Target must be open.", "all": [{"eq": ["$target.state", "open"]}]}
-                ],
                 "rules": [{"create_object": "iface_note", "set": {"target": "$target", "note": "iface"}}]
             },
             "create_existing_key": {
@@ -2154,13 +2151,6 @@ fn action_options_categories_fn_failure_and_validate_parity() {
                     "label": {"type": "string", "required": true}
                 },
                 "rules": [{"create_object": "keyed", "set": {"label": "$label"}}]
-            },
-            "delete_then_modify": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "rules": [
-                    {"delete_object": "item"},
-                    {"modify_object": "item", "set": {"label": "after"}}
-                ]
             },
             "opt_ref_only": {
                 "parameters": {
@@ -2179,8 +2169,7 @@ fn action_options_categories_fn_failure_and_validate_parity() {
                 "ready_clean", "blocked_first", "needs_other", "ambiguous_pair",
                 "fn_ok_action", "fn_fail_action", "missing_prop_action", "stale_rule_action",
                 "other_only_action", "opt_param_crit_action", "iface_ready_action",
-                "create_existing_key", "create_skippable_set", "delete_then_modify",
-                "opt_ref_only"
+                "create_existing_key", "create_skippable_set", "opt_ref_only"
             ],
             "functions": ["fn_ok", "fn_bad"]
         }]
@@ -2244,14 +2233,10 @@ fn action_options_categories_fn_failure_and_validate_parity() {
         find(blocked, "fn_fail_action")["code"],
         "function_answer_invalid"
     );
+    // R31: missing_prop_action refuses criterion_not_evaluable.
     assert_eq!(
         find(blocked, "missing_prop_action")["code"],
         "criterion_not_evaluable"
-    );
-    // R31: delete_object followed by modify_object on p gives rule_reference_unavailable.
-    assert_eq!(
-        find(blocked, "delete_then_modify")["code"],
-        "rule_reference_unavailable"
     );
     // R30: naming an action with no required ref admitting the type gives invalid_parameter
     // in blocked and names any optional admitting parameter.
@@ -2456,6 +2441,81 @@ fn action_options_categories_fn_failure_and_validate_parity() {
         assert_eq!(gv["field"], ov["field"], "{bad_id}");
         assert_eq!(gv["rule"], ov["rule"], "{bad_id}");
     }
+
+    // R31 + action.md R118: delete_object followed by modify_object is refused
+    // at schema install (rule_after_delete), so plant it as pre-existing
+    // installed bytes (as rule_order.rs does) and verify action options blocks
+    // it with rule_reference_unavailable.
+    {
+        use sha2::{Digest, Sha256};
+        let mut legacy = schema.clone();
+        legacy["action_types"]["delete_then_modify"] = json!({
+            "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+            "rules": [
+                {"delete_object": "item"},
+                {"modify_object": "item", "set": {"label": "after"}}
+            ]
+        });
+        legacy["grants"][0]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("delete_then_modify"));
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(
+            ont_core::schema::Schema::check_installed_bytes(&legacy_bytes, &BTreeSet::new())
+                .is_ok(),
+            "installed bytes exempt rule_after_delete"
+        );
+        let t2 = Pair::new();
+        ont_sql::Store::open(&t2.dir())
+            .unwrap()
+            .install_schema(
+                &bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let mut obs = task_observation();
+        obs.fields = BTreeMap::from([
+            ("state".into(), Knowledge::Value(json!("open"))),
+            ("label".into(), Knowledge::Value(json!("demo"))),
+        ]);
+        ont_sql::Store::open(&t2.dir())
+            .unwrap()
+            .write("work", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: "item".into(),
+                    key: "open1".into(),
+                    scope: work_scope(),
+                    observation: obs,
+                    ingested_at: 10,
+                })
+                .map(|_| ())
+            })
+            .unwrap();
+        let sha = format!("{:x}", Sha256::digest(&legacy_bytes));
+        let db = Connection::open(t2.dir().join("work.sqlite")).unwrap();
+        db.execute(
+            "UPDATE schema_installs SET bytes=?1,sha256=?2",
+            rusqlite::params![legacy_bytes, sha],
+        )
+        .unwrap();
+        drop(db);
+        let out = t2.outcome(
+            true,
+            &["action", "options"],
+            &serde_json::to_vec(&json!({"id": item_id, "action_type": "delete_then_modify"}))
+                .unwrap(),
+        );
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let ans: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        assert_eq!(
+            ans["result"]["blocked"][0]["code"], "rule_reference_unavailable",
+            "{ans}"
+        );
+    }
 }
 
 #[test]
@@ -2607,9 +2667,8 @@ fn action_options_work_schema_parity_and_role_filtering() {
     // spec: specs/ont/action-sql.md#R32
     let work_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
-    let Ok(bytes) = std::fs::read(&work_path) else {
-        return;
-    };
+    let bytes = std::fs::read(&work_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", work_path.display()));
     let t = Pair::new();
     ont_sql::Store::open(&t.dir())
         .unwrap()
@@ -2698,10 +2757,52 @@ fn action_options_work_schema_parity_and_role_filtering() {
             ("writers".into(), Knowledge::Value(json!([]))),
         ]),
     );
+    put(
+        "offload_archive",
+        "arch1",
+        BTreeMap::from([
+            (
+                "archive_class".into(),
+                Knowledge::Value(json!("archive-cold")),
+            ),
+            ("state".into(), Knowledge::Value(json!("uploaded"))),
+            ("word_target".into(), Knowledge::Value(json!("demo"))),
+            (
+                "updated_at".into(),
+                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+            ),
+        ]),
+    );
+    put(
+        "principle",
+        "p01",
+        BTreeMap::from([
+            ("order_key".into(), Knowledge::Value(json!("01"))),
+            ("statement".into(), Knowledge::Value(json!("demo"))),
+            ("requests".into(), Knowledge::Value(json!([]))),
+            ("status".into(), Knowledge::Value(json!("current"))),
+            (
+                "recorded_at".into(),
+                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+            ),
+            (
+                "amended_at".into(),
+                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+            ),
+        ]),
+    );
 
     let mut lead_ctx = Context::new(t.dir(), NOW);
     lead_ctx.role = Some("lead".into());
-    for (ty, key) in [("intent", "int1"), ("finding", "find1"), ("unit", "u1")] {
+    let mut compared_pairs = 0usize;
+    let mut ready_validated = 0usize;
+    for (ty, key) in [
+        ("intent", "int1"),
+        ("finding", "find1"),
+        ("unit", "u1"),
+        ("offload_archive", "arch1"),
+        ("principle", "p01"),
+    ] {
         let oid = id_json(ty, key);
         let req = ont::action::ActionOptionsRequest::parse(
             &serde_json::to_vec(&json!({"id": oid})).unwrap(),
@@ -2761,9 +2862,14 @@ fn action_options_work_schema_parity_and_role_filtering() {
                     panic!("expected enveloped");
                 };
                 assert_eq!(vresult["valid"], true, "{ty} {name}: {vresult}");
+                ready_validated += 1;
             }
         }
+        compared_pairs += result["ready"].as_array().unwrap().len()
+            + result["blocked"].as_array().unwrap().len()
+            + result["ambiguous"].as_array().unwrap().len();
     }
+    eprintln!("parity compared_pairs={compared_pairs} ready_validated={ready_validated}");
 
     // Role filtering: watch cannot amend_intent_metadata.
     let mut watch_ctx = Context::new(t.dir(), NOW);
@@ -2810,19 +2916,45 @@ fn action_options_work_schema_parity_and_role_filtering() {
     assert_eq!(woneres["blocked"][0]["code"], "not_granted", "{woneres}");
 
     // Server role mismatch is refused role_not_admitted before reading the object.
-    let mut mismatch_ctx = Context::new(t.dir(), NOW);
-    mismatch_ctx.role = Some("lead".into());
-    mismatch_ctx.server_role = Some(Some("watch".into()));
-    let mreq = ont::action::ActionOptionsRequest::parse(
-        &serde_json::to_vec(&json!({"id": id_json("intent", "absent")})).unwrap(),
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ont"))
+        .args([
+            "--sql-store",
+            t.dir().to_str().unwrap(),
+            "--now",
+            &NOW.to_string(),
+            "mcp",
+        ])
+        .env("ONT_ROLE", "watch")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req_line = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ont_action_options",
+            "arguments": {"id": id_json("intent", "absent"), "role": "lead"}
+        }
+    });
+    std::io::Write::write_all(
+        child.stdin.as_mut().unwrap(),
+        format!("{req_line}\n").as_bytes(),
     )
     .unwrap();
-    let merr = ont::action::action_options_sql(&mismatch_ctx, &mreq, &t.dir()).unwrap_err();
-    match merr {
-        Failure::Refused(r) => {
-            assert_eq!(r.code, "role_not_admitted");
-            assert_eq!(r.extra["detail"], "not_server_role");
-        }
-        other => panic!("expected role_not_admitted, got {other:?}"),
-    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rpc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+    let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["code"], "role_not_admitted", "{body}");
+    assert_eq!(body["detail"], "not_server_role", "{body}");
 }

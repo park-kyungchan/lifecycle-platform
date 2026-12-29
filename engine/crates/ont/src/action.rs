@@ -3179,12 +3179,9 @@ fn action_options_sql_inner(
     }
     let identity = ctx.identity()?;
     check_actor_bounds(ctx, &None, &None)?;
-    let roles = RoleResolver::new(
-        &dir.join(crate::principal::ROLES_FILE),
-        &identity.principal,
-        ctx.role.as_deref(),
-    )
-    .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
+    let roles_path = dir.join(crate::principal::ROLES_FILE);
+    let roles = RoleResolver::new(&roles_path, &identity.principal, ctx.role.as_deref())
+        .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
     let mut source = match opened {
         Some((domain, snap)) => crate::sql::SqlActionRead::new_with_snapshot(&store, domain, snap),
         None => crate::sql::SqlActionRead::new(&store),
@@ -3436,7 +3433,7 @@ fn action_options_bound(
                         == Some("$action_id")
                 })
             });
-        let mut check_rest = || -> Result<(), Failure> {
+        let check_rest = || -> Result<(), Failure> {
             let action_id = if needs_action_id {
                 let log_len = match cached_log_len {
                     Some(n) => n,
@@ -5690,5 +5687,304 @@ mod tests {
             Failure::Internal(i) => assert_eq!(i.code, "store_failure"),
             other => panic!("expected store_failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn measure_action_options_finding_and_intent_on_work_schema() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct WrapSource<'a> {
+            inner: crate::sql::SqlActionRead<'a>,
+            fetch_access: usize,
+            fetch_head: usize,
+            fetch_heads: usize,
+            fetch_heads_items: usize,
+            fetch_linked: usize,
+            fetch_scan: usize,
+            action_count: usize,
+            run_function: usize,
+        }
+        impl<'a> WrapSource<'a> {
+            fn new(inner: crate::sql::SqlActionRead<'a>) -> Self {
+                Self {
+                    inner,
+                    fetch_access: 0,
+                    fetch_head: 0,
+                    fetch_heads: 0,
+                    fetch_heads_items: 0,
+                    fetch_linked: 0,
+                    fetch_scan: 0,
+                    action_count: 0,
+                    run_function: 0,
+                }
+            }
+            fn est_sql_queries(&self) -> usize {
+                // file_access = 1 SELECT; file_head = 1 file_access + 1 head_after_access;
+                // fetch_heads = 1 batch SELECT per type (upper bound if fallback runs);
+                // fetch_linked = 1 candidate SELECT; fetch_scan = 1 scan SELECT;
+                // action_count = 1 COUNT(*) SELECT per domain (work has 1 domain).
+                self.fetch_access
+                    + 2 * self.fetch_head
+                    + self.fetch_heads
+                    + self.fetch_linked
+                    + self.fetch_scan
+                    + self.action_count
+                    + self.run_function
+            }
+        }
+        impl SnapshotSource for WrapSource<'_> {
+            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+                self.fetch_access += 1;
+                self.inner.fetch_access(id)
+            }
+            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+                self.fetch_head += 1;
+                self.inner.fetch_head(access)
+            }
+            fn fetch_heads(
+                &mut self,
+                accesses: &[HeadAccess],
+            ) -> Vec<Result<Option<SchemaHead>, Failure>> {
+                if !accesses.is_empty() {
+                    self.fetch_heads += 1;
+                    self.fetch_heads_items += accesses.len();
+                }
+                self.inner.fetch_heads(accesses)
+            }
+            fn fetch_linked(
+                &mut self,
+                ty: &str,
+                via: &str,
+                target: &Id,
+                scopes: &[Scope],
+                now: u64,
+                limit: usize,
+                after: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                self.fetch_linked += 1;
+                self.inner
+                    .fetch_linked(ty, via, target, scopes, now, limit, after)
+            }
+            fn fetch_scan(
+                &mut self,
+                ty: &str,
+                limit: usize,
+                after: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                self.fetch_scan += 1;
+                self.inner.fetch_scan(ty, limit, after)
+            }
+        }
+        impl ActionSource for WrapSource<'_> {
+            fn action_count(&mut self) -> Result<usize, Failure> {
+                self.action_count += 1;
+                self.inner.action_count()
+            }
+            fn runs_functions(&self) -> bool {
+                self.inner.runs_functions()
+            }
+            fn run_function(
+                &mut self,
+                schema: &Schema,
+                name: &str,
+                def: &FunctionDef,
+                args: &BTreeMap<String, Value>,
+                now: u64,
+                grants: &GrantView,
+            ) -> Result<Value, Failure> {
+                self.run_function += 1;
+                self.inner
+                    .run_function(schema, name, def, args, now, grants)
+            }
+            fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
+                self.inner.last_applied_seq(domain)
+            }
+        }
+
+        let work_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+        let bytes = std::fs::read(&work_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", work_path.display()));
+        let dir = std::env::temp_dir().join(format!(
+            "ont-options-measure-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = ont_sql::Store::open(&dir).unwrap();
+        store
+            .install_schema(
+                &bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let schema = store.schema_set().schema("work").unwrap().clone();
+        let ns = schema.namespace.clone();
+        let scope = Scope::domain(ns.clone(), "work", BTreeMap::new()).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        std::fs::write(
+            dir.join(crate::principal::ROLES_FILE),
+            format!("{{\"principals\":{{\"uid:{uid}\":[\"lead\"]}}}}"),
+        )
+        .unwrap();
+        let mk_obs = |fields: BTreeMap<String, Knowledge>| {
+            serde_json::from_value::<ont_core::Observation>(json!({
+                "revision":"r0","source_revision":"s0","observed_at":1,"fresh_until":2_000_000_000u64,
+                "change":"initial","coverage":"complete","fields":fields,
+                "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
+            }))
+            .unwrap()
+        };
+        let req_ref = serde_json::to_value(Id {
+            object_type: "request".into(),
+            namespace: ns.clone(),
+            native_key: "req0".into(),
+        })
+        .unwrap();
+        store
+            .write("work", |w| {
+                for i in 0..1_000 {
+                    w.append(&ont_sql::Edit {
+                        object_type: "finding".into(),
+                        key: format!("f{i:04}"),
+                        scope: scope.clone(),
+                        observation: mk_obs(BTreeMap::from([
+                            ("kind".into(), Knowledge::Value(json!("note"))),
+                            ("detector".into(), Knowledge::Value(json!("test"))),
+                            ("summary".into(), Knowledge::Value(json!("demo"))),
+                            ("severity".into(), Knowledge::Value(json!("info"))),
+                            ("state".into(), Knowledge::Value(json!("open"))),
+                            (
+                                "first_seen_at".into(),
+                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+                            ),
+                            (
+                                "last_seen_at".into(),
+                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+                            ),
+                        ])),
+                        ingested_at: 10,
+                    })?;
+                    w.append(&ont_sql::Edit {
+                        object_type: "intent".into(),
+                        key: format!("i{i:04}"),
+                        scope: scope.clone(),
+                        observation: mk_obs(BTreeMap::from([
+                            ("outcome".into(), Knowledge::Value(json!("demo"))),
+                            ("first_user".into(), Knowledge::Value(json!("lead"))),
+                            ("origin".into(), Knowledge::Value(req_ref.clone())),
+                            ("status".into(), Knowledge::Value(json!("draft"))),
+                            (
+                                "amended_at".into(),
+                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+                            ),
+                        ])),
+                        ingested_at: 10,
+                    })?;
+                    w.append(&ont_sql::Edit {
+                        object_type: "unit".into(),
+                        key: format!("u{i:04}"),
+                        scope: scope.clone(),
+                        observation: mk_obs(BTreeMap::from([
+                            ("lane".into(), Knowledge::Value(json!("small"))),
+                            ("class".into(), Knowledge::Value(json!("plain"))),
+                            ("objective".into(), Knowledge::Value(json!("demo"))),
+                            ("state".into(), Knowledge::Value(json!("draft"))),
+                            (
+                                "added_at".into(),
+                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+                            ),
+                            (
+                                "amended_at".into(),
+                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
+                            ),
+                            ("rounds".into(), Knowledge::Value(json!(0))),
+                            ("writers".into(), Knowledge::Value(json!([]))),
+                        ])),
+                        ingested_at: 10,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let now = 1_000_000u64;
+        let mut ctx = Context::new(dir.clone(), now);
+        ctx.role = Some("lead".into());
+        let identity = ctx.identity().unwrap();
+        let roles_path = dir.join(crate::principal::ROLES_FILE);
+        let roles = RoleResolver::new(&roles_path, &identity.principal, ctx.role.as_deref());
+
+        for (ty, key) in [("finding", "f0500"), ("intent", "i0500")] {
+            let oid = Id {
+                object_type: ty.into(),
+                namespace: ns.clone(),
+                native_key: key.into(),
+            };
+            let req = ActionOptionsRequest {
+                op: None,
+                id: oid,
+                action_type: None,
+            };
+            let t0 = Instant::now();
+            let ans = action_options_sql(&ctx, &req, &dir).unwrap();
+            let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let Answer::Enveloped { result, .. } = ans else {
+                panic!("expected enveloped");
+            };
+
+            let ro_store = crate::sql::open_read_only(&dir).unwrap();
+            let set = ro_store.schema_set().clone();
+            let obj_schema = set.schema_of(&req.id.object_type).unwrap().clone();
+            let principal = crate::sql::read_principal(&ctx, &dir, &set, &[&obj_schema]).unwrap();
+            let opened =
+                crate::sql::check_readable_for_options(&ctx, &ro_store, &req.id, &principal)
+                    .unwrap();
+            let inner = match opened {
+                Some((d, s)) => crate::sql::SqlActionRead::new_with_snapshot(&ro_store, d, s),
+                None => crate::sql::SqlActionRead::new(&ro_store),
+            };
+            let mut wrapped = WrapSource::new(inner);
+            let t1 = Instant::now();
+            let _ = action_options_bound(
+                &ctx,
+                &req,
+                &identity,
+                &set,
+                &obj_schema,
+                &principal,
+                &roles,
+                &mut wrapped,
+            )
+            .unwrap();
+            let bound_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            // check_readable_for_options runs 3 SELECTs (head_access + head + history).
+            let total_est_queries = 3 + wrapped.est_sql_queries();
+            eprintln!(
+                "measure {ty} (3000 rows): e2e_ms={e2e_ms:.2} bound_ms={bound_ms:.2} \
+                 ready={} blocked={} ambiguous={} \
+                 access={} head={} heads={}({}) linked={} scan={} count={} fn={} \
+                 est_sql_queries={total_est_queries} (3 precheck + {})",
+                result["ready"].as_array().unwrap().len(),
+                result["blocked"].as_array().unwrap().len(),
+                result["ambiguous"].as_array().unwrap().len(),
+                wrapped.fetch_access,
+                wrapped.fetch_head,
+                wrapped.fetch_heads,
+                wrapped.fetch_heads_items,
+                wrapped.fetch_linked,
+                wrapped.fetch_scan,
+                wrapped.action_count,
+                wrapped.run_function,
+                wrapped.est_sql_queries(),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
