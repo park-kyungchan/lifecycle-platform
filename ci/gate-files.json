@@ -35,6 +35,7 @@
     "scripts/ap-expect",
     "scripts/ap-observatory-page",
     "scripts/ap-observatory-record",
+    "scripts/ap-pupil-texts",
     "scripts/cloud-cost/**",
     "scripts/install-ap.sh",
     "scripts/install-content.sh",
