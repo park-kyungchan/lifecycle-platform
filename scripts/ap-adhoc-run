@@ -498,7 +498,7 @@ def _prepare_child_cwd(
     """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs.
 
     Claude review, design, and counsel runs always start in a new empty directory of their own so
-    only --read-dir is readable (`specs/ap/review.md` R14, `specs/ap/adhoc-run.md` R5).
+    only --read-dir (and, for an Opus run, the guide's directory) is readable (`specs/ap/review.md` R14, `specs/ap/adhoc-run.md` R5, R6).
     """
     if runtime not in ("agy", "claude"):
         return None, None
@@ -1724,14 +1724,24 @@ def _wants_research_prompt(args: argparse.Namespace) -> bool:
 
 
 def _opus_guide_for_claude(model: str) -> tuple[str, str] | None:
-    """Return (guide_dir, guide_prompt) for a claude opus run when the guide file exists."""
+    """Return (guide_dir, guide_prompt) for a claude opus run when the guide file is allowed and exists."""
     if not (model == "opus" or _is_opus_model(model)):
         return None
     raw = os.environ.get("AP_ADHOC_OPUS_GUIDE", DEFAULT_OPUS_GUIDE_PATH)
-    if not raw or not os.path.isfile(raw):
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
         return None
-    guide_dir = os.path.realpath(os.path.dirname(raw))
-    return guide_dir, OPUS_GUIDE_SYSTEM_PROMPT_TEMPLATE.format(path=raw)
+    try:
+        resolved_dir = os.path.realpath(os.path.dirname(raw), strict=True)
+        resolved_file = os.path.realpath(raw, strict=True)
+    except OSError:
+        return None
+    dir_path = Path(resolved_dir)
+    if not _is_allowed_read_dir(dir_path):
+        return None
+    file_path = Path(resolved_file)
+    if not file_path.is_file() or file_path.parent != dir_path:
+        return None
+    return resolved_dir, OPUS_GUIDE_SYSTEM_PROMPT_TEMPLATE.format(path=raw)
 
 
 def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool, float | None]:

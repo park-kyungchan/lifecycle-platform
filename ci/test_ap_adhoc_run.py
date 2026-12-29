@@ -2795,6 +2795,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 r, argv = self._claude_spy_run(tid, task, {}, *extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 has_flag = "--append-system-prompt" in argv
+                self.assertEqual(has_flag, want)
                 text = argv[argv.index("--append-system-prompt") + 1] if has_flag else ""
                 self.assertEqual("Keep each tool output small." in text, want)
 
@@ -3726,6 +3727,17 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(add_dirs, [])
         self.assertEqual(sys_prompts, [])
+
+        # Outside allowed roots and relative guide paths give neither and succeed.
+        for tid, bad_path in (
+            ("og-outside", "/etc/hostname"),
+            ("og-relative", "relative/getting-the-most-out-of-opus-5-6.md"),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, "review", "opus", bad_path)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(add_dirs, [])
+                self.assertEqual(sys_prompts, [])
 
 
 if __name__ == "__main__":

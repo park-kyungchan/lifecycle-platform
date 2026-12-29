@@ -17,7 +17,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 ## How work is done
 
 - Start, and start again after a compaction, with `ap status --brief` in the task directory: the user's first rules, the next step, the holds, what waits.
-- An Opus 5.6 session or subagent reads `anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md` (below `/root/workspace/external/reference-docs/`) once before its first act and after a compaction, and works by it; the prompt decides where the two differ.
+- Then an Opus 5.6 session or subagent reads `anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md` (below `/root/workspace/external/reference-docs/`) once before its first act and after a compaction, and works by it; the prompt decides where the two differ.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
 - Whether you lead or not, keep in view the whole that your work serves, and start a design or a decision at the corpus: Palantir's for the Ontology and the platform, Anthropic's for agents, context and harnesses. Name its `path:line` or what you searched in vain.
 - A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one look by a fresh Opus 5.6 run that did not write it, the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands.
