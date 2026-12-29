@@ -468,7 +468,7 @@ the six tables, then rows, count and SHA-256 of each type's heads, highest keys 
 `export` (`ont-pg-corpus export`: back to a new SQLite file at one REPEATABLE READ snapshot, verified equal); `dump` and
 `restore` (`pg_dump -Fc`, `pg_restore` into `rehearse_<stamp>_restore`, then an export of it verified equal); then, per
 command, `--runs` runs on a SQLite scratch copy and as many on a scratch directory whose `backend.json` names the
-scratch database: `ap status --sql-brief`, one `ont action apply` of `record_check_run` and one `ont search` of
+scratch database: `ap status --all`, one `ont action apply` of `record_check_run` and one `ont search` of
 units. `cleanup` drops both databases and removes the scratch directory (`--keep` keeps the directory), also on
 failure. The last line is `{"ok","steps","gate":[{"command","sqlite_ms","pg_ms","limit_ms","pass"}],"load_1m"}`, each
 time a median, the limit `max(1.5 x SQLite median, SQLite median + 15 ms)`; exit 0 when every step and gate holds, 1

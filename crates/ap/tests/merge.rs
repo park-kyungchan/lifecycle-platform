@@ -253,7 +253,6 @@ struct FakeStore {
     next_seq: u64,
     store_busy_remaining: usize,
     force_start_refusal: VecDeque<String>,
-    force_merge_unit_refusal: Option<String>,
     applied_actions: Vec<(String, String, Value)>,
     /// When set, a `search` for open merges returns this object instead of filtering to open ones
     /// after `closed_once` becomes true (simulates a stale read naming the served merge first).
@@ -279,7 +278,6 @@ impl FakeStore {
             next_seq: 1,
             store_busy_remaining: 0,
             force_start_refusal: VecDeque::new(),
-            force_merge_unit_refusal: None,
             applied_actions: vec![],
             stale_first_after_close: None,
             fail_open_search_after_close: false,
@@ -436,73 +434,7 @@ impl FakeStore {
                     }
                 })
             }
-            Some("render") if input["view"] == "waves_of_intent" => {
-                let intent = input["args"]["intent"].as_str().unwrap_or_default();
-                let mut lines = vec![
-                    "| Key | Number | State |".to_owned(),
-                    "| --- | --- | --- |".to_owned(),
-                ];
-                let mut count = 0u64;
-                for (k, w) in &self.waves {
-                    if w["intent"]["native_key"].as_str() == Some(intent) {
-                        lines.push(format!(
-                            "| {k} | {} | {} |",
-                            w["number"].as_u64().unwrap_or(0),
-                            w["state"].as_str().unwrap_or("")
-                        ));
-                        count += 1;
-                    }
-                }
-                json!({
-                    "status": "ok",
-                    "now": now_secs,
-                    "schema": {"work": {"version": 34}},
-                    "truncated": false,
-                    "rows": count,
-                    "markdown": lines.join("\n"),
-                })
-            }
             Some("action") if argv.get(1).map(String::as_str) == Some("validate") => {
-                let action = input["action_type"].as_str().unwrap();
-                let params = &input["parameters"];
-                if action == "merge_unit" {
-                    if let Some(refusal) = &self.force_merge_unit_refusal {
-                        return json!({
-                            "status": "ok",
-                            "result": {
-                                "valid": false,
-                                "criteria": [{"code": refusal, "passed": false}],
-                            }
-                        });
-                    }
-                    let ukey = params["unit"]["native_key"].as_str().unwrap();
-                    let head = params["head"].as_str().unwrap();
-                    let mut failed = vec![];
-                    match self.units.get(ukey) {
-                        None => failed.push("unit_not_accepted"),
-                        Some(u) => {
-                            if u["state"] != "accepted" || u["head"].as_str() != Some(head) {
-                                failed.push("unit_not_accepted");
-                            }
-                            if self.has_active_hold("unit", ukey) {
-                                failed.push("held");
-                            }
-                            if let Some(ik) = params["intent"]["native_key"].as_str()
-                                && self.has_active_hold("intent", ik)
-                            {
-                                failed.push("held");
-                            }
-                        }
-                    }
-                    let criteria: Vec<Value> = failed
-                        .iter()
-                        .map(|c| json!({"code": c, "passed": false}))
-                        .collect();
-                    return json!({
-                        "status": "ok",
-                        "result": {"valid": failed.is_empty(), "criteria": criteria},
-                    });
-                }
                 json!({"status": "ok", "result": {"valid": true, "criteria": []}})
             }
             Some("action") if argv.get(1).map(String::as_str) == Some("apply") => {
@@ -850,22 +782,6 @@ impl FakeStore {
                 m["status"] = json!("closed");
                 m["outcome"] = json!("withdrawn");
                 m["closed_at"] = json!(now);
-                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
-            }
-            "merge_unit" => {
-                if let Some(refusal) = &self.force_merge_unit_refusal {
-                    return Self::refuse(refusal);
-                }
-                let uk = p["unit"]["native_key"].as_str().unwrap();
-                let head = p["head"].as_str().unwrap();
-                let Some(u) = self.units.get_mut(uk) else {
-                    return Self::refuse("unit_not_accepted");
-                };
-                if u["state"] != "accepted" || u["head"].as_str() != Some(head) {
-                    return Self::refuse("unit_not_accepted");
-                }
-                u["state"] = json!("merged");
-                u["merged_commit"] = p["merged_commit"].clone();
                 json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
             }
             "use_owner_word" => {
@@ -2989,7 +2905,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
 
 // spec: specs/ap/merge.md#R10
 #[test]
-fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_starts() {
+fn r10_extra_commit_syncs_trunk_and_deliver_starts() {
     let repo = BareRepo::new("r10");
     let head = repo.commit_from("main", "feat/r10", "a.txt", "r10\n", "r10");
     let tip = repo.commit_on("main", "b.txt", "main r10\n", "main r10");
@@ -3005,7 +2921,6 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
     bed.set_commit_check_success();
     // Another commit lands right after our candidate before R10 reads back.
     bed.land_extra_after_push = Some(("b.txt", "after ours\n", "later commit"));
-    // `merge_unit` refused after landing (first validate succeeds, apply fails -> use a hook or check).
     let mut r = req_body(20, &head);
     r["unit"] = json!("u-10");
     let m = bed.req(&r).unwrap().value["merge"]
@@ -3013,9 +2928,6 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
         .unwrap()
         .to_owned();
 
-    // Refuse `merge_unit` only after `permit_landing` (we trigger it via unit state change during check?
-    // No, validate runs in R8 before permit, so let's make `merge_unit` succeed here first, then test
-    // `merge_unit` refusal on a second test below!).
     let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "landed");
@@ -3026,7 +2938,6 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
     assert_ne!(final_tip, expected_cand);
     assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], final_tip);
     assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
-    assert_eq!(bed.store.units["u-10"]["state"], "merged");
     assert!(bed.systemctl_calls.contains(&vec![
         "start".into(),
         "--no-block".into(),
@@ -3037,87 +2948,6 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
     // Requesting the same head again after it landed -> `already_landed`.
     let err = bed.req(&req_body(20, &head)).unwrap_err();
     assert_eq!(err.code, "already_landed");
-
-    // Second test: `merge_unit` refused after landing opens incident finding while trunk stays free!
-    let repo2 = BareRepo::new("r10-unit-ref");
-    let h2 = repo2.commit_from("main", "feat/r10b", "a.txt", "r10b\n", "r10b");
-    let tip2 = repo2.commit_on("main", "b.txt", "main r10b\n", "main r10b");
-    let mut bed2 = Bed::new(&repo2);
-    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
-    bed2.store.units.insert(
-        "u-10b".to_owned(),
-        json!({"state": "accepted", "head": h2, "class": "plain", "repository": REPO}),
-    );
-    bed2.add_pr(21, "feat/r10b", &h2, &tip2);
-    bed2.add_accept_review("rev-21", 21, &h2);
-    bed2.set_commit_check_success();
-    // Pre-start and pre-permit the merge, land it on origin, and set force_merge_unit_refusal so R10
-    // closes landed and hits the `merge_unit` refusal!
-    let built = match merge::build_candidate(
-        &mut Host,
-        repo2.work.to_str().unwrap(),
-        &CandidateSpec {
-            repository: REPO,
-            pull_request: 21,
-            head_branch: "feat/r10b",
-            merge_key: "mrg-land",
-            tip: &tip2,
-            head: &h2,
-        },
-    )
-    .unwrap()
-    {
-        CandidateBuild::Built(b) => b,
-        CandidateBuild::Conflict => panic!("unexpected conflict"),
-    };
-    BareRepo::git(
-        &repo2.work,
-        &[
-            "push",
-            "--quiet",
-            "origin",
-            &format!("{}:refs/heads/main", built.candidate),
-        ],
-    );
-    bed2.store.merges.insert(
-        "mrg-land".to_owned(),
-        json!({
-            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
-            "repository": REPO,
-            "pull_request": 21,
-            "head": h2,
-            "review": FakeStore::obj_id("review", "rev-21"),
-            "head_branch": "feat/r10b",
-            "unit": FakeStore::obj_id("unit", "u-10b"),
-            "requested_by": "sess-lead",
-            "status": "started",
-            "mode": "machine_merge",
-            "base": tip2,
-            "candidate": built.candidate,
-            "candidate_tree": built.candidate_tree,
-            "queued_at": "2026-12-10T00:00:00Z",
-            "started_at": "2026-12-10T00:00:05Z",
-            "permitted_at": "2026-12-10T00:01:00Z",
-            "outcome": "pending",
-        }),
-    );
-    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
-        FakeStore::obj_id("merge", "mrg-land");
-    bed2.store.force_merge_unit_refusal = Some("held".to_owned());
-
-    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
-    assert_eq!(out2.exit, 0, "{}", out2.value);
-    assert_eq!(bed2.store.merges["mrg-land"]["outcome"], "landed");
-    assert!(bed2.store.trunks[TRUNK_KEY]["active_merge"].is_null());
-    assert!(
-        bed2.store
-            .findings
-            .values()
-            .any(|f| f["kind"] == "incident"
-                && f["summary"].as_str().unwrap().contains("merge_unit")),
-        "expected incident finding when merge_unit refused: {:?}",
-        bed2.store.findings
-    );
 }
 
 // spec: specs/ap/merge.md#R11
@@ -4441,40 +4271,7 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
     assert_eq!(bed.store.merges[&m]["mode"], "up_to_date");
     assert_eq!(bed.store.merges[&m]["relevels"], 1);
 
-    // 3. R8: `merge_unit` validation refusal closes without landing and never calls `permit_landing`.
-    let repo2 = BareRepo::new("r8-val");
-    let head2 = repo2.commit_from("main", "feat/uval", "a.txt", "uval\n", "uval");
-    let tip2 = repo2.commit_on("main", "b.txt", "main uval\n", "main uval");
-    let mut bed2 = Bed::new(&repo2);
-    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
-    bed2.store.units.insert(
-        "u-val".to_owned(),
-        json!({"state": "accepted", "head": head2, "class": "plain", "repository": REPO}),
-    );
-    bed2.add_pr(61, "feat/uval", &head2, &tip2);
-    bed2.add_accept_review("rev-61", 61, &head2);
-    bed2.set_commit_check_success();
-    bed2.store.force_merge_unit_refusal = Some("not_approved".to_owned());
-    let mut r = req_body(61, &head2);
-    r["unit"] = json!("u-val");
-    let m2 = bed2.req(&r).unwrap().value["merge"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
-    assert_eq!(out2.exit, 11, "{}", out2.value);
-    assert_eq!(bed2.store.merges[&m2]["outcome"], "failed");
-    assert_eq!(bed2.store.merges[&m2]["detail"], "not_approved");
-    assert!(
-        !bed2
-            .store
-            .applied_actions
-            .iter()
-            .any(|(a, _, _)| a == "permit_landing")
-    );
-    assert_eq!(repo2.tip("main"), tip2);
-
-    // 4. R11: Restart after up_to_date landing before `close_merge` -> closes landed without
+    // 3. R11: Restart after up_to_date landing before `close_merge` -> closes landed without
     //    calling `gh pr merge` again!
     let repo3 = BareRepo::new("r11-up2date-landed");
     let base3 = repo3.tip("main");
@@ -4689,80 +4486,6 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
             assert_eq!(merge["detail"], "check_time", "{label}: {merge}");
         }
     }
-}
-
-// spec: specs/ap/merge.md#R14
-// spec: specs/ap/merge.md#R17
-#[test]
-fn r17_a_lease_ahead_on_the_units_wave_admits_only_its_session_to_approve() {
-    let repo = BareRepo::new("r17");
-    let mut bed = Bed::new(&repo);
-    let head = "a".repeat(40);
-    bed.store.intents.insert(
-        "int-1".to_owned(),
-        json!({"status": "confirmed", "lead_session": "lead-sess-1"}),
-    );
-    bed.store.units.insert(
-        "u-w".to_owned(),
-        json!({"state": "accepted", "head": head, "class": "plain", "repository": REPO,
-            "wave_ref": FakeStore::obj_id("wave", "w-1")}),
-    );
-    let lease = |session: &str, secs: u64| json!({"state": "running", "lead_session": session, "lead_lease_until": format_utc(secs)});
-    let now = bed.wall_base_secs;
-    bed.store
-        .waves
-        .insert("w-1".to_owned(), lease("s-holder", now + 3600));
-    let needs = |key: &str| {
-        json!({"status": "closed", "outcome": "needs_approval", "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
-            "repository": REPO, "pull_request": 7, "head": head, "head_branch": "feat/w",
-            "review": FakeStore::obj_id("review", key), "unit": FakeStore::obj_id("unit", "u-w"),
-            "intent": FakeStore::obj_id("intent", "int-1")})
-    };
-    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
-    bed.add_accept_review("rev-w", 7, &head);
-    let approve = |session: &str| json!({"merge": "m-w", "agent": "lead", "session": session, "reason": "the overlap was read"});
-    // The intent's Lead is not the session that holds the lease: refused, naming the holder.
-    let e = bed.approve(&approve("lead-sess-1")).unwrap_err();
-    assert_eq!(
-        (e.code, e.field.as_str(), e.detail),
-        ("not_the_lead", "session", json!("s-holder"))
-    );
-    assert!(bed.store.applied_actions.is_empty());
-    // The holder is admitted, though it is not the intent's Lead.
-    let ok = bed.approve(&approve("s-holder")).unwrap();
-    assert_eq!(ok.exit, 0, "{}", ok.value);
-    // The lease ended: the intent's Lead alone, as without a wave.
-    bed.store
-        .waves
-        .insert("w-1".to_owned(), lease("s-holder", now - 60));
-    bed.store.merges.clear();
-    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
-    assert_eq!(
-        bed.approve(&approve("s-holder")).unwrap_err().code,
-        "not_the_lead"
-    );
-    let ok = bed.approve(&approve("lead-sess-1")).unwrap();
-    assert_eq!(ok.exit, 0, "{}", ok.value);
-    // Fallback without `wave_ref`: resolves via `wave` number + `intent` (`waves_of_intent`).
-    bed.store.units.insert(
-        "u-w".to_owned(),
-        json!({"state": "accepted", "head": head, "class": "plain", "repository": REPO,
-            "wave": 2, "intent": FakeStore::obj_id("intent", "int-1")}),
-    );
-    bed.store.waves.insert(
-        "w-2".to_owned(),
-        json!({"state": "running", "number": 2, "intent": FakeStore::obj_id("intent", "int-1"),
-            "lead_session": "s-holder-2", "lead_lease_until": format_utc(now + 3600)}),
-    );
-    bed.store.merges.clear();
-    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
-    let e = bed.approve(&approve("lead-sess-1")).unwrap_err();
-    assert_eq!(
-        (e.code, e.field.as_str(), e.detail),
-        ("not_the_lead", "session", json!("s-holder-2"))
-    );
-    let ok = bed.approve(&approve("s-holder-2")).unwrap();
-    assert_eq!(ok.exit, 0, "{}", ok.value);
 }
 
 // spec: specs/ap/merge.md#R16

@@ -120,7 +120,7 @@ else:
     sys.exit(2)
 '''
 
-# ap: `status --sql-brief` answers a brief packet. FAKE_AP_PG_EXTRA_MS slows it on the marked store.
+# ap: `status --all` answers an overview packet. FAKE_AP_PG_EXTRA_MS slows it on the marked store.
 FAKE_AP = PRELUDE + r'''
 store = opt("--store")
 policy = os.environ.get("AP_POLICY_FILE")
@@ -233,7 +233,7 @@ class Rehearsal(Bed):
         self.assertEqual(final["functions_gate"], {"ok": True, "checked": 1, "passed": 1, "failed": 0, "failures": []})
         names = [line["step"] for line in lines[:-1]]
         self.assertEqual(names, ["start", "source", "create", "install", "copy", "verify", "bench_gate", "export",
-                                 "dump", "restore", "time ap status --sql-brief",
+                                 "dump", "restore", "time ap status --all",
                                  "time ont action apply", "time ont search", "cleanup"])
         for line in lines[:-1]:
             self.assertTrue(line["ok"], line)
@@ -242,7 +242,7 @@ class Rehearsal(Bed):
         self.assertEqual(lines[6]["checked"], 1)
         self.assertEqual([s["step"] for s in final["steps"]], names[1:])
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ont action apply", "ont search"])
+                         ["ap status --all", "ont action apply", "ont search"])
         for g in final["gate"]:
             self.assertEqual(set(g), {"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"})
             self.assertEqual(g["limit_ms"], round(max(1.5 * g["sqlite_ms"], g["sqlite_ms"] + 15), 1))
@@ -350,7 +350,7 @@ class Rehearsal(Bed):
         final = lines[-1]
         self.assertFalse(final["ok"])
         failed = {g["command"] for g in final["gate"] if not g["pass"]}
-        self.assertEqual(failed, {"ap status --sql-brief"})
+        self.assertEqual(failed, {"ap status --all"})
         self.assertNotIn("error", final)
         self.assert_dropped(*lines[0]["databases"])
         self.assert_clean()
@@ -375,7 +375,7 @@ class Rehearsal(Bed):
         self.assertEqual(final["functions_gate"]["failed"], 1)
         self.assertNotIn("error", final)
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ont action apply", "ont search"])
+                         ["ap status --all", "ont action apply", "ont search"])
         self.assertTrue(all(g["pass"] for g in final["gate"]))
         self.assert_dropped(*lines[0]["databases"])
         self.assert_clean()
@@ -387,7 +387,7 @@ class Rehearsal(Bed):
         self.assertFalse(final["ok"])
         self.assertNotIn("error", final)
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ont action apply", "ont search"])
+                         ["ap status --all", "ont action apply", "ont search"])
         first = final["gate"][0]
         self.assertIsNone(first["pg_ms"])
         self.assertFalse(first["pass"])
@@ -442,7 +442,7 @@ class Failures(Bed):
 
     def test_sqlite_refusal_still_fails_with_exit_2(self):
         cp, lines = self.run_script("--runs", "1", FAKE_STATUS_SQLITE_REFUSED="1")
-        self.assert_failed_at(lines, cp, "time ap status --sql-brief")
+        self.assert_failed_at(lines, cp, "time ap status --all")
 
 
 class Refusals(Bed):

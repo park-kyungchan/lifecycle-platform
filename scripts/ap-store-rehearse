@@ -22,7 +22,7 @@ Steps, each one JSON line {"step", "ok", "ms", ...} on stdout:
   dump       pg_dump -Fc of the scratch database
   restore    pg_restore into rehearse_<stamp>_restore, then an export of it verified equal to the source
   time       per command, --runs runs on the SQLite scratch directory and as many on a scratch directory whose
-             backend.json names the scratch database, each backend from the same state: ap status --sql-brief,
+             backend.json names the scratch database, each backend from the same state: ap status --all,
              one ont action apply of record_check_run (an action whose effect is a check_run of the work domain)
              and one ont search of units; a PostgreSQL command refusal or non-zero exit records pass false and
              continues timing the remaining commands
@@ -61,7 +61,7 @@ ROLES = ["academy", "deliver", "dispatch", "fixer", "implementer", "lead", "meas
          "verifier", "watch", "writer"]
 READ_VERBS = "list-units|list-unit-files|is-active|is-failed|is-enabled|show|status|cat"
 RUNS_MAX = 50
-COMMANDS = ["ap status --sql-brief", "ont action apply", "ont search"]
+COMMANDS = ["ap status --all", "ont action apply", "ont search"]
 # Seconds a program may take before the step fails.
 LONG = 4 * 3600
 SHORT = 900
@@ -379,8 +379,8 @@ class Rehearsal:
         env = dict(self.env)
         step = f"time {command}"
         stdin = None
-        if command == "ap status --sql-brief":
-            argv = ["ap", "status", "--sql-brief", "--store", store]
+        if command == "ap status --all":
+            argv = ["ap", "status", "--all", "--store", store]
             env["AP_POLICY_FILE"] = self.policy(f"status-{backend}", i)
         elif command == "ont action apply":
             argv = ["ont", "--sql-store", store, "action", "apply"]

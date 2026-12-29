@@ -9,7 +9,7 @@
 //! merge waits first after it closed so systemd restarts it. It builds deterministic merge
 //! candidates via `accept::merge_tree_kept` and `git commit-tree`, runs required checks, applies
 //! `permit_landing`, lands without bypass or force push, reads the real branch back before
-//! `close_merge`, runs `merge_unit`, starts `ap-deliver.service` best-effort, and recovers started
+//! `close_merge`, starts `ap-deliver.service` best-effort, and recovers started
 //! merges across restarts.
 mod break_glass;
 mod github;
@@ -22,7 +22,7 @@ use crate::host::{
 use crate::policy;
 use crate::review::{self, GIT_SAFE};
 use crate::store::{
-    self, Actor, Found, Seen, at,
+    self, Actor, Found, Seen,
     work::{
         Id, actions,
         interfaces::SubjectRef,
@@ -708,61 +708,6 @@ fn execute_withdraw(
     ))
 }
 
-/// The session that holds the lease of the wave of the unit `u` (`specs/ap/merge.md` R17): the
-/// wave's `lead_session` when its `lead_lease_until` is after the store's now. The wave is the one
-/// `wave_ref` names, else the waves of the unit's intent (view `waves_of_intent`) with the unit's
-/// number `wave`; a unit with neither reads nothing. None when no wave has a lease ahead: the
-/// caller keeps its check of the intent's Lead.
-fn wave_lease_holder(
-    s: &mut impl System,
-    store: Option<&str>,
-    u: &Value,
-) -> Result<Option<String>, Failure> {
-    let mut seen = Seen::default();
-    let waves = if let Some(key) = u["wave_ref"]["native_key"].as_str() {
-        let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
-        read.map(|(_, w, now)| {
-            seen.now = now;
-            w
-        })
-        .into_iter()
-        .collect()
-    } else if let (Some(number), Some(intent)) =
-        (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
-    {
-        let args = json!({ "intent": intent });
-        let rows = at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
-        let mut waves = vec![];
-        for row in rows {
-            let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
-            let n = row.get("Number").and_then(Value::as_str);
-            if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
-                continue;
-            }
-            let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
-            if let Some((_, w, now)) = read {
-                seen.now = seen.now.or(now);
-                waves.push(w);
-            }
-        }
-        waves
-    } else {
-        vec![]
-    };
-    let now = seen.now.unwrap_or_else(|| {
-        let since = s.wall().duration_since(UNIX_EPOCH);
-        since.map_or(0, |d| d.as_secs())
-    });
-    let ahead = |w: &Value| -> Option<String> {
-        let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
-        let holder = w["lead_session"].as_str().filter(|h| !h.is_empty());
-        holder
-            .filter(|_| until.is_some_and(|t| t > now))
-            .map(str::to_owned)
-    };
-    Ok(waves.iter().find_map(ahead))
-}
-
 // ---- Subcommand: approve (R13) -----------------------------------------------------------------
 
 fn execute_approve(
@@ -793,23 +738,12 @@ fn execute_approve(
         ));
     }
 
-    // R17: a unit whose wave has a lease ahead admits only the session that holds it.
-    let mut holder = None;
-    if let Some(unit_key) = m["unit"]["native_key"].as_str()
-        && let Some(u) = store::get_of::<objects::Unit>(s, store, unit_key)?
-    {
-        holder = wave_lease_holder(s, store, &u)?;
-    }
-    // R13: without a wave lease (R17), an open intent naming a Lead admits only that session; no
-    // intent, no Lead, or a closed (`met`/`retired`) intent admits role `lead` (`ONT_ROLE` absent
-    // or `lead`); an unknown intent is refused naming it.
+    // R13: an open intent naming a Lead admits only that session; no intent, no Lead, or a closed
+    // (`met`/`retired`) intent admits role `lead` (`ONT_ROLE` absent or `lead`); an unknown intent
+    // is refused naming it.
     let env_role = env_var(s, "ONT_ROLE");
     let role_not_lead = env_role.as_deref().is_some_and(|r| r != "lead");
-    if let Some(holder) = holder {
-        if holder != session {
-            return Err(fail("not_the_lead", "session", json!(holder)));
-        }
-    } else if let Some(intent_key) = m["intent"]["native_key"].as_str() {
+    if let Some(intent_key) = m["intent"]["native_key"].as_str() {
         let Some(intent_obj) = store::get_of::<objects::Intent>(s, store, intent_key)? else {
             return Err(fail(
                 "not_the_lead",
@@ -2143,8 +2077,7 @@ fn finish_non_landed(
 }
 
 /// R10: Closes a merge as `landed` after reading the branch back, syncs trunk if tip moved past
-/// the landing commit, applies `merge_unit` (opening an incident finding on refusal), starts
-/// `ap-deliver.service` best-effort, and deletes the train branch.
+/// the landing commit, starts `ap-deliver.service` best-effort, and deletes the train branch.
 fn finish_landed(
     s: &mut impl System,
     store: Option<&str>,
@@ -2172,35 +2105,6 @@ fn finish_landed(
     if new_tip != landed_commit {
         apply_sync_trunk(s, store, &sm.trunk_key, new_tip)?;
     }
-    let mut unit_merged = Value::Null;
-    if let Some(unit_key) = sm.unit_key.as_deref() {
-        let actor = train_actor();
-        let action = actions::MergeUnit {
-            unit: Id::new(unit_key),
-            head: CommitOrDigest(sm.head.clone()),
-            merged_commit: CommitOrDigest(landed_commit.to_owned()),
-            intent: sm.intent_key.as_deref().map(Id::new),
-        };
-        let rid = new_rid(s, "munit");
-        match store::apply_action(s, store, &actor.call(rid), &action) {
-            Ok(_) => unit_merged = json!(true),
-            Err(f) => {
-                let code = store::code(&f);
-                open_incident_finding_best_effort(
-                    s,
-                    store,
-                    "merge-unit",
-                    Some(Id::<objects::Unit>::new(unit_key).into()),
-                    &format!(
-                        "merge {} landed commit {} but merge_unit for {} was refused ({})",
-                        sm.key, landed_commit, unit_key, code
-                    ),
-                    Some(&f.detail.to_string()),
-                );
-                unit_merged = json!(false);
-            }
-        }
-    }
     let deliver = start_service_best_effort(s, "ap-deliver.service");
     if sm.mode == MergeMode::MachineMerge {
         delete_train_branch_best_effort(s, wt, &sm.key);
@@ -2212,7 +2116,6 @@ fn finish_landed(
         "mode": sm.mode.as_str(),
         "outcome": "landed",
         "merged_commit": landed_commit,
-        "unit_merged": unit_merged,
         "deliver": deliver,
     });
     if let Some(flake) = &sm.flake {
@@ -2389,44 +2292,8 @@ fn drive_from_r7(
         }
     }
 
-    // R8: Validate merge_unit (when merge has a unit) and apply permit_landing.
+    // R8: Apply permit_landing.
     let actor = train_actor();
-    if let Some(unit_key) = sm.unit_key.as_deref() {
-        let merge_unit_action = actions::MergeUnit {
-            unit: Id::new(unit_key),
-            head: CommitOrDigest(sm.head.clone()),
-            merged_commit: CommitOrDigest(sm.candidate.clone()),
-            intent: sm.intent_key.as_deref().map(Id::new),
-        };
-        let rid = new_rid(s, "mval");
-        let val = store::validate_action(s, store, &actor.call(rid), &merge_unit_action)?;
-        if val["result"]["valid"] != true {
-            let failed_code = val["result"]["criteria"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|c| c["passed"] == false)
-                .and_then(|c| c["code"].as_str())
-                .unwrap_or("unit_not_accepted");
-            let (outcome, detail) = match failed_code {
-                "held" => (MergeOutcome::Held, Some("unit_held")),
-                other => (MergeOutcome::Failed, Some(other)),
-            };
-            return finish_non_landed(
-                s,
-                store,
-                wt,
-                &sm,
-                NonLanded {
-                    outcome,
-                    detail,
-                    check_conclusion: Some("success"),
-                    check_seconds: Some(check_seconds),
-                },
-            );
-        }
-    }
-
     let permit = actions::PermitLanding {
         merge: Id::new(&sm.key),
         trunk: Id::new(&sm.trunk_key),
