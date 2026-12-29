@@ -2755,6 +2755,39 @@ fn action_options_work_schema_parity_and_role_filtering() {
     // spec: specs/ont/action-sql.md#R30
     // spec: specs/ont/action-sql.md#R31
     // spec: specs/ont/action-sql.md#R32
+    let req_line = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ont_action_options",
+            "arguments": {"id": id_json("intent", "absent"), "role": "lead"}
+        }
+    });
+    if let Some(dir) = std::env::var_os("ONT_ACTION_OPTIONS_MCP_DIR") {
+        let dir = PathBuf::from(dir);
+        let config = ont::mcp::Config {
+            store: dir.clone(),
+            now: Some(NOW),
+            client: "test".into(),
+            read_only: false,
+        };
+        let mut out = Vec::new();
+        ont::mcp::serve_sql(
+            &config,
+            &dir,
+            std::io::Cursor::new(format!("{req_line}\n").into_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        let rpc: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["code"], "role_not_admitted", "{body}");
+        assert_eq!(body["detail"], "not_server_role", "{body}");
+        return;
+    }
     let work_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
     let bytes = std::fs::read(&work_path)
@@ -3006,47 +3039,65 @@ fn action_options_work_schema_parity_and_role_filtering() {
     assert_eq!(woneres["blocked"][0]["code"], "not_granted", "{woneres}");
 
     // Server role mismatch is refused role_not_admitted before reading the object.
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ont"))
+    // Re-run via serve_sql with ONT_ROLE=watch in a child so this runs under non-root CI too
+    // (the ont binary refuses non-root uids with principal_not_trusted).
+    let child_out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
-            "--sql-store",
-            t.dir().to_str().unwrap(),
-            "--now",
-            &NOW.to_string(),
-            "mcp",
+            "--exact",
+            "action_options_work_schema_parity_and_role_filtering",
+            "--nocapture",
+            "--test-threads",
+            "1",
         ])
+        .env("ONT_ACTION_OPTIONS_MCP_DIR", t.dir())
+        .env_remove("ONT_AGENT")
+        .env_remove("ONT_FN_READ_ONLY")
         .env("ONT_ROLE", "watch")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let req_line = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "ont_action_options",
-            "arguments": {"id": id_json("intent", "absent"), "role": "lead"}
-        }
-    });
-    std::io::Write::write_all(
-        child.stdin.as_mut().unwrap(),
-        format!("{req_line}\n").as_bytes(),
-    )
-    .unwrap();
-    drop(child.stdin.take());
-    let output = child.wait_with_output().unwrap();
+    let child_stdout = String::from_utf8_lossy(&child_out.stdout);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        child_out.status.success() && child_stdout.contains("test result: ok. 1 passed;"),
+        "{child_stdout}\n{}",
+        String::from_utf8_lossy(&child_out.stderr)
     );
-    let rpc: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rpc["result"]["isError"], true, "{rpc}");
-    let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
-    let body: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(body["code"], "role_not_admitted", "{body}");
-    assert_eq!(body["detail"], "not_server_role", "{body}");
+    if kernel_uid() == "0" {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ont"))
+            .args([
+                "--sql-store",
+                t.dir().to_str().unwrap(),
+                "--now",
+                &NOW.to_string(),
+                "mcp",
+            ])
+            .env_remove("ONT_AGENT")
+            .env_remove("ONT_FN_READ_ONLY")
+            .env("ONT_ROLE", "watch")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            child.stdin.as_mut().unwrap(),
+            format!("{req_line}\n").as_bytes(),
+        )
+        .unwrap();
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rpc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["code"], "role_not_admitted", "{body}");
+        assert_eq!(body["detail"], "not_server_role", "{body}");
+    }
 }
 
 #[test]
