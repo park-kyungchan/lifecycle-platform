@@ -537,6 +537,7 @@ fn every_service_names_its_role() {
                 | "ap-live-copy"
                 | "ap-live-copy-drill"
                 | "ap-pupil-terms"
+                | "ap-pupil-texts"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"

@@ -2785,6 +2785,7 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-live-copy-drill", 604_800),
         ("ap-record-triage", 3_600),
         ("ap-pupil-terms", 86_400),
+        ("ap-pupil-texts", 3_600),
         ("ap-observatory-record", 300),
     ];
     // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
