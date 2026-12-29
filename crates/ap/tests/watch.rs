@@ -1148,6 +1148,9 @@ impl F {
                     return not("finding_not_live");
                 }
                 let f = self.findings.get_mut(&k).unwrap();
+                if p.get("summary").is_some() {
+                    f["summary"] = p["summary"].clone();
+                }
                 f["evidence"] = p["evidence"].clone();
                 if p.get("severity").is_some() {
                     f["severity"] = p["severity"].clone();
@@ -1163,6 +1166,9 @@ impl F {
                 }
                 assert!(!p["evidence"].as_str().unwrap().is_empty());
                 let f = self.findings.get_mut(&k).unwrap();
+                if p.get("summary").is_some() {
+                    f["summary"] = p["summary"].clone();
+                }
                 (f["evidence"], f["state"], f["last_seen_at"]) =
                     (p["evidence"].clone(), json!("open"), json!(now));
                 if p.get("subject").is_some() {
@@ -4788,6 +4794,12 @@ fn r24_checks_dependabot_alerts_off_vs_open_vs_other_403() {
     assert_eq!(v["detectors"]["checks"]["state"], "ok");
     let kd = k("checks", &format!("dependabot {r1}"));
     assert_eq!(v["opened"], json!([kd]));
+    let summary = f.finding(&kd)["summary"].as_str().unwrap();
+    assert_eq!(
+        summary,
+        format!("dependabot {r1}: 2 open, highest critical")
+    );
+    assert!(summary.len() <= 64, "{summary}");
     let ev = f.finding(&kd)["evidence"].as_str().unwrap();
     assert!(ev.contains('2') && ev.contains("critical"), "{ev}");
     assert!(!ev.contains("SECRET_ADVISORY_TEXT") && !ev.contains("OTHER_ADVISORY_TEXT"));
@@ -13898,4 +13910,314 @@ fn r61_new_job_without_level_keeps_finding_open_under_200_rows() {
         .collect();
     ci_write_levels(&f2, &ci_levels_with_runs(repo, f2.now(), r200));
     assert_eq!(f2.pass_close2()["closed"], json!([fk]));
+}
+
+// spec: specs/ap/watch.md#R5
+#[test]
+fn r5_summary_refreshes_on_see_again_for_open_and_planned_after_57m_only() {
+    let mut f = F::quiet();
+    let r1 = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {r1: {}}}));
+    f.files.insert(
+        GITHUB_REPOSITORIES.into(),
+        json!({
+            "rulesets": [],
+            "repositories": [{"repository": r1, "vulnerability_alerts": true}]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.gh_alerts.insert(
+        r1.into(),
+        json_reply(true, &json!([{"severity": "medium"}])),
+    );
+    let kd = k("checks", &format!("dependabot {r1}"));
+    assert_eq!(f.pass()["opened"], json!([kd.clone()]));
+    let first_seen = f.finding(&kd)["first_seen_at"].clone();
+    assert_eq!(
+        f.finding(&kd)["summary"],
+        format!("dependabot {r1}: 1 open, highest medium")
+    );
+    assert_eq!(
+        f.finding(&kd)["evidence"],
+        "open alerts: 1, highest severity: medium"
+    );
+
+    // Reading changes within 57 minutes: no write.
+    f.gh_alerts.insert(
+        r1.into(),
+        json_reply(
+            true,
+            &json!([{"severity": "medium"}, {"severity": "critical"}]),
+        ),
+    );
+    f.at(30);
+    f.reset();
+    f.pass();
+    assert!(f.actions().is_empty());
+    assert_eq!(
+        f.finding(&kd)["summary"],
+        format!("dependabot {r1}: 1 open, highest medium")
+    );
+
+    // After 57 minutes: see_finding_again refreshes both summary and evidence; key & first_seen_at stay.
+    f.at(60);
+    f.reset();
+    f.pass();
+    assert_eq!(f.actions(), [("see_finding_again".to_owned(), kd.clone())]);
+    assert_eq!(
+        f.bodies()[0]["parameters"]["summary"],
+        format!("dependabot {r1}: 2 open, highest critical")
+    );
+    assert_eq!(
+        f.finding(&kd)["summary"],
+        format!("dependabot {r1}: 2 open, highest critical")
+    );
+    assert_eq!(
+        f.finding(&kd)["evidence"],
+        "open alerts: 2, highest severity: critical"
+    );
+    assert_eq!(f.finding(&kd)["first_seen_at"], first_seen);
+
+    // Planned finding also refreshes summary and evidence on see_finding_again.
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("planned");
+    f.gh_alerts.insert(
+        r1.into(),
+        json_reply(
+            true,
+            &json!([{"severity": "low"}, {"severity": "high"}, {"severity": "high"}]),
+        ),
+    );
+    f.at(120);
+    f.reset();
+    f.pass();
+    assert_eq!(f.actions(), [("see_finding_again".to_owned(), kd.clone())]);
+    assert_eq!(f.finding(&kd)["state"], "planned");
+    assert_eq!(
+        f.finding(&kd)["summary"],
+        format!("dependabot {r1}: 3 open, highest high")
+    );
+    assert_eq!(
+        f.finding(&kd)["evidence"],
+        "open alerts: 3, highest severity: high"
+    );
+    assert_eq!(f.finding(&kd)["first_seen_at"], first_seen);
+}
+
+// spec: specs/ap/watch.md#R5
+#[test]
+fn r5_summary_refreshes_on_reopen_with_and_without_severity_change() {
+    let mut f = F::quiet();
+    let r1 = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {r1: {}}}));
+    f.files.insert(
+        GITHUB_REPOSITORIES.into(),
+        json!({
+            "rulesets": [],
+            "repositories": [{"repository": r1, "vulnerability_alerts": true}]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let kd = k("checks", &format!("dependabot {r1}"));
+    // 1. Reopen without severity change: reopen_finding carries refreshed summary.
+    f.plant(
+        &kd,
+        stored(
+            "checks",
+            &format!("dependabot {r1}: 1 open, highest medium"),
+            "act",
+            "closed",
+            BASE - 7_200,
+        ),
+    );
+    f.gh_alerts.insert(
+        r1.into(),
+        json_reply(true, &json!([{"severity": "medium"}, {"severity": "high"}])),
+    );
+    f.reset();
+    let v = f.pass();
+    assert_eq!(v["reopened"], json!([kd.clone()]));
+    assert_eq!(f.actions(), [("reopen_finding".to_owned(), kd.clone())]);
+    assert_eq!(
+        f.bodies()[0]["parameters"]["summary"],
+        format!("dependabot {r1}: 2 open, highest high")
+    );
+    assert_eq!(
+        f.finding(&kd)["summary"],
+        format!("dependabot {r1}: 2 open, highest high")
+    );
+    assert_eq!(
+        f.finding(&kd)["evidence"],
+        "open alerts: 2, highest severity: high"
+    );
+
+    // 2. Reopen with severity change: both reopen_finding and follow-up see_finding_again carry summary.
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("closed");
+    f.findings.get_mut(&kd).unwrap()["severity"] = json!("info");
+    f.findings.get_mut(&kd).unwrap()["summary"] =
+        json!(format!("dependabot {r1}: stale old summary"));
+    f.gh_alerts.insert(
+        r1.into(),
+        json_reply(
+            true,
+            &json!([{"severity": "critical"}, {"severity": "critical"}, {"severity": "high"}]),
+        ),
+    );
+    f.at(5);
+    f.reset();
+    let v = f.pass();
+    assert_eq!(v["reopened"], json!([kd.clone()]));
+    assert_eq!(v["seen"], json!([]));
+    assert_eq!(
+        f.actions(),
+        [
+            ("reopen_finding".to_owned(), kd.clone()),
+            ("see_finding_again".to_owned(), kd.clone()),
+        ]
+    );
+    let want_summary = format!("dependabot {r1}: 3 open, highest critical");
+    assert_eq!(f.bodies()[0]["parameters"]["summary"], want_summary);
+    assert_eq!(f.bodies()[1]["parameters"]["summary"], want_summary);
+    assert_eq!(f.bodies()[1]["parameters"]["severity"], "act");
+    assert_eq!(f.finding(&kd)["summary"], want_summary);
+    assert_eq!(
+        f.finding(&kd)["evidence"],
+        "open alerts: 3, highest severity: critical"
+    );
+}
+
+// spec: specs/ap/watch.md#R5
+#[test]
+fn r61_ci_summary_refreshes_when_second_slow_job_appears() {
+    let mut f = F::quiet();
+    let repo = "example-owner/app";
+    ci_set_repo_policy(&mut f, &[repo]);
+    let t0 = f.now() - 200 * 60;
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        runs.push(ci_run_row(
+            i + 1,
+            t0 + i * 60,
+            &[("ci/a", 200), ("ci/b", 300)],
+        ));
+    }
+    for i in 40..60 {
+        runs.push(ci_run_row(
+            i + 1,
+            t0 + i * 60,
+            &[("ci/a", 260), ("ci/b", 300)],
+        ));
+    }
+    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
+    let fk = k("ci", &format!("ci level {repo} #1"));
+    assert_eq!(f.pass()["opened"], json!([fk.clone()]));
+    let s1 = f.finding(&fk)["summary"].as_str().unwrap().to_owned();
+    assert!(s1.contains("ci/a") && !s1.contains("ci/b"), "{s1}");
+
+    let mut levels = ci_read_levels(&f);
+    for j in 0..20 {
+        let i = 60 + j;
+        levels["repositories"][repo]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .push(ci_run_row(
+                i + 1,
+                t0 + i * 60,
+                &[("ci/a", 260), ("ci/b", 450)],
+            ));
+    }
+    ci_write_levels(&f, &levels);
+    // Within 57 minutes: no extra write.
+    f.at(30);
+    f.reset();
+    f.pass();
+    assert!(f.actions().is_empty());
+
+    // After 57 minutes: summary updates to name both slow jobs (largest rise first).
+    f.at(60);
+    f.reset();
+    f.pass();
+    assert_eq!(f.actions(), [("see_finding_again".to_owned(), fk.clone())]);
+    let s2 = f.finding(&fk)["summary"].as_str().unwrap().to_owned();
+    assert!(s2.contains("ci/b") && s2.contains("ci/a"), "{s2}");
+    let p_b = s2.find("ci/b").unwrap();
+    let p_a = s2.find("ci/a").unwrap();
+    assert!(p_b < p_a, "{s2}");
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{line}\n"),
+        now - 60,
+    );
+    f.at(5);
+    assert_eq!(f.pass()["opened"].as_array().unwrap().len(), 1);
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    let cred_path = creds.join("github-token");
+    put_file(&cred_path, &format!("{secret}\n"));
+    let label = cred_path.display().to_string();
+    let kt = k("triage", &label);
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(
+        f.finding(&kt)["summary"],
+        format!("credential match {label}: rotation owed (1 hits in 1 records)")
+    );
+
+    // Second record appears -> see_finding_again refreshes summary and evidence.
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s2.jsonl",
+        &format!("{line}\n"),
+        now - 30,
+    );
+    f.at(10);
+    f.pass();
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    let want_2 = format!("credential match {label}: rotation owed (2 hits in 2 records)");
+    let batch2 = f.batches.borrow()[1]["actions"][0].clone();
+    assert_eq!(batch2["action_type"], "see_finding_again");
+    assert_eq!(batch2["parameters"]["summary"], want_2);
+    assert_eq!(f.finding(&kt)["summary"], want_2);
+
+    // Closed with non-urgent severity -> reopen_finding and follow-up see_finding_again both carry summary.
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s3.jsonl",
+        &format!("{line}\n"),
+        now - 20,
+    );
+    f.at(15);
+    f.pass();
+    f.findings.get_mut(&kt).unwrap()["state"] = json!("closed");
+    f.findings.get_mut(&kt).unwrap()["severity"] = json!("act");
+    f.findings.get_mut(&kt).unwrap()["summary"] = json!("stale triage summary");
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    let want_3 = format!("credential match {label}: rotation owed (3 hits in 3 records)");
+    let actions = f.batches.borrow()[2]["actions"].as_array().unwrap().clone();
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert_eq!(actions[0]["action_type"], "reopen_finding");
+    assert_eq!(actions[0]["parameters"]["summary"], want_3);
+    assert_eq!(actions[1]["action_type"], "see_finding_again");
+    assert_eq!(actions[1]["parameters"]["summary"], want_3);
+    assert_eq!(f.finding(&kt)["summary"], want_3);
+    assert_eq!(f.finding(&kt)["state"], "open");
+    assert_eq!(f.finding(&kt)["severity"], "urgent");
 }

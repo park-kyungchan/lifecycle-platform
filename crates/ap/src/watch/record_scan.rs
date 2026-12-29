@@ -1118,20 +1118,28 @@ fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<()
                 json!({"finding": finding, "kind": "security", "detector": "watch:triage",
                     "summary": summary, "evidence": evidence, "severity": "urgent"}),
             ),
-            Some("open" | "planned") => push(
-                actions::SeeFindingAgain::NAME,
-                json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
-            ),
+            Some("open" | "planned") => {
+                let mut p = json!({"finding": finding, "evidence": evidence, "severity": "urgent"});
+                let summary = cut(summary, SUMMARY);
+                if !summary.is_empty() {
+                    p["summary"] = json!(summary);
+                }
+                push(actions::SeeFindingAgain::NAME, p);
+            }
             Some("closed") => {
-                push(
-                    actions::ReopenFinding::NAME,
-                    json!({"finding": finding.clone(), "evidence": evidence}),
-                );
+                let summary = cut(summary, SUMMARY);
+                let mut p = json!({"finding": finding.clone(), "evidence": evidence});
+                if !summary.is_empty() {
+                    p["summary"] = json!(summary);
+                }
+                push(actions::ReopenFinding::NAME, p);
                 if f.is_some_and(|f| f["severity"] != "urgent") {
-                    push(
-                        actions::SeeFindingAgain::NAME,
-                        json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
-                    );
+                    let mut p =
+                        json!({"finding": finding, "evidence": evidence, "severity": "urgent"});
+                    if !summary.is_empty() {
+                        p["summary"] = json!(summary);
+                    }
+                    push(actions::SeeFindingAgain::NAME, p);
                 }
             }
             Some(_) => {}

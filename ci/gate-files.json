@@ -42,6 +42,7 @@
     "scripts/pc-places/drop-build-cache.py",
     "scripts/pc-places/place",
     "scripts/pc-places/start",
+    "scripts/pc-places/win-free-once",
     "scripts/test-ap-adhoc-run.py",
     "scripts/test-ap-archive.sh",
     "scripts/test-ap-drive.sh",
