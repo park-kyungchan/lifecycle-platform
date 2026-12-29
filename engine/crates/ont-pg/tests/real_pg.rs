@@ -2138,6 +2138,49 @@ fn wave18_online_engine_index_reconciler_and_usability() {
             .unwrap();
         assert!(none.is_empty(), "PG17 non-string key {non_str} matched");
     }
+    let refused_window = work_snap
+        .refused_actions_page(
+            &ont_sql::RefusedActionsQuery {
+                action_type: Some("add_criterion".into()),
+                since: Some(601),
+                until: Some(604),
+                ..ont_sql::RefusedActionsQuery::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(refused_window.len(), 3, "{refused_window:?}");
+    assert!(
+        refused_window
+            .iter()
+            .all(|r| r.submitted_at >= 601 && r.submitted_at < 604)
+    );
+    assert!(
+        work_snap
+            .refused_actions_page(
+                &ont_sql::RefusedActionsQuery {
+                    since: Some(u64::MAX),
+                    ..ont_sql::RefusedActionsQuery::default()
+                },
+                100,
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        work_snap
+            .refused_actions_page(
+                &ont_sql::RefusedActionsQuery {
+                    action_type: Some("add_criterion".into()),
+                    until: Some(u64::MAX),
+                    ..ont_sql::RefusedActionsQuery::default()
+                },
+                100,
+            )
+            .unwrap()
+            .len(),
+        5
+    );
     drop(work_snap);
     drop(work_store);
 
@@ -3321,6 +3364,175 @@ fn scenario_runs_on_scratch_pg_and_refuses_unmarked() {
     assert_eq!(row_counts(&mut conn), before_counts);
     drop(proxy);
     drop(conn);
+    drop(store);
+    drop(db);
+}
+
+// spec: specs/ont/store-pg.md#R23
+#[test]
+fn fn_answers_under_one_second_while_write_lock_held() {
+    let Some(db) = database() else { return };
+    let schema_bytes = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "tag": {
+                "description": "A tag.",
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "label",
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {},
+        "functions": {
+            "tag_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_tag",
+                "answer_bytes": 64
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["tag"],
+            "derive": [],
+            "actions": [],
+            "functions": ["tag_count"]
+        }]
+    }))
+    .unwrap();
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let mut store = PgStore::open(cfg).unwrap();
+    store.install_schema(&schema_bytes, &install()).unwrap();
+    let seed = Edit {
+        object_type: "tag".into(),
+        key: "seed-tag".into(),
+        scope: Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 5000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("label".into(), Knowledge::Value(json!("seed")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+    store.write("work", |w| w.append(&seed)).unwrap();
+
+    let ont_bin = build_ont_binary();
+    let proxy = PgUnixProxy::start(&db.env, 5432);
+    let store_dir = proxy.dir.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let marker = json!({
+        "backend": "postgresql",
+        "socket_dir": proxy.socket_dir(),
+        "port": 5432,
+        "database": db.name,
+        "user": db.env.user,
+        "domains": [{"name": "work", "pg_schema": "work"}],
+    });
+    std::fs::write(
+        store_dir.join("backend.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let mut lock_conn = db.conn();
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap();
+
+    let start_wd = std::time::Instant::now();
+    let wd_err = store
+        .write_domain("work", |w| w.last_applied_seq())
+        .unwrap_err();
+    let wd_elapsed = start_wd.elapsed();
+    assert_eq!(wd_err.code, "store_busy");
+    assert!(
+        wd_elapsed < std::time::Duration::from_secs(1),
+        "write_domain waited {wd_elapsed:?}"
+    );
+
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let mut cmd = if uid == 0 {
+        let mut c = Command::new(&ont_bin);
+        c.env_remove("ONT_ROLE")
+            .env_remove("ONT_AGENT")
+            .env_remove("ONT_FN_READ_ONLY");
+        c
+    } else {
+        let mut c = Command::new("sudo");
+        c.arg("-n").arg(&ont_bin);
+        c
+    };
+    let start_fn = std::time::Instant::now();
+    let mut child = cmd
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1000",
+            "fn",
+            "tag_count",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let fn_elapsed = start_fn.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let ans: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ans["answer"], 1, "{ans}");
+    assert!(
+        fn_elapsed < std::time::Duration::from_secs(1),
+        "ont fn waited {fn_elapsed:?}"
+    );
+
+    lock_conn.batch_execute("ROLLBACK").unwrap();
+    drop(lock_conn);
+    drop(proxy);
     drop(store);
     drop(db);
 }

@@ -284,6 +284,21 @@ fn run_steps(
     let roles_file = dir.join(ROLES_FILE);
     let roles = RoleResolver::new(&roles_file, &identity.principal, ctx.role.as_deref());
     let actor = actor_json(ctx, identity, &req.agent, &req.session);
+    let derived_ids: Vec<String> = req
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Action(action) => action.request_id.as_ref().map(|rid| {
+                crate::action::request_action_id(
+                    &crate::action::effective_client(ctx),
+                    crate::action::effective_agent(ctx, &req.agent).as_deref(),
+                    rid,
+                )
+            }),
+            Step::Call(_) => None,
+        })
+        .collect();
+    let prechecked_others = crate::sql::precheck_other_actions(store, domain, &derived_ids)?;
     let mut ended: Option<Failure> = None;
     let result = store.trial(domain, |w| {
         let pin = w.schema_set().pin(domain).cloned();
@@ -294,7 +309,7 @@ fn run_steps(
                 Step::Action(action) => (
                     "action_type",
                     &action.action_type,
-                    action_step(ctx, &roles, &actor, req, w, action),
+                    action_step(ctx, &roles, &actor, req, w, action, &prechecked_others),
                 ),
                 Step::Call(call) => (
                     "fn",
@@ -367,6 +382,7 @@ fn action_step(
     req: &ScenarioRequest,
     w: &mut crate::backend::Write<'_>,
     step: &ActionStep,
+    prechecked_others: &std::collections::BTreeMap<String, crate::store_types::ActionLogEntry>,
 ) -> Result<Map<String, Value>, Failure> {
     let domain = req.domain.as_str();
     let set = w.schema_set().clone();
@@ -387,6 +403,7 @@ fn action_step(
         request_id: step.request_id.clone(),
     };
     let mut tx = crate::sql::SqlActionTx::new(w, domain, ctx.now, step.request_id.clone());
+    tx.set_prechecked_others(prechecked_others.clone());
     let mut calls = FunctionCalls::default();
     let outcome = apply_in_tx(
         ctx,

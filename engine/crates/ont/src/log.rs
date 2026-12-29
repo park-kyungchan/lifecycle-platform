@@ -741,11 +741,10 @@ impl RefusedStream<'_> {
             before_seq: Some(self.bound),
             inclusive: self.inclusive,
             require_request_id: false,
-            action_type: filter
-                .param_intent_key
-                .as_ref()
-                .and_then(|_| filter.action_type.clone()),
+            action_type: filter.action_type.clone(),
             param_intent_key: filter.param_intent_key.clone(),
+            since: filter.since,
+            until: filter.until,
         };
         let rows = self
             .snapshot
@@ -933,6 +932,8 @@ impl Stream<'_> {
             action_type: filter.action_type.clone(),
             outcome: Some("applied".to_string()),
             param_intent_key: filter.param_intent_key.clone(),
+            since: filter.since,
+            until: filter.until,
         };
         let rows = self
             .snapshot
@@ -1095,11 +1096,10 @@ fn read_refused_by_id<'a>(
         before_seq: None,
         inclusive: false,
         require_request_id: true,
-        action_type: filter
-            .param_intent_key
-            .as_ref()
-            .and_then(|_| filter.action_type.clone()),
+        action_type: filter.action_type.clone(),
         param_intent_key: filter.param_intent_key.clone(),
+        since: filter.since,
+        until: filter.until,
     };
     for &(domain, snapshot) in snapshots {
         let rows = snapshot

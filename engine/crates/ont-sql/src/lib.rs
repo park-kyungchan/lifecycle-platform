@@ -36,6 +36,7 @@ pub const USER_VERSION: i64 = 2;
 /// The format a file may still hold at open, upgraded there (R32).
 const UPGRADABLE_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// A refusal: `violations` is empty unless `code` is `schema_violation`.
@@ -281,7 +282,7 @@ impl Store {
         }
         let path = self.domain_path(domain);
         check_file(&path)?;
-        let mut connection = open_existing(&path)?;
+        let mut connection = open_existing_with_timeout(&path, LOG_BUSY_TIMEOUT)?;
         ensure_engine_indexes(&connection);
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let refreshed = refresh(&tx, domain, &self.set)?;
@@ -798,8 +799,12 @@ fn set_wal(connection: &Connection) -> Result<(), Refusal> {
 /// Open an existing domain file: identity and journal mode are read before
 /// any pragma that writes; a file of version 1 is then upgraded (R32).
 fn open_existing(path: &Path) -> Result<Connection, Refusal> {
+    open_existing_with_timeout(path, BUSY_TIMEOUT)
+}
+
+fn open_existing_with_timeout(path: &Path, timeout: Duration) -> Result<Connection, Refusal> {
     let mut connection = db(Connection::open_with_flags(path, open_flags()))?;
-    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    db(connection.busy_timeout(timeout))?;
     let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
     let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
     if app != APPLICATION_ID || (version != USER_VERSION && version != UPGRADABLE_VERSION) {
@@ -1006,7 +1011,7 @@ fn load_set(installs: &BTreeMap<String, LatestInstall>) -> Result<SchemaSet, Ref
         verify_pin(c.pin(), domain, install)?;
         checked.push(c);
     }
-    SchemaSet::new(checked).map_err(Refusal::schema)
+    SchemaSet::installed(checked).map_err(Refusal::schema)
 }
 
 /// The object type names of every domain of `set` but `domain`.

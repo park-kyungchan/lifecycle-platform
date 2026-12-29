@@ -45,6 +45,8 @@ pub const DEFAULT_READER_ROLE: &str = "corpus_reader";
 pub const DEFAULT_SELECT_TIMEOUT_MS: u64 = 5000;
 /// The `lock_timeout` of a write transaction or an install.
 pub const LOCK_TIMEOUT_MS: u64 = 10_000;
+/// The `lock_timeout` of `write_domain` (read-side log writes and busy imports).
+pub const LOG_LOCK_TIMEOUT_MS: u64 = 250;
 const SELECT_SAVEPOINT: &str = "ont_select";
 const STEP_SAVEPOINT: &str = "ont_step";
 const MAX_MESSAGE_BYTES: usize = 200;
@@ -500,7 +502,7 @@ fn other_types(set: &SchemaSet, domain: &str) -> BTreeSet<String> {
 fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
     if let [(domain, latest)] = installs {
         let checked = checked_install(latest, domain, &BTreeSet::new())?;
-        return SchemaSet::new(vec![checked]).map_err(schema_refusal);
+        return SchemaSet::installed(vec![checked]).map_err(schema_refusal);
     }
     let types: Vec<BTreeSet<String>> = installs
         .iter()
@@ -520,7 +522,7 @@ fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
             .collect();
         checked.push(checked_install(latest, domain, &others)?);
     }
-    SchemaSet::new(checked).map_err(schema_refusal)
+    SchemaSet::installed(checked).map_err(schema_refusal)
 }
 
 /// Whether the latest row is `pin`.
@@ -642,6 +644,7 @@ impl PgStore {
         domain: &PgDomain,
         set: &SchemaSet,
         keep: bool,
+        lock_ms: u64,
         f: impl FnOnce(&mut PgWrite<'_>) -> Result<T, Refusal>,
     ) -> Result<(T, Option<SchemaSet>), Refusal> {
         self.ready()?;
@@ -656,7 +659,7 @@ impl PgStore {
             c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
-            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {lock_ms}"))
                 .map_err(pg)?;
             c.batch_execute(&format!(
                 "LOCK TABLE {schema_q}.schema_installs IN EXCLUSIVE MODE"
@@ -1202,7 +1205,7 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        let (out, fresh) = self.tx(&d, &self.set, true, f)?;
+        let (out, fresh) = self.tx(&d, &self.set, true, LOCK_TIMEOUT_MS, f)?;
         if let Some(fresh) = fresh {
             self.set = fresh;
         }
@@ -1214,7 +1217,8 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, true, f).map(|(out, _)| out)
+        self.tx(&d, &self.set, true, LOG_LOCK_TIMEOUT_MS, f)
+            .map(|(out, _)| out)
     }
     fn trial<T>(
         &mut self,
@@ -1222,7 +1226,8 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, false, f).map(|(out, _)| out)
+        self.tx(&d, &self.set, false, LOCK_TIMEOUT_MS, f)
+            .map(|(out, _)| out)
     }
     /// A copy of a PostgreSQL schema is `pg_dump`'s, outside the engine:
     /// `unknown_domain` for a domain not configured or not installed, else
@@ -1959,6 +1964,19 @@ impl Reader<'_> {
             args.push(PgParam::text(action_type.clone()));
             sql.push_str(&format!(" AND action_type = ${}", args.len()));
         }
+        if let Some(since) = query.since {
+            let Ok(since_i64) = i64::try_from(since) else {
+                return Ok(Vec::new());
+            };
+            args.push(PgParam::int8(since_i64));
+            sql.push_str(&format!(" AND submitted_at >= ${}", args.len()));
+        }
+        if let Some(until) = query.until
+            && let Ok(until_i64) = i64::try_from(until)
+        {
+            args.push(PgParam::int8(until_i64));
+            sql.push_str(&format!(" AND submitted_at < ${}", args.len()));
+        }
         if let Some(intent_key) = &query.param_intent_key {
             args.push(PgParam::text(intent_key.clone()));
             sql.push_str(&format!(
@@ -2023,6 +2041,19 @@ impl Reader<'_> {
         if let Some(action_type) = &query.action_type {
             args.push(PgParam::text(action_type.clone()));
             sql.push_str(&format!(" AND action_type = ${}", args.len()));
+        }
+        if let Some(since) = query.since {
+            let Ok(since_i64) = i64::try_from(since) else {
+                return Ok(Vec::new());
+            };
+            args.push(PgParam::int8(since_i64));
+            sql.push_str(&format!(" AND submitted_at >= ${}", args.len()));
+        }
+        if let Some(until) = query.until
+            && let Ok(until_i64) = i64::try_from(until)
+        {
+            args.push(PgParam::int8(until_i64));
+            sql.push_str(&format!(" AND submitted_at < ${}", args.len()));
         }
         if let Some(intent_key) = &query.param_intent_key {
             args.push(PgParam::text(intent_key.clone()));

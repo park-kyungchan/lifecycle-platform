@@ -334,7 +334,7 @@ pub(crate) fn valid_actor_field(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
-fn effective_client(ctx: &Context) -> String {
+pub(crate) fn effective_client(ctx: &Context) -> String {
     if ctx.client.is_empty() {
         "cli".to_string()
     } else {
@@ -418,7 +418,7 @@ pub(crate) fn actor_json(
     }
     Value::Object(m)
 }
-fn effective_agent(ctx: &Context, agent: &Option<String>) -> Option<String> {
+pub(crate) fn effective_agent(ctx: &Context, agent: &Option<String>) -> Option<String> {
     agent.clone().or_else(|| ctx.agent.clone())
 }
 pub(crate) fn valid_request_id(s: &str) -> bool {
@@ -3808,12 +3808,25 @@ fn apply_found_sql(
         params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
     ));
     let actor = actor_json(ctx, identity, &req.agent, &req.session);
+    // Check other domains for replay matches before taking the write lock (R5).
+    let prechecked_others = match &req.request_id {
+        Some(rid) => {
+            let derived = derive_request_action_id(
+                &effective_client(ctx),
+                effective_agent(ctx, &req.agent).as_deref(),
+                rid,
+            );
+            crate::sql::precheck_other_actions(store, &schema.domain, &[derived])?
+        }
+        None => BTreeMap::new(),
+    };
     let mut captured: Option<Failure> = None;
     let mut outcome: Option<ApplyOutcome> = None;
     let write_result = store.write(&schema.domain, |w| {
         let tx_set = w.schema_set().clone();
         let mut tx =
             crate::sql::SqlActionTx::new(w, &schema.domain, ctx.now, req.request_id.clone());
+        tx.set_prechecked_others(prechecked_others);
         tx.set_started(started);
         match apply_in_tx(ctx, req, &roles, &params_canon, &actor, &mut tx, calls) {
             Ok(o) => {
@@ -4040,10 +4053,25 @@ fn batch_found_sql(
         return Err(Failure::Internal(internal!("authority_failure")));
     };
     let actor = actor_json(ctx, identity, &req.agent, &req.session);
+    // Check other domains for batch replay matches before taking the write lock (R5).
+    let derived_ids: Vec<String> = req
+        .actions
+        .iter()
+        .map(|item| {
+            let rid = item_request_id(req, item);
+            derive_request_action_id(
+                &effective_client(ctx),
+                effective_agent(ctx, &req.agent).as_deref(),
+                &rid,
+            )
+        })
+        .collect();
+    let prechecked_others = crate::sql::precheck_other_actions(store, &domain, &derived_ids)?;
     let mut captured: Option<Failure> = None;
     let mut outcomes: Vec<ApplyOutcome> = Vec::with_capacity(req.actions.len());
     let write_result = store.write(&domain, |w| {
         let mut tx = crate::sql::SqlActionTx::new(w, &domain, ctx.now, None);
+        tx.set_prechecked_others(prechecked_others);
         for (i, (item, params_canon)) in req.actions.iter().zip(&canons).enumerate() {
             let item_started = std::time::Instant::now();
             let request_id = item_request_id(req, item);

@@ -1911,11 +1911,33 @@ fn second_domain_writes_and_reads() {
     // trial and write_domain take work too; corpus still answers as before.
     mock.clear();
     assert_eq!(store.trial("work", |w| w.append(&host())).unwrap(), 7);
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
+    mock.clear();
     store.write_domain("work", |w| w.append(&host())).unwrap();
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 250"),
+        "{:?}",
+        mock.sqls()
+    );
+    mock.clear();
     store
         .write(DOMAIN, |w| w.append(&publication(Change::Initial)))
         .unwrap();
-    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
     assert!(mock.sqls().iter().any(|s| s.contains("\"corpus\".history")));
 
     // A snapshot of work reads work's tables and decodes work's scopes.
@@ -3072,4 +3094,96 @@ fn action_log_and_refused_queries_push_action_type_outcome_and_param_intent_key(
     assert_eq!(seen_ref.params[0].as_deref(), Some("add_criterion"));
     assert_eq!(seen_ref.params[1].as_deref(), Some("int-3"));
     assert_eq!(seen_ref.params[2].as_deref(), Some("25"));
+
+    // since (inclusive), until (exclusive), and u64::MAX bounds.
+    mock.clear();
+    let bounded_app = ont_sql::ActionLogQuery {
+        since: Some(100),
+        until: Some(200),
+        ..ont_sql::ActionLogQuery::default()
+    };
+    assert!(snap.action_log_page(&bounded_app, 10).unwrap().is_empty());
+    let seen_app_t = mock.find("FROM \"corpus\".action_log");
+    assert!(
+        seen_app_t.sql.contains("AND submitted_at >= $1"),
+        "{}",
+        seen_app_t.sql
+    );
+    assert!(
+        seen_app_t.sql.contains("AND submitted_at < $2"),
+        "{}",
+        seen_app_t.sql
+    );
+    assert_eq!(seen_app_t.params[0].as_deref(), Some("100"));
+    assert_eq!(seen_app_t.params[1].as_deref(), Some("200"));
+    assert_eq!(seen_app_t.params[2].as_deref(), Some("10"));
+
+    mock.clear();
+    let bounded_ref = ont_sql::RefusedActionsQuery {
+        since: Some(100),
+        until: Some(200),
+        ..ont_sql::RefusedActionsQuery::default()
+    };
+    assert!(
+        snap.refused_actions_page(&bounded_ref, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let seen_ref_t = mock.find("FROM \"corpus\".action_log WHERE outcome='refused'");
+    assert!(
+        seen_ref_t.sql.contains("AND submitted_at >= $1"),
+        "{}",
+        seen_ref_t.sql
+    );
+    assert!(
+        seen_ref_t.sql.contains("AND submitted_at < $2"),
+        "{}",
+        seen_ref_t.sql
+    );
+    assert_eq!(seen_ref_t.params[0].as_deref(), Some("100"));
+    assert_eq!(seen_ref_t.params[1].as_deref(), Some("200"));
+    assert_eq!(seen_ref_t.params[2].as_deref(), Some("10"));
+
+    // since > i64::MAX short-circuits without sending SQL; until > i64::MAX omits clause.
+    mock.clear();
+    assert!(
+        snap.action_log_page(
+            &ont_sql::ActionLogQuery {
+                since: Some(u64::MAX),
+                ..ont_sql::ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        snap.refused_actions_page(
+            &ont_sql::RefusedActionsQuery {
+                since: Some(u64::MAX),
+                ..ont_sql::RefusedActionsQuery::default()
+            },
+            10,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
+    assert!(
+        snap.action_log_page(
+            &ont_sql::ActionLogQuery {
+                until: Some(u64::MAX),
+                ..ont_sql::ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let seen_until_max = mock.find("FROM \"corpus\".action_log");
+    assert!(
+        !seen_until_max.sql.contains("submitted_at <"),
+        "{}",
+        seen_until_max.sql
+    );
 }
