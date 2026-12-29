@@ -977,21 +977,29 @@ else:
             calls = self._read_calls(call_log)
             self.assertTrue(any(c["tool"] == "gcloud" and c["args"][:3] == ["compute", "instances", "stop"] for c in calls), calls)
 
-        # (g) hours.py --guard sees a running VM started 2h ago despite closed old runs and empty events.
-        with self.subTest(case="g_hours_guard"), tempfile.TemporaryDirectory() as tmp:
-            env, _, _, now = self._make_env(Path(tmp), trial_used=100000.0)
-            cfg_path = Path(env["AP_CLOUD_COST_CONFIG"])
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            # The guard counts from midnight in Korea: in that day's first hour a VM started 2h ago has under one hour of today.
-            today_hours = ((now + 9 * 3600) % 86400) / 3600
-            cfg["vm"]["day_hours"] = min(1, today_hours / 2)
-            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-            Path(env["AP_CLOUD_USAGE_PATH"]).write_text(
-                json.dumps({"spans": {_iso(now - 5 * 86400): _iso(now - 4 * 86400)}}), encoding="utf-8",
-            )
-            (Path(tmp) / "vm_last_start.txt").write_text(_iso(now - 7200), encoding="utf-8")
-            r = subprocess.run([sys.executable, "-I", "-B", str(CC_DIR / "hours.py"), "--guard"], env=env, capture_output=True, text=True, timeout=20)
-            self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        # (g) hours.py --guard sees a running VM started 2h ago despite closed old runs and empty events. It counts from midnight
+        # in Korea, so the clock is set: at noon and at 01:30 more than the hour of the limit is today's, at 00:30 only half of it.
+        clocked = (
+            "import runpy, sys, time; off = float(sys.argv[1]); real = time.time; time.time = lambda: real() + off; "
+            "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        for clock, minutes, code in (("noon", 720, 75), ("half_past_one", 90, 75), ("half_past_midnight", 30, 0)):
+            with self.subTest(case="g_hours_guard", clock=clock), tempfile.TemporaryDirectory() as tmp:
+                env, _, _, now = self._make_env(Path(tmp), trial_used=100000.0)
+                cfg_path = Path(env["AP_CLOUD_COST_CONFIG"])
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["vm"]["day_hours"] = 1
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                at = now - (now + 9 * 3600) % 86400 + minutes * 60
+                Path(env["AP_CLOUD_USAGE_PATH"]).write_text(
+                    json.dumps({"spans": {_iso(at - 5 * 86400): _iso(at - 4 * 86400)}}), encoding="utf-8",
+                )
+                (Path(tmp) / "vm_last_start.txt").write_text(_iso(at - 7200), encoding="utf-8")
+                r = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", clocked, str(at - now), str(CC_DIR / "hours.py"), "--guard"],
+                    env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
 
     def test_n2_ledger_unread_positive_exits_1_with_and_without_dry_and_still_stops(self) -> None:
         # Below 90%: both live and --dry exit 1 when ledger_unread > 0.
