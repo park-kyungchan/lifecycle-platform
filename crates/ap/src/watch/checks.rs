@@ -275,7 +275,7 @@ fn collect_dependabot(
     out.push(Signal::new(
         format!("dependabot {repo}"),
         Severity::Act,
-        &format!("{repo} has {count} open dependabot alerts (highest {highest})"),
+        &format!("{count} open, highest {highest}"),
         format!("open alerts: {count}, highest severity: {highest}"),
     ));
     Ok(())

@@ -1,4 +1,4 @@
-"""Unit tests for scripts/pc-places/{start,place,drop-build-cache,drop-build-cache.py}.
+"""Unit tests for scripts/pc-places/{start,place,drop-build-cache,drop-build-cache.py,win-free-once}.
 
 Run: python3 -I -B -m unittest discover -s ci -p test_pc_places.py
 """
@@ -26,6 +26,7 @@ START = PC_DIR / "start"
 PLACE = PC_DIR / "place"
 DROP = PC_DIR / "drop-build-cache"
 DROP_PY = PC_DIR / "drop-build-cache.py"
+WIN_FREE = PC_DIR / "win-free-once"
 
 
 def load_script(name, path):
@@ -171,7 +172,7 @@ class PcPlacesTests(unittest.TestCase):
         self.assertIn("4000", reading)
 
     def test_executable_modes_and_helper_syntax(self):
-        for p in (START, PLACE, DROP):
+        for p in (START, PLACE, DROP, WIN_FREE):
             mode = stat.S_IMODE(p.stat().st_mode)
             self.assertEqual(mode & 0o111, 0o111, f"{p.name} must be executable")
         compile(DROP_PY.read_text(encoding="utf-8"), str(DROP_PY), "exec")
@@ -936,6 +937,154 @@ class PcPlacesTests(unittest.TestCase):
             self.assertTrue(seen_flags[0] & os.O_NOFOLLOW)
             self.assertTrue(seen_flags[0] & os.O_NONBLOCK)
             self.assertEqual(seen_sizes, [64])
+
+    def test_defaults_point_to_sibling_win_free_once(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PC_PLACES_READ", None)
+            os.environ.pop("PC_WIN_FREE_CMD", None)
+            mod = load_script("pc_places_start_default_read", START)
+        self.assertEqual(mod.READ, str(WIN_FREE))
+        start_src = START.read_text(encoding="utf-8")
+        drop_src = DROP.read_text(encoding="utf-8")
+        self.assertNotIn("ws-security-hardening", start_src)
+        self.assertNotIn("ws-security-hardening", drop_src)
+        self.assertIn('os.path.join(HERE, "win-free-once")', start_src)
+        self.assertIn("$D/win-free-once", drop_src)
+
+    def test_win_free_once_state_dir_symlink_and_ssh_errors(self):
+        state = self.tmp / "wf-state"
+        fake_bin = self.tmp / "wf-bin"
+        fake_bin.mkdir()
+        ssh_args_log = self.tmp / "ssh-args.log"
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            '#!/bin/bash\n'
+            'printf "%s\\n" "$@" > "$WF_SSH_ARGS_LOG"\n'
+            'if [ -n "${WF_SSH_EXIT:-}" ]; then exit "$WF_SSH_EXIT"; fi\n'
+            'printf "%s" "$WF_SSH_OUT"\n',
+            encoding="utf-8",
+        )
+        ssh_stub.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_WIN_SSH_TARGET"] = "winuser@winhost.local"
+        env["WF_SSH_ARGS_LOG"] = str(ssh_args_log)
+        env["WF_SSH_OUT"] = '"(PDH-CSV 4.0)","\\\\HOST\\Memory\\Available MBytes"\r\n"12/28/2026 12:00:00.000","3456.789000"\r\n'
+
+        # Valid typeperf reading creates state dir and appends "<UTC> <MB>".
+        r_ok = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        lines = (state / "windows-free.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 3456$")
+        ssh_args = ssh_args_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("BatchMode=yes", ssh_args)
+        self.assertIn("StrictHostKeyChecking=yes", ssh_args)
+        self.assertIn("--", ssh_args)
+
+        # Bad/empty/multi-value ssh output and ssh failure exit non-zero without writing.
+        bad_state = self.tmp / "wf-bad"
+        env_bad = env.copy()
+        env_bad["PC_PLACES_STATE_DIR"] = str(bad_state)
+        for bad_out in ("", "no data\n", '"a","10"\n"b","20"\n', '"a","-5"\n'):
+            env_bad["WF_SSH_OUT"] = bad_out
+            r_bad = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_bad)
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertFalse((bad_state / "windows-free.txt").exists())
+
+        env_bad["WF_SSH_EXIT"] = "255"
+        r_fail = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_bad)
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertFalse((bad_state / "windows-free.txt").exists())
+        env_bad.pop("WF_SSH_EXIT", None)
+
+        # Symlink windows-free.txt is rejected without modifying target or calling ssh.
+        sym_state = self.tmp / "wf-sym"
+        sym_state.mkdir()
+        target = self.tmp / "victim.txt"
+        target.write_text("unchanged\n", encoding="utf-8")
+        (sym_state / "windows-free.txt").symlink_to(target)
+        ssh_args_log.unlink(missing_ok=True)
+        env_sym = env.copy()
+        env_sym["PC_PLACES_STATE_DIR"] = str(sym_state)
+        r_sym = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_sym)
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertIn("refusing symlink", r_sym.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), "unchanged\n")
+        self.assertFalse(ssh_args_log.exists())
+
+        # Symlink state directory is rejected.
+        sym_dir = self.tmp / "wf-sym-dir"
+        sym_dir.symlink_to(self.tmp / "wf-state")
+        env_sym_dir = env.copy()
+        env_sym_dir["PC_PLACES_STATE_DIR"] = str(sym_dir)
+        r_sdir = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_sym_dir)
+        self.assertNotEqual(r_sdir.returncode, 0)
+        self.assertIn("refusing symlink", r_sdir.stderr)
+
+        # Symlink state directory with trailing slash is rejected without touching target dir.
+        sym_target = self.tmp / "wf-sym-target"
+        sym_target.mkdir()
+        sym_dir_slash = self.tmp / "wf-sym-dir-slash"
+        sym_dir_slash.symlink_to(sym_target)
+        ssh_args_log.unlink(missing_ok=True)
+        env_sym_slash = env.copy()
+        env_sym_slash["PC_PLACES_STATE_DIR"] = f"{sym_dir_slash}/"
+        r_sdir_slash = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_sym_slash)
+        self.assertNotEqual(r_sdir_slash.returncode, 0)
+        self.assertIn("refusing symlink", r_sdir_slash.stderr)
+        self.assertEqual(list(sym_target.iterdir()), [])
+        self.assertFalse(ssh_args_log.exists())
+
+        # Policy target file fallback works without PC_WIN_SSH_TARGET.
+        pol_state = self.tmp / "wf-pol"
+        win_target = self.tmp / "win-target.json"
+        win_target.write_text(json.dumps({"ssh": "winuser@winhost.local", "identity": "/root/.ssh/id_win"}), encoding="utf-8")
+        win_target.chmod(0o600)
+        policy = self.tmp / "policy.json"
+        policy.write_text(json.dumps({"hosts": {"pc": {"windows": {"target": str(win_target)}}}}), encoding="utf-8")
+        env_pol = env.copy()
+        env_pol.pop("PC_WIN_SSH_TARGET", None)
+        env_pol["AP_POLICY_FILE"] = str(policy)
+        env_pol["PC_PLACES_STATE_DIR"] = str(pol_state)
+        r_pol = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_pol)
+        self.assertEqual(r_pol.returncode, 0, r_pol.stderr)
+        self.assertRegex((pol_state / "windows-free.txt").read_text(encoding="utf-8").strip(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 3456$")
+
+        # Missing target config without PC_WIN_SSH_TARGET exits non-zero without writing.
+        missing_state = self.tmp / "wf-missing"
+        env_miss = env.copy()
+        env_miss.pop("PC_WIN_SSH_TARGET", None)
+        env_miss["AP_POLICY_FILE"] = str(self.tmp / "no-policy.json")
+        env_miss["PC_PLACES_STATE_DIR"] = str(missing_state)
+        r_miss = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env_miss)
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertFalse((missing_state / "windows-free.txt").exists())
+
+    def test_win_free_once_decodes_non_utf8_typeperf_output_with_replace(self):
+        state = self.tmp / "wf-latin"
+        fake_bin = self.tmp / "wf-latin-bin"
+        fake_bin.mkdir()
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            "#!/bin/bash\n"
+            "python3 -I -B -c 'import sys; sys.stdout.buffer.write("
+            "b\"\\\"(PDH-CSV 4.0)\\\",\\\"\\\\\\\\HOST\\\\\\xb8\\xde\\xb8\\xf0\\xb8\\xae\\\\Available MBytes\\\"\\r\\n\""
+            "+ b\"\\\"12/28/2026 12:00:00.000\\\",\\\"2345.600000\\\"\\r\\n\")'\n",
+            encoding="utf-8",
+        )
+        ssh_stub.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_WIN_SSH_TARGET"] = "winuser@winhost.local"
+        r = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = (state / "windows-free.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 2345$")
 
 
 if __name__ == "__main__":

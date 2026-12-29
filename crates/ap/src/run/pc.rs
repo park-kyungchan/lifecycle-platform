@@ -222,9 +222,10 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// `<work>/kept/<key>.<nonce>` already stands as a real directory (not a symbolic link), the fetch
 /// answers `kept <path>` again, also when `<key>.tree` is gone (finishing the move and cleanup
 /// first if `<key>.tree` still names this launch and the tree is gone). Otherwise it prints
-/// `patch <bytes>[ after_restart]` and the patch (leaving the file until `PATCH_DROP` removes it
-/// after this host has written it whole), `too_large <bytes>` without it when over the bound and no
-/// tree names this launch, or `none` where neither a patch, a kept directory nor the tree is there.
+/// `patch <bytes>[ after_restart]` and the patch (removing `<key>.tree` when it names this launch
+/// and leaving the patch and its `.restarted` mark for the 30-day sweep), `too_large <bytes>`
+/// without it when over the bound and no tree names this launch, or `none` where neither a patch,
+/// a kept directory nor the tree is there.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -365,6 +366,7 @@ if [ -f "$f" ] && [ ! -L "$f" ]; then
     restarted=
     [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ] && restarted=" after_restart"
     printf 'patch %s%s\n' "$n" "$restarted" && cat -- "$f" || exit 1
+    if [ "$tree_ours" -eq 1 ]; then rm -f -- "$t"; fi
   fi
 elif [ -d "$kept" ] && [ ! -L "$kept" ]; then
   printf 'kept %s\n' "$kept"
@@ -374,31 +376,9 @@ else
   echo none
 fi
 exit 0"#;
-/// Removes the patch file, its marks, and `<key>.tree` (when it names this launch) on the PC after
-/// this host has written the patch whole to its disk (R88 (g)).
-const PATCH_DROP: &str = r#"work=$1 key=$2 nonce=$3
-case $key in ????????????????) ;; *) exit 2 ;; esac
-case $key in *[!0-9a-f]*) exit 2 ;; esac
-case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
-case $work in /*) ;; *) exit 2 ;; esac
-mkdir -p -- "$work/locks" || exit 1
-exec 9>"$work/locks/$key" || exit 1
-flock -w 25 9 || exit 1
-f=$work/egress/$nonce.patch
-if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f"; fi
-if [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ]; then rm -f -- "$f.restarted"; fi
-slow=$work/egress/$nonce.slow
-if [ -f "$slow" ] && [ ! -L "$slow" ]; then rm -f -- "$slow"; fi
-t=$work/locks/$key.tree of=
-if [ -f "$t" ] && [ ! -L "$t" ] && read -r of _ < "$t" && [ "$of" = "$nonce" ]; then
-  rm -f -- "$t"
-fi
-exit 0"#;
 /// Bound for `PATCH_FETCH`: above 11 s (CLI TERM wait) + 25 s (`flock -w 25`) + 35 s (`make_patch`
 /// `timeout -k 5 30`).
 const PATCH_FETCH_MS: u64 = 90_000;
-/// Bound for `PATCH_DROP`: above 25 s (`flock -w 25`).
-const PATCH_DROP_MS: u64 = 35_000;
 /// Maximum number of 0-byte file paths recorded after a PC restart.
 const EMPTY_FILES_MAX: usize = 20;
 /// The bound of an author's patch (R84): 8 MiB.
@@ -1210,50 +1190,9 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     }
     Ok(bytes)
 }
-/// Why `pc::stage` could not build the payload for a PC launch (`specs/ap/run.md` R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StageErr {
-    Nonce,
-    Dir,
-    OriginNotGithub,
-    NotAWorktree,
-    Worktree,
-    PayloadStage,
-    PayloadBundle,
-    PayloadGit,
-    PayloadTar,
-    Payload,
-    ExtraDir,
-    ReadOnlyCopy,
-    ExtraTar,
-    Frame,
-    Prompt,
-    InputClone,
-}
-impl StageErr {
-    #[cfg(test)]
-    pub(super) const ALL: &'static [Self] = &[
-        Self::Nonce,
-        Self::Dir,
-        Self::OriginNotGithub,
-        Self::NotAWorktree,
-        Self::Worktree,
-        Self::PayloadStage,
-        Self::PayloadBundle,
-        Self::PayloadGit,
-        Self::PayloadTar,
-        Self::Payload,
-        Self::ExtraDir,
-        Self::ReadOnlyCopy,
-        Self::ExtraTar,
-        Self::Frame,
-        Self::Prompt,
-        Self::InputClone,
-    ];
-}
-
 /// The launch on the PC (R59): the payload, a fresh nonce, and the words after `systemd-run … --` up
 /// to the CLI's. `cli` are the CLI's words as R11 and R12 build them, `resume` whether it resumes.
+/// On failure returns the stage-level cause code (`specs/ap/run.md` R93).
 pub(super) fn stage(
     s: &mut impl System,
     q: &Request,
@@ -1261,26 +1200,28 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, StageErr> {
+) -> Result<Staged, super::Cause> {
+    const EXTRA_DIR: super::Cause = cause!("payload_extra_failed");
+    const FRAME: super::Cause = cause!("payload_frame_failed");
     let ctx = Ctx::own();
     let temp = ctx.temp_dir();
     check::sweep_left_stages(&ctx, &temp);
-    let nonce = new_session_id(s).map_err(|_| StageErr::Nonce)?;
+    let nonce = new_session_id(s).map_err(|_| cause!("stage_nonce_failed"))?;
     let limits = &q.limits;
     let dir = temp.join(format!("ap-stage.{nonce}"));
-    let guard = check::create_locked_stage(dir.clone()).map_err(|_| StageErr::Dir)?;
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| cause!("stage_dir_failed"))?;
     let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
-        "origin_not_github" => StageErr::OriginNotGithub,
-        "not_a_worktree" => StageErr::NotAWorktree,
-        _ => StageErr::Worktree,
+        "origin_not_github" => cause!("origin_not_github"),
+        "not_a_worktree" => cause!("not_a_worktree"),
+        _ => cause!("worktree_failed"),
     })?;
     let first =
         check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
-            "stage" => StageErr::PayloadStage,
-            "bundle" => StageErr::PayloadBundle,
-            "git" => StageErr::PayloadGit,
-            "tar" => StageErr::PayloadTar,
-            _ => StageErr::Payload,
+            "stage" => cause!("payload_stage_failed"),
+            "bundle" => cause!("payload_bundle_failed"),
+            "git" => cause!("payload_git_failed"),
+            "tar" => cause!("payload_tar_failed"),
+            _ => cause!("payload_failed"),
         })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
@@ -1288,11 +1229,11 @@ pub(super) fn stage(
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&x)
-        .map_err(|_| StageErr::ExtraDir)?;
+        .map_err(|_| EXTRA_DIR)?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
     let mut members = vec!["egress.py", "patch.sh", "build-limits"];
-    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| StageErr::ExtraDir)?;
-    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| StageErr::ExtraDir)?;
+    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| EXTRA_DIR)?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| EXTRA_DIR)?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -1300,7 +1241,7 @@ pub(super) fn stage(
             p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
         ),
     )
-    .map_err(|_| StageErr::ExtraDir)?;
+    .map_err(|_| EXTRA_DIR)?;
     let main = git(&[
         "--no-optional-locks",
         "rev-parse",
@@ -1311,7 +1252,7 @@ pub(super) fn stage(
     .and_then(check::line)
     .filter(|m| check::is_hex(m));
     if let Some(main) = &main {
-        fs::write(x.join("main"), main).map_err(|_| StageErr::ExtraDir)?;
+        fs::write(x.join("main"), main).map_err(|_| EXTRA_DIR)?;
         members.push("main");
         let known = p
             .head
@@ -1327,7 +1268,7 @@ pub(super) fn stage(
             })
             .map(|h| format!("^{h}"));
         let file = x.join("main.bundle");
-        let file_text = file.to_str().ok_or(StageErr::ExtraDir)?;
+        let file_text = file.to_str().ok_or(EXTRA_DIR)?;
         let mut words = vec![
             "--no-optional-locks",
             "bundle",
@@ -1344,33 +1285,34 @@ pub(super) fn stage(
         }
     }
     if !limits.read_only.is_empty() {
-        fs::create_dir(x.join("ro")).map_err(|_| StageErr::ExtraDir)?;
+        fs::create_dir(x.join("ro")).map_err(|_| EXTRA_DIR)?;
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
-            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| StageErr::ReadOnlyCopy)?;
+            fs::copy(path, x.join("ro").join(i.to_string()))
+                .map_err(|_| cause!("payload_read_only_failed"))?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
-        fs::write(x.join("ro-paths"), names).map_err(|_| StageErr::ExtraDir)?;
+        fs::write(x.join("ro-paths"), names).map_err(|_| EXTRA_DIR)?;
         members.extend(["ro", "ro-paths"]);
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err(StageErr::ExtraTar);
+        return Err(cause!("payload_extra_tar_failed"));
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
-    let mut out = File::create(&frame).map_err(|_| StageErr::Frame)?;
+    let mut out = File::create(&frame).map_err(|_| FRAME)?;
     for (name, file) in [("tar", &first), ("extra", &second)] {
-        let mut part = File::open(file).map_err(|_| StageErr::Frame)?;
-        let size = part.metadata().map_err(|_| StageErr::Frame)?.len();
-        writeln!(out, "{name} {size}").map_err(|_| StageErr::Frame)?;
-        std::io::copy(&mut part, &mut out).map_err(|_| StageErr::Frame)?;
+        let mut part = File::open(file).map_err(|_| FRAME)?;
+        let size = part.metadata().map_err(|_| FRAME)?.len();
+        writeln!(out, "{name} {size}").map_err(|_| FRAME)?;
+        std::io::copy(&mut part, &mut out).map_err(|_| FRAME)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| StageErr::Prompt)?)
-        .map_err(|_| StageErr::Frame)?;
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| cause!("payload_prompt_failed"))?)
+        .map_err(|_| FRAME)?;
     drop(out);
-    let input = File::open(&frame).map_err(|_| StageErr::Frame)?;
+    let input = File::open(&frame).map_err(|_| FRAME)?;
     // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
     // drops the payload bytes once the last descriptor closes.
     for path in [&first, &second, &frame, &dir.join("names")] {
@@ -1483,19 +1425,15 @@ pub(super) fn take_patch(s: &mut impl System, stages: &Stages, key: &str, nonce:
         PATCH_MAX + 96,
     ) {
         Ok(reply) if reply.success => answer(&reply.stdout),
+        Ok(reply) => match reply.exit {
+            Some(code) if code != 0 && code != 255 => {
+                eprintln!("ap run: patch fetch for {key} exited {code}");
+                Fetched::Busy
+            }
+            _ => Fetched::Silent,
+        },
         _ => Fetched::Silent,
     }
-}
-/// Removes a fetched patch on the PC after this host has written it whole to its disk.
-pub(super) fn drop_patch(s: &mut impl System, stages: &Stages, key: &str, nonce: &str) -> bool {
-    let text = format!(
-        "bash -c {} ap-stage-drop {} {} {}",
-        quote(PATCH_DROP),
-        quote(&stages.work),
-        quote(key),
-        quote(nonce),
-    );
-    call(s, &["ssh", &stages.ssh, &text], PATCH_DROP_MS).is_some()
 }
 /// The answer of `PATCH_FETCH`.
 fn answer(out: &[u8]) -> Fetched {
@@ -1994,11 +1932,7 @@ fn collect_for_with(
                 owed_for_key |= key == target_key;
             }
             fetched => {
-                let disp = super::late_patch(s, out, unit, nonce, fetched);
-                if disp.drop_pc {
-                    drop_patch(s, stages, key, nonce);
-                }
-                if disp.settle {
+                if super::late_patch(s, out, unit, nonce, &stages.work, fetched) {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
                         match settle.take() {
@@ -2109,32 +2043,6 @@ impl PatchErr {
     }
 }
 const PATCH_DETAIL_MAX: usize = 300;
-fn mask_control(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
-}
-fn prefix_within(text: &str, max: usize) -> &str {
-    let mut end = 0;
-    for (i, ch) in text.char_indices() {
-        let next = i + ch.len_utf8();
-        if next > max {
-            break;
-        }
-        end = next;
-    }
-    &text[..end]
-}
-fn tail_within(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let start = text
-        .char_indices()
-        .find(|(i, _)| text.len() - *i <= max)
-        .map_or(text.len(), |(i, _)| i);
-    &text[start..]
-}
 /// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
 pub(super) fn sanitize_detail(path: &str) -> String {
     let mut out = String::new();
@@ -2146,34 +2054,6 @@ pub(super) fn sanitize_detail(path: &str) -> String {
         out.push(c);
     }
     out
-}
-/// Formats `patch_detail` for a held copy of an applied patch whose sync failed (R63, R88 (g)):
-/// masks control characters with `?`, keeps the bound of `PATCH_DETAIL_MAX` bytes, and preserves
-/// the end of `held` so the held file name stays whole.
-pub(super) fn sanitize_held_detail(err: &str, held: &str) -> String {
-    const HEAD: &str = "applied patch could not be synced: ";
-    const SEP: &str = "; patch held at ";
-    const SHORT_HEAD: &str = "patch held at ";
-    const SHORT_HEAD_ELLIPSIS: &str = "patch held at ...";
-    let err_clean = mask_control(err);
-    let held_clean = mask_control(held);
-    let full = format!("{HEAD}{err_clean}{SEP}{held_clean}");
-    if full.len() <= PATCH_DETAIL_MAX {
-        return full;
-    }
-    let fixed = HEAD.len() + 3 + SEP.len() + held_clean.len();
-    if fixed <= PATCH_DETAIL_MAX {
-        let err_room = PATCH_DETAIL_MAX - fixed;
-        return format!(
-            "{HEAD}{}...{SEP}{held_clean}",
-            prefix_within(&err_clean, err_room)
-        );
-    }
-    if SHORT_HEAD.len() + held_clean.len() <= PATCH_DETAIL_MAX {
-        return format!("{SHORT_HEAD}{held_clean}");
-    }
-    let room = PATCH_DETAIL_MAX - SHORT_HEAD_ELLIPSIS.len();
-    format!("{SHORT_HEAD_ELLIPSIS}{}", tail_within(&held_clean, room))
 }
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84). Returns `None` when
@@ -2845,33 +2725,67 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // spec: specs/ap/run.md#R63
     // spec: specs/ap/run.md#R88
     #[test]
-    fn pc_r63_sanitize_held_detail_keeps_name_masked_and_bounded() {
-        let short = sanitize_held_detail("EIO", "/tmp/x.patch");
-        assert_eq!(
-            short,
-            "applied patch could not be synced: EIO; patch held at /tmp/x.patch"
+    fn pc_r88_patch_fetch_twice_returns_same_bytes_and_removes_tree_mark() {
+        let work = std::env::temp_dir().join(format!(
+            "ap-patch-stays-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        let egress = work.join("egress");
+        let locks = work.join("locks");
+        fs::create_dir_all(&egress).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let key = "0123456789abcdef";
+        let nonce = "11111111-2222-3333-4444-555555555555";
+        let patch = b"diff --git a/a.txt b/a.txt\n";
+        let patch_file = egress.join(format!("{nonce}.patch"));
+        let restarted = egress.join(format!("{nonce}.patch.restarted"));
+        let tree_mark = locks.join(format!("{key}.tree"));
+        fs::write(&patch_file, patch).unwrap();
+        fs::write(&restarted, b"1\n").unwrap();
+        fs::write(
+            &tree_mark,
+            format!("{nonce} 0000000000000000000000000000000000000000 boot-1\n"),
+        )
+        .unwrap();
+        let script = format!("{MAKE_PATCH}{PATCH_FETCH}");
+        let max = PATCH_MAX.to_string();
+        let run_once = || {
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &script,
+                    "ap-stage-patch",
+                    work.to_str().unwrap(),
+                    key,
+                    nonce,
+                    &max,
+                ])
+                .output()
+                .unwrap()
+        };
+        let first = run_once();
+        assert!(
+            first.status.success(),
+            "first fetch failed: {}",
+            String::from_utf8_lossy(&first.stderr)
         );
-        let long_err = "e".repeat(200);
-        let mid_held = format!("/{}/x.md.nonce.patch", "d".repeat(120));
-        let d_err = sanitize_held_detail(&long_err, &mid_held);
-        assert!(d_err.len() <= PATCH_DETAIL_MAX);
-        assert!(d_err.ends_with(&mid_held));
-        assert!(d_err.contains("...; patch held at "));
-
-        let long_260 = format!("/{}/x.md.nonce.patch", "d".repeat(242));
-        let d_260 = sanitize_held_detail("EIO", &long_260);
-        assert!(d_260.len() <= PATCH_DETAIL_MAX);
-        assert_eq!(d_260, format!("patch held at {long_260}"));
-
-        let very_long = format!("/{}/éé/out\t.md.nonce.patch", "d".repeat(320));
-        let d_long = sanitize_held_detail("E\nIO", &very_long);
-        assert!(d_long.len() <= PATCH_DETAIL_MAX);
-        assert!(!d_long.chars().any(char::is_control));
-        assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
-        assert!(d_long.starts_with("patch held at ..."));
+        assert!(!tree_mark.exists(), "<key>.tree must be removed");
+        assert!(patch_file.exists(), "patch must stay for 30-day sweep");
+        assert!(restarted.exists(), ".restarted must stay for 30-day sweep");
+        let second = run_once();
+        assert!(
+            second.status.success(),
+            "second fetch failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(first.stdout, second.stdout);
+        let mut want = format!("patch {} after_restart\n", patch.len()).into_bytes();
+        want.extend_from_slice(patch);
+        assert_eq!(first.stdout, want);
+        assert!(!tree_mark.exists(), "<key>.tree must remain gone");
+        let _ = fs::remove_dir_all(&work);
     }
 
     // spec: specs/ap/run.md#R88
@@ -2985,5 +2899,130 @@ mod tests {
             .try_lock()
             .expect("lock must be released after settle");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_collect_exit_rule_stops_on_255_and_skips_on_1() {
+        struct ExitStub {
+            egress_log: String,
+            first_exit: i32,
+            fetched: Vec<String>,
+        }
+        impl System for ExitStub {
+            fn call(
+                &mut self,
+                program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "systemctl");
+                assert_eq!(args.first().map(String::as_str), Some("is-active"));
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"inactive\n".to_vec(),
+                    stdout: b"inactive\n".to_vec(),
+                })
+            }
+            fn call_limit(
+                &mut self,
+                _program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+                _out_limit: u64,
+            ) -> crate::host::Answer {
+                let text = args.join(" ");
+                let key = if text.contains("0123456789abcdef") {
+                    "0123456789abcdef"
+                } else {
+                    "fedcba9876543210"
+                };
+                self.fetched.push(key.to_owned());
+                if key == "0123456789abcdef" {
+                    Ok(crate::host::Reply {
+                        success: false,
+                        exit: Some(self.first_exit),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    })
+                } else {
+                    Ok(crate::host::Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: b"none\n".to_vec(),
+                        stdout: b"none\n".to_vec(),
+                    })
+                }
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                _cwd: &str,
+                _files: [File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                unreachable!()
+            }
+            fn units(&self) -> bool {
+                true
+            }
+            fn policy_file(&self) -> Option<PathBuf> {
+                None
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                vec![("AP_EGRESS_LOG".into(), self.egress_log.clone())]
+            }
+        }
+        let stages = Stages {
+            ssh: "u@h".into(),
+            work: "/w".into(),
+        };
+        let key1 = "0123456789abcdef";
+        let key2 = "fedcba9876543210";
+        for (first_exit, expect_fetched, expect_debt2_exists) in [
+            (1, vec![key1.to_owned(), key2.to_owned()], false),
+            (255, vec![key1.to_owned()], true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "ap-exit-rule-{first_exit}-{}",
+                new_session_id(&crate::host::Host).unwrap()
+            ));
+            let patches = dir.join("pc-patches");
+            fs::create_dir_all(&patches).unwrap();
+            let debt1 = patches.join("0001.json");
+            let debt2 = patches.join("0002.json");
+            for (debt, nonce, key, out_name, unit) in [
+                (&debt1, "0001", key1, "out1.md", "u1.scope"),
+                (&debt2, "0002", key2, "out2.md", "u2.scope"),
+            ] {
+                let text = json!({
+                    "out": dir.join(out_name),
+                    "unit": unit,
+                    "nonce": nonce,
+                    "key": key,
+                    "ssh": stages.ssh,
+                    "work": stages.work,
+                });
+                fs::write(debt, text.to_string()).unwrap();
+            }
+            let mut stub = ExitStub {
+                egress_log: dir.join("egress.jsonl").display().to_string(),
+                first_exit,
+                fetched: Vec::new(),
+            };
+            let collected = collect_for(&mut stub, &stages, key1);
+            assert!(collected.owed, "exit {first_exit}: key1 must stay owed");
+            assert!(debt1.exists(), "exit {first_exit}: debt1 must stay");
+            assert_eq!(stub.fetched, expect_fetched, "exit {first_exit}");
+            assert_eq!(
+                debt2.exists(),
+                expect_debt2_exists,
+                "exit {first_exit}: debt2"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

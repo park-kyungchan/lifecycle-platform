@@ -4779,13 +4779,33 @@ impl SchemaSet {
                 .into_iter()
                 .map(|c| (c.schema, Some(c.pin)))
                 .collect(),
+            true,
         )
     }
-    fn build(entries: Vec<(Schema, Option<SchemaPin>)>) -> Result<Self, Vec<Violation>> {
-        let types_by_domain: Vec<(String, BTreeSet<String>)> = entries
-            .iter()
-            .map(|(s, _)| (s.domain.clone(), s.object_types.keys().cloned().collect()))
-            .collect();
+    /// Compose schemas that were just validated by `Schema::check_installed_bytes`
+    /// against every other domain's object types. Skips per-schema `check` while
+    /// still enforcing unique domain, view, and interface names across the set.
+    pub fn installed(checked: Vec<CheckedSchema>) -> Result<Self, Vec<Violation>> {
+        Self::build(
+            checked
+                .into_iter()
+                .map(|c| (c.schema, Some(c.pin)))
+                .collect(),
+            false,
+        )
+    }
+    fn build(
+        entries: Vec<(Schema, Option<SchemaPin>)>,
+        recheck: bool,
+    ) -> Result<Self, Vec<Violation>> {
+        let types_by_domain: Vec<(String, BTreeSet<String>)> = if recheck {
+            entries
+                .iter()
+                .map(|(s, _)| (s.domain.clone(), s.object_types.keys().cloned().collect()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut violations = Vec::new();
         let mut view_domains = BTreeMap::new();
         for (schema, _) in &entries {
@@ -4818,16 +4838,18 @@ impl SchemaSet {
                 violations.push(Violation::new(codes::DUPLICATE_DOMAIN, "/domain".into()));
                 continue;
             }
-            let others: BTreeSet<String> = types_by_domain
-                .iter()
-                .filter(|(d, _)| d != &schema.domain)
-                .flat_map(|(_, ts)| ts.iter().cloned())
-                .collect();
-            violations.extend(
-                check(&schema, &others)
-                    .into_iter()
-                    .filter(|v| !installed_exempt(v.code)),
-            );
+            if recheck {
+                let others: BTreeSet<String> = types_by_domain
+                    .iter()
+                    .filter(|(d, _)| d != &schema.domain)
+                    .flat_map(|(_, ts)| ts.iter().cloned())
+                    .collect();
+                violations.extend(
+                    check(&schema, &others)
+                        .into_iter()
+                        .filter(|v| !installed_exempt(v.code)),
+                );
+            }
             if let Some(p) = pin {
                 pins.insert(schema.domain.clone(), p);
             }
@@ -4862,7 +4884,7 @@ impl SchemaSet {
             .map(|(d, s)| (s.clone(), self.pins.get(d).cloned()))
             .collect();
         entries.push((checked.schema, Some(checked.pin)));
-        Self::build(entries)
+        Self::build(entries, true)
     }
     pub fn pin(&self, domain: &str) -> Option<&SchemaPin> {
         self.pins.get(domain)

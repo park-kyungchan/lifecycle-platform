@@ -5721,6 +5721,7 @@ fn policy_the_built_binary_reads_the_file_the_variable_names() {
                 .arg("run")
                 .env_clear()
                 .env("PATH", f.t.join("empty"))
+                .env("AP_CALLS_LOG", "")
                 .env("AP_POLICY_FILE", file)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -6713,6 +6714,7 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
         .env("HOME", f.p("measure-home"))
         .env("AP_DOOR_LOG", f.p("measure-door.jsonl"))
         .env("AP_CHECKS_LOG", f.p("measure-checks.jsonl"))
+        .env("AP_CALLS_LOG", "")
         .output()
         .unwrap();
     let line: Value = serde_json::from_slice(&out.stdout)
@@ -7816,6 +7818,7 @@ fn run_object_r14_refusals_of_the_form_and_failures_of_the_store() {
             .arg("run")
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -7847,6 +7850,7 @@ fn run_r1_the_form_of_the_call_is_refused_before_any_effect() {
                 .args(args)
                 .env_clear()
                 .env("PATH", f.t.join("empty"))
+                .env("AP_CALLS_LOG", "")
                 .env("AP_POLICY_FILE", f.t.join("no-policy.json"))
                 .stdin(stdin)
                 .output()
@@ -11024,12 +11028,10 @@ case $1 in
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
-      # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
-      # answers that file as the patch.
-      *ap-stage-drop*)
-        run ;;
+      # The fetch of an author's patch (R84): with `patch-fail` it gives no answer (exit 255),
+      # with `patch-text` it answers that file as the patch.
       *ap-stage-patch*)
-        [ ! -e "$st/patch-fail" ] || exit 1
+        [ ! -e "$st/patch-fail" ] || exit 255
         if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
         run | tee "$st/out.$n" ;;
       *)
@@ -11462,7 +11464,6 @@ impl Fake {
             !a.contains("ap-stage-probe")
                 && !a.contains("ap-stage-fetch")
                 && !a.contains("ap-stage-patch")
-                && !a.contains("ap-stage-drop")
                 && a.starts_with("ssh")
         };
         self.ts_calls()
@@ -14501,7 +14502,6 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
 // spec: specs/ap/run-limits.md#R5
 // spec: specs/ap/run-limits.md#R6
 // spec: specs/ap/run-limits.md#R10
-// spec: specs/ap/run-limits.md#R12
 // spec: specs/ap/run-limits.md#R16
 // spec: specs/ap/run.md#R47
 // spec: specs/ap/run.md#R50
@@ -14705,8 +14705,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         ])
         .status();
     if probe.is_ok_and(|s| s.success()) {
-        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI)
-        // AND for an R12 allow-list check view!
+        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI).
         let sep = c_after.iter().position(|w| w == "--").unwrap();
         let mut live_args = c_after[1..=sep].to_vec();
         // Recreate scratch and door mountpoint targets so the recorded argv mounts cleanly.
@@ -17750,7 +17749,7 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
         let sha = patch["sha256"].as_str().unwrap();
         assert!(sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
         // Nothing of the patch is in the key's repository on the PC: no ref but the placement's, no
-        // lock, not the new file's object; and no patch file is left there.
+        // lock, not the new file's object; and the patch file stays in egress for the 30-day sweep.
         let blob = git_in(&f.p("cwd"), &["hash-object", "c.bin"]);
         let (refs, locks, has) = f.pc_repo(&blob);
         let mut refs: Vec<&str> = refs.lines().collect();
@@ -17768,7 +17767,12 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
             .map(|e| e.file_name())
             .filter(|n| n.to_string_lossy().contains("patch"))
             .collect();
-        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(
+            patch["pc_copy"],
+            json!(f.t.join("pcwork/egress").join(&left[0]).to_string_lossy()),
+            "{role} {v}"
+        );
         // The record on disk holds the same patch.
         assert_eq!(f.record("x.md")["patch"], *patch);
     }
@@ -18612,15 +18616,32 @@ impl Fake {
             })
             .collect()
     }
+    /// Checks that `v["patch"]["pc_copy"]` names a single patch file under `pcwork/egress/` and
+    /// returns it.
+    fn pc_copy_of(&self, v: &Value) -> String {
+        let copy = v["patch"]["pc_copy"].as_str().unwrap_or("");
+        let prefix = format!("{}/egress/", self.p("pcwork"));
+        assert!(
+            copy.starts_with(&prefix) && copy.ends_with(".patch"),
+            "pc_copy={copy:?} prefix={prefix:?} v={v}"
+        );
+        let name = &copy[prefix.len()..];
+        assert!(
+            !name.contains('/') && name.len() > ".patch".len(),
+            "{copy:?}"
+        );
+        copy.to_owned()
+    }
     /// The kept patch of `x.md` holds the author's edits, is named with `state`, and is not applied.
     fn kept(&self, v: &Value, state: &str) {
         let path = self.p("x.md.patch");
         let bytes = std::fs::read(&path).unwrap();
+        let pc_copy = self.pc_copy_of(v);
         assert_eq!(
             v["patch"],
             json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
                 "bytes": bytes.len(), "applied": false, "state": state,
-                "screened_head": self.screened_head(v)}),
+                "screened_head": self.screened_head(v), "pc_copy": pc_copy}),
             "{v}"
         );
         assert_eq!(std::fs::read(self.p("cwd/a.txt")).unwrap(), b"one\n");
@@ -18799,6 +18820,7 @@ impl Fake {
     /// `x.md`'s patch was refused by the screen: named so, kept as evidence alone, owed no more.
     fn unsafe_kept(&self, v: &Value, state: &str, patch: &str) {
         let path = self.p("x.md.patch");
+        let pc_copy = self.pc_copy_of(v);
         assert_eq!(
             (&v["patch_reason"], &v["attempts"][0]["patch_reason"]),
             (&json!("pc_patch_unsafe"), &json!("pc_patch_unsafe")),
@@ -18808,7 +18830,7 @@ impl Fake {
             v["patch"],
             json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(patch)),
                 "bytes": patch.len(), "applied": false, "state": state,
-                "screened_head": self.screened_head(v)}),
+                "screened_head": self.screened_head(v), "pc_copy": pc_copy}),
             "{v}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), patch);
@@ -19173,7 +19195,7 @@ fn pc_r88_busy_key_lock_does_not_stop_collect_of_later_owed_patch() {
 
 // spec: specs/ap/run.md#R88
 #[test]
-fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
+fn pc_r88_take_patch_bound_and_patch_kept_on_pc_after_disk_write() {
     // Part (a): call_limit timeout for ap-stage-patch must exceed the sum of waits inside PATCH_FETCH.
     struct Spy {
         inner: Fake,
@@ -19235,7 +19257,7 @@ fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
         spy.patch_ms[0]
     );
 
-    // Part (b): patch on the PC is NOT removed when this host cannot write it to disk.
+    // Part (b): debt stays until written, and the PC patch stays even after this host writes it.
     let mut f = Fake::owing("author-fail");
     let owed = f.owed().remove(0);
     let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();
@@ -19272,9 +19294,10 @@ fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
     look2["cwd"] = json!(cwd2);
     let _ = f.run(&look2).unwrap();
     assert!(
-        !pc_patch.exists(),
-        "PC patch should be removed once written to disk on this host"
+        pc_patch.exists(),
+        "PC patch stays for the 30-day sweep even after written to disk on this host"
     );
+    assert!(f.owed().is_empty());
 }
 
 // spec: specs/ap/run.md#R88
@@ -19504,7 +19527,7 @@ fn pc_r88_empty_patch_file_remade_after_restart_and_same_boot_settled() {
     f.kept(&v, "failed");
     assert!(f.owed().is_empty());
     assert!(!tree_lock.exists());
-    assert!(!patch_file.exists());
+    assert!(patch_file.exists());
 
     // Same boot id + 0-byte existing patch + unchanged tree: settled as today and <key>.tree removed.
     let mut f = Fake::owing("nores");
@@ -19525,7 +19548,7 @@ fn pc_r88_empty_patch_file_remade_after_restart_and_same_boot_settled() {
     assert!(v.get("patch_after_restart").is_none(), "{v}");
     assert!(f.owed().is_empty());
     assert!(!tree_lock.exists(), "<key>.tree must be removed on settle");
-    assert!(!patch_file.exists());
+    assert!(patch_file.exists());
 }
 
 // spec: specs/ap/run.md#R88
@@ -19583,7 +19606,7 @@ fn pc_r88_nonempty_patch_never_remade_after_restart_even_if_maker_fails() {
             "{fail_maker}: make_patch must not be called for a non-empty patch"
         );
         assert!(f.owed().is_empty(), "{fail_maker}");
-        assert!(!patch_file.exists(), "{fail_maker}");
+        assert!(patch_file.exists(), "{fail_maker}");
         assert!(
             !f.t.join("pcwork/kept")
                 .join(format!("{key}.{nonce}"))
@@ -19739,8 +19762,8 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     assert_eq!(f.owed(), std::slice::from_ref(&blocked[1]));
     assert_eq!(std::fs::read(&blocked[1]).unwrap(), bytes);
     assert!(
-        !pc_patch.exists(),
-        "PC patch should be dropped once accepted"
+        pc_patch.exists(),
+        "PC patch stays for the 30-day sweep after accepted"
     );
 
     // Unreadable debt file without a key blocks nothing; one naming target_key blocks only it.
@@ -24524,6 +24547,7 @@ fn host_r94_cli_exits_2_with_host_unnamed_json() {
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .arg("run")
+        .env("AP_CALLS_LOG", "")
         .env("AP_BUN_CACHE", f.p("absent-bun-cache"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

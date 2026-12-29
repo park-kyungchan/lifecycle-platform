@@ -18,8 +18,6 @@ if cmd == 'gh':
         print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
     if a[:2] == ['review', 'start']:
-        if S.get('start_says'): print(S['start_says'], file=sys.stderr)
-        if S.get('start_refuses'): print(json.dumps({'error': {'code': S['start_refuses']}}), file=sys.stderr); sys.exit(3)
         if S.get('start_rc'):
             print(json.dumps({'error': {'code': S.get('start_error', 'start_refused'), 'field': S.get('start_error_field', 'pull_request')}})); sys.exit(S['start_rc'])
         print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
@@ -1566,77 +1564,36 @@ class LeadReviewTest(unittest.TestCase):
         self._save()
         g = self.task / "g.md"; g.write_text("Goal.")
         self.log.unlink(missing_ok=True)
-        r_narrow = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo)))
+        r_narrow = self._run(REVIEW, self._rargs(g, "--since", first, "--part", "95000", "--clone", str(repo)))
         self.assertEqual(r_narrow.returncode, 0, r_narrow.stderr)
         self.assertEqual(len(self._calls("prompt")), 1)
         self.log.unlink(missing_ok=True)
-        r_full = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+        r_full = self._run(REVIEW, self._rargs(g, "--part", "95000", "--clone", str(repo)))
         self.assertEqual(r_full.returncode, 2, r_full.stderr)
         self.assertTrue(r_full.stderr.startswith("series_limit: "), r_full.stderr)
         self.cfg["series_out"] = json.dumps({"series": "pr10", "runs": 0, "limit": 20, "output_tokens": 0, "cost_usd": None, "costed": 0})
         self._save()
         self.log.unlink(missing_ok=True)
-        r_full_ok = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+        r_full_ok = self._run(REVIEW, self._rargs(g, "--part", "95000", "--clone", str(repo)))
         self.assertEqual(r_full_ok.returncode, 0, r_full_ok.stderr)
         self.assertGreaterEqual(len(self._calls("prompt")), 3)
-    # spec: specs/ap/review.md#R23
-    def test_62_author_session_sent_for_opus_only(self):
+    def test_62_author_session_option_accepted_and_ignored(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
         help_r = subprocess.run([sys.executable, str(REVIEW), "--help"], text=True, capture_output=True)
         self.assertEqual(help_r.returncode, 0, help_r.stderr)
-        self.assertIn("the session that wrote the change itself; default: this one; 'none' if nobody knows", " ".join(help_r.stdout.split()))
-        # 1. opus with calling session and effort sends session, model, and effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "opus", "effort": "high"})
-        # 2. claude-opus-5-6 also sends author_session (with xhigh).
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "claude-opus-5-6"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "xhigh"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "claude-opus-5-6", "effort": "xhigh"})
-        # 3. claude-sonnet-5-6 and gemini-helium-high send nothing.
-        for author in ("claude-sonnet-5-6", "gemini-helium-high"):
-            self.log.unlink(missing_ok=True)
-            r = self._run(REVIEW, self._rargs(g, "--author-model", author), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-            self.assertEqual(r.returncode, 0, (author, r.stderr))
-            start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-            self.assertNotIn("author_session", start, author)
-        # 4. --author-session none sends nothing even for opus.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus", "--author-session", "none"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertNotIn("author_session", start)
-        # 5. Another session id sends no effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus", "--author-session", "lead-install-2"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "lead-install-2", "model": "opus"})
-        # 6. Unknown CLAUDE_EFFORT omits effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "ultra"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "opus"})
-        # 7. Unset CLAUDE_CODE_SESSION_ID sends nothing when --author-session is omitted.
-        env_no_sess = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT")}
-        self.log.unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, str(REVIEW), *self._rargs(g, "--author-model", "opus")], env={**env_no_sess, **no_pol, "PATH": f"{self.bin}:{env_no_sess.get('PATH', '')}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log)}, text=True, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertNotIn("author_session", start)
-    def test_what_start_says_reaches_the_caller(self):
-        g = self.task / "g.md"; g.write_text("Goal."); line = "ap review: repaired, green and not looked at for 33h: o/r#2 T"
-        self.cfg["start_says"] = line; self._save(); r = self._run(REVIEW, self._rargs(g))
-        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn(line + "\n", r.stderr); self.assertNotIn(line, r.stdout)
-        # A refusal after the line keeps its code.
-        self.cfg["start_refuses"] = "review_head_differs"; self._save(); r = self._run(REVIEW, self._rargs(g))
-        self.assertEqual(r.returncode, 2); self.assertTrue(r.stderr.startswith(line + "\nreview_head_differs: "), r.stderr)
+        self.assertIn("ignored since 2026-12-29", " ".join(help_r.stdout.split()))
+        for extra_args in ([], ["--author-session", "none"], ["--author-session", "lead-install-2"]):
+            for author in ("opus", "claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium-high"):
+                self.log.unlink(missing_ok=True)
+                r = self._run(
+                    REVIEW,
+                    self._rargs(g, "--author-model", author, *extra_args),
+                    extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"},
+                )
+                self.assertEqual(r.returncode, 0, (author, extra_args, r.stderr))
+                start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                self.assertNotIn("author_session", start, (author, extra_args))
     # spec: specs/ap/adhoc-run.md#R3
     def test_lead_review_refuses_accept_verdict_on_model_downgraded(self):
         g = self.task / "g.md"; g.write_text("Goal.")
@@ -1748,4 +1705,28 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(len(closes), 1, closes)
         self.assertEqual(closes[0].get("verdict"), "abandoned")
         self.assertNotIn("report", closes[0])
+    # spec: specs/ap/review.md#R21
+    def test_63_default_part_size_200k(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        one_190k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(1900))
+        self.assertGreater(len(one_190k), 185000); self.assertLess(len(one_190k), 195000)
+        self.cfg["diff"] = one_190k; self._save(); self.log.unlink(missing_ok=True)
+        r1 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        prompts1 = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts1), 1)
+        file_100k = lambda name: f"diff --git a/{name} b/{name}\n" + "".join(f"+{name}_{i:04d}_" + "b" * 88 + "\n" for i in range(1010))
+        two_204k = file_100k("p1.py") + file_100k("p2.py")
+        self.assertGreater(len(file_100k("p1.py")), 100000)
+        self.assertGreater(len(file_100k("p2.py")), 100000)
+        self.assertGreater(len(two_204k), 200000)
+        self.cfg["diff"] = two_204k; self._save(); self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        prompts2 = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts2), 2)
+        p1_txt = next(p for p in prompts2 if "Part 1 of 2." in p)
+        p2_txt = next(p for p in prompts2 if "Part 2 of 2." in p)
+        self.assertIn("diff --git a/p1.py b/p1.py", p1_txt)
+        self.assertIn("diff --git a/p2.py b/p2.py", p2_txt)
 if __name__ == "__main__": unittest.main()

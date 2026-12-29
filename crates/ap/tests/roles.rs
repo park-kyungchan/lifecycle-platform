@@ -536,6 +536,7 @@ fn every_service_names_its_role() {
                 | "ap-disk-series"
                 | "ap-live-copy"
                 | "ap-pupil-terms"
+                | "ap-pupil-texts"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"
@@ -602,6 +603,7 @@ impl Bed {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("HOME", &self.dir)
+            .env("AP_CALLS_LOG", "")
             .env("AP_POLICY_FILE", self.dir.join("no-policy.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -674,7 +676,7 @@ fn every_apply_of_ap_claims_its_role() {
     let table: [(&str, &[&str]); 8] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
-        ("review.rs", &["lead", "lead", "lead"]),
+        ("review.rs", &["lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
         ("deliver.rs", &["deliver"]),

@@ -438,6 +438,7 @@ fn r8_the_command_reads_the_repository_it_stands_in_and_refuses_other_arguments(
         let mut c = Command::new(env!("CARGO_BIN_EXE_ap"));
         c.arg("explain")
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .current_dir(ROOT)
             .output()
             .unwrap()
@@ -511,15 +512,5 @@ fn r8_the_command_reads_the_repository_it_stands_in_and_refuses_other_arguments(
     assert_eq!(
         (out.status.code(), &e["error"]["code"]),
         (Some(2), &json!("unknown_name"))
-    );
-}
-
-// spec: specs/ap/verbs.md#R4
-#[test]
-fn verbs_r4_explain_knows_function_retired() {
-    let said = explain(&tree(), "function_retired").unwrap();
-    assert!(
-        said.contains("specs/ap/verbs.md#R4") && said.contains("function_retired"),
-        "{said}"
     );
 }

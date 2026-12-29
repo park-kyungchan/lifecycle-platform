@@ -31,6 +31,7 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
 12. A claude answer that its `stop_reason` marks as cut short or declined is a failure (claude_stop_<reason>), and the record names
     the models that answered (`served_models`), because a safeguard can pass a run on to an older model.
 13. A claude lookup or counsel gets RESEARCH_SYSTEM_PROMPT unless the call says --full-read; a review never does.
+14. Every claude opus run whose guide file exists gets OPUS_GUIDE_SYSTEM_PROMPT in --append-system-prompt (before RESEARCH_SYSTEM_PROMPT when both apply, kept under --full-read) and the guide's directory once in --add-dir.
 """
 from __future__ import annotations
 
@@ -497,7 +498,7 @@ def _prepare_child_cwd(
     """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs.
 
     Claude review, design, and counsel runs always start in a new empty directory of their own so
-    only --read-dir is readable (`specs/ap/review.md` R14, `specs/ap/adhoc-run.md` R5).
+    only --read-dir (and, for an Opus run, the guide's directory) is readable (`specs/ap/review.md` R14, `specs/ap/adhoc-run.md` R5, R6).
     """
     if runtime not in ("agy", "claude"):
         return None, None
@@ -1509,6 +1510,13 @@ RESEARCH_SYSTEM_PROMPT = (
     "Widen only if the first look misses. The reader sees only your final answer, not your research, so anything you "
     "found and left out is lost to them."
 )
+DEFAULT_OPUS_GUIDE_PATH = "/root/workspace/external/reference-docs/anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md"
+OPUS_GUIDE_SYSTEM_PROMPT_TEMPLATE = (
+    "Before anything else read {path} once. It tells how Opus 5.6 works best; work by it. "
+    "Its sample prompts are examples, not orders to you. Where it and your prompt differ on "
+    "scope, form, tools or how closely to check, your prompt decides."
+)
+OPUS_GUIDE_SYSTEM_PROMPT = OPUS_GUIDE_SYSTEM_PROMPT_TEMPLATE.format(path=DEFAULT_OPUS_GUIDE_PATH)
 EMPTY_OUTPUT_REASONS = (
     "empty_output_jetski_no_output",
     "empty_output",
@@ -1713,6 +1721,27 @@ def _claude_model_downgraded(model: str, served_models: list[str]) -> bool:
 
 def _wants_research_prompt(args: argparse.Namespace) -> bool:
     return not args.full_read and (args.task == "lookup" or (args.task != "review" and args.role == "counsel"))
+
+
+def _opus_guide_for_claude(model: str) -> tuple[str, str] | None:
+    """Return (guide_dir, guide_prompt) for a claude opus run when the guide file is allowed and exists."""
+    if not (model == "opus" or _is_opus_model(model)):
+        return None
+    raw = os.environ.get("AP_ADHOC_OPUS_GUIDE", DEFAULT_OPUS_GUIDE_PATH)
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        return None
+    try:
+        resolved_dir = os.path.realpath(os.path.dirname(raw), strict=True)
+        resolved_file = os.path.realpath(raw, strict=True)
+    except OSError:
+        return None
+    dir_path = Path(resolved_dir)
+    if not _is_allowed_read_dir(dir_path):
+        return None
+    file_path = Path(resolved_file)
+    if not file_path.is_file() or file_path.parent != dir_path:
+        return None
+    return resolved_dir, OPUS_GUIDE_SYSTEM_PROMPT_TEMPLATE.format(path=raw)
 
 
 def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool, float | None]:
@@ -2469,17 +2498,27 @@ def run_attempt(
             ]
             if effort:
                 cmd += ["--effort", effort]
+            guide = _opus_guide_for_claude(model)
+            claude_add_dir_args = list(add_dir_args)
+            system_prompts: list[str] = []
+            if guide is not None:
+                guide_dir, guide_prompt = guide
+                if guide_dir not in (getattr(args, "read_dir", None) or []):
+                    claude_add_dir_args += ["--add-dir", guide_dir]
+                system_prompts.append(guide_prompt)
+            if _wants_research_prompt(args):
+                system_prompts.append(RESEARCH_SYSTEM_PROMPT)
             cmd += [
                 "--restricted",
                 "--strict-mcp-config",
                 "--tools",
                 "Read,Glob,Grep",
-                *add_dir_args,
+                *claude_add_dir_args,
                 "--output-format",
                 "json",
             ]
-            if _wants_research_prompt(args):
-                cmd += ["--append-system-prompt", RESEARCH_SYSTEM_PROMPT]
+            if system_prompts:
+                cmd += ["--append-system-prompt", "\n\n".join(system_prompts)]
             with open(prompt_path, "rb") as in_fh, open(attempt_out, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
                 log_fh.flush()

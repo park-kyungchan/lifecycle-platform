@@ -311,6 +311,7 @@ else:
             .env("PATH", path_env)
             .env("HOME", "/root")
             .env("LANG", "C.UTF-8")
+            .env("AP_CALLS_LOG", "")
             .env("SECRET_DOOR_ENV", "must-not-leak")
             .env("AP_DOOR", "/must/not/leak")
             .stdin(Stdio::null())
@@ -493,12 +494,20 @@ fn send_unix(sock: &Path, raw_line: &str) -> (Vec<u8>, Vec<u8>, Value) {
 // spec: specs/ap/door.md#R11
 #[test]
 fn r11_cli_help_and_usage() {
-    let help = Command::new(AP).args(["door", "--help"]).output().unwrap();
+    let help = Command::new(AP)
+        .args(["door", "--help"])
+        .env("AP_CALLS_LOG", "")
+        .output()
+        .unwrap();
     assert_eq!(help.status.code(), Some(0));
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("door serve"), "{text}");
 
-    let bad = Command::new(AP).args(["door", "bogus"]).output().unwrap();
+    let bad = Command::new(AP)
+        .args(["door", "bogus"])
+        .env("AP_CALLS_LOG", "")
+        .output()
+        .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
 
@@ -974,11 +983,11 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
     env.write_roles(json!({ "uid:65534": ["watch", "rule"] }), 0o644);
     let _daemon = env.start_daemon();
 
-    // Non-root `ap status --sql-brief` has PATH without `ont`; it can only succeed by routing over AP_DOOR_SERVICE.
+    // Non-root `ap status --all` has PATH without `ont`; it can only succeed by routing over AP_DOOR_SERVICE.
     let output = env.run_ap_as_nobody(
         &[
             "status",
-            "--sql-brief",
+            "--all",
             "--store",
             env.store_dir.to_str().unwrap(),
         ],
@@ -998,11 +1007,7 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
             .iter()
             .all(|c| c["assertion"] == json!({"principal": "uid:65534"}))
     );
-    assert!(
-        calls
-            .iter()
-            .any(|c| c["argv"][0] == "fn" && c["argv"][1] == "sql_work_brief")
-    );
+    assert!(calls.iter().any(|c| c["argv"][0] == "search"));
 }
 
 // spec: specs/ap/door.md#R11

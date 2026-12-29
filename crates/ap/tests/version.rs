@@ -8,6 +8,7 @@ use std::process::Command;
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(args)
+        .env("AP_CALLS_LOG", "")
         .output()
         .unwrap()
 }

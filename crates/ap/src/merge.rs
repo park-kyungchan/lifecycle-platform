@@ -3,14 +3,13 @@
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
 //! applies `request_merge`, and starts `ap-merge@<key>.service` best-effort for a plain trunk key.
 //! `ap merge run` without a flag is the dispatcher: it reads the open merges once and starts
-//! `ap-merge@<key>.service` without waiting for each trunk that has one, then queues the accepted
-//! heads that are ready and that nobody queued (R26). `ap merge run --trunk <key>`
+//! `ap-merge@<key>.service` without waiting for each trunk that has one. `ap merge run --trunk <key>`
 //! serves one merge of that trunk under a lock file of its own (derived from `AP_MERGE_LOCK`,
 //! default `/var/lib/agent-platform/merge.lock`, and the trunk's key) and exits 13 when another
 //! merge waits first after it closed so systemd restarts it. It builds deterministic merge
 //! candidates via `accept::merge_tree_kept` and `git commit-tree`, runs required checks, applies
 //! `permit_landing`, lands without bypass or force push, reads the real branch back before
-//! `close_merge`, runs `merge_unit`, starts `ap-deliver.service` best-effort, and recovers started
+//! `close_merge`, starts `ap-deliver.service` best-effort, and recovers started
 //! merges across restarts.
 mod break_glass;
 mod github;
@@ -23,7 +22,7 @@ use crate::host::{
 use crate::policy;
 use crate::review::{self, GIT_SAFE};
 use crate::store::{
-    self, Actor, Found, Seen, at,
+    self, Actor, Found, Seen,
     work::{
         Id, actions,
         interfaces::SubjectRef,
@@ -56,21 +55,16 @@ const DEFAULT_HOME: &str = "/nonexistent";
 /// The detector of the finding the train opens when its post of `lead-review` fails (R22).
 const LEAD_REVIEW_POST_FAILED: &str = "lead_review_post_failed";
 const MAX_START_RETRIES: usize = 5;
-/// R26: how old an accepting review may be that queues its head, how many heads one pass of the
-/// dispatcher asks GitHub about, and after how long it begins no further one.
-const READY_WINDOW: u64 = 7 * 86_400;
-const READY_PER_PASS: usize = 10;
-const READY_TIME: Duration = Duration::from_secs(60);
-/// The values one `in` filter of the engine may hold (engine `filter_too_large`).
-const IN_VALUES: usize = 100;
+const UNIT_RETIRED: &str = "units are retired";
+const UNIT_RETIRED_NEW_REVIEW: &str =
+    "units are retired; a new review of the head without a unit is needed";
 
-const REQUEST_MEMBERS: [&str; 7] = [
+const REQUEST_MEMBERS: [&str; 6] = [
     "repository",
     "pull_request",
     "head",
     "agent",
     "session",
-    "unit",
     "intent",
 ];
 const WITHDRAW_MEMBERS: [&str; 3] = ["merge", "agent", "session"];
@@ -415,7 +409,7 @@ fn execute_request(
     r: &Value,
 ) -> Result<(Value, u8), Failure> {
     let role = caller_role(s);
-    let mut result = request(s, store, r, &role, false);
+    let mut result = request(s, store, r, &role, None);
     record_request(s, r, &result);
     // The answer names the one call that waits for the pull request (`specs/ap/status.md` R61).
     if let (Ok((v, _)), Some(n), Some(repository)) = (
@@ -505,20 +499,21 @@ fn requests_summary(ledger: Option<&[(String, String)]>, repository: &str) -> Va
     json!({"queued": queued, "refused": refused})
 }
 
-/// Core of `ap merge request` (`specs/ap/merge.md` R2) and of the dispatcher's queueing (R26), with
-/// an explicit store role. `unattended` is the dispatcher's form: it also refuses a `draft`, and
-/// it validates `request_merge` before it applies it, because the engine records each refused apply
-/// and the dispatcher would repeat a refusal every minute.
-fn request(
+/// Core of `ap merge request` (`specs/ap/merge.md` R2, R15), callable in-process with an explicit
+/// store role and optional request id.
+pub(crate) fn request(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     role: &str,
-    unattended: bool,
+    rid: Option<String>,
 ) -> Result<(Value, u8), Failure> {
     let obj = r
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
+    if obj.contains_key("unit") {
+        return Err(fail("invalid_input", "unit", json!(UNIT_RETIRED)));
+    }
     if let Some(k) = obj.keys().find(|k| !REQUEST_MEMBERS.contains(&k.as_str())) {
         return Err(error("invalid_input", k));
     }
@@ -532,7 +527,6 @@ fn request(
     require!(hex40(head) => "invalid_input", "head");
     let agent = nonempty_text(r, "agent", 200)?;
     let session = nonempty_text(r, "session", 200)?;
-    let unit = optional_key(r, "unit")?;
     let intent = optional_key(r, "intent")?;
 
     // Check repository is mapped in host policy before any store or hosting-service call.
@@ -542,9 +536,6 @@ fn request(
     let pr = github::read_pr(s, &repository, pull_request)?;
     if pr.state != "OPEN" {
         return Err(fail("closed", "pull_request", json!({"state": pr.state})));
-    }
-    if unattended && pr.is_draft {
-        return Err(error("draft", "pull_request"));
     }
     if pr.is_cross_repository {
         return Err(error("cross_repository", "pull_request"));
@@ -596,6 +587,13 @@ fn request(
             json!({"review": review_key, "verdict": review_fields["verdict"]}),
         ));
     }
+    if !review_fields["unit"].is_null() {
+        return Err(fail(
+            "invalid_input",
+            "unit",
+            json!(UNIT_RETIRED_NEW_REVIEW),
+        ));
+    }
 
     // R25: the accepting review names the work of the head; a request cannot name another.
     let of_review = review_fields["intent"]["native_key"]
@@ -616,32 +614,6 @@ fn request(
     }
     let intent = intent.or_else(|| of_review.map(str::to_owned));
 
-    let (unit, intent) = match unit {
-        Some(u) => (Some(u), intent),
-        None => match review_fields["unit"]["native_key"]
-            .as_str()
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned)
-        {
-            Some(uk) => {
-                let u = store::get_of::<objects::Unit>(s, store, &uk)?.unwrap_or_default();
-                // R26: nobody decided here to leave the unit out, so the store judges it.
-                if unattended || (u["state"] == "accepted" && u["head"] == head) {
-                    let intent = intent.or_else(|| {
-                        u["intent"]["native_key"]
-                            .as_str()
-                            .filter(|k| !k.is_empty())
-                            .map(str::to_owned)
-                    });
-                    (Some(uk), intent)
-                } else {
-                    (None, intent)
-                }
-            }
-            None => (None, intent),
-        },
-    };
-
     let actor = Actor {
         agent: &agent,
         session: &session,
@@ -653,30 +625,14 @@ fn request(
         pull_request: store::integer(pull_request, "request_merge")?,
         head: CommitOrDigest(head.to_owned()),
         review: Id::new(&review_key),
-        unit: unit.as_deref().map(Id::new),
+        unit: None,
         intent: intent.as_deref().map(Id::new),
         head_branch: NonemptyText(pr.head_ref),
         requested_by: NonemptyText(session.clone()),
         approved_by: None,
         approval_reason: None,
     };
-    let rid = new_rid(s, "mreq");
-    if unattended {
-        let said = store::validate_action(s, store, &actor.call(rid.clone()), &action)
-            .map_err(store_refusal)?;
-        if said["result"]["valid"] != true {
-            let code = said["result"]["criteria"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|c| c["passed"] == false)
-                .and_then(|c| c["code"].as_str());
-            return Err(error(
-                leak_or_static_store_code(code.unwrap_or_default()),
-                "request_merge",
-            ));
-        }
-    }
+    let rid = rid.unwrap_or_else(|| new_rid(s, "mreq"));
     let applied =
         store::apply_action(s, store, &actor.call(rid), &action).map_err(store_refusal)?;
     let merge_key = applied
@@ -740,61 +696,6 @@ fn execute_withdraw(
     ))
 }
 
-/// The session that holds the lease of the wave of the unit `u` (`specs/ap/merge.md` R17): the
-/// wave's `lead_session` when its `lead_lease_until` is after the store's now. The wave is the one
-/// `wave_ref` names, else the waves of the unit's intent (view `waves_of_intent`) with the unit's
-/// number `wave`; a unit with neither reads nothing. None when no wave has a lease ahead: the
-/// caller keeps its check of the intent's Lead.
-fn wave_lease_holder(
-    s: &mut impl System,
-    store: Option<&str>,
-    u: &Value,
-) -> Result<Option<String>, Failure> {
-    let mut seen = Seen::default();
-    let waves = if let Some(key) = u["wave_ref"]["native_key"].as_str() {
-        let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
-        read.map(|(_, w, now)| {
-            seen.now = now;
-            w
-        })
-        .into_iter()
-        .collect()
-    } else if let (Some(number), Some(intent)) =
-        (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
-    {
-        let args = json!({ "intent": intent });
-        let rows = at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
-        let mut waves = vec![];
-        for row in rows {
-            let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
-            let n = row.get("Number").and_then(Value::as_str);
-            if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
-                continue;
-            }
-            let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
-            if let Some((_, w, now)) = read {
-                seen.now = seen.now.or(now);
-                waves.push(w);
-            }
-        }
-        waves
-    } else {
-        vec![]
-    };
-    let now = seen.now.unwrap_or_else(|| {
-        let since = s.wall().duration_since(UNIX_EPOCH);
-        since.map_or(0, |d| d.as_secs())
-    });
-    let ahead = |w: &Value| -> Option<String> {
-        let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
-        let holder = w["lead_session"].as_str().filter(|h| !h.is_empty());
-        holder
-            .filter(|_| until.is_some_and(|t| t > now))
-            .map(str::to_owned)
-    };
-    Ok(waves.iter().find_map(ahead))
-}
-
 // ---- Subcommand: approve (R13) -----------------------------------------------------------------
 
 fn execute_approve(
@@ -817,6 +718,13 @@ fn execute_approve(
     let Some(m) = store::get_of::<objects::Merge>(s, store, &merge_key)? else {
         return Err(error("merge_not_found", "merge"));
     };
+    if !m["unit"].is_null() {
+        return Err(fail(
+            "invalid_input",
+            "unit",
+            json!(UNIT_RETIRED_NEW_REVIEW),
+        ));
+    }
     if m["status"] != "closed" || m["outcome"] != "needs_approval" {
         return Err(fail(
             "merge_not_needs_approval",
@@ -825,23 +733,12 @@ fn execute_approve(
         ));
     }
 
-    // R17: a unit whose wave has a lease ahead admits only the session that holds it.
-    let mut holder = None;
-    if let Some(unit_key) = m["unit"]["native_key"].as_str()
-        && let Some(u) = store::get_of::<objects::Unit>(s, store, unit_key)?
-    {
-        holder = wave_lease_holder(s, store, &u)?;
-    }
-    // R13: without a wave lease (R17), an open intent naming a Lead admits only that session; no
-    // intent, no Lead, or a closed (`met`/`retired`) intent admits role `lead` (`ONT_ROLE` absent
-    // or `lead`); an unknown intent is refused naming it.
+    // R13: an open intent naming a Lead admits only that session; no intent, no Lead, or a closed
+    // (`met`/`retired`) intent admits role `lead` (`ONT_ROLE` absent or `lead`); an unknown intent
+    // is refused naming it.
     let env_role = env_var(s, "ONT_ROLE");
     let role_not_lead = env_role.as_deref().is_some_and(|r| r != "lead");
-    if let Some(holder) = holder {
-        if holder != session {
-            return Err(fail("not_the_lead", "session", json!(holder)));
-        }
-    } else if let Some(intent_key) = m["intent"]["native_key"].as_str() {
+    if let Some(intent_key) = m["intent"]["native_key"].as_str() {
         let Some(intent_obj) = store::get_of::<objects::Intent>(s, store, intent_key)? else {
             return Err(fail(
                 "not_the_lead",
@@ -899,7 +796,6 @@ fn execute_approve(
     let head_branch = m["head_branch"]
         .as_str()
         .ok_or_else(|| error("store_answer_unreadable", "merge"))?;
-    let unit_key = m["unit"]["native_key"].as_str();
     let intent_key = m["intent"]["native_key"].as_str();
 
     // R13: refuse an older refusal once a newer `needs_approval` refusal of the same trunk,
@@ -924,7 +820,7 @@ fn execute_approve(
         pull_request,
         head: CommitOrDigest(head.to_owned()),
         review: Id::new(review_key),
-        unit: unit_key.map(Id::new),
+        unit: None,
         intent: intent_key.map(Id::new),
         head_branch: NonemptyText(head_branch.to_owned()),
         requested_by: NonemptyText(session.clone()),
@@ -2175,8 +2071,7 @@ fn finish_non_landed(
 }
 
 /// R10: Closes a merge as `landed` after reading the branch back, syncs trunk if tip moved past
-/// the landing commit, applies `merge_unit` (opening an incident finding on refusal), starts
-/// `ap-deliver.service` best-effort, and deletes the train branch.
+/// the landing commit, starts `ap-deliver.service` best-effort, and deletes the train branch.
 fn finish_landed(
     s: &mut impl System,
     store: Option<&str>,
@@ -2204,35 +2099,6 @@ fn finish_landed(
     if new_tip != landed_commit {
         apply_sync_trunk(s, store, &sm.trunk_key, new_tip)?;
     }
-    let mut unit_merged = Value::Null;
-    if let Some(unit_key) = sm.unit_key.as_deref() {
-        let actor = train_actor();
-        let action = actions::MergeUnit {
-            unit: Id::new(unit_key),
-            head: CommitOrDigest(sm.head.clone()),
-            merged_commit: CommitOrDigest(landed_commit.to_owned()),
-            intent: sm.intent_key.as_deref().map(Id::new),
-        };
-        let rid = new_rid(s, "munit");
-        match store::apply_action(s, store, &actor.call(rid), &action) {
-            Ok(_) => unit_merged = json!(true),
-            Err(f) => {
-                let code = store::code(&f);
-                open_incident_finding_best_effort(
-                    s,
-                    store,
-                    "merge-unit",
-                    Some(Id::<objects::Unit>::new(unit_key).into()),
-                    &format!(
-                        "merge {} landed commit {} but merge_unit for {} was refused ({})",
-                        sm.key, landed_commit, unit_key, code
-                    ),
-                    Some(&f.detail.to_string()),
-                );
-                unit_merged = json!(false);
-            }
-        }
-    }
     let deliver = start_service_best_effort(s, "ap-deliver.service");
     if sm.mode == MergeMode::MachineMerge {
         delete_train_branch_best_effort(s, wt, &sm.key);
@@ -2244,7 +2110,6 @@ fn finish_landed(
         "mode": sm.mode.as_str(),
         "outcome": "landed",
         "merged_commit": landed_commit,
-        "unit_merged": unit_merged,
         "deliver": deliver,
     });
     if let Some(flake) = &sm.flake {
@@ -2307,6 +2172,20 @@ fn drive_from_r7(
     mut sm: StartedMerge,
     remaining_check: Duration,
 ) -> Result<Value, Failure> {
+    if sm.unit_key.is_some() {
+        return finish_non_landed(
+            s,
+            store,
+            wt,
+            &sm,
+            NonLanded {
+                outcome: MergeOutcome::Failed,
+                detail: Some("unit_retired"),
+                check_conclusion: None,
+                check_seconds: None,
+            },
+        );
+    }
     let check_start = s.now();
     let deadline = check_start + remaining_check;
 
@@ -2421,44 +2300,8 @@ fn drive_from_r7(
         }
     }
 
-    // R8: Validate merge_unit (when merge has a unit) and apply permit_landing.
+    // R8: Apply permit_landing.
     let actor = train_actor();
-    if let Some(unit_key) = sm.unit_key.as_deref() {
-        let merge_unit_action = actions::MergeUnit {
-            unit: Id::new(unit_key),
-            head: CommitOrDigest(sm.head.clone()),
-            merged_commit: CommitOrDigest(sm.candidate.clone()),
-            intent: sm.intent_key.as_deref().map(Id::new),
-        };
-        let rid = new_rid(s, "mval");
-        let val = store::validate_action(s, store, &actor.call(rid), &merge_unit_action)?;
-        if val["result"]["valid"] != true {
-            let failed_code = val["result"]["criteria"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|c| c["passed"] == false)
-                .and_then(|c| c["code"].as_str())
-                .unwrap_or("unit_not_accepted");
-            let (outcome, detail) = match failed_code {
-                "held" => (MergeOutcome::Held, Some("unit_held")),
-                other => (MergeOutcome::Failed, Some(other)),
-            };
-            return finish_non_landed(
-                s,
-                store,
-                wt,
-                &sm,
-                NonLanded {
-                    outcome,
-                    detail,
-                    check_conclusion: Some("success"),
-                    check_seconds: Some(check_seconds),
-                },
-            );
-        }
-    }
-
     let permit = actions::PermitLanding {
         merge: Id::new(&sm.key),
         trunk: Id::new(&sm.trunk_key),
@@ -2672,7 +2515,10 @@ fn recover_started_merge(
         .as_str()
         .ok_or_else(|| error("store_answer_unreadable", "merge"))?
         .to_owned();
-    let unit_key = m["unit"]["native_key"].as_str().map(str::to_owned);
+    let unit_key = m["unit"]["native_key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
     let intent_key = m["intent"]["native_key"].as_str().map(str::to_owned);
     let mode = m["mode"]
         .as_str()
@@ -2709,6 +2555,38 @@ fn recover_started_merge(
         permitted,
         flake: None,
     };
+
+    // Units are retired: close an unpermitted started merge carrying one instead of landing it.
+    if !sm.permitted && sm.unit_key.is_some() {
+        let landing_seconds = wall_secs(s).saturating_sub(sm.started_at_secs) as i64;
+        apply_close_merge(
+            s,
+            store,
+            &CloseParams {
+                merge_key: &sm.key,
+                trunk_key: &sm.trunk_key,
+                outcome: MergeOutcome::Failed,
+                merged_commit: None,
+                check_conclusion: None,
+                check_seconds: None,
+                landing_seconds,
+                detail: Some("unit_retired"),
+            },
+        )?;
+        if sm.mode == MergeMode::MachineMerge
+            && let Ok(wt) = ensure_trunk_clone(s, clones, &repository)
+        {
+            delete_train_branch_best_effort(s, wt, &sm.key);
+        }
+        return Ok(json!({
+            "merge": sm.key,
+            "trunk": sm.trunk_key,
+            "pull_request": sm.pull_request,
+            "mode": sm.mode.as_str(),
+            "outcome": "failed",
+            "detail": "unit_retired",
+        }));
+    }
 
     let wt = ensure_trunk_clone(s, clones, &repository)?.to_owned();
     let new_tip = ensure_commits_fetched(
@@ -2877,7 +2755,27 @@ fn process_queued_merge(
             .as_str()
             .ok_or_else(|| error("store_answer_unreadable", "merge"))?
             .to_owned();
-        let unit_key = m["unit"]["native_key"].as_str().map(str::to_owned);
+        let unit_key = m["unit"]["native_key"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        if unit_key.is_some() {
+            apply_refuse_merge(
+                s,
+                store,
+                merge_key,
+                MergeOutcome::Failed,
+                None,
+                Some("unit_retired"),
+            )?;
+            return Ok(Some(json!({
+                "merge": merge_key,
+                "trunk": trunk_key,
+                "pull_request": pull_request,
+                "outcome": "failed",
+                "detail": "unit_retired",
+            })));
+        }
         let intent_key = m["intent"]["native_key"].as_str().map(str::to_owned);
         let approved = !m["approved_by"].is_null();
         let queued_at_secs = m["queued_at"]
@@ -3370,113 +3268,6 @@ fn execute_run_trunk(
     Ok((json!({"status": status, "merges": rows}), exit))
 }
 
-/// A head of a pull request: its repository, its number and the commit.
-type Head = (String, u64, String);
-
-fn head_of_row(f: &Value) -> Option<Head> {
-    Some((
-        f["repository"].as_str()?.to_owned(),
-        f["pull_request"].as_u64()?,
-        f["head"].as_str()?.to_owned(),
-    ))
-}
-
-/// R26, the store's part: the accepted heads of the declared trunks' repositories that have no
-/// merge of any status, newest acceptance first. A pull request that landed at another head is
-/// closed, so its other heads are left out before GitHub is asked.
-fn ready_heads(s: &mut impl System, store: Option<&str>) -> Result<Vec<Head>, Failure> {
-    let since = UNIX_EPOCH + Duration::from_secs(wall_secs(s).saturating_sub(READY_WINDOW));
-    let trunks = store::search_bulk(s, store, "trunk", vec![])?;
-    let repositories: BTreeSet<&str> = trunks
-        .iter()
-        .filter_map(|(_, t)| t["repository"].as_str())
-        .collect();
-    let reviews = store::search_selected(
-        s,
-        store,
-        "review",
-        vec![
-            json!({"eq": ["kind", "packet"]}),
-            json!({"eq": ["status", "closed"]}),
-            json!({"ge": ["closed_at", crate::run::stamp(since)]}),
-        ],
-        &["repository", "pull_request", "head", "verdict", "closed_at"],
-        store::BULK_PAGE,
-    )?;
-    // The newest review of each head by `(closed_at, key)`, as `newest_closed_packet_review` takes it.
-    let mut newest: BTreeMap<Head, (String, String, bool)> = BTreeMap::new();
-    for (key, f) in reviews {
-        let Some(head) = head_of_row(&f).filter(|h| repositories.contains(h.0.as_str())) else {
-            continue;
-        };
-        let closed_at = f["closed_at"].as_str().unwrap_or("").to_owned();
-        let this = (closed_at, key, f["verdict"] == "accept");
-        if newest.get(&head).is_none_or(|n| *n < this) {
-            newest.insert(head, this);
-        }
-    }
-    newest.retain(|_, (_, _, accepted)| *accepted);
-
-    let numbers: BTreeSet<u64> = newest.keys().map(|h| h.1).collect();
-    let numbers: Vec<u64> = numbers.into_iter().collect();
-    for some in numbers.chunks(IN_VALUES) {
-        let merges = store::search_selected(
-            s,
-            store,
-            "merge",
-            vec![json!({"in": ["pull_request", some]})],
-            &["repository", "pull_request", "head", "outcome"],
-            store::BULK_PAGE,
-        )?;
-        for (repository, number, head) in merges.iter().filter_map(|(_, f)| head_of_row(f)) {
-            newest.remove(&(repository, number, head));
-        }
-        for (_, f) in merges.iter().filter(|(_, f)| f["outcome"] == "landed") {
-            newest.retain(|h, _| f["repository"] != h.0.as_str() || f["pull_request"] != h.1);
-        }
-    }
-    let mut ready: Vec<_> = newest.into_iter().collect();
-    ready.sort_by(|(_, a), (_, b)| b.cmp(a));
-    Ok(ready.into_iter().map(|(head, _)| head).collect())
-}
-
-/// R26: queues every accepted head that is ready, through `request`, with the role `dispatch` (the
-/// role `train` holds no `request_merge`). A head that is not ready is only counted, by its code.
-fn queue_ready(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    let mut ready = ready_heads(s, store)?;
-    let candidates = ready.len();
-    if candidates > READY_PER_PASS {
-        // The minute turns the list, so heads that stay not ready cannot keep the others out.
-        let minute = usize::try_from(wall_secs(s) / 60).unwrap_or(0);
-        ready.rotate_left((minute % candidates) * READY_PER_PASS % candidates);
-        ready.truncate(READY_PER_PASS);
-    }
-    let end = s.now() + READY_TIME;
-    let mut queued: Vec<Value> = vec![];
-    let mut skipped: BTreeMap<&str, u64> = BTreeMap::new();
-    for (repository, pull_request, head) in ready {
-        if s.now() >= end {
-            break;
-        }
-        let r = json!({
-            "repository": repository,
-            "pull_request": pull_request,
-            "head": head,
-            "agent": "ap-merge",
-            "session": "ap-merge",
-        });
-        let result = request(s, store, &r, "dispatch", true);
-        match &result {
-            Ok((v, _)) => {
-                record_request(s, &r, &result);
-                queued.push(v["merge"].clone());
-            }
-            Err(f) => *skipped.entry(f.code).or_default() += 1,
-        }
-    }
-    Ok(json!({"candidates": candidates, "queued": queued, "skipped": skipped}))
-}
-
 fn execute_dispatch(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8), Failure> {
     let open = store::search_bulk(
         s,
@@ -3527,15 +3318,11 @@ fn execute_dispatch(s: &mut impl System, store: Option<&str>) -> Result<(Value, 
         }
     }
     let exit = if not_started.is_empty() { 0 } else { 12 };
-    // R26, after the starts and without a part in the exit code: what fails here delays no merge.
-    let ready = queue_ready(s, store)
-        .unwrap_or_else(|f| json!({"error": {"code": f.code, "field": f.field}}));
     Ok((
         json!({
             "status": "done",
             "started": started,
             "not_started": not_started,
-            "ready": ready,
         }),
         exit,
     ))
