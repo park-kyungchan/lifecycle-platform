@@ -721,10 +721,22 @@ fn run_source_sql(
             let (code, at) = aborted.unwrap_or_default();
             Ok(Err(p.fail(code, at)))
         }
-        Err(e) if e.code == "store_busy" || e.code == "store_failure" => {
-            Err(crate::sql::sql_err(e))
-        }
-        Err(e) => Ok(Err(p.refused(e.code, e.violations.first()))),
+        Err(e) => source_write_err(e, &p),
+    }
+}
+
+/// Map a refusal from a source's write transaction: store-level failures
+/// (`store_busy`, `store_failure`, `store_commit_unknown`) abort the whole
+/// `index` command instead of looking like a zero-row `source_failed` entry.
+#[track_caller]
+fn source_write_err(e: ont_sql::Refusal, p: &Prepared) -> SourceRun {
+    if matches!(
+        e.code,
+        "store_busy" | "store_failure" | "store_commit_unknown"
+    ) {
+        Err(crate::sql::sql_err(e))
+    } else {
+        Ok(Err(p.refused(e.code, e.violations.first())))
     }
 }
 
@@ -1070,5 +1082,72 @@ mod tests {
         );
         drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_write_err_aborts_on_store_commit_unknown() {
+        let p = Prepared {
+            owned: Vec::new(),
+            mapped: Vec::new(),
+            records: 1,
+            skipped_symlinks: 0,
+            fresh_until: 0,
+            scope: Scope::Domain {
+                namespace: ont_core::Namespace {
+                    instance: "vps://x".into(),
+                    account: "root".into(),
+                },
+                domain: "work".into(),
+                keys: BTreeMap::new(),
+            },
+            listing_sha: String::new(),
+            complete_listing: false,
+        };
+        let err = match source_write_err(
+            ont_sql::Refusal {
+                code: "store_commit_unknown",
+                violations: vec![],
+            },
+            &p,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("store_commit_unknown must abort index"),
+        };
+        match err {
+            Failure::Internal(i) => {
+                assert_eq!(i.code, "store_commit_unknown");
+            }
+            Failure::Refused(r) => panic!("{r:?}"),
+        }
+        assert!(matches!(
+            source_write_err(
+                ont_sql::Refusal {
+                    code: "store_busy",
+                    violations: vec![],
+                },
+                &p,
+            ),
+            Err(Failure::Refused(r)) if r.code == "store_busy"
+        ));
+        assert!(matches!(
+            source_write_err(
+                ont_sql::Refusal {
+                    code: "store_failure",
+                    violations: vec![],
+                },
+                &p,
+            ),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
+        assert!(matches!(
+            source_write_err(
+                ont_sql::Refusal {
+                    code: "conflict",
+                    violations: vec![],
+                },
+                &p,
+            ),
+            Ok(Err(f)) if f.code == "conflict"
+        ));
     }
 }

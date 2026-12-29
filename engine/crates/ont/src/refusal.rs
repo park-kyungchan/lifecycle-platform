@@ -365,13 +365,14 @@ impl From<Internal> for Failure {
 }
 
 /// A store refusal becomes a refusal, except `store_failure` (a damaged or
-/// foreign store), which is internal and located at the caller.
+/// foreign store) and `store_commit_unknown` (a broken or non-idle commit),
+/// which are internal and located at the caller.
 #[track_caller]
 pub fn store_err(e: StoreRefusal) -> Failure {
-    if e.code == "store_failure" {
+    if matches!(e.code, "store_failure" | "store_commit_unknown") {
         let at = std::panic::Location::caller();
         return Failure::Internal(Internal {
-            code: "store_failure",
+            code: e.code,
             file: at.file(),
             line: at.line(),
         });
@@ -431,6 +432,13 @@ mod tests {
         match store_err(StoreRefusal::busy()) {
             Failure::Refused(r) => assert_eq!(r.code, "store_busy"),
             Failure::Internal(i) => panic!("{i:?}"),
+        }
+        match store_err(StoreRefusal::new("store_commit_unknown")) {
+            Failure::Internal(i) => {
+                assert_eq!(i.code, "store_commit_unknown");
+                assert!(i.file.ends_with("refusal.rs"), "{}", i.file);
+            }
+            Failure::Refused(r) => panic!("{r:?}"),
         }
         match store_err(StoreRefusal::new("store_failure")) {
             Failure::Internal(i) => {

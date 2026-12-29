@@ -30,7 +30,7 @@
 # of this host. The Lead's delivery check runs the walk without it, here.
 # In a stage's view, or in the view of a check run in a stage, it is skipped too (`deliver-walk: skipped (stage)`):
 # there /var/lib/agent-platform is read-only, the parent of the read-only binds of the build lock and the Bun cache
-# (specs/ap/run-limits.md R12, R16), so the walk's install-ap.sh cannot make its build directory there. The test is
+# (specs/ap/run-limits.md R16), so the walk's install-ap.sh cannot make its build directory there. The test is
 # that this caller cannot write that directory; as root on the host outside a stage it can, and the walk runs.
 set -euo pipefail
 [ "$#" -eq 2 ] || { echo "usage: scripts/test-deliver.sh <ont binary> <ap binary>" >&2; exit 2; }

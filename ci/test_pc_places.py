@@ -1063,6 +1063,29 @@ class PcPlacesTests(unittest.TestCase):
         self.assertNotEqual(r_miss.returncode, 0)
         self.assertFalse((missing_state / "windows-free.txt").exists())
 
+    def test_win_free_once_decodes_non_utf8_typeperf_output_with_replace(self):
+        state = self.tmp / "wf-latin"
+        fake_bin = self.tmp / "wf-latin-bin"
+        fake_bin.mkdir()
+        ssh_stub = fake_bin / "ssh"
+        ssh_stub.write_text(
+            "#!/bin/bash\n"
+            "python3 -I -B -c 'import sys; sys.stdout.buffer.write("
+            "b\"\\\"(PDH-CSV 4.0)\\\",\\\"\\\\\\\\HOST\\\\\\xb8\\xde\\xb8\\xf0\\xb8\\xae\\\\Available MBytes\\\"\\r\\n\""
+            "+ b\"\\\"12/28/2026 12:00:00.000\\\",\\\"2345.600000\\\"\\r\\n\")'\n",
+            encoding="utf-8",
+        )
+        ssh_stub.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["PC_PLACES_STATE_DIR"] = str(state)
+        env["PC_WIN_SSH_TARGET"] = "winuser@winhost.local"
+        r = subprocess.run([str(WIN_FREE)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = (state / "windows-free.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z 2345$")
+
 
 if __name__ == "__main__":
     unittest.main()
