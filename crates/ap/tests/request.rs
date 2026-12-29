@@ -900,7 +900,7 @@ fn r9_a_words_file_over_one_mebibyte_is_input_too_large_on_the_bytes_read() {
     );
     // Words read from a session record are read whole.
     let mut f = F::new();
-    let line = |t: &str| json!({"type": "user", "timestamp": t, "message": {"content": "hello"}});
+    let line = |t: &str| json!({"type": "user", "timestamp": t, "origin": {"kind": "human"}, "message": {"content": "hello"}});
     let mut record = vec![];
     for i in 0..30_000 {
         record.extend_from_slice(
@@ -1014,7 +1014,7 @@ fn r11_words_over_the_bound_are_their_first_4000_bytes_and_truncated() {
             let q = if typed {
                 with(rec(), "words", json!(said))
             } else {
-                let line = json!({"type": "user", "timestamp": "2026-11-16T04:00:00.5Z", "message": {"content": said}});
+                let line = json!({"type": "user", "timestamp": "2026-11-16T04:00:00.5Z", "origin": {"kind": "human"}, "message": {"content": said}});
                 let long = format!("{DIR}long.jsonl");
                 f.files
                     .insert(long.clone(), format!("{line}\n").into_bytes());
@@ -2448,6 +2448,9 @@ fn r7_envelopes_and_non_human_lines_do_not_count_and_a_human_queued_command_does
     let rec = lines(&[
         enqueue("2026-11-16T05:00:00.100Z", "<event kind=\"x\">y</event>"),
         enqueue("2026-11-16T05:00:00.200Z", "a human words"),
+        json!({"type": "attachment", "timestamp": "2026-11-16T05:00:01.200Z",
+            "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                "prompt": "a human words"}}),
     ]);
     assert_eq!(from_record_words(&rec, at), "a human words");
     // User lines of a task notification or of the harness do not count.
@@ -2627,7 +2630,11 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let queued = json!({"type": "queue-operation", "operation": "enqueue", "timestamp": T, "content": prompt});
     let new = at_stop(
         &mut f,
-        &[queued, commanded(T, "/claude-print", Some(said)), answer(T)],
+        &[
+            queued,
+            commanded(T, "/claude-print", Some(said)),
+            answer(NOW),
+        ],
     );
     assert_eq!(f.request("rq3")["status"], "superseded");
     assert_eq!(
@@ -2709,7 +2716,7 @@ fn r33_a_line_not_marked_as_a_command_keeps_its_first_word() {
             Some(unverified("rq3"))
         );
         assert_eq!(stored(f.request("rq3")), whole(said, false));
-        let new = at_stop(&mut f, &[typed(T, said), answer(T)]);
+        let new = at_stop(&mut f, &[typed(T, said), answer(NOW)]);
         assert_eq!(stored(&new), whole(said, true));
         assert_eq!(from_record_words(&lines(&[typed(T, said)]), AT), said);
     }
@@ -2968,6 +2975,9 @@ fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_o
         "timestamp": "2026-11-17T11:59:56.100Z", "content": "other session msg"});
     let first_line = json!({"type": "queue-operation", "operation": "enqueue",
         "timestamp": "2026-11-17T11:59:58.100Z", "content": "first queued msg"});
+    let first_human = json!({"type": "attachment", "timestamp": "2026-11-17T11:59:59.100Z",
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+            "prompt": "first queued msg"}});
     let second_line = json!({"type": "attachment", "timestamp": "2026-11-17T12:00:00.100Z",
         "attachment": {"type": "queued_command", "origin": {"kind": "human"},
             "prompt": [{"type": "text", "text": "second queued msg"}]}});
@@ -3000,6 +3010,7 @@ fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_o
                 answer("2026-11-17T11:59:55.500Z"),
                 other_line.clone(),
                 first_line.clone(),
+                first_human.clone(),
                 second_line.clone(),
             ]),
         );
@@ -3193,10 +3204,19 @@ fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_p
                 answer("2026-11-17T11:59:51.500Z"),
                 json!({"type": "queue-operation", "operation": "enqueue",
                     "timestamp": "2026-11-17T11:59:52.100Z", "content": "alpha early note"}),
+                json!({"type": "attachment", "timestamp": "2026-11-17T11:59:53.100Z",
+                    "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                        "prompt": "alpha early note"}}),
                 json!({"type": "queue-operation", "operation": "enqueue",
                     "timestamp": "2026-11-17T11:59:54.100Z", "content": "beta early note"}),
+                json!({"type": "attachment", "timestamp": "2026-11-17T11:59:55.100Z",
+                    "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                        "prompt": "beta early note"}}),
                 json!({"type": "queue-operation", "operation": "enqueue",
                     "timestamp": "2026-11-17T11:59:56.100Z", "content": "gamma early note"}),
+                json!({"type": "attachment", "timestamp": "2026-11-17T11:59:57.100Z",
+                    "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                        "prompt": "gamma early note"}}),
             ]),
         );
         (f, gamma_said_at, gamma_topic)
@@ -3578,7 +3598,7 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
         }),
     );
     f3.files
-        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(T)]));
+        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(NOW)]));
     assert_eq!(hook(&mut f3, None, &stopped("sess-1")), None);
     assert_eq!(f3.request("rq3")["status"], "superseded");
     let upgraded_long = f3
@@ -5699,8 +5719,14 @@ fn r27_prompt_hook_names_settled_key_replacements_on_one_short_line() {
         lines(&[
             json!({"type": "queue-operation", "operation": "enqueue",
                 "timestamp": "2026-11-17T11:59:54.100Z", "content": "first unverified"}),
+            json!({"type": "attachment", "timestamp": "2026-11-17T11:59:55.100Z",
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                    "prompt": "first unverified"}}),
             json!({"type": "queue-operation", "operation": "enqueue",
                 "timestamp": "2026-11-17T11:59:56.100Z", "content": "second unverified"}),
+            json!({"type": "attachment", "timestamp": "2026-11-17T11:59:57.100Z",
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                    "prompt": "second unverified"}}),
         ]),
     );
     let out = hook(&mut f, None, &submitted("third prompt")).unwrap();
@@ -5733,8 +5759,13 @@ fn r27_prompt_hook_names_settled_key_replacements_on_one_short_line() {
     f.wall += std::time::Duration::from_secs(2);
     f.files.insert(
         hooked(),
-        lines(&[json!({"type": "queue-operation", "operation": "enqueue",
-            "timestamp": "2026-11-17T11:59:58.100Z", "content": "routed unverified"})]),
+        lines(&[
+            json!({"type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-11-17T11:59:58.100Z", "content": "routed unverified"}),
+            json!({"type": "attachment", "timestamp": "2026-11-17T11:59:59.100Z",
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                    "prompt": "routed unverified"}}),
+        ]),
     );
     f.refuse = Some((
         "route_request",
@@ -5794,8 +5825,13 @@ fn r27_prompt_hook_names_settled_key_replacements_on_one_short_line() {
     f.wall += std::time::Duration::from_secs(2);
     f.files.insert(
         hooked(),
-        lines(&[json!({"type": "queue-operation", "operation": "enqueue",
-            "timestamp": "2026-11-17T11:59:58.100Z", "content": "already settled msg"})]),
+        lines(&[
+            json!({"type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-11-17T11:59:58.100Z", "content": "already settled msg"}),
+            json!({"type": "attachment", "timestamp": "2026-11-17T11:59:59.100Z",
+                "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                    "prompt": "already settled msg"}}),
+        ]),
     );
     let mut wrapped = AlreadyApplied(f);
     assert_eq!(
@@ -5846,7 +5882,17 @@ fn r28_command_over_max_words_only_by_extra_whitespace_settles_to_marked_line() 
     assert_eq!(f.request("rq3")["truncated"], true);
     let queued_trail = json!({"type": "queue-operation", "operation": "enqueue",
         "timestamp": T, "content": prompt_trail});
-    let new = at_stop(&mut f, &[queued_trail, commanded(T, "/plan", Some(&words))]);
+    let queued_trail_human = json!({"type": "attachment", "timestamp": "2026-11-16T05:00:01.250Z",
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+            "prompt": prompt_trail}});
+    let new = at_stop(
+        &mut f,
+        &[
+            queued_trail,
+            queued_trail_human,
+            commanded(T, "/plan", Some(&words)),
+        ],
+    );
     assert_eq!(new["words_verified"], true);
     assert_eq!(new["truncated"], false);
     assert_eq!(new["words"], words);
@@ -6557,10 +6603,38 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
     assert_eq!(f.request("rq3")["route"], "unrouted");
 }
 
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_answered_owner_line_still_keeps_timer_from_setting_request_aside() {
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same words")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:40.000Z", "same words"),
+            answer("2026-11-17T11:59:45.000Z"),
+            scheduled("2026-11-17T11:59:59.000Z", "same words"),
+        ]),
+    );
+    let writes_before = f.writes();
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+}
+
 // spec: specs/ap/request.md#R7
 // spec: specs/ap/request.md#R28
 #[test]
-fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_keeps_route() {
+fn r28_owner_scheduled_settles_unmarked_scheduled_stays_unverified_and_routed_timer_keeps_route() {
     // 1. origin.kind "human" with turnOrigin "scheduled" (no isMeta) goes the owner's way and
     // supersedes rq3 as verified instead of setting it aside.
     let mut f = F::new();
@@ -6585,8 +6659,8 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
     assert_eq!(verified.1["route"], "unrouted");
     assert!(verified.1.get("route_reason").is_none());
 
-    // 2. turnOrigin "scheduled" without isMeta and without origin follows R7(a) as before:
-    // supersedes rq3 as verified rather than setting it aside.
+    // 2. turnOrigin "scheduled" without isMeta and without origin is neither the owner's (R7(a))
+    // nor a timer line (R28): rq3 stays current, unverified, and unrouted.
     let mut f = F::new();
     assert_eq!(
         hook(&mut f, None, &submitted("scheduled without meta or origin")),
@@ -6603,15 +6677,10 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
         })]),
     );
     let _ = hook(&mut f, None, &stopped("sess-1"));
-    assert_eq!(f.request("rq3")["status"], "superseded");
-    let verified = f
-        .requests()
-        .into_iter()
-        .find(|(_, o)| o["status"] == "current")
-        .unwrap();
-    assert_eq!(verified.1["words_verified"], true);
-    assert_eq!(verified.1["route"], "unrouted");
-    assert!(verified.1.get("route_reason").is_none());
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    assert!(f.request("rq3").get("route_reason").is_none());
 
     // 3. A request already routed by a Lead keeps its route even when a matching timer line exists.
     let mut f = F::new();
@@ -6638,4 +6707,378 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
     assert_eq!(f.request("rq3")["route"], "subject");
     assert_eq!(f.request("rq3")["subject"], oid("intent", "open"));
     assert!(f.request("rq3").get("route_reason").is_none());
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R28
+#[test]
+fn r7_words_need_a_line_of_human_origin() {
+    let enqueue = |t: &str, c: &str| json!({"type": "queue-operation", "timestamp": t, "operation": "enqueue", "content": c});
+    let attachment = |t: &str, kind: &str, prompt: &str| {
+        json!({"type": "attachment", "timestamp": t,
+            "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}})
+    };
+    let marker =
+        |t: &str, kind: &str, ep: &str| json!({"type": kind, "timestamp": t, "entrypoint": ep});
+    let assert_refused = |record: &[Value], at: &str, code: &str, detail: Value, label: &str| {
+        let mut f = F::new();
+        f.files.insert(PATH.into(), lines(record));
+        let e = refusal(&mut f, &from(at));
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.detail),
+            (code, "words_from", &detail),
+            "{label}"
+        );
+    };
+
+    // (i) A user line without `origin` or with null `origin` is refused.
+    let no_origin = without(typed(T, "headless prompt"), "origin");
+    let null_origin = with(typed(T, "headless prompt"), "origin", Value::Null);
+    assert_refused(
+        std::slice::from_ref(&no_origin),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(i) absent origin",
+    );
+    assert_refused(
+        &[null_origin],
+        AT,
+        "words_not_found",
+        json!(0),
+        "(i) null origin",
+    );
+
+    // (ii) A lone enqueue line is refused.
+    let lone = enqueue(T, "lone queued");
+    assert_refused(
+        std::slice::from_ref(&lone),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(ii) lone enqueue",
+    );
+
+    // (iii) An enqueue line between a `cli` line and an `sdk-cli` line is refused.
+    let between = [
+        marker("2026-11-16T04:59:59.000Z", "system", "cli"),
+        enqueue(T, "between entrypoints"),
+        marker("2026-11-16T05:00:01.000Z", "assistant", "sdk-cli"),
+    ];
+    assert_refused(
+        &between,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(iii) enqueue between cli and sdk-cli",
+    );
+
+    // (iv) An enqueue line whose words stand elsewhere only in an `isMeta` line or in an
+    // attachment of origin `task-notification` is refused.
+    let only_meta = [
+        enqueue(T, "only meta"),
+        with(
+            typed("2026-11-16T05:00:01.000Z", "only meta"),
+            "isMeta",
+            json!(true),
+        ),
+    ];
+    let only_task = [
+        enqueue(T, "only task"),
+        attachment("2026-11-16T05:00:01.000Z", "task-notification", "only task"),
+    ];
+    assert_refused(
+        &only_meta,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(iv) only isMeta",
+    );
+    assert_refused(
+        &only_task,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(iv) only task-notification",
+    );
+
+    // (v) An enqueue line with a later human attachment of the same words counts at the enqueue's second.
+    let with_attachment = [
+        enqueue(T, "queued with attachment"),
+        attachment(
+            "2026-11-16T05:00:01.000Z",
+            "human",
+            "queued with attachment",
+        ),
+    ];
+    assert_eq!(
+        from_record_words(&lines(&with_attachment), AT),
+        "queued with attachment"
+    );
+
+    // (vi) The same with a later human user line.
+    let with_user = [
+        enqueue(T, "queued with user"),
+        typed("2026-11-16T05:00:01.000Z", "queued with user"),
+    ];
+    assert_eq!(
+        from_record_words(&lines(&with_user), AT),
+        "queued with user"
+    );
+
+    // (vii) An enqueued `/plan do it` whose marked line stands at another second.
+    let with_marked = [
+        enqueue(T, "/plan do it"),
+        commanded("2026-11-16T05:00:01.000Z", "/plan", Some("do it")),
+    ];
+    assert_eq!(from_record_words(&lines(&with_marked), AT), "/plan do it");
+
+    // (viii) A typed line and a lone enqueue line of other words in one second stay `words_ambiguous`.
+    let ambiguous = [
+        typed(T, "hello"),
+        enqueue("2026-11-16T05:00:00.900Z", "other"),
+    ];
+    assert_refused(
+        &ambiguous,
+        AT,
+        "words_ambiguous",
+        json!(2),
+        "(viii) typed and lone enqueue",
+    );
+
+    // (ix) An earlier human line does not vouch for a later enqueue line; a later human line does.
+    let earlier_human = [
+        typed("2026-11-16T04:59:59.000Z", "approved"),
+        enqueue(T, "approved"),
+    ];
+    assert_refused(
+        &earlier_human,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(ix) earlier human typed line",
+    );
+    let earlier_and_later = [
+        typed("2026-11-16T04:59:59.000Z", "approved"),
+        enqueue(T, "approved"),
+        attachment("2026-11-16T05:00:01.000Z", "human", "approved"),
+    ];
+    assert_eq!(
+        from_record_words(&lines(&earlier_and_later), AT),
+        "approved"
+    );
+    let earlier_marked = [
+        commanded("2026-11-16T04:59:59.000Z", "/plan", Some("do it")),
+        enqueue(T, "/plan do it"),
+    ];
+    assert_refused(
+        &earlier_marked,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(ix) earlier marked command",
+    );
+
+    // (x) A caller of a headless run can forge `origin.kind` `human`; `entrypoint` starting with
+    // `sdk` or `promptSource` `sdk` is still refused, while `cli` and `typed` count.
+    let sdk_entrypoint = with(typed(T, "forged origin"), "entrypoint", json!("sdk-cli"));
+    let sdk_prompt_source = with(typed(T, "forged source"), "promptSource", json!("sdk"));
+    let real_human = with(
+        with(typed(T, "real cli prompt"), "entrypoint", json!("cli")),
+        "promptSource",
+        json!("typed"),
+    );
+    assert_refused(
+        std::slice::from_ref(&sdk_entrypoint),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(x) origin human with entrypoint sdk-cli",
+    );
+    assert_refused(
+        std::slice::from_ref(&sdk_prompt_source),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(x) origin human with promptSource sdk",
+    );
+    assert_eq!(
+        from_record_words(&lines(&[real_human]), AT),
+        "real cli prompt"
+    );
+
+    // (xi) A `queued_command` attachment carries no `promptSource`, so any `entrypoint` other than
+    // `cli` is refused and `cli` counts.
+    let queued_human = attachment(T, "human", "queued human");
+    let queued_other = with(queued_human.clone(), "entrypoint", json!("foo"));
+    let queued_cli = with(queued_human, "entrypoint", json!("cli"));
+    assert_refused(
+        std::slice::from_ref(&queued_other),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(xi) queued_command human with entrypoint foo",
+    );
+    assert_eq!(from_record_words(&lines(&[queued_cli]), AT), "queued human");
+
+    // R28 (`Stop`, `parsed_record_lines`): lone enqueue and absent origin stay current and
+    // unverified; with a human attachment of the same words it is superseded and verified.
+    for (label, prompt, record) in [
+        ("stop lone enqueue", "lone queued", vec![lone]),
+        ("stop absent origin", "headless prompt", vec![no_origin]),
+    ] {
+        let mut f = F::new();
+        assert_eq!(
+            hook(&mut f, None, &submitted(prompt)),
+            Some(unverified("rq3"))
+        );
+        let row = at_stop(&mut f, &record);
+        assert_eq!(stored(&row), whole(prompt, false), "{label}");
+        assert_eq!(row["status"], "current", "{label}");
+    }
+    // R27 (c) and R28: `UserPromptSubmit` with a forged headless line records unverified, and
+    // `Stop` leaves it current and unverified.
+    for (label, prompt, record) in [
+        (
+            "hook entrypoint sdk-cli",
+            "forged origin",
+            vec![sdk_entrypoint],
+        ),
+        (
+            "hook promptSource sdk",
+            "forged source",
+            vec![sdk_prompt_source],
+        ),
+    ] {
+        let mut f = holding(&record);
+        assert_eq!(
+            hook(&mut f, None, &submitted(prompt)),
+            Some(unverified("rq3")),
+            "{label}"
+        );
+        let row = at_stop(&mut f, &record);
+        assert_eq!(stored(&row), whole(prompt, false), "{label}");
+        assert_eq!(row["status"], "current", "{label}");
+    }
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("queued with attachment")),
+        Some(unverified("rq3"))
+    );
+    let row = at_stop(&mut f, &with_attachment);
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    assert_eq!(
+        stored(&row),
+        whole("queued with attachment", true),
+        "stop with human attachment"
+    );
+}
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_an_owner_line_answered_before_said_at_does_not_settle_a_later_request() {
+    // The test clock (`F::wall`) is `NOW` (`2026-11-17T12:00:00Z`), so each unverified request
+    // recorded below gets `said_at = 2026-11-17T12:00:00Z`.
+    let old_owner = typed("2026-11-17T11:59:50.000Z", "approved");
+    // Strictly before `said_at`: settles neither (a) nor the old owner line in (b).
+    let old_answer = answer("2026-11-17T11:59:55.000Z");
+    // At the same second as `said_at` (not strictly earlier) and strictly after `said_at`.
+    let same_second_answer = answer("2026-11-17T12:00:00.500Z");
+    let later_answer = answer("2026-11-17T12:00:01.000Z");
+
+    // (a) Owner line "approved", an earlier answer, then the prompt rerun (unverified at NOW)
+    // with a `user` line without `origin` for it: after Stop it stays current and unverified.
+    let rerun_no_origin = without(typed("2026-11-17T12:00:00.100Z", "approved"), "origin");
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("approved")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[old_owner.clone(), old_answer.clone(), rerun_no_origin],
+    );
+    assert_eq!(row["status"], "current", "(a) stays current");
+    assert_eq!(
+        stored(&row),
+        whole("approved", false),
+        "(a) stays unverified"
+    );
+
+    // (b) Same, but with a new line of human origin "approved" after the answer: superseded and verified.
+    let new_owner = typed("2026-11-17T12:00:00.100Z", "approved");
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("approved")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(&mut f, &[old_owner.clone(), old_answer.clone(), new_owner]);
+    assert_eq!(f.request("rq3")["status"], "superseded", "(b) superseded");
+    assert_eq!(stored(&row), whole("approved", true), "(b) verified");
+    assert_eq!(row["supersedes"]["native_key"], "rq3");
+
+    // (c) An owner line whose first answer is at or after `said_at` still settles it:
+    // ordinary first prompt answered at the same second and after, plus a mid-turn human
+    // `queued_command` attachment standing after an older answer.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same second prompt")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[
+            typed("2026-11-17T12:00:00.100Z", "same second prompt"),
+            same_second_answer,
+        ],
+    );
+    assert_eq!(f.request("rq3")["status"], "superseded", "(c) same second");
+    assert_eq!(
+        stored(&row),
+        whole("same second prompt", true),
+        "(c) same second verified"
+    );
+
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("later answer prompt")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[
+            typed("2026-11-17T12:00:00.100Z", "later answer prompt"),
+            later_answer.clone(),
+        ],
+    );
+    assert_eq!(f.request("rq3")["status"], "superseded", "(c) later answer");
+    assert_eq!(
+        stored(&row),
+        whole("later answer prompt", true),
+        "(c) later answer verified"
+    );
+
+    let queued_human = json!({"type": "attachment", "timestamp": "2026-11-17T12:00:00.100Z",
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+            "prompt": "mid-turn msg"}});
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("mid-turn msg")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(&mut f, &[old_owner, old_answer, queued_human, later_answer]);
+    assert_eq!(
+        f.request("rq3")["status"],
+        "superseded",
+        "(c) mid-turn queued"
+    );
+    assert_eq!(
+        stored(&row),
+        whole("mid-turn msg", true),
+        "(c) mid-turn queued verified"
+    );
 }

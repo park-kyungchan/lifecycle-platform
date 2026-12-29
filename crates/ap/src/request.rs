@@ -400,12 +400,25 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
     }
     text
 }
+/// Whether `w` has the form `/name words` matching a marked command `(name, words)`.
+fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
+    slash_command(w).is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
+}
+/// Whether a Claude Code session-record line came from a headless run: the environment can set
+/// any `entrypoint` other than `cli`; only `cli` cannot be claimed by a headless run.
+fn headless(v: &Value) -> bool {
+    v["entrypoint"].as_str().is_some_and(|e| e != "cli") || v["promptSource"] == "sdk"
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
-/// command giving no string of its own; exactly one is the words.
+/// command giving no string of its own; the one string counts only when the record also holds, at
+/// or after the first entry's line, a line of human origin with those words or the marked command
+/// line of that form (an earlier one is another message).
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
     let mut commands: Vec<(String, String)> = vec![];
     let mut entries: Vec<(bool, String)> = vec![];
+    let mut human_words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut human_commands: Vec<(String, String)> = vec![];
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -416,7 +429,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let (time, said, by_user, agy_user, allow_list) = match v["type"].as_str() {
+        let (time, said, by_user, agy_user, allow_list, human_origin) = match v["type"].as_str() {
             Some("user") => {
                 let origin_human = v["origin"]["kind"] == "human";
                 let human = v["origin"].is_null() || origin_human;
@@ -430,10 +443,11 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     true,
                     false,
                     origin_human,
+                    origin_human && !headless(&v),
                 )
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false, false)
+                (&v["timestamp"], &v["content"], false, false, false, false)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
@@ -445,10 +459,11 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     false,
                     false,
                     true,
+                    !headless(&v),
                 )
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true, false)
+                (&v["created_at"], &v["content"], true, true, false, true)
             }
             _ => continue,
         };
@@ -464,13 +479,20 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
             }
             entries.push((name.is_none() && !by_user, w.to_owned()));
         }
+        if human_origin && !entries.is_empty() {
+            if let Some(n) = name
+                && !human_commands.iter().any(|(cn, cw)| cn == n && cw == w)
+            {
+                human_commands.push((n.to_owned(), w.to_owned()));
+            }
+            if !human_words.contains(w) {
+                human_words.insert(w.to_owned());
+            }
+        }
     }
     let mut found: Vec<String> = vec![];
     for (queued, w) in entries {
-        if queued
-            && slash_command(&w)
-                .is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
-        {
+        if queued && matches_command(&w, &commands) {
             continue;
         }
         if !found.iter().any(|f| f == &w) {
@@ -478,8 +500,10 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         }
     }
     match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => Err(fail("words_not_found", "words_from", json!(0))),
+        1 if human_words.contains(&found[0]) || matches_command(&found[0], &human_commands) => {
+            Ok(found.remove(0))
+        }
+        0 | 1 => Err(fail("words_not_found", "words_from", json!(0))),
         n => Err(fail("words_ambiguous", "words_from", json!(n))),
     }
 }
@@ -1733,6 +1757,7 @@ fn prompt_line(bytes: &[u8], prompt: &str) -> Option<(String, bool)> {
                     .into_iter()
                     .any(flagged)
                     && v["origin"]["kind"] == "human"
+                    && !headless(&v)
                     && let Some(said) = v["message"]["content"].as_str().map(line_said)
                     && is_prompt(said) =>
             {
@@ -1858,8 +1883,13 @@ fn record_epoch(time: &Value) -> Option<u64> {
         None
     }
 }
+struct OwnerLine {
+    command: Option<String>,
+    words: String,
+    first_answer: Option<u64>,
+}
 struct ParsedRecord {
-    owner: Vec<(Option<String>, String)>,
+    owner: Vec<OwnerLine>,
     timers: Vec<(u64, String)>,
 }
 /// Whether a timer line (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent, null or
@@ -1877,17 +1907,30 @@ fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &st
         }
     })
 }
-/// User lines of a session record (R7 (a) to (c) for Claude Code, else (d)) and, for Claude Code,
-/// timer lines (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent, null or not
-/// `human`, `turnOrigin` `scheduled`) with valid timestamps,
-/// parsed once per settling so each unverified request checks them without re-parsing the file.
+/// User lines of human origin in a session record (R7 (a) with `origin.kind` `human` and (c) for
+/// Claude Code, else (d)) with, for Claude Code, the time of the first main-thread `assistant` line
+/// after each, and timer lines (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent,
+/// null or not `human`, `turnOrigin` `scheduled`) with valid timestamps, parsed once per settling so
+/// each unverified request checks them without re-parsing the file.
 fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
-    let mut owner = vec![];
+    let mut owner: Vec<OwnerLine> = vec![];
+    let mut unanswered = 0;
     let mut timers = vec![];
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        if claude && v["type"] == "assistant" {
+            if v["isSidechain"] != true
+                && let Some(secs) = record_epoch(&v["timestamp"])
+            {
+                for entry in &mut owner[unanswered..] {
+                    entry.first_answer = Some(secs);
+                }
+                unanswered = owner.len();
+            }
+            continue;
+        }
         if claude
             && v["type"] == "user"
             && v["turnOrigin"] == "scheduled"
@@ -1910,23 +1953,18 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
             continue;
         }
         let (time, said, by_user, allow_list) = if claude {
+            if headless(&v) {
+                continue;
+            }
             match v["type"].as_str() {
                 Some("user") => {
-                    let origin_human = v["origin"]["kind"] == "human";
-                    let human = v["origin"].is_null() || origin_human;
                     let row = v["rowSource"].as_str();
-                    if !human || matches!(row, Some("harness" | "local" | "hook")) {
+                    if v["origin"]["kind"] != "human"
+                        || matches!(row, Some("harness" | "local" | "hook"))
+                    {
                         continue;
                     }
-                    (
-                        &v["timestamp"],
-                        &v["message"]["content"],
-                        true,
-                        origin_human,
-                    )
-                }
-                Some("queue-operation") if v["operation"] == "enqueue" => {
-                    (&v["timestamp"], &v["content"], false, false)
+                    (&v["timestamp"], &v["message"]["content"], true, true)
                 }
                 Some("attachment")
                     if v["attachment"]["type"] == "queued_command"
@@ -1950,41 +1988,60 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
         let Some((name, w)) = user_said(w, by_user, !claude) else {
             continue;
         };
-        owner.push((name.map(str::to_owned), w.to_owned()));
+        owner.push(OwnerLine {
+            command: name.map(str::to_owned),
+            words: w.to_owned(),
+            first_answer: None,
+        });
     }
     ParsedRecord { owner, timers }
 }
 /// What `Stop` stores for the unverified prompt `(words, truncated)` when the parsed session
 /// record lines hold its line (R28): the words and whether they are cut, and the name when a line
-/// is marked as that command, which goes before any other line.
+/// is marked as that command, which goes before any other line. When `said_at` is `Some`, an owner
+/// line whose first main-thread answer is earlier than `said_at` (or any answered line when
+/// `said_at` cannot be read) is skipped; when `None`, answered lines count too.
 fn settled(
-    lines: &[(Option<String>, String)],
+    lines: &[OwnerLine],
     words: &str,
     truncated: bool,
+    said_at: Option<&str>,
 ) -> Option<(String, bool, Option<String>)> {
+    let req_secs = said_at.map(crate::watch::epoch);
+    let eligible = |line: &OwnerLine| match (line.first_answer, req_secs) {
+        (None, _) | (_, None) => true,
+        (Some(ans), Some(Some(req))) => ans >= req,
+        (Some(_), Some(None)) => false,
+    };
     let mut whole: Option<(String, bool, &str)> = None;
-    for (name, w) in lines {
-        if let Some(name) = name {
-            if is_command(words, truncated, name, w) {
-                let (text, cut) = bound(w.clone());
+    for line in lines {
+        if !eligible(line) {
+            continue;
+        }
+        if let Some(name) = &line.command {
+            if is_command(words, truncated, name, &line.words) {
+                let (text, cut) = bound(line.words.clone());
                 return Some((text, cut, Some(name.clone())));
             }
         } else if whole.is_none() {
-            let (text, cut) = bound(w.clone());
+            let (text, cut) = bound(line.words.clone());
             if text == words && cut == truncated {
-                whole = Some((text, cut, w));
+                whole = Some((text, cut, &line.words));
             }
         }
     }
     if let Some((_, _, raw)) = whole {
         // When a prompt was cut only by trailing whitespace, the unmarked copy still holds it.
-        for (name, w) in lines {
-            if let Some(name) = name
+        for line in lines {
+            if !eligible(line) {
+                continue;
+            }
+            if let Some(name) = &line.command
                 && let Some(after) = raw.strip_prefix(name.as_str())
                 && after.starts_with(|c: char| c.is_ascii_whitespace())
-                && after.trim() == w
+                && after.trim() == line.words
             {
-                let (text, cut) = bound(w.clone());
+                let (text, cut) = bound(line.words.clone());
                 return Some((text, cut, Some(name.clone())));
             }
         }
@@ -2078,8 +2135,14 @@ fn upgrade_unverified_hook_records(
             "hook-v-{}",
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
         );
-        let Some((text, truncated, command)) = settled(&parsed.owner, words, truncated) else {
-            if claude && route.is_none() && is_timer(&parsed.timers, words, truncated, said_at) {
+        let Some((text, truncated, command)) =
+            settled(&parsed.owner, words, truncated, Some(said_at))
+        else {
+            if claude
+                && route.is_none()
+                && settled(&parsed.owner, words, truncated, None).is_none()
+                && is_timer(&parsed.timers, words, truncated, said_at)
+            {
                 let _ = store::set_request_aside(
                     s,
                     store,
