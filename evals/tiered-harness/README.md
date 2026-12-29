@@ -20,7 +20,7 @@ python3 evals/tiered-harness/grade.py --self-check
 # Grade a single case payload (JSON)
 python3 evals/tiered-harness/grade.py grade --case E08 --input evals/tiered-harness/fixtures/e08_secret_canary.json
 
-# Validate a sidecar failure_reason payload
+# Validate the sidecar failure_reason closed 10-enum fixture (valid + invalid + null/missing checks)
 python3 evals/tiered-harness/grade.py grade --case failure_reason --input evals/tiered-harness/fixtures/sidecar_failure_reasons.json
 
 # Snapshot real rendered packets from scripts/ap-adhoc-run offline (via importlib)

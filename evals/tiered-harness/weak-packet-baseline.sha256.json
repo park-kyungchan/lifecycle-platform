@@ -1,10 +1,10 @@
 {
-  "manifest_sha256": "8daebf8157ea4a68c66f565578ae3ebdf4f373699b6840bc44d550ce6144ab76",
+  "manifest_sha256": "18518388370b171eb21728cbeec249d77bfc2c516ac269f8a3fa9fc47d33bed4",
   "packet_sha256": {
-    "gemini-helium-high.extract": "2a7ec176d69fe2709fe00bdd511ffb699859ee146cff608f4ffae1f9f93ec1b5",
-    "gemini-helium-high.extract.with_read_dir": "c933451fc38d6260ce69f978bb28bd41dd11b87605a7106009681b91245c963e",
-    "sonnet.default.bounded": "90ece7337fbcc2f1a126f328b974dd7e158b41bfa561c5a31b43f908560587aa",
-    "sonnet.default.lookup": "885bd0271a08187dac8e3931ae49414e9beb60e5b4cadefc03561ce04e8944e9"
+    "gemini-helium-high.extract": "478f41ccacd7a2779852b8969dac19e34662f61f0a72646cd19cff4f5dd6123d",
+    "gemini-helium-high.extract.with_read_dir": "904f1194b7aac0e60bd27693635f93863e012b439d278d855ce451bb18de7633",
+    "sonnet.default.bounded": "cbc9236e57bf6a55ddf14b5c1cca518c59c973984f30df925f2e34c3631ae238",
+    "sonnet.default.lookup": "65445ea509b367635f9b7d91f3775a9a5c10657c6d2667a0572d55a6b9d63cf8"
   },
   "packets": {
     "gemini-helium-high.extract": {
@@ -49,6 +49,7 @@
         "max_series_runs": 20,
         "max_timeout_seconds": 5400
       },
+      "cwd": null,
       "effective_format": "stream-json",
       "effort": "high",
       "env_set": {
@@ -56,6 +57,7 @@
         "AP_ADHOC_ROLE": "extract",
         "AP_REQUEST_SKIP": "1",
         "FORCE_PROMPT_CACHING_5M": "1",
+        "HOME": "/tmp/synthetic-eval-agy-home",
         "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
       },
       "env_stripped": [
@@ -67,6 +69,7 @@
         "tracestate",
         "traceparent"
       ],
+      "fallback_stdin_is_devnull": true,
       "model": "gemini-helium-high",
       "output_format": "text",
       "read_dirs": [],
@@ -85,6 +88,9 @@
       "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.",
       "role": "adhoc_review",
       "runtime": "agy",
+      "stdin_is_devnull": true,
+      "stdin_prompt_bytes": null,
+      "stdin_prompt_sha256": null,
       "task": "extract"
     },
     "gemini-helium-high.extract.with_read_dir": {
@@ -133,6 +139,7 @@
         "max_series_runs": 20,
         "max_timeout_seconds": 5400
       },
+      "cwd": null,
       "effective_format": "stream-json",
       "effort": "high",
       "env_set": {
@@ -140,6 +147,7 @@
         "AP_ADHOC_ROLE": "extract",
         "AP_REQUEST_SKIP": "1",
         "FORCE_PROMPT_CACHING_5M": "1",
+        "HOME": "/tmp/synthetic-eval-agy-home",
         "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
       },
       "env_stripped": [
@@ -151,6 +159,7 @@
         "tracestate",
         "traceparent"
       ],
+      "fallback_stdin_is_devnull": true,
       "model": "gemini-helium-high",
       "output_format": "text",
       "read_dirs": [
@@ -171,6 +180,9 @@
       "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.\n\nYou can read only these directories:\n/tmp/synthetic-eval-read-dir\nReading any other path ends this run and loses the answer. If you would have needed another file, name it in your answer instead.\n",
       "role": "adhoc_review",
       "runtime": "agy",
+      "stdin_is_devnull": true,
+      "stdin_prompt_bytes": null,
+      "stdin_prompt_sha256": null,
       "task": "extract"
     },
     "sonnet.default.bounded": {
@@ -198,10 +210,12 @@
         "max_series_runs": 20,
         "max_timeout_seconds": 5400
       },
+      "cwd": null,
       "effort": "",
       "env_set": {
         "AP_ADHOC_ROLE": "bounded",
         "AP_REQUEST_SKIP": "1",
+        "CLAUDE_CONFIG_DIR": "/tmp/synthetic-eval-claude-home",
         "FORCE_PROMPT_CACHING_5M": "1",
         "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
       },
@@ -227,6 +241,9 @@
       "research_system_prompt": null,
       "role": "adhoc_review",
       "runtime": "claude",
+      "stdin_is_devnull": false,
+      "stdin_prompt_bytes": 112,
+      "stdin_prompt_sha256": "53eb8e39d10909b2eb430e1002b5ef6c3a6ba69eceea9da1b696f33b4ad2e660",
       "task": "bounded",
       "tools": "Read,Glob,Grep",
       "wants_research_prompt": false
@@ -260,10 +277,12 @@
         "max_series_runs": 20,
         "max_timeout_seconds": 5400
       },
+      "cwd": null,
       "effort": "",
       "env_set": {
         "AP_ADHOC_ROLE": "lookup",
         "AP_REQUEST_SKIP": "1",
+        "CLAUDE_CONFIG_DIR": "/tmp/synthetic-eval-claude-home",
         "FORCE_PROMPT_CACHING_5M": "1",
         "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
       },
@@ -291,6 +310,9 @@
       "research_system_prompt": "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. Widen only if the first look misses. The reader sees only your final answer, not your research, so anything you found and left out is lost to them.",
       "role": "counsel",
       "runtime": "claude",
+      "stdin_is_devnull": false,
+      "stdin_prompt_bytes": 112,
+      "stdin_prompt_sha256": "53eb8e39d10909b2eb430e1002b5ef6c3a6ba69eceea9da1b696f33b4ad2e660",
       "task": "lookup",
       "tools": "Read,Glob,Grep",
       "wants_research_prompt": true
