@@ -1678,6 +1678,101 @@ class BatteryGuardTests(unittest.TestCase):
             10.0 + self.mod.INCIDENT_COOLDOWN_SECONDS,
         )
 
+    def test_cancel_retries_when_read_battery_exhausts_initial_deadline(self):
+        low = (0, 9, 1, 10, 1)
+        mains = (1, 10, 1, 10, 0)
+
+        # (a) Resumed unknown shutdown: read_battery() hits resume_deadline before returning mains.
+        active_state = {
+            "request_id": "pc-battery-hold-late-resume",
+            "started_at": int(time.time()),
+            "limit": 10,
+            "capacity": 9,
+            "hold_done": True,
+            "hold_rc": 0,
+            "killed": True,
+            "notified": True,
+            "shutdown_asked": True,
+            "shutdown_rc": None,
+        }
+        self.mod.save_state(active_state)
+        now = [1000.0]
+        rb_step = [0]
+
+        def slow_resume_read():
+            rb_step[0] += 1
+            if rb_step[0] == 1:
+                now[0] = 1000.0 + self.mod.RESUME_SHUTDOWN_WAIT_SECONDS - 1
+                return None
+            if rb_step[0] == 2:
+                return mains
+            raise _ReturnedToMonitor()
+
+        win_calls = []
+        win_rcs = iter([255, 0])
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery", side_effect=slow_resume_read), \
+                mock.patch.object(self.mod, "windows", side_effect=lambda a: (win_calls.append(a) or next(win_rcs))), \
+                mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(self.mod.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                redirect_stdout(buf):
+            with self.assertRaises(_ReturnedToMonitor):
+                self.mod.main([])
+        self.assertEqual(win_calls, ["/a", "/a"])
+        self.assertIn("shutdown called off, rc=0", buf.getvalue())
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+        # (b) Cancel poll loop: slow reads pass cancel_deadline before mains is seen.
+        now[0] = 2000.0
+        rb_step[0] = 0
+
+        def slow_cancel_read():
+            rb_step[0] += 1
+            if rb_step[0] <= 3:
+                return low
+            if rb_step[0] == 4:
+                now[0] += self.mod.RESUME_SHUTDOWN_WAIT_SECONDS
+                return None
+            if rb_step[0] == 5:
+                return mains
+            raise _ReturnedToMonitor()
+
+        win_calls2 = []
+        win_rcs2 = iter([0, 255, 0])
+        buf2 = io.StringIO()
+        with mock.patch.object(self.mod, "read_battery", side_effect=slow_cancel_read), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")), \
+                mock.patch.object(self.mod, "discover_agy_panes", return_value=([], True)), \
+                mock.patch.object(self.mod, "windows", side_effect=lambda a: (win_calls2.append(a) or next(win_rcs2))), \
+                mock.patch.object(self.mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(self.mod.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                redirect_stdout(buf2):
+            with self.assertRaises(_ReturnedToMonitor):
+                self.mod.main([])
+        self.assertEqual(win_calls2[1:], ["/a", "/a"])
+        self.assertIn("shutdown called off, rc=0", buf2.getvalue())
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+    def test_load_state_rejects_damaged_incident_with_cooldown_until(self):
+        st_file = self.state_dir / "state.json"
+        self.mod.save_state({"cooldown_until": time.time() + 300, "shutdown_asked": True})
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError) as ctx:
+                self.mod.load_state()
+        self.assertEqual(str(ctx.exception), "state_missing_request_id")
+
+        with mock.patch.object(self.mod, "read_battery") as rb_mock, \
+                mock.patch.object(self.mod, "hold") as hold_mock, \
+                mock.patch.object(self.mod, "windows") as win_mock, \
+                redirect_stdout(io.StringIO()):
+            rc = self.mod.main([])
+        self.assertEqual(rc, 1)
+        rb_mock.assert_not_called()
+        hold_mock.assert_not_called()
+        win_mock.assert_not_called()
+        self.assertTrue(st_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

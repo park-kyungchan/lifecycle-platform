@@ -202,7 +202,7 @@ def load_state(path=None):
     if not isinstance(data, dict):
         say("state not object")
         raise ValueError("state_not_object")
-    if "request_id" not in data and "cooldown_until" in data:
+    if set(data.keys()) == {"cooldown_until"}:
         return data
     req_id = data.get("request_id")
     if not isinstance(req_id, str) or not req_id.strip():
@@ -876,7 +876,11 @@ def main(argv=None):
                         else ("resumed incident battery %d %% is above limit %d %%" % (reading[1], limit))
                     )
                     if state.get("shutdown_asked"):
-                        cancel_with_retries(label, max_polls=RESUME_CANCEL_POLLS, deadline=resume_deadline)
+                        reserve_deadline = time.monotonic() + RESUME_CANCEL_RESERVE_SECONDS
+                        cancel_deadline_arg = (
+                            reserve_deadline if resume_deadline is None else max(resume_deadline, reserve_deadline)
+                        )
+                        cancel_with_retries(label, max_polls=RESUME_CANCEL_POLLS, deadline=cancel_deadline_arg)
                     elif reading[0] == 1:
                         say("mains is back: power stays on; returning to normal monitoring")
                     else:
@@ -932,7 +936,11 @@ def main(argv=None):
                         else ("resumed incident battery %d %% is above limit %d %%" % (reading[1], limit))
                     )
                     max_polls = 1 + max(CANCEL_POLLS - poll, RESUME_CANCEL_RESERVE_SECONDS // CANCEL_SLEEP_SECONDS)
-                    cancel_with_retries(label, max_polls=max_polls, deadline=cancel_deadline)
+                    cancel_with_retries(
+                        label,
+                        max_polls=max_polls,
+                        deadline=max(cancel_deadline, time.monotonic() + RESUME_CANCEL_RESERVE_SECONDS),
+                    )
                     clear_state()
                     cooldown_until = None
                     state = None
