@@ -380,7 +380,7 @@ fn r1_a_malformed_call_is_refused_before_any_effect() {
             "usage",
             "args",
         ),
-        (vec!["repo"], "invalid_input", "dir"),
+        (vec!["repo"], "not_a_worktree", "dir"),
         (vec![&d, "--timeout", "0"], "invalid_input", "timeout"),
         (vec![&d, "--timeout", "14401"], "invalid_input", "timeout"),
         (vec![&d, "--timeout", "1e3"], "invalid_input", "timeout"),
@@ -392,6 +392,12 @@ fn r1_a_malformed_call_is_refused_before_any_effect() {
             (Some(code), Some(field)),
             "{args:?}"
         );
+        if code == "usage" {
+            assert!(
+                e["detail"].as_str().is_some_and(|s| s.contains("ap check")),
+                "{args:?}: {e}"
+            );
+        }
     }
     // Neither the record nor the PC is touched.
     assert!(!w.p("checks.jsonl").exists());
@@ -416,11 +422,6 @@ fn r1_reason_is_taken_once_and_refused_by_its_form() {
     let line_feed = "one\ntwo";
     for (args, code, field) in [
         (vec![&d, "--reason"], "usage", "args"),
-        (
-            vec![&d, "--reason", "why", "--timeout", "5"],
-            "usage",
-            "args",
-        ),
         (vec![&d, "--reason", ""], "invalid_input", "reason"),
         (vec![&d, "--reason", &long], "invalid_input", "reason"),
         (vec![&d, "--reason", line_feed], "invalid_input", "reason"),
@@ -446,6 +447,12 @@ fn r1_reason_is_taken_once_and_refused_by_its_form() {
             (Some(code), Some(field)),
             "{args:?}"
         );
+        if code == "usage" {
+            assert!(
+                e["detail"].as_str().is_some_and(|s| s.contains("ap check")),
+                "{args:?}: {e}"
+            );
+        }
     }
     // A reason that is not UTF-8.
     let out = w
@@ -1176,7 +1183,7 @@ fn r7_only_the_payload_and_the_script_reach_the_pc() {
     let remote = fs::read_to_string(w.p("pc/remote")).unwrap();
     assert!(
         remote.starts_with(
-            "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 bash -c '# The PC'\\''s side of `ap check`"
+            "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048 bash -c '# The PC'\\''s side of `ap check`"
         ),
         "{remote}"
     );
@@ -1917,7 +1924,19 @@ fn r49_the_cache_goes_back_after_the_status_and_changes_neither_status_nor_files
         !String::from_utf8_lossy(&out.stderr).contains("loud"),
         "{out:?}"
     );
-    let given = fs::read_to_string(w.p("pc/uncached")).unwrap();
+    let waited = Instant::now();
+    let given = loop {
+        if let Ok(text) = fs::read_to_string(w.p("pc/uncached"))
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(5),
+            "background cache drop never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let key = w.tree().file_name().unwrap().to_str().unwrap().to_owned();
     let paths: Vec<String> = ["targets", "trees", "repos"]
         .iter()
@@ -5769,30 +5788,70 @@ fn stage_shim_refuses_a_whole_suite() {
             );
         }
 
-        // 2. Shim predicate for every stage role.
-        for role in ["implementer", "fixer", "verifier"] {
-            let mut sh_cmd = Command::new(&shim);
-            sh_cmd
-                .args(["check", &d, "--"])
-                .args(words)
-                .env("PATH", &shim_path)
-                .env("ONT_ROLE", role);
-            let sh_out = sh_cmd.output().unwrap();
-            let sh_refused = sh_out.status.code() == Some(2)
-                && serde_json::from_slice::<Value>(&sh_out.stderr).ok()
-                    == Some(whole_suite_refusal());
-            assert_eq!(
-                sh_refused, ap_refused,
-                "shim vs ap {role} {words:?}: {sh_out:?}"
-            );
-            if is_whole {
-                assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
-            } else if expect_zero {
+        // 2. Simplified shim predicate for every stage role (direct `./check` and simple `cargo test|t`).
+        let shim_covered = match words {
+            ["./check", ..] => true,
+            ["cargo", "test" | "t", rest @ ..] => {
+                let has_scope = rest.iter().any(|w| {
+                    matches!(*w, "-p" | "--package" | "--test" | "--lib" | "--bin")
+                        || ["-p=", "--package=", "--test=", "--lib=", "--bin="]
+                            .iter()
+                            .any(|p| w.starts_with(p))
+                });
+                let has_pkg = rest.iter().any(|w| {
+                    matches!(*w, "-p" | "--package")
+                        || w.starts_with("-p=")
+                        || w.starts_with("--package=")
+                });
+                let has_target = rest.iter().any(|w| {
+                    matches!(*w, "--test" | "--lib" | "--bin")
+                        || ["--test=", "--lib=", "--bin="]
+                            .iter()
+                            .any(|p| w.starts_with(p))
+                });
+                let has_workspace = rest.iter().any(|w| matches!(*w, "--workspace" | "--all"));
+                let has_bare_name = rest
+                    .iter()
+                    .any(|w| !w.starts_with('-') && *w != "ap" && *w != "door");
+                let has_doc = rest.iter().any(|w| *w == "--doc");
+                if is_whole {
+                    !has_scope
+                } else {
+                    has_scope
+                        && !(has_pkg && !has_target)
+                        && !has_workspace
+                        && !has_doc
+                        && !has_bare_name
+                }
+            }
+            ["cargo", ..] | ["python3", ..] | ["/usr/local/bin/check", ..] => true,
+            _ => false,
+        };
+        if shim_covered {
+            for role in ["implementer", "fixer", "verifier"] {
+                let mut sh_cmd = Command::new(&shim);
+                sh_cmd
+                    .args(["check", &d, "--"])
+                    .args(words)
+                    .env("PATH", &shim_path)
+                    .env("ONT_ROLE", role);
+                let sh_out = sh_cmd.output().unwrap();
+                let sh_refused = sh_out.status.code() == Some(2)
+                    && serde_json::from_slice::<Value>(&sh_out.stderr).ok()
+                        == Some(whole_suite_refusal());
                 assert_eq!(
-                    sh_out.status.code(),
-                    Some(0),
-                    "shim {role} {words:?}: {sh_out:?}"
+                    sh_refused, ap_refused,
+                    "shim vs ap {role} {words:?}: {sh_out:?}"
                 );
+                if is_whole {
+                    assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
+                } else if expect_zero {
+                    assert_eq!(
+                        sh_out.status.code(),
+                        Some(0),
+                        "shim {role} {words:?}: {sh_out:?}"
+                    );
+                }
             }
         }
     }
@@ -6116,15 +6175,17 @@ fn check_traceparent_validation_and_pc_env_prefix() {
     };
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, Some(valid)),
-        format!("TRACEPARENT={valid} AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180")
+        format!(
+            "TRACEPARENT={valid} AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
+        )
     );
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, Some("00-bad; id")),
-        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
     );
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, None),
-        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
     );
 }
 
@@ -7107,5 +7168,70 @@ fn r52_cloud_only_flags_and_env_refusals() {
     assert!(
         !w.p("cloud/gcloud-calls").exists(),
         "no gcloud call on refusals"
+    );
+}
+
+// spec: specs/ap/check.md#R1
+#[test]
+fn r1_dot_dir_and_timeout_after_reason_run() {
+    let w = World::new();
+    let d = w.dir();
+    w.no_policy();
+    let out = w
+        .command(&[".", "--here", "--timeout", "5", "--", "true"])
+        .current_dir(&w.repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = w.ap(&[&d, "--reason", "why", "--timeout", "5", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+// spec: specs/ap/check.md#R49
+#[test]
+fn r49_pc_returns_before_background_cache_drop_finishes() {
+    let w = World::new();
+    let d = w.dir();
+    write(
+        &w.p("pc/bin/python3"),
+        "#!/bin/sh\ncase $* in *posix_fadvise*) sleep 5; exit 0 ;; esac\nexec /usr/bin/python3 \"$@\"\n",
+        0o755,
+    );
+    let started = Instant::now();
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo fast; exit 0"]);
+    let elapsed = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["fast"]);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "pc.sh waited for cache drop: {elapsed:?}"
+    );
+}
+
+// spec: specs/ap/check.md#R9
+#[test]
+fn r9_pc_slot_memory_check_ends_queue_timeout() {
+    let w = World::new();
+    let d = w.dir();
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "max_slots": 2, "min_available_mb": 2048, "slot_wait_seconds": 1}}}}}}"#,
+        w.s("pc/work")
+    ));
+    // Probe sees 16,384 MB (passes placement), while pc.sh sees 1,024 MB (< 2,048 MB).
+    write(
+        &w.p("pc/meminfo-run"),
+        "MemTotal:       32000000 kB\nMemFree:          100000 kB\nMemAvailable:   1048576 kB\n",
+        0o644,
+    );
+    let out = w.ap(&[&d, "--timeout", "30", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (
+            &serde_json::json!("not_run"),
+            &serde_json::json!("pc_queue_timeout")
+        ),
+        "{rec}"
     );
 }

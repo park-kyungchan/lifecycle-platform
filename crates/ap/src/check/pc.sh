@@ -10,6 +10,7 @@ shift 4
 max_slots=${AP_MAX_SLOTS:-3}
 cargo_jobs=${AP_CARGO_JOBS:-6}
 slot_wait_seconds=${AP_SLOT_WAIT_SECONDS:-180}
+min_available_mb=${AP_MIN_AVAILABLE_MB:-0}
 # Every time of the call's bound is read in whole seconds since the boot (/proc/uptime, now() below):
 # a clock no step of the wall clock moves (the PC's WSL clock steps, back and forth).
 start=
@@ -39,9 +40,11 @@ case $limit in '' | *[!0-9]*) say "bad limit"; exit 3 ;; esac
 case $max_slots in '' | *[!0-9]* | 0) say "bad max_slots"; exit 3 ;; esac
 case $cargo_jobs in '' | *[!0-9]* | 0) say "bad cargo_jobs"; exit 3 ;; esac
 case $slot_wait_seconds in '' | *[!0-9]*) say "bad slot_wait_seconds"; exit 3 ;; esac
+case $min_available_mb in '' | *[!0-9]*) say "bad min_available_mb"; exit 3 ;; esac
 max_slots=$((10#$max_slots))
 cargo_jobs=$((10#$cargo_jobs))
 slot_wait_seconds=$((10#$slot_wait_seconds))
+min_available_mb=$((10#$min_available_mb))
 [ "$max_slots" -ge 1 ] || { say "bad max_slots"; exit 3; }
 [ "$cargo_jobs" -ge 1 ] || { say "bad cargo_jobs"; exit 3; }
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
@@ -122,9 +125,12 @@ cat >/dev/null
 exec 9>"$work/locks/$key" || { say "lock"; exit 3; }
 wait=$((start + limit - $(now)))
 [ "$wait" -ge 0 ] || wait=0
-if ! flock -w "$wait" 9; then
-  [ $(($(now) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
-  out_of_time
+if ! flock -n 9; then
+  say "waiting for an earlier check of this worktree"
+  if ! flock -w "$wait" 9; then
+    [ $(($(now) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
+    out_of_time
+  fi
 fi
 touch -- "$work/used/$key"
 
@@ -162,12 +168,21 @@ else
     say "queue lock"; exit 3
   fi
 fi
+mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 slot_acquired=0
 while [ "$slot_acquired" -eq 0 ]; do
   i=0
   while [ "$i" -lt "$max_slots" ]; do
     exec 11>"$work/locks/slot.$i" || { exec 10>&-; say "slot lock"; exit 3; }
     if flock -n 11; then
+      if [ "$min_available_mb" -gt 0 ]; then
+        avail=$(mem)
+        case $avail in '' | *[!0-9]*) avail_mb=0 ;; *) avail_mb=$((avail / 1024)) ;; esac
+        if [ "$avail_mb" -lt "$(( (i + 1) * min_available_mb ))" ]; then
+          exec 11>&-
+          break
+        fi
+      fi
       slot_acquired=1
       break
     fi
@@ -440,7 +455,6 @@ fi
 # which the command cannot write (never under $tmp, its /tmp). No Windows process runs meanwhile.
 # The sampler writes nothing to the session's streams; it is killed before the status line and at
 # this script's exit, and ends by itself at the call's deadline or once this script is gone (R10).
-mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 left=$((start + limit - $(now)))
 if [ "$left" -lt 1 ]; then
   rc=124
@@ -504,5 +518,5 @@ for top in sys.argv[1:]:
             except OSError: pass
             finally: os.close(fd)
 '
-timeout -k 2 10 nice -n 19 python3 -I -c "$uncache" "$target" "$tree" "$repo" </dev/null >/dev/null 2>&1 9>&- 11>&-
+setsid timeout -k 2 10 nice -n 19 python3 -I -c "$uncache" "$target" "$tree" "$repo" </dev/null >/dev/null 2>&1 9>&- 11>&- &
 exit 0
