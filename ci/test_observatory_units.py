@@ -38,7 +38,6 @@ def _lines(path: Path) -> list[str]:
 
 class ObservatoryUnitsTest(unittest.TestCase):
     # spec: specs/ap/observatory.md#R22
-    # spec: specs/ap/observatory.md#R29
     def test_service_unit_matches_contract_and_pc_memory_confinement(self) -> None:
         svc = _lines(DEPLOY / "ap-observatory-record.service")
         pc_svc = _lines(DEPLOY / "ap-pc-memory.service")

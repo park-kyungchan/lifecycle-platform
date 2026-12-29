@@ -61,7 +61,20 @@ TEMPLATE = "BASE={{base}}\nHEAD={{head}}\nGOAL:\n{{goal}}\nEND\n"
 
 def _git(repo, *args):
     return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            *args,
+        ],
         check=True,
         capture_output=True,
         text=True,
