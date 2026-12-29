@@ -2118,9 +2118,33 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                         picker.parse_args(argv)
                     except SystemExit as exc:
                         self.fail(f"agy-pick parse_args rejected {argv!r} (exit={exc.code})")
-        with self.assertRaises(SystemExit) as exc:
-            picker.parse_args(["--task", "extract", "--family", "neon"])
-        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(
+            picker.parse_args(["--task", "extract", "--family", "neon"]),
+            ("gemini-4-neon-low", "extract", "neon", "low", None, None, None),
+        )
+
+    def test_adhoc_run_accepts_family_neon(self) -> None:
+        picker_path = ROOT / "content" / "skills" / "agy-print" / "scripts" / "agy-pick"
+        loader = importlib.machinery.SourceFileLoader("real_agy_pick", str(picker_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        picker = importlib.util.module_from_spec(spec)
+        loader.exec_module(picker)
+        for task, model, effort in (
+            ("extract", "gemini-4-neon-low", "low"),
+            ("bounded", "gemini-4-neon-medium", "medium"),
+            ("debug", "gemini-4-neon-high", "high"),
+        ):
+            with self.subTest(task=task):
+                self.assertEqual(
+                    picker.parse_args(["--task", task, "--family", "neon"]),
+                    (model, task, "neon", effort, None, None, None),
+                )
+        for blocked_task in ("review", "design"):
+            with self.subTest(blocked_task=blocked_task):
+                with self.assertRaises(SystemExit) as exc:
+                    picker.parse_args(["--task", blocked_task, "--family", "neon"])
+                self.assertEqual(exc.exception.code, 2)
 
     def test_failed_agy_and_claude_runs_leave_out_untouched_and_log_raw_stream(self) -> None:
         agy_spy = self.t / "spy-agy-fail-out"
