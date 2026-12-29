@@ -5,8 +5,8 @@
 //!   2. `banned_model_run <run>`: any `run` object started in the last 24 hours (and at or after
 //!      the configured cutoff, default `2026-12-19T07:00:00Z`, overridable via
 //!      `AP_COMPLIANCE_RUN_CUTOFF`, reusing `runs_cache` from `host`/`accounts` when already read)
-//!      whose `model` matches the policy's `models.never` glob patterns (default
-//!      `["*-contributor", "*-xhigh"]`).
+//!      whose `model` (or composite `<model>-<effort>`) matches the policy's `models.never` glob
+//!      patterns (default `["*-contributor", "*-xhigh", "*-max"]`).
 use super::accounts::RunsCache;
 use super::{Read, Reading, Severity, Signal, epoch, utc};
 use crate::host::System;
@@ -22,7 +22,7 @@ pub const DEFAULT_RUN_CUTOFF: &str = "2026-12-19T07:00:00Z";
 /// Environment override for the `banned_model_run` compliance cutoff (UTC `YYYY-MM-DDTHH:MM:SSZ`).
 pub const RUN_CUTOFF_ENV: &str = "AP_COMPLIANCE_RUN_CUTOFF";
 /// Fallback banned-model globs when policy is absent or has no `models.never`.
-pub const DEFAULT_BANNED_PATTERNS: [&str; 2] = ["*-contributor", "*-xhigh"];
+pub const DEFAULT_BANNED_PATTERNS: [&str; 3] = ["*-contributor", "*-xhigh", "*-max"];
 /// Family prefixes of the detector's signals.
 pub const FAMILIES: [&str; 2] = ["review_unit_missing", "banned_model_run"];
 /// Lookback window in seconds (24 hours): older offences close so one old row does not stick open.
@@ -56,6 +56,21 @@ pub fn matches_pattern(pattern: &str, value: &str) -> bool {
         pi += 1;
     }
     pi == pb.len()
+}
+
+/// Returns the banned label when `model` or composite `<model>-<effort>` matches any `never` glob.
+pub fn banned_label(patterns: &[String], model: &str, effort: Option<&str>) -> Option<String> {
+    let effort = effort.map(str::trim).filter(|e| !e.is_empty());
+    if patterns.iter().any(|pat| matches_pattern(pat, model)) {
+        return Some(model.to_owned());
+    }
+    if let Some(e) = effort {
+        let composite = format!("{model}-{e}");
+        if patterns.iter().any(|pat| matches_pattern(pat, &composite)) {
+            return Some(composite);
+        }
+    }
+    None
 }
 
 fn banned_patterns(policy: &Result<Option<Value>, String>) -> Vec<String> {
@@ -183,13 +198,14 @@ pub(crate) fn detect(
                 else {
                     continue;
                 };
-                if patterns.iter().any(|pat| matches_pattern(pat, model)) {
+                let effort = fields.get("effort").and_then(Value::as_str);
+                if let Some(label) = banned_label(&patterns, model, effort) {
                     let started_at = fields
                         .get("started_at")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    offenders.push((key.clone(), model.to_owned(), started_at));
+                    offenders.push((key.clone(), label, started_at));
                 }
             }
             offenders.sort();
