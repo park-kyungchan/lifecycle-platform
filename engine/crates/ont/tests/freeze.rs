@@ -348,6 +348,81 @@ fn freeze_allows_validate_and_fn_without_mutating_sqlite_or_busy_jsonl() {
 }
 
 #[test]
+fn freeze_set_while_log_fn_calls_waits_commits_no_row() {
+    use ont_sql::rusqlite::{Connection, OpenFlags};
+
+    let t = TempStore::new();
+    let mut schema: Value = serde_json::from_slice(FIXTURE).unwrap();
+    schema["functions"] = json!({
+        "probe_count": {
+            "kind": "sql",
+            "parameters": {},
+            "returns": "integer",
+            "sql": "SELECT count(*) FROM object_probe",
+            "answer_bytes": 64
+        }
+    });
+    schema["grants"][0]["functions"] = json!(["probe_count"]);
+    let schema_path = t.root.join("work-fn-v1.json");
+    std::fs::write(&schema_path, serde_json::to_vec_pretty(&schema).unwrap()).unwrap();
+    assert_eq!(
+        t.run(
+            &["schema", "install", &schema_path.display().to_string()],
+            &json!({}),
+        )
+        .code,
+        0
+    );
+    assert_eq!(t.probe_apply("req-before-race").code, 0);
+
+    let dir = t.dir();
+    let holder =
+        Connection::open_with_flags(dir.join("work.sqlite"), OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_dir = dir.clone();
+    let handle = std::thread::spawn(move || {
+        let args = vec![
+            "--sql-store".to_string(),
+            worker_dir.display().to_string(),
+            "--now".to_string(),
+            NOW.to_string(),
+            "read".to_string(),
+        ];
+        let body = json!({
+            "domain": "work",
+            "reads": [{"op": "fn", "name": "probe_count", "request": {}}]
+        })
+        .to_string();
+        ont::__with_read_hook(
+            move |_| {
+                let _ = tx.send(());
+            },
+            || ont::run(&args, body.as_bytes(), 0, 0),
+        )
+    });
+
+    rx.recv().unwrap();
+    // Wait until log_fn_calls has passed the pre-lock check_freeze and blocks on BEGIN IMMEDIATE.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::fs::write(dir.join("freeze.json"), b"{\"reason\":\"cutover\"}").unwrap();
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    let out = handle.join().unwrap();
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    assert_eq!(json_out(&out)["answers"][0]["answer"]["answer"], 1);
+    let logged: i64 = holder
+        .query_row("SELECT count(*) FROM fn_calls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        logged, 0,
+        "fn_calls row committed after freeze.json appeared"
+    );
+}
+
+#[test]
 fn symlink_and_corrupt_freeze_flags_fail_closed() {
     let t = TempStore::new();
     t.install_work_v1();

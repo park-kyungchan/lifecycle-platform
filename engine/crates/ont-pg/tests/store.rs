@@ -509,6 +509,13 @@ fn serves_corpus_only_and_snapshots_its_pin() {
             "unknown_domain"
         );
         assert_eq!(
+            store
+                .log_fn_calls(domain, &[], false, || Ok(()))
+                .unwrap_err()
+                .code,
+            "unknown_domain"
+        );
+        assert_eq!(
             store.trial(domain, |_| Ok(())).unwrap_err().code,
             "unknown_domain"
         );
@@ -876,7 +883,7 @@ fn writes_appends_and_logs_in_one_transaction() {
         [
             "BEGIN ISOLATION LEVEL READ COMMITTED",
             "SET LOCAL lock_timeout = 10000",
-            "LOCK TABLE \"corpus\".schema_installs IN EXCLUSIVE MODE",
+            "LOCK TABLE \"corpus\".schema_installs IN SHARE ROW EXCLUSIVE MODE",
             "SELECT version, sha256, NULL FROM \"corpus\".schema_installs ORDER BY version DESC LIMIT 1",
         ]
     );
@@ -1888,7 +1895,7 @@ fn second_domain_writes_and_reads() {
         [
             "BEGIN ISOLATION LEVEL READ COMMITTED",
             "SET LOCAL lock_timeout = 10000",
-            "LOCK TABLE \"work\".schema_installs IN EXCLUSIVE MODE",
+            "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE",
             "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1",
         ]
     );
@@ -1914,11 +1921,49 @@ fn second_domain_writes_and_reads() {
     // trial and write_domain take work too; corpus still answers as before.
     mock.clear();
     assert_eq!(store.trial("work", |w| w.append(&host())).unwrap(), 7);
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    mock.clear();
     store.write_domain("work", |w| w.append(&host())).unwrap();
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 250"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    mock.clear();
     store
         .write(DOMAIN, |w| w.append(&publication(Change::Initial)))
         .unwrap();
-    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
     assert!(mock.sqls().iter().any(|s| s.contains("\"corpus\".history")));
 
     // A snapshot of work reads work's tables and decodes work's scopes.
@@ -3075,4 +3120,86 @@ fn action_log_and_refused_queries_push_action_type_outcome_and_param_intent_key(
     assert_eq!(seen_ref.params[0].as_deref(), Some("add_criterion"));
     assert_eq!(seen_ref.params[1].as_deref(), Some("int-3"));
     assert_eq!(seen_ref.params[2].as_deref(), Some("25"));
+}
+
+// spec: specs/ont/store-pg.md#R23
+// spec: specs/ont/store-pg.md#R27
+#[test]
+fn log_fn_calls_takes_row_share_and_checks_before_insert() {
+    let mock = write_mock();
+    let store = PgStore::open(mock.config()).unwrap();
+    let call = FnCall {
+        function: "served_releases".into(),
+        kind: "sql".into(),
+        text_sha256: "1".repeat(64),
+        actor: json!({"principal": "agent"}),
+        called_at: 2,
+        parameters_sha256: "2".repeat(64),
+        answer: Ok(json!(1)),
+        elapsed_ms: 1,
+        action_seq: None,
+    };
+
+    mock.clear();
+    store.log_fn_calls(DOMAIN, &[], false, || Ok(())).unwrap();
+    assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
+
+    mock.clear();
+    store
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || Ok(()))
+        .unwrap();
+    let sqls = mock.sqls();
+    assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
+    assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
+    assert_eq!(
+        sqls[2],
+        "LOCK TABLE \"corpus\".schema_installs IN ROW SHARE MODE"
+    );
+    assert_eq!(
+        sqls.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
+        "{sqls:?}"
+    );
+    assert!(
+        sqls.iter()
+            .any(|s| s.contains("INSERT INTO \"corpus\".fn_calls"))
+    );
+    assert_eq!(sqls.last().unwrap(), "COMMIT");
+
+    mock.clear();
+    let err = store
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || {
+            Err(ont_sql::Refusal {
+                code: "store_frozen",
+                violations: Vec::new(),
+            })
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "store_frozen");
+    let refused = mock.sqls();
+    assert!(
+        refused.iter().all(|s| !s.contains("INSERT INTO")),
+        "{refused:?}"
+    );
+    assert_eq!(refused.last().unwrap(), "ROLLBACK");
+
+    mock.clear();
+    store
+        .log_fn_calls(DOMAIN, &[call.clone(), call], true, || Ok(()))
+        .unwrap();
+    let batched = mock.sqls();
+    assert_eq!(
+        batched.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
+        "{batched:?}"
+    );
+    assert_eq!(
+        batched
+            .iter()
+            .filter(|s| s.as_str() == "SAVEPOINT ont_step")
+            .count(),
+        2,
+        "{batched:?}"
+    );
+    assert_eq!(batched.last().unwrap(), "COMMIT");
 }
