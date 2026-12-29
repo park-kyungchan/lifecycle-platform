@@ -44,7 +44,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 ## The user's standing limits
 
 - Public repositories and outputs: never print or write credentials, and never commit PII, student text or private data. Reading files of the local workspace follows the user's authorization.
-- Models: only those that `/etc/agent-platform/policy.json` admits. The reviewer is always Opus 5.6, in a fresh run that did not write the change, and a guarded change written by Opus also needs the owner's word for that pull request; no Fable. Backend work outside the front end goes to Neon or Helium (never review, counsel, or front end). What a person sees or handles is designed, built, repaired and judged by Opus 5.6 alone (skill `front-end`); no other model takes any part, above all no Gemini.
+- Models: only those that `/etc/agent-platform/policy.json` admits. The reviewer is always Opus 5.6, in a fresh run that did not write the change, and a guarded change written by Opus also needs the owner's word for that pull request; no Fable. Work whose spec is finished goes to Antigravity, Neon planning and Helium carrying out; neither reviews or gives counsel. What a person sees or handles is designed, built, repaired and judged by Opus 5.6 alone (skill `front-end`); no other model takes any part, above all no Gemini.
 - Languages (`p04-03`): Rust, TypeScript and Python are all first-class. Migrate to Rust only on measured gain.
 - Long-term memory is off until the user deploys it anew: call no memory tool, and keep a fact that has a key or a state in the store.
 

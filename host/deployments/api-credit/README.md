@@ -18,22 +18,7 @@ Amounts are whole USD, as JSON integers.
 | `stops_usd.standard` | 210 | The month's stop for the standard queue (within the plan's $213.02/mo non-rollover API credit; `credit_grants.claude-max-api-monthly.amount` is kept at 210; approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
 | `stops_usd.soak` | 210 | The month's stop during the last 6 UTC days of the month; safely below the $213.02 monthly credit (approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
 | `day_cap_usd` | 60 | The most a day may spend, all jobs together (approved request `act-rq-b353d2f808bda70e484f709256a37d50`) |
-| `jobs.drift.cap_usd` | 30 | The month's spend of job `drift` |
-| `jobs.drift.models` | See `api.jobs.drift.models` in `host/etc/agent-platform/policy.json` | The Claude API models the job may use |
-| `jobs.drift.max_tokens` | 8000 | The output cap of one request |
-| `jobs.drift.max_requests` | 200 | The most requests of one batch |
-| `jobs.merge-review.cap_usd` | 60 | The month's spend of job `merge-review` (bounded together with the other jobs by the month's stop of 210; raised from 20 under approved request `act-rq-ac0302c9221c44b27c20b261c6f6ec2c`) |
-| `jobs.merge-review.models` | See `api.jobs.merge-review.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
-| `jobs.merge-review.max_tokens` | 8000 | The output cap of one request |
-| `jobs.merge-review.max_requests` | 100 | The most requests of one batch |
-| `jobs.mining.cap_usd` | 120 | The month's spend of job `mining` (bounded together with the other jobs by the month's stop of 210) |
-| `jobs.mining.models` | See `api.jobs.mining.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
-| `jobs.mining.max_tokens` | 8000 | The output cap of one request |
-| `jobs.mining.max_requests` | 400 | The most requests of one batch |
-| `jobs.evals.cap_usd` | 120 | The month's spend of job `evals` (bounded together with the other jobs by the month's stop of 210) |
-| `jobs.evals.models` | See `api.jobs.evals.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
-| `jobs.evals.max_tokens` | 8000 | The output cap of one request |
-| `jobs.evals.max_requests` | 300 | The most requests of one batch |
+| `jobs.<job>` | See `api.jobs` in `host/etc/agent-platform/policy.json` | For `drift`, `merge-review`, `mining` and `evals`: `cap_usd` (the month's spend, bounded with the other jobs by the month's stop), `models`, `max_tokens` (the output cap of one request) and `max_requests` (of one batch) |
 
 What each job reads:
 
@@ -44,7 +29,7 @@ What each job reads:
 
 The models are Claude API identifiers, not the CLI's names: `fable`, `opus`, `sonnet` and `haiku` stay in `models.allowed` alone.
 
-Whether a pair can send a full batch. Batch rates in `scripts/ap-batch-claude` (`BATCH_RATES_USD_PER_M`) are half of the list rates in `evals/prices.tsv` (with `claude-haiku-5-5` at its `+long` row). For the current `max_requests`, `max_tokens`, and caps in `host/etc/agent-platform/policy.json`, output alone (`max_requests` × `max_tokens` × batch output rate) exceeds neither the job cap nor the day cap for any admitted job and model pair (recompute from `evals/prices.tsv` and the policy when either changes). Under these caps, no admitted pair is excluded by output alone, though a full batch can still be refused once input or cache-write worst-case spend, or earlier spend of the job, day or month, is added.
+Whether a pair can send a full batch. Batch rates in `scripts/ap-batch-claude` (`BATCH_RATES_USD_PER_M`) are half of the list rates in `evals/prices.tsv` (with `claude-haiku-5-5` at its `+long` row). The runner reserves the worst case of a batch (every request at its `max_tokens`, input and cache writes added) before it sends, and refuses what goes over the cap of the job, the day or the month: a batch with many requests at the full `max_tokens` is refused on Opus, so set `max_tokens` per request to what the answer needs.
 
 ## The hand steps
 

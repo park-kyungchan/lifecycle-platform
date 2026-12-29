@@ -51,6 +51,7 @@
     "scripts/test-install-ap.sh",
     "scripts/test-install-content.sh",
     "scripts/test-pc-pull.sh",
+    "specs/ap/adhoc-run.md",
     "specs/ap/check.md",
     "specs/ap/deliver.md",
     "specs/ap/door.md",

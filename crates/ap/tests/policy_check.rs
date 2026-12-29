@@ -3775,3 +3775,123 @@ fn host_policy_refuses_opus_max_and_xhigh() {
         assert!(detail.ends_with("matches models.never"), "{bad}: {detail}");
     }
 }
+
+// spec: specs/ap/adhoc-run.md#R4
+#[test]
+fn ap_run_and_compliance_block_claude_xhigh_and_fixture_max_via_policy() {
+    struct RunFake {
+        policy_path: String,
+        policy_bytes: Vec<u8>,
+    }
+    impl System for RunFake {
+        fn call(&mut self, program: &str, _: &[String], _: &Value, _: u64) -> Answer {
+            if program == "/usr/bin/bwrap" {
+                return Ok(ap::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: vec![],
+                    stdout: b"bubblewrap 0.9.0\n".to_vec(),
+                });
+            }
+            Err(Failure {
+                code: "unexpected_call",
+                field: program.to_owned(),
+                detail: Value::Null,
+            })
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == self.policy_path {
+                Ok(self.policy_bytes.clone())
+            } else {
+                Ok(b"prompt\n".to_vec())
+            }
+        }
+        fn directory(&self, path: &str) -> std::io::Result<PathBuf> {
+            Ok(PathBuf::from(path))
+        }
+        fn home(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/home/test-user"))
+        }
+        fn units(&self) -> bool {
+            true
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            Some(PathBuf::from(&self.policy_path))
+        }
+    }
+
+    let req = |effort: &str| {
+        json!({
+            "role": "reviewer",
+            "runtime": "claude",
+            "account": "/root/.claude",
+            "model": "opus",
+            "effort": effort,
+            "cwd": "/tmp/ap-pc-cwd",
+            "prompt": "/tmp/ap-pc-in/p.md",
+            "out": "/tmp/ap-pc-out/o.md",
+            "limits": {"scratch": format!("/tmp/ap-pc-scratch-{effort}")},
+        })
+    };
+
+    // 1) Live host/etc/agent-platform/policy.json refuses Claude opus + xhigh via composite models.never.
+    let live_bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/etc/agent-platform/policy.json"),
+    )
+    .expect("read host policy.json");
+    let mut live_sys = RunFake {
+        policy_path: PATH.into(),
+        policy_bytes: live_bytes.clone(),
+    };
+    let err_xhigh = ap::run::execute(&mut live_sys, &req("xhigh")).unwrap_err();
+    assert_eq!(
+        (err_xhigh.code, err_xhigh.field.as_str()),
+        ("model_not_allowed", "model")
+    );
+    let after_high = ap::run::execute(&mut live_sys, &req("high")).unwrap_err();
+    assert_ne!(after_high.code, "model_not_allowed");
+
+    // 2) Unit-test policy fixture with *-max refuses BOTH opus + xhigh and opus + max via composite models.never.
+    let mut fixture: Value = serde_json::from_slice(&live_bytes).expect("parse host policy");
+    fixture["models"]["never"] = json!(["*-contributor", "*-xhigh", "*-max"]);
+    let mut fix_sys = RunFake {
+        policy_path: PATH.into(),
+        policy_bytes: serde_json::to_vec(&fixture).expect("serialize fixture"),
+    };
+    for effort in ["xhigh", "max"] {
+        let err = ap::run::execute(&mut fix_sys, &req(effort)).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("model_not_allowed", "model"),
+            "effort={effort}"
+        );
+    }
+    let after_fix_high = ap::run::execute(&mut fix_sys, &req("high")).unwrap_err();
+    assert_ne!(after_fix_high.code, "model_not_allowed");
+
+    // 3) compliance DEFAULT_BANNED_PATTERNS includes *-max and composite matching flags opus-max & opus-xhigh.
+    assert!(ap::watch::compliance::DEFAULT_BANNED_PATTERNS.contains(&"*-max"));
+    assert!(ap::watch::compliance::DEFAULT_BANNED_PATTERNS.contains(&"*-xhigh"));
+    assert!(ap::watch::compliance::DEFAULT_BANNED_PATTERNS.contains(&"*-contributor"));
+    let default_pats: Vec<String> = ap::watch::compliance::DEFAULT_BANNED_PATTERNS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        ap::watch::compliance::banned_label(&default_pats, "opus", Some("max")).as_deref(),
+        Some("opus-max")
+    );
+    assert_eq!(
+        ap::watch::compliance::banned_label(&default_pats, "opus", Some("xhigh")).as_deref(),
+        Some("opus-xhigh")
+    );
+    assert_eq!(
+        ap::watch::compliance::banned_label(&default_pats, "opus", Some("high")),
+        None
+    );
+    assert_eq!(
+        ap::watch::compliance::banned_label(&default_pats, "gemini-helium-xhigh", Some("xhigh"))
+            .as_deref(),
+        Some("gemini-helium-xhigh")
+    );
+}
