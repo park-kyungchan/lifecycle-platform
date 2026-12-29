@@ -1546,7 +1546,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(p2.returncode, 0, e2)
         self.assertFalse(os.path.exists(d1) or os.path.exists(d2))
     # spec: specs/ap/review.md#R21
-    def test_61_narrow_since_uses_single_part_for_200k_diff(self):
+    def test_61_narrow_since_uses_part_limit_without_400k_floor(self):
         repo, git, put = self._repo()
         base = put({b"a.py": b"start\n"})
         git("update-ref", "refs/remotes/origin/main", base)
@@ -1569,13 +1569,17 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(len(self._calls("prompt")), 1)
         self.log.unlink(missing_ok=True)
         r_full = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
-        self.assertEqual(r_full.returncode, 2, r_full.stderr)
-        self.assertTrue(r_full.stderr.startswith("series_limit: "), r_full.stderr)
+        self.assertEqual(r_full.returncode, 0, r_full.stderr)
+        self.assertEqual(len(self._calls("prompt")), 1)
+        self.log.unlink(missing_ok=True)
+        r_narrow_small = self._run(REVIEW, self._rargs(g, "--since", first, "--part", "95000", "--clone", str(repo)))
+        self.assertEqual(r_narrow_small.returncode, 2, r_narrow_small.stderr)
+        self.assertTrue(r_narrow_small.stderr.startswith("series_limit: "), r_narrow_small.stderr)
         self.cfg["series_out"] = json.dumps({"series": "pr10", "runs": 0, "limit": 20, "output_tokens": 0, "cost_usd": None, "costed": 0})
         self._save()
         self.log.unlink(missing_ok=True)
-        r_full_ok = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
-        self.assertEqual(r_full_ok.returncode, 0, r_full_ok.stderr)
+        r_narrow_small_ok = self._run(REVIEW, self._rargs(g, "--since", first, "--part", "95000", "--clone", str(repo)))
+        self.assertEqual(r_narrow_small_ok.returncode, 0, r_narrow_small_ok.stderr)
         self.assertGreaterEqual(len(self._calls("prompt")), 3)
     # spec: specs/ap/review.md#R23
     def test_62_author_session_sent_for_opus_only(self):
@@ -1739,4 +1743,128 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(len(closes), 1, closes)
         self.assertEqual(closes[0].get("verdict"), "abandoned")
         self.assertNotIn("report", closes[0])
+    # spec: specs/ap/review.md#R21
+    def test_63_default_part_size_400k(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        deleted_note = "The text of these deleted files is not shown; search the head for uses that remain and treat a remaining use as a finding."
+        one_380k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(3800))
+        self.assertGreater(len(one_380k), 370000); self.assertLess(len(one_380k), 390000)
+        self.cfg["diff"] = one_380k; self._save(); self.log.unlink(missing_ok=True)
+        r1 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        prompts1 = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts1), 1)
+        self.assertNotIn(deleted_note, prompts1[0])
+        file_200k = lambda name: f"diff --git a/{name} b/{name}\n" + "".join(f"+{name}_{i:04d}_" + "b" * 88 + "\n" for i in range(2005))
+        two_401k = file_200k("p1.py") + file_200k("p2.py")
+        self.assertGreater(len(file_200k("p1.py")), 200000)
+        self.cfg["diff"] = two_401k; self._save(); self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        prompts2 = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts2), 2)
+        p1_txt = next(p for p in prompts2 if "Part 1 of 2." in p)
+        p2_txt = next(p for p in prompts2 if "Part 2 of 2." in p)
+        self.assertIn("diff --git a/p1.py b/p1.py", p1_txt)
+        self.assertIn("diff --git a/p2.py b/p2.py", p2_txt)
+        self.assertNotIn(deleted_note, "\n".join(prompts2))
+    # spec: specs/ap/review.md#R21
+    def test_64_large_deleted_files_elided_unless_test_or_gate(self):
+        deleted_note = "The text of these deleted files is not shown; search the head for uses that remain and treat a remaining use as a finding."
+        make_lines = lambda tag, n: "".join(f"{tag}_{i:04d}_" + "q" * 88 + "\n" for i in range(n)).encode()
+        repo, git, put = self._repo()
+        big_plain = make_lines("PLAIN", 120)
+        big_nonl = make_lines("NONL", 119) + (b"NONL_LAST_" + b"r" * 88)
+        small_plain = make_lines("SMALL", 85)
+        big_test = make_lines("TESTF", 120)
+        big_gate = make_lines("GATEF", 120)
+        big_png = self.PNG + b"p" * 12000
+        self.assertLess(len(small_plain), 9500); self.assertGreater(len(small_plain), 8000)
+        base = put({
+            b"big_plain.txt": big_plain,
+            b"big_nonl.txt": big_nonl,
+            b"small.txt": small_plain,
+            b"sub/MyTestHelper.py": big_test,
+            b"gate_big.sh": big_gate,
+            b"big.png": big_png,
+            b"keep.txt": b"stay\n",
+        })
+        git("update-ref", "refs/remotes/origin/main", base)
+        for p in ("big_plain.txt", "big_nonl.txt", "small.txt", "sub/MyTestHelper.py", "gate_big.sh", "big.png"):
+            (repo / p).unlink()
+        head = put({b"keep.txt": b"stay\nchanged\n"})
+        git("update-ref", "refs/remotes/origin/b", head)
+        self.cfg.update({"head": head, "gate_files": ["gate_big.sh"], "adhoc_out": f"Verdict: accept\n{head}\n\nGate: gate_big.sh: no\n"})
+        self._save()
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn("diff --git a/big_plain.txt b/big_plain.txt\ndeleted file, 120 lines, text not shown\n", text)
+        self.assertIn("diff --git a/big_nonl.txt b/big_nonl.txt\ndeleted file, 120 lines, text not shown\n", text)
+        self.assertNotIn("PLAIN_0000_", text)
+        self.assertNotIn("NONL_LAST_", text)
+        self.assertIn("SMALL_0000_", text); self.assertIn("SMALL_0084_", text)
+        self.assertNotIn("deleted file, 85 lines, text not shown", text)
+        self.assertIn("TESTF_0000_", text); self.assertIn("TESTF_0119_", text)
+        self.assertIn("GATEF_0000_", text); self.assertIn("GATEF_0119_", text)
+        self.assertIn("diff --git a/big.png b/big.png\nBinary files differ (a picture or a font, not shown)", text)
+        self.assertIn(deleted_note, text)
+        # Without any elided deletion, the sentence is absent.
+        repo2, real = self.root / "repo2", shutil.which("git"); repo2.mkdir()
+        def git2(*w): return subprocess.run([real, "-C", str(repo2), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
+        def put2(files):
+            for name, data in files.items():
+                path = os.path.join(os.fsencode(repo2), name); os.makedirs(os.path.dirname(path), exist_ok=True)
+                Path(os.fsdecode(path)).write_bytes(data)
+            git2("add", "-A"); git2("commit", "-qm", "c"); return git2("rev-parse", "HEAD")
+        git2("init", "-q")
+        base2 = put2({b"small.txt": small_plain, b"sub/MyTestHelper.py": big_test, b"gate_big.sh": big_gate, b"big.png": big_png, b"keep.txt": b"stay\n"})
+        git2("update-ref", "refs/remotes/origin/main", base2)
+        for p in ("small.txt", "sub/MyTestHelper.py", "gate_big.sh", "big.png"):
+            (repo2 / p).unlink()
+        head2 = put2({b"keep.txt": b"stay\nchanged\n"})
+        git2("update-ref", "refs/remotes/origin/b", head2)
+        self.cfg.update({"head": head2, "gate_files": ["gate_big.sh"], "adhoc_out": f"Verdict: accept\n{head2}\n\nGate: gate_big.sh: no\n"})
+        self._save(); self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g, "--clone", str(repo2)))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        text2 = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn("SMALL_0000_", text2)
+        self.assertIn("TESTF_0000_", text2)
+        self.assertIn("GATEF_0000_", text2)
+        self.assertNotIn("deleted file,", text2)
+        self.assertNotIn(deleted_note, text2)
+    # spec: specs/ap/review.md#R21
+    def test_65_large_deleted_file_with_since_narrow(self):
+        deleted_note = "The text of these deleted files is not shown; search the head for uses that remain and treat a remaining use as a finding."
+        make_lines = lambda tag, n: "".join(f"{tag}_{i:04d}_" + "z" * 88 + "\n" for i in range(n)).encode()
+        repo, git, put = self._repo()
+        base = put({b"gate_big.sh": make_lines("NGATE", 120), b"big_del.txt": make_lines("NDEL", 120), b"small_del.txt": make_lines("NSMALL", 85), b"my_test.py": make_lines("NTEST", 120), b"keep.txt": b"one\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        (repo / "gate_big.sh").unlink()
+        first = put({b"keep.txt": b"one\ntwo\n"})
+        (repo / "big_del.txt").unlink(); (repo / "small_del.txt").unlink(); (repo / "my_test.py").unlink()
+        head = put({b"keep.txt": b"one\ntwo\nthree\n"})
+        git("update-ref", "refs/remotes/origin/b", head)
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nkeep.txt:2: fix\n")
+        self.cfg.update({
+            "head": head,
+            "gate_files": ["gate_big.sh"],
+            "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}],
+            "adhoc_out": f"Verdict: accept\n{head}\n\nGate: gate_big.sh: no\n",
+        })
+        self._save()
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn("diff --git a/big_del.txt b/big_del.txt\ndeleted file, 120 lines, text not shown\n", text)
+        self.assertNotIn("NDEL_0000_", text)
+        self.assertIn("NSMALL_0000_", text)
+        self.assertIn("NTEST_0000_", text)
+        self.assertIn("NGATE_0000_", text); self.assertIn("NGATE_0119_", text)
+        self.assertIn(deleted_note, text)
 if __name__ == "__main__": unittest.main()
