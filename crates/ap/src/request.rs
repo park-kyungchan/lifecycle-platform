@@ -2686,6 +2686,20 @@ fn upgrade_unverified_hook_records(
         } else {
             read_back(s, store, (topic, said_at), &new_key)
         };
+        if stop_mode
+            && let Err(ref err) = back_res
+            && is_busy_or_timeout(err)
+        {
+            if applied.outcome == "applied" {
+                replaced.push(Settled {
+                    old: old_key,
+                    new: new_key,
+                    route_lost: route.is_some(),
+                });
+            }
+            broke_busy = true;
+            break;
+        }
         if let Ok(back) = back_res
             && back["words"].as_str() == Some(w.text.as_str())
         {
@@ -3494,22 +3508,33 @@ mod w16_seen_cache_tests {
             home: PathBuf,
             rows: Vec<Value>,
             supersedes: usize,
+            unrouted_searches: usize,
             busy_on_supersede: bool,
+            busy_on_read_back: bool,
             timeouts_seen: Vec<u64>,
         }
         impl System for StopFake {
             fn call(&mut self, _program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
                 self.timeouts_seen.push(ms);
                 let body = if args.first().map(String::as_str) == Some("search") {
-                    let is_unverified = input["where"]["all"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|x| x["eq"][0] == "words_verified"));
-                    let objs = if is_unverified {
-                        self.rows.clone()
+                    let all = input["where"]["all"].as_array();
+                    let is_unverified =
+                        all.is_some_and(|a| a.iter().any(|x| x["eq"][0] == "words_verified"));
+                    let is_read_back = all.is_some_and(|a| a.iter().any(|x| x["eq"][0] == "topic"));
+                    let is_unrouted = all.is_some_and(|a| a.iter().any(|x| x["eq"][0] == "route"));
+                    if is_unrouted {
+                        self.unrouted_searches += 1;
+                    }
+                    if is_read_back && self.busy_on_read_back {
+                        json!({"status":"refused","code":"store_busy","message":"busy"})
                     } else {
-                        vec![]
-                    };
-                    json!({"status":"ok","result":{"basis":{"qualified":true},"continuation":null,"objects":objs}})
+                        let objs = if is_unverified {
+                            self.rows.clone()
+                        } else {
+                            vec![]
+                        };
+                        json!({"status":"ok","result":{"basis":{"qualified":true},"continuation":null,"objects":objs}})
+                    }
                 } else {
                     self.supersedes += 1;
                     if self.busy_on_supersede {
@@ -3536,7 +3561,9 @@ mod w16_seen_cache_tests {
             home: home.clone(),
             rows: unverified_rows.clone(),
             supersedes: 0,
+            unrouted_searches: 0,
             busy_on_supersede: false,
+            busy_on_read_back: false,
             timeouts_seen: vec![],
         };
         let c_in = json!({"hook_event_name":"Stop","session_id":"sess-39","transcript_path":c_transcript.to_str().unwrap()});
@@ -3561,7 +3588,9 @@ mod w16_seen_cache_tests {
             home: home.clone(),
             rows: unverified_rows.clone(),
             supersedes: 0,
+            unrouted_searches: 0,
             busy_on_supersede: false,
+            busy_on_read_back: false,
             timeouts_seen: vec![],
         };
         let a_in = json!({"hookEventName":"Stop","conversationId":"sess-39","transcriptPath":a_transcript.to_str().unwrap()});
@@ -3581,12 +3610,14 @@ mod w16_seen_cache_tests {
             fa.timeouts_seen
         );
 
-        // (c) store_busy breaks immediately on first refusal without retrying 5 times.
+        // (c) store_busy on supersede breaks immediately on first refusal without retrying 5 times.
         let mut fb = StopFake {
             home: home.clone(),
-            rows: unverified_rows,
+            rows: unverified_rows.clone(),
             supersedes: 0,
+            unrouted_searches: 0,
             busy_on_supersede: true,
+            busy_on_read_back: false,
             timeouts_seen: vec![],
         };
         let _ = hook(&mut fb, None, &c_in);
@@ -3596,12 +3627,52 @@ mod w16_seen_cache_tests {
             fb.supersedes
         );
 
+        // (c2) store_busy on read-back breaks immediately after 1 supersede, reports route lost,
+        // and skips the final unrouted search.
+        let routed_rows: Vec<Value> = unverified_rows
+            .into_iter()
+            .map(|mut row| {
+                row["head"]["fields"]["route"] = json!({"kind": "value", "value": "subject"});
+                row["head"]["fields"]["subject"] = json!({
+                    "kind": "value",
+                    "value": {"object_type": "unit", "native_key": "u1"}
+                });
+                row
+            })
+            .collect();
+        let mut fbr = StopFake {
+            home: home.clone(),
+            rows: routed_rows,
+            supersedes: 0,
+            unrouted_searches: 0,
+            busy_on_supersede: false,
+            busy_on_read_back: true,
+            timeouts_seen: vec![],
+        };
+        let out_br = hook(&mut fbr, None, &c_in).expect("route-lost message on busy read-back");
+        assert_eq!(
+            fbr.supersedes, 1,
+            "busy read-back must break after 1 supersede, got {}",
+            fbr.supersedes
+        );
+        assert_eq!(
+            fbr.unrouted_searches, 0,
+            "busy read-back must skip final unrouted search"
+        );
+        assert!(
+            out_br
+                .contains("ap request: route lost on rq-new-1 during Stop settle: route it again."),
+            "unexpected Stop message: {out_br}"
+        );
+
         // (b) 0 unverified records -> "" (Claude) / "{}" (AGY).
         let mut f0 = StopFake {
             home,
             rows: vec![],
             supersedes: 0,
+            unrouted_searches: 0,
             busy_on_supersede: false,
+            busy_on_read_back: false,
             timeouts_seen: vec![],
         };
         assert_eq!(hook(&mut f0, None, &c_in), None);

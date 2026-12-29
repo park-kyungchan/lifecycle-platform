@@ -2024,7 +2024,13 @@ fn sql_brief_batch(
     s: &mut impl System,
     store: Option<&str>,
 ) -> Option<Result<[Value; 5], Failure>> {
-    if store::service_socket(s).is_some() {
+    let has_role = s
+        .environment()
+        .iter()
+        .any(|(k, v)| k == "ONT_ROLE" && !v.is_empty());
+    // `store::answer_in` cannot default `ONT_ROLE` to `watch`, so skip batching when unset
+    // to preserve exact `store::function_with_default_role` parity (R58, R70).
+    if !has_role || store::service_socket(s).is_some() {
         return None;
     }
     let body = json!({
@@ -2037,10 +2043,6 @@ fn sql_brief_batch(
             {"op": "fn", "name": "sql_service_health", "request": {"parameters": {}}},
         ],
     });
-    let has_role = s
-        .environment()
-        .iter()
-        .any(|(k, v)| k == "ONT_ROLE" && !v.is_empty());
     let v = store::answer_in(s, store, &["read"], &body, (0, 10_000)).ok()?;
     let answers = v["answers"].as_array().filter(|a| a.len() == 5)?;
     let names = [
@@ -2067,7 +2069,7 @@ fn sql_brief_batch(
             out[i] = ans.get("answer")?.clone();
         } else if ans["code"] == "unknown_function" && i >= 3 {
             out[i] = Value::Null;
-        } else if ans["code"] == "read_list_timeout" || !has_role {
+        } else if ans["code"] == "read_list_timeout" {
             return None;
         } else if ans["status"] == "refused" && ans["code"].is_string() {
             return Some(Err(crate::host::fail("refused", "fn", ans.clone())));
@@ -3768,6 +3770,41 @@ mod tests {
         assert_eq!(out["services_unhealthy"], json!(0));
         assert_eq!(out["active_holds"], json!(1));
         assert_eq!(out["open_findings"], json!(2));
+
+        // When ONT_ROLE is unset, skip ont read batching to preserve default `watch` role parity.
+        struct NoRoleFake {
+            calls: Vec<Vec<String>>,
+        }
+        impl System for NoRoleFake {
+            fn call(
+                &mut self,
+                _program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> Answer {
+                self.calls.push(args.to_vec());
+                let body = json!({"function": args.get(1).cloned().unwrap_or_default(), "domain": "work", "answer": [], "elapsed_ms": 1});
+                let bytes = serde_json::to_vec(&body).unwrap();
+                Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            }
+            fn parallel_quota_probes(&self) -> bool {
+                true
+            }
+        }
+        let mut nr = NoRoleFake { calls: vec![] };
+        let _ = sql_brief(&mut nr, None).unwrap();
+        assert_eq!(nr.calls.len(), 5);
+        assert!(
+            nr.calls
+                .iter()
+                .all(|a| a.first().map(String::as_str) == Some("fn"))
+        );
     }
 
     // spec: specs/ap/status.md#R70

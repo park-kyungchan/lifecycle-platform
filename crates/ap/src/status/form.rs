@@ -45,6 +45,7 @@ pub(super) fn line(work: &Path, dir: &str, max: usize) -> Option<String> {
         let mut legacy: Vec<String> = std::fs::read_dir(&at)
             .ok()?
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
             .map(|e| one(&e.file_name().to_string_lossy()))
             .filter(|n| !n.starts_with('.') && is_legacy_name(n))
             .collect();
@@ -118,8 +119,10 @@ mod tests {
         let w = work("quiet");
         let one = w.join("one");
         let dir = one.to_str().unwrap().to_owned();
-        // Clean directory without START.md and without legacy files returns None.
+        // Clean directory without START.md and without legacy files (even with legacy-named subdirs) returns None.
+        fs::create_dir_all(one.join("results")).unwrap();
         assert_eq!(line(&w, &dir, 232), None);
+        fs::remove_dir_all(one.join("results")).unwrap();
         fs::write(one.join("START.md"), "a line\n".repeat(40)).unwrap();
         for name in &NAMES[4..] {
             fs::create_dir_all(one.join(name)).unwrap();
