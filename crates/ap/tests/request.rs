@@ -900,7 +900,7 @@ fn r9_a_words_file_over_one_mebibyte_is_input_too_large_on_the_bytes_read() {
     );
     // Words read from a session record are read whole.
     let mut f = F::new();
-    let line = |t: &str| json!({"type": "user", "timestamp": t, "message": {"content": "hello"}});
+    let line = |t: &str| json!({"type": "user", "timestamp": t, "origin": {"kind": "human"}, "message": {"content": "hello"}});
     let mut record = vec![];
     for i in 0..30_000 {
         record.extend_from_slice(
@@ -1014,7 +1014,7 @@ fn r11_words_over_the_bound_are_their_first_4000_bytes_and_truncated() {
             let q = if typed {
                 with(rec(), "words", json!(said))
             } else {
-                let line = json!({"type": "user", "timestamp": "2026-11-16T04:00:00.5Z", "message": {"content": said}});
+                let line = json!({"type": "user", "timestamp": "2026-11-16T04:00:00.5Z", "origin": {"kind": "human"}, "message": {"content": said}});
                 let long = format!("{DIR}long.jsonl");
                 f.files
                     .insert(long.clone(), format!("{line}\n").into_bytes());
@@ -2492,7 +2492,7 @@ fn from_record_words(record: &[u8], at: &str) -> String {
 #[test]
 fn r27_two_strings_in_the_lines_second_are_ambiguous() {
     for other in [
-        json!({"type": "user", "timestamp": "2026-11-16T05:00:00.900Z", "message": {"content": "another"}}),
+        json!({"type": "user", "timestamp": "2026-11-16T05:00:00.900Z", "origin": {"kind": "human"}, "message": {"content": "another"}}),
         json!({"type": "queue-operation", "timestamp": "2026-11-16T05:00:00.100Z", "operation": "enqueue", "content": "another"}),
     ] {
         let mut f = holding(&[other.clone(), typed(T, "hello")]);
@@ -6585,8 +6585,8 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
     assert_eq!(verified.1["route"], "unrouted");
     assert!(verified.1.get("route_reason").is_none());
 
-    // 2. turnOrigin "scheduled" without isMeta and without origin follows R7(a) as before:
-    // supersedes rq3 as verified rather than setting it aside.
+    // 2. turnOrigin "scheduled" without isMeta and without origin is neither the owner's (R7(a))
+    // nor a timer line (R28): rq3 stays current, unverified, and unrouted.
     let mut f = F::new();
     assert_eq!(
         hook(&mut f, None, &submitted("scheduled without meta or origin")),
@@ -6603,15 +6603,10 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
         })]),
     );
     let _ = hook(&mut f, None, &stopped("sess-1"));
-    assert_eq!(f.request("rq3")["status"], "superseded");
-    let verified = f
-        .requests()
-        .into_iter()
-        .find(|(_, o)| o["status"] == "current")
-        .unwrap();
-    assert_eq!(verified.1["words_verified"], true);
-    assert_eq!(verified.1["route"], "unrouted");
-    assert!(verified.1.get("route_reason").is_none());
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    assert!(f.request("rq3").get("route_reason").is_none());
 
     // 3. A request already routed by a Lead keeps its route even when a matching timer line exists.
     let mut f = F::new();
@@ -6638,4 +6633,95 @@ fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_k
     assert_eq!(f.request("rq3")["route"], "subject");
     assert_eq!(f.request("rq3")["subject"], oid("intent", "open"));
     assert!(f.request("rq3").get("route_reason").is_none());
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R28
+#[test]
+fn r7_headless_prompts_and_absent_origin_do_not_count() {
+    let enqueue = |t: &str, c: &str| json!({"type": "queue-operation", "timestamp": t, "operation": "enqueue", "content": c});
+    let marker = |kind: &str, ep: &str, meta: bool| {
+        let mut v =
+            json!({"type": kind, "timestamp": "2026-11-16T05:00:01.000Z", "entrypoint": ep});
+        if meta {
+            v["isMeta"] = json!(true);
+        }
+        v
+    };
+    let assert_not_found = |record: &[Value], at: &str, label: &str| {
+        let mut f = F::new();
+        f.files.insert(PATH.into(), lines(record));
+        let e = refusal(&mut f, &from(at));
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.detail),
+            ("words_not_found", "words_from", &json!(0)),
+            "{label}"
+        );
+    };
+
+    // (i) A user line without `origin` (or with null `origin`) gives `words_not_found`.
+    let no_origin = without(typed(T, "headless prompt"), "origin");
+    let null_origin = with(typed(T, "headless prompt"), "origin", Value::Null);
+    assert_not_found(&[no_origin.clone()], AT, "(i) absent origin");
+    assert_not_found(&[null_origin], AT, "(i) null origin");
+
+    // (ii) An enqueue line followed later by a line with `entrypoint` `sdk-cli` (even a skipped
+    // `isMeta` line) gives `words_not_found`.
+    let ii = [
+        enqueue(T, "headless queued"),
+        marker("user", "sdk-cli", true),
+    ];
+    assert_not_found(&ii, AT, "(ii) enqueue before sdk-cli");
+
+    // (iii) An enqueue line after a line with `entrypoint` `cli` counts.
+    let iii = [marker("system", "cli", false), enqueue(T, "cli queued")];
+    assert_eq!(from_record_words(&lines(&iii), AT), "cli queued");
+
+    // (iv) An enqueue line before the first `entrypoint`, which is `cli`, counts.
+    let iv = [enqueue(T, "before cli"), marker("assistant", "cli", false)];
+    assert_eq!(from_record_words(&lines(&iv), AT), "before cli");
+
+    // (v) A record that begins with `cli` and goes on with `sdk-cli`: an enqueue line in the
+    // first part counts and one in the second does not (neither in the same second nor alone).
+    let v_same_sec = [
+        marker("system", "cli", false),
+        enqueue(T, "from cli part"),
+        marker("user", "sdk-cli", true),
+        enqueue("2026-11-16T05:00:00.900Z", "from sdk part"),
+    ];
+    assert_eq!(from_record_words(&lines(&v_same_sec), AT), "from cli part");
+    let v_other_sec = [
+        marker("system", "cli", false),
+        enqueue(T, "from cli part"),
+        marker("attachment", "sdk-cli", false),
+        enqueue("2026-11-16T05:00:02.100Z", "from sdk part"),
+    ];
+    assert_eq!(from_record_words(&lines(&v_other_sec), AT), "from cli part");
+    assert_not_found(&v_other_sec, "2026-11-16T05:00:02", "(v) sdk-cli part");
+
+    // (vi) No `entrypoint` at all: counts as today.
+    let vi = [enqueue(T, "no entrypoint queued")];
+    assert_eq!(from_record_words(&lines(&vi), AT), "no entrypoint queued");
+
+    // R28 (`Stop`, `parsed_record_lines`): (i) and (ii) stay unverified; (iii) settles.
+    for (label, prompt, record) in [
+        ("(i) stop absent origin", "headless prompt", vec![no_origin]),
+        ("(ii) stop sdk-cli enqueue", "headless queued", ii.to_vec()),
+    ] {
+        let mut f = F::new();
+        assert_eq!(
+            hook(&mut f, None, &submitted(prompt)),
+            Some(unverified("rq3"))
+        );
+        let row = at_stop(&mut f, &record);
+        assert_eq!(stored(&row), whole(prompt, false), "{label}");
+        assert_eq!(row["status"], "current", "{label}");
+    }
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("cli queued")),
+        Some(unverified("rq3"))
+    );
+    let row = at_stop(&mut f, &iii);
+    assert_eq!(stored(&row), whole("cli queued", true), "(iii) stop cli");
 }

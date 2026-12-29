@@ -400,28 +400,81 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
     }
     text
 }
+/// Tracks the active `entrypoint` part while walking a session record once (R7 (b)): a
+/// `queue-operation` line belongs to the nearest earlier line with a string `entrypoint`, or—before
+/// any has appeared—to the first later one. A part is headless when `entrypoint` starts with `sdk`;
+/// a record with no `entrypoint` at all keeps every queued line.
+struct Entrypoints<T> {
+    headless: Option<bool>,
+    pending: Vec<T>,
+}
+impl<T> Entrypoints<T> {
+    fn new() -> Self {
+        Self {
+            headless: None,
+            pending: vec![],
+        }
+    }
+    /// Records the `entrypoint` of a parsed line, even one skipped for other reasons, and returns
+    /// any queued items seen before the first `entrypoint` when that one is not headless.
+    fn see(&mut self, v: &Value) -> Vec<T> {
+        let Some(ep) = v["entrypoint"].as_str() else {
+            return vec![];
+        };
+        let is_headless = ep.starts_with("sdk");
+        let first = self.headless.is_none();
+        self.headless = Some(is_headless);
+        if !first {
+            return vec![];
+        }
+        let pending = std::mem::take(&mut self.pending);
+        if is_headless { vec![] } else { pending }
+    }
+    /// Keeps `item` for the first `entrypoint`, returns `Some(item)` in a non-headless part, or
+    /// drops it in a headless part.
+    fn queue(&mut self, item: T) -> Option<T> {
+        match self.headless {
+            None => {
+                self.pending.push(item);
+                None
+            }
+            Some(false) => Some(item),
+            Some(true) => None,
+        }
+    }
+    /// At end of record: when no line had an `entrypoint`, every pending queued item counts.
+    fn finish(self) -> Vec<T> {
+        if self.headless.is_none() {
+            self.pending
+        } else {
+            vec![]
+        }
+    }
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
 /// command giving no string of its own; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
     let mut commands: Vec<(String, String)> = vec![];
     let mut entries: Vec<(bool, String)> = vec![];
+    let mut entrypoints: Entrypoints<String> = Entrypoints::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        entries.extend(entrypoints.see(&v).into_iter().map(|w| (true, w)));
         if ["isMeta", "isCompactSummary", "isSidechain"]
             .iter()
             .any(|k| v[*k] == true)
         {
             continue;
         }
-        let (time, said, by_user, agy_user, allow_list) = match v["type"].as_str() {
+        let (time, said, by_user, agy_user, allow_list, queued) = match v["type"].as_str() {
             Some("user") => {
-                let origin_human = v["origin"]["kind"] == "human";
-                let human = v["origin"].is_null() || origin_human;
                 let row = v["rowSource"].as_str();
-                if !human || matches!(row, Some("harness" | "local" | "hook")) {
+                if v["origin"]["kind"] != "human"
+                    || matches!(row, Some("harness" | "local" | "hook"))
+                {
                     continue;
                 }
                 (
@@ -429,11 +482,12 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     &v["message"]["content"],
                     true,
                     false,
-                    origin_human,
+                    true,
+                    false,
                 )
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false, false)
+                (&v["timestamp"], &v["content"], false, false, false, true)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
@@ -445,10 +499,11 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     false,
                     false,
                     true,
+                    false,
                 )
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true, false)
+                (&v["created_at"], &v["content"], true, true, false, false)
             }
             _ => continue,
         };
@@ -458,13 +513,21 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         let Some((name, w)) = user_said(w, by_user, agy_user) else {
             continue;
         };
-        if time.starts_with(at) {
+        if !time.starts_with(at) {
+            continue;
+        }
+        if queued {
+            if let Some(w) = entrypoints.queue(w.to_owned()) {
+                entries.push((true, w));
+            }
+        } else {
             if let Some(n) = name {
                 commands.push((n.to_owned(), w.to_owned()));
             }
             entries.push((name.is_none() && !by_user, w.to_owned()));
         }
     }
+    entries.extend(entrypoints.finish().into_iter().map(|w| (true, w)));
     let mut found: Vec<String> = vec![];
     for (queued, w) in entries {
         if queued
@@ -1884,10 +1947,14 @@ fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &st
 fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
     let mut owner = vec![];
     let mut timers = vec![];
+    let mut entrypoints: Entrypoints<String> = Entrypoints::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        if claude {
+            owner.extend(entrypoints.see(&v).into_iter().map(|w| (None, w)));
+        }
         if claude
             && v["type"] == "user"
             && v["turnOrigin"] == "scheduled"
@@ -1909,37 +1976,38 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
         {
             continue;
         }
-        let (time, said, by_user, allow_list) = if claude {
+        let (time, said, by_user, allow_list, queued) = if claude {
             match v["type"].as_str() {
                 Some("user") => {
-                    let origin_human = v["origin"]["kind"] == "human";
-                    let human = v["origin"].is_null() || origin_human;
                     let row = v["rowSource"].as_str();
-                    if !human || matches!(row, Some("harness" | "local" | "hook")) {
+                    if v["origin"]["kind"] != "human"
+                        || matches!(row, Some("harness" | "local" | "hook"))
+                    {
                         continue;
                     }
-                    (
-                        &v["timestamp"],
-                        &v["message"]["content"],
-                        true,
-                        origin_human,
-                    )
+                    (&v["timestamp"], &v["message"]["content"], true, true, false)
                 }
                 Some("queue-operation") if v["operation"] == "enqueue" => {
-                    (&v["timestamp"], &v["content"], false, false)
+                    (&v["timestamp"], &v["content"], false, false, true)
                 }
                 Some("attachment")
                     if v["attachment"]["type"] == "queued_command"
                         && v["attachment"]["origin"]["kind"] == "human" =>
                 {
-                    (&v["timestamp"], &v["attachment"]["prompt"], false, true)
+                    (
+                        &v["timestamp"],
+                        &v["attachment"]["prompt"],
+                        false,
+                        true,
+                        false,
+                    )
                 }
                 _ => continue,
             }
         } else {
             match v["type"].as_str() {
                 Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                    (&v["created_at"], &v["content"], true, false)
+                    (&v["created_at"], &v["content"], true, false, false)
                 }
                 _ => continue,
             }
@@ -1950,8 +2018,15 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
         let Some((name, w)) = user_said(w, by_user, !claude) else {
             continue;
         };
-        owner.push((name.map(str::to_owned), w.to_owned()));
+        if queued {
+            if let Some(w) = entrypoints.queue(w.to_owned()) {
+                owner.push((None, w));
+            }
+        } else {
+            owner.push((name.map(str::to_owned), w.to_owned()));
+        }
     }
+    owner.extend(entrypoints.finish().into_iter().map(|w| (None, w)));
     ParsedRecord { owner, timers }
 }
 /// What `Stop` stores for the unverified prompt `(words, truncated)` when the parsed session
