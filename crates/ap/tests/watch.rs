@@ -11258,6 +11258,144 @@ fn unit_only_backup_and_dump_failures_with_same_reason_open_two_findings() {
     assert_eq!(v["detectors"]["records"]["signals"], 2, "{v}");
 }
 
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_unreadable_or_journal_failed_falls_back_to_services_for_dump_units() {
+    let mut f = F::quiet();
+    f.backup = None;
+    probe(&mut f, "ap-pg-dump.service");
+    probe(&mut f, "ap-pg-dump-hot.service");
+    let v = f.pass();
+    assert_eq!(v["detectors"]["records"]["state"], "unreadable", "{v}");
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        opened.contains(&k("services", "failed ap-pg-dump.service")),
+        "{v}"
+    );
+    assert!(
+        opened.contains(&k("services", "failed ap-pg-dump-hot.service")),
+        "{v}"
+    );
+    assert!(opened.contains(&k("records", "unreadable")), "{v}");
+
+    let mut g = F::quiet();
+    probe(&mut g, "ap-pg-dump.service");
+    g.journalctl_out
+        .insert("ap-pg-dump.service".into(), failed("journal unavailable"));
+    let vg = g.pass();
+    assert_eq!(vg["detectors"]["records"]["state"], "ok", "{vg}");
+    let opened_g: BTreeSet<String> = vg["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        opened_g.contains(&k("services", "failed ap-pg-dump.service")),
+        "{vg}"
+    );
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn daily_pg_dump_bootstrap_reads_full_day_window() {
+    let mut f = F::new();
+    f.record();
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    let now = f.now();
+    let since_for = |unit: &str| {
+        let calls = f.calls.borrow();
+        let args = calls
+            .iter()
+            .find(|(p, a, _)| p == "journalctl" && a.windows(2).any(|w| w == ["-u", unit]))
+            .map(|(_, a, _)| a)
+            .unwrap_or_else(|| panic!("no journalctl call for {unit}"));
+        let raw = args
+            .windows(2)
+            .find(|w| w[0] == "--since")
+            .map(|w| w[1].as_str())
+            .unwrap_or_else(|| panic!("no --since in {args:?}"));
+        raw.strip_prefix('@')
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("unexpected --since {raw:?}"))
+    };
+    assert_eq!(now.saturating_sub(since_for("ap-pg-dump.service")), 90_000);
+    assert_eq!(
+        now.saturating_sub(since_for("ap-pg-dump-hot.service")),
+        21_600
+    );
+    assert_eq!(now.saturating_sub(since_for("ont-backup.service")), 21_600);
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_deduplicates_pg_dump_failure_and_keeps_both_services_evidence() {
+    let mut f = F::quiet();
+    let t = f.now() - 60;
+    let inv_h = "dddd0000000044448888aaaaaaaa0011";
+    let inv_d = "eeee0000000044448888aaaaaaaa0011";
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump-hot.service",
+            inv_h,
+            t,
+            "dh11",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump.service",
+            inv_d,
+            t + 5,
+            "dd11",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    let v = f.pass();
+    let pk = k("records", "pass pg_dump pg_dump_failed");
+    assert_eq!(v["opened"], json!([pk]), "{v}");
+    assert_eq!(v["detectors"]["records"]["signals"], 1, "{v}");
+    let evidence = f.finding(&pk)["evidence"].as_str().unwrap();
+    assert!(evidence.contains("ap-pg-dump-hot.service"), "{evidence}");
+    assert!(evidence.contains("ap-pg-dump.service"), "{evidence}");
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_finding_stays_silent_when_detector_is_unreadable() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.at(5);
+    f.pass();
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], false);
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.dead.insert("df".into());
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "unreadable", "{v}");
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "unreadable"}])
+    );
+}
+
 // spec: specs/ap/watch.md#R20
 #[test]
 fn accounts_makes_no_run_search_and_compliance_uses_24h_window() {

@@ -919,8 +919,16 @@ impl Pass {
                 }
             }
         }
-        // Detector `Err`: freeze all streaks of this detector (never auto-close on unknown/error).
+        // Detector `Err`: freeze all streaks of this detector (never auto-close on unknown/error),
+        // but sync `dismissed` from the store so a dismissed finding stays silent in `alerts.json` (R57).
         let Some(unknown) = unknown else {
+            for (k, f) in &found {
+                if let Some(state) = f["state"].as_str()
+                    && let Some(streak) = self.hysteresis.get_mut(k)
+                {
+                    streak.dismissed = !matches!(state, "open" | "planned" | "closed");
+                }
+            }
             return;
         };
         if d == "transcripts"
@@ -1072,13 +1080,21 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let mut readings: Vec<(&str, Reading)> = vec![];
     let mut runs_cache: accounts::RunsCache = None;
     let mut pass_failed: Vec<Value> = vec![];
+    let mut dump_fallback: Vec<(String, Signal)> = vec![];
+    let mut dump_read_failed: Vec<&'static str> = vec![];
     for d in PASS_ORDER {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d), &mut pass_failed),
             "login" => login::detect(s, dir),
-            "services" => detect::services(s, now),
+            "services" => {
+                let (reading, fallback) = detect::services(s, now);
+                dump_fallback = fallback;
+                reading
+            }
             "host" => detect::host(s, now, &policy),
-            "records" => detect::records(s, now, member(d), &mut pass_failed),
+            "records" => {
+                detect::records(s, now, member(d), &mut pass_failed, &mut dump_read_failed)
+            }
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
@@ -1089,6 +1105,18 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));
+    }
+    // If `records` could not read its sources or failed to ingest a dump unit's journal, fall back
+    // to `services`'s `failed <unit>` signal for the affected dump unit (R11, R13).
+    if !dump_fallback.is_empty() {
+        let records_err = readings.iter().any(|(d, r)| *d == "records" && r.is_err());
+        if let Some((_, Ok(sr))) = readings.iter_mut().find(|(d, _)| *d == "services") {
+            for (unit, sig) in dump_fallback {
+                if records_err || dump_read_failed.iter().any(|u| *u == unit.as_str()) {
+                    sr.signals.push(sig);
+                }
+            }
+        }
     }
     let prior_unreadable = prior
         .as_ref()

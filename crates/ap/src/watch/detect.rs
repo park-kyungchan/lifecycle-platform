@@ -25,6 +25,9 @@ const COVERED: [&str; 4] = [
     "ap-pg-dump.service",
     "ap-pg-dump-hot.service",
 ];
+/// The dump units `services` delegates to `records`, falling back to `failed <unit>` when
+/// `records` cannot read its sources or fails to ingest that unit's journal.
+const DUMP_COVERED: [&str; 2] = ["ap-pg-dump.service", "ap-pg-dump-hot.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
 /// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
@@ -332,7 +335,7 @@ pub(crate) fn delivery(
     {
         end_codes.push(k.as_str());
     }
-    let observed = ingest_pass(
+    let ingested = ingest_pass(
         s,
         now,
         prior,
@@ -345,7 +348,7 @@ pub(crate) fn delivery(
         &mut state,
         pass_failed,
     );
-    if !observed {
+    if !ingested.observed {
         mark_pass_unknown(&mut r);
     }
     r.state = Some(state);
@@ -387,7 +390,18 @@ fn timestamp(t: &str) -> Result<Option<u64>, String> {
     }
 }
 /// `services` (R11): the failed units and the timers that did not fire.
-pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
+/// Returns the reading alongside fallback `failed <unit>` signals for `DUMP_COVERED` units so
+/// `pass` can emit them when `records` fails or cannot ingest a dump unit's journal.
+pub(crate) fn services(s: &mut impl System, now: u64) -> (Reading, Vec<(String, Signal)>) {
+    let mut dump_fallback = Vec::new();
+    let reading = services_read(s, now, &mut dump_fallback);
+    (reading, dump_fallback)
+}
+fn services_read(
+    s: &mut impl System,
+    now: u64,
+    dump_fallback: &mut Vec<(String, Signal)>,
+) -> Reading {
     let mut r = Read::default();
     let failed = output(
         s,
@@ -395,7 +409,8 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         &["--failed", "--plain", "--no-legend", "--no-pager"],
     )?;
     for unit in failed.lines().filter_map(|l| l.split_whitespace().next()) {
-        if COVERED.contains(&unit) {
+        let is_dump = DUMP_COVERED.contains(&unit);
+        if COVERED.contains(&unit) && !is_dump {
             continue;
         }
         let props = [
@@ -412,12 +427,12 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             .collect::<Vec<_>>()
             .join("; ");
         let what = format!("the unit {unit} is failed");
-        r.signals.push(Signal::new(
-            format!("failed {unit}"),
-            Severity::Act,
-            &what,
-            evidence,
-        ));
+        let sig = Signal::new(format!("failed {unit}"), Severity::Act, &what, evidence);
+        if is_dump {
+            dump_fallback.push((unit.to_owned(), sig));
+        } else {
+            r.signals.push(sig);
+        }
     }
     let uptime = text(s, "/proc/uptime")?.ok_or("/proc/uptime is absent")?;
     let uptime: f64 = uptime
@@ -608,6 +623,7 @@ pub(crate) fn records(
     now: u64,
     prior: Option<&Value>,
     pass_failed: &mut Vec<Value>,
+    dump_read_failed: &mut Vec<&'static str>,
 ) -> Reading {
     let mut r = Read::default();
     let last = record(s, BACKUP)?;
@@ -709,7 +725,7 @@ pub(crate) fn records(
         ("ap-pg-dump-hot.service", "pg-dump-hot", "pg_dump_hot_"),
         ("ap-pg-dump.service", "pg-dump", "pg_dump_"),
     ] {
-        observed |= ingest_pass(
+        let ingested = ingest_pass(
             s,
             now,
             prior,
@@ -722,6 +738,10 @@ pub(crate) fn records(
             &mut state,
             pass_failed,
         );
+        observed |= ingested.observed;
+        if ingested.read_failed && DUMP_COVERED.contains(&service) {
+            dump_read_failed.push(service);
+        }
     }
     if !observed {
         mark_pass_unknown(&mut r);
@@ -1144,10 +1164,20 @@ fn mark_pass_unknown(r: &mut Read) {
 
 fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) {
     for (sig, ev) in active {
-        if r.signals.iter().any(|s| s.signature == *sig) {
+        let evidence = ev.as_str().unwrap_or_default().to_owned();
+        if let Some(existing) = r.signals.iter_mut().find(|s| s.signature == *sig) {
+            if !evidence.is_empty() && !existing.evidence.contains(&evidence) {
+                existing.evidence = if existing.evidence.is_empty() {
+                    super::cut(&evidence, super::EVIDENCE)
+                } else {
+                    super::cut(
+                        &format!("{}; {evidence}", existing.evidence),
+                        super::EVIDENCE,
+                    )
+                };
+            }
             continue;
         }
-        let evidence = ev.as_str().unwrap_or_default().to_owned();
         let what = format!("{service} pass member failure");
         r.signals
             .push(Signal::new(sig.clone(), Severity::Act, &what, evidence));
@@ -1172,9 +1202,13 @@ fn write_pass_state(
     }
 }
 
+struct PassIngest {
+    observed: bool,
+    read_failed: bool,
+}
+
 /// Ingest journald invocations for `service` by cursor into `record_service_pass` and emit
 /// `pass <member> <reason_code>` / `pass unit <service> <result>` signals under the owning detector.
-/// Returns `true` when this service has at least one seen invocation or active finding.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared ingestion helper for delivery and records detectors"
@@ -1191,7 +1225,7 @@ fn ingest_pass(
     r: &mut Read,
     state: &mut Value,
     pass_failed: &mut Vec<Value>,
-) -> bool {
+) -> PassIngest {
     let cursor_key = format!("{state_prefix}pass_cursor");
     let seen_key = format!("{state_prefix}pass_seen");
     let active_key = format!("{state_prefix}pass_active");
@@ -1236,7 +1270,8 @@ fn ingest_pass(
             ],
         ),
         None => {
-            since_arg = format!("@{}", now.saturating_sub(PASS_BOOTSTRAP_SECS));
+            let bootstrap_secs = PASS_BOOTSTRAP_SECS.max(interval_secs.saturating_add(3_600));
+            since_arg = format!("@{}", now.saturating_sub(bootstrap_secs));
             output(
                 s,
                 "journalctl",
@@ -1262,7 +1297,10 @@ fn ingest_pass(
         emit_pass_active(service, &active, r);
         let observed = !seen.is_empty() || !active.is_empty();
         write_pass_state(state, state_prefix, cursor, seen, active);
-        return observed;
+        return PassIngest {
+            observed,
+            read_failed: true,
+        };
     };
     let mut invocations = parse_journal_invocations(service, &journal);
     // The delivery unit runs its command twice (`specs/ap/deliver.md` R84): a run that has not
@@ -1365,7 +1403,10 @@ fn ingest_pass(
     let observed = !seen.is_empty() || !active.is_empty();
     emit_pass_active(service, &active, r);
     write_pass_state(state, state_prefix, cursor, seen, active);
-    observed
+    PassIngest {
+        observed,
+        read_failed: record_failed,
+    }
 }
 
 #[cfg(test)]
