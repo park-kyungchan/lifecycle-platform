@@ -1,4 +1,4 @@
-//! The repaired heads that wait for a look, named when a review starts (`specs/ap/review.md` R24).
+//! The repaired heads that wait for a look, named when a review starts (`specs/ap/review.md` R25).
 use super::{STALE_RUNNING_SECONDS, field, objects, policy_of};
 use crate::{
     gate::REQUIRED_CHECK,

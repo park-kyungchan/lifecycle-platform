@@ -6894,7 +6894,7 @@ fn r22_caller_author_run_passthrough_and_author_session_ignored() {
     );
     s.finish();
 }
-/// A `Script` whose two reads of R24 answer from fixed values: GitHub's list and the store's reviews.
+/// A `Script` whose two reads of R25 answer from fixed values: GitHub's list and the store's reviews.
 struct Waits {
     inner: Script,
     github: Option<Value>,
@@ -6966,7 +6966,7 @@ fn look(number: u64, head: &str, status: &str, verdict: &str, at: &str) -> Value
     json!({"id": id("review"), "head": {"fields": {"repository": v(json!("owner/repo")), "pull_request": v(json!(number)),
         "head": v(json!(head)), "status": v(json!(status)), "verdict": v(json!(verdict)), "started_at": v(json!(at))}}})
 }
-// spec: specs/ap/review.md#R24
+// spec: specs/ap/review.md#R25
 #[test]
 fn r24_start_names_the_repaired_green_heads_nobody_looked_at_oldest_first() {
     let (early, late) = ("2026-11-13T00:30:00Z", "2026-11-14T09:00:00Z");
@@ -7010,7 +7010,7 @@ fn r24_start_names_the_repaired_green_heads_nobody_looked_at_oldest_first() {
     assert_eq!(said.lines().count(), 6);
     assert!(said.ends_with("ap review: and 2 more\n"), "{said}");
 }
-// spec: specs/ap/review.md#R24
+// spec: specs/ap/review.md#R25
 #[test]
 fn r24_an_unreadable_github_gives_one_line_and_the_review_starts() {
     let line = "ap review: repaired heads that wait for a look were not read (github_unreadable)\n";

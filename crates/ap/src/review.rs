@@ -1661,7 +1661,7 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
     };
     Ok((value, 0))
 }
-/// The verb as the command runs it: `start` first says on `err` which repaired heads wait for a look (R24).
+/// The verb as the command runs it: `start` first says on `err` which repaired heads wait for a look (R25).
 pub fn execute_saying(
     s: &mut impl System,
     verb: &str,

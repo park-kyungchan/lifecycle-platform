@@ -22,7 +22,16 @@ elif cmd == 'ap':
         if S.get('start_refuses'): print(json.dumps({'error': {'code': S['start_refuses']}}), file=sys.stderr); sys.exit(3)
         if S.get('start_rc'):
             print(json.dumps({'error': {'code': S.get('start_error', 'start_refused'), 'field': S.get('start_error_field', 'pull_request')}})); sys.exit(S['start_rc'])
-        print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
+        _sreq = json.loads(body or '{}')
+        if 'start_prompt_sha256' in S:
+            _psha = S['start_prompt_sha256']
+        else:
+            import hashlib
+            _pp = _sreq.get('prompt', '')
+            _psha = hashlib.sha256(open(_pp, 'rb').read()).hexdigest() if _pp and os.path.isfile(_pp) else ''
+        if S.get('start_hook_unlink_prompt') and _sreq.get('prompt') and os.path.exists(_sreq['prompt']):
+            os.unlink(_sreq['prompt'])
+        print(json.dumps({'status': 'started', 'outcome': S.get('start_outcome', 'applied'), 'review': {'object_type': 'review', 'native_key': 'rev-1'}, 'prompt_sha256': _psha}))
     elif a[:2] == ['review', 'close']:
         n = sum(1 for ln in open(os.environ['FAKE_LOG']) if '"cmd": "ap"' in ln and '"close"' in ln) - 1
         cseq = S.get('close_seq') or []
@@ -31,7 +40,21 @@ elif cmd == 'ap':
             print(json.dumps({'error': {'code': cerr.get('error', 'close_refused'), 'field': cerr.get('field', 'owner_word')}})); sys.exit(cerr.get('rc', 3))
         if S.get('close_rc'):
             print(json.dumps({'error': {'code': S.get('close_error', 'word_other_target'), 'field': S.get('close_error_field', 'owner_word')}})); sys.exit(S['close_rc'])
-        out = {'closed': True}
+        if 'close_raw' in S:
+            if S['close_raw']: print(S['close_raw'])
+            sys.exit(0)
+        if S.get('close_delay'):
+            import time; time.sleep(S['close_delay'])
+        _creq = json.loads(body or '{}')
+        _verdict = _creq.get('verdict')
+        if not _verdict and _creq.get('report') and os.path.isfile(_creq['report']):
+            _raw = open(_creq['report'], 'rb').read()
+            _first = _raw.split(b'\\n', 1)[0].strip()
+            _verdict = 'accept' if _first == b'Verdict: accept' else 'repair' if _first == b'Verdict: repair' else None
+            if _verdict == 'repair':
+                import hashlib
+                open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'close_report', 'sha256': hashlib.sha256(_raw).hexdigest(), 'text': _raw.decode('utf-8', 'replace')}) + '\\n')
+        out = {'status': 'closed', 'verdict': _verdict}
         if S.get('close_list_not_refreshed'): out['list_not_refreshed'] = True
         print(json.dumps(out))
     elif a[:2] == ['review', 'gate']:
@@ -84,9 +107,10 @@ elif cmd == 'ap':
         print(json.dumps(res))
 elif cmd == 'ont':
     if S.get('ont_rc'): sys.exit(S['ont_rc'])
+    if 'ont_raw' in S: print(S['ont_raw']); sys.exit(0)
     q = json.loads(body or '{}'); rows = S['reviews'] if q.get('object_type') == 'review' else S['merges']
     ok = lambda r, w: True if not w else all(ok(r, c) for c in w['all']) if 'all' in w else r.get(w['eq'][0]) == w['eq'][1]
-    print(json.dumps({'result': {'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
+    print(json.dumps({'status': 'ok', 'result': {'basis': {'qualified': True}, 'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
 elif cmd == 'git':
     if 'fetch' in a: sys.exit(S['fetch_rc'])
     elif 'archive' in a:
@@ -113,12 +137,23 @@ elif cmd == 'ap-adhoc-run':
     err_key = next((k for k in S.get('part_errs', {}) if k in out), None)
     if err_key is not None: print(S['part_errs'][err_key], file=sys.stderr)
     stdout_key = next((k for k in S.get('part_stdouts', {}) if k in out), None)
-    if stdout_key is not None: print(S['part_stdouts'][stdout_key])
-    elif 'adhoc_stdout' in S and S['adhoc_stdout'] is not None: print(S['adhoc_stdout'])
+    _rec_text = None
+    if stdout_key is not None: _rec_text = S['part_stdouts'][stdout_key]; print(_rec_text)
+    elif 'adhoc_stdout' in S and S['adhoc_stdout'] is not None: _rec_text = S['adhoc_stdout']; print(_rec_text)
     else:
         _rc_k = next((k for k in S.get('part_rcs', {}) if k in out), None)
         _rc = S['part_rcs'][_rc_k] if _rc_k is not None else S['adhoc_rc']
-        print(json.dumps({'exit_code': _rc, 'model': 'opus', 'model_downgraded': False}))
+        _rec_text = json.dumps({'exit_code': _rc, 'model': 'opus', 'served_models': ['claude-opus-5-6'], 'model_downgraded': False})
+        print(_rec_text)
+    if os.environ.get('AP_ADHOC_DIR') and '--trace-id' in a:
+        _tid = a[a.index('--trace-id') + 1]
+        _adir = os.environ['AP_ADHOC_DIR']; os.makedirs(_adir, exist_ok=True)
+        try: _rec_obj = json.loads(_rec_text)
+        except Exception: _rec_obj = None
+        if isinstance(_rec_obj, dict):
+            _sc = {'trace_id': _tid, 'runtime': 'claude', 'model': 'opus', 'exit_code': _rec_obj.get('exit_code', 0), 'timed_out': False, 'dry_run': False, 'model_downgraded': _rec_obj.get('model_downgraded')}
+            if 'served_models' in _rec_obj: _sc['served_models'] = _rec_obj['served_models']
+            open(os.path.join(_adir, _tid + '.run.json'), 'w').write(json.dumps(_sc))
     rc_key = next((k for k in S.get('part_rcs', {}) if k in out), None)
     if rc_key is not None: open(out, 'w').write(text); sys.exit(S['part_rcs'][rc_key])
     open(out, 'w').write(text); sys.exit(S['adhoc_rc'])
@@ -136,7 +171,7 @@ class LeadReviewTest(unittest.TestCase):
     def _save(self): self.state.write_text(json.dumps(self.cfg))
     def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
     def _run(self, script, args, extra=None):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), **(extra or {})}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc"), **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
     def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
     def test_02_review_rejects_bad_inputs_and_outputs(self):
@@ -461,19 +496,27 @@ class LeadReviewTest(unittest.TestCase):
         self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
     # spec: specs/ap/review.md#R17
     # spec: specs/ap/review.md#R18
-    def test_31_gate_yes_closes_as_repair_unless_gate_word(self):
+    # spec: specs/ap/review.md#R24
+    def test_31_gate_yes_closes_as_word_unless_gate_word(self):
         g = self.task / "g.md"; g.write_text("Goal.")
+        sf = self.task / "status.json"
         self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
         self.cfg["gate_files"] = ["check"]
         self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\n```\nGate: check: yes: exits 0 early\n```\n"
         self._save()
-        r = self._run(REVIEW, self._rargs(g))
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
-        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        r = self._run(REVIEW, self._rargs(g, "--status-file", str(sf)))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: accept\n{HEAD}\n"))
+        self.assertIn("## Needs the owner's word", r.stdout)
         self.assertIn("Gate: check: yes: exits 0 early", r.stdout)
+        self.assertNotIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertEqual(json.loads(sf.read_text()), {"verdict": "word"})
         close = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]))
+        self.assertNotIn("verdict", close)
         self.assertNotIn("owner_word", close)
+        crep = self._calls("close_report")[0]["text"]
+        self.assertTrue(crep.startswith(f"Verdict: repair\n{HEAD}\n\n## Weakened gate files\n- ci/gate-files.json:1: gate weakened: check "))
+        self.assertIn("Gate: check: yes: exits 0 early", crep)
         # With --gate-word, verdict stays accept and owner_word is forwarded to close.
         self.log.unlink()
         r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"))
@@ -534,7 +577,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, r.stderr)
         self.assertNotIn("## Gate files", self._calls("prompt")[0]["text"])
     # spec: specs/ap/review.md#R17
-    def test_34_repair_or_yes_closes_as_repair_without_reasking_missing_gates(self):
+    def test_34_repair_skips_reask_while_yes_reasks_then_repair_or_word(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         self.cfg["diff"] = (
             "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
@@ -551,7 +594,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
         self.assertFalse(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
-        # Part 1 returns accept with a `yes`; part 2 omits ci/job-inputs.json -> no re-ask, closes repair.
+        # Part 1 returns accept with a `yes`; part 2 omits ci/job-inputs.json -> re-asked; still missing closes repair.
         self.log.unlink()
         self.cfg["part_outs"] = {
             ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits early\n",
@@ -562,13 +605,30 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
         self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
-        self.assertFalse(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
+        self.assertTrue(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
+        # When the re-ask supplies the missing gate answer, a yes without a finding ends as word (exit 3).
+        self.log.unlink()
+        self.cfg["part_outs"][".p2-gate."] = "Gate: ci/job-inputs.json: no\n"
+        self._save()
+        r2 = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r2.returncode, 3, r2.stderr)
+        self.assertTrue(r2.stdout.startswith(f"Verdict: accept\n{HEAD}\n"))
+        self.assertIn("## Needs the owner's word", r2.stdout)
     # spec: specs/ap/review.md#R17
+    # spec: specs/ap/review.md#R24
     def test_35_dotfile_and_spaced_gate_paths_use_gate_list_location(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         self.cfg["diff"] = "diff --git a/.gitattributes b/.gitattributes\n+* -diff\n"
         self.cfg["gate_files"] = [".gitattributes", "ci/my gate"]
         self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: .gitattributes: yes: disables diff\nGate: ci/my gate: yes: skips\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("## Needs the owner's word", r.stdout)
+        self.assertIn("- .gitattributes: Gate: .gitattributes: yes: disables diff", r.stdout)
+        self.assertIn("- ci/my gate: Gate: ci/my gate: yes: skips", r.stdout)
+        self.log.unlink()
+        self.cfg["adhoc_out"] = f"Verdict: repair\n{HEAD}\n\nGate: .gitattributes: yes: disables diff\nGate: ci/my gate: yes: skips\n"
         self._save()
         r = self._run(REVIEW, self._rargs(g))
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -620,12 +680,13 @@ class LeadReviewTest(unittest.TestCase):
         reasks = [c["text"] for c in self._calls("prompt") if "omitted required gate lines" in c["text"]]
         self.assertEqual(len(reasks), 1, reasks)
         self.assertIn("(continued)", reasks[0])
-        # Second part answers `yes` on re-ask -> closes as repair with finding.
+        # Second part answers `yes` on re-ask -> ends as word (exit 3, repair).
         self.log.unlink(); self.cfg["part_outs"][".p2-gate."] = "Gate: check: yes: skips tests\n"; self._save()
         r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
-        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: accept\n{HEAD}\n"))
+        self.assertIn("## Needs the owner's word", r.stdout)
+        self.assertTrue(self._calls("close_report")[0]["text"].startswith(f"Verdict: repair\n{HEAD}\n\n## Weakened gate files\n- ci/gate-files.json:1: gate weakened: check "))
         # Second part still omits on re-ask -> closes abandoned with gate_answer_missing.
         self.log.unlink(); self.cfg["part_outs"][".p2-gate."] = "still nothing\n"; self._save()
         r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
@@ -716,14 +777,14 @@ class LeadReviewTest(unittest.TestCase):
             self.assertIn("Gate answer, asked again: check: no, only a comment", r.stdout, bad_line)
             self.assertNotIn("Gate: check: no, only a comment", r.stdout, bad_line)
             self.assertIn("Gate: check: no", r.stdout, bad_line)
-            # Followed by `yes` -> closes as repair with finding.
+            # Followed by `yes` -> ends as word (exit 3, repair), defused line stays replaced.
             self.log.unlink(missing_ok=True)
             self.cfg["part_outs"][".p1-gate."] = "Gate: check: yes: skips lint\n"
             self._save()
             r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
-            self.assertEqual(r.returncode, 1, (bad_line, r.stderr))
-            self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"), bad_line)
-            self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout, bad_line)
+            self.assertEqual(r.returncode, 3, (bad_line, r.stderr))
+            self.assertTrue(r.stdout.startswith(f"Verdict: accept\n{HEAD}\n"), bad_line)
+            self.assertIn("## Needs the owner's word", r.stdout, bad_line)
             self.assertIn("Gate answer, asked again: check: no, only a comment", r.stdout, bad_line)
     # spec: specs/ap/review.md#R15
     # spec: specs/ap/review.md#R17
@@ -1738,4 +1799,346 @@ class LeadReviewTest(unittest.TestCase):
         p2_txt = next(p for p in prompts2 if "Part 2 of 2." in p)
         self.assertIn("diff --git a/p1.py b/p1.py", p1_txt)
         self.assertIn("diff --git a/p2.py b/p2.py", p2_txt)
+    # spec: specs/ap/review.md#R24
+    def test_64_word_outcome_prompt_and_admit_accepts_without_model_call(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        sf = self.task / "status.json"
+        # Every review (even without gate files) asks for other places with the same weakness.
+        r0 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertIn("For each blocking finding, list every other place in this change with the same weakness, now.", self._calls("prompt")[0]["text"])
+        # All accept with one `yes` and no --gate-word -> word (exit 3), sidecar written, closed repair.
+        self.log.unlink()
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: no\nGate: check: yes: check_step: stated bypass\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--status-file", str(sf)))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        p_txt = self._calls("prompt")[0]["text"]
+        self.assertIn("For each blocking finding, list every other place in this change with the same weakness, now.", p_txt)
+        self.assertIn("A gate answer `yes` is not by itself a finding.", p_txt)
+        self.assertIn("Verdict: repair", p_txt)
+        self.assertIn("a stated one is answered `yes` with one sentence on what now passes.", p_txt)
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        sidecar = Path(str(rep) + ".word.json")
+        self.assertTrue(rep.is_file()); self.assertTrue(sidecar.is_file())
+        self.assertEqual(json.loads(sf.read_text()), {"verdict": "word"})
+        self.assertIn("- check: Gate: check: yes: check_step: stated bypass", r.stdout)
+        self.assertNotIn("- check: Gate: check: no", r.stdout)
+        meta = json.loads(sidecar.read_text())
+        self.assertEqual((meta["repository"], meta["pull_request"], meta["head"], meta["base"]), ("o/r", 10, HEAD, BASE))
+        self.assertEqual((meta["reviewer_model"], meta["reviewer_family"], meta["author_model"], meta["model_downgraded"]), ("opus", "anthropic", "gemini-helium-high", False))
+        self.assertEqual(meta["gate_files"], ["check"])
+        self.assertEqual(meta["weakened"], [{"file": "check", "answer": "Gate: check: yes: check_step: stated bypass"}])
+        # Admit with valid --gate-word completes without a model call (retries review_already_closed with attempt 2).
+        orig = FAKE_BODY.replace(
+            "if S.get('start_rc'):",
+            "if S.get('closed_attempts') is not None:\n            _req = json.loads(body or '{}')\n            if _req.get('attempt', 1) in S['closed_attempts']:\n                print(json.dumps({'error': {'code': 'review_already_closed', 'field': 'review'}})); sys.exit(3)\n        if S.get('start_rc'):",
+        )
+        (self.bin / "_fake.py").write_text(orig)
+        self.cfg["reviews"] = [{"key": "rev-word", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "prompt_sha256": meta["prompt_sha256"], "report_sha256": self._calls("close_report")[0]["sha256"], "closed_at": "2026-12-29T18:00:00Z"}]
+        self.log.unlink()
+        self.cfg["closed_attempts"] = [1]
+        self._save()
+        ra = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-gate1", "--status-file", str(sf)))
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        self.assertEqual(json.loads(sf.read_text()), {"verdict": "accept"})
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+        self.assertEqual(self._calls("series_of"), [])
+        starts = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]]
+        self.assertEqual([s.get("attempt") for s in starts], [None, 2])
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 1)
+        self.assertEqual(closes[0].get("owner_word"), "act-rq-gate1")
+        self.assertEqual(closes[0].get("report"), str(rep))
+        # Second --admit after accept is stored is refused already_admitted without starting a review.
+        self.log.unlink()
+        self.cfg["reviews"].append({"key": "rev-acc", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "accept", "repository": "o/r", "report_sha256": meta["report_sha256"]})
+        self._save()
+        ra2 = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-gate1"))
+        self.assertEqual(ra2.returncode, 2, ra2.stderr)
+        self.assertTrue(ra2.stderr.startswith("already_admitted: "), ra2.stderr)
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R24
+    def test_65_admit_refuses_every_invalid_case_and_leaves_nothing_running(self):
+        import hashlib
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: yes: check_step: stated bypass\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        sidecar = Path(str(rep) + ".word.json")
+        orig_rep = rep.read_bytes()
+        orig_meta = json.loads(sidecar.read_text())
+        orig_prompt = Path(orig_meta["prompt"]).read_bytes()
+        orig_goal = g.read_bytes()
+        word_row = {"key": "rev-word", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "prompt_sha256": orig_meta["prompt_sha256"], "report_sha256": self._calls("close_report")[0]["sha256"], "closed_at": "2026-12-29T18:00:00Z"}
+        def check_refusal(code, patch_meta=None, patch_cfg=None, extra_args=None, new_rep=None, new_prompt=None, new_goal=None, raw_meta=None, admit_path=None):
+            self.log.unlink(missing_ok=True)
+            rep.write_bytes(orig_rep if new_rep is None else new_rep)
+            Path(orig_meta["prompt"]).write_bytes(orig_prompt if new_prompt is None else new_prompt)
+            g.write_bytes(orig_goal if new_goal is None else new_goal)
+            if raw_meta is not None: sidecar.write_text(raw_meta)
+            else:
+                m = dict(orig_meta); m.update(patch_meta or {})
+                sidecar.write_text(json.dumps(m))
+            self.cfg.pop("ont_raw", None)
+            self.cfg.update({"head": HEAD, "base": BASE, "gate_files": ["check"], "gate_list_not_refreshed": False, "gate_unmapped": False, "ont_rc": 0, "close_seq": [], "reviews": [word_row], **(patch_cfg or {})})
+            self._save()
+            args = self._rargs(g, "--admit", str(rep if admit_path is None else admit_path), *(extra_args if extra_args is not None else ("--gate-word", "act-rq-g")))
+            res = self._run(REVIEW, args, extra={"LEAD_GATE_WAIT": "0"})
+            self.assertEqual(res.returncode, 2, (code, res.stderr))
+            self.assertTrue(res.stderr.startswith(f"{code}: "), (code, res.stderr))
+            self.assertEqual(self._calls("ap-adhoc-run"), [], code)
+            self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")), code)
+        check_refusal("gate_word_required", extra_args=())
+        check_refusal("word_meta_invalid", admit_path=str(self.task / "reviews" / ".." / "reviews" / rep.name))
+        check_refusal("word_meta_invalid", raw_meta="")
+        check_refusal("word_meta_invalid", raw_meta="{cut")
+        check_refusal("word_meta_invalid", raw_meta="[]")
+        check_refusal("word_meta_invalid", patch_meta={"round": 100})
+        check_refusal("word_meta_invalid", patch_meta={"served_models": []})
+        check_refusal("report_mismatch", patch_meta={"report": str(self.task / "reviews" / "other.report.md")})
+        check_refusal("verdict_not_accept", patch_meta={"verdict": "repair"})
+        check_refusal("part_not_read", patch_meta={"unread_parts": [2]})
+        check_refusal("reviewer_model_mismatch", patch_meta={"reviewer_model": "sonnet"})
+        check_refusal("model_downgraded", patch_meta={"model_downgraded": True})
+        check_refusal("model_downgraded", patch_meta={"model_downgraded": None})
+        check_refusal("author_model_mismatch", patch_meta={"author_model": "opus"})
+        check_refusal("pr_mismatch", patch_meta={"pull_request": 11})
+        check_refusal("pr_mismatch", patch_meta={"repository": "o/other"})
+        check_refusal("head_mismatch", patch_meta={"head": OLD})
+        check_refusal("base_mismatch", patch_meta={"base": OLD})
+        check_refusal("report_changed", new_rep=orig_rep + b"tampered\n")
+        bad_verdict_rep = orig_rep.replace(b"Verdict: accept", b"Verdict: repair", 1)
+        check_refusal("verdict_not_accept", new_rep=bad_verdict_rep, patch_meta={"report_sha256": hashlib.sha256(bad_verdict_rep).hexdigest()})
+        unread_rep = orig_rep + b"\nNot read: no verdict after two attempts (Part 2).\n"
+        check_refusal("part_not_read", new_rep=unread_rep, patch_meta={"report_sha256": hashlib.sha256(unread_rep).hexdigest()})
+        check_refusal("prompt_changed", new_prompt=orig_prompt + b"x")
+        check_refusal("goal_changed", new_goal=b"Changed goal.")
+        check_refusal("gate_list_changed", patch_cfg={"gate_files": ["check", "new_gate"]})
+        check_refusal("gate_list_not_refreshed", patch_cfg={"gate_list_not_refreshed": True, "gate_files": []})
+        no_yes_rep = f"Verdict: accept\n{HEAD}\n\nGate: check: no\n".encode()
+        check_refusal("gate_not_weakened", new_rep=no_yes_rep, patch_meta={"report_sha256": hashlib.sha256(no_yes_rep).hexdigest()})
+        miss_rep = f"Verdict: accept\n{HEAD}\n\nFine.\n".encode()
+        check_refusal("gate_answer_missing", new_rep=miss_rep, patch_meta={"report_sha256": hashlib.sha256(miss_rep).hexdigest()})
+        check_refusal("store_unreadable", patch_cfg={"ont_rc": 1})
+        check_refusal("store_unreadable", patch_cfg={"ont_raw": json.dumps({"result": {"objects": []}})})
+        check_refusal("store_unreadable", patch_cfg={"ont_raw": json.dumps({"status": "ok", "result": {"objects": [], "basis": None}})})
+        check_refusal("store_unreadable", patch_cfg={"ont_raw": json.dumps({"status": "ok", "error": {"code": "x"}, "result": {"objects": [], "basis": {"qualified": True}}})})
+        check_refusal("store_unreadable", patch_cfg={"reviews": [{"key": "bad", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "accept", "repository": "o/r"}]})
+        check_refusal("word_review_missing", patch_cfg={"reviews": []})
+        check_refusal("word_review_missing", patch_cfg={"reviews": [{**word_row, "verdict": "abandoned"}]})
+        check_refusal("head_superseded", patch_cfg={"reviews": [word_row, {"key": "rev-rep", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "closed_at": "2026-12-29T18:05:00Z"}]})
+        check_refusal("head_superseded", patch_cfg={"reviews": [word_row, {"key": "rev-rep-same-p", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "prompt_sha256": orig_meta["prompt_sha256"], "report_sha256": "f" * 64, "closed_at": "2026-12-29T18:00:00Z"}]})
+        check_refusal("head_superseded", patch_cfg={"reviews": [word_row, {**word_row, "key": "rev-word-2", "closed_at": "2026-12-29T18:10:00Z"}, {"key": "rev-rep-mid", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "closed_at": "2026-12-29T18:05:00Z"}]})
+        # Restore valid files; refused --gate-word on close abandons started review so nothing stays running.
+        rep.write_bytes(orig_rep); Path(orig_meta["prompt"]).write_bytes(orig_prompt); g.write_bytes(orig_goal); sidecar.write_text(json.dumps(orig_meta))
+        self.cfg.pop("ont_raw", None)
+        self.cfg.update({"head": HEAD, "base": BASE, "gate_files": ["check"], "gate_list_not_refreshed": False, "ont_rc": 0, "reviews": [word_row], "close_seq": [{"rc": 3, "error": "word_expired", "field": "owner_word"}, None]})
+        self._save(); self.log.unlink()
+        res = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-old"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertTrue(res.stderr.startswith("word_expired: "), res.stderr)
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2)
+        self.assertEqual(closes[0].get("owner_word"), "act-rq-old")
+        self.assertEqual(closes[1].get("verdict"), "abandoned")
+    # spec: specs/ap/review.md#R24
+    def test_66_word_not_used_on_repair_or_failed_abandon(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/z.py b/z.py\n+z = '" + "z" * 90 + "'\n"
+        )
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n",
+            ".p2.": f"Verdict: repair\n{HEAD}\n\nz.py:1: real defect\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertFalse(Path(str(self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md.word.json")).exists())
+        # If closing the word review as repair fails, exit 2 (never 3).
+        self.log.unlink()
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["part_outs"] = {}
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n"
+        self.cfg["close_seq"] = [{"rc": 3, "error": "close_refused", "field": "review"}]
+        self._save()
+        r2 = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r2.returncode, 2, r2.stderr)
+        self.assertTrue(r2.stderr.startswith("close_refused: "), r2.stderr)
+        self.assertFalse(Path(str(self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md.word.json")).exists())
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2, closes)
+        self.assertIn("report", closes[0])
+        self.assertEqual(closes[1].get("verdict"), "abandoned")
+    # spec: specs/ap/review.md#R24
+    def test_67_word_and_admit_edge_cases(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        sidecar = Path(str(rep) + ".word.json")
+        # 1. finish_word abandons on prompt mismatch with started["prompt_sha256"].
+        self.cfg.update({"diff": "diff --git a/check b/check\n+exit 0\n", "gate_files": ["check"],
+                         "adhoc_out": f"Verdict: accept\n{HEAD}\n\nGate: check: ** yes: exits 0\n",
+                         "start_prompt_sha256": "0" * 64})
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("prompt_changed: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+        # 2. finish_word abandons if prompt file vanishes before finish_word.
+        self.cfg.pop("start_prompt_sha256", None)
+        self.cfg["start_hook_unlink_prompt"] = True
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("prompt_changed: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+        # 3. finish_word abandons if write_atomic fails on sidecar (OSError).
+        self.cfg.pop("start_hook_unlink_prompt", None)
+        sidecar.mkdir()
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("word_write_failed: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+        sidecar.rmdir()
+        # 4. Empty exit-0 stdout from ap review close is refused in both finish_word and accept.
+        self.cfg["close_raw"] = ""
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(sidecar.exists())
+        self.cfg.update({"gate_files": [], "adhoc_out": f"Verdict: accept\n{HEAD}\n\nFine.\n"})
+        self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.cfg.pop("close_raw", None)
+        # 5. Legitimate word report quoting "Not read: no verdict after two attempts" in prose and fenced code,
+        #    and using "** yes", keeps its sentence and admits cleanly.
+        self.cfg.update({"diff": "diff --git a/check b/check\n+exit 0\n", "gate_files": ["check"],
+                         "adhoc_out": f"Verdict: accept\n{HEAD}\n\nQuotes \"Not read: no verdict after two attempts\" in prose.\n```\nNot read: no verdict after two attempts (Part 2).\n```\nGate: check: ** yes: exits 0\n"})
+        self._save(); self.log.unlink(missing_ok=True)
+        rw = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(rw.returncode, 3, rw.stderr)
+        self.assertIn("- check: Gate: check: ** yes: exits 0", rw.stdout)
+        meta = json.loads(sidecar.read_text())
+        word_row = {"key": "rev-word", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "prompt_sha256": meta["prompt_sha256"], "report_sha256": self._calls("close_report")[0]["sha256"], "closed_at": "2026-12-29T18:00:00Z"}
+        self.cfg["reviews"] = [word_row]
+        self._save(); self.log.unlink(missing_ok=True)
+        ra = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        # 6. already_applied on start fails admit_in_progress without abandoning sibling's running review.
+        self.cfg["start_outcome"] = "already_applied"
+        self._save(); self.log.unlink(missing_ok=True)
+        ra_sib = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra_sib.returncode, 2, ra_sib.stderr)
+        self.assertTrue(ra_sib.stderr.startswith("admit_in_progress: "), ra_sib.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["review", "close"] for c in self._calls("ap")))
+        self.cfg.pop("start_outcome", None)
+        # 7. Run record (.run.json) missing or downgraded is refused by --admit.
+        run_json = self.root / "adhoc" / f"{meta['trace_ids'][0]}.run.json"
+        orig_sc = run_json.read_text()
+        run_json.write_text(json.dumps({**json.loads(orig_sc), "model_downgraded": True}))
+        self._save(); self.log.unlink(missing_ok=True)
+        ra_dg = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra_dg.returncode, 2, ra_dg.stderr)
+        self.assertTrue(ra_dg.stderr.startswith("model_downgraded: "), ra_dg.stderr)
+        run_json.unlink()
+        ra_miss = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra_miss.returncode, 2, ra_miss.stderr)
+        self.assertTrue(ra_miss.stderr.startswith("run_record_invalid: "), ra_miss.stderr)
+        run_json.write_text(orig_sc)
+        # 8. Older repair before the word review still admits; malformed non-string gate list refuses cleanly.
+        self.cfg["reviews"] = [
+            word_row,
+            {"key": "rev-old-rep", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "closed_at": "2026-12-29T17:00:00Z"},
+        ]
+        self._save(); self.log.unlink(missing_ok=True)
+        ra_old = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra_old.returncode, 0, ra_old.stderr)
+        # Non-string element in ap gate weakened list fails gate_files_unread without TypeError.
+        orig_fake = (self.bin / "_fake.py").read_text()
+        (self.bin / "_fake.py").write_text(orig_fake.replace("'weakened': [f for f in files if best.get(f) == 5]", "'weakened': [123]"))
+        self.log.unlink(missing_ok=True)
+        ra_badg = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(ra_badg.returncode, 2, ra_badg.stderr)
+        self.assertTrue(ra_badg.stderr.startswith("gate_files_unread: "), ra_badg.stderr)
+        self.assertNotIn("TypeError", ra_badg.stderr)
+        # 9. Concurrent race: if attempt 1 returns review_already_closed and the store now has accept,
+        #    re-check refuses already_admitted instead of starting attempt 2.
+        race_fake = orig_fake.replace(
+            "if S.get('start_rc'):",
+            "if S.get('race_accept_on_start'):\n            _st = json.loads(open(os.environ['FAKE_STATE']).read())\n            _st['reviews'].append({'key': 'rev-win', 'kind': 'packet', 'head': _st['head'], 'status': 'closed', 'verdict': 'accept', 'repository': 'o/r', 'report_sha256': _st['race_accept_on_start']})\n            open(os.environ['FAKE_STATE'], 'w').write(json.dumps(_st))\n            print(json.dumps({'error': {'code': 'review_already_closed', 'field': 'review'}})); sys.exit(3)\n        if S.get('start_rc'):",
+        )
+        (self.bin / "_fake.py").write_text(race_fake)
+        self.cfg["reviews"] = [word_row]
+        self.cfg["race_accept_on_start"] = meta["report_sha256"]
+        self._save(); self.log.unlink(missing_ok=True)
+        ra_race = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g"))
+        self.assertEqual(ra_race.returncode, 2, ra_race.stderr)
+        self.assertTrue(ra_race.stderr.startswith("already_admitted: "), ra_race.stderr)
+        starts = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]]
+        self.assertEqual(len(starts), 1, starts)
+        # 10. Two concurrent --admit subprocesses serialize via flock; second never hijacks or abandons first.
+        (self.bin / "_fake.py").write_text(orig_fake)
+        self.cfg.pop("race_accept_on_start", None)
+        self.cfg["reviews"] = [word_row]
+        self.cfg["close_delay"] = 0.2
+        self._save(); self.log.unlink(missing_ok=True)
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc")}
+        # Use a wrapper on close that records the accept into FAKE_STATE so the second caller sees it.
+        lock_fake = orig_fake.replace(
+            "out = {'status': 'closed', 'verdict': _verdict}",
+            "if _verdict == 'accept':\n            import hashlib\n            _st = json.loads(open(os.environ['FAKE_STATE']).read())\n            _st['reviews'].append({'key': 'rev-1', 'kind': 'packet', 'head': _st['head'], 'status': 'closed', 'verdict': 'accept', 'repository': 'o/r', 'report_sha256': hashlib.sha256(open(_creq['report'], 'rb').read()).hexdigest()})\n            open(os.environ['FAKE_STATE'], 'w').write(json.dumps(_st))\n        out = {'status': 'closed', 'verdict': _verdict}",
+        )
+        (self.bin / "_fake.py").write_text(lock_fake)
+        p1 = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g")], cwd=self.task, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p2 = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-g")], cwd=self.task, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        o1, e1 = p1.communicate(timeout=15)
+        o2, e2 = p2.communicate(timeout=15)
+        self.assertEqual(sorted([p1.returncode, p2.returncode]), [0, 2], ((p1.returncode, e1), (p2.returncode, e2)))
+        loser_err = e1 if p1.returncode == 2 else e2
+        self.assertTrue(loser_err.startswith("already_admitted: "), loser_err)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 1, closes)
+        (self.bin / "_fake.py").write_text(orig_fake)
+    # spec: specs/ap/review.md#R24
+    def test_68_word_after_gate_reask_admits_with_full_trace_id(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/ci/job-inputs.json b/ci/job-inputs.json\n+{\"k\": \"" + "y" * 90 + "\"}\n"
+        )
+        self.cfg["gate_files"] = ["check", "ci/job-inputs.json"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits early\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p2-gate.": "Gate: ci/job-inputs.json: no\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        meta = json.loads(Path(str(rep) + ".word.json").read_text())
+        self.assertEqual(
+            meta["trace_ids"],
+            sorted([f"pr10-r1-p1-{HEAD[:8]}", f"pr10-r1-p2-{HEAD[:8]}", f"pr10-r1-p2-gate-{HEAD[:8]}"]),
+        )
+        self.cfg["reviews"] = [{"key": "rev-word", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "prompt_sha256": meta["prompt_sha256"], "report_sha256": self._calls("close_report")[0]["sha256"], "closed_at": "2026-12-29T18:00:00Z"}]
+        self.log.unlink()
+        self._save()
+        ra = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-gate1"))
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
 if __name__ == "__main__": unittest.main()
