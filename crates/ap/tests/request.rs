@@ -48,8 +48,10 @@ struct F {
     refused_reused: usize,
     /// Fail `ont log` calls when true (simulates transient read failure).
     fail_log: bool,
-    /// Fail `ont search` calls when true (simulates store refusing the line-use query).
-    fail_search: bool,
+    /// Fail `ont search` calls for `agy_line_use` (`said_at` and `words_verified`).
+    fail_line_use: bool,
+    /// Answer `basis.qualified = false` for `agy_line_use` (`said_at` and `words_verified`).
+    unqualified_line_use: bool,
     /// Fail `ont search` calls whose filter contains a `said_at` equality leaf.
     fail_search_on_said_at: bool,
     /// The next this many calls answer `store_busy`.
@@ -106,7 +108,8 @@ impl F {
             applied_log: BTreeMap::new(),
             refused_reused: 0,
             fail_log: false,
-            fail_search: false,
+            fail_line_use: false,
+            unqualified_line_use: false,
             fail_search_on_said_at: false,
             busy: 0,
             pauses: 0,
@@ -335,7 +338,11 @@ impl F {
     fn search(&self, body: &Value) -> Answer {
         let all = body["where"]["all"].as_array().unwrap();
         let has_said_at = all.iter().any(|c| c["eq"][0].as_str() == Some("said_at"));
-        if self.fail_search || (self.fail_search_on_said_at && has_said_at) {
+        let is_line_use = has_said_at
+            && all
+                .iter()
+                .any(|c| c["eq"][0].as_str() == Some("words_verified"));
+        if (self.fail_line_use && is_line_use) || (self.fail_search_on_said_at && has_said_at) {
             return Err(Failure {
                 code: "process_failed",
                 field: "ont".into(),
@@ -373,8 +380,9 @@ impl F {
                     .iter()
                     .any(|c| o.get(c["eq"][0].as_str().unwrap()).is_none())
         });
+        let unqualified = self.unqualified || (self.unqualified_line_use && is_line_use);
         ok(
-            json!({"basis": {"qualified": !(self.unqualified || lacks)}, "objects": found[from..to],
+            json!({"basis": {"qualified": !(unqualified || lacks)}, "objects": found[from..to],
             "continuation": next}),
         )
     }
@@ -7965,9 +7973,9 @@ fn r30_antigravity_stop_raises_one_request_per_unrecorded_typed_line() {
             .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
         f.wall = wall_at("2026-11-16T10:00:05Z");
         if mode == "fail" {
-            f.fail_search = true;
+            f.fail_line_use = true;
         } else {
-            f.unqualified = true;
+            f.unqualified_line_use = true;
         }
         let out_err = hook(&mut f, None, &pre).unwrap();
         assert!(
