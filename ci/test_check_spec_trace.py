@@ -594,7 +594,7 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
             ),
             "tests/a.rs": f"// {cite(A, 1)}\n// {cite(A, 2)}\n// {cite(A, 3)}\n",
         })
-        r = run(str(self.root))
+        r = run(str(self.root), env={k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")})
         self.assertEqual(r.returncode, 1, r.stdout)
         lines = r.stdout.splitlines()[:-1]
         self.assertEqual(lines, [f"not_wrapped@{A}:1 python3 ci/check-spec-trace.py --wrap"])
