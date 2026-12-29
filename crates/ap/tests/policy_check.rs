@@ -1144,6 +1144,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         ])
     );
     assert_eq!(p["reviews"]["models"], json!(["opus"]));
+    assert_eq!(p["reviews"]["advice"], json!(["gemini-helium-*"]));
     assert!(
         p["reviews"].get("same_family_pairs").is_none(),
         "reviews.same_family_pairs is deleted"
@@ -3220,6 +3221,11 @@ fn reviews_member_parser_forms() {
         (json!({"compact_percent": 101}), "reviews.compact_percent"),
         (json!({"models": []}), "reviews.models"),
         (json!({"models": [""]}), "reviews.models"),
+        (json!({"advice": []}), "reviews.advice"),
+        (json!({"advice": [""]}), "reviews.advice"),
+        (json!({"advice": "gemini-helium-*"}), "reviews.advice"),
+        (json!({"advice": ["a*b*c*"]}), "reviews.advice"),
+        (json!({"advice": ["bad model"]}), "reviews.advice"),
         (json!({"next_accounts": []}), "reviews.next_accounts"),
         (
             json!({"next_accounts": ["relative"]}),
@@ -3256,6 +3262,7 @@ fn reviews_member_parser_forms() {
         "compact_window": 1_000_000,
         "compact_percent": 1,
         "models": ["opus", "sonnet"],
+        "advice": ["gemini-helium-*"],
         "directory": "/var/lib/agent-platform/reviews",
     });
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
@@ -3679,6 +3686,7 @@ fn policy_admits_neon_backend_keeps_opus_review_and_frontend() {
         );
     }
     assert_eq!(p["reviews"]["models"], json!(["opus"]));
+    assert_eq!(p["reviews"]["advice"], json!(["gemini-helium-*"]));
     assert_eq!(p["front_end"]["writers"], json!(["opus"]));
     assert_eq!(
         p["quota_routing"]["tiers"]["review_large"],

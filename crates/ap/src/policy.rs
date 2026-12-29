@@ -437,6 +437,30 @@ pub(crate) fn parse_review_models(v: &Value) -> Result<Vec<String>, Failure> {
     }
     Ok(out)
 }
+/// Parse and validate `reviews.advice` (`specs/ap/policy.md` R5, R12): 1 to 64 model patterns
+/// (form as in `models.allowed`, with at most two `*`).
+pub(crate) fn parse_review_advice(v: &Value) -> Result<Vec<String>, Failure> {
+    let list = v
+        .as_array()
+        .filter(|l| (1..=64).contains(&l.len()))
+        .ok_or_else(|| {
+            invalid_member(
+                "reviews.advice",
+                "is not an array of 1 to 64 model patterns",
+            )
+        })?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(p) = item.as_str().filter(|p| run::model_name(p, true)) else {
+            return Err(invalid_member(
+                "reviews.advice",
+                "holds an entry of the wrong form",
+            ));
+        };
+        out.push(p.to_owned());
+    }
+    Ok(out)
+}
 /// The optional `reviews.models` list of a policy JSON object (`specs/ap/policy.md` R12).
 pub(crate) fn review_models(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
     match policy
@@ -667,6 +691,10 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
             }),
             "models" => {
                 parse_review_models(v)?;
+                true
+            }
+            "advice" => {
+                parse_review_advice(v)?;
                 true
             }
             "rank" => {
