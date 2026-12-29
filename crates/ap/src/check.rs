@@ -34,7 +34,7 @@ const PROBE: &str = r#"e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >
 /// The only variables of this process that a `tailscale` child gets (R7): not `LANG` or `LC_*`, which
 /// the ssh client's default `SendEnv` would send to the PC, nor an agent socket.
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
-const DEFAULT_TIMEOUT: u64 = 2_700;
+const DEFAULT_TIMEOUT: u64 = 2_580;
 const MAX_TIMEOUT: u64 = 14_400;
 /// How long a call that waits for the PC pauses between two looks at it (R4).
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
@@ -840,7 +840,15 @@ pub(crate) fn cloud_only_env(raw: Option<&OsStr>) -> Result<bool, Failure> {
 }
 /// `[--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [--cloud-only] [-- <command> [<arg>...]]` (R1, R52).
 pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
-    let usage = || fail("usage", "args", Value::Null);
+    let usage = || {
+        fail(
+            "usage",
+            "args",
+            json!(
+                "ap check [--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]"
+            ),
+        )
+    };
     let env_cloud_only = cloud_only_env(std::env::var_os("AP_CHECK_CLOUD_ONLY").as_deref())?;
     let mut rest = argv;
     let mut cloud_only_flag = false;
@@ -852,25 +860,26 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
     if first.as_bytes().starts_with(b"-") {
         return Err(usage());
     }
-    let dir = (first.to_str())
-        .filter(|d| d.starts_with('/'))
-        .ok_or_else(|| invalid_input("dir"))?;
-    let mut timeout = DEFAULT_TIMEOUT;
-    if rest.first().is_some_and(|a| a == "--timeout") {
-        let [_, value, more @ ..] = rest else {
-            return Err(usage());
-        };
-        timeout = (value.to_str())
-            .filter(|v| (1..=5).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()))
-            .and_then(|v| v.parse().ok())
-            .filter(|t| (1..=MAX_TIMEOUT).contains(t))
-            .ok_or_else(|| invalid_input("timeout"))?;
-        rest = more;
-    }
+    let dir = first.to_str().ok_or_else(|| invalid_input("dir"))?;
+    let mut timeout: Option<u64> = None;
     let mut reason = None;
     let (mut no_wait, mut here) = (false, false);
     while let Some(opt) = rest.first() {
-        if opt == "--reason" {
+        if opt == "--timeout" {
+            if timeout.is_some() {
+                return Err(usage());
+            }
+            let [_, value, more @ ..] = rest else {
+                return Err(usage());
+            };
+            let parsed = (value.to_str())
+                .filter(|v| (1..=5).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|v| v.parse().ok())
+                .filter(|t| (1..=MAX_TIMEOUT).contains(t))
+                .ok_or_else(|| invalid_input("timeout"))?;
+            timeout = Some(parsed);
+            rest = more;
+        } else if opt == "--reason" {
             // At most once: a second `--reason` is refused by its field, with or without a value.
             if reason.is_some() {
                 return Err(invalid_input("reason"));
@@ -917,6 +926,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             .ok_or_else(|| invalid_input("command"))?,
         _ => return Err(usage()),
     };
+    let mut timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
     // A stage's own cap, lock wait included (R10): `AP_CHECK_MAX_SECONDS`, a whole number of seconds
     // from 1; unset, empty or any other text changes nothing.
     if let Some(cap) = std::env::var("AP_CHECK_MAX_SECONDS")
@@ -4775,18 +4785,18 @@ pub fn parse_valid_w3c_traceparent(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-/// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:3195`).
+/// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:4332`).
 /// Prepends validated 55-byte lowercase hex `TRACEPARENT` when present.
 pub fn format_pc_env_prefix(pc: &Pc, traceparent: Option<&str>) -> String {
     let valid_tp = traceparent.and_then(parse_valid_w3c_traceparent);
     match valid_tp {
         Some(tp) => format!(
-            "TRACEPARENT={tp} AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
-            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+            "TRACEPARENT={tp} AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} AP_MIN_AVAILABLE_MB={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds, pc.min_available_mb
         ),
         None => format!(
-            "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
-            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+            "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} AP_MIN_AVAILABLE_MB={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds, pc.min_available_mb
         ),
     }
 }
