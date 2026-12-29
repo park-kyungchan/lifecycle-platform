@@ -21,7 +21,7 @@ The size decides the rest:
 
 - **S**: one pull request, and a revert undoes it.
 - **M**: several pull requests, or a contract that two workers share.
-- **H**: hard to undo: the list of the skill `lead`, step Design.
+- **H**: hard to undo: the list of the skill `lead`, "Decide".
 - **A**: a real act of the Academy, without code.
 
 | Step | What it leaves | Where | Left out when |
