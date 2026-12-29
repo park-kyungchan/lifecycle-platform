@@ -676,6 +676,7 @@ fn usage_and_cli_envelope() {
     );
     let help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "--help"])
+        .env("AP_CALLS_LOG", "")
         .output()
         .unwrap();
     assert!(help.status.success());
@@ -685,6 +686,7 @@ fn usage_and_cli_envelope() {
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "close"])
+        .env("AP_CALLS_LOG", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -958,6 +960,7 @@ fn r1_review_accept_is_no_verb() {
     let answer = |verb: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(["review", verb])
+            .env("AP_CALLS_LOG", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2571,399 +2574,256 @@ fn r5_dependabot_author_family_is_refused_invalid_input() {
 
 // spec: specs/ap/review.md#R10
 #[test]
-fn r10_start_auto_links_unique_open_unit_by_branch() {
-    fn pr_with_branch(head: &str, branch: &str, is_cross_repo: bool) -> Step {
+fn r10_start_refuses_open_unit_by_branch() {
+    let pr_branch = |branch: &str, cross: bool| {
         step(
             "gh",
             "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
             Value::Null,
-            json!({
-                "state": "OPEN",
-                "baseRefName": "main",
-                "headRefOid": head,
-                "headRefName": branch,
-                "isCrossRepository": is_cross_repo,
-            }),
+            json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":branch,"isCrossRepository":cross}),
         )
-    }
-    fn search_units(branch: &str, units: Vec<Value>) -> Step {
+    };
+    let su = |branch: &str, units: Vec<Value>| {
         step(
             "ont",
             "search",
-            json!({"object_type": "unit", "where": {"all": [{"eq": ["branch", branch]}]}, "limit": 200}),
-            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
+            json!({"object_type":"unit","where":{"all":[{"eq":["branch",branch]}]},"limit":200}),
+            json!({"status":"ok","result":{"basis":{"qualified":true},"objects":units,"continuation":null}}),
         )
-    }
-    // Plain values: `get_of` wraps each one as the store does.
-    fn unit_fields(state: &str, repo: &str, intent: Option<&str>) -> Value {
-        let mut fields = json!({"state": state, "repository": repo});
-        if let Some(ik) = intent {
-            fields["intent"] = obj_id("intent", ik);
-        }
-        fields
-    }
-    fn obj_id(kind: &str, key: &str) -> Value {
-        json!({
-            "object_type": kind,
-            "namespace": {"instance": "vps://palantirkc", "account": "root"},
-            "native_key": key,
-        })
-    }
-    fn unit_obj(key: &str, state: &str, branch: &str, repo: &str, intent: Option<&str>) -> Value {
-        let mut fields = serde_json::Map::new();
-        fields.insert("state".into(), json!({"kind": "value", "value": state}));
-        fields.insert("branch".into(), json!({"kind": "value", "value": branch}));
-        fields.insert("repository".into(), json!({"kind": "value", "value": repo}));
-        if let Some(ik) = intent {
-            fields.insert(
-                "intent".into(),
-                json!({"kind": "value", "value": obj_id("intent", ik)}),
-            );
-        }
-        json!({
-            "id": obj_id("unit", key),
-            "head": {"fields": fields}
-        })
-    }
-
+    };
+    let uo = |k: &str, st: &str, br: &str, repo: &str| json!({"id":id_of("unit",k),"head":{"fields":{"state":{"kind":"value","value":st},"branch":{"kind":"value","value":br},"repository":{"kind":"value","value":repo}}}});
+    let detail = |k: &str| {
+        json!(format!(
+            "units are retired; end the unit {k} first (drop_unit), then review the pull request without it"
+        ))
+    };
     let ph = hash(b"Review this head\n");
     let req_id = format!(
         "rv-start-{}",
         &hash(format!("example\npacket\n{HEAD}\n{ph}").as_bytes())[..40]
     );
+    let plain = json!({"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"model":"model","effort":"high","prompt":PROMPT,"prompt_sha256":ph});
 
-    // 1. Unique active unit matching headRefName on a non-fork PR (ignoring dropped/merged/done) -> auto-links unit + intent.
-    let expected_params = json!({
-        "kind": "packet",
-        "head": HEAD,
-        "base": BASE,
-        "repository": "owner/repo",
-        "pull_request": 12,
-        "model": "model",
-        "effort": "high",
-        "prompt": PROMPT,
-        "prompt_sha256": ph,
-        "unit": obj_id("unit", "u-active"),
-        "intent": obj_id("intent", "int-1"),
-    });
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/autolink", false),
-        search_units(
-            "feat/autolink",
+    // Exact match ignores ended states and other repo; ambiguous refuses and names one; suffix fallback refuses open and ignores ended; no match and fork pass.
+    let cases = [
+        (
             vec![
-                unit_obj(
-                    "u-dropped",
-                    "dropped",
-                    "feat/autolink",
-                    "owner/repo",
-                    Some("int-old"),
-                ),
-                unit_obj(
-                    "u-merged",
-                    "merged",
-                    "feat/autolink",
-                    "owner/repo",
-                    Some("int-old"),
-                ),
-                unit_obj(
-                    "u-done",
-                    "done",
-                    "feat/autolink",
-                    "owner/repo",
-                    Some("int-old"),
-                ),
-                unit_obj(
-                    "u-other-repo",
-                    "running",
-                    "feat/autolink",
-                    "other/repo",
-                    Some("int-other"),
-                ),
-                unit_obj(
-                    "u-active",
-                    "running",
-                    "feat/autolink",
-                    "owner/repo",
-                    Some("int-1"),
+                search_reviews(vec![]),
+                pr_branch("feat/a", false),
+                su(
+                    "feat/a",
+                    vec![
+                        uo("u-d", "dropped", "feat/a", "owner/repo"),
+                        uo("u-m", "merged", "feat/a", "owner/repo"),
+                        uo("u-n", "done", "feat/a", "owner/repo"),
+                        uo("u-o", "running", "feat/a", "other/repo"),
+                        uo("u-active", "running", "feat/a", "owner/repo"),
+                    ],
                 ),
             ],
+            Some("u-active"),
         ),
-        apply("start_unit_review", req_id.clone(), expected_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 2. Ambiguous (two active units on same branch) -> leaves unit and intent omitted.
-    let plain_params = json!({
-        "kind": "packet",
-        "head": HEAD,
-        "base": BASE,
-        "repository": "owner/repo",
-        "pull_request": 12,
-        "model": "model",
-        "effort": "high",
-        "prompt": PROMPT,
-        "prompt_sha256": ph,
-    });
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/ambiguous", false),
-        search_units(
-            "feat/ambiguous",
+        (
             vec![
-                unit_obj(
-                    "u-1",
-                    "running",
-                    "feat/ambiguous",
-                    "owner/repo",
-                    Some("int-1"),
-                ),
-                unit_obj(
-                    "u-2",
-                    "accepted",
-                    "feat/ambiguous",
-                    "owner/repo",
-                    Some("int-2"),
+                search_reviews(vec![]),
+                pr_branch("feat/amb", false),
+                su(
+                    "feat/amb",
+                    vec![
+                        uo("u-1", "running", "feat/amb", "owner/repo"),
+                        uo("u-2", "accepted", "feat/amb", "owner/repo"),
+                    ],
                 ),
             ],
+            Some("u-1"),
         ),
-        apply("start_unit_review", req_id.clone(), plain_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 3. Zero matching units -> checks suffix key with get_of, leaves unit and intent omitted.
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/no-unit", false),
-        search_units("feat/no-unit", vec![]),
-        unavailable_get("unit", "no-unit"),
-        apply("start_unit_review", req_id.clone(), plain_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 4. Fork PR (isCrossRepository: true) -> fail-closed: skips unit search and leaves unit omitted.
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/autolink", true),
-        apply("start_unit_review", req_id.clone(), plain_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 5. Delegated R7 cap decision + auto-linked branch unit -> q-cap-* ask_question still fires before start_unit_review.
-    let dec_key = "dec-cap-autolink";
-    let del_key = "rq-del-autolink";
-    let intent_key = "int-1";
-    let intent_id = obj_id("intent", intent_key);
-    let mut r_cap = start_request();
-    r_cap["intent"] = intent_id.clone();
-    r_cap["again"] = json!(format!("{dec_key}: delegate approved one more round"));
-    let valid_decision = json!({
-        "kind": "approval_with_reason",
-        "basis": "review-cap owner/repo#12\nautolink cap test",
-        "intent": intent_id,
-        "at": "2026-11-14T09:00:00Z",
-        "request": obj_id("request", del_key),
-    });
-    let valid_delegation = json!({
-        "status": "current",
-        "kind": "delegation",
-        "words_verified": true,
-        "route": "intent",
-        "intent": intent_id,
-    });
-    let mut s = Script::new(vec![
-        search_reviews(three_repairs()),
-        unavailable_get("request", dec_key),
-        get_of("decision", dec_key, valid_decision),
-        get_of("request", del_key, valid_delegation),
-        pr_with_branch(HEAD, "feat/autolink", false),
-        search_units(
-            "feat/autolink",
-            vec![unit_obj(
-                "u-active",
-                "running",
-                "feat/autolink",
-                "owner/repo",
-                Some(intent_key),
-            )],
-        ),
-        validate_start_step(expected_params.clone(), true, &[]),
-        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
-        apply("start_unit_review", req_id.clone(), expected_params),
-    ]);
-    let (v, code) = execute(&mut s, "start", &r_cap).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 6. Exact `branch` match wins over `_key` fallback (never calls get_of for suffix).
-    let exact_params = json!({
-        "kind": "packet",
-        "head": HEAD,
-        "base": BASE,
-        "repository": "owner/repo",
-        "pull_request": 12,
-        "model": "model",
-        "effort": "high",
-        "prompt": PROMPT,
-        "prompt_sha256": ph,
-        "unit": obj_id("unit", "u-exact"),
-        "intent": obj_id("intent", "int-exact"),
-    });
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
-        search_units(
-            "feat/rs-merge-audit",
-            vec![unit_obj(
-                "u-exact",
-                "running",
-                "feat/rs-merge-audit",
-                "owner/repo",
-                Some("int-exact"),
-            )],
-        ),
-        apply("start_unit_review", req_id.clone(), exact_params),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 7. Ambiguous exact match (>1) fails closed and does NOT fall back to `_key`.
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
-        search_units(
-            "feat/rs-merge-audit",
+        (
             vec![
-                unit_obj(
-                    "u-exact-1",
-                    "running",
-                    "feat/rs-merge-audit",
-                    "owner/repo",
-                    Some("int-1"),
-                ),
-                unit_obj(
-                    "u-exact-2",
-                    "accepted",
-                    "feat/rs-merge-audit",
-                    "owner/repo",
-                    Some("int-2"),
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"running","repository":"owner/repo"}),
                 ),
             ],
+            Some("fb"),
         ),
-        apply("start_unit_review", req_id.clone(), plain_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 8. `<prefix>/<unit._key>` fallback reads the single unit by key with `store::get_of`.
-    let fb_params = json!({
-        "kind": "packet",
-        "head": HEAD,
-        "base": BASE,
-        "repository": "owner/repo",
-        "pull_request": 12,
-        "model": "model",
-        "effort": "high",
-        "prompt": PROMPT,
-        "prompt_sha256": ph,
-        "unit": obj_id("unit", "rs-merge-audit"),
-        "intent": obj_id("intent", "int-fb"),
-    });
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
-        search_units("feat/rs-merge-audit", vec![]),
-        get_of(
-            "unit",
-            "rs-merge-audit",
-            unit_fields("running", "owner/repo", Some("int-fb")),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"merged","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
         ),
-        apply("start_unit_review", req_id.clone(), fb_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 9. Fallback works when `branch` is absent on the unit and with nested slashes.
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "fix/deep/rs-merge-audit", false),
-        search_units("fix/deep/rs-merge-audit", vec![]),
-        get_of(
-            "unit",
-            "rs-merge-audit",
-            unit_fields("running", "owner/repo", Some("int-fb")),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"dropped","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
         ),
-        apply("start_unit_review", req_id.clone(), fb_params),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 10. Merged/dropped/done units are ignored by fallback; fork PRs never trigger fallback.
-    for state in ["merged", "dropped", "done"] {
-        let mut s = Script::new(vec![
-            search_reviews(vec![]),
-            pr_with_branch(HEAD, "feat/rs-merge-audit", false),
-            search_units("feat/rs-merge-audit", vec![]),
-            get_of(
-                "unit",
-                "rs-merge-audit",
-                unit_fields(state, "owner/repo", Some("int-old")),
-            ),
-            apply("start_unit_review", req_id.clone(), plain_params.clone()),
-        ]);
-        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-        assert_eq!((&v["status"], code), (&json!("started"), 0));
-        s.finish();
-    }
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/rs-merge-audit", true),
-        apply("start_unit_review", req_id.clone(), plain_params.clone()),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
-
-    // 11. Branch without `/` or empty suffix never calls `get_of` for fallback `_key`.
-    for branch in ["rs-merge-audit", "feat/"] {
-        let mut s = Script::new(vec![
-            search_reviews(vec![]),
-            pr_with_branch(HEAD, branch, false),
-            search_units(branch, vec![]),
-            apply("start_unit_review", req_id.clone(), plain_params.clone()),
-        ]);
-        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-        assert_eq!((&v["status"], code), (&json!("started"), 0));
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"done","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/no", false),
+                su("feat/no", vec![]),
+                unavailable_get("unit", "no"),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/a", true),
+                apply("start_unit_review", req_id, plain),
+            ],
+            None,
+        ),
+    ];
+    for (steps, want_key) in cases {
+        let mut s = Script::new(steps);
+        if let Some(k) = want_key {
+            assert_eq!(
+                refusal(&mut s, "start", &start_request(), "invalid_input", "unit"),
+                detail(k)
+            );
+        } else {
+            assert_eq!(execute(&mut s, "start", &start_request()).unwrap().1, 0);
+        }
         s.finish();
     }
 
-    // 12. Fallback unit belonging to another repository is rejected.
-    let mut s = Script::new(vec![
-        search_reviews(vec![]),
-        pr_with_branch(HEAD, "feat/other-repo-key", false),
-        search_units("feat/other-repo-key", vec![]),
-        get_of(
-            "unit",
-            "other-repo-key",
-            unit_fields("running", "other/repo", Some("int-other")),
-        ),
-        apply("start_unit_review", req_id, plain_params),
-    ]);
-    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    s.finish();
+    // Scale: >4,000 unrelated units still refuse exact and suffix matches via filtered search.
+    struct UnitStore {
+        units: Vec<Value>,
+        files: BTreeMap<String, Vec<u8>>,
+        branch: String,
+        saw_filter: bool,
+        saw_get: bool,
+    }
+    impl System for UnitStore {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
+            let reply = |ok: bool, v: Value| {
+                let bytes = serde_json::to_vec(&v).unwrap();
+                Ok(Reply {
+                    success: ok,
+                    exit: Some(if ok { 0 } else { 1 }),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            };
+            if program == "gh" {
+                return reply(
+                    true,
+                    json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":self.branch,"isCrossRepository":false}),
+                );
+            }
+            if program == "ont" && argv == ["search"] {
+                let objs = if body["object_type"] == "unit" {
+                    assert!(
+                        body["where"]["all"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!({"eq":["branch",self.branch]}))
+                    );
+                    self.saw_filter = true;
+                    self.units
+                        .iter()
+                        .filter(|o| o["head"]["fields"]["branch"]["value"] == self.branch)
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![]
+                };
+                return reply(
+                    true,
+                    json!({"status":"ok","result":{"basis":{"qualified":true},"objects":objs,"continuation":null}}),
+                );
+            }
+            if program == "ont" && argv == ["get"] {
+                self.saw_get = true;
+                let k = body["id"]["native_key"].as_str().unwrap_or("");
+                if let Some(u) = self.units.iter().find(|o| o["id"]["native_key"] == k) {
+                    return reply(
+                        true,
+                        json!({"status":"ok","result":{"objects":[{"id":u["id"],"head":"current","observations":[{"revision":"current","change":"update","fields":u["head"]["fields"]}]}]}}),
+                    );
+                }
+                return reply(false, json!({"status":"refused","code":"unavailable"}));
+            }
+            panic!("unexpected call: {program} {argv:?} {body}");
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    let mut units: Vec<Value> = (0..4_500usize)
+        .map(|i| {
+            uo(
+                &format!("u-{i}"),
+                "running",
+                &format!("feat/o-{i}"),
+                "owner/repo",
+            )
+        })
+        .collect();
+    units.push(uo("u-target", "running", "feat/target", "owner/repo"));
+    units.push(uo("suffix-target", "running", "unit/diff", "owner/repo"));
+    for (branch, key, want_get) in [
+        ("feat/target", "u-target", false),
+        ("feat/suffix-target", "suffix-target", true),
+    ] {
+        let mut s = UnitStore {
+            units: units.clone(),
+            files: BTreeMap::from([(PROMPT.into(), b"Review this head\n".to_vec())]),
+            branch: branch.into(),
+            saw_filter: false,
+            saw_get: false,
+        };
+        let e = execute(&mut s, "start", &start_request()).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            ("invalid_input", "unit", detail(key))
+        );
+        assert!(s.saw_filter && s.saw_get == want_get);
+    }
 }
 
 // spec: specs/ap/review.md#R10
@@ -6967,216 +6827,6 @@ fn r7_pr_packet_reviews_filters_by_pull_request_over_4000_others() {
     assert!(s.saw_review_filter);
     assert!(s.saw_unit_search);
     assert!(!s.saw_start_run);
-}
-
-// spec: specs/ap/review.md#R10
-#[test]
-fn r10_resolve_unit_filters_by_branch_and_suffix_over_4000_others() {
-    struct UnitStore {
-        units: Vec<Value>,
-        files: BTreeMap<String, Vec<u8>>,
-        expected_branch: String,
-        expected_unit: String,
-        expected_intent: String,
-        saw_unit_filter: bool,
-        saw_unit_get: bool,
-        saw_start_run: bool,
-    }
-    impl System for UnitStore {
-        fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
-            let reply = |ok: bool, v: Value| {
-                let bytes = serde_json::to_vec(&v).unwrap();
-                Ok(Reply {
-                    success: ok,
-                    exit: Some(if ok { 0 } else { 1 }),
-                    stdout: bytes.clone(),
-                    bytes,
-                })
-            };
-            if program == "gh" {
-                return reply(
-                    true,
-                    json!({
-                        "state": "OPEN",
-                        "baseRefName": "main",
-                        "headRefOid": HEAD,
-                        "headRefName": self.expected_branch,
-                        "isCrossRepository": false,
-                    }),
-                );
-            }
-            if program == "ont" && argv == ["search"] {
-                let obj_type = body["object_type"].as_str().unwrap_or("");
-                let clauses = body["where"]["all"].as_array().cloned().unwrap_or_default();
-                if obj_type == "review" {
-                    return reply(
-                        true,
-                        json!({
-                            "status": "ok",
-                            "result": {"basis": {"qualified": true}, "objects": [], "continuation": null},
-                        }),
-                    );
-                }
-                if obj_type == "unit" {
-                    assert!(
-                        clauses.contains(&json!({"eq": ["branch", self.expected_branch]})),
-                        "unit search must filter by branch={}: {body}",
-                        self.expected_branch
-                    );
-                    self.saw_unit_filter = true;
-                    let matched: Vec<Value> = self
-                        .units
-                        .iter()
-                        .filter(|o| {
-                            clauses.iter().all(|c| {
-                                let Some(pair) = c["eq"].as_array() else {
-                                    return false;
-                                };
-                                let Some(k) = pair[0].as_str() else {
-                                    return false;
-                                };
-                                o["head"]["fields"][k]["value"] == pair[1]
-                            })
-                        })
-                        .cloned()
-                        .collect();
-                    assert!(
-                        matched.len() <= 4_000,
-                        "unit search matched {} objects (>4000)",
-                        matched.len()
-                    );
-                    return reply(
-                        true,
-                        json!({
-                            "status": "ok",
-                            "result": {"basis": {"qualified": true}, "objects": matched, "continuation": null},
-                        }),
-                    );
-                }
-                panic!("unexpected search type: {obj_type} body={body}");
-            }
-            if program == "ont" && argv == ["get"] {
-                self.saw_unit_get = true;
-                let key = body["id"]["native_key"].as_str().unwrap_or("");
-                assert_eq!(body["id"]["object_type"], "unit", "unexpected get: {body}");
-                if let Some(u) = self.units.iter().find(|o| o["id"]["native_key"] == key) {
-                    return reply(
-                        true,
-                        json!({
-                            "status": "ok",
-                            "result": {
-                                "objects": [{
-                                    "id": u["id"],
-                                    "head": "current",
-                                    "observations": [{
-                                        "revision": "current",
-                                        "change": "update",
-                                        "fields": u["head"]["fields"],
-                                    }],
-                                }]
-                            }
-                        }),
-                    );
-                }
-                return reply(false, json!({"status": "refused", "code": "unavailable"}));
-            }
-            if program == "ont" && argv == ["action", "apply", "--client", "lead"] {
-                if body["action_type"] == "start_run" {
-                    self.saw_start_run = true;
-                }
-                assert_eq!(body["action_type"], "start_unit_review", "body={body}");
-                assert_eq!(
-                    body["parameters"]["unit"],
-                    id_of("unit", &self.expected_unit)
-                );
-                assert_eq!(
-                    body["parameters"]["intent"],
-                    id_of("intent", &self.expected_intent)
-                );
-                return reply(
-                    true,
-                    json!({
-                        "status": "ok",
-                        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id("review")}]},
-                    }),
-                );
-            }
-            panic!("unexpected call: {program} {argv:?} {body}");
-        }
-        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-        }
-        fn policy_file(&self) -> Option<PathBuf> {
-            None
-        }
-    }
-
-    let unit_entry = |key: &str, branch: &str, intent: &str| {
-        json!({
-            "id": id_of("unit", key),
-            "head": {
-                "fields": {
-                    "state": {"kind": "value", "value": "running"},
-                    "branch": {"kind": "value", "value": branch},
-                    "repository": {"kind": "value", "value": "owner/repo"},
-                    "intent": {"kind": "value", "value": id_of("intent", intent)},
-                }
-            }
-        })
-    };
-    let mut base_units: Vec<Value> = (0..4_500usize)
-        .map(|i| {
-            unit_entry(
-                &format!("u-other-{i}"),
-                &format!("feat/other-{i}"),
-                "int-other",
-            )
-        })
-        .collect();
-    base_units.push(unit_entry("u-target", "feat/target", "int-t"));
-    base_units.push(unit_entry(
-        "suffix-target",
-        "unit/different-branch",
-        "int-s",
-    ));
-    assert!(base_units.len() > 4_000);
-
-    // Exact branch match over >4,000 units: filtered search finds one, no get needed.
-    let mut s_exact = UnitStore {
-        units: base_units.clone(),
-        files: BTreeMap::from([(PROMPT.into(), b"Review this head\n".to_vec())]),
-        expected_branch: "feat/target".into(),
-        expected_unit: "u-target".into(),
-        expected_intent: "int-t".into(),
-        saw_unit_filter: false,
-        saw_unit_get: false,
-        saw_start_run: false,
-    };
-    let (v, code) = execute(&mut s_exact, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    assert!(s_exact.saw_unit_filter);
-    assert!(!s_exact.saw_unit_get);
-    assert!(!s_exact.saw_start_run);
-
-    // Suffix fallback over >4,000 units: filtered branch search returns 0, get_of reads single key.
-    let mut s_suffix = UnitStore {
-        units: base_units,
-        files: BTreeMap::from([(PROMPT.into(), b"Review this head\n".to_vec())]),
-        expected_branch: "feat/suffix-target".into(),
-        expected_unit: "suffix-target".into(),
-        expected_intent: "int-s".into(),
-        saw_unit_filter: false,
-        saw_unit_get: false,
-        saw_start_run: false,
-    };
-    let (v, code) = execute(&mut s_suffix, "start", &start_request()).unwrap();
-    assert_eq!((&v["status"], code), (&json!("started"), 0));
-    assert!(s_suffix.saw_unit_filter);
-    assert!(s_suffix.saw_unit_get);
-    assert!(!s_suffix.saw_start_run);
 }
 
 // spec: specs/ap/review.md#R22

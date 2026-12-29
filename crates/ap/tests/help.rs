@@ -26,6 +26,7 @@ fn skipped(var: &str, id: &str) {
 fn ap(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(args)
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()
@@ -168,22 +169,6 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
 
 // spec: specs/ap/verbs.md#R4
 #[test]
-fn verbs_r4_horizon_function_is_retired_with_exit_2() {
-    let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
-        .env("ONT_FN_NAME", "horizon")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(answer.status.code(), Some(2));
-    assert!(answer.stdout.is_empty());
-    assert_eq!(
-        answer.stderr,
-        b"{\"error\":{\"code\":\"function_retired\",\"field\":\"horizon\",\"detail\":null}}\n"
-    );
-}
-
-// spec: specs/ap/verbs.md#R4
-#[test]
 fn verbs_r4_unit_is_retired_and_not_listed_in_help() {
     let refusal =
         b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n";
@@ -236,6 +221,7 @@ fn r1_ap_help_and_ap_request_help_match_dash_dash_help() {
     let status_help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["status", "help"])
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -278,6 +264,7 @@ fn verbs_r5_an_answer_that_cannot_be_written_exits_4() {
     ] {
         let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::null())
             .stdout(full.try_clone().unwrap())
             .output()

@@ -2,8 +2,8 @@
 //! `ont`: one function per action they apply and one per read. An answer `store_busy` is asked again
 //! up to five times after a short wait; nothing else is. Also the request form both verbs share: the
 //! arguments, the members and their shapes.
-//! Callers apply and validate the typed actions of the module `work` (`apply_action`, `validate_action`,
-//! `close_run_action`) and read an object by its type (`get_of`, `head_of`, `head_now_of`, `search_of`).
+//! Callers apply the typed actions of the module `work` (`apply_action`, `close_run_action`) and
+//! read an object by its type (`get_of`, `head_of`, `search_of`).
 use crate::host::{Failure, LIMIT, System, error, fail, id, ont_within, unread};
 use serde_json::{Map, Value, json};
 use std::{ffi::OsString, io::Read, time::Duration};
@@ -138,27 +138,16 @@ fn call_store(
     command: &[&str],
     body: &Value,
     ms: u64,
-    role_override: Option<&str>,
 ) -> Result<crate::host::Reply, Failure> {
     let Some(sock) = service_socket(s) else {
         let ctx = json!({ "store": store });
-        return match role_override {
-            Some(role) => {
-                let mut a = crate::host::args(command);
-                if let Some(path) = store {
-                    a.extend(crate::host::args(&["--store", path]));
-                }
-                s.call_env("ont", &a, body, ms, &[("ONT_ROLE", role)])
-            }
-            None => ont_within(s, &ctx, command, body, ms),
-        };
+        return ont_within(s, &ctx, command, body, ms);
     };
     let mut req = door_request(command, body)?;
     let env = s.environment();
-    let role = role_override.map(str::to_owned).or_else(|| {
-        env.iter()
-            .find_map(|(k, v)| (k == "ONT_ROLE" && !v.is_empty()).then(|| v.clone()))
-    });
+    let role = env
+        .iter()
+        .find_map(|(k, v)| (k == "ONT_ROLE" && !v.is_empty()).then(|| v.clone()));
     let agent = env
         .iter()
         .find_map(|(k, v)| (k == "ONT_AGENT" && !v.is_empty()).then(|| v.clone()));
@@ -183,7 +172,7 @@ pub(crate) fn answer_in(
 ) -> Result<Value, Failure> {
     let mut tries = 0;
     loop {
-        let reply = call_store(s, store, command, body, ms, None)?;
+        let reply = call_store(s, store, command, body, ms)?;
         let v: Value = serde_json::from_slice(&reply.bytes)
             .map_err(|_| unread("store_answer_unreadable", command[0], &reply.bytes))?;
         if v["code"] == "store_busy" && tries < retries {
@@ -305,16 +294,6 @@ pub fn apply_action<A: work::Action>(
     let within = (RETRIES, 30_000);
     let v = work::apply(&mut Ont { s, store, within }, action, call)?;
     applied(&v)
-}
-/// An action validated by the module's `validate`, bound as `call`: the engine's answer as it gives it.
-pub fn validate_action<A: work::Action>(
-    s: &mut impl System,
-    store: Option<&str>,
-    call: &work::Call,
-    action: &A,
-) -> Result<Value, Failure> {
-    let within = (RETRIES, 30_000);
-    work::validate(&mut Ont { s, store, within }, action, call)
 }
 /// The `close_run` of a stage as `once` sends it: the agent `ap-run` claiming the role `dispatch`,
 /// without a session, one attempt of 15 seconds.
@@ -676,14 +655,6 @@ pub fn head_of<T: work::ObjectType>(
     key: &str,
 ) -> Result<Option<(String, Value)>, Failure> {
     head(s, store, T::NAME, key)
-}
-/// `head_now` of the object of type `T` with native key `key`.
-pub fn head_now_of<T: work::ObjectType>(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-) -> Result<Option<(String, Value, Option<u64>)>, Failure> {
-    head_now(s, store, T::NAME, key)
 }
 /// `search` of the objects of type `T`.
 pub fn search_of<T: work::ObjectType>(
@@ -1265,41 +1236,7 @@ pub fn function(
 ) -> Result<Value, Failure> {
     let unreadable = || error("store_answer_unreadable", "fn");
     let body = json!({ "parameters": parameters });
-    let reply = call_store(s, store, &["fn", name], &body, FUNCTION_MS, None)?;
-    let v: Value = serde_json::from_slice(&reply.bytes)
-        .map_err(|_| unread("store_answer_unreadable", "fn", &reply.bytes))?;
-    if v["status"] == "refused" && v["code"].is_string() {
-        return Err(fail(REFUSED, "fn", v));
-    }
-    match v.get("answer") {
-        Some(answer) if reply.success && v["function"] == name => Ok(answer.clone()),
-        _ => Err(unreadable()),
-    }
-}
-/// Like `function`, supplying `ONT_ROLE=<default_role>` when `ONT_ROLE` is absent or empty.
-pub fn function_with_default_role(
-    s: &mut impl System,
-    store: Option<&str>,
-    name: &str,
-    parameters: &Value,
-    default_role: &str,
-) -> Result<Value, Failure> {
-    if s.environment()
-        .iter()
-        .any(|(k, v)| k == "ONT_ROLE" && !v.is_empty())
-    {
-        return function(s, store, name, parameters);
-    }
-    let unreadable = || error("store_answer_unreadable", "fn");
-    let body = json!({ "parameters": parameters });
-    let reply = call_store(
-        s,
-        store,
-        &["fn", name],
-        &body,
-        FUNCTION_MS,
-        Some(default_role),
-    )?;
+    let reply = call_store(s, store, &["fn", name], &body, FUNCTION_MS)?;
     let v: Value = serde_json::from_slice(&reply.bytes)
         .map_err(|_| unread("store_answer_unreadable", "fn", &reply.bytes))?;
     if v["status"] == "refused" && v["code"].is_string() {

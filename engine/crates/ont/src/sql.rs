@@ -254,7 +254,7 @@ fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
 pub(crate) fn import_busy(store: &mut Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
-    import_busy_with(&dir, &domains, |domain, rows| {
+    import_busy_with(&dir, &domains, false, |domain, rows| {
         store.write(domain, |w| {
             for (_, row) in rows {
                 w.log_action(row)?;
@@ -266,12 +266,13 @@ pub(crate) fn import_busy(store: &mut Store) {
 
 /// Import `busy.jsonl` for a read-only opened store (`action validate`,
 /// `specs/ont/action-sql.md` R19, R28): opens each affected domain file
-/// read-write only when `busy.jsonl` exists and holds rows for it; on a
-/// read-only directory the lock/file open fails silently.
+/// read-write only when `busy.jsonl` exists and holds rows for it, and takes
+/// `busy.jsonl.lock` without blocking so a read leaves the import to the
+/// holder; on a read-only directory the lock/file open fails silently.
 pub(crate) fn import_busy_read_only(store: &Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
-    import_busy_with(&dir, &domains, |domain, rows| {
+    import_busy_with(&dir, &domains, true, |domain, rows| {
         store.write_domain(domain, |w| {
             for (_, row) in rows {
                 w.log_action(row)?;
@@ -284,6 +285,7 @@ pub(crate) fn import_busy_read_only(store: &Store) {
 fn import_busy_with(
     dir: &Path,
     domains: &[String],
+    nonblocking: bool,
     mut write_rows: impl FnMut(&str, &[(usize, ont_sql::ActionRow)]) -> Result<(), ont_sql::Refusal>,
 ) {
     use std::io::{Read, Write};
@@ -300,7 +302,12 @@ fn import_busy_with(
         .custom_flags(flags)
         .open(dir.join(crate::log::BUSY_LOCK));
     let Ok(lock) = lock else { return };
-    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
+    let op = if nonblocking {
+        rustix::fs::FlockOperation::NonBlockingLockExclusive
+    } else {
+        rustix::fs::FlockOperation::LockExclusive
+    };
+    if rustix::fs::flock(&lock, op).is_err() {
         return;
     }
     let opened = std::fs::OpenOptions::new()
@@ -549,6 +556,34 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         opened.as_ref().map(|(s, sc)| (s, *sc)),
         &principal,
     )
+}
+
+/// Check that `id` is readable under `ont get` rules without loading full
+/// observation history (`specs/ont/action-sql.md` R29), returning the
+/// opened snapshot of the object's domain so action evaluation reuses it.
+pub(crate) fn check_readable_for_options(
+    ctx: &Context,
+    store: &Store,
+    id: &Id,
+    principal: &crate::principal::Principal,
+) -> Result<Option<(String, SqlSnapshot)>, Failure> {
+    let set = store.schema_set();
+    let schema = set.schema_of(&id.object_type);
+    let opened = snapshot(store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: false,
+        window: 1,
+    };
+    let get_req = GetRequest {
+        op: None,
+        id: id.clone(),
+    };
+    crate::get::read_get(ctx, &get_req, &source, principal)?;
+    Ok(opened.map(|(snap, schema)| (schema.domain.clone(), snap)))
 }
 
 /// Shared `get` over an open snapshot, schema set and principal (called by
@@ -2249,6 +2284,15 @@ impl<'a> SqlActionRead<'a> {
             store,
             snapshots: BTreeMap::new(),
         }
+    }
+    pub(crate) fn new_with_snapshot(
+        store: &'a Store,
+        domain: String,
+        snapshot: SqlSnapshot,
+    ) -> Self {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(domain, snapshot);
+        Self { store, snapshots }
     }
     /// The snapshot of `domain`, opened at the first read and kept.
     fn snapshot(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {

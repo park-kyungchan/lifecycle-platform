@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Hourly check of public GitHub issues, PRs, issue comments, and review comments for pupil terms."""
+import argparse, json, os, re, stat, subprocess, sys
+from pathlib import Path
+
+DEFAULT_REPOS = Path(__file__).resolve().parent.parent / "github" / "repositories.json"
+DEFAULT_ROSTER = Path("/var/lib/agent-platform/private/pupil-terms/roster.json")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class ScanError(Exception):
+    pass
+
+
+def read_json(path: Path, limit: int, err: str, parse_int=None):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ScanError(err)
+            raw = fh.read(limit + 1)
+        if len(raw) > limit:
+            raise ScanError(err)
+        return json.loads(raw.decode("utf-8"), parse_int=parse_int, parse_float=parse_int)
+    except (OSError, ValueError, TypeError):
+        raise ScanError(err)
+
+
+def load_roster(path: Path, err: str) -> tuple[str, ...]:
+    data = read_json(path, 16 * 1024 * 1024, err, parse_int=str)
+    if not isinstance(data, list):
+        raise ScanError(err)
+    found = set()
+    for obj in data:
+        if not isinstance(obj, dict):
+            raise ScanError(err)
+        mine = {p for k in ("student_name", "student_id") if isinstance((v := obj.get(k)), (str, int))
+                and not isinstance(v, bool) for p in re.split(r"[\n\x00]", str(v)) if len(p) >= 2}
+        if not mine:
+            raise ScanError(err)
+        found |= mine
+    if not found:
+        raise ScanError(err)
+    return tuple(sorted(found))
+
+
+def load_public_repos(path: Path) -> list[str]:
+    data = read_json(path, 16 * 1024 * 1024, "repos_unreadable")
+    vis = data.get("visibility") if isinstance(data, dict) else None
+    repos = sorted(r for r, v in vis.items() if v == "public") if isinstance(vis, dict) else []
+    if not repos or not all(isinstance(r, str) and REPO_RE.fullmatch(r) for r in repos):
+        raise ScanError("repos_unreadable")
+    return repos
+
+
+def path_exists_strict(path: Path, err: str) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ScanError(err)
+    return True
+
+
+def gh_items(endpoint: str) -> list[dict]:
+    cmd = ["gh", "api", "-H", "Accept: application/vnd.github+json", "--paginate", "--slurp", endpoint]
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        raise ScanError("gh_failed")
+    if b"rate limit" in proc.stderr.lower():
+        raise ScanError("gh_rate_limited")
+    if proc.returncode != 0:
+        raise ScanError("gh_failed")
+    try:
+        pages = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ScanError("gh_bad_json")
+    if not isinstance(pages, list) or not pages or not all(isinstance(p, list) and all(isinstance(i, dict) for i in p) for p in pages):
+        raise ScanError("gh_not_list")
+    return [i for p in pages for i in p]
+
+
+def has_term(text: str, terms1: tuple[str, ...], terms2: tuple[str, ...]) -> bool:
+    if any(t in text for t in terms1):
+        return True
+    for t in terms2:
+        start = 0
+        while (idx := text.find(t, start)) != -1:
+            if idx == 0 or not ("\uac00" <= text[idx - 1] <= "\ud7a3"):
+                return True
+            start = idx + 1
+    return False
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repositories", default=str(DEFAULT_REPOS))
+    ap.add_argument("--roster", default=str(DEFAULT_ROSTER))
+    ap.add_argument("--second-roster", default=None)
+    args = ap.parse_args(argv)
+    counts, hits, errors = {"issues": 0, "issue_comments": 0, "review_comments": 0}, [], []
+    try:
+        roster = Path(args.roster)
+        terms1 = load_roster(roster, "roster_unreadable")
+        sec = Path(args.second_roster) if args.second_roster is not None else roster.parent / "roster-studio.json"
+        if args.second_roster is not None or path_exists_strict(sec, "second_roster_unreadable"):
+            terms2 = load_roster(sec, "second_roster_unreadable")
+        else:
+            terms2 = ()
+        repos = load_public_repos(Path(args.repositories))
+        for repo in repos:
+            esc = re.escape(repo)
+            try:
+                for bucket, ep, fields, url_pat in (
+                    ("issues", f"repos/{repo}/issues?state=all&per_page=100", (("title", False), ("body", True)), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+$"),
+                    ("issue_comments", f"repos/{repo}/issues/comments?per_page=100", (("body", False),), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+#issuecomment-\d+$"),
+                    ("review_comments", f"repos/{repo}/pulls/comments?per_page=100", (("body", False),), rf"^https://github\.com/{esc}/pull/\d+#discussion_r\d+$"),
+                ):
+                    for it in gh_items(ep):
+                        counts[bucket] += 1
+                        kind = ("pull_request" if "pull_request" in it else "issue") if bucket == "issues" else bucket[:-1]
+                        for f, nullable in fields:
+                            if f not in it:
+                                raise ScanError("gh_item_bad_field")
+                            val = it[f]
+                            if val is None:
+                                if not nullable:
+                                    raise ScanError("gh_item_bad_field")
+                                continue
+                            if not isinstance(val, str):
+                                raise ScanError("gh_item_bad_field")
+                            if val and has_term(val, terms1, terms2):
+                                hit = {"repo": repo, "kind": kind}
+                                num, url, iid = it.get("number"), it.get("html_url"), it.get("id")
+                                if isinstance(num, int) and not isinstance(num, bool):
+                                    hit["number"] = num
+                                elif isinstance(url, str) and re.fullmatch(url_pat, url):
+                                    hit["url"] = url
+                                elif isinstance(iid, int) and not isinstance(iid, bool):
+                                    hit["id"] = iid
+                                hits.append(hit)
+                                break
+            except ScanError as exc:
+                errors.append({"repo": repo, "error": str(exc)})
+        if hits or errors:
+            payload = {"ok": False}
+            if hits:
+                payload["hits"] = hits
+            if errors:
+                payload["errors"] = errors
+            payload["counts"] = counts
+            print(json.dumps(payload, separators=(",", ":")))
+            return 1
+        print(json.dumps({"ok": True, "counts": counts}, separators=(",", ":")))
+        return 0
+    except ScanError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, separators=(",", ":")))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
