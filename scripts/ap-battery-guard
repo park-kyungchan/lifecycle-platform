@@ -2,7 +2,7 @@
 """PC battery guard: at <= LIMIT % without mains (two readings), hold the PC and stop PC checks.
 
 ap-battery-guard          reads the PC's battery every minute; at <= LIMIT % without mains (two readings)
-                          it acts once and ends.
+                          it acts and returns to watching.
 ap-battery-guard check    one reading and a dry validation of the hold action, no effect.
 
 Acting:
@@ -51,6 +51,11 @@ CONFIRM_SLEEP_SECONDS = 10
 CANCEL_POLLS = 12
 CANCEL_SLEEP_SECONDS = 10
 POST_SHUTDOWN_WAIT_SECONDS = 150
+INCIDENT_COOLDOWN_SECONDS = 600
+# A shutdown command that failed disturbed nobody and the battery is nearly empty: try again soon.
+SHUTDOWN_RETRY_SECONDS = 120
+# Windows ERROR_SHUTDOWN_IN_PROGRESS (1190); WSL truncates exit codes to 8 bits (1190 & 0xff == 166).
+SHUTDOWN_ALREADY_SCHEDULED_RCS = (1190, 166)
 
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
@@ -609,6 +614,7 @@ def main(argv=None):
         except ValueError as exc:
             say(f"state load failed: {exc}; exiting without starting a new incident")
             return 1
+        cooldown_until = None
         while True:
             limit = base_limit
             if state is None:
@@ -616,6 +622,7 @@ def main(argv=None):
                 last = None
                 low = 0
                 capacity = None
+                cooldown_logged = False
                 while True:
                     reading = read_battery()
                     if reading is None:
@@ -626,6 +633,10 @@ def main(argv=None):
                         time.sleep(60)
                         continue
                     mains_online, capacity, energy_now, energy_full, power_now = reading
+                    if mains_online == 1 and cooldown_until is not None:
+                        cooldown_until = None
+                        cooldown_logged = False
+                        say("mains is back: clearing incident cooldown")
                     if last is None or last == "off" or mains_online != last[0] or capacity // 5 != last[1] // 5:
                         mins = (
                             ""
@@ -635,6 +646,17 @@ def main(argv=None):
                         )
                         say("battery %d %%, mains %s%s" % (capacity, "on" if mains_online else "off", mins))
                         last = (mains_online, capacity)
+                    if cooldown_until is not None:
+                        remaining = cooldown_until - time.monotonic()
+                        if remaining > 0:
+                            if not cooldown_logged:
+                                say("incident cooldown active (%d s left); waiting before next incident" % remaining)
+                                cooldown_logged = True
+                            low = 0
+                            time.sleep(60)
+                            continue
+                        cooldown_until = None
+                        cooldown_logged = False
                     low, triggered = update_low_streak(reading, low, limit)
                     if triggered:
                         break
@@ -731,7 +753,7 @@ def main(argv=None):
                     state["notified"] = False
                 save_state(state)
 
-            if not state.get("shutdown_asked"):
+            if not state.get("shutdown_asked") or state.get("shutdown_rc") is None:
                 notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
                 logged_unreadable = False
                 reading = None
@@ -753,35 +775,64 @@ def main(argv=None):
                     state = None
                     continue
                 if reading[0] == 1:
-                    say("mains is back: power stays on")
-                    clear_state()
-                    return 0
-                if resumed and reading[1] > limit:
-                    say(
-                        "resumed incident battery %d %% is above limit %d %%; clearing state and returning to normal monitoring"
-                        % (reading[1], limit)
-                    )
+                    cooldown_until = None
+                    if state.get("shutdown_asked"):
+                        rc = windows("/a")
+                        if rc == 0:
+                            say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
+                        else:
+                            say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
+                    else:
+                        say("mains is back: power stays on; returning to normal monitoring")
                     clear_state()
                     state = None
                     continue
-                state["shutdown_asked"] = True
-                save_state(state)
+                if resumed and reading[1] > limit:
+                    if state.get("shutdown_asked"):
+                        rc = windows("/a")
+                        say(
+                            "resumed incident battery %d %% is above limit %d %%; cancel rc=%s; "
+                            "clearing state and returning to normal monitoring"
+                            % (reading[1], limit, rc)
+                        )
+                    else:
+                        say(
+                            "resumed incident battery %d %% is above limit %d %%; clearing state and returning to normal monitoring"
+                            % (reading[1], limit)
+                        )
+                    clear_state()
+                    state = None
+                    continue
+                if not state.get("shutdown_asked"):
+                    state["shutdown_asked"] = True
+                    save_state(state)
+                else:
+                    say("resuming shutdown request without saved result")
                 rc = windows(notice)
                 say("shutdown asked, rc=%s" % rc)
                 state["shutdown_rc"] = rc
                 if rc == 0:
                     save_state(state)
+                elif rc in SHUTDOWN_ALREADY_SCHEDULED_RCS:
+                    save_state(state)
+                    say("shutdown already pending (rc=%s); entering cancel loop" % rc)
                 elif rc in (-1, 255):
                     save_state(state)
                     say("shutdown status ambiguous (rc=%s); entering cancel loop" % rc)
                 else:
                     state["shutdown_asked"] = False
                     save_state(state)
-                    say("shutdown command failed; not entering cancel loop")
+                    say(
+                        "shutdown command failed; not entering cancel loop; "
+                        "cooling down %d s; returning to normal monitoring" % SHUTDOWN_RETRY_SECONDS
+                    )
                     clear_state()
-                    return 0
+                    cooldown_until = time.monotonic() + SHUTDOWN_RETRY_SECONDS
+                    state = None
+                    continue
 
             logged_cancel_unreadable = False
+            ended = False
             for _ in range(CANCEL_POLLS):
                 time.sleep(CANCEL_SLEEP_SECONDS)
                 reading = read_battery()
@@ -794,28 +845,43 @@ def main(argv=None):
                 if reading[0] == 1:
                     rc = windows("/a")
                     if rc == 0:
-                        say("mains is back: shutdown called off, rc=%s" % rc)
+                        say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
                         clear_state()
-                        return 0
+                        cooldown_until = None
+                        state = None
+                        ended = True
+                        break
                     if rc in (-1, 255):
                         say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
                         continue
-                    say("mains is back: cancel shutdown failed, rc=%s" % rc)
+                    say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
                     clear_state()
-                    return 0
+                    cooldown_until = None
+                    state = None
+                    ended = True
+                    break
+            if ended:
+                continue
             time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
             reading = read_battery()
             if reading is not None and reading[0] == 1:
                 rc = windows("/a")
                 if rc == 0:
-                    say("mains is back: shutdown called off, rc=%s" % rc)
+                    say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
                 else:
-                    say("mains is back: cancel shutdown failed, rc=%s" % rc)
+                    say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
                 clear_state()
-                return 0
-            say("PC still answers" if reading is not None else "PC is off")
+                cooldown_until = None
+                state = None
+                continue
+            if reading is not None:
+                say("PC still answers; cooling down %d s; returning to normal monitoring" % INCIDENT_COOLDOWN_SECONDS)
+                cooldown_until = time.monotonic() + INCIDENT_COOLDOWN_SECONDS
+            else:
+                say("PC is off; returning to normal monitoring")
             clear_state()
-            return 0
+            state = None
+            continue
     finally:
         os.close(lock_fd)
 
