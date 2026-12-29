@@ -19,7 +19,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, Write},
     os::unix::process::ExitStatusExt,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     process::ExitCode,
     time::{Instant, SystemTime},
 };
@@ -116,10 +116,6 @@ pub(crate) struct RemotePush<'a> {
     pub(crate) scratch: &'a Path,
     /// When `Some(pin)`, refuse without pushing if local `ont` does not name `pin`.
     pub(crate) expected_pin: Option<&'a str>,
-    /// Retry-backoff state file (`engine-copy.json`, `specs/ap/deliver.md` R62).
-    pub(crate) copy_state: &'a Path,
-    /// When true (`ap check`), defer resetting failure count on `installed` until reprobe passes.
-    pub(crate) defer_success_reset: bool,
 }
 
 /// Parameters for one bounded `tailscale ssh` call through `System::launch` (R62, `watch.md` R33).
@@ -3139,7 +3135,7 @@ fn differs(s: &mut impl System, c: &Call, target: &Value) -> No {
     let newest = all.iter().find(ended).map(|a| json!({"install": a["id"]}));
     No("pair_differs", newest.unwrap_or(Value::Null))
 }
-/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41, R62).
+/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41).
 fn limits_over(all: &[Value], tip: Option<&str>) -> Step<()> {
     let is = |a: &Value, k: &str, v: &[&str]| v.contains(&prop(a, k).as_str());
     let no = |code, a: &Value| Err(No(code, json!({"install": a["id"]})));
@@ -5169,7 +5165,7 @@ fn ont_version_commit(out: &str) -> Option<String> {
     (words.len() == 3 && words[0] == "ont" && hex40(words[2])).then(|| words[2].to_owned())
 }
 
-pub(crate) fn ont_local_env(
+fn ont_local_env(
     s: &mut impl System,
     env: &[(String, String)],
 ) -> Option<(Vec<u8>, String, String)> {
@@ -5238,219 +5234,6 @@ fn pc_probe_with(
         sha256: sha.to_owned(),
         commit: ver,
     })
-}
-
-const DEFAULT_ENGINE_COPY_FILE: &str = "/var/lib/agent-platform/deliver/engine-copy.json";
-const ENGINE_COPY_FAIL_LIMIT: u64 = 3;
-const ENGINE_COPY_BACKOFF_SECS: u64 = 3_600;
-
-/// Retry-backoff entry for one remote host in `engine-copy.json` (`specs/ap/deliver.md` R62).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CopyBackoff {
-    pub(crate) sha256: String,
-    pub(crate) fails: u64,
-    pub(crate) last_at: u64,
-}
-
-/// Path of `engine-copy.json`: `AP_ENGINE_COPY_FILE`, else `<deliver_state>/engine-copy.json`,
-/// else `/var/lib/agent-platform/deliver/engine-copy.json`.
-pub(crate) fn engine_copy_path(env: &[(String, String)], deliver_state: Option<&str>) -> PathBuf {
-    if let Some((_, v)) = env
-        .iter()
-        .rev()
-        .find(|(k, v)| k == "AP_ENGINE_COPY_FILE" && !v.is_empty())
-    {
-        return PathBuf::from(v);
-    }
-    match deliver_state {
-        Some(dir) if !dir.is_empty() => Path::new(dir).join("engine-copy.json"),
-        _ => PathBuf::from(DEFAULT_ENGINE_COPY_FILE),
-    }
-}
-
-/// Pure retry bound (`specs/ap/deliver.md` R62, `specs/ap/check.md` R4, R19): after three
-/// consecutive failures for the same `sha256`, allow at most one try an hour. Backward clock skew
-/// stays suppressed.
-pub(crate) fn copy_backoff_allowed(entry: Option<&CopyBackoff>, sha256: &str, now: u64) -> bool {
-    let Some(e) = entry else { return true };
-    if e.sha256 != sha256 || e.fails < ENGINE_COPY_FAIL_LIMIT {
-        return true;
-    }
-    now.saturating_sub(e.last_at) >= ENGINE_COPY_BACKOFF_SECS
-}
-
-fn read_engine_copy_map(path: &Path) -> Result<serde_json::Map<String, Value>, ()> {
-    match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
-        Err(_) => Err(()),
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(map)) => Ok(map),
-            _ => Err(()),
-        },
-    }
-}
-
-fn parse_copy_backoff(v: &Value) -> Result<CopyBackoff, ()> {
-    let sha256 = v
-        .get("sha256")
-        .and_then(Value::as_str)
-        .filter(|s| hex64(s))
-        .ok_or(())?;
-    let fails = v.get("fails").and_then(Value::as_u64).ok_or(())?;
-    let last_at = v.get("last_at").and_then(Value::as_u64).ok_or(())?;
-    Ok(CopyBackoff {
-        sha256: sha256.to_owned(),
-        fails,
-        last_at,
-    })
-}
-
-static ENGINE_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn engine_copy_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn engine_copy_temp(path: &Path) -> PathBuf {
-    let seq = ENGINE_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    engine_copy_parent(path).join(format!(".engine-copy.{}.{seq}.tmp", std::process::id()))
-}
-
-fn write_engine_copy_map(path: &Path, map: &serde_json::Map<String, Value>) -> Result<(), ()> {
-    let parent = engine_copy_parent(path);
-    std::fs::create_dir_all(parent).map_err(|_| ())?;
-    let bytes = serde_json::to_vec(map).map_err(|_| ())?;
-    let tmp = engine_copy_temp(path);
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(&bytes)?;
-            f.sync_all()
-        });
-    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(());
-    }
-    Ok(())
-}
-
-fn probe_engine_copy_writable(path: &Path) -> bool {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return false;
-    }
-    let parent = engine_copy_parent(path);
-    if std::fs::create_dir_all(parent).is_err() {
-        return false;
-    }
-    let tmp = engine_copy_temp(path);
-    let ok = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .is_ok();
-    if ok {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    ok
-}
-
-fn repair_engine_copy_host(
-    path: &Path,
-    mut map: serde_json::Map<String, Value>,
-    host: &str,
-    sha256: &str,
-    now: u64,
-    pre_wake_cloud: bool,
-) -> bool {
-    if pre_wake_cloud {
-        if !hex64(sha256) {
-            return false;
-        }
-        map.insert(
-            host.to_owned(),
-            json!({"sha256": sha256, "fails": ENGINE_COPY_FAIL_LIMIT, "last_at": now}),
-        );
-        let _ = write_engine_copy_map(path, &map);
-        false
-    } else {
-        map.remove(host);
-        write_engine_copy_map(path, &map).is_ok()
-    }
-}
-
-/// Whether copying `sha256` to `host` is allowed at `now` (`specs/ap/deliver.md` R62).
-/// An unwritable state file or parent directory returns `false` so copies never run without a
-/// bound. A corrupt or unreadable file (or malformed host entry) is atomically repaired: when
-/// `pre_wake_cloud` is true it records three failures at `now` for `sha256` (waiting one hour
-/// instead of waking immediately or staying blocked forever) and returns `false`; otherwise it
-/// clears the damaged entry and allows one try only if the repair write succeeds.
-pub(crate) fn engine_copy_allowed(
-    path: &Path,
-    host: &str,
-    sha256: &str,
-    now: u64,
-    pre_wake_cloud: bool,
-) -> bool {
-    let map = match read_engine_copy_map(path) {
-        Ok(m) => m,
-        Err(()) => {
-            return repair_engine_copy_host(
-                path,
-                serde_json::Map::new(),
-                host,
-                sha256,
-                now,
-                pre_wake_cloud,
-            );
-        }
-    };
-    let allowed = match map.get(host) {
-        None => true,
-        Some(raw) => match parse_copy_backoff(raw) {
-            Ok(entry) => copy_backoff_allowed(Some(&entry), sha256, now),
-            Err(()) => {
-                return repair_engine_copy_host(path, map, host, sha256, now, pre_wake_cloud);
-            }
-        },
-    };
-    if !allowed {
-        return false;
-    }
-    probe_engine_copy_writable(path)
-}
-
-/// Records the outcome of one copy attempt for `host` by atomic rename; repairs damaged or
-/// unreadable files instead of permanently discarding failure counts.
-pub(crate) fn record_engine_copy(path: &Path, host: &str, sha256: &str, ok: bool, now: u64) {
-    let (mut map, damaged) = match read_engine_copy_map(path) {
-        Ok(m) => (m, false),
-        Err(()) => (serde_json::Map::new(), true),
-    };
-    if ok {
-        if map.remove(host).is_none() && !damaged {
-            return;
-        }
-    } else {
-        let fails = map
-            .get(host)
-            .and_then(|v| parse_copy_backoff(v).ok())
-            .filter(|prev| prev.sha256 == sha256)
-            .map_or(1, |prev| prev.fails.saturating_add(1));
-        map.insert(
-            host.to_owned(),
-            json!({"sha256": sha256, "fails": fails, "last_at": now}),
-        );
-    }
-    let _ = write_engine_copy_map(path, &map);
-}
-
-fn wall_secs(wall: SystemTime) -> u64 {
-    wall.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Checks that the newest closed `installed` local attempt of `/usr/local/bin/ont` at `pin`
@@ -5567,28 +5350,15 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         RemoteOnt::Present { sha256, commit } => (Some(sha256), commit),
         RemoteOnt::Absent | RemoteOnt::NotRegular => (None, None),
     };
-    let now = wall_secs(s.wall());
     if remote_sha.as_deref() == Some(local_sha.as_str())
         && remote_commit.as_deref() == Some(pin.as_str())
     {
-        if !req.defer_success_reset {
-            record_engine_copy(req.copy_state, &target_host.host, &local_sha, true, now);
-        }
         return make(
             json!(pin),
             json!(pin),
             json!(local_sha),
             "same",
             Value::Null,
-        );
-    }
-    if !engine_copy_allowed(req.copy_state, &target_host.host, &local_sha, now, false) {
-        return make(
-            json!(remote_commit),
-            json!(remote_commit),
-            json!(remote_sha),
-            "suppressed",
-            json!("suppressed"),
         );
     }
     match local_engine_accepted(s, req.store_req, &pin) {
@@ -5603,7 +5373,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             );
         }
         Err(code) => {
-            record_engine_copy(req.copy_state, &target_host.host, &local_sha, false, now);
             return make(
                 json!(remote_commit),
                 json!(remote_commit),
@@ -5660,20 +5429,12 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             Value::Null,
         ),
     };
-    if outcome == "installed" {
-        if !req.defer_success_reset {
-            record_engine_copy(req.copy_state, &target_host.host, &local_sha, true, now);
-        }
-    } else {
-        record_engine_copy(req.copy_state, &target_host.host, &local_sha, false, now);
-    }
     make(json!(remote_commit), rec_to, after_sha, outcome, close_code)
 }
 
 /// Pushes the local VPS `ont` binary to a remote checks account (`specs/ap/deliver.md` R62, R63).
 /// Returns the record's `pc`, `pc_stage` or `cloud` object; never changes VPS `end`, `code` or exit.
 fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str) -> Value {
-    let copy_state = engine_copy_path(&c.env, Some(&c.state));
     push_remote_engine(
         s,
         &RemotePush {
@@ -5683,8 +5444,6 @@ fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str
             env: &c.env,
             scratch: Path::new(&c.state),
             expected_pin: None,
-            copy_state: &copy_state,
-            defer_success_reset: false,
         },
     )
 }
@@ -7618,7 +7377,6 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 let mr = match res {
                     "installed" | "same" => "ok",
                     "held" => "skipped",
-                    "suppressed" if scode == "attempt_exists" => "skipped",
                     "unreachable" => "expected_offline",
                     _ => "failed",
                 };
@@ -7839,7 +7597,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     {
         c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
     }
-    // The stage account takes the same bytes as a plain copy, with its own copy-backoff entry and record (R62).
+    // The stage account takes the same bytes as a plain copy, with its own record (R62).
     if ended
         && r.get("rollback").is_none()
         && let Some(stage) = c.pc_stage.clone()
@@ -9655,170 +9413,5 @@ mod pg_ddl_tests {
         assert_eq!(dir_names(), ["ont"]);
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // spec: specs/ap/deliver.md#R62
-    #[test]
-    fn r62_copy_backoff_table_and_unreadable_file_rules() {
-        let a = "a".repeat(64);
-        let b = "b".repeat(64);
-        let entry = |s: &str, fails: u64, last_at: u64| {
-            Some(CopyBackoff {
-                sha256: s.to_owned(),
-                fails,
-                last_at,
-            })
-        };
-        let cases = [
-            (None, a.as_str(), 10_000, true),
-            (entry(&a, 0, 10_000), a.as_str(), 10_000, true),
-            (entry(&a, 1, 10_000), a.as_str(), 10_000, true),
-            (entry(&a, 2, 10_000), a.as_str(), 10_000, true),
-            (entry(&a, 3, 10_000), a.as_str(), 10_000, false),
-            (entry(&a, 3, 10_000), a.as_str(), 13_599, false),
-            (entry(&a, 3, 10_000), a.as_str(), 13_600, true),
-            (entry(&a, 5, 10_000), a.as_str(), 13_599, false),
-            (entry(&a, 5, 10_000), a.as_str(), 13_600, true),
-            (entry(&a, 3, 10_000), b.as_str(), 10_000, true),
-            (entry(&a, 3, 10_000), a.as_str(), 9_000, false),
-        ];
-        for (e, want_sha, now, want) in cases {
-            assert_eq!(
-                copy_backoff_allowed(e.as_ref(), want_sha, now),
-                want,
-                "entry={e:?} sha={want_sha} now={now}"
-            );
-        }
-
-        let dir = std::env::temp_dir().join(format!("ap-engine-copy-state-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("engine-copy.json");
-
-        // Absent file allows both pre-wake cloud and normal copy.
-        assert!(engine_copy_allowed(&file, "cloud", &a, 10_000, true));
-        assert!(engine_copy_allowed(&file, "cloud", &a, 10_000, false));
-
-        // 3 failures count up, suppress within the hour, allow at +3600, reset on success or new digest.
-        record_engine_copy(&file, "cloud", &a, false, 10_000);
-        record_engine_copy(&file, "cloud", &a, false, 10_001);
-        assert!(engine_copy_allowed(&file, "cloud", &a, 10_002, true));
-        record_engine_copy(&file, "cloud", &a, false, 10_002);
-        assert!(!engine_copy_allowed(&file, "cloud", &a, 13_601, true));
-        assert!(!engine_copy_allowed(&file, "cloud", &a, 13_601, false));
-        assert!(engine_copy_allowed(&file, "cloud", &a, 13_602, true));
-        assert!(engine_copy_allowed(&file, "cloud", &b, 10_002, true));
-        assert!(engine_copy_allowed(&file, "pc", &a, 10_002, false));
-        record_engine_copy(&file, "cloud", &a, true, 10_003);
-        assert!(engine_copy_allowed(&file, "cloud", &a, 10_003, true));
-
-        // New digest resets the counter to 1.
-        record_engine_copy(&file, "cloud", &a, false, 10_000);
-        record_engine_copy(&file, "cloud", &a, false, 10_001);
-        record_engine_copy(&file, "cloud", &b, false, 10_002);
-        assert!(engine_copy_allowed(&file, "cloud", &b, 10_002, true));
-
-        // Empty, truncated, malformed file or entry is atomically repaired so it neither blocks
-        // copies forever nor lets failing copies run without a bound.
-        for bad in [
-            "",
-            "{",
-            "[]",
-            r#"{"cloud":{"sha256":"bad","fails":0,"last_at":0}}"#,
-        ] {
-            std::fs::write(&file, bad).unwrap();
-            assert!(
-                !engine_copy_allowed(&file, "cloud", &a, 10_000, true),
-                "{bad:?}"
-            );
-            assert!(
-                !engine_copy_allowed(&file, "cloud", &a, 13_599, true),
-                "{bad:?}"
-            );
-            assert!(
-                engine_copy_allowed(&file, "cloud", &a, 13_600, true),
-                "{bad:?}: repaired entry must recover after 1h"
-            );
-            assert!(
-                engine_copy_allowed(&file, "cloud", &b, 10_000, true),
-                "{bad:?}: repaired entry must recover on new digest"
-            );
-            assert!(
-                engine_copy_allowed(&file, "pc", &a, 10_000, false),
-                "{bad:?}"
-            );
-
-            // Non-pre-wake repairs corrupt file to allow one try, then counts failures up to 3.
-            std::fs::write(&file, bad).unwrap();
-            assert!(
-                engine_copy_allowed(&file, "cloud", &a, 10_000, false),
-                "{bad:?}"
-            );
-            record_engine_copy(&file, "cloud", &a, false, 10_000);
-            record_engine_copy(&file, "cloud", &a, false, 10_001);
-            record_engine_copy(&file, "cloud", &a, false, 10_002);
-            assert!(
-                !engine_copy_allowed(&file, "cloud", &a, 13_601, false),
-                "{bad:?}: failing copies after repair must back off"
-            );
-        }
-        // Recording a failure over a corrupt file repairs it (so 3 failures suppress).
-        std::fs::write(&file, "{").unwrap();
-        record_engine_copy(&file, "cloud", &a, false, 10_000);
-        assert!(engine_copy_allowed(&file, "cloud", &a, 10_000, true));
-        record_engine_copy(&file, "cloud", &a, false, 10_001);
-        record_engine_copy(&file, "cloud", &a, false, 10_002);
-        assert!(!engine_copy_allowed(&file, "cloud", &a, 13_601, true));
-
-        // Recording a success over a corrupt file repairs it to a valid empty object.
-        std::fs::write(&file, "{").unwrap();
-        record_engine_copy(&file, "cloud", &a, true, 10_000);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
-
-        // Malformed single-host entry preserves valid sibling host entries.
-        std::fs::write(
-            &file,
-            json!({
-                "cloud": {"sha256": "bad", "fails": 0, "last_at": 0},
-                "pc": {"sha256": b, "fails": 3, "last_at": 10_000}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(!engine_copy_allowed(&file, "cloud", &a, 10_000, true));
-        assert!(!engine_copy_allowed(&file, "pc", &b, 10_001, false));
-
-        // Unwritable parent (regular file) or directory at state path refuses both modes so
-        // copies and stopped-cloud wakes never run without a bound.
-        let ro_parent = dir.join("not-a-dir");
-        std::fs::write(&ro_parent, "file").unwrap();
-        let unwritable_child = ro_parent.join("engine-copy.json");
-        assert!(!engine_copy_allowed(
-            &unwritable_child,
-            "cloud",
-            &a,
-            10_000,
-            true
-        ));
-        assert!(!engine_copy_allowed(
-            &unwritable_child,
-            "pc",
-            &a,
-            10_000,
-            false
-        ));
-
-        let dir_as_file = dir.join("dir-state");
-        std::fs::create_dir_all(&dir_as_file).unwrap();
-        assert!(!engine_copy_allowed(
-            &dir_as_file,
-            "cloud",
-            &a,
-            10_000,
-            true
-        ));
-        assert!(!engine_copy_allowed(&dir_as_file, "pc", &a, 10_000, false));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

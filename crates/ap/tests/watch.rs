@@ -6912,7 +6912,7 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
 fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_closes() {
     let mut f = F::quiet();
 
-    // 1. Blocked PC sync (`not_accepted` / `local_attempt_missing_review`) opens an `act` finding.
+    // 1. Blocked PC sync (`failed` / `not_accepted`) opens an `act` finding.
     f.deliver.as_mut().unwrap()["pc"] = json!({
         "host": "pc",
         "target": "/home/apcheck/.cargo/bin/ont",
@@ -6920,15 +6920,12 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         "to": "1111111111111111111111111111111111111111",
         "sha256": null,
         "install": null,
-        "result": "not_accepted",
-        "code": "local_attempt_missing_review",
+        "result": "failed",
+        "code": "not_accepted",
     });
     f.at(5);
     let v = f.pass();
-    let kp = k(
-        "delivery",
-        "pc pc not_accepted local_attempt_missing_review",
-    );
+    let kp = k("delivery", "pc pc failed not_accepted");
     assert_eq!(opened(&v), vec![kp.clone()], "{v}");
     let found = f.finding(&kp);
     assert_eq!(found["severity"], "act");
@@ -6936,7 +6933,7 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         found["evidence"]
             .as_str()
             .unwrap()
-            .contains("code local_attempt_missing_review"),
+            .contains("code not_accepted"),
         "{found}"
     );
 
@@ -6968,8 +6965,8 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         "to": "1111111111111111111111111111111111111111",
         "sha256": null,
         "install": null,
-        "result": "not_accepted",
-        "code": "local_attempt_missing_review",
+        "result": "failed",
+        "code": "not_accepted",
     });
     f.at(70);
     let v = f.pass();
