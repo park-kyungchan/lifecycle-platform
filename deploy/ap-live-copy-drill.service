@@ -1,0 +1,33 @@
+[Unit]
+Description=Weekly read-back drill for the newest encrypted live copy
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
+ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'
+# A /dev/shm of its own, as ap-restore-drill-academy.service has: the monthly drill sweeps every ap-restore-drill.*
+# of the host's at its start and end, and on Sunday the 1st the two schedules are 30 minutes apart.
+TemporaryFileSystem=/dev/shm:size=4G,mode=0700
+Slice=agents.slice
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1800
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AP_DRILL_ONLY=live-copy
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

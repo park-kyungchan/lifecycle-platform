@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly read-back drill for the newest encrypted live copy
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=Sun *-*-* 19:30:00 UTC
+RandomizedDelaySec=10m
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
