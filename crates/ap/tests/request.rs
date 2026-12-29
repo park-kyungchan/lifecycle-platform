@@ -3278,7 +3278,8 @@ fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_p
     assert_eq!(wrapped.inner.request("rq9")["status"], "current");
     assert_eq!(wrapped.inner.request("rq9")["words_verified"], false);
 
-    // Stop keeps no such bound: all three settle with the same ticking clock.
+    // Stop shares the 5 s bounded settle budget (R39): rq3 and rq4 settle (2 × 3 s >= 5 s),
+    // leaving rq5 current for the next Stop call.
     let (f, _, _) = seed();
     let mut wrapped = TickingClock {
         inner: f,
@@ -3289,8 +3290,10 @@ fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_p
     hook(&mut wrapped, None, &stopped("sess-1"));
     assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
     assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
-    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq5")["status"], "current");
     assert_eq!(wrapped.inner.reads.get(), reads_before + 1);
+    hook(&mut wrapped, None, &stopped("sess-1"));
+    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
 }
 /// A change of the fake before a call.
 type Setup = Box<dyn Fn(&mut F)>;

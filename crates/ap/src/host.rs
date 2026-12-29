@@ -193,6 +193,11 @@ pub trait System {
         }
         std::fs::read(path)
     }
+    /// Reads at most the last `max_bytes` bytes of a regular file, returning `(bytes, is_full)`
+    /// where `is_full` is `true` when the whole file fit within `max_bytes`.
+    fn read_tail(&self, path: &str, _max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+        self.read(path).map(|b| (b, true))
+    }
     /// Keeps an immutable content-addressed copy of a closed review report and returns its
     /// absolute path (`specs/ap/review.md` R11).
     fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
@@ -491,6 +496,22 @@ pub(crate) fn refused(v: &Value) -> bool {
     v.is_object() && (v["status"].as_str().is_some_and(|s| s != "ok") || v["code"].is_string())
 }
 pub struct Host;
+/// Reads at most the last `max_bytes` bytes of a regular file, returning `(bytes, is_full)` where
+/// `is_full` is `true` when byte 0 was included (`specs/ap/request.md` R38).
+fn read_tail_file(path: &str, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Seek;
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let len = file.seek(std::io::SeekFrom::End(0))?;
+    let take = max_bytes.min(len);
+    let start = len - take;
+    file.seek(std::io::SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(usize::try_from(take).unwrap_or(0));
+    file.take(take).read_to_end(&mut buf)?;
+    Ok((buf, start == 0))
+}
 /// The policy file's path: the value of `AP_POLICY_FILE` when set and not empty, else the default.
 fn policy_path(value: Option<OsString>) -> PathBuf {
     value.filter(|v| !v.is_empty()).map_or_else(
@@ -499,6 +520,9 @@ fn policy_path(value: Option<OsString>) -> PathBuf {
     )
 }
 impl System for Host {
+    fn read_tail(&self, path: &str, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
+        read_tail_file(path, max_bytes)
+    }
     fn network(&mut self) -> std::io::Result<Network> {
         stage_network()
     }
@@ -1119,5 +1143,46 @@ mod tests {
         assert_eq!(redact_full(inner.as_bytes()), inner);
         let delimited = format!("auth=ghs_{}", "9".repeat(12));
         assert_eq!(redact_full(delimited.as_bytes()), "auth=<redacted>");
+    }
+
+    #[test]
+    fn read_tail_reads_suffix_only_and_handles_edge_cases() {
+        use super::System;
+        let dir = std::env::temp_dir().join(format!("ap-read-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.jsonl");
+        let payload = format!("{}END-MARKER\n", "a".repeat(20_000));
+        std::fs::write(&big, &payload).unwrap();
+        let (tail, is_full) = super::Host.read_tail(big.to_str().unwrap(), 1024).unwrap();
+        assert!(
+            !is_full,
+            "20 KiB file must report is_full == false for 1 KiB tail"
+        );
+        assert_eq!(tail.len(), 1024);
+        assert!(tail.ends_with(b"END-MARKER\n"));
+
+        let small = dir.join("small.jsonl");
+        std::fs::write(&small, b"hello\n").unwrap();
+        let (s_bytes, s_full) = super::Host
+            .read_tail(small.to_str().unwrap(), 1024)
+            .unwrap();
+        assert!(s_full);
+        assert_eq!(s_bytes, b"hello\n");
+
+        let empty = dir.join("empty.jsonl");
+        std::fs::write(&empty, b"").unwrap();
+        let (e_bytes, e_full) = super::Host
+            .read_tail(empty.to_str().unwrap(), 1024)
+            .unwrap();
+        assert!(e_full);
+        assert!(e_bytes.is_empty());
+
+        let (z_bytes, z_full) = super::Host.read_tail(big.to_str().unwrap(), 0).unwrap();
+        assert!(!z_full);
+        assert!(z_bytes.is_empty());
+
+        assert!(super::Host.read_tail(dir.to_str().unwrap(), 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2017,21 +2017,95 @@ fn service_health(s: &mut impl System, store: Option<&str>) -> Result<Value, Fai
     }
 }
 
-/// Deterministic fast pre-turn context packet (R58): five SQL function calls, zero writes.
-fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    let intents =
-        store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
-    let routes = store::function_with_default_role(
-        s,
-        store,
+/// Executes all five read-only `sql_brief` functions in one `ont read` snapshot (`R70`).
+/// Returns `None` when the door service is active or when the batch call itself fails or has an
+/// unexpected top-level shape so the caller falls back to the five single `ont fn` calls.
+fn sql_brief_batch(
+    s: &mut impl System,
+    store: Option<&str>,
+) -> Option<Result<[Value; 5], Failure>> {
+    if store::service_socket(s).is_some() {
+        return None;
+    }
+    let body = json!({
+        "domain": "work",
+        "reads": [
+            {"op": "fn", "name": "sql_work_brief", "request": {"parameters": {}}},
+            {"op": "fn", "name": "sql_route_model", "request": {"parameters": {"risk_tier": "high"}}},
+            {"op": "fn", "name": "sql_write_set_overlap", "request": {"parameters": {}}},
+            {"op": "fn", "name": "sql_next_units", "request": {"parameters": {}}},
+            {"op": "fn", "name": "sql_service_health", "request": {"parameters": {}}},
+        ],
+    });
+    let has_role = s
+        .environment()
+        .iter()
+        .any(|(k, v)| k == "ONT_ROLE" && !v.is_empty());
+    let v = store::answer_in(s, store, &["read"], &body, (0, 10_000)).ok()?;
+    let answers = v["answers"].as_array().filter(|a| a.len() == 5)?;
+    let names = [
+        "sql_work_brief",
         "sql_route_model",
-        &json!({"risk_tier": "high"}),
-        "watch",
-    )?;
-    let overlaps =
-        store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
-    let next_units = next_units(s, store)?;
-    let raw_services = service_health(s, store)?;
+        "sql_write_set_overlap",
+        "sql_next_units",
+        "sql_service_health",
+    ];
+    let mut out = [
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ];
+    for (i, (entry, name)) in answers.iter().zip(names).enumerate() {
+        let exit = entry["exit"].as_u64()?;
+        let ans = &entry["answer"];
+        if exit == 0 {
+            if ans["function"] != name {
+                return None;
+            }
+            out[i] = ans.get("answer")?.clone();
+        } else if ans["code"] == "unknown_function" && i >= 3 {
+            out[i] = Value::Null;
+        } else if ans["code"] == "read_list_timeout" || !has_role {
+            return None;
+        } else if ans["status"] == "refused" && ans["code"].is_string() {
+            return Some(Err(crate::host::fail("refused", "fn", ans.clone())));
+        } else {
+            return None;
+        }
+    }
+    Some(Ok(out))
+}
+
+/// Deterministic fast pre-turn context packet (R58, R70): one `ont read` batch when parallel and
+/// outside the door service, falling back to five SQL function calls; zero writes.
+fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
+    let [intents, routes, overlaps, next_units, raw_services] = if s.parallel_quota_probes()
+        && let Some(res) = sql_brief_batch(s, store)
+    {
+        res?
+    } else {
+        [
+            store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?,
+            store::function_with_default_role(
+                s,
+                store,
+                "sql_route_model",
+                &json!({"risk_tier": "high"}),
+                "watch",
+            )?,
+            store::function_with_default_role(
+                s,
+                store,
+                "sql_write_set_overlap",
+                &json!({}),
+                "watch",
+            )?,
+            next_units(s, store)?,
+            service_health(s, store)?,
+        ]
+    };
     let (services, services_total, services_unhealthy) = cap_services(s, raw_services);
     let first_intent = intents.as_array().and_then(|rows| rows.first());
     let active_holds = first_intent
@@ -2223,8 +2297,179 @@ fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &Indexed
     }
     row
 }
+/// Minimal `select` projections covering every field read by `indicator()` (`R70`).
+const INDICATOR_UNIT_FIELDS: &[&str] = &["intent", "class", "implementer", "kind"];
+const INDICATOR_REVIEW_FIELDS: &[&str] = &[
+    "unit",
+    "kind",
+    "status",
+    "verdict",
+    "closed_at",
+    "carried_from",
+];
+const INDICATOR_RUN_FIELDS: &[&str] = &[
+    "unit",
+    "role",
+    "runtime",
+    "model",
+    "served_by",
+    "days",
+    "started_at",
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+];
+
+/// Paged `ont search` with `select` projection that also records the first envelope's `now` (`R70`).
+fn search_selected_seen(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    select: &[&str],
+    seen: &mut Seen,
+) -> Result<Vec<Found>, Failure> {
+    let mut limit = store::BULK_PAGE;
+    let mut q =
+        json!({"object_type": kind, "where": {"all": all}, "select": select, "limit": limit});
+    let mut found = vec![];
+    loop {
+        q["limit"] = json!(limit);
+        let v = match store::call(s, store, &["search"], &q) {
+            Err(f) if store::halves(&f, false) && limit > 1 => {
+                limit = (limit / 2).max(1);
+                continue;
+            }
+            other => other?,
+        };
+        if seen.now.is_none() {
+            (seen.now, seen.schema) = (v["now"].as_u64(), v["schema"]["work"]["version"].as_u64());
+        }
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            return Err(crate::host::fail(
+                "store_answer_unqualified",
+                kind,
+                r["basis"].clone(),
+            ));
+        }
+        for o in r["objects"]
+            .as_array()
+            .ok_or_else(|| error("store_answer_unreadable", kind))?
+        {
+            let key = o["id"]["native_key"].as_str();
+            let fields = o["head"]["fields"].as_object();
+            let (Some(key), Some(fields)) = (key, fields) else {
+                return Err(error("store_answer_unreadable", kind));
+            };
+            found.push((key.to_owned(), store::values(fields)));
+        }
+        match &r["continuation"] {
+            Value::Null => return Ok(found),
+            c if c == &q["continuation"] => return Err(error("store_answer_unreadable", kind)),
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
+
+type IndicatorFetch = ([store::Logged; 3], Vec<Found>, Vec<Found>);
+
+/// Fetches the three action logs (`limit=100`, R38) and projected `review`/`run` bulk searches.
+/// Runs concurrently via `std::thread::scope` strictly when `parallel` is true (`Host`),
+/// joining every thread before returning any error in deterministic order (`R70`).
+fn fetch_indicator_data<S: System, F: Fn() -> S + Sync>(
+    s: &mut impl System,
+    parallel: bool,
+    make_sys: F,
+    store: Option<&str>,
+) -> Result<IndicatorFetch, Failure> {
+    if parallel {
+        let (r_start, r_merge, r_stop, r_revs, r_runs) = std::thread::scope(|scope| {
+            let h_merge = scope.spawn(|| {
+                let mut sys = make_sys();
+                at(store::logged(&mut sys, store, "merge_unit"), "log")
+            });
+            let h_stop = scope.spawn(|| {
+                let mut sys = make_sys();
+                at(store::logged(&mut sys, store, "stop_unit"), "log")
+            });
+            let h_revs = scope.spawn(|| {
+                let mut sys = make_sys();
+                at(
+                    store::search_selected(
+                        &mut sys,
+                        store,
+                        "review",
+                        vec![eq("kind", "packet"), eq("status", "closed")],
+                        INDICATOR_REVIEW_FIELDS,
+                        store::BULK_PAGE,
+                    ),
+                    "reviews",
+                )
+            });
+            let h_runs = scope.spawn(|| {
+                let mut sys = make_sys();
+                at(
+                    store::search_selected(
+                        &mut sys,
+                        store,
+                        "run",
+                        vec![any("status", &["running", "closed"])],
+                        INDICATOR_RUN_FIELDS,
+                        store::BULK_PAGE,
+                    ),
+                    "runs",
+                )
+            });
+            let r_start = at(store::logged(s, store, "start_unit"), "log");
+            let r_merge = h_merge
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "log")));
+            let r_stop = h_stop
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "log")));
+            let r_revs = h_revs
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "reviews")));
+            let r_runs = h_runs
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "runs")));
+            (r_start, r_merge, r_stop, r_revs, r_runs)
+        });
+        Ok(([r_start?, r_merge?, r_stop?], r_revs?, r_runs?))
+    } else {
+        let start = at(store::logged(s, store, "start_unit"), "log")?;
+        let merge = at(store::logged(s, store, "merge_unit"), "log")?;
+        let stop = at(store::logged(s, store, "stop_unit"), "log")?;
+        let revs = at(
+            store::search_selected(
+                s,
+                store,
+                "review",
+                vec![eq("kind", "packet"), eq("status", "closed")],
+                INDICATOR_REVIEW_FIELDS,
+                store::BULK_PAGE,
+            ),
+            "reviews",
+        )?;
+        let runs = at(
+            store::search_selected(
+                s,
+                store,
+                "run",
+                vec![any("status", &["running", "closed"])],
+                INDICATOR_RUN_FIELDS,
+                store::BULK_PAGE,
+            ),
+            "runs",
+        )?;
+        Ok(([start, merge, stop], revs, runs))
+    }
+}
+
 /// `ap status --indicators`: one row for each merged unit (of the intent when one is named), from the log
-/// of `start_unit`, `merge_unit` and `stop_unit`, and bulk reads of packet reviews and runs; it writes nothing.
+/// of `start_unit`, `merge_unit` and `stop_unit`, and projected bulk reads of packet reviews and runs; it writes nothing.
 fn indicators(
     s: &mut impl System,
     store: Option<&str>,
@@ -2239,7 +2484,7 @@ fn indicators(
     }
     let merged = vec![eq("state", "merged")];
     let mut units = at(
-        store::search_bulk_seen(s, store, "unit", merged, &mut seen),
+        search_selected_seen(s, store, "unit", merged, INDICATOR_UNIT_FIELDS, &mut seen),
         "units",
     )?;
     let now = seen
@@ -2255,22 +2500,10 @@ fn indicators(
     let mut reviews_by_unit: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     let mut runs_by_unit: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     if !units.is_empty() {
-        for (log, action) in logs
-            .iter_mut()
-            .zip(["start_unit", "merge_unit", "stop_unit"])
-        {
-            *log = at(store::logged(s, store, action), "log")?;
-        }
+        let (fetched_logs, all_reviews, all_runs) =
+            fetch_indicator_data(s, s.parallel_quota_probes(), || Host, store)?;
+        logs = fetched_logs;
         let wanted: BTreeSet<&str> = units.iter().map(|(k, _)| k.as_str()).collect();
-        let all_reviews = at(
-            store::search_bulk(
-                s,
-                store,
-                "review",
-                vec![eq("kind", "packet"), eq("status", "closed")],
-            ),
-            "reviews",
-        )?;
         for review in all_reviews {
             if let Some(uk) = review.1["unit"]["native_key"].as_str()
                 && wanted.contains(uk)
@@ -2281,10 +2514,6 @@ fn indicators(
                     .push(review);
             }
         }
-        let all_runs = at(
-            store::search_bulk(s, store, "run", vec![any("status", &["running", "closed"])]),
-            "runs",
-        )?;
         for run in all_runs {
             if let Some(uk) = run.1["unit"]["native_key"].as_str()
                 && wanted.contains(uk)
@@ -3485,5 +3714,200 @@ mod tests {
         assert!(res2.1.is_ok());
         assert!(res2.2.is_ok());
         assert_eq!(res2.3, (None, Some("err_builders".to_owned())));
+    }
+
+    // spec: specs/ap/status.md#R70
+    #[test]
+    fn r70_sql_brief_batches_five_functions_in_one_ont_read_when_parallel() {
+        struct BatchFake {
+            calls: Vec<(Vec<String>, Value)>,
+        }
+        impl System for BatchFake {
+            fn call(&mut self, _program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+                self.calls.push((args.to_vec(), input.clone()));
+                let body = if args.first().map(String::as_str) == Some("read") {
+                    json!({
+                        "status": "ok",
+                        "answers": [
+                            {"exit": 0, "answer": {"function": "sql_work_brief", "domain": "work", "answer": [{"intent":"i1","active_holds":1,"open_findings":2}], "elapsed_ms": 1}},
+                            {"exit": 0, "answer": {"function": "sql_route_model", "domain": "work", "answer": [{"pool":"p1"}], "elapsed_ms": 1}},
+                            {"exit": 0, "answer": {"function": "sql_write_set_overlap", "domain": "work", "answer": [], "elapsed_ms": 1}},
+                            {"exit": 0, "answer": {"function": "sql_next_units", "domain": "work", "answer": [], "elapsed_ms": 1}},
+                            {"exit": 0, "answer": {"function": "sql_service_health", "domain": "work", "answer": [{"service":"s1","last_outcome":"ok","silent":false}], "elapsed_ms": 1}},
+                        ]
+                    })
+                } else {
+                    json!({"function": args.get(1).cloned().unwrap_or_default(), "domain": "work", "answer": [], "elapsed_ms": 1})
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            }
+            fn parallel_quota_probes(&self) -> bool {
+                true
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                vec![("ONT_ROLE".into(), "watch".into())]
+            }
+        }
+        let mut fake = BatchFake { calls: vec![] };
+        let out = sql_brief(&mut fake, None).unwrap();
+        assert_eq!(
+            fake.calls.len(),
+            1,
+            "expected single ont read batch, got {:?}",
+            fake.calls
+        );
+        assert_eq!(fake.calls[0].0[0], "read");
+        assert_eq!(out["services"], json!([]));
+        assert_eq!(out["services_total"], json!(1));
+        assert_eq!(out["services_unhealthy"], json!(0));
+        assert_eq!(out["active_holds"], json!(1));
+        assert_eq!(out["open_findings"], json!(2));
+    }
+
+    // spec: specs/ap/status.md#R70
+    #[test]
+    fn r70_indicators_uses_select_projections_and_keeps_limit_100() {
+        fn wrap_fields(v: Value) -> Value {
+            let Value::Object(map) = v else { return v };
+            Value::Object(
+                map.into_iter()
+                    .map(|(k, val)| (k, json!({"kind": "value", "value": val})))
+                    .collect(),
+            )
+        }
+        struct IndFake {
+            searches: Vec<Value>,
+            logs: Vec<Value>,
+        }
+        impl System for IndFake {
+            fn call(&mut self, _program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+                let body = match args.first().map(String::as_str) {
+                    Some("search") => {
+                        self.searches.push(input.clone());
+                        let ot = input["object_type"].as_str().unwrap_or_default();
+                        let objects = match ot {
+                            "unit" => {
+                                json!([{"id":{"object_type":"unit","native_key":"u1"},"head":{"fields":wrap_fields(json!({"intent":{"object_type":"intent","native_key":"i1"},"class":"plain","implementer":{"runtime":"claude","model":"claude-opus-5-6","effort":"high"},"kind":"code"}))}}])
+                            }
+                            "review" => {
+                                json!([{"id":{"object_type":"review","native_key":"r1"},"head":{"fields":wrap_fields(json!({"unit":{"object_type":"unit","native_key":"u1"},"kind":"packet","status":"closed","verdict":"accept","closed_at":"2026-12-29T00:10:00Z"}))}}])
+                            }
+                            "run" => {
+                                json!([{"id":{"object_type":"run","native_key":"rn1"},"head":{"fields":wrap_fields(json!({"unit":{"object_type":"unit","native_key":"u1"},"role":"implementer","runtime":"claude","model":"claude-opus-5-6","days":[{"messages":3}],"started_at":"2026-12-29T00:00:00Z","input_tokens":10,"cache_read_tokens":20,"cache_write_tokens":30,"output_tokens":40}))}}])
+                            }
+                            _ => json!([]),
+                        };
+                        json!({"status":"ok","now":1_766_900_000,"result":{"basis":{"qualified":true},"continuation":null,"objects":objects}})
+                    }
+                    Some("log") => {
+                        self.logs.push(input.clone());
+                        let at = input["action_type"].as_str().unwrap_or_default();
+                        let rows = match at {
+                            "start_unit" => {
+                                json!([{"submitted_at":"2026-12-29T00:00:00Z","parameters":{"unit":{"native_key":"u1"}}}])
+                            }
+                            "merge_unit" => {
+                                json!([{"submitted_at":"2026-12-29T00:15:00Z","parameters":{"unit":{"native_key":"u1"}}}])
+                            }
+                            _ => json!([]),
+                        };
+                        json!({"status":"ok","now":1_766_900_000,"result":{"rows":rows,"withheld":0,"continuation":null}})
+                    }
+                    _ => json!({"status":"ok","now":1_766_900_000}),
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            }
+        }
+        let mut fake = IndFake {
+            searches: vec![],
+            logs: vec![],
+        };
+        let res = indicators(&mut fake, None, None).unwrap();
+        assert_eq!(fake.searches.len(), 3);
+        for q in &fake.searches {
+            assert!(
+                q["select"].is_array(),
+                "expected select projection on {}",
+                q["object_type"]
+            );
+        }
+        assert!(
+            fake.logs.iter().all(|l| l["limit"] == 100),
+            "must keep limit=100"
+        );
+        assert_eq!(res["units"][0]["minutes"], json!(15));
+        assert_eq!(res["units"][0]["rounds"], json!(1));
+        assert_eq!(res["units"][0]["first_verdict"], json!("accept"));
+        assert_eq!(
+            res["units"][0]["ran"],
+            json!({"runtime":"claude","model":"claude-opus-5-6"})
+        );
+    }
+
+    // spec: specs/ap/status.md#R70
+    #[test]
+    fn r70_parallel_indicator_data_propagates_errors_deterministically() {
+        #[derive(Clone)]
+        struct ErrFake {
+            fail_log: Option<&'static str>,
+            fail_search: Option<&'static str>,
+        }
+        impl System for ErrFake {
+            fn call(&mut self, _program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+                let body = match args.first().map(String::as_str) {
+                    Some("log") if self.fail_log == input["action_type"].as_str() => {
+                        json!({"status":"refused","code":"err_log","message":"boom"})
+                    }
+                    Some("log") => {
+                        json!({"status":"ok","result":{"rows":[],"withheld":0,"continuation":null}})
+                    }
+                    Some("search") if self.fail_search == input["object_type"].as_str() => {
+                        json!({"status":"refused","code":"err_search","message":"boom"})
+                    }
+                    Some("search") => {
+                        json!({"status":"ok","result":{"basis":{"qualified":true},"continuation":null,"objects":[]}})
+                    }
+                    _ => json!({"status":"ok"}),
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            }
+        }
+        let mk = ErrFake {
+            fail_log: Some("merge_unit"),
+            fail_search: None,
+        };
+        let mut s = mk.clone();
+        let err = fetch_indicator_data(&mut s, true, move || mk.clone(), None)
+            .err()
+            .unwrap();
+        assert_eq!(store::code(&err), "err_log");
+
+        let mk2 = ErrFake {
+            fail_log: None,
+            fail_search: Some("run"),
+        };
+        let mut s2 = mk2.clone();
+        let err2 = fetch_indicator_data(&mut s2, true, move || mk2.clone(), None)
+            .err()
+            .unwrap();
+        assert_eq!(store::code(&err2), "err_search");
     }
 }

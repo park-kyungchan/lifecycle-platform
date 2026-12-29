@@ -20,9 +20,20 @@ const NAMES: [&str; 10] = [
 const START_LINES: usize = 40;
 const GUIDE: &str = "see TASK-DIRECTORY.md in /root/.agents/runtime-references";
 
+/// Legacy root file names recognized when `START.md` is absent (case-insensitive, R69).
+fn is_legacy_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "state.md"
+        || ["handoff", "handover", "takeover", "kickoff", "result"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
 /// One line of at most `max` bytes when the task directory that holds `dir` has left the form, else
-/// None. Only a directory with a START.md took the form on; every other one is left alone. It reads
-/// the names at the top and the length of START.md, nothing else, and what it cannot read is no finding.
+/// None. When `START.md` is absent, legacy root files (`state.md`, `handoff*`, `handover*`,
+/// `takeover*`, `kickoff*`, `result*`, case-insensitive) emit one bounded warning line; clean or
+/// empty directories without `START.md` return None. It reads the names at the top and the length
+/// of `START.md`, nothing else, and what it cannot read is no finding.
 pub(super) fn line(work: &Path, dir: &str, max: usize) -> Option<String> {
     let mut parts = Path::new(dir).strip_prefix(work).ok()?.components();
     let Component::Normal(name) = parts.next()? else {
@@ -30,8 +41,31 @@ pub(super) fn line(work: &Path, dir: &str, max: usize) -> Option<String> {
     };
     let at = work.join(name);
     let start = at.join("START.md");
-    if !std::fs::metadata(&start).ok()?.is_file() {
-        return None;
+    if !std::fs::metadata(&start).ok().is_some_and(|m| m.is_file()) {
+        let mut legacy: Vec<String> = std::fs::read_dir(&at)
+            .ok()?
+            .flatten()
+            .map(|e| one(&e.file_name().to_string_lossy()))
+            .filter(|n| !n.starts_with('.') && is_legacy_name(n))
+            .collect();
+        if legacy.is_empty() {
+            return None;
+        }
+        legacy.sort();
+        let mut shown = legacy.len();
+        loop {
+            let names = match (legacy.len(), legacy.len() - shown) {
+                (_, 0) => legacy.join(", "),
+                (all, _) if shown == 0 => format!("{all} files"),
+                (_, left) => format!("{} (+{left} more)", legacy[..shown].join(", ")),
+            };
+            let line =
+                format!("form of this directory: missing START.md (legacy: {names}); {GUIDE}");
+            if line.len() <= max || shown == 0 {
+                return Some(line);
+            }
+            shown -= 1;
+        }
     }
     let bytes = std::fs::read(&start).ok()?;
     let long = String::from_utf8_lossy(&bytes).lines().count();
@@ -83,10 +117,9 @@ mod tests {
     fn r69_a_directory_in_the_form_or_without_a_start_file_gives_no_line() {
         let w = work("quiet");
         let one = w.join("one");
-        fs::write(one.join("STATE.md"), "x").unwrap();
         let dir = one.to_str().unwrap().to_owned();
+        // Clean directory without START.md and without legacy files returns None.
         assert_eq!(line(&w, &dir, 232), None);
-        fs::remove_file(one.join("STATE.md")).unwrap();
         fs::write(one.join("START.md"), "a line\n".repeat(40)).unwrap();
         for name in &NAMES[4..] {
             fs::create_dir_all(one.join(name)).unwrap();
@@ -97,6 +130,32 @@ mod tests {
             assert_eq!(line(&w, other, 232), None);
         }
         assert_eq!(line(&w, &format!("{}/../x", w.display()), 232), None);
+        fs::remove_dir_all(&w).unwrap();
+    }
+
+    // spec: specs/ap/status.md#R69
+    #[test]
+    fn r69_missing_start_with_legacy_files_emits_bounded_warning() {
+        let w = work("legacy");
+        let one = w.join("one");
+        let dir = one.to_str().unwrap().to_owned();
+        fs::write(one.join("STATE.md"), "x").unwrap();
+        fs::write(one.join("handover-20261228.md"), "x").unwrap();
+        let said = line(&w, &dir, 232).unwrap();
+        assert!(said.len() <= 232, "{said}");
+        assert!(
+            said.starts_with("form of this directory: missing START.md (legacy: "),
+            "{said}"
+        );
+        assert!(
+            said.contains("STATE.md") && said.contains("handover-20261228.md"),
+            "{said}"
+        );
+        for n in 0..30 {
+            fs::write(one.join(format!("RESULT-{n:02}.md")), "x").unwrap();
+        }
+        let capped = line(&w, &dir, 232).unwrap();
+        assert!(capped.len() <= 232 && capped.contains("more)"), "{capped}");
         fs::remove_dir_all(&w).unwrap();
     }
 
