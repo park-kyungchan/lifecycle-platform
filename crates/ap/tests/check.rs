@@ -5788,71 +5788,30 @@ fn stage_shim_refuses_a_whole_suite() {
             );
         }
 
-        // 2. Simplified shim predicate for every stage role (direct `./check` and simple `cargo test|t`).
-        let shim_covered = match words {
-            ["./check", ..] => true,
-            ["cargo", "test" | "t", rest @ ..] => {
-                let has_scope = rest.iter().any(|w| {
-                    matches!(*w, "-p" | "--package" | "--test" | "--lib" | "--bin")
-                        || ["-p=", "--package=", "--test=", "--lib=", "--bin="]
-                            .iter()
-                            .any(|p| w.starts_with(p))
-                });
-                let has_pkg = rest.iter().any(|w| {
-                    matches!(*w, "-p" | "--package")
-                        || w.starts_with("-p=")
-                        || w.starts_with("--package=")
-                });
-                let has_target = rest.iter().any(|w| {
-                    matches!(*w, "--test" | "--lib" | "--bin")
-                        || ["--test=", "--lib=", "--bin="]
-                            .iter()
-                            .any(|p| w.starts_with(p))
-                });
-                let has_workspace = rest.iter().any(|w| matches!(*w, "--workspace" | "--all"));
-                let has_bare_name = rest
-                    .iter()
-                    .any(|w| !w.starts_with('-') && *w != "ap" && *w != "door");
-                let has_doc = rest.contains(&"--doc");
-                if is_whole {
-                    !has_scope
-                } else {
-                    has_scope
-                        && !(has_pkg && !has_target)
-                        && !has_workspace
-                        && !has_doc
-                        && !has_bare_name
-                }
-            }
-            ["cargo", sub, ..] if !sub.starts_with('+') && !sub.starts_with('-') => true,
-            ["python3", ..] | ["/usr/local/bin/check", ..] => true,
-            _ => false,
-        };
-        if shim_covered {
-            for role in ["implementer", "fixer", "verifier"] {
-                let mut sh_cmd = Command::new(&shim);
-                sh_cmd
-                    .args(["check", &d, "--"])
-                    .args(words)
-                    .env("PATH", &shim_path)
-                    .env("ONT_ROLE", role);
-                let sh_out = sh_cmd.output().unwrap();
-                let sh_refused = sh_out.status.code() == Some(2)
-                    && serde_json::from_slice::<Value>(&sh_out.stderr).ok()
-                        == Some(whole_suite_refusal());
+        // 2. Shim predicate for every stage role.
+        for role in ["implementer", "fixer", "verifier"] {
+            let mut sh_cmd = Command::new(&shim);
+            sh_cmd
+                .args(["check", &d, "--"])
+                .args(words)
+                .env("PATH", &shim_path)
+                .env("ONT_ROLE", role);
+            let sh_out = sh_cmd.output().unwrap();
+            let sh_refused = sh_out.status.code() == Some(2)
+                && serde_json::from_slice::<Value>(&sh_out.stderr).ok()
+                    == Some(whole_suite_refusal());
+            assert_eq!(
+                sh_refused, ap_refused,
+                "shim vs ap {role} {words:?}: {sh_out:?}"
+            );
+            if is_whole {
+                assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
+            } else if expect_zero {
                 assert_eq!(
-                    sh_refused, ap_refused,
-                    "shim vs ap {role} {words:?}: {sh_out:?}"
+                    sh_out.status.code(),
+                    Some(0),
+                    "shim {role} {words:?}: {sh_out:?}"
                 );
-                if is_whole {
-                    assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
-                } else if expect_zero {
-                    assert_eq!(
-                        sh_out.status.code(),
-                        Some(0),
-                        "shim {role} {words:?}: {sh_out:?}"
-                    );
-                }
             }
         }
     }
@@ -5887,6 +5846,65 @@ fn stage_shim_refuses_a_whole_suite() {
         .lines()
         .count();
     assert_eq!(after, before + 2);
+
+    // `.` is accepted as the directory when `pwd -P` equals `cwd`, and refused otherwise.
+    for role in ["implementer", "fixer", "verifier"] {
+        let out = Command::new(&shim)
+            .args(["check", ".", "--", "./check", "content"])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shim dot allowed {role}: {out:?}"
+        );
+        let out = Command::new(&shim)
+            .args(["check", "."])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_whole_suite_refused(&out, &format!("shim dot default {role}"));
+        let out = Command::new(&shim)
+            .args(["check", ".", "--", "cargo", "test", "--workspace"])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_whole_suite_refused(&out, &format!("shim dot whole {role}"));
+    }
+    let out = Command::new(&shim)
+        .args(["check", "."])
+        .current_dir(&w.repo)
+        .env("PATH", &shim_path)
+        .env_remove("ONT_ROLE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "shim dot default unset: {out:?}"
+    );
+    let out = Command::new(&shim)
+        .args(["check", ".", "--", "./check", "content"])
+        .current_dir(&w.root)
+        .env("PATH", &shim_path)
+        .env("ONT_ROLE", "implementer")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "shim dot wrong dir: {out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_owned)),
+        Some("not_on_pc".to_owned()),
+        "shim dot wrong dir: {out:?}"
+    );
 }
 
 // spec: specs/ap/check.md#R38

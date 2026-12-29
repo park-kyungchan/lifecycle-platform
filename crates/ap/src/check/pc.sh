@@ -146,10 +146,15 @@ else
 fi
 qdeadline=$(($(now) + qbudget))
 # One line says what the call waits for, when no slot is free at once.
-told=
+told_slot=
+told_mem=
 waiting() {
-  [ -n "$told" ] || say "waiting up to ${qbudget}s for a free slot"
-  told=1
+  [ -n "$told_slot" ] || say "waiting up to ${qbudget}s for a free slot"
+  told_slot=1
+}
+waiting_mem() {
+  [ -n "$told_mem" ] || say "$1"
+  told_mem=1
 }
 exec 10>"$work/locks/queue.lock" || { say "queue lock"; exit 3; }
 if [ "$qbudget" -le 0 ]; then
@@ -171,6 +176,7 @@ fi
 mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 slot_acquired=0
 while [ "$slot_acquired" -eq 0 ]; do
+  mem_wait=
   i=0
   while [ "$i" -lt "$max_slots" ]; do
     exec 11>"$work/locks/slot.$i" || { exec 10>&-; say "slot lock"; exit 3; }
@@ -178,11 +184,15 @@ while [ "$slot_acquired" -eq 0 ]; do
       if [ "$min_available_mb" -gt 0 ]; then
         avail=$(mem)
         case $avail in
-          '' | *[!0-9]*) ;;
+          '' | *[!0-9]*)
+            say "MemAvailable could not be read; continuing without the slot memory check"
+            ;;
           *)
             avail_mb=$((10#$avail / 1024))
-            if [ "$avail_mb" -lt "$(( (i + 1) * min_available_mb ))" ]; then
+            need_mb=$(((i + 1) * min_available_mb))
+            if [ "$avail_mb" -lt "$need_mb" ]; then
               exec 11>&-
+              mem_wait="waiting up to ${qbudget}s for free memory (${avail_mb} MB available, ${need_mb} MB needed)"
               break
             fi
             ;;
@@ -206,7 +216,11 @@ while [ "$slot_acquired" -eq 0 ]; do
     exec 10>&-
     queue_timeout
   fi
-  waiting
+  if [ -n "$mem_wait" ]; then
+    waiting_mem "$mem_wait"
+  else
+    waiting
+  fi
   sleep 0.25
 done
 exec 10>&-
