@@ -1112,7 +1112,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         let records_err = readings.iter().any(|(d, r)| *d == "records" && r.is_err());
         if let Some((_, Ok(sr))) = readings.iter_mut().find(|(d, _)| *d == "services") {
             for (unit, sig) in dump_fallback {
-                if records_err || dump_read_failed.iter().any(|u| *u == unit.as_str()) {
+                if records_err || dump_read_failed.contains(&unit.as_str()) {
                     sr.signals.push(sig);
                 }
             }

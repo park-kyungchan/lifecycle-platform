@@ -11006,7 +11006,7 @@ fn w16_r56_info_hysteresis_opens_on_2_and_closes_on_3_and_error_freezes() {
             "cause": Value::Null,
             "answer": {"mode": "check", "repositories": [{
                 "repository": repo,
-                "result": if diffs.as_array().unwrap().is_empty() { "current" } else { "differs" },
+                "result": if diffs.as_array().unwrap().is_empty() { "same" } else { "differs" },
                 "code": Value::Null,
                 "differences": diffs,
                 "undo": null
