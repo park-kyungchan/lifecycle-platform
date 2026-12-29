@@ -431,7 +431,7 @@ def check_store_for_admit(report_sha, prompt_sha, on_fail=None):
             if repairs:
                 if any(t is None for t in matching_abandoned) or any(t is None for t in repairs):
                     on_fail("head_superseded", f"repair review exists on {repo}#{a.pr} head {head[:8]} and timestamp could not be compared")
-                if max(repairs) >= max(matching_abandoned):
+                if max(repairs) >= min(matching_abandoned):
                     on_fail("head_superseded", f"newer repair review exists on {repo}#{a.pr} head {head[:8]}")
             return
         if not isinstance(cont, str) or cont in seen: on_fail("store_unreadable", "store lookup continuation invalid")
@@ -814,7 +814,8 @@ def valid_adhoc_record(rec):
     # null says that the model which answered is unknown: no verdict counts from it, as from no record at all.
     return isinstance(rec, dict) and type(rec.get("model_downgraded")) is bool
 def run_adhoc(tag, src, out):
-    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    tid = f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}"
+    r = run(["ap-adhoc-run", "--trace-id", tid, "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
     if r.returncode != 0 and r.stderr:
         for ln in r.stderr.splitlines():
             if "series_limit" in ln or "look_limit" in ln:
@@ -823,7 +824,7 @@ def run_adhoc(tag, src, out):
     rec = parse_adhoc_record(r.stdout)
     if not valid_adhoc_record(rec):
         print(f"adhoc record missing or unreadable, or the model that answered unknown, for {tag}", file=sys.stderr)
-        return r, None
+        return r, None, tid
     if r.returncode != 0:
         fr = rec.get("failure_reason")
         if fr:
@@ -832,10 +833,10 @@ def run_adhoc(tag, src, out):
         served = rec.get("served_models") or []
         with downgraded_lock:
             downgraded_parts[tag] = served
-    return r, rec
+    return r, rec, tid
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
-    r, rec = run_adhoc(f"p{i + 1}{again}", src, out)
+    r, rec, tid = run_adhoc(f"p{i + 1}{again}", src, out)
     if rec is None or rec.get("model_downgraded") is True:
         return None
     lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
@@ -844,7 +845,7 @@ def ask_part(i, again=""):
     if r.returncode == 0 and len({lines[k] for k in at}) == 1:
         with downgraded_lock:
             part_served[i] = [m for m in (rec.get("served_models") or []) if isinstance(m, str) and m]
-            part_traces[i] = f"pr{a.pr}-r{a.round}-p{i + 1}{again}-{head[:8]}"
+            part_traces[i] = tid
         return (lines[at[0]].split()[1], "\n".join(lines[:at[0]] + lines[at[0] + 2:]).strip())
     return None
 def close_fence(text):
@@ -957,7 +958,7 @@ def finish_word(body, weak_files, gate_notes):
 def ask_missing_gates(i, text, miss):
     src, out = f"{stem}.p{i + 1}-gate.md", f"{stem}.p{i + 1}-gate.out.md"; Path(out).unlink(missing_ok=True)
     Path(src).write_text(f"Repository {repo}, pull request #{a.pr}, head {head}. Your previous answer omitted required gate lines. Reply with only the missing lines below (no verdict line needed):\n{gate_section(miss)}\n## Your previous answer\n{text}\n\n## Diff\n{parts[i]}\n", encoding="utf-8")
-    r, rec = run_adhoc(f"p{i + 1}-gate", src, out)
+    r, rec, tid = run_adhoc(f"p{i + 1}-gate", src, out)
     if rec is None:
         return text
     if rec.get("model_downgraded") is True:
@@ -965,7 +966,7 @@ def ask_missing_gates(i, text, miss):
         abandon("model_downgraded", f"refusing verdict after safeguard downgrade (p{i + 1}-gate served_models={','.join(served) or 'unknown'})")
     if r.returncode != 0: return text
     gate_served.extend(m for m in (rec.get("served_models") or []) if isinstance(m, str) and m)
-    gate_traces.append(f"p{i + 1}-gate")
+    gate_traces.append(tid)
     extra = Path(out).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out) else ""
     cleaned = defuse_gates(text, miss)
     return (close_fence(cleaned) + "\n\n" + extra).strip() if extra else cleaned

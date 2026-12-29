@@ -569,7 +569,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, r.stderr)
         self.assertNotIn("## Gate files", self._calls("prompt")[0]["text"])
     # spec: specs/ap/review.md#R17
-    def test_34_repair_or_yes_closes_as_repair_without_reasking_missing_gates(self):
+    def test_34_repair_skips_reask_while_yes_reasks_then_repair_or_word(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         self.cfg["diff"] = (
             "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
@@ -1919,6 +1919,7 @@ class LeadReviewTest(unittest.TestCase):
         check_refusal("store_unreadable", patch_cfg={"reviews": [{"key": "bad", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "accept", "repository": "o/r"}]})
         check_refusal("word_review_missing", patch_cfg={"reviews": []})
         check_refusal("head_superseded", patch_cfg={"reviews": [abandoned_row, {"key": "rev-rep", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "closed_at": "2026-12-29T18:05:00Z"}]})
+        check_refusal("head_superseded", patch_cfg={"reviews": [abandoned_row, {"key": "rev-word-2", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "abandoned", "repository": "o/r", "pull_request": 10, "prompt_sha256": orig_meta["prompt_sha256"], "closed_at": "2026-12-29T18:10:00Z"}, {"key": "rev-rep-mid", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "repair", "repository": "o/r", "pull_request": 10, "closed_at": "2026-12-29T18:05:00Z"}]})
         # Restore valid files; refused --gate-word on close abandons started review so nothing stays running.
         rep.write_bytes(orig_rep); Path(orig_meta["prompt"]).write_bytes(orig_prompt); g.write_bytes(orig_goal); sidecar.write_text(json.dumps(orig_meta))
         self.cfg.pop("ont_raw", None)
@@ -2091,4 +2092,32 @@ class LeadReviewTest(unittest.TestCase):
         closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertEqual(len(closes), 1, closes)
         (self.bin / "_fake.py").write_text(orig_fake)
+    # spec: specs/ap/review.md#R24
+    def test_68_word_after_gate_reask_admits_with_full_trace_id(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/ci/job-inputs.json b/ci/job-inputs.json\n+{\"k\": \"" + "y" * 90 + "\"}\n"
+        )
+        self.cfg["gate_files"] = ["check", "ci/job-inputs.json"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits early\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p2-gate.": "Gate: ci/job-inputs.json: no\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        meta = json.loads(Path(str(rep) + ".word.json").read_text())
+        self.assertEqual(
+            meta["trace_ids"],
+            sorted([f"pr10-r1-p1-{HEAD[:8]}", f"pr10-r1-p2-{HEAD[:8]}", f"pr10-r1-p2-gate-{HEAD[:8]}"]),
+        )
+        self.log.unlink()
+        self.cfg["reviews"] = [{"key": "rev-word", "kind": "packet", "head": HEAD, "status": "closed", "verdict": "abandoned", "repository": "o/r", "pull_request": 10, "prompt_sha256": meta["prompt_sha256"], "closed_at": "2026-12-29T18:00:00Z"}]
+        self._save()
+        ra = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-gate1"))
+        self.assertEqual(ra.returncode, 0, ra.stderr)
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
 if __name__ == "__main__": unittest.main()
