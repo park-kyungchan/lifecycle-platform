@@ -676,6 +676,7 @@ fn usage_and_cli_envelope() {
     );
     let help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "--help"])
+        .env("AP_CALLS_LOG", "")
         .output()
         .unwrap();
     assert!(help.status.success());
@@ -685,6 +686,7 @@ fn usage_and_cli_envelope() {
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "close"])
+        .env("AP_CALLS_LOG", "")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -958,6 +960,7 @@ fn r1_review_accept_is_no_verb() {
     let answer = |verb: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(["review", verb])
+            .env("AP_CALLS_LOG", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

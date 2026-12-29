@@ -269,6 +269,7 @@ impl Fake {
             ("XDG_CONFIG_HOME".into(), s("xdg")),
             ("AP_DOOR_LOG".into(), s("door.jsonl")),
             ("AP_CHECKS_LOG".into(), s("checks.jsonl")),
+            ("AP_CALLS_LOG".into(), String::new()),
             ("AP_CLOUD_USAGE_FILE".into(), s("cloud-usage.json")),
             ("AP_DELIVER_LOCK".into(), s("ap-deliver.lock")),
             // Neither reaches the engine: the stage's role is its own.
@@ -380,6 +381,7 @@ impl Fake {
             .env("GIT_CONFIG_GLOBAL", self.s("gitconfig"))
             .env("AP_POLICY_FILE", self.s("policy.json"))
             .env("AP_CHECKS_LOG", self.s("client-checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("HOST_CARGO_LOCK", self.s("build.lock"));
         if let Some(d) = door {
             c.env("AP_DOOR", d);
@@ -1060,6 +1062,7 @@ fn check_client(t: &Path, door: &str, args: &[&str]) -> Output {
         .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
         .env("AP_POLICY_FILE", t.join("policy.json"))
         .env("AP_CHECKS_LOG", t.join("client-checks.jsonl"))
+        .env("AP_CALLS_LOG", "")
         .env("HOST_CARGO_LOCK", t.join("build.lock"))
         .env("TMPDIR", t.join("tmp"))
         .env("AP_DOOR", door)
@@ -2044,6 +2047,7 @@ impl Fake {
                     format!("{}:/usr/bin:/bin", t.join("client").display()),
                 )
                 .env("AP_DOOR", door)
+                .env("AP_CALLS_LOG", "")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -2081,6 +2085,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
             .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
             .env("AP_POLICY_FILE", t.join("policy.json"))
             .env("AP_CHECKS_LOG", t.join("client-checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("HOST_CARGO_LOCK", t.join("build.lock"))
             .stdin(Stdio::null());
         if let Some(d) = door {

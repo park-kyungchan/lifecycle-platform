@@ -438,6 +438,7 @@ fn r8_the_command_reads_the_repository_it_stands_in_and_refuses_other_arguments(
         let mut c = Command::new(env!("CARGO_BIN_EXE_ap"));
         c.arg("explain")
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .current_dir(ROOT)
             .output()
             .unwrap()

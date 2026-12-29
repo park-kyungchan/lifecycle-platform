@@ -311,6 +311,7 @@ else:
             .env("PATH", path_env)
             .env("HOME", "/root")
             .env("LANG", "C.UTF-8")
+            .env("AP_CALLS_LOG", "")
             .env("SECRET_DOOR_ENV", "must-not-leak")
             .env("AP_DOOR", "/must/not/leak")
             .stdin(Stdio::null())
@@ -493,12 +494,20 @@ fn send_unix(sock: &Path, raw_line: &str) -> (Vec<u8>, Vec<u8>, Value) {
 // spec: specs/ap/door.md#R11
 #[test]
 fn r11_cli_help_and_usage() {
-    let help = Command::new(AP).args(["door", "--help"]).output().unwrap();
+    let help = Command::new(AP)
+        .args(["door", "--help"])
+        .env("AP_CALLS_LOG", "")
+        .output()
+        .unwrap();
     assert_eq!(help.status.code(), Some(0));
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("door serve"), "{text}");
 
-    let bad = Command::new(AP).args(["door", "bogus"]).output().unwrap();
+    let bad = Command::new(AP)
+        .args(["door", "bogus"])
+        .env("AP_CALLS_LOG", "")
+        .output()
+        .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
 
