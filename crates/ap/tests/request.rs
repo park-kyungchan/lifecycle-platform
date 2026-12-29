@@ -2667,7 +2667,7 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
 /// The one current request after `Stop` of Claude Code read a record of `held`.
 fn at_stop(f: &mut F, held: &[Value]) -> Value {
     f.files.insert(hooked(), lines(held));
-    hook(f, None, &stopped("sess-1")).unwrap();
+    assert_eq!(hook(f, None, &stopped("sess-1")), None);
     current(f)
 }
 /// The one current request of the store.
@@ -2957,7 +2957,7 @@ fn r27_a_message_sent_while_a_turn_runs_is_recorded_and_verified_at_stop() {
         hook(&mut f, None, &submitted("and the tests")),
         Some(unverified("rq3"))
     );
-    hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.request("rq3")["status"], "superseded");
 }
 // spec: specs/ap/request.md#R27
@@ -3343,95 +3343,25 @@ fn said(f: &mut F, id: &str, session: &str, at: &str) -> String {
         "kind": "order", "reading": "r", "words": format!("w {id}"), "said_at": at});
     run(f, &q)["request"].as_str().unwrap().to_owned()
 }
-fn advisory(n: usize, keys: &[&str]) -> String {
-    json!({"systemMessage": format!(
-        "ap request: {n} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
-        keys.join(", "))}).to_string()
-}
 // spec: specs/ap/request.md#R28
 #[test]
-fn r28_stop_advises_without_blocking_when_requests_of_the_session_are_unrouted() {
-    // Already continued by this hook: nothing, and no call.
+fn r28_stop_prints_nothing_and_calls_the_store_only_to_settle() {
+    // Already continued by this hook: no call.
     let mut f = F::new();
     said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
     f.calls.clear();
-    assert_eq!(
-        hook(
-            &mut f,
-            None,
-            &with(stopped("sess-1"), "stop_hook_active", json!(true))
-        ),
-        None
-    );
+    let continued = with(stopped("sess-1"), "stop_hook_active", json!(true));
+    assert_eq!(hook(&mut f, None, &continued), None);
     assert!(f.calls.is_empty());
-    // No row: runs upgrade search (status=current, words_verified=false) then unrouted search.
-    let mut f = F::new();
+    // An unrouted request of the session: one search for what is unverified, and no word about it.
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-    assert_eq!(f.names(), ["search request", "search request"]);
+    assert_eq!(f.names(), ["search request"]);
     assert_eq!(
         f.calls[0].1["where"]["all"],
         json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
     );
-    assert_eq!(
-        f.calls[1].1["where"]["all"],
-        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
-    );
-    // Rows of this and of another session, one routed: this session's unrouted ones, oldest first.
-    let mut f = F::new();
-    let late = said(&mut f, "a", "sess-1", "2026-11-16T03:00:00Z");
-    said(&mut f, "b", "sess-2", "2026-11-16T01:00:00Z");
-    let early = said(&mut f, "c", "sess-1", "2026-11-16T02:00:00Z");
-    let routed = said(&mut f, "d", "sess-1", "2026-11-16T00:00:00Z");
-    run(
-        &mut f,
-        &json!({"op": "route", "request_id": "r", "agent": "lead", "session": "sess-1", "request": routed, "aside": "done"}),
-    );
-    f.calls.clear();
-    let line = hook(&mut f, None, &stopped("sess-1")).unwrap();
-    assert_eq!(line, advisory(2, &[&early, &late]));
-    let v: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(v.as_object().unwrap().len(), 1);
-    assert!(v.get("decision").is_none(), "Stop must advise, never block");
-    assert_eq!(f.writes(), 0);
-    assert_eq!(f.reads.get(), 0);
-    assert_eq!(hook(&mut f, None, &stopped("sess-3")), None);
-    // More than five: the count, and the first five keys.
-    let mut f = F::new();
-    let keys: Vec<String> = (0..7)
-        .map(|i| {
-            said(
-                &mut f,
-                &format!("k{i}"),
-                "sess-1",
-                &format!("2026-11-16T0{}:00:00Z", 7 - i),
-            )
-        })
-        .collect();
-    let mut oldest: Vec<&str> = keys.iter().rev().map(String::as_str).collect();
-    oldest.truncate(5);
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(7, &oldest))
-    );
-    // Every page is read.
-    let mut f = F::new();
-    many(&mut f, 20, "walk-topic");
-    let line = hook(&mut f, None, &stopped("s1")).unwrap();
-    assert!(line.contains("ap request: 20 unrouted request(s)"));
-    // An unqualified answer still advises (R28); a refusal and a failed call print nothing.
-    let mut f = F::new();
-    said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
-    f.unqualified = true;
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
-    let mut f = F::new();
-    said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
     f.busy = 6;
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-    let mut f = F::new();
-    said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
     struct Cut;
     impl System for Cut {
         fn call(&mut self, _: &str, _: &[String], _: &Value, _: u64) -> Answer {
@@ -3483,11 +3413,8 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
     );
 
     // 3. Stop runs: upgrades rq3 and rq4 to verified (same words, same said_at, preserving rq4's route),
-    // leaves rq5 and agent_key untouched, and advises (non-blocking) on the unrouted current requests.
-    let stop_out = hook(&mut f, None, &stopped("sess-1")).unwrap();
-    let sj: Value = serde_json::from_str(&stop_out).unwrap();
-    assert!(sj.get("decision").is_none(), "Stop must not block: {sj}");
-    let msg = sj["systemMessage"].as_str().unwrap();
+    // and leaves rq5 and agent_key untouched.
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
 
     // Old rq3 and rq4 are now superseded; new verified requests exist with same words & said_at.
     assert_eq!(f.request("rq3")["status"], "superseded");
@@ -3507,7 +3434,6 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
     assert_eq!(verified_first.1["said_at"], said_at_1);
     assert_eq!(verified_first.1["route"], "unrouted");
     assert_eq!(verified_first.1["supersedes"]["native_key"], "rq3");
-    let vf_key = verified_first.0.clone();
 
     let verified_second = f
         .requests()
@@ -3521,21 +3447,11 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
     assert_eq!(verified_second.1["subject"]["object_type"], "intent");
     assert_eq!(verified_second.1["subject"]["native_key"], "open");
     assert_eq!(verified_second.1["supersedes"]["native_key"], "rq4");
-    let vs_key = verified_second.0.clone();
-
-    // Advisory mentions agent_key, rq5, and the upgraded unrouted vf_key — NOT the routed vs_key or superseded keys!
-    assert!(msg.contains(&agent_key), "{msg}");
-    assert!(msg.contains("rq5"), "{msg}");
-    assert!(msg.contains(&vf_key), "{msg}");
-    assert!(!msg.contains(&vs_key), "{msg}");
-    assert!(!msg.contains("rq3"), "{msg}");
-    assert!(!msg.contains("rq4"), "{msg}");
 
     // 4. Second Stop call is idempotent (no duplicate supersedes).
     let req_count_before = f.requests().len();
     let writes_before = f.writes();
-    let stop_out_2 = hook(&mut f, None, &stopped("sess-1")).unwrap();
-    assert_eq!(stop_out_2, stop_out);
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.requests().len(), req_count_before);
     assert_eq!(f.writes(), writes_before);
 
@@ -3847,8 +3763,7 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     );
 
     // 3. R30(b): Antigravity Stop hook upgrades unverified hook records when transcriptPath now holds
-    // the USER_INPUT line, then advises with `{"decision":"allow","reason":...}` (never blocking) when
-    // unrouted requests exist, and `{}` when continuationActive is true or no unrouted requests exist.
+    // the USER_INPUT line, and always prints `{}`.
     let agy_record_2 = format!(
         "{home}/.gemini/antigravity-cli/brain/conv-2/.system_generated/logs/transcript.jsonl"
     );
@@ -3871,22 +3786,14 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
         .as_str()
         .unwrap()
         .to_owned();
-    let stop_unrouted = json!({
+    let stop_agy = json!({
         "hookEventName": "Stop",
         "conversationId": "conv-2",
         "transcriptPath": agy_record_2,
         "continuationActive": false
     });
-    let sout = ap::request::hook(&mut f, None, &stop_unrouted).unwrap();
-    let sj: Value = serde_json::from_str(&sout).unwrap();
-    assert_eq!(sj["decision"], "allow", "{sj}");
-    assert!(
-        sj["reason"]
-            .as_str()
-            .unwrap()
-            .contains("1 unrouted request(s) of this session"),
-        "{sj}"
-    );
+    let sout = ap::request::hook(&mut f, None, &stop_agy).unwrap();
+    assert_eq!(sout, "{}");
     // The unverified hook record was superseded with a verified one (same words, same said_at).
     assert_eq!(f.request(&unv_key_before)["status"], "superseded");
     let upgraded_agy = f
@@ -3898,13 +3805,6 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     assert_eq!(upgraded_agy.1["words_verified"], true);
     assert_eq!(upgraded_agy.1["record"], agy_record_2);
     assert_eq!(upgraded_agy.1["said_at"], unv_said_at_before);
-    assert!(
-        sj["reason"]
-            .as_str()
-            .unwrap()
-            .contains(upgraded_agy.0.as_str()),
-        "{sj}"
-    );
 
     let stop_cont = json!({
         "hookEventName": "Stop",
@@ -4554,8 +4454,7 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
         "continuationActive": false
     });
     let sout = ap::request::hook(&mut f, None, &stop).unwrap();
-    let sj: Value = serde_json::from_str(&sout).unwrap();
-    assert_eq!(sj["decision"], "allow", "{sj}");
+    assert_eq!(sout, "{}");
     assert_eq!(f.request(&unv_key)["status"], "superseded");
     let upgraded = f
         .requests()
@@ -6018,22 +5917,16 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     };
 
     // 1. With 100 unverified requests of other sessions:
-    //    Claude Stop makes 2 calls, Antigravity Stop makes 2 calls, Claude UserPromptSubmit makes 3 calls.
+    //    each Stop makes 1 call, Claude UserPromptSubmit makes 3 calls.
     let mut f = seed_others();
     f.calls.clear();
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-    assert_eq!(f.names(), ["search request", "search request"]);
+    assert_eq!(f.names(), ["search request"]);
     assert_eq!(f.calls[0].1["limit"], 1000);
-    assert_eq!(f.calls[1].1["limit"], 1000);
     let stop_unverified = f.calls[0].1["where"]["all"].clone();
-    let stop_unrouted = f.calls[1].1["where"]["all"].clone();
     assert_eq!(
         stop_unverified,
         json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
-    );
-    assert_eq!(
-        stop_unrouted,
-        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
 
     let agy_stop = json!({
@@ -6044,18 +5937,12 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     });
     f.calls.clear();
     assert_eq!(hook(&mut f, None, &agy_stop), Some("{}".to_owned()));
-    assert_eq!(f.names(), ["search request", "search request"]);
+    assert_eq!(f.names(), ["search request"]);
     assert_eq!(f.calls[0].1["limit"], 1000);
-    assert_eq!(f.calls[1].1["limit"], 1000);
     let agy_unverified = f.calls[0].1["where"]["all"].clone();
-    let agy_unrouted = f.calls[1].1["where"]["all"].clone();
     assert_eq!(
         agy_unverified,
         json!([{"eq": ["session", "conv-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
-    );
-    assert_eq!(
-        agy_unrouted,
-        json!([{"eq": ["session", "conv-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
 
     f.calls.clear();
@@ -6076,9 +5963,7 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     );
     let first_leaves: Vec<_> = [
         ("claude_stop_unverified", &stop_unverified),
-        ("claude_stop_unrouted", &stop_unrouted),
         ("agy_stop_unverified", &agy_unverified),
-        ("agy_stop_unrouted", &agy_unrouted),
         ("claude_prompt_unverified", &prompt_unverified),
     ]
     .into_iter()
@@ -6088,9 +5973,7 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         first_leaves,
         vec![
             ("claude_stop_unverified", Some("session")),
-            ("claude_stop_unrouted", Some("session")),
             ("agy_stop_unverified", Some("session")),
-            ("agy_stop_unrouted", Some("session")),
             ("claude_prompt_unverified", Some("session")),
         ]
     );
@@ -6156,7 +6039,7 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     assert_eq!(f.request("other-0")["status"], "current");
     assert_eq!(f.request("other-0")["words_verified"], false);
 
-    // Stop also settles and advises when `session` filter answers unqualified (due to `no-session`).
+    // Stop also settles when `session` filter answers unqualified (due to `no-session`).
     f.files.insert(
         hooked(),
         lines(&[
@@ -6166,7 +6049,7 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
             answer("2026-11-17T11:59:58.500Z"),
         ]),
     );
-    let stop_line = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.request(&second_key)["status"], "superseded");
     let upgraded_second = f
         .requests()
@@ -6174,11 +6057,6 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         .find(|(_, o)| o["status"] == "current" && o["words"] == "second sess-1 msg")
         .expect("verified copy of second sess-1 msg");
     assert_eq!(upgraded_second.1["words_verified"], true);
-    assert!(
-        stop_line.contains(upgraded_second.0.as_str()),
-        "{stop_line}"
-    );
-    assert!(!stop_line.contains("other-"), "{stop_line}");
 
     // 3. A failing search leaves every request untouched and each hook prints its expected line.
     struct FailSearch {
@@ -6301,7 +6179,7 @@ fn r28_timer_prompt_set_aside_at_stop_and_prompt_with_five_second_window() {
     const REASON: &str = "a timer of the session, not the user";
 
     // 1. Timer line at said_at - 5s sets the request aside at Stop, keeps one session-first
-    // search, suppresses the unrouted advisory, and does not rewrite on a second Stop.
+    // search, and does not rewrite on a second Stop.
     let mut f = F::new();
     assert_eq!(
         hook(&mut f, None, &submitted("check nightly status")),
@@ -6325,7 +6203,7 @@ fn r28_timer_prompt_set_aside_at_stop_and_prompt_with_five_second_window() {
         .filter(|(a, _)| a[0] == "search")
         .map(|(_, b)| b)
         .collect();
-    assert_eq!(searches.len(), 2);
+    assert_eq!(searches.len(), 1);
     assert_eq!(
         searches[0]["where"]["all"][0],
         json!({"eq": ["session", "sess-1"]})
@@ -6358,10 +6236,7 @@ fn r28_timer_prompt_set_aside_at_stop_and_prompt_with_five_second_window() {
         );
         f.files.insert(hooked(), lines(&[bad_line]));
         let writes_before = f.writes();
-        assert_eq!(
-            hook(&mut f, None, &stopped("sess-1")),
-            Some(advisory(1, &["rq3"]))
-        );
+        assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
         assert_eq!(f.writes(), writes_before);
         assert_eq!(f.request("rq3")["route"], "unrouted");
     }
@@ -6399,10 +6274,7 @@ fn r28_timer_prompt_set_aside_at_stop_and_prompt_with_five_second_window() {
         "set_request_aside",
         json!({"status": "refused", "code": "request_confirms_an_intent"}),
     ));
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert!(f.refuse.is_none());
     assert!(f.names().iter().any(|n| n == "apply set_request_aside"));
     assert_eq!(f.request("rq3")["status"], "current");
@@ -6505,10 +6377,7 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
         ]),
     );
     let writes_before = f.writes();
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["route"], "unrouted");
 
@@ -6527,10 +6396,7 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
         lines(&[scheduled("2026-11-17T12:00:00.100Z", peer_words)]),
     );
     let writes_before = f.writes();
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["route"], "unrouted");
 
@@ -6541,18 +6407,12 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
         Some(unverified("rq3"))
     );
     let writes_before = f.writes();
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["route"], "unrouted");
 
     f.files.insert(hooked(), b"{not json\n".to_vec());
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["route"], "unrouted");
 }

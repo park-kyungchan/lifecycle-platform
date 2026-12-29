@@ -20,6 +20,10 @@ const DAY: u64 = 86_400;
 const UNITS: [&str; 8] = [
     "stopped", "accepted", "running", "ready", "draft", "merged", "done", "dropped",
 ];
+/// How many of `UNITS`, from the first, are open; the others are closed.
+const OPEN_UNITS: usize = 5;
+/// The values one `in` filter of the engine may hold.
+const IN_VALUES: usize = 100;
 const MERGE_STATUSES: [&str; 3] = ["queued", "started", "closed"];
 const SEVERITY: [&str; 3] = ["urgent", "act", "info"];
 /// Entries a section of the text form holds, and the oldest requests it names.
@@ -398,6 +402,47 @@ fn active_holds(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, 
 fn all_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     list(s, store, "unit", "units", vec![any("state", &UNITS)])
 }
+fn open_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    let open = vec![any("state", &UNITS[..OPEN_UNITS])];
+    list(s, store, "unit", "units", open)
+}
+/// The number of closed units of each of `intents` by state, counted by the engine (R6): no closed unit is read.
+fn closed_units(
+    s: &mut impl System,
+    store: Option<&str>,
+    intents: &[Found],
+) -> Result<BTreeMap<String, BTreeMap<String, u64>>, Failure> {
+    let mut counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let unreadable = || error("store_answer_unreadable", "units");
+    for some in intents.chunks(IN_VALUES) {
+        let ids: Vec<Value> = some
+            .iter()
+            .map(|(k, _)| crate::host::id("intent", k))
+            .collect();
+        let q = json!({"object_type": "unit", "group_by": ["intent", "state"], "metrics": ["count"],
+            "where": {"all": [any("state", &UNITS[OPEN_UNITS..]), {"in": ["intent", ids]}]}});
+        let v = at(store::call(s, store, &["aggregate"], &q), "units")?;
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            let basis = r["basis"].clone();
+            return Err(fail("store_answer_unqualified", "units", basis));
+        }
+        for g in r["groups"].as_array().ok_or_else(unreadable)? {
+            let intent = g["key"]["intent"]["native_key"].as_str();
+            let (Some(intent), Some(state), Some(n)) =
+                (intent, g["key"]["state"].as_str(), g["count"].as_u64())
+            else {
+                return Err(unreadable());
+            };
+            // The engine also answers a group of 0 for every other state of the enum.
+            if n > 0 {
+                let of_intent = counts.entry(intent.to_owned()).or_default();
+                of_intent.insert(state.to_owned(), n);
+            }
+        }
+    }
+    Ok(counts)
+}
 fn all_merges(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     list(
         s,
@@ -477,8 +522,9 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
         .iter()
         .filter_map(|(k, f)| Some((k.as_str(), f["status"].as_str()?)))
         .collect();
-    let mut every = all_units(s, store)?;
-    sort_units(&mut every);
+    let mut open = open_units(s, store)?;
+    sort_units(&mut open);
+    let closed = closed_units(s, store, &intents)?;
     let all_criteria = if intents.is_empty() {
         vec![]
     } else {
@@ -497,13 +543,12 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
             .filter(|c| c.1["intent"]["native_key"] == key.as_str())
             .collect();
         let count = |state: &str| criteria.iter().filter(|c| c.1["state"] == state).count();
-        let mut units = serde_json::Map::new();
-        for (_, u) in every
+        let mut units: BTreeMap<String, u64> = closed.get(key).cloned().unwrap_or_default();
+        for (_, u) in open
             .iter()
             .filter(|(_, u)| u["intent"]["native_key"] == key.as_str())
         {
-            let n = units.entry(text(&u["state"])).or_insert(json!(0));
-            *n = json!(n.as_u64().unwrap_or(0) + 1);
+            *units.entry(text(&u["state"]).to_owned()).or_default() += 1;
         }
         let (outcome, outcome_cut) = cut(text(&f["outcome"]), 200);
         intent_rows.push(json!({"intent": key, "status": f["status"], "confirmed": store::confirmed(f),
@@ -512,7 +557,7 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
             "units": units}));
     }
     let live = ["ready", "running", "accepted", "stopped"];
-    let live: Vec<&Found> = every
+    let live: Vec<&Found> = open
         .iter()
         .filter(|(_, f)| live.iter().any(|l| f["state"] == *l))
         .collect();
@@ -1101,12 +1146,7 @@ const SECTIONS: [(&str, &str, usize); 4] = [
 /// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
 /// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
 /// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
-type FrontDoorQueries = (
-    Result<Vec<Value>, Failure>,
-    Result<Vec<String>, Failure>,
-    Result<Option<String>, Failure>,
-    (Option<String>, Option<String>),
-);
+type FrontDoorQueries = (Result<Vec<Value>, Failure>, Result<Vec<String>, Failure>);
 fn front_door_rows(
     s: &mut impl System,
     store: Option<&str>,
@@ -1135,7 +1175,6 @@ fn run_front_door_queries<S: System, F: Fn() -> S + Sync>(
     make_sys: F,
     store: Option<&str>,
     dir: &str,
-    now: u64,
 ) -> FrontDoorQueries {
     if parallel {
         std::thread::scope(|scope| {
@@ -1143,41 +1182,19 @@ fn run_front_door_queries<S: System, F: Fn() -> S + Sync>(
                 let mut sys = make_sys();
                 rules_lines(&mut sys, store)
             });
-            let h_parked = scope.spawn(|| {
-                let mut sys = make_sys();
-                parked_line(&mut sys, store)
-            });
-            let h_builders = scope.spawn(|| {
-                let mut sys = make_sys();
-                builders_line(&mut sys, store, now)
-            });
             let rows_res = front_door_rows(s, store, dir);
             let brief_res = h_rules
                 .join()
                 .unwrap_or_else(|_| Err(error("process_failed", "rules")));
-            let parked_res = h_parked
-                .join()
-                .unwrap_or_else(|_| Err(error("process_failed", "parked")));
-            let builders_res = h_builders
-                .join()
-                .unwrap_or_else(|_| (None, Some("process_failed".to_owned())));
-            (rows_res, brief_res, parked_res, builders_res)
+            (rows_res, brief_res)
         })
     } else {
         let rows_res = front_door_rows(s, store, dir);
         if rows_res.is_err() {
-            return (rows_res, Ok(vec![]), Ok(None), (None, None));
+            return (rows_res, Ok(vec![]));
         }
         let brief_res = rules_lines(s, store);
-        if brief_res.is_err() {
-            return (rows_res, brief_res, Ok(None), (None, None));
-        }
-        let parked_res = parked_line(s, store);
-        if parked_res.is_err() {
-            return (rows_res, brief_res, parked_res, (None, None));
-        }
-        let builders_res = builders_line(s, store, now);
-        (rows_res, brief_res, parked_res, builders_res)
+        (rows_res, brief_res)
     }
 }
 fn front_door(
@@ -1201,11 +1218,10 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (rows_res, brief_res, parked_res, (builders, builders_left)) =
-        run_front_door_queries(s, s.parallel_quota_probes(), || Host, store, &dir, now);
-    let mut rows = rows_res?;
+    let (rows_res, brief_res) =
+        run_front_door_queries(s, s.parallel_quota_probes(), || Host, store, &dir);
+    let rows = rows_res?;
     let mut brief = brief_res?;
-    let parked = parked_res?;
     let record = delivery(s);
     let installed = match record {
         None => "installed: no record of a delivery can be read here".to_owned(),
@@ -1216,72 +1232,9 @@ fn front_door(
             cut(&one(text(&d["tip"])), 8).0
         ),
     };
-    if let Some(code) = builders_left {
-        rows.push(more_row("builders", &code));
-    }
     let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
-    let extra = builders.into_iter().chain(form).chain(parked).collect();
-    brief.extend(front_lines(&rows, now, own, extra, installed));
+    brief.extend(front_lines(&rows, now, own, form, installed));
     Ok(json!({"brief": brief}))
-}
-/// Reviews that started before this moment, when the lineage of author runs was installed, seldom name their author run.
-const BUILDERS_NAMED_SINCE: &str = "2026-12-27T01:23:00Z";
-/// One fixed line of `sql_builder_outcomes` since the later of 14 days ago and
-/// `BUILDERS_NAMED_SINCE` (R63), bounded to `FRONT_WIDE` bytes by naming fewer than 4 rows when
-/// needed, or a `left out` entry on a refusal other than `unknown_function` or when no row fits
-/// (`too_long`). `unknown_function` is silent.
-fn builders_line(
-    s: &mut impl System,
-    store: Option<&str>,
-    now: u64,
-) -> (Option<String>, Option<String>) {
-    let since = utc(now.saturating_sub(14 * DAY)).max(BUILDERS_NAMED_SINCE.to_owned());
-    let answer = match store::function_with_default_role(
-        s,
-        store,
-        "sql_builder_outcomes",
-        &json!({ "since": since }),
-        "watch",
-    ) {
-        Ok(v) => v,
-        Err(f) if store::code(&f) == "unknown_function" => return (None, None),
-        Err(f) => return (None, Some(store::code(&f).to_owned())),
-    };
-    let Some(rows) = answer.as_array() else {
-        return (None, Some("unreadable".to_owned()));
-    };
-    let items: Vec<String> = rows
-        .iter()
-        .filter(|r| r["first_looks"].as_u64().unwrap_or(0) >= 5)
-        .take(4)
-        .map(|r| {
-            let model = one(text(&r["model"]));
-            let effort = one(text(&r["effort"]));
-            let repair = r["repair"].as_u64().unwrap_or(0);
-            let first = r["first_looks"].as_u64().unwrap_or(0);
-            if effort.is_empty() {
-                format!("{model} {repair} of {first}")
-            } else {
-                format!("{model} {effort} {repair} of {first}")
-            }
-        })
-        .collect();
-    if items.is_empty() {
-        return (None, None);
-    }
-    let day = &since[5..10];
-    let prefix = format!(
-        "builders, first looks since {day} that name one, sent to repair (not corrected for size): "
-    );
-    let mut shown = items.len();
-    while shown > 0 {
-        let line = format!("{prefix}{}", items[..shown].join(", "));
-        if line.len() <= FRONT_WIDE {
-            return (Some(line), None);
-        }
-        shown -= 1;
-    }
-    (None, Some("too_long".to_owned()))
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.
@@ -1375,37 +1328,6 @@ fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, 
     }
     let room = RULES_BYTES.saturating_sub(head_bytes + 1);
     Ok(vec![head, omitted_rules_line(&keys, room)])
-}
-/// One line naming how many planned findings belong to a `met` or `retired` intent, with how many
-/// of them are `act` or `urgent`; none when there are none (R67).
-fn parked_line(s: &mut impl System, store: Option<&str>) -> Result<Option<String>, Failure> {
-    let q = vec![any("status", &["met", "retired"])];
-    let closed = at(
-        store::search_selected(s, store, "intent", q, &["status"], store::BULK_PAGE),
-        "intents",
-    )?;
-    if closed.is_empty() {
-        return Ok(None);
-    }
-    let keys: BTreeSet<&str> = closed.iter().map(|(k, _)| k.as_str()).collect();
-    let cols = &["severity", "intent"];
-    let q = vec![eq("state", "planned")];
-    let planned = at(
-        store::search_selected(s, store, "finding", q, cols, store::BULK_PAGE),
-        "findings",
-    )?;
-    let (mut total, mut urgent_or_act) = (0usize, 0usize);
-    for (_, f) in &planned {
-        let ik = f["intent"]["native_key"].as_str();
-        if ik.is_some_and(|k| keys.contains(k)) {
-            total += 1;
-            urgent_or_act += usize::from(f["severity"] == "act" || f["severity"] == "urgent");
-        }
-    }
-    let noun = if total == 1 { "finding" } else { "findings" };
-    Ok((total > 0).then(|| {
-        format!("parked: {total} planned {noun} on closed intents ({urgent_or_act} act or urgent)")
-    }))
 }
 /// Parse `(pull_request, repository)` from a broken pull-request row (`"pull request <n> of <repo> did not land: ..."`).
 fn broken_pr_row(row: &Value) -> Option<(u64, &str)> {
@@ -1553,7 +1475,7 @@ fn front_lines(
     rows: &[Value],
     now: u64,
     own: bool,
-    extra: Vec<String>,
+    extra: Option<String>,
     installed: String,
 ) -> Vec<String> {
     let place = |name: &str| SECTIONS.iter().position(|s| s.0 == name);
@@ -3345,19 +3267,6 @@ mod tests {
                                 "elapsed_ms": 1
                             }),
                         )
-                    } else if name == "sql_builder_outcomes" {
-                        Self::reply_json(
-                            true,
-                            0,
-                            json!({
-                                "function": name,
-                                "domain": "work",
-                                "answer": [
-                                    {"model": "opus", "effort": "high", "repair": 1, "first_looks": 6}
-                                ],
-                                "elapsed_ms": 1
-                            }),
-                        )
                     } else {
                         Self::reply_json(
                             false,
@@ -3377,17 +3286,6 @@ mod tests {
                                 "head": {"fields": {
                                     "order_key": {"kind": "value", "value": "00.01"},
                                     "statement": {"kind": "value", "value": "One rule."}
-                                }}
-                            }]),
-                            "intent" => json!([{
-                                "id": {"object_type": "intent", "native_key": "old-intent"},
-                                "head": {"fields": {"status": {"kind": "value", "value": "retired"}}}
-                            }]),
-                            "finding" => json!([{
-                                "id": {"object_type": "finding", "native_key": "f-one"},
-                                "head": {"fields": {
-                                    "severity": {"kind": "value", "value": "act"},
-                                    "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "old-intent"}}
                                 }}
                             }]),
                             _ => json!([]),
@@ -3422,7 +3320,6 @@ mod tests {
             MockFrontDoor::default,
             None,
             "/tmp/dir",
-            1_766_900_000,
         );
         let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let make = {
@@ -3433,57 +3330,25 @@ mod tests {
             }
         };
         let mut par_sys = make();
-        let parallel =
-            run_front_door_queries(&mut par_sys, true, make, None, "/tmp/dir", 1_766_900_000);
+        let parallel = run_front_door_queries(&mut par_sys, true, make, None, "/tmp/dir");
         assert!(
             pair.1.load(Ordering::SeqCst) >= 2,
             "expected concurrent calls"
         );
         assert_eq!(parallel.0.unwrap(), serial.0.unwrap());
         assert_eq!(parallel.1.unwrap(), serial.1.unwrap());
-        assert_eq!(parallel.2.unwrap(), serial.2.unwrap());
-        assert_eq!(parallel.3, serial.3);
     }
 
     #[test]
     fn parallel_front_door_preserves_error_precedence() {
         let base = MockFrontDoor {
             fail_fn: BTreeMap::from([("sql_front_door".into(), "err_rows".into())]),
-            fail_search: BTreeMap::from([
-                ("principle".into(), "err_rules".into()),
-                ("intent".into(), "err_parked".into()),
-            ]),
+            fail_search: BTreeMap::from([("principle".into(), "err_rules".into())]),
             in_flight: None,
         };
         let mut sys = base.clone();
-        let res = run_front_door_queries(
-            &mut sys,
-            true,
-            || base.clone(),
-            None,
-            "/tmp/dir",
-            1_766_900_000,
-        );
+        let res = run_front_door_queries(&mut sys, true, || base.clone(), None, "/tmp/dir");
         assert_eq!(store::code(&res.0.unwrap_err()), "err_rows");
         assert_eq!(store::code(&res.1.unwrap_err()), "err_rules");
-        assert_eq!(store::code(&res.2.unwrap_err()), "err_parked");
-
-        let only_builders = MockFrontDoor {
-            fail_fn: BTreeMap::from([("sql_builder_outcomes".into(), "err_builders".into())]),
-            ..MockFrontDoor::default()
-        };
-        let mut sys2 = only_builders.clone();
-        let res2 = run_front_door_queries(
-            &mut sys2,
-            true,
-            || only_builders.clone(),
-            None,
-            "/tmp/dir",
-            1_766_900_000,
-        );
-        assert!(res2.0.is_ok());
-        assert!(res2.1.is_ok());
-        assert!(res2.2.is_ok());
-        assert_eq!(res2.3, (None, Some("err_builders".to_owned())));
     }
 }

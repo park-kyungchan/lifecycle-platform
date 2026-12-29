@@ -21,6 +21,7 @@ pub(super) struct PullRequest {
     pub head_ref: String,
     pub head_oid: String,
     pub is_cross_repository: bool,
+    pub is_draft: bool,
 }
 
 /// Outcome of waiting for required checks (R7).
@@ -64,7 +65,7 @@ pub(super) fn read_pr(
             "--repo",
             repository,
             "--json",
-            "state,baseRefName,headRefName,headRefOid,isCrossRepository",
+            "state,baseRefName,headRefName,headRefOid,isCrossRepository,isDraft",
         ]),
         30_000,
     )?;
@@ -90,12 +91,16 @@ pub(super) fn read_pr(
         .ok_or_else(|| gh_error("missing_pr_head_oid"))?
         .to_owned();
     let is_cross_repository = v["isCrossRepository"].as_bool().unwrap_or(false);
+    let is_draft = v["isDraft"]
+        .as_bool()
+        .ok_or_else(|| gh_error("missing_pr_draft"))?;
     Ok(PullRequest {
         state,
         base_ref,
         head_ref,
         head_oid,
         is_cross_repository,
+        is_draft,
     })
 }
 
