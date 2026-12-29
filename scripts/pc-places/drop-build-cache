@@ -31,7 +31,7 @@ if [ "$LOCK_HELD" -eq 0 ]; then
 fi
 FREE_FILE="$STATE/windows-free.txt"
 DROPS_LOG="$STATE/drops.log"
-WIN_FREE_CMD="${PC_WIN_FREE_CMD:-${PC_PLACES_READ:-/root/workspace/work/ws-security-hardening/research/win-free-once.sh}}"
+WIN_FREE_CMD="${PC_WIN_FREE_CMD:-${PC_PLACES_READ:-$D/win-free-once}}"
 SLEEP_SECS="${PC_DROP_SLEEP:-12}"
 
 if [ -f "$FREE_FILE" ]; then

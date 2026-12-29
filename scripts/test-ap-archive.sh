@@ -1672,7 +1672,7 @@ assert "SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK" not in raw, raw
 assert "Bearer secret" not in raw, raw
 d = json.loads(raw)
 assert d["remote_ok"] is True
-assert len(d["plan_errors"]) == 10, len(d["plan_errors"])
+assert len(d["plan_errors"]) == 9, len(d["plan_errors"])
 by_cls = {e["class"]: e for e in d["plan_errors"]}
 assert by_cls["evals-gt7d"].get("error_code") == "store_unqualified", by_cls["evals-gt7d"]
 assert by_cls["pg-dumps-old"].get("error_code") == "unknown_error", by_cls["pg-dumps-old"]

@@ -103,17 +103,17 @@ BEGIN
   ) s;
 
   SELECT COUNT(*) INTO v_heads FROM work.heads WHERE NOT retracted;
-  SELECT COUNT(*) INTO v_history FROM work.history;
-  -- O(1) live tuple estimate (no Seq Scan). On append-only work.action_log this tracks COUNT(*) closely
-  -- without MAX(seq) sequence gaps (live-verified 2026-12-20: n_live_tup=101175 == COUNT(*), 0 dead).
-  SELECT COALESCE(
-    (SELECT n_live_tup::bigint
-       FROM pg_catalog.pg_stat_user_tables
-      WHERE schemaname = 'work' AND relname = 'action_log'),
-    0
-  ) INTO v_action_log;
-  SELECT COUNT(*) INTO v_action_edits FROM work.action_edits;
-  SELECT COUNT(*) INTO v_fn_calls FROM work.fn_calls;
+  -- O(1) live tuple estimates (no Seq Scan); missing stats rows yield 0.
+  -- On append-only tables n_live_tup tracks COUNT(*) closely (action_log verified 2026-12-20).
+  SELECT
+    COALESCE(MAX(n_live_tup::bigint) FILTER (WHERE relname = 'history'), 0),
+    COALESCE(MAX(n_live_tup::bigint) FILTER (WHERE relname = 'action_log'), 0),
+    COALESCE(MAX(n_live_tup::bigint) FILTER (WHERE relname = 'action_edits'), 0),
+    COALESCE(MAX(n_live_tup::bigint) FILTER (WHERE relname = 'fn_calls'), 0)
+  INTO v_history, v_action_log, v_action_edits, v_fn_calls
+  FROM pg_catalog.pg_stat_user_tables
+  WHERE schemaname = 'work'
+    AND relname IN ('history', 'action_log', 'action_edits', 'fn_calls');
 
   SELECT COALESCE(SUM(pg_catalog.pg_total_relation_size(c.oid)), 0)
     INTO v_work_bytes

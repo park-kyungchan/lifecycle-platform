@@ -18,7 +18,7 @@ use ont_pg::{
     Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgParam, PgStore, PgStoreConfig,
     translate_select,
 };
-use ont_sql::{DomainRead, DomainWrite, Edit, Install, PushdownForm, StoreBackend};
+use ont_sql::{DomainRead, DomainWrite, Edit, FnCall, Install, PushdownForm, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -3321,6 +3321,331 @@ fn scenario_runs_on_scratch_pg_and_refuses_unmarked() {
     assert_eq!(row_counts(&mut conn), before_counts);
     drop(proxy);
     drop(conn);
+    drop(store);
+    drop(db);
+}
+
+// spec: specs/ont/store-pg.md#R23
+#[test]
+fn fn_answers_under_one_second_while_write_lock_held() {
+    let Some(db) = database() else { return };
+    let schema_bytes = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "tag": {
+                "description": "A tag.",
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "label",
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {},
+        "functions": {
+            "tag_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_tag",
+                "answer_bytes": 64
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["tag"],
+            "derive": [],
+            "actions": [],
+            "functions": ["tag_count"]
+        }]
+    }))
+    .unwrap();
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let mut store = PgStore::open(cfg).unwrap();
+    store.install_schema(&schema_bytes, &install()).unwrap();
+    let seed = Edit {
+        object_type: "tag".into(),
+        key: "seed-tag".into(),
+        scope: Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 5000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("label".into(), Knowledge::Value(json!("seed")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+    store.write("work", |w| w.append(&seed)).unwrap();
+
+    let ont_bin = build_ont_binary();
+    let proxy = PgUnixProxy::start(&db.env, 5432);
+    let store_dir = proxy.dir.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let marker = json!({
+        "backend": "postgresql",
+        "socket_dir": proxy.socket_dir(),
+        "port": 5432,
+        "database": db.name,
+        "user": db.env.user,
+        "domains": [{"name": "work", "pg_schema": "work"}],
+    });
+    std::fs::write(
+        store_dir.join("backend.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let mut lock_conn = db.conn();
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN SHARE ROW EXCLUSIVE MODE")
+        .unwrap();
+
+    // Two writers holding SHARE ROW EXCLUSIVE exclude each other.
+    let start_wd = std::time::Instant::now();
+    let wd_err = store
+        .write_domain("work", |w| w.last_applied_seq())
+        .unwrap_err();
+    let wd_elapsed = start_wd.elapsed();
+    assert_eq!(wd_err.code, "store_busy");
+    assert!(
+        wd_elapsed < std::time::Duration::from_secs(1),
+        "write_domain waited {wd_elapsed:?}"
+    );
+
+    // SHARE ROW EXCLUSIVE excludes EXCLUSIVE (as an older engine takes it).
+    let mut probe_conn = db.conn();
+    probe_conn
+        .batch_execute("BEGIN; SET LOCAL lock_timeout = 250")
+        .unwrap();
+    let ex_err = probe_conn
+        .batch_execute("LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap_err();
+    assert_eq!(ex_err.sqlstate.as_deref(), Some("55P03"), "{ex_err:?}");
+    probe_conn.batch_execute("ROLLBACK").unwrap();
+
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let ont_cmd = || {
+        if uid == 0 {
+            let mut c = Command::new(&ont_bin);
+            c.env_remove("ONT_ROLE")
+                .env_remove("ONT_AGENT")
+                .env_remove("ONT_FN_READ_ONLY");
+            c
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(&ont_bin);
+            c
+        }
+    };
+    let count_fn_calls = |conn: &mut ont_pg::PgConn| -> i64 {
+        conn.query("SELECT count(*) FROM work.fn_calls", &[])
+            .unwrap()
+            .rows[0]
+            .get(0)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let start_fn = std::time::Instant::now();
+    let mut child = ont_cmd()
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1000",
+            "fn",
+            "tag_count",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let fn_elapsed = start_fn.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let ans: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ans["answer"], 1, "{ans}");
+    assert!(
+        fn_elapsed < std::time::Duration::from_secs(1),
+        "ont fn waited {fn_elapsed:?}"
+    );
+    assert_eq!(
+        count_fn_calls(&mut probe_conn),
+        1,
+        "ont fn row must commit before writer ends"
+    );
+
+    // `ont read` with several fn rows also answers under 1 s and commits before writer ends.
+    let read_body = json!({
+        "domain": "work",
+        "reads": [
+            {"op": "fn", "name": "tag_count", "request": {}},
+            {"op": "fn", "name": "tag_count", "request": {}},
+            {"op": "fn", "name": "tag_count", "request": {}}
+        ]
+    });
+    let start_read = std::time::Instant::now();
+    let mut rchild = ont_cmd()
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1001",
+            "read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    rchild
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(read_body.to_string().as_bytes())
+        .unwrap();
+    let rout = rchild.wait_with_output().unwrap();
+    let read_elapsed = start_read.elapsed();
+    let rstdout = String::from_utf8_lossy(&rout.stdout);
+    let rstderr = String::from_utf8_lossy(&rout.stderr);
+    assert_eq!(
+        rout.status.code(),
+        Some(0),
+        "stdout={rstdout} stderr={rstderr}"
+    );
+    let rans: Value = serde_json::from_str(rstdout.trim()).unwrap();
+    assert_eq!(rans["answers"].as_array().unwrap().len(), 3, "{rans}");
+    assert!(
+        read_elapsed < std::time::Duration::from_secs(1),
+        "ont read waited {read_elapsed:?}"
+    );
+    assert_eq!(
+        count_fn_calls(&mut probe_conn),
+        4,
+        "ont read rows must commit before writer ends"
+    );
+
+    lock_conn.batch_execute("ROLLBACK").unwrap();
+
+    // Reverse order: EXCLUSIVE (older engine) excludes SHARE ROW EXCLUSIVE (new engine).
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap();
+    let start_rev = std::time::Instant::now();
+    let rev_err = store
+        .write_domain("work", |w| w.last_applied_seq())
+        .unwrap_err();
+    assert_eq!(rev_err.code, "store_busy");
+    assert!(
+        start_rev.elapsed() < std::time::Duration::from_secs(1),
+        "write_domain waited {:?} behind EXCLUSIVE",
+        start_rev.elapsed()
+    );
+
+    // Paused install holding EXCLUSIVE + CREATE INDEX IF NOT EXISTS must not deadlock log_fn_calls.
+    let cfg2 = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let call = FnCall {
+        function: "tag_count".into(),
+        kind: "sql".into(),
+        text_sha256: "1".repeat(64),
+        actor: json!({"principal": "agent"}),
+        called_at: 1002,
+        parameters_sha256: "2".repeat(64),
+        answer: Ok(json!(1)),
+        elapsed_ms: 1,
+        action_seq: None,
+    };
+    let appender = std::thread::spawn(move || {
+        PgStore::open(cfg2).unwrap().log_fn_calls(
+            "work",
+            std::slice::from_ref(&call),
+            false,
+            || Ok(()),
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = probe_conn
+            .query(
+                "SELECT count(*) FROM pg_locks WHERE relation = 'work.schema_installs'::regclass AND NOT granted",
+                &[],
+            )
+            .unwrap()
+            .rows[0]
+            .get(0)
+            .unwrap()
+            .parse()
+            .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "log_fn_calls never waited on work.schema_installs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    lock_conn
+        .batch_execute(
+            "CREATE INDEX IF NOT EXISTS fn_calls_by_call ON work.fn_calls(function, parameters_sha256, seq)",
+        )
+        .unwrap();
+    lock_conn.batch_execute("COMMIT").unwrap();
+    appender.join().unwrap().unwrap();
+    assert_eq!(count_fn_calls(&mut probe_conn), 5);
+
+    drop(probe_conn);
+    drop(lock_conn);
+    drop(proxy);
     drop(store);
     drop(db);
 }

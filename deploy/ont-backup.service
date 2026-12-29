@@ -6,6 +6,7 @@ Type=oneshot
 ExecStart=/usr/local/lib/agent-platform/backup-store.sh
 Slice=agents.slice
 Nice=10
+TimeoutStartSec=1800
 Environment=HOME=/root
 NoNewPrivileges=yes
 ProtectKernelModules=yes

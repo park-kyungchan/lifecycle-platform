@@ -1,6 +1,5 @@
 //! `ap status`: what to do next, what waits for the owner, what is broken and what is held; one intent or
 //! unit; and the whole answer (README "The status", `specs/ap/status.md`). It writes nothing.
-mod form;
 pub(crate) mod quota;
 mod usage;
 
@@ -54,9 +53,6 @@ pub enum Call {
     /// No argument, or `--brief` without an intent: the first command of a session, for `--directory <path>` or
     /// the working directory.
     Open(Option<String>),
-    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`,
-    /// `sql_write_set_overlap`, `sql_next_units` and `sql_service_health`.
-    SqlBrief,
 }
 pub struct Args {
     pub store: Option<String>,
@@ -72,7 +68,7 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     let usage = || error("usage", "args");
     let (mut store, mut text, mut all, mut key) = (None, false, false, None);
     let (mut wait, mut timeout, mut since_seq, mut indicators) = (None, None, None, false);
-    let (mut brief, mut requests, mut directory, mut sql_brief) = (None, false, None, false);
+    let (mut brief, mut requests, mut directory) = (None, false, None);
     let (mut full, mut pr, mut repo, mut installed) = (false, None, None, false);
     let plain = |k: &str| {
         !k.starts_with('-') && (1..=512).contains(&k.len()) && !k.chars().any(char::is_control)
@@ -91,7 +87,6 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
                 return Err(fail("usage", "args", said));
             }
             "--indicators" if !indicators => indicators = true,
-            "--sql-brief" if !sql_brief => sql_brief = true,
             "--requests" if !requests => requests = true,
             "--full" if !full => full = true,
             "--installed" if !installed => installed = true,
@@ -155,8 +150,8 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     {
         return Err(usage());
     }
-    if let (Some(pull_request), false, None, false, None, false, false) =
-        (pr, all, &key, indicators, &brief, requests, sql_brief)
+    if let (Some(pull_request), false, None, false, None, false) =
+        (pr, all, &key, indicators, &brief, requests)
     {
         if text {
             return Err(usage());
@@ -180,27 +175,23 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
         indicators,
         brief,
         requests,
-        sql_brief,
     ) {
-        (true, None, None, None, false, None, false, false) => Call::Overview,
-        (false, None, None, None, false, None, false, false) => Call::Open(None),
-        (false, Some(k), None, None, false, None, false, false) if full => Call::KeyFull(k),
-        (false, Some(k), None, None, false, None, false, false) => Call::Key(k),
-        (false, Some(k), None, None, false, None, true, false) => Call::KeyAll(k),
-        (false, None, Some(i), t, false, None, false, false) if !text => match since_seq {
+        (true, None, None, None, false, None, false) => Call::Overview,
+        (false, None, None, None, false, None, false) => Call::Open(None),
+        (false, Some(k), None, None, false, None, false) if full => Call::KeyFull(k),
+        (false, Some(k), None, None, false, None, false) => Call::Key(k),
+        (false, Some(k), None, None, false, None, true) => Call::KeyAll(k),
+        (false, None, Some(i), t, false, None, false) if !text => match since_seq {
             Some(seq) => Call::WaitSinceSeq(i.to_owned(), t.unwrap_or(14_400), seq),
             None => Call::Wait(i.to_owned(), t.unwrap_or(14_400)),
         },
-        (false, k, None, None, true, None, false, false) => Call::Indicators(k),
-        (false, None, None, None, false, Some(Some(i)), false, false)
-            if !text && directory.is_none() =>
-        {
+        (false, k, None, None, true, None, false) => Call::Indicators(k),
+        (false, None, None, None, false, Some(Some(i)), false) if !text && directory.is_none() => {
             Call::Brief(i.to_owned())
         }
-        (false, None, None, None, false, Some(None), false, false) if !text => {
+        (false, None, None, None, false, Some(None), false) if !text => {
             Call::Open(directory.map(str::to_owned))
         }
-        (false, None, None, None, false, None, false, true) => Call::SqlBrief,
         _ => return Err(usage()),
     };
     Ok(Args { store, text, call })
@@ -1080,106 +1071,499 @@ fn brief(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, F
     Ok(json!({"brief": brief_block(s, store, key, &i, &facts)?}))
 }
 
-/// The bytes of the first answer of a session, and the bytes of a line that names an intent of the task
-/// directory. What another line may use before the lines that matter most get more stands in `SECTIONS`.
-const FRONT_BYTES: usize = 2048;
 /// Maximum bytes of the `00.` first-rules block printed ahead of the front-door brief (R64).
 const RULES_BYTES: usize = 3072;
-const FRONT_WIDE: usize = 232;
-/// The first lines of the intents that are wide in a task directory: its own intents come first.
-const FRONT_OWN: usize = 4;
-/// The lines a section other than the intents keeps while an intent could still have a line of its own.
-const FRONT_KEPT: usize = 3;
-/// The sections, in their order: the name in a row of `sql_front_door`, the words over its lines, and the
-/// least bytes of a line.
-const SECTIONS: [(&str, &str, usize); 4] = [
-    ("intent", "next steps of the open intents", 64),
-    ("owner", "waits for the owner", 120),
-    ("broken", "broken", 64),
-    ("hold", "active holds", 64),
-];
-/// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
-/// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
-/// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
-type FrontDoorQueries = (
-    Result<Vec<Value>, Failure>,
-    Result<Vec<String>, Failure>,
-    Result<Option<String>, Failure>,
-    (Option<String>, Option<String>),
-);
-fn front_door_rows(
+/// Maximum bytes of everything after rules and active holds in the front-door brief (R64).
+const FRONT_BYTES: usize = 1024;
+const HOLD_EFFECT_BYTES: usize = 200;
+const QUESTION_BYTES: usize = 200;
+const NEXT_BYTES: usize = 300;
+const URGENT_BYTES: usize = 160;
+const MAX_OWN_INTENTS: usize = 2;
+const MAX_UNITS: usize = 5;
+const MAX_QUESTIONS: usize = 3;
+const MAX_URGENT: usize = 3;
+const NO_NEXT_STEP: &str = "none recorded; write it with ap intent, op note";
+const MORE_LINE: &str = "more: ap status <key> | ap status --all | ap explain <word>";
+
+/// One line of `raw` with control characters replaced by spaces, cut to at most `max` bytes
+/// (ending with `...` when cut and `max >= 3`).
+fn clip_line(raw: &str, max: usize) -> String {
+    let clean = one(raw);
+    let (head, was_cut) = cut(&clean, max);
+    if was_cut && max >= 3 {
+        format!("{}...", cut(&clean, max - 3).0)
+    } else {
+        head.to_owned()
+    }
+}
+
+/// Whether `dir` is `of` or lies inside `of` (on a `/` boundary), returning `of`'s trimmed length.
+fn inside_len(dir: &str, of: &Value) -> Option<usize> {
+    let d = of.as_str()?.trim_end_matches('/');
+    if d.is_empty() {
+        return None;
+    }
+    dir.strip_prefix(d)
+        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        .then_some(d.len())
+}
+
+/// Whether `line` is a bare `next:` header with nothing after the colon.
+fn bare_next_header(line: &str) -> bool {
+    line.split_once(':')
+        .is_some_and(|(w, t)| w.trim().eq_ignore_ascii_case("next") && t.trim().is_empty())
+}
+
+/// The next step from an intent's `notes`: the `next:` line (or the next non-empty line after a
+/// bare `next:`), else the first non-empty line that is not a bare `next:`; `NO_NEXT_STEP` when
+/// absent or empty; cut to `NEXT_BYTES`.
+fn next_step(notes: &str) -> String {
+    let lines: Vec<&str> = notes.lines().map(str::trim).collect();
+    for (i, l) in lines.iter().enumerate() {
+        if let Some((label, rest)) = l.split_once(':')
+            && label.trim().eq_ignore_ascii_case("next")
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return clip_line(rest, NEXT_BYTES);
+            }
+            if let Some(after) = lines[i + 1..].iter().find(|n| !n.is_empty()) {
+                return clip_line(after, NEXT_BYTES);
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .find(|l| !l.is_empty() && !bare_next_header(l))
+        .map_or_else(|| NO_NEXT_STEP.to_owned(), |l| clip_line(l, NEXT_BYTES))
+}
+
+fn format_hold_line(key: &str, h: &Value) -> String {
+    let clean = one(text(&h["effect"]));
+    let (head, was_cut) = cut(&clean, HOLD_EFFECT_BYTES);
+    let eff = if was_cut {
+        format!("{}...", cut(&clean, HOLD_EFFECT_BYTES - 3).0)
+    } else {
+        head.trim_end_matches('.').to_owned()
+    };
+    format!(
+        "hold {}: {eff}. until: {}",
+        one(key),
+        one(text(&h["until"]))
+    )
+}
+
+fn format_unit_line(key: &str, u: &Value) -> String {
+    let k = one(key);
+    if u["state"] == "stopped" {
+        let cause = u["stop_cause"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map_or_else(|| "-".to_owned(), one);
+        format!("unit {k} stopped: {cause}. Read: ap status {k}")
+    } else {
+        let class = text(&u["class"]);
+        let head = u["head"].as_str().filter(|h| !h.is_empty());
+        let approved = u["approved_head"].as_str().filter(|h| !h.is_empty());
+        let waits_approve =
+            matches!(class, "contract" | "effect") && (approved.is_none() || approved != head);
+        if waits_approve {
+            let short = head.map_or("-", |h| cut(h, 7).0);
+            format!("unit {k} accepted: waits for your approve of {short}")
+        } else {
+            format!("unit {k} accepted: waits for merge")
+        }
+    }
+}
+
+fn prefixed_clip(prefix: &str, body: &str, max: usize) -> String {
+    let clean = one(body);
+    if prefix.len() + clean.len() <= max {
+        format!("{prefix}{clean}")
+    } else {
+        clip_line(&format!("{prefix}{clean}"), max)
+    }
+}
+
+fn lines_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len() + 1).sum()
+}
+
+struct FrontBody<'a> {
+    own: &'a [(&'a str, &'a str, String)],
+    hidden_own: usize,
+    hidden_own_units: usize,
+    newest_open: &'a [String],
+    units: &'a [(&'a str, String)],
+    questions: &'a [String],
+    elsewhere_q: usize,
+    extra_q: usize,
+    urgent: &'a [String],
+    extra_urgent: usize,
+    installed: &'a str,
+}
+
+/// Format everything after first rules and active holds, keeping total bytes at most `FRONT_BYTES` (R64).
+fn format_front_body(b: &FrontBody<'_>) -> Vec<String> {
+    let mut kept_own = b.own.len();
+    let mut kept_newest = b.newest_open.len();
+    let mut kept_units = b.units.len().min(MAX_UNITS);
+    let mut kept_qs = b.questions.len();
+    let mut kept_urgent = b.urgent.len();
+    let mut next_max = NEXT_BYTES;
+    let mut short_more_unit = false;
+
+    let build = |kept_own: usize,
+                 kept_newest: usize,
+                 kept_units: usize,
+                 kept_qs: usize,
+                 kept_urgent: usize,
+                 next_max: usize,
+                 short_more_unit: bool|
+     -> Vec<String> {
+        let mut out = Vec::new();
+        if b.own.is_empty() {
+            let line = if b.newest_open.is_empty() {
+                "this directory: no intent names it. Newest open: none".to_owned()
+            } else {
+                let shown = &b.newest_open[..kept_newest];
+                let hidden = b.newest_open.len() - kept_newest;
+                if hidden > 0 {
+                    format!(
+                        "this directory: no intent names it. Newest open: {} (+{hidden} more)",
+                        shown.join(", ")
+                    )
+                } else {
+                    format!(
+                        "this directory: no intent names it. Newest open: {}",
+                        shown.join(", ")
+                    )
+                }
+            };
+            out.push(line);
+        } else {
+            let shown_own = &b.own[..kept_own];
+            let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut dropped_own_units = 0usize;
+            for (i, (ik, _)) in b.units.iter().enumerate() {
+                let in_shown_own = shown_own.iter().any(|(ok, _, _)| ok == ik);
+                if !in_shown_own {
+                    dropped_own_units += 1;
+                } else if i >= kept_units {
+                    *dropped.entry(*ik).or_insert(0) += 1;
+                }
+            }
+            for &(ik, status, ref next) in shown_own {
+                out.push(format!("this directory: {} ({})", one(ik), one(status)));
+                let next_text = if next.len() > next_max {
+                    clip_line(next, next_max)
+                } else {
+                    next.clone()
+                };
+                out.push(format!("next: {next_text}"));
+                for (uk, line) in &b.units[..kept_units] {
+                    if *uk == ik {
+                        out.push(line.clone());
+                    }
+                }
+                if let Some(&n) = dropped.get(ik)
+                    && n > 0
+                {
+                    if short_more_unit {
+                        out.push(format!("(+{n} more: ap status --all)"));
+                    } else {
+                        out.push(format!("(+{n} more: ap status {})", one(ik)));
+                    }
+                }
+            }
+            let extra_intents = b.hidden_own + (b.own.len() - kept_own);
+            let extra_units = b.hidden_own_units + dropped_own_units;
+            if extra_intents > 0 {
+                let i_word = if extra_intents == 1 {
+                    "intent"
+                } else {
+                    "intents"
+                };
+                if extra_units > 0 {
+                    let u_word = if extra_units == 1 { "unit" } else { "units" };
+                    out.push(format!(
+                        "(+{extra_intents} more {i_word} here, {extra_units} stopped/accepted {u_word}: ap status --all)"
+                    ));
+                } else {
+                    out.push(format!(
+                        "(+{extra_intents} more {i_word} here: ap status --all)"
+                    ));
+                }
+            }
+        }
+        for q in &b.questions[..kept_qs] {
+            out.push(q.clone());
+        }
+        let hidden_here_q = b.extra_q + (b.questions.len() - kept_qs);
+        if hidden_here_q > 0 {
+            out.push(format!("(+{hidden_here_q} more questions here)"));
+        }
+        if b.elsewhere_q > 0 {
+            out.push(format!(
+                "waits for the owner elsewhere: {} (ont fn sql_open_questions to=user)",
+                b.elsewhere_q
+            ));
+        }
+        if b.urgent.is_empty() {
+            out.push("urgent: none".to_owned());
+        } else {
+            for u in &b.urgent[..kept_urgent] {
+                out.push(u.clone());
+            }
+            let hidden_u = b.extra_urgent + (b.urgent.len() - kept_urgent);
+            if hidden_u > 0 {
+                out.push(format!("urgent (+{hidden_u} more: ap status --all)"));
+            }
+        }
+        out.push(b.installed.to_owned());
+        out.push(MORE_LINE.to_owned());
+        out
+    };
+
+    let mut out = loop {
+        let out = build(
+            kept_own,
+            kept_newest,
+            kept_units,
+            kept_qs,
+            kept_urgent,
+            next_max,
+            short_more_unit,
+        );
+        if lines_bytes(&out) <= FRONT_BYTES {
+            return out;
+        }
+        if kept_units > 0 {
+            kept_units -= 1;
+            continue;
+        }
+        if kept_urgent > 0 {
+            kept_urgent -= 1;
+            continue;
+        }
+        if kept_qs > 0 {
+            kept_qs -= 1;
+            continue;
+        }
+        let longest_next = b.own[..kept_own]
+            .iter()
+            .map(|(_, _, n)| n.len())
+            .max()
+            .unwrap_or(0);
+        if next_max > 3 && longest_next > 3 {
+            let over = lines_bytes(&out).saturating_sub(FRONT_BYTES);
+            let base = next_max.min(longest_next);
+            next_max = base.saturating_sub(over.max(1)).max(3);
+            continue;
+        }
+        if !short_more_unit
+            && b.units
+                .iter()
+                .any(|(uk, _)| b.own[..kept_own].iter().any(|(ok, _, _)| ok == uk))
+        {
+            short_more_unit = true;
+            continue;
+        }
+        if b.own.is_empty() && kept_newest > 1 {
+            kept_newest -= 1;
+            continue;
+        }
+        if kept_own > 1 {
+            kept_own -= 1;
+            next_max = NEXT_BYTES;
+            continue;
+        }
+        break out;
+    };
+
+    // Final hard bound: clip the longest variable line with `...` (never `MORE_LINE` unless needed).
+    while lines_bytes(&out) > FRONT_BYTES {
+        let over = lines_bytes(&out).saturating_sub(FRONT_BYTES);
+        let target_idx = out
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.as_str() != MORE_LINE && l.len() > 3)
+            .max_by_key(|(_, l)| l.len())
+            .or_else(|| {
+                out.iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.len() > 3)
+                    .max_by_key(|(_, l)| l.len())
+            })
+            .map(|(i, _)| i);
+        let Some(idx) = target_idx else {
+            break;
+        };
+        let target = out[idx].len().saturating_sub(over).max(3);
+        let clipped = clip_line(&out[idx], target);
+        if clipped.len() >= out[idx].len() {
+            break;
+        }
+        out[idx] = clipped;
+    }
+    out
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct FrontData {
+    rules: Vec<String>,
+    holds: Vec<Found>,
+    intents: Vec<Found>,
+    units: Vec<Found>,
+    questions: Vec<Found>,
+    findings: Vec<Found>,
+}
+
+fn front_search(
     s: &mut impl System,
     store: Option<&str>,
-    dir: &str,
-) -> Result<Vec<Value>, Failure> {
-    let asked = json!({ "directory": dir });
-    let door = store::function_with_default_role(s, store, "sql_front_door", &asked, "watch");
-    let mut rows = match door {
-        Err(f) if store::code(&f) == "unknown_function" => searched_rows(s, store, dir)?,
-        answer => {
-            let mut rows = answer?
-                .as_array()
-                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
-                .clone();
-            add_unit_rows(s, store, &mut rows)?;
-            add_hold_rows(s, store, &mut rows)?;
-            rows
-        }
-    };
-    drop_landed_prs(s, store, &mut rows)?;
-    Ok(rows)
+    kind: &str,
+    name: &str,
+    filter: Vec<Value>,
+    select: &[&str],
+) -> Result<Vec<Found>, Failure> {
+    at(
+        store::search_selected(s, store, kind, filter, select, store::BULK_PAGE),
+        name,
+    )
 }
-fn run_front_door_queries<S: System, F: Fn() -> S + Sync>(
+
+fn front_holds(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "hold",
+        "holds",
+        vec![eq("status", "active")],
+        &["effect", "until", "set_at"],
+    )
+}
+
+fn front_intents(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "intent",
+        "intents",
+        vec![any("status", &["draft", "assumed", "confirmed"])],
+        &["status", "directory", "amended_at", "noted_at", "notes"],
+    )
+}
+
+fn front_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "unit",
+        "units",
+        vec![any("state", &["stopped", "accepted"])],
+        &[
+            "intent",
+            "state",
+            "stop_cause",
+            "class",
+            "head",
+            "approved_head",
+        ],
+    )
+}
+
+fn front_questions(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "question",
+        "questions",
+        vec![eq("state", "open"), eq("to", "user")],
+        &["intent", "text", "asked_at"],
+    )
+}
+
+fn front_urgent_findings(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "finding",
+        "findings",
+        vec![eq("state", "open"), eq("severity", "urgent")],
+        &["severity", "summary", "last_seen_at"],
+    )
+}
+
+fn read_front_data<S: System, F: Fn() -> S + Sync>(
     s: &mut impl System,
     parallel: bool,
     make_sys: F,
     store: Option<&str>,
-    dir: &str,
-    now: u64,
-) -> FrontDoorQueries {
+) -> Result<FrontData, Failure> {
     if parallel {
         std::thread::scope(|scope| {
-            let h_rules = scope.spawn(|| {
+            let h_holds = scope.spawn(|| {
                 let mut sys = make_sys();
-                rules_lines(&mut sys, store)
+                front_holds(&mut sys, store)
             });
-            let h_parked = scope.spawn(|| {
+            let h_intents = scope.spawn(|| {
                 let mut sys = make_sys();
-                parked_line(&mut sys, store)
+                front_intents(&mut sys, store)
             });
-            let h_builders = scope.spawn(|| {
+            let h_units = scope.spawn(|| {
                 let mut sys = make_sys();
-                builders_line(&mut sys, store, now)
+                front_units(&mut sys, store)
             });
-            let rows_res = front_door_rows(s, store, dir);
-            let brief_res = h_rules
+            let h_questions = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_questions(&mut sys, store)
+            });
+            let h_findings = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_urgent_findings(&mut sys, store)
+            });
+            let rules = rules_lines(s, store);
+            let holds = h_holds
                 .join()
-                .unwrap_or_else(|_| Err(error("process_failed", "rules")));
-            let parked_res = h_parked
+                .unwrap_or_else(|_| Err(error("process_failed", "holds")));
+            let intents = h_intents
                 .join()
-                .unwrap_or_else(|_| Err(error("process_failed", "parked")));
-            let builders_res = h_builders
+                .unwrap_or_else(|_| Err(error("process_failed", "intents")));
+            let units = h_units
                 .join()
-                .unwrap_or_else(|_| (None, Some("process_failed".to_owned())));
-            (rows_res, brief_res, parked_res, builders_res)
+                .unwrap_or_else(|_| Err(error("process_failed", "units")));
+            let questions = h_questions
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "questions")));
+            let findings = h_findings
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "findings")));
+            Ok(FrontData {
+                rules: rules?,
+                holds: holds?,
+                intents: intents?,
+                units: units?,
+                questions: questions?,
+                findings: findings?,
+            })
         })
     } else {
-        let rows_res = front_door_rows(s, store, dir);
-        if rows_res.is_err() {
-            return (rows_res, Ok(vec![]), Ok(None), (None, None));
-        }
-        let brief_res = rules_lines(s, store);
-        if brief_res.is_err() {
-            return (rows_res, brief_res, Ok(None), (None, None));
-        }
-        let parked_res = parked_line(s, store);
-        if parked_res.is_err() {
-            return (rows_res, brief_res, parked_res, (None, None));
-        }
-        let builders_res = builders_line(s, store, now);
-        (rows_res, brief_res, parked_res, builders_res)
+        Ok(FrontData {
+            rules: rules_lines(s, store)?,
+            holds: front_holds(s, store)?,
+            intents: front_intents(s, store)?,
+            units: front_units(s, store)?,
+            questions: front_questions(s, store)?,
+            findings: front_urgent_findings(s, store)?,
+        })
     }
 }
+
+/// `ap status` and `ap status --brief`: the current `00.` first rules whole in at most `RULES_BYTES`
+/// bytes, every active hold with its effect and `until`, and the short body for this directory in at
+/// most `FRONT_BYTES` bytes (R63, R64). Any failed store read is returned as a refusal, never "no holds".
 fn front_door(
     s: &mut impl System,
     store: Option<&str>,
@@ -1193,95 +1577,136 @@ fn front_door(
             cwd.to_str().ok_or_else(io)?.to_owned()
         }
     };
-    let own = s
-        .work_root()
-        .to_str()
-        .is_some_and(|w| dir.starts_with(&format!("{w}/")));
-    let now = s
-        .wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let (rows_res, brief_res, parked_res, (builders, builders_left)) =
-        run_front_door_queries(s, s.parallel_quota_probes(), || Host, store, &dir, now);
-    let mut rows = rows_res?;
-    let mut brief = brief_res?;
-    let parked = parked_res?;
-    let record = delivery(s);
-    let installed = match record {
-        None => "installed: no record of a delivery can be read here".to_owned(),
-        Some(d) => format!(
-            "installed: the last delivery ended {} at {}, main {}",
-            one(text(&d["end"])),
-            one(text(&d["at"])),
-            cut(&one(text(&d["tip"])), 8).0
-        ),
-    };
-    if let Some(code) = builders_left {
-        rows.push(more_row("builders", &code));
+    let parallel = s.parallel_quota_probes();
+    let FrontData {
+        rules: mut brief,
+        mut holds,
+        intents,
+        units,
+        mut questions,
+        mut findings,
+    } = read_front_data(s, parallel, || Host, store)?;
+    sort_holds(&mut holds);
+
+    if holds.is_empty() {
+        brief.push("holds, do not do these: none".to_owned());
+    } else {
+        brief.push("holds, do not do these:".to_owned());
+        for (k, h) in &holds {
+            brief.push(format_hold_line(k, h));
+        }
     }
-    let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
-    let extra = builders.into_iter().chain(form).chain(parked).collect();
-    brief.extend(front_lines(&rows, now, own, extra, installed));
-    Ok(json!({"brief": brief}))
-}
-/// Reviews that started before this moment, when the lineage of author runs was installed, seldom name their author run.
-const BUILDERS_NAMED_SINCE: &str = "2026-12-27T01:23:00Z";
-/// One fixed line of `sql_builder_outcomes` since the later of 14 days ago and
-/// `BUILDERS_NAMED_SINCE` (R63), bounded to `FRONT_WIDE` bytes by naming fewer than 4 rows when
-/// needed, or a `left out` entry on a refusal other than `unknown_function` or when no row fits
-/// (`too_long`). `unknown_function` is silent.
-fn builders_line(
-    s: &mut impl System,
-    store: Option<&str>,
-    now: u64,
-) -> (Option<String>, Option<String>) {
-    let since = utc(now.saturating_sub(14 * DAY)).max(BUILDERS_NAMED_SINCE.to_owned());
-    let answer = match store::function_with_default_role(
-        s,
-        store,
-        "sql_builder_outcomes",
-        &json!({ "since": since }),
-        "watch",
-    ) {
-        Ok(v) => v,
-        Err(f) if store::code(&f) == "unknown_function" => return (None, None),
-        Err(f) => return (None, Some(store::code(&f).to_owned())),
-    };
-    let Some(rows) = answer.as_array() else {
-        return (None, Some("unreadable".to_owned()));
-    };
-    let items: Vec<String> = rows
+
+    let mut matching: Vec<(usize, &Found)> = intents
         .iter()
-        .filter(|r| r["first_looks"].as_u64().unwrap_or(0) >= 5)
-        .take(4)
-        .map(|r| {
-            let model = one(text(&r["model"]));
-            let effort = one(text(&r["effort"]));
-            let repair = r["repair"].as_u64().unwrap_or(0);
-            let first = r["first_looks"].as_u64().unwrap_or(0);
-            if effort.is_empty() {
-                format!("{model} {repair} of {first}")
+        .filter_map(|row| inside_len(&dir, &row.1["directory"]).map(|len| (len, row)))
+        .collect();
+    matching.sort_by_key(|(len, (k, i))| {
+        (
+            Reverse(*len),
+            Reverse(text(&i["amended_at"]).max(text(&i["noted_at"])).to_owned()),
+            k.clone(),
+        )
+    });
+    let own_all_keys: BTreeSet<&str> = matching.iter().map(|(_, (k, _))| k.as_str()).collect();
+    let own: Vec<(&str, &str, String)> = matching
+        .iter()
+        .take(MAX_OWN_INTENTS)
+        .map(|(_, (k, i))| (k.as_str(), text(&i["status"]), next_step(text(&i["notes"]))))
+        .collect();
+    let hidden_own = matching.len().saturating_sub(own.len());
+
+    let newest_open: Vec<String> = if own.is_empty() {
+        let mut all_open: Vec<&Found> = intents.iter().collect();
+        all_open.sort_by_key(|(k, i)| {
+            (
+                Reverse(text(&i["amended_at"]).max(text(&i["noted_at"])).to_owned()),
+                k.clone(),
+            )
+        });
+        all_open.into_iter().take(3).map(|(k, _)| one(k)).collect()
+    } else {
+        vec![]
+    };
+
+    let mut hidden_own_units = 0usize;
+    let mut own_units: Vec<(bool, usize, &str, &str, String)> = units
+        .iter()
+        .filter_map(|(uk, u)| {
+            let ik = u["intent"]["native_key"].as_str()?;
+            if let Some(idx) = own.iter().position(|(ok, _, _)| *ok == ik) {
+                let is_accepted = u["state"] != "stopped";
+                Some((is_accepted, idx, uk.as_str(), ik, format_unit_line(uk, u)))
             } else {
-                format!("{model} {effort} {repair} of {first}")
+                if own_all_keys.contains(ik) {
+                    hidden_own_units += 1;
+                }
+                None
             }
         })
         .collect();
-    if items.is_empty() {
-        return (None, None);
-    }
-    let day = &since[5..10];
-    let prefix = format!(
-        "builders, first looks since {day} that name one, sent to repair (not corrected for size): "
-    );
-    let mut shown = items.len();
-    while shown > 0 {
-        let line = format!("{prefix}{}", items[..shown].join(", "));
-        if line.len() <= FRONT_WIDE {
-            return (Some(line), None);
+    own_units.sort_by_key(|(is_accepted, idx, uk, _, _)| (*is_accepted, *idx, *uk));
+    let own_unit_lines: Vec<(&str, String)> = own_units
+        .into_iter()
+        .map(|(_, _, _, ik, line)| (ik, line))
+        .collect();
+
+    questions.sort_by_key(|(k, q)| (text(&q["asked_at"]).to_owned(), k.clone()));
+    let mut here_qs: Vec<String> = Vec::new();
+    let mut elsewhere_q = 0usize;
+    let mut extra_q = 0usize;
+    for (k, q) in &questions {
+        let belongs = q["intent"]["native_key"]
+            .as_str()
+            .is_some_and(|ik| own_all_keys.contains(ik));
+        if belongs {
+            if here_qs.len() < MAX_QUESTIONS {
+                let prefix = format!("question {}: ", one(k));
+                here_qs.push(prefixed_clip(&prefix, text(&q["text"]), QUESTION_BYTES));
+            } else {
+                extra_q += 1;
+            }
+        } else {
+            elsewhere_q += 1;
         }
-        shown -= 1;
     }
-    (None, Some("too_long".to_owned()))
+
+    findings.retain(|(_, f)| f["severity"] == "urgent");
+    sort_findings(&mut findings);
+    let extra_urgent = findings.len().saturating_sub(MAX_URGENT);
+    let urgent: Vec<String> = findings
+        .iter()
+        .take(MAX_URGENT)
+        .map(|(k, f)| {
+            let prefix = format!("urgent {}: ", one(k));
+            prefixed_clip(&prefix, text(&f["summary"]), URGENT_BYTES)
+        })
+        .collect();
+
+    let installed = match delivery(s) {
+        None => "installed: no record of a delivery can be read here".to_owned(),
+        Some(d) => format!(
+            "installed: main {}, delivery ended {} at {}",
+            cut(&one(text(&d["tip"])), 8).0,
+            one(text(&d["end"])),
+            one(text(&d["at"])),
+        ),
+    };
+
+    brief.extend(format_front_body(&FrontBody {
+        own: &own,
+        hidden_own,
+        hidden_own_units,
+        newest_open: &newest_open,
+        units: &own_unit_lines,
+        questions: &here_qs,
+        elsewhere_q,
+        extra_q,
+        urgent: &urgent,
+        extra_urgent,
+        installed: &installed,
+    }));
+    Ok(json!({"brief": brief}))
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
 /// all fit and counting the remainder otherwise.
@@ -1376,469 +1801,10 @@ fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, 
     let room = RULES_BYTES.saturating_sub(head_bytes + 1);
     Ok(vec![head, omitted_rules_line(&keys, room)])
 }
-/// One line naming how many planned findings belong to a `met` or `retired` intent, with how many
-/// of them are `act` or `urgent`; none when there are none (R67).
-fn parked_line(s: &mut impl System, store: Option<&str>) -> Result<Option<String>, Failure> {
-    let q = vec![any("status", &["met", "retired"])];
-    let closed = at(
-        store::search_selected(s, store, "intent", q, &["status"], store::BULK_PAGE),
-        "intents",
-    )?;
-    if closed.is_empty() {
-        return Ok(None);
-    }
-    let keys: BTreeSet<&str> = closed.iter().map(|(k, _)| k.as_str()).collect();
-    let cols = &["severity", "intent"];
-    let q = vec![eq("state", "planned")];
-    let planned = at(
-        store::search_selected(s, store, "finding", q, cols, store::BULK_PAGE),
-        "findings",
-    )?;
-    let (mut total, mut urgent_or_act) = (0usize, 0usize);
-    for (_, f) in &planned {
-        let ik = f["intent"]["native_key"].as_str();
-        if ik.is_some_and(|k| keys.contains(k)) {
-            total += 1;
-            urgent_or_act += usize::from(f["severity"] == "act" || f["severity"] == "urgent");
-        }
-    }
-    let noun = if total == 1 { "finding" } else { "findings" };
-    Ok((total > 0).then(|| {
-        format!("parked: {total} planned {noun} on closed intents ({urgent_or_act} act or urgent)")
-    }))
-}
-/// Parse `(pull_request, repository)` from a broken pull-request row (`"pull request <n> of <repo> did not land: ..."`).
-fn broken_pr_row(row: &Value) -> Option<(u64, &str)> {
-    if row["section"] != "broken" {
-        return None;
-    }
-    let rest = row["text"].as_str()?.strip_prefix("pull request ")?;
-    let (num, after) = rest.split_once(" of ")?;
-    let (repo, _) = after.split_once(" did not land:")?;
-    (!repo.is_empty()).then_some((num.parse::<u64>().ok()?, repo))
-}
-/// Whether a pull request reported under `broken` is already merged or has its head in `main` (R67).
-fn pr_already_landed(
-    s: &mut impl System,
-    store: Option<&str>,
-    merge_key: &str,
-    pr: u64,
-    repo: &str,
-) -> Result<bool, Failure> {
-    let merge = at(store::get(s, store, "merge", merge_key), "merge")?;
-    let (mut head, mut unit_key) = (None, None);
-    if let Some(m) = merge.as_ref() {
-        if m["outcome"] == "landed" {
-            return Ok(true);
-        }
-        head = m["head"].as_str().filter(|h| {
-            !h.is_empty() && !h.starts_with('-') && h.bytes().all(|b| b.is_ascii_hexdigit())
-        });
-        unit_key = m["unit"]["native_key"].as_str();
-    }
-    let cloned = crate::policy::clone_of(s, repo).ok();
-    if let Some(clone) = cloned.as_deref() {
-        let targets = ["origin/main", "main"];
-        let ancestor = head.is_some_and(|h| {
-            targets.into_iter().any(|t| {
-                crate::review::git(s, clone, &["merge-base", "--is-ancestor", h, t]).is_ok()
-            })
-        });
-        if ancestor {
-            return Ok(true);
-        }
-        let grep = format!("--grep=Merge pull request #{pr}([^0-9]|$)|\\(#{pr}\\)");
-        for t in targets {
-            let cmd = [
-                "log",
-                "-n",
-                "1",
-                "--format=%H",
-                "--extended-regexp",
-                &grep,
-                t,
-            ];
-            match crate::review::git(s, clone, &cmd) {
-                Ok(out) if !out.trim().is_empty() => return Ok(true),
-                Ok(_) => break,
-                Err(_) => continue,
-            }
-        }
-    }
-    if let Some(uk) = unit_key
-        && at(store::get(s, store, "unit", uk), "unit")?.is_some_and(|u| u["state"] == "merged")
-    {
-        return Ok(true);
-    }
-    if merge.is_some() && cloned.is_none() {
-        let q = vec![json!({"eq": ["pull_request", pr]})];
-        let cols = &["repository", "outcome"];
-        let others = at(
-            store::search_selected(s, store, "merge", q, cols, store::STATUS_PAGE),
-            "merges",
-        )?;
-        if others
-            .iter()
-            .any(|(_, m)| m["repository"] == repo && m["outcome"] == "landed")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-/// Omit any broken pull-request row whose head is an ancestor of main or that is already merged (R67).
-fn drop_landed_prs(
-    s: &mut impl System,
-    store: Option<&str>,
-    rows: &mut Vec<Value>,
-) -> Result<(), Failure> {
-    let mut keep = Vec::with_capacity(rows.len());
-    for row in rows.drain(..) {
-        if let Some((pr, repo)) = broken_pr_row(&row) {
-            let (key, repo) = (text(&row["key"]).to_owned(), repo.to_owned());
-            if pr_already_landed(s, store, &key, pr, &repo)? {
-                continue;
-            }
-        }
-        keep.push(row);
-    }
-    *rows = keep;
-    Ok(())
-}
-/// The `left out: ...` summary within `FRONT_WIDE` bytes, counting any entries that do not fit.
-fn left_line(items: &[String]) -> String {
-    if items.is_empty() {
-        return "left out: nothing".to_owned();
-    }
-    let whole = format!("left out: {}", items.join("; "));
-    if whole.len() <= FRONT_WIDE {
-        return whole;
-    }
-    let mut buf = "left out: ".to_owned();
-    let mut shown = 0;
-    for (i, item) in items.iter().enumerate() {
-        let sep = if shown == 0 { "" } else { "; " };
-        let rem = items.len() - i - 1;
-        let tail = if rem > 0 {
-            format!("; (+{rem} more)")
-        } else {
-            String::new()
-        };
-        if buf.len() + sep.len() + item.len() + tail.len() <= FRONT_WIDE {
-            buf.push_str(sep);
-            buf.push_str(item);
-            shown += 1;
-        } else {
-            let rest = items.len() - shown;
-            if shown == 0 {
-                let suffix = if rest > 1 {
-                    format!("...; (+{} more)", rest - 1)
-                } else {
-                    "...".to_owned()
-                };
-                let room = FRONT_WIDE.saturating_sub(buf.len() + suffix.len());
-                buf.push_str(cut(item, room).0);
-                buf.push_str(&suffix);
-            } else {
-                buf.push_str(&format!("; (+{rest} more)"));
-            }
-            break;
-        }
-    }
-    buf
-}
-/// The lines of the first answer. A line is cut to its share of the bytes; when even the least share is too
-/// much, rows are left out from the end of a section and counted in the last line.
-fn front_lines(
-    rows: &[Value],
-    now: u64,
-    own: bool,
-    extra: Vec<String>,
-    installed: String,
-) -> Vec<String> {
-    let place = |name: &str| SECTIONS.iter().position(|s| s.0 == name);
-    let mut lines: [Vec<String>; 4] = Default::default();
-    let (mut out, mut other) = ([0u64; 4], vec![]);
-    for r in rows {
-        let (key, said) = (one(text(&r["key"])), one(text(&r["text"])));
-        let age = r["at"]
-            .as_str()
-            .and_then(epoch)
-            .map(|t| now.saturating_sub(t));
-        let age = match age {
-            Some(s) if s >= DAY => format!(" {}d", s / DAY),
-            Some(s) if s >= 3600 => format!(" {}h", s / 3600),
-            Some(s) => format!(" {}m", s / 60),
-            None => String::new(),
-        };
-        match (place(text(&r["section"])), place(&key)) {
-            // A key the store drew for itself (`act-...`) tells a reader nothing.
-            (Some(n), _) if key.starts_with("act-") => lines[n].push(format!("-{age}: {said}")),
-            (Some(n), _) => lines[n].push(format!("{key}{age}: {said}")),
-            // A row `more` with the name of a section counts its rows the store did not give.
-            (None, Some(n)) if text(&r["section"]) == "more" => {
-                let count = said.split(' ').next().and_then(|c| c.parse::<u64>().ok());
-                out[n] += count.unwrap_or(1);
-            }
-            (None, _) => other.push(format!("{key}: {said}")),
-        }
-    }
-    loop {
-        let heads: Vec<String> = (SECTIONS.iter().zip(&lines).enumerate())
-            .map(|(n, ((_, words, _), l))| match (l.is_empty(), out[n]) {
-                (true, 0) => format!("{words}: none"),
-                (true, k) => format!("{words}: {k} not shown"),
-                (false, _) => format!("{words}:"),
-            })
-            .collect();
-        let left: Vec<String> = (SECTIONS.iter().zip(&out))
-            .filter(|(_, n)| **n > 0)
-            .map(|((name, ..), n)| format!("{name}: {n} not shown"))
-            .chain(other.iter().cloned())
-            .collect();
-        let last = format!(
-            "{}. Everything: ap status --all; one: ap status <key>",
-            left_line(&left)
-        );
-        // The least share of each line, then what is left over: to the owner's lines and the holds first.
-        let least = |n: usize, i: usize, l: &String| match own && n == 0 && i < FRONT_OWN {
-            true => (l.len() + 1).min(FRONT_WIDE),
-            false => (l.len() + 1).min(SECTIONS[n].2),
-        };
-        let mut share: Vec<Vec<usize>> = (lines.iter().enumerate())
-            .map(|(n, all)| {
-                all.iter()
-                    .enumerate()
-                    .map(|(i, l)| least(n, i, l))
-                    .collect()
-            })
-            .collect();
-        let fixed: usize = heads
-            .iter()
-            .chain(&extra)
-            .chain([&installed, &last])
-            .map(|l| l.len() + 1)
-            .sum();
-        let used = fixed + share.iter().flatten().sum::<usize>();
-        if used > FRONT_BYTES {
-            let long = |n: &usize| lines[*n].len() > FRONT_KEPT;
-            let most = [0, 1, 2]
-                .into_iter()
-                .max_by_key(|n| lines[*n].len())
-                .unwrap_or(0);
-            let from = [2, 1].into_iter().find(long).unwrap_or(most);
-            if lines[from].pop().is_some() {
-                out[from] += 1;
-                continue;
-            }
-        }
-        let mut spare = FRONT_BYTES.saturating_sub(used);
-        for n in [1, 3, 0, 2] {
-            for (width, l) in share[n].iter_mut().zip(&lines[n]) {
-                let more = (l.len() + 1 - *width).min(spare);
-                (*width, spare) = (*width + more, spare - more);
-            }
-        }
-        let mut all = vec![];
-        for (n, head) in heads.into_iter().enumerate() {
-            all.push(head);
-            for (width, l) in share[n].iter().zip(&lines[n]) {
-                all.push(match l.len() < *width {
-                    true => l.clone(),
-                    false => format!("{}...", cut(l, width.saturating_sub(4)).0),
-                });
-            }
-        }
-        all.extend(extra);
-        all.extend([installed, last]);
-        return all;
-    }
-}
 /// Whether a merged unit owes a recorded use (R45).
 fn owes_use(u: &Value) -> bool {
     let given = u["use"].as_str().filter(|t| !t.is_empty());
     given.is_some_and(|t| !t.starts_with("none:")) && u["used_at"].is_null()
-}
-/// One row of the front door: `said` on one line, at most 200 bytes, ending with `...` if cut (R64).
-fn front_row(section: &str, key: &str, said: &str, at: &Value) -> Value {
-    let cleaned = one(said);
-    let (head, was_cut) = cut(&cleaned, 200);
-    let text = match was_cut {
-        true => format!("{}...", cut(&cleaned, 197).0),
-        false => head.to_owned(),
-    };
-    json!({"section": section, "key": key, "text": text, "at": at})
-}
-fn more_row(key: &str, said: &str) -> Value {
-    json!({"section": "more", "key": key, "text": said, "at": ""})
-}
-/// Add stopped units under `broken` and counts of accepted units and owed uses under `more`,
-/// deduplicated against any rows `sql_front_door` already gave.
-fn add_unit_rows(
-    s: &mut impl System,
-    store: Option<&str>,
-    rows: &mut Vec<Value>,
-) -> Result<(), Failure> {
-    let want = vec![any("state", &["stopped", "accepted"])];
-    let mut units = list(s, store, "unit", "units", want)?;
-    units.sort_by_key(|(k, _)| k.clone());
-    let (mut stopped, mut accepted) = (vec![], 0usize);
-    for (k, u) in &units {
-        if u["state"] == "stopped" {
-            let seen = rows
-                .iter()
-                .any(|r| r["section"] == "broken" && r["key"] == k.as_str());
-            if !seen {
-                let cause = u["stop_cause"].as_str().filter(|c| !c.is_empty());
-                let at = if u["ended_at"].is_string() {
-                    &u["ended_at"]
-                } else {
-                    &u["amended_at"]
-                };
-                let said = format!("unit stopped: {}", cause.unwrap_or("-"));
-                stopped.push(front_row("broken", k, &said, at));
-            }
-        } else if u["state"] == "accepted" {
-            accepted += 1;
-        }
-    }
-    if !stopped.is_empty() {
-        stopped.append(rows);
-        *rows = stopped;
-    }
-    if !rows
-        .iter()
-        .any(|r| r["section"] == "more" && r["key"] == "unit")
-    {
-        let owed = match store::function_with_default_role(
-            s,
-            store,
-            "sql_units_owing_use",
-            &json!({}),
-            "watch",
-        ) {
-            Ok(v) => v
-                .as_array()
-                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
-                .len(),
-            Err(f) if store::code(&f) == "unknown_function" => {
-                list(s, store, "unit", "units", vec![eq("state", "merged")])?
-                    .iter()
-                    .filter(|(_, u)| owes_use(u))
-                    .count()
-            }
-            Err(f) => return Err(f),
-        };
-        let parts: Vec<String> = [(accepted, "accepted"), (owed, "owed use")]
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, w)| format!("{n} {w}"))
-            .collect();
-        if !parts.is_empty() {
-            rows.push(more_row("unit", &parts.join(", ")));
-        }
-    }
-    Ok(())
-}
-/// When `sql_front_door` truncated active holds (a `more` row for `hold`), read all active holds
-/// directly so no active hold is ever omitted from the brief.
-fn add_hold_rows(
-    s: &mut impl System,
-    store: Option<&str>,
-    rows: &mut Vec<Value>,
-) -> Result<(), Failure> {
-    if !rows
-        .iter()
-        .any(|r| r["section"] == "more" && r["key"] == "hold")
-    {
-        return Ok(());
-    }
-    let mut holds = active_holds(s, store)?;
-    holds.sort_by_key(|(k, h)| (Reverse(text(&h["set_at"]).to_owned()), k.clone()));
-    rows.retain(|r| !(r["section"] == "more" && r["key"] == "hold"));
-    for (k, h) in &holds {
-        let seen = rows
-            .iter()
-            .any(|r| r["section"] == "hold" && r["key"] == k.as_str());
-        if !seen {
-            rows.push(front_row("hold", k, text(&h["effect"]), &h["set_at"]));
-        }
-    }
-    Ok(())
-}
-/// The rows of `sql_front_door` for a store whose schema does not have the function yet, by one search for each
-/// section, plus counts of what is left out or unread. It goes when every store has the function.
-fn searched_rows(
-    s: &mut impl System,
-    store: Option<&str>,
-    dir: &str,
-) -> Result<Vec<Value>, Failure> {
-    let mut rows = vec![];
-    let open = vec![any("status", &["draft", "assumed", "confirmed"])];
-    let (drafts, mut intents): (Vec<_>, Vec<_>) = list(s, store, "intent", "intents", open)?
-        .into_iter()
-        .partition(|(_, i)| i["status"] == "draft");
-    let inside = |i: &Value| {
-        let of = i["directory"].as_str().map(|d| d.trim_end_matches('/'));
-        of.filter(|d| !d.is_empty()).is_some_and(|d| {
-            dir.strip_prefix(d)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        })
-    };
-    let newest = |v: &Value| Reverse(text(v).to_owned());
-    intents.sort_by_key(|(k, i)| (!inside(i), newest(&i["amended_at"]), k.clone()));
-    for (k, i) in &intents {
-        let notes = text(&i["notes"]);
-        let step = |l: &&str| l.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("next"));
-        let step = notes.lines().find(step).or(notes.lines().next());
-        let step = step.unwrap_or("no next step recorded");
-        let step = step
-            .split_once(':')
-            .filter(|(w, _)| w.len() == 4)
-            .map_or(step, |(_, t)| t);
-        rows.push(front_row("intent", k, step.trim(), &i["amended_at"]));
-    }
-    let open = vec![eq("state", "open"), eq("to", "user")];
-    let mut questions = list(s, store, "question", "questions", open)?;
-    questions.sort_by_key(|(k, q)| (text(&q["asked_at"]).to_owned(), k.clone()));
-    for (k, q) in &questions {
-        let said = format!("question: {}", text(&q["text"]));
-        rows.push(front_row("owner", k, &said, &q["asked_at"]));
-    }
-    let (mut findings, hidden): (Vec<_>, Vec<_>) = open_findings(s, store)?
-        .into_iter()
-        .partition(|(_, f)| severe(f));
-    sort_findings(&mut findings);
-    for (k, f) in &findings {
-        rows.push(front_row(
-            "broken",
-            k,
-            text(&f["summary"]),
-            &f["last_seen_at"],
-        ));
-    }
-    let mut holds = active_holds(s, store)?;
-    sort_holds(&mut holds);
-    for (k, h) in &holds {
-        rows.push(front_row("hold", k, text(&h["effect"]), &h["set_at"]));
-    }
-    if !drafts.is_empty() {
-        rows.push(more_row("draft", &format!("{} not shown", drafts.len())));
-    }
-    add_unit_rows(s, store, &mut rows)?;
-    let reqs = vec![eq("status", "current"), eq("route", "unrouted")];
-    let unrouted = list(s, store, "request", "requests", reqs)?.len();
-    if unrouted > 0 {
-        rows.push(more_row("request", &format!("{unrouted} unrouted")));
-    }
-    if !hidden.is_empty() {
-        rows.push(more_row("finding", &format!("{} not shown", hidden.len())));
-    }
-    rows.push(more_row(
-        "not read",
-        "merges and installs (no sql_front_door)",
-    ));
-    Ok(rows)
 }
 
 pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<Value, Failure> {
@@ -1867,201 +1833,7 @@ pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<
             wait(s, store, intent, *timeout, Some(*since_seq))
         }
         Call::Indicators(intent) => indicators(s, store, intent.as_deref()),
-        Call::SqlBrief => sql_brief(s, store),
     }
-}
-
-/// Maximum number of overlapping unit pairs reported by `--sql-brief`.
-const OVERLAP_LIMIT: usize = 50;
-/// Maximum number of intents reported by `--sql-brief`.
-const INTENT_LIMIT: usize = 6;
-/// Maximum number of credit-pool routes reported by `--sql-brief`.
-const ROUTE_LIMIT: usize = 3;
-/// Maximum number of unhealthy services reported by `--sql-brief`.
-const SERVICE_LIMIT: usize = 6;
-/// Maximum number of lines emitted by `--sql-brief --text`.
-const TEXT_MAX_LINES: usize = 40;
-
-/// Cap `sql_work_brief` rows to `INTENT_LIMIT`, preferring rows with `units_draft > 0` or
-/// `units_owing_use > 0` while preserving relative SQL order. Returns `(capped_rows, total)`.
-fn cap_intents(raw: Value) -> (Value, usize) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, 0);
-    };
-    let total = rows.len();
-    if total <= INTENT_LIMIT {
-        return (raw, total);
-    }
-    let is_active = |row: &Value| {
-        row["units_draft"].as_u64().unwrap_or(0) > 0
-            || row["units_owing_use"].as_u64().unwrap_or(0) > 0
-    };
-    let (mut active, rest): (Vec<Value>, Vec<Value>) = rows.iter().cloned().partition(is_active);
-    active.extend(rest);
-    active.truncate(INTENT_LIMIT);
-    (Value::Array(active), total)
-}
-
-/// Cap `sql_route_model` rows to `ROUTE_LIMIT`, keeping the top SQL order. Returns
-/// `(capped_rows, total)`.
-fn cap_routes(raw: Value) -> (Value, usize) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, 0);
-    };
-    let total = rows.len();
-    if total <= ROUTE_LIMIT {
-        return (raw, total);
-    }
-    (Value::Array(rows[..ROUTE_LIMIT].to_vec()), total)
-}
-
-/// True when a `sql_service_health` row reports a non-ok outcome or silent service.
-fn is_unhealthy_service(row: &Value) -> bool {
-    row["last_outcome"].as_str().is_some_and(|s| s != "ok") || row["silent"].as_bool() == Some(true)
-}
-
-/// Keep only unhealthy `sql_service_health` rows whose systemd unit is still installed, marking
-/// `service_degraded: true`, capped to `SERVICE_LIMIT`, preserving SQL order. Returns
-/// `(capped_unhealthy, services_total, services_unhealthy)`.
-fn cap_services(s: &impl System, raw: Value) -> (Value, Value, Value) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, Value::Null, Value::Null);
-    };
-    let installed: Vec<&Value> = rows
-        .iter()
-        .filter(|r| r["service"].as_str().is_some_and(|n| s.unit_installed(n)))
-        .collect();
-    let total = installed.len();
-    let mut unhealthy: Vec<Value> = installed
-        .into_iter()
-        .filter(|r| is_unhealthy_service(r))
-        .map(|r| {
-            let mut row = r.clone();
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("service_degraded".to_owned(), json!(true));
-            }
-            row
-        })
-        .collect();
-    let unhealthy_total = unhealthy.len();
-    unhealthy.truncate(SERVICE_LIMIT);
-    (
-        Value::Array(unhealthy),
-        json!(total),
-        json!(unhealthy_total),
-    )
-}
-
-/// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
-/// whole (so `state` and `other_state` stay), capped at `OVERLAP_LIMIT` pairs. The function itself
-/// returns at most 50 rows before this keeps one per pair, so rows past 50 are not listed.
-fn first_overlaps(raw: Value) -> Value {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for row in raw.as_array().into_iter().flatten() {
-        let (Some(unit), Some(other)) = (row["unit"].as_str(), row["other_unit"].as_str()) else {
-            continue;
-        };
-        if seen.insert((unit.to_owned(), other.to_owned())) {
-            out.push(row.clone());
-            if out.len() == OVERLAP_LIMIT {
-                break;
-            }
-        }
-    }
-    Value::Array(out)
-}
-
-/// The rows of `sql_write_set_overlap` whose shared pattern is not a shared documentation file the
-/// host's policy declares (`repositories.<name>.shared_docs`, `specs/ap/policy.md` R24): the rows name
-/// no repository, so a path any repository declares is left out (R58). A policy that cannot be read
-/// leaves every row.
-fn without_shared_docs(s: &impl System, rows: Value) -> Value {
-    let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
-    let all = policy.get("repositories").and_then(Value::as_object);
-    let mut shared: Vec<String> = vec![];
-    for (name, entry) in all.into_iter().flatten() {
-        if let Ok(r) = crate::policy::resolvable(name, entry) {
-            shared.extend(r.shared_docs);
-        }
-    }
-    match rows {
-        Value::Array(rows) if !shared.is_empty() => Value::Array(
-            rows.into_iter()
-                .filter(|r| {
-                    !r["pattern"]
-                        .as_str()
-                        .is_some_and(|p| shared.iter().any(|d| d == p))
-                })
-                .collect(),
-        ),
-        rows => rows,
-    }
-}
-
-/// The queue of ready units of `sql_next_units` (schema version 43), or null when the store's
-/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
-fn next_units(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    match store::function_with_default_role(s, store, "sql_next_units", &json!({}), "watch") {
-        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
-        answer => answer,
-    }
-}
-
-/// Service health summary of `sql_service_health` (schema version 52), or null when the store's
-/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
-fn service_health(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    match store::function_with_default_role(s, store, "sql_service_health", &json!({}), "watch") {
-        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
-        answer => answer,
-    }
-}
-
-/// Deterministic fast pre-turn context packet (R58): five SQL function calls, zero writes.
-fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    let intents =
-        store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
-    let routes = store::function_with_default_role(
-        s,
-        store,
-        "sql_route_model",
-        &json!({"risk_tier": "high"}),
-        "watch",
-    )?;
-    let overlaps =
-        store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
-    let next_units = next_units(s, store)?;
-    let raw_services = service_health(s, store)?;
-    let (services, services_total, services_unhealthy) = cap_services(s, raw_services);
-    let first_intent = intents.as_array().and_then(|rows| rows.first());
-    let active_holds = first_intent
-        .and_then(|row| row["active_holds"].as_u64())
-        .unwrap_or(0);
-    let open_findings = first_intent
-        .and_then(|row| row["open_findings"].as_u64())
-        .unwrap_or(0);
-    let top_pool = routes
-        .as_array()
-        .and_then(|rows| rows.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let write_set_overlaps = first_overlaps(without_shared_docs(s, overlaps));
-    let (intents, intents_total) = cap_intents(intents);
-    let (routes, routes_total) = cap_routes(routes);
-    Ok(json!({
-        "intents": intents,
-        "intents_total": intents_total,
-        "active_holds": active_holds,
-        "open_findings": open_findings,
-        "top_pool": top_pool,
-        "routes": routes,
-        "routes_total": routes_total,
-        "write_set_overlaps": write_set_overlaps,
-        "next_units": next_units,
-        "services": services,
-        "services_total": services_total,
-        "services_unhealthy": services_unhealthy,
-    }))
 }
 
 /// The sum of one token member over the runs of a role, null where every run has none.
@@ -3010,218 +2782,6 @@ fn indicators_text(v: &Value) -> String {
         g(&m["unscoped"]),
     )
 }
-/// Compact deterministic plain-text pre-turn context packet for `--sql-brief --text` (R58).
-fn sql_brief_text(v: &Value) -> String {
-    let intents = v["intents"].as_array().map_or(&[][..], Vec::as_slice);
-    let intents_total = v["intents_total"]
-        .as_u64()
-        .map_or(intents.len(), |n| n as usize);
-    let routes = v["routes"].as_array().map_or(&[][..], Vec::as_slice);
-    let routes_total = v["routes_total"]
-        .as_u64()
-        .map_or(routes.len(), |n| n as usize);
-    let overlaps = v["write_set_overlaps"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let next_rows = v["next_units"].as_array().map(Vec::as_slice);
-    let next_label = match next_rows {
-        Some(rows) => rows.len().to_string(),
-        None => "unreadable".to_owned(),
-    };
-    let service_rows = v["services"].as_array().map(Vec::as_slice);
-    let services_total = v["services_total"].as_u64();
-    let services_unhealthy = v["services_unhealthy"]
-        .as_u64()
-        .or_else(|| service_rows.map(|rows| rows.len() as u64));
-    let services_label = match (service_rows, services_total, services_unhealthy) {
-        (Some(_), Some(total), Some(bad)) => format!("{bad}/{total}"),
-        (Some(rows), None, Some(bad)) => format!("{bad}/{}", rows.len()),
-        _ => "unreadable".to_owned(),
-    };
-    let top_pool = if v["top_pool"].is_object() {
-        format!(
-            "{} ({}, {}%)",
-            one(text(&v["top_pool"]["pool_key"])),
-            one(text(&v["top_pool"]["recommended_tier"])),
-            cell(&v["top_pool"]["remaining_pct"])
-        )
-    } else {
-        "none".to_owned()
-    };
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool} overlaps={} next={next_label} services={services_label}",
-        intents.len(),
-        cell(&v["active_holds"]),
-        cell(&v["open_findings"]),
-        overlaps.len(),
-    ));
-    if let Some(rows) = service_rows {
-        let shown = &rows[..rows.len().min(SERVICE_LIMIT)];
-        for svc in shown {
-            let outcome = match svc["last_outcome"].as_str() {
-                Some(s) if !s.is_empty() => one(s),
-                _ => "unknown".to_owned(),
-            };
-            let silent = if svc["silent"].as_bool() == Some(true) {
-                " silent"
-            } else {
-                ""
-            };
-            let reasons = match svc["failed_reasons"].as_str() {
-                Some(s) if !s.is_empty() => format!(" reasons={}", one(s)),
-                _ => String::new(),
-            };
-            let repeated = match svc["repeated_failed_reasons"].as_str() {
-                Some(s) if !s.is_empty() => format!(" repeated={}", one(s)),
-                _ => String::new(),
-            };
-            let last_ended = match svc["last_ended_at"].as_str() {
-                Some(s) if !s.is_empty() => format!(" ended={}", one(s)),
-                _ => String::new(),
-            };
-            lines.push(format!(
-                "service {} {outcome}{silent}{reasons}{repeated}{last_ended}",
-                one(text(&svc["service"])),
-            ));
-        }
-        let unhealthy_total = services_unhealthy.unwrap_or(rows.len() as u64) as usize;
-        if unhealthy_total > shown.len() {
-            lines.push(format!(
-                "services (+{} more)",
-                unhealthy_total - shown.len()
-            ));
-        }
-    }
-    let shown_intents = &intents[..intents.len().min(INTENT_LIMIT)];
-    for row in shown_intents {
-        lines.push(format!(
-            "intent {} [{}] merged={} draft={} owing_use={}: {}",
-            one(text(&row["intent_key"])),
-            one(text(&row["status"])),
-            cell(&row["units_merged"]),
-            cell(&row["units_draft"]),
-            cell(&row["units_owing_use"]),
-            one(text(&row["outcome"])),
-        ));
-    }
-    if intents_total > shown_intents.len() {
-        lines.push(format!(
-            "intents (+{} more)",
-            intents_total - shown_intents.len()
-        ));
-    }
-    let shown_routes = &routes[..routes.len().min(ROUTE_LIMIT)];
-    for route in shown_routes {
-        lines.push(format!(
-            "route {} rank={} tier={} pct={} reason={}",
-            one(text(&route["pool_key"])),
-            cell(&route["tier_rank"]),
-            one(text(&route["recommended_tier"])),
-            cell(&route["remaining_pct"]),
-            one(text(&route["route_reason"])),
-        ));
-    }
-    if routes_total > shown_routes.len() {
-        lines.push(format!(
-            "routes (+{} more)",
-            routes_total - shown_routes.len()
-        ));
-    }
-    let mut hints = Vec::new();
-    if let Some(rows) = next_rows
-        && !rows.is_empty()
-    {
-        let waiting = rows
-            .iter()
-            .filter(|r| r["decision"].as_str() == Some("wait"))
-            .count();
-        let start_now = rows
-            .iter()
-            .filter(|r| r["decision"].as_str() == Some("start_now"))
-            .count();
-        hints.push(format!("wait: {waiting} waiting, {start_now} start_now"));
-    }
-    let owing_use: u64 = intents
-        .iter()
-        .map(|r| r["units_owing_use"].as_u64().unwrap_or(0))
-        .sum();
-    if owing_use > 0 {
-        hints.push(format!("owed: {owing_use} units_owing_use"));
-    }
-    if !hints.is_empty() {
-        lines.push(hints.join("; "));
-    }
-    let next_needed = next_rows.map_or(1, |rows| rows.len());
-    let remaining = TEXT_MAX_LINES.saturating_sub(lines.len());
-    let overlap_budget = if overlaps.len() + next_needed <= remaining {
-        overlaps.len()
-    } else {
-        remaining.saturating_sub(next_needed.min(remaining / 2))
-    };
-    let overlap_show = if overlaps.len() > overlap_budget {
-        overlap_budget.saturating_sub(1)
-    } else {
-        overlaps.len()
-    };
-    for overlap in &overlaps[..overlap_show] {
-        let state = |key: &str| match overlap[key].as_str() {
-            Some(s) if !s.is_empty() => format!(" ({})", one(s)),
-            _ => String::new(),
-        };
-        lines.push(format!(
-            "overlap {} [{}]{} <-> {} [{}]{}: {}",
-            one(text(&overlap["unit"])),
-            one(text(&overlap["intent"])),
-            state("state"),
-            one(text(&overlap["other_unit"])),
-            one(text(&overlap["other_intent"])),
-            state("other_state"),
-            one(text(&overlap["pattern"])),
-        ));
-    }
-    if overlaps.len() > overlap_show {
-        lines.push(format!(
-            "overlaps (+{} more)",
-            overlaps.len() - overlap_show
-        ));
-    }
-    let next_budget = TEXT_MAX_LINES.saturating_sub(lines.len());
-    match next_rows {
-        None => lines.push("next unreadable".to_owned()),
-        Some(rows) => {
-            let next_show = if rows.len() > next_budget {
-                next_budget.saturating_sub(1)
-            } else {
-                rows.len()
-            };
-            for row in &rows[..next_show] {
-                let wait = match row["decision"].as_str() {
-                    Some("wait") => format!(
-                        " {} on {}",
-                        one(text(&row["constraint"])),
-                        one(text(&row["blocker"]))
-                    ),
-                    _ => String::new(),
-                };
-                lines.push(format!(
-                    "next {} {} [{}] {}{wait} ready {}",
-                    cell(&row["queue_pos"]),
-                    one(text(&row["unit"])),
-                    one(text(&row["intent"])),
-                    one(text(&row["decision"])),
-                    one(text(&row["ready_at"])),
-                ));
-            }
-            if rows.len() > next_show {
-                lines.push(format!("next (+{} more)", rows.len() - next_show));
-            }
-        }
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
 /// The plain lines of an answer.
 pub fn text_of(call: &Call, v: &Value) -> String {
     match call {
@@ -3232,7 +2792,6 @@ pub fn text_of(call: &Call, v: &Value) -> String {
             let lines = v["brief"].as_array().into_iter().flatten();
             lines.map(|l| format!("{}\n", text(l))).collect()
         }
-        Call::SqlBrief => sql_brief_text(v),
         Call::Key(_) | Call::KeyAll(_) | Call::KeyFull(_) => {
             let mut out = String::new();
             labelled(v, 0, &mut out);
@@ -3287,203 +2846,83 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 mod tests {
     use super::*;
     use crate::host::{Answer, Reply};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::{Arc, Condvar, Mutex};
+
+    type Gate = Arc<(Mutex<(usize, usize)>, Condvar)>;
 
     #[derive(Clone, Default)]
-    struct MockFrontDoor {
-        fail_fn: BTreeMap<String, String>,
-        fail_search: BTreeMap<String, String>,
-        in_flight: Option<Arc<(AtomicUsize, AtomicUsize)>>,
-    }
+    struct MockFrontDoor(BTreeMap<&'static str, &'static str>, Option<Gate>);
 
-    impl MockFrontDoor {
-        fn reply_json(ok: bool, exit: i32, mut body: Value) -> Answer {
-            body["status"] = json!(if ok { "ok" } else { "refused" });
+    impl System for MockFrontDoor {
+        fn call(&mut self, _p: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            if let Some(g) = &self.1 {
+                let (mut s, cv) = (g.0.lock().unwrap(), &g.1);
+                (s.0, s.1) = (s.0 + 1, s.1.max(s.0 + 1));
+                cv.notify_all();
+                let _ = cv.wait_timeout_while(s, Duration::from_secs(2), |s| s.1 < 2);
+            }
+            assert_eq!(args.first().map(String::as_str), Some("search"));
+            let kind = input["object_type"].as_str().unwrap_or("");
+            let (ok, exit, body) = match self.0.get(kind) {
+                Some(code) => (false, 2, json!({"status": "refused", "code": code})),
+                None => {
+                    let t = "2026-12-28T00:00:00Z";
+                    let objs = json!({
+                        "principle": {"order_key": "00.01", "statement": "r"},
+                        "hold": {"effect": "e", "until": "u", "set_at": t},
+                        "intent": {"status": "draft", "directory": "/w", "amended_at": t, "noted_at": "2026-12-28T01:00:00Z", "notes": "n"},
+                        "unit": {"intent": {"object_type": "intent", "native_key": "i"}, "state": "stopped"},
+                        "question": {"intent": {"object_type": "intent", "native_key": "i"}, "text": "q", "asked_at": t},
+                        "finding": {"severity": "urgent", "summary": "f", "last_seen_at": t},
+                    });
+                    let obj = objs[kind].as_object().expect("unexpected object_type");
+                    let mut f = serde_json::Map::new();
+                    for (n, v) in obj {
+                        f.insert(n.clone(), json!({"kind": "value", "value": v}));
+                    }
+                    let id = json!({"object_type": kind, "native_key": &kind[..1]});
+                    let res = json!({"basis": {"qualified": true}, "objects": [{"id": id, "head": {"fields": f}}], "continuation": null});
+                    let doc = json!({"status": "ok", "domain": "work", "result": res});
+                    (true, 0, doc)
+                }
+            };
+            if let Some(g) = &self.1 {
+                g.0.lock().unwrap().0 -= 1;
+            }
             let bytes = serde_json::to_vec(&body).unwrap();
+            let stdout = bytes.clone();
             Ok(Reply {
                 success: ok,
                 exit: Some(exit),
-                bytes: bytes.clone(),
-                stdout: bytes,
+                bytes,
+                stdout,
             })
-        }
-        fn note_enter(&self) {
-            if let Some(pair) = &self.in_flight {
-                let cur = pair.0.fetch_add(1, Ordering::SeqCst) + 1;
-                pair.1.fetch_max(cur, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        fn note_exit(&self) {
-            if let Some(pair) = &self.in_flight {
-                pair.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    impl System for MockFrontDoor {
-        fn call(&mut self, _program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
-            self.note_enter();
-            let ans = match args[0].as_str() {
-                "fn" => {
-                    let name = args.get(1).map_or("", String::as_str);
-                    if let Some(code) = self.fail_fn.get(name) {
-                        Self::reply_json(false, 2, json!({"code": code, "function": name}))
-                    } else if name == "sql_front_door" {
-                        Self::reply_json(
-                            true,
-                            0,
-                            json!({
-                                "function": name,
-                                "domain": "work",
-                                "answer": [
-                                    {"section": "intent", "key": "alpha", "text": "next step", "at": "2026-12-28T00:00:00Z"}
-                                ],
-                                "elapsed_ms": 1
-                            }),
-                        )
-                    } else if name == "sql_builder_outcomes" {
-                        Self::reply_json(
-                            true,
-                            0,
-                            json!({
-                                "function": name,
-                                "domain": "work",
-                                "answer": [
-                                    {"model": "opus", "effort": "high", "repair": 1, "first_looks": 6}
-                                ],
-                                "elapsed_ms": 1
-                            }),
-                        )
-                    } else {
-                        Self::reply_json(
-                            false,
-                            2,
-                            json!({"code": "unknown_function", "function": name}),
-                        )
-                    }
-                }
-                "search" => {
-                    let kind = input["object_type"].as_str().unwrap_or("");
-                    if let Some(code) = self.fail_search.get(kind) {
-                        Self::reply_json(false, 2, json!({"code": code}))
-                    } else {
-                        let objects = match kind {
-                            "principle" => json!([{
-                                "id": {"object_type": "principle", "native_key": "p-one"},
-                                "head": {"fields": {
-                                    "order_key": {"kind": "value", "value": "00.01"},
-                                    "statement": {"kind": "value", "value": "One rule."}
-                                }}
-                            }]),
-                            "intent" => json!([{
-                                "id": {"object_type": "intent", "native_key": "old-intent"},
-                                "head": {"fields": {"status": {"kind": "value", "value": "retired"}}}
-                            }]),
-                            "finding" => json!([{
-                                "id": {"object_type": "finding", "native_key": "f-one"},
-                                "head": {"fields": {
-                                    "severity": {"kind": "value", "value": "act"},
-                                    "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "old-intent"}}
-                                }}
-                            }]),
-                            _ => json!([]),
-                        };
-                        Self::reply_json(
-                            true,
-                            0,
-                            json!({
-                                "domain": "work",
-                                "result": {
-                                    "basis": {"qualified": true},
-                                    "objects": objects,
-                                    "continuation": null
-                                }
-                            }),
-                        )
-                    }
-                }
-                other => panic!("unexpected store call: {other}"),
-            };
-            self.note_exit();
-            ans
         }
     }
 
     #[test]
     fn parallel_front_door_matches_serial_and_runs_concurrently() {
-        let mut serial_sys = MockFrontDoor::default();
-        let serial = run_front_door_queries(
-            &mut serial_sys,
-            false,
-            MockFrontDoor::default,
-            None,
-            "/tmp/dir",
-            1_766_900_000,
-        );
-        let pair = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
-        let make = {
-            let pair = Arc::clone(&pair);
-            move || MockFrontDoor {
-                in_flight: Some(Arc::clone(&pair)),
-                ..MockFrontDoor::default()
-            }
-        };
-        let mut par_sys = make();
-        let parallel =
-            run_front_door_queries(&mut par_sys, true, make, None, "/tmp/dir", 1_766_900_000);
-        assert!(
-            pair.1.load(Ordering::SeqCst) >= 2,
-            "expected concurrent calls"
-        );
-        assert_eq!(parallel.0.unwrap(), serial.0.unwrap());
-        assert_eq!(parallel.1.unwrap(), serial.1.unwrap());
-        assert_eq!(parallel.2.unwrap(), serial.2.unwrap());
-        assert_eq!(parallel.3, serial.3);
+        let ser = MockFrontDoor::default();
+        let serial = read_front_data(&mut ser.clone(), false, || ser.clone(), None).unwrap();
+        let gate: Gate = Arc::default();
+        let par = MockFrontDoor(BTreeMap::new(), Some(Arc::clone(&gate)));
+        let p = read_front_data(&mut par.clone(), true, || par.clone(), None).unwrap();
+        assert!(gate.0.lock().unwrap().1 >= 2, "expected concurrent calls");
+        assert_eq!(p, serial);
+        assert!(!p.rules.is_empty() && !p.holds.is_empty() && !p.intents.is_empty());
+        assert!(!p.units.is_empty() && !p.questions.is_empty() && !p.findings.is_empty());
     }
 
     #[test]
     fn parallel_front_door_preserves_error_precedence() {
-        let base = MockFrontDoor {
-            fail_fn: BTreeMap::from([("sql_front_door".into(), "err_rows".into())]),
-            fail_search: BTreeMap::from([
-                ("principle".into(), "err_rules".into()),
-                ("intent".into(), "err_parked".into()),
-            ]),
-            in_flight: None,
+        let err = |fail: &[(&'static str, &'static str)], par| {
+            let d = MockFrontDoor(fail.iter().copied().collect(), None);
+            read_front_data(&mut d.clone(), par, || d.clone(), None).unwrap_err()
         };
-        let mut sys = base.clone();
-        let res = run_front_door_queries(
-            &mut sys,
-            true,
-            || base.clone(),
-            None,
-            "/tmp/dir",
-            1_766_900_000,
-        );
-        assert_eq!(store::code(&res.0.unwrap_err()), "err_rows");
-        assert_eq!(store::code(&res.1.unwrap_err()), "err_rules");
-        assert_eq!(store::code(&res.2.unwrap_err()), "err_parked");
-
-        let only_builders = MockFrontDoor {
-            fail_fn: BTreeMap::from([("sql_builder_outcomes".into(), "err_builders".into())]),
-            ..MockFrontDoor::default()
-        };
-        let mut sys2 = only_builders.clone();
-        let res2 = run_front_door_queries(
-            &mut sys2,
-            true,
-            || only_builders.clone(),
-            None,
-            "/tmp/dir",
-            1_766_900_000,
-        );
-        assert!(res2.0.is_ok());
-        assert!(res2.1.is_ok());
-        assert!(res2.2.is_ok());
-        assert_eq!(res2.3, (None, Some("err_builders".to_owned())));
+        let all = [("principle", "e1"), ("hold", "e2"), ("intent", "e3")];
+        assert_eq!(store::code(&err(&all, false)), "e1");
+        assert_eq!(store::code(&err(&all, true)), "e1");
+        let h = err(&[("hold", "eh")], true);
+        assert_eq!((store::code(&h), h.field), ("eh".into(), "holds".into()));
     }
 }

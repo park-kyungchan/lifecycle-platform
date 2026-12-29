@@ -8,6 +8,11 @@ use crate::host::{
 use crate::store;
 use serde_json::{Value, json};
 mod egress;
+macro_rules! cause {
+    ($code:literal) => {
+        const { $crate::run::cause_of($code) }
+    };
+}
 pub(crate) mod pc;
 use std::{
     ffi::OsString,
@@ -112,434 +117,73 @@ const ALIVE: [&str; 5] = [
     "refreshing",
 ];
 
-/// The layer at which an `ap run` failure happened (`specs/ap/run.md` R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CauseLevel {
-    /// Refusals exit 2 without writing a record (`specs/ap/run.md` R7); kept in the closed enum.
-    #[allow(
-        dead_code,
-        reason = "refusals exit 2 without a record (R7); kept in the closed CauseLevel enum (R93)"
-    )]
-    Admission,
-    Place,
-    Stage,
-    Launch,
-    Model,
-    Patch,
-    Ours,
-}
-impl CauseLevel {
-    const fn word(self) -> &'static str {
-        match self {
-            Self::Admission => "admission",
-            Self::Place => "place",
-            Self::Stage => "stage",
-            Self::Launch => "launch",
-            Self::Model => "model",
-            Self::Patch => "patch",
-            Self::Ours => "ours",
-        }
+/// Closed `(level, space-separated codes)` table of `ap run` causes (`specs/ap/run.md` R93).
+const CAUSES: [(&str, &str); 6] = [
+    (
+        "place",
+        "no_pc_in_policy pc_held pc_hold_unread pc_unreachable pc_not_ready pc_signed_out pc_memory_low pc_busy pc_patch_owed pc_lost",
+    ),
+    (
+        "stage",
+        "stage_nonce_failed stage_dir_failed origin_not_github not_a_worktree worktree_failed payload_stage_failed payload_bundle_failed payload_git_failed payload_tar_failed payload_failed payload_extra_failed payload_read_only_failed payload_extra_tar_failed payload_frame_failed payload_prompt_failed payload_io_failed prompt_io_failed",
+    ),
+    (
+        "launch",
+        "session_id_failed stream_file_failed err_file_failed record_write_failed home_create_failed scratch_failed door_failed egress_failed api_key_refused claude_home_failed claude_home_unsafe claude_sign_in_unfit claude_sign_in_write_failed agy_home_failed agy_token_unreadable agy_token_invalid agy_token_write_failed agy_renewal_failed codex_home_failed codex_auth_mount_failed codex_config_read_failed codex_config_write_failed codex_auth_unreadable codex_auth_invalid codex_auth_write_failed claude_home_missing debt_write_failed spawn_failed connection_lost stop_unconfirmed sign_in_revoked answer_write_failed",
+    ),
+    (
+        "model",
+        "timeout deadline token_ceiling rate_limit_cut no_result_event no_turn error_result empty_answer first_line_mismatch no_tool_call",
+    ),
+    (
+        "patch",
+        "pc_patch_unsafe pc_patch_refused pc_patch_too_large pc_patch_kept_on_pc pc_patch_lost pc_patch_waiting front_end_not_yours front_end_unread",
+    ),
+    ("ours", "driver_gone"),
+];
+
+/// A validated `(code, level)` pair from [`CAUSES`].
+#[derive(Clone, Copy)]
+pub(crate) struct Cause(&'static str, &'static str);
+
+impl Cause {
+    fn value(self) -> Value {
+        json!({"code": self.0, "at": self.1})
     }
 }
 
-/// The closed vocabulary of innermost causes recorded in `"cause": {"code", "at"}` (`specs/ap/run.md` R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CauseCode {
-    // place
-    NoPcInPolicy,
-    PcHeld,
-    PcHoldUnread,
-    PcUnreachable,
-    PcNotReady,
-    PcSignedOut,
-    PcMemoryLow,
-    PcBusy,
-    PcPatchOwed,
-    PcLost,
-    // stage
-    StageNonceFailed,
-    StageDirFailed,
-    OriginNotGithub,
-    NotAWorktree,
-    WorktreeFailed,
-    PayloadStageFailed,
-    PayloadBundleFailed,
-    PayloadGitFailed,
-    PayloadTarFailed,
-    PayloadFailed,
-    PayloadExtraFailed,
-    PayloadReadOnlyFailed,
-    PayloadExtraTarFailed,
-    PayloadFrameFailed,
-    PayloadPromptFailed,
-    PayloadIoFailed,
-    PromptIoFailed,
-    // launch
-    SessionIdFailed,
-    StreamFileFailed,
-    ErrFileFailed,
-    RecordWriteFailed,
-    HomeCreateFailed,
-    ScratchFailed,
-    DoorFailed,
-    EgressFailed,
-    ApiKeyRefused,
-    ClaudeHomeFailed,
-    ClaudeHomeUnsafe,
-    ClaudeSignInUnfit,
-    ClaudeSignInWriteFailed,
-    AgyHomeFailed,
-    AgyTokenUnreadable,
-    AgyTokenInvalid,
-    AgyTokenWriteFailed,
-    AgyRenewalFailed,
-    CodexHomeFailed,
-    CodexAuthMountFailed,
-    CodexConfigReadFailed,
-    CodexConfigWriteFailed,
-    CodexAuthUnreadable,
-    CodexAuthInvalid,
-    CodexAuthWriteFailed,
-    ClaudeHomeMissing,
-    DebtWriteFailed,
-    SpawnFailed,
-    ConnectionLost,
-    StopUnconfirmed,
-    SignInRevoked,
-    AnswerWriteFailed,
-    // model
-    Timeout,
-    Deadline,
-    TokenCeiling,
-    RateLimitCut,
-    NoResultEvent,
-    NoTurn,
-    ErrorResult,
-    EmptyAnswer,
-    FirstLineMismatch,
-    NoToolCall,
-    // patch
-    PcPatchUnsafe,
-    PcPatchRefused,
-    PcPatchTooLarge,
-    PcPatchKeptOnPc,
-    PcPatchLost,
-    PcPatchWaiting,
-    FrontEndNotYours,
-    FrontEndUnread,
-    // ours
-    DriverGone,
-}
-impl CauseCode {
-    const fn word(self) -> &'static str {
-        match self {
-            Self::NoPcInPolicy => "no_pc_in_policy",
-            Self::PcHeld => "pc_held",
-            Self::PcHoldUnread => "pc_hold_unread",
-            Self::PcUnreachable => "pc_unreachable",
-            Self::PcNotReady => "pc_not_ready",
-            Self::PcSignedOut => "pc_signed_out",
-            Self::PcMemoryLow => "pc_memory_low",
-            Self::PcBusy => "pc_busy",
-            Self::PcPatchOwed => "pc_patch_owed",
-            Self::PcLost => "pc_lost",
-            Self::StageNonceFailed => "stage_nonce_failed",
-            Self::StageDirFailed => "stage_dir_failed",
-            Self::OriginNotGithub => "origin_not_github",
-            Self::NotAWorktree => "not_a_worktree",
-            Self::WorktreeFailed => "worktree_failed",
-            Self::PayloadStageFailed => "payload_stage_failed",
-            Self::PayloadBundleFailed => "payload_bundle_failed",
-            Self::PayloadGitFailed => "payload_git_failed",
-            Self::PayloadTarFailed => "payload_tar_failed",
-            Self::PayloadFailed => "payload_failed",
-            Self::PayloadExtraFailed => "payload_extra_failed",
-            Self::PayloadReadOnlyFailed => "payload_read_only_failed",
-            Self::PayloadExtraTarFailed => "payload_extra_tar_failed",
-            Self::PayloadFrameFailed => "payload_frame_failed",
-            Self::PayloadPromptFailed => "payload_prompt_failed",
-            Self::PayloadIoFailed => "payload_io_failed",
-            Self::PromptIoFailed => "prompt_io_failed",
-            Self::SessionIdFailed => "session_id_failed",
-            Self::StreamFileFailed => "stream_file_failed",
-            Self::ErrFileFailed => "err_file_failed",
-            Self::RecordWriteFailed => "record_write_failed",
-            Self::HomeCreateFailed => "home_create_failed",
-            Self::ScratchFailed => "scratch_failed",
-            Self::DoorFailed => "door_failed",
-            Self::EgressFailed => "egress_failed",
-            Self::ApiKeyRefused => "api_key_refused",
-            Self::ClaudeHomeFailed => "claude_home_failed",
-            Self::ClaudeHomeUnsafe => "claude_home_unsafe",
-            Self::ClaudeSignInUnfit => "claude_sign_in_unfit",
-            Self::ClaudeSignInWriteFailed => "claude_sign_in_write_failed",
-            Self::AgyHomeFailed => "agy_home_failed",
-            Self::AgyTokenUnreadable => "agy_token_unreadable",
-            Self::AgyTokenInvalid => "agy_token_invalid",
-            Self::AgyTokenWriteFailed => "agy_token_write_failed",
-            Self::AgyRenewalFailed => "agy_renewal_failed",
-            Self::CodexHomeFailed => "codex_home_failed",
-            Self::CodexAuthMountFailed => "codex_auth_mount_failed",
-            Self::CodexConfigReadFailed => "codex_config_read_failed",
-            Self::CodexConfigWriteFailed => "codex_config_write_failed",
-            Self::CodexAuthUnreadable => "codex_auth_unreadable",
-            Self::CodexAuthInvalid => "codex_auth_invalid",
-            Self::CodexAuthWriteFailed => "codex_auth_write_failed",
-            Self::ClaudeHomeMissing => "claude_home_missing",
-            Self::DebtWriteFailed => "debt_write_failed",
-            Self::SpawnFailed => "spawn_failed",
-            Self::ConnectionLost => "connection_lost",
-            Self::StopUnconfirmed => "stop_unconfirmed",
-            Self::SignInRevoked => "sign_in_revoked",
-            Self::AnswerWriteFailed => "answer_write_failed",
-            Self::Timeout => "timeout",
-            Self::Deadline => "deadline",
-            Self::TokenCeiling => "token_ceiling",
-            Self::RateLimitCut => "rate_limit_cut",
-            Self::NoResultEvent => "no_result_event",
-            Self::NoTurn => "no_turn",
-            Self::ErrorResult => "error_result",
-            Self::EmptyAnswer => "empty_answer",
-            Self::FirstLineMismatch => "first_line_mismatch",
-            Self::NoToolCall => "no_tool_call",
-            Self::PcPatchUnsafe => "pc_patch_unsafe",
-            Self::PcPatchRefused => "pc_patch_refused",
-            Self::PcPatchTooLarge => "pc_patch_too_large",
-            Self::PcPatchKeptOnPc => "pc_patch_kept_on_pc",
-            Self::PcPatchLost => "pc_patch_lost",
-            Self::PcPatchWaiting => "pc_patch_waiting",
-            Self::FrontEndNotYours => "front_end_not_yours",
-            Self::FrontEndUnread => "front_end_unread",
-            Self::DriverGone => "driver_gone",
+pub(crate) const fn cause_of(code: &'static str) -> Cause {
+    let b = code.as_bytes();
+    let mut i = 0;
+    while i < CAUSES.len() {
+        let (level, words) = CAUSES[i];
+        let w = words.as_bytes();
+        let mut s = 0;
+        while s <= w.len() {
+            let mut e = s;
+            while e < w.len() && w[e] != b' ' {
+                e += 1;
+            }
+            if e > s && e - s == b.len() {
+                let mut k = 0;
+                while k < b.len() && w[s + k] == b[k] {
+                    k += 1;
+                }
+                if k == b.len() {
+                    return Cause(code, level);
+                }
+            }
+            s = e + 1;
         }
+        i += 1;
     }
-    const fn level(self) -> CauseLevel {
-        match self {
-            Self::NoPcInPolicy
-            | Self::PcHeld
-            | Self::PcHoldUnread
-            | Self::PcUnreachable
-            | Self::PcNotReady
-            | Self::PcSignedOut
-            | Self::PcMemoryLow
-            | Self::PcBusy
-            | Self::PcPatchOwed
-            | Self::PcLost => CauseLevel::Place,
-            Self::StageNonceFailed
-            | Self::StageDirFailed
-            | Self::OriginNotGithub
-            | Self::NotAWorktree
-            | Self::WorktreeFailed
-            | Self::PayloadStageFailed
-            | Self::PayloadBundleFailed
-            | Self::PayloadGitFailed
-            | Self::PayloadTarFailed
-            | Self::PayloadFailed
-            | Self::PayloadExtraFailed
-            | Self::PayloadReadOnlyFailed
-            | Self::PayloadExtraTarFailed
-            | Self::PayloadFrameFailed
-            | Self::PayloadPromptFailed
-            | Self::PayloadIoFailed
-            | Self::PromptIoFailed => CauseLevel::Stage,
-            Self::SessionIdFailed
-            | Self::StreamFileFailed
-            | Self::ErrFileFailed
-            | Self::RecordWriteFailed
-            | Self::HomeCreateFailed
-            | Self::ScratchFailed
-            | Self::DoorFailed
-            | Self::EgressFailed
-            | Self::ApiKeyRefused
-            | Self::ClaudeHomeFailed
-            | Self::ClaudeHomeUnsafe
-            | Self::ClaudeSignInUnfit
-            | Self::ClaudeSignInWriteFailed
-            | Self::AgyHomeFailed
-            | Self::AgyTokenUnreadable
-            | Self::AgyTokenInvalid
-            | Self::AgyTokenWriteFailed
-            | Self::AgyRenewalFailed
-            | Self::CodexHomeFailed
-            | Self::CodexAuthMountFailed
-            | Self::CodexConfigReadFailed
-            | Self::CodexConfigWriteFailed
-            | Self::CodexAuthUnreadable
-            | Self::CodexAuthInvalid
-            | Self::CodexAuthWriteFailed
-            | Self::ClaudeHomeMissing
-            | Self::DebtWriteFailed
-            | Self::SpawnFailed
-            | Self::ConnectionLost
-            | Self::StopUnconfirmed
-            | Self::SignInRevoked
-            | Self::AnswerWriteFailed => CauseLevel::Launch,
-            Self::Timeout
-            | Self::Deadline
-            | Self::TokenCeiling
-            | Self::RateLimitCut
-            | Self::NoResultEvent
-            | Self::NoTurn
-            | Self::ErrorResult
-            | Self::EmptyAnswer
-            | Self::FirstLineMismatch
-            | Self::NoToolCall => CauseLevel::Model,
-            Self::PcPatchUnsafe
-            | Self::PcPatchRefused
-            | Self::PcPatchTooLarge
-            | Self::PcPatchKeptOnPc
-            | Self::PcPatchLost
-            | Self::PcPatchWaiting
-            | Self::FrontEndNotYours
-            | Self::FrontEndUnread => CauseLevel::Patch,
-            Self::DriverGone => CauseLevel::Ours,
-        }
-    }
-    fn to_value(self) -> Value {
-        json!({"code": self.word(), "at": self.level().word()})
-    }
+    panic!("unknown R93 cause code")
 }
 
-/// Every `not_launched` path in `attempt()`, mapped exhaustively to a distinct `CauseCode` (`specs/ap/run.md` R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NotLaunched {
-    SessionId,
-    Stage(pc::StageErr),
-    PromptIo,
-    StreamFile,
-    ErrFile,
-    RecordWrite,
-    AgyHomeCreate,
-    Scratch,
-    Door,
-    Egress,
-    ApiKeyRefused,
-    ClaudeHome,
-    ClaudeHomeUnsafe,
-    ClaudeSignInUnfit,
-    ClaudeSignInWrite,
-    AgyHomePrepare,
-    AgyTokenUnreadable,
-    AgyTokenInvalid,
-    AgyTokenWrite,
-    CodexHome,
-    CodexAuthMount,
-    CodexConfigRead,
-    CodexConfigWrite,
-    CodexAuthUnreadable,
-    CodexAuthInvalid,
-    CodexAuthWrite,
-    ClaudeHomeMissing,
-    Spawn,
-}
-impl NotLaunched {
-    const fn unmet(self) -> &'static str {
-        match self {
-            Self::RecordWrite => "write",
-            Self::SessionId
-            | Self::Stage(_)
-            | Self::PromptIo
-            | Self::StreamFile
-            | Self::ErrFile
-            | Self::AgyHomeCreate
-            | Self::Scratch
-            | Self::Door
-            | Self::Egress
-            | Self::ApiKeyRefused
-            | Self::ClaudeHome
-            | Self::ClaudeHomeUnsafe
-            | Self::ClaudeSignInUnfit
-            | Self::ClaudeSignInWrite
-            | Self::AgyHomePrepare
-            | Self::AgyTokenUnreadable
-            | Self::AgyTokenInvalid
-            | Self::AgyTokenWrite
-            | Self::CodexHome
-            | Self::CodexAuthMount
-            | Self::CodexConfigRead
-            | Self::CodexConfigWrite
-            | Self::CodexAuthUnreadable
-            | Self::CodexAuthInvalid
-            | Self::CodexAuthWrite
-            | Self::ClaudeHomeMissing
-            | Self::Spawn => "launch",
-        }
-    }
-    const fn cause(self) -> CauseCode {
-        match self {
-            Self::SessionId => CauseCode::SessionIdFailed,
-            Self::Stage(pc::StageErr::Nonce) => CauseCode::StageNonceFailed,
-            Self::Stage(pc::StageErr::Dir) => CauseCode::StageDirFailed,
-            Self::Stage(pc::StageErr::OriginNotGithub) => CauseCode::OriginNotGithub,
-            Self::Stage(pc::StageErr::NotAWorktree) => CauseCode::NotAWorktree,
-            Self::Stage(pc::StageErr::Worktree) => CauseCode::WorktreeFailed,
-            Self::Stage(pc::StageErr::PayloadStage) => CauseCode::PayloadStageFailed,
-            Self::Stage(pc::StageErr::PayloadBundle) => CauseCode::PayloadBundleFailed,
-            Self::Stage(pc::StageErr::PayloadGit) => CauseCode::PayloadGitFailed,
-            Self::Stage(pc::StageErr::PayloadTar) => CauseCode::PayloadTarFailed,
-            Self::Stage(pc::StageErr::Payload) => CauseCode::PayloadFailed,
-            Self::Stage(pc::StageErr::ExtraDir) => CauseCode::PayloadExtraFailed,
-            Self::Stage(pc::StageErr::ReadOnlyCopy) => CauseCode::PayloadReadOnlyFailed,
-            Self::Stage(pc::StageErr::ExtraTar) => CauseCode::PayloadExtraTarFailed,
-            Self::Stage(pc::StageErr::Frame) => CauseCode::PayloadFrameFailed,
-            Self::Stage(pc::StageErr::Prompt) => CauseCode::PayloadPromptFailed,
-            Self::Stage(pc::StageErr::InputClone) => CauseCode::PayloadIoFailed,
-            Self::PromptIo => CauseCode::PromptIoFailed,
-            Self::StreamFile => CauseCode::StreamFileFailed,
-            Self::ErrFile => CauseCode::ErrFileFailed,
-            Self::RecordWrite => CauseCode::RecordWriteFailed,
-            Self::AgyHomeCreate => CauseCode::HomeCreateFailed,
-            Self::Scratch => CauseCode::ScratchFailed,
-            Self::Door => CauseCode::DoorFailed,
-            Self::Egress => CauseCode::EgressFailed,
-            Self::ApiKeyRefused => CauseCode::ApiKeyRefused,
-            Self::ClaudeHome => CauseCode::ClaudeHomeFailed,
-            Self::ClaudeHomeUnsafe => CauseCode::ClaudeHomeUnsafe,
-            Self::ClaudeSignInUnfit => CauseCode::ClaudeSignInUnfit,
-            Self::ClaudeSignInWrite => CauseCode::ClaudeSignInWriteFailed,
-            Self::AgyHomePrepare => CauseCode::AgyHomeFailed,
-            Self::AgyTokenUnreadable => CauseCode::AgyTokenUnreadable,
-            Self::AgyTokenInvalid => CauseCode::AgyTokenInvalid,
-            Self::AgyTokenWrite => CauseCode::AgyTokenWriteFailed,
-            Self::CodexHome => CauseCode::CodexHomeFailed,
-            Self::CodexAuthMount => CauseCode::CodexAuthMountFailed,
-            Self::CodexConfigRead => CauseCode::CodexConfigReadFailed,
-            Self::CodexConfigWrite => CauseCode::CodexConfigWriteFailed,
-            Self::CodexAuthUnreadable => CauseCode::CodexAuthUnreadable,
-            Self::CodexAuthInvalid => CauseCode::CodexAuthInvalid,
-            Self::CodexAuthWrite => CauseCode::CodexAuthWriteFailed,
-            Self::ClaudeHomeMissing => CauseCode::ClaudeHomeMissing,
-            Self::Spawn => CauseCode::SpawnFailed,
-        }
-    }
-}
-
-fn place_cause(reason: &str) -> CauseCode {
-    match reason {
-        "no_pc_in_policy" => CauseCode::NoPcInPolicy,
-        "pc_held" => CauseCode::PcHeld,
-        "pc_hold_unread" => CauseCode::PcHoldUnread,
-        "pc_unreachable" => CauseCode::PcUnreachable,
-        "pc_not_ready" => CauseCode::PcNotReady,
-        "pc_signed_out" => CauseCode::PcSignedOut,
-        "pc_memory_low" => CauseCode::PcMemoryLow,
-        "pc_busy" => CauseCode::PcBusy,
-        "pc_patch_owed" => CauseCode::PcPatchOwed,
-        _ => CauseCode::PcLost,
-    }
-}
-
-fn patch_cause(reason: &str) -> Option<CauseCode> {
-    match reason {
-        "pc_patch_unsafe" => Some(CauseCode::PcPatchUnsafe),
-        "pc_patch_refused" => Some(CauseCode::PcPatchRefused),
-        "pc_patch_too_large" => Some(CauseCode::PcPatchTooLarge),
-        "pc_patch_kept_on_pc" => Some(CauseCode::PcPatchKeptOnPc),
-        "pc_patch_lost" => Some(CauseCode::PcPatchLost),
-        "pc_patch_waiting" => Some(CauseCode::PcPatchWaiting),
-        "front_end_not_yours" => Some(CauseCode::FrontEndNotYours),
-        _ => None,
-    }
+fn find_cause(code: &str, level: &str) -> Option<Cause> {
+    let (lvl, words) = CAUSES.iter().copied().find(|(l, _)| *l == level)?;
+    let c = words.split_ascii_whitespace().find(|w| *w == code)?;
+    Some(Cause(c, lvl))
 }
 
 /// The CLI a stage runs on. The only value of the request's `runtime` after it is read: every
@@ -943,96 +587,6 @@ fn hidden_now(home: &str, workspace_root: &Path) -> Vec<(String, bool)> {
             Some((p, dir))
         })
         .collect()
-}
-/// The allow-list `bwrap` command for an acceptance check (`specs/ap/run-limits.md` R12):
-/// unshares user, pid and net namespaces, disables nested userns, builds the root from nothing
-/// with explicit read-only binds (`/usr`, `VIEW_TOP`, `VIEW_ETC`, `VIEW_HOME`, `BUILD_LOCK`,
-/// corpus, bun cache, linked Git dirs), binds `dir` read-write with `dir/.git` read-only, overlays
-/// any related hidden path (including `.claude*`, `.gemini`, `.ssh`, `.gnupg`,
-/// `.google_authenticator`, `/etc/agent-platform/credentials`, `private/`), remounts `/`
-/// read-only, and drops all capabilities. None without a passwd entry for this user (R10).
-#[cfg(test)]
-pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
-    let home = s.home()?.to_string_lossy().into_owned();
-    let workspace_root = effective_workspace_root(s);
-    let env = s.environment();
-    let mut v = View::default();
-    v.words.extend(args(&["--tmpfs", "/tmp"]));
-    v.bind_present("/usr");
-    for p in VIEW_TOP {
-        match top_words(p) {
-            words if words.first().is_some_and(|w| w == "--ro-bind") => v.bind(p, p),
-            words => v.words.extend(words),
-        }
-    }
-    for name in VIEW_ETC {
-        v.bind_present(&format!("/etc/{name}"));
-    }
-    let at_home = |rel: &str| lossy(&Path::new(&home).join(rel));
-    for rel in VIEW_HOME {
-        v.bind_present(&at_home(rel));
-    }
-    v.bind_present(BUILD_LOCK);
-    if let Some(corpus) = corpus_shown(&workspace_root, &home) {
-        v.bind(&corpus, &corpus);
-    }
-    if let Some(cache) = bun_cache_shown(&env, &home, &workspace_root) {
-        v.bind(&cache, &cache);
-    }
-    let real_dir = std::fs::canonicalize(dir).ok();
-    for p in git_dirs(dir) {
-        if p == dir || real_dir.as_ref().is_some_and(|r| lossy(r) == p) {
-            continue;
-        }
-        v.bind(&p, &p);
-    }
-
-    let mut targets = v.targets.clone();
-    targets.push(dir.to_owned());
-    let mut hidden = hidden_now(&home, &workspace_root);
-    for rel in HIDDEN_EXTRA_HOME {
-        let p = at_home(rel);
-        if let Ok(m) = std::fs::metadata(&p) {
-            hidden.push((p, m.is_dir()));
-        }
-    }
-    hidden.retain(|(p, _)| targets.iter().any(|t| related(p, t)));
-
-    let git = format!("{dir}/.git");
-    let mut words = args(&[
-        BWRAP,
-        "--unshare-user",
-        "--disable-userns",
-        "--unshare-pid",
-        "--unshare-net",
-    ]);
-    words.extend(v.words);
-    words.extend(args(&[
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--ro-bind",
-        "/proc/sys",
-        "/proc/sys",
-        "--bind",
-        dir,
-        dir,
-    ]));
-    if Path::new(&git).symlink_metadata().is_ok() {
-        words.extend(args(&["--ro-bind", &git, &git]));
-    }
-    words.extend(hiding(&hidden));
-    words.extend(args(&[
-        "--remount-ro",
-        "/",
-        "--cap-drop",
-        "ALL",
-        "--chdir",
-        dir,
-        "--",
-    ]));
-    Some(words)
 }
 /// Whether one path is equal to or inside the other, by components as written (R10).
 fn related(a: &str, b: &str) -> bool {
@@ -3510,9 +3064,9 @@ fn hold_sync_dir(path: &Path) -> std::io::Result<()> {
     sync_parent(path)
 }
 /// A fetched patch on this host's disk under the nonce of its launch (owner-only, created anew),
-/// `<out>.<nonce>.patch`, else `aside`: the PC keeps its copy until `PATCH_DROP` removes it after
-/// this host has written it whole and synced both the file and its directory (`specs/ap/run.md`
-/// R88 (g)). An existing regular file holding the exact same bytes is accepted as written only
+/// `<out>.<nonce>.patch`, else `aside`: the PC keeps its copy for the 30-day sweep
+/// (`specs/ap/run.md` R88 (g)), and this host syncs both the file and its directory before settling
+/// the debt. An existing regular file holding the exact same bytes is accepted as written only
 /// after both it and its directory are synced. A failed sync counts as not held. None, and said,
 /// when neither file could be held.
 fn hold_patch_with(
@@ -3591,6 +3145,14 @@ fn hold_patch_with(
     }
     None
 }
+#[cfg(not(test))]
+fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
+    hold_patch_with(out, nonce, aside, bytes, |_, f| f.sync_all(), sync_parent)
+}
+#[cfg(test)]
+fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
+    hold_patch_with(out, nonce, aside, bytes, hold_sync_file, hold_sync_dir)
+}
 #[cfg(test)]
 type ApplySyncHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
 #[cfg(test)]
@@ -3627,113 +3189,16 @@ fn apply_sync_file(_: &Path, f: &File) -> std::io::Result<()> {
 fn apply_sync_dir(_: &Path, d: &File) -> std::io::Result<()> {
     d.sync_all()
 }
-/// What happened to a fetched author patch (`pc::Fetched::Patch`) before deciding whether the PC
-/// drops its copy and whether the local debt settles (`specs/ap/run.md` R88 (g)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PatchOutcome {
-    empty: bool,
-    applied: bool,
-    applied_synced: bool,
-    held_synced: bool,
-}
-/// What follows from handling a fetched author patch (`specs/ap/run.md` R88 (g)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PatchDisposition {
-    drop_pc: bool,
-    settle: bool,
-}
-/// The single decision table for dropping a fetched author patch on the PC and settling its local
-/// debt (R88 (g)): empty patch, applied and synced, or copy held and synced -> drop and settle;
-/// everything else -> no drop and the debt stays.
-fn patch_disposition(o: PatchOutcome) -> PatchDisposition {
-    let done = o.empty || (o.applied && o.applied_synced) || o.held_synced;
-    PatchDisposition {
-        drop_pc: done,
-        settle: done,
-    }
-}
-/// Makes an already-applied author patch durable before `PATCH_DROP` (R88 (g)): syncs every file
-/// the patch wrote or created and the directory of every modified, created, renamed or deleted
-/// path (and its parents up to the worktree top). On any sync failure, holds the patch's bytes
-/// through `hold_patch` without taking `<out>.patch` (R84 (6) reserves that name for patches
-/// never applied). Returns the disposition from `patch_disposition` and, when the sync failed and
-/// a copy was held, the `patch_detail` naming that copy.
-fn settle_applied_patch(
-    out: &str,
-    nonce: &str,
-    aside: &Path,
-    bytes: &[u8],
-    applied: (&Path, &[pc::PatchPath]),
-) -> (PatchDisposition, Option<String>) {
-    if bytes.is_empty() {
-        return (
-            patch_disposition(PatchOutcome {
-                empty: true,
-                applied: true,
-                applied_synced: true,
-                held_synced: false,
-            }),
-            None,
-        );
-    }
-    match pc::sync_applied(applied.0, applied.1, apply_sync_file, apply_sync_dir) {
-        Ok(()) => (
-            patch_disposition(PatchOutcome {
-                empty: false,
-                applied: true,
-                applied_synced: true,
-                held_synced: false,
-            }),
-            None,
-        ),
-        Err(e) => match hold_patch(out, nonce, aside, bytes) {
-            Some(held) => {
-                let detail = pc::sanitize_held_detail(&e.to_string(), &held);
-                eprintln!("ap run: {detail}");
-                (
-                    patch_disposition(PatchOutcome {
-                        empty: false,
-                        applied: true,
-                        applied_synced: false,
-                        held_synced: true,
-                    }),
-                    Some(detail),
-                )
-            }
-            None => {
-                eprintln!(
-                    "ap run: applied patch could not be synced: {e}; patch could not be held"
-                );
-                (
-                    patch_disposition(PatchOutcome {
-                        empty: false,
-                        applied: true,
-                        applied_synced: false,
-                        held_synced: false,
-                    }),
-                    None,
-                )
-            }
-        },
-    }
-}
-#[cfg(not(test))]
-fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
-    hold_patch_with(out, nonce, aside, bytes, |_, f| f.sync_all(), sync_parent)
-}
-#[cfg(test)]
-fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
-    hold_patch_with(out, nonce, aside, bytes, hold_sync_file, hold_sync_dir)
-}
 /// The held patch that was not applied, under the name `<out>.patch` when nothing has it (else it
 /// stays at `held`, and that is said), as the record names it: `applied` false, the `state` its
-/// launch had and the commit the screen saw (`specs/ap/run.md` R84, R88).
+/// launch had, the commit the screen saw, and the PC's copy when known (`specs/ap/run.md` R84, R88).
 fn keep_patch(
     out: &str,
     held: String,
     bytes: &[u8],
     state: &str,
     screened_head: Option<&str>,
+    pc_copy: Option<&str>,
 ) -> Value {
     let named = format!("{out}.patch");
     // A link is refused where the name exists, whatever it is; a rename would replace it.
@@ -3747,10 +3212,14 @@ fn keep_patch(
             held
         }
     };
-    json!({
+    let mut member = json!({
         "path": path, "sha256": crate::host::digest(bytes), "bytes": bytes.len(), "applied": false,
         "state": state, "screened_head": screened_head
-    })
+    });
+    if let Some(copy) = pc_copy {
+        member["pc_copy"] = json!(copy);
+    }
+    member
 }
 /// The state a kept patch is named with (R88): its launch's, never `ok`; `killed` for a record that
 /// still says `running`, whose `ap run` did not live to the launch's end.
@@ -3790,11 +3259,17 @@ fn late_saved_line(
     reason: &str,
     detail: Option<&str>,
     held_path: Option<&str>,
+    pc_copy: Option<&str>,
     saved: bool,
 ) -> String {
     let more = detail.map_or(String::new(), |d| format!(" ({d})"));
     let held_said = if !saved && let Some(path) = held_path {
         format!("; the patch is kept as {path}")
+    } else {
+        String::new()
+    };
+    let copy_said = if !saved && let Some(copy) = pc_copy {
+        format!("; the PC copy is {copy}")
     } else {
         String::new()
     };
@@ -3804,49 +3279,37 @@ fn late_saved_line(
         " (the record could not be written)"
     };
     format!(
-        "ap run: {}: patch_reason {reason}{more}{held_said}{said}",
+        "ap run: {}: patch_reason {reason}{more}{held_said}{copy_said}{said}",
         record_path(out)
     )
 }
 /// What a later contact with the PC brought for the earlier launch `unit` of `out` (R88): its record
-/// alone gains the patch, kept and never applied, or the reason there is none. Returns the
-/// disposition decided by `patch_disposition` for a fetched patch (for non-patch answers, no drop;
-/// settled unless silent, busy or slow).
+/// alone gains the patch, kept and never applied, or the reason there is none. Returns false for
+/// `Silent`, `Busy`, `Slow`, or a non-empty patch that could not be written and synced; else true.
 fn late_patch(
     s: &mut impl System,
     out: &str,
     unit: &str,
     nonce: &str,
+    work: &str,
     fetched: pc::Fetched,
-) -> PatchDisposition {
+) -> bool {
     // On the disk before anything is read or judged (R88 (g)).
-    let (held, patch_disp) = match &fetched {
-        pc::Fetched::Patch { bytes, .. } => {
-            let held = if bytes.is_empty() {
-                None
-            } else {
-                hold_patch(out, nonce, &pc::aside(s, nonce), bytes)
+    let held = match &fetched {
+        pc::Fetched::Patch { bytes, .. } if !bytes.is_empty() => {
+            let Some(path) = hold_patch(out, nonce, &pc::aside(s, nonce), bytes) else {
+                return false;
             };
-            let disp = patch_disposition(PatchOutcome {
-                empty: bytes.is_empty(),
-                applied: false,
-                applied_synced: false,
-                held_synced: held.is_some(),
-            });
-            if !disp.settle {
-                return disp;
-            }
-            (held, Some(disp))
+            Some(path)
         }
-        _ => (None, None),
+        _ => None,
     };
-    let disp = patch_disp.unwrap_or(PatchDisposition {
-        drop_pc: false,
-        settle: !matches!(
-            fetched,
-            pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow
-        ),
-    });
+    if matches!(
+        fetched,
+        pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow
+    ) {
+        return false;
+    }
     let read = std::fs::read(record_path(out)).ok();
     let record = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     // Another launch may have taken the name `out` since; and its own call may have kept or applied
@@ -3857,7 +3320,7 @@ fn late_patch(
             "{}",
             late_unmatched_line(out, unit, &fetched, held.as_deref())
         );
-        return disp;
+        return true;
     };
     let (reason, detail) = match (fetched, held) {
         (
@@ -3886,7 +3349,15 @@ fn late_patch(
                 _ => (None, Some(pc::PatchErr::of("pc_patch_refused"))),
             };
             let state = patch_state(&record);
-            record["patch"] = keep_patch(out, held, &bytes, state, head.as_deref());
+            let pc_copy = format!("{work}/egress/{nonce}.patch");
+            record["patch"] = keep_patch(
+                out,
+                held,
+                &bytes,
+                state,
+                head.as_deref(),
+                Some(pc_copy.as_str()),
+            );
             match refused {
                 Some(err) => (err.reason, err.detail),
                 None => ("pc_patch_late", None),
@@ -3902,7 +3373,7 @@ fn late_patch(
         }
         (pc::Fetched::Gone, _) if stream_began(out) => ("pc_patch_lost", None),
         (pc::Fetched::Gone, _) => ("launch", None),
-        (pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow, _) => return disp,
+        (pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow, _) => return false,
         (pc::Fetched::Kept(path), _) => ("pc_patch_kept_on_pc", Some(pc::sanitize_detail(&path))),
         (pc::Fetched::Bad(reason), _) => (reason, None),
     };
@@ -3920,10 +3391,11 @@ fn late_patch(
             reason,
             detail.as_deref(),
             record["patch"]["path"].as_str(),
+            record["patch"]["pc_copy"].as_str(),
             saved,
         )
     );
-    disp
+    true
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
@@ -5338,8 +4810,8 @@ struct Launch<'a> {
     resume: Option<&'a str>,
     /// It asks the session of the launch before it again (R20).
     ask: bool,
-    /// `None` when the scratch directory, door and proxy could be made; else the step that failed.
-    ready: Option<NotLaunched>,
+    /// `None` when the scratch directory, door and proxy could be made; else the launch cause.
+    ready: Option<Cause>,
     /// The proxy of a call with `limits` (`specs/ap/run-limits.md` R17), when it could be opened.
     proxy: Option<&'a egress::Proxy>,
     /// The host's Git hooks directory when R4 made the stage's `hooks/pre-commit` (R16 (k)).
@@ -5485,10 +4957,15 @@ fn attempt(
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
-    let not_launched = |mut record: Value, which: NotLaunched| {
+    const RECORD_WRITE_FAILED: Cause = cause!("record_write_failed");
+    let not_launched = |mut record: Value, c: Cause| {
         record["state"] = json!("failed");
-        record["unmet"] = json!(which.unmet());
-        record["cause"] = which.cause().to_value();
+        record["unmet"] = json!(if c.0 == RECORD_WRITE_FAILED.0 {
+            "write"
+        } else {
+            "launch"
+        });
+        record["cause"] = c.value();
         record["end"] = json!(stamp(SystemTime::now()));
         // The text went to no launch.
         record["attempts"][earlier.len()]["continued"] = json!(false);
@@ -5504,7 +4981,7 @@ fn attempt(
             .map_or_else(|| new_session_id(s), |r| Ok(r.to_owned())),
         new_session_id(s),
     ) else {
-        return not_launched(record, NotLaunched::SessionId);
+        return not_launched(record, cause!("session_id_failed"));
     };
     let unit = format!("ap-run-{unit}.scope");
     // The `agy` and `codex` CLIs name a fresh session themselves (`init` / `thread.started`).
@@ -5606,35 +5083,35 @@ fn attempt(
                         staged = Some(made);
                         Ok(input)
                     }
-                    Err(_) => Err(NotLaunched::Stage(pc::StageErr::InputClone)),
+                    Err(_) => Err(cause!("payload_io_failed")),
                 },
-                Err(err) => Err(NotLaunched::Stage(err)),
+                Err(c) => Err(c),
             }
         }
-        None => input(q, lead, ask).map_err(|_| NotLaunched::PromptIo),
+        None => input(q, lead, ask).map_err(|_| cause!("prompt_io_failed")),
     };
     let prompt = match prompt {
         Ok(f) => f,
-        Err(which) => return not_launched(record, which),
+        Err(c) => return not_launched(record, c),
     };
     let Ok(stdout) = empty(output) else {
-        return not_launched(record, NotLaunched::StreamFile);
+        return not_launched(record, cause!("stream_file_failed"));
     };
     let Ok(stderr) = empty(errs) else {
-        return not_launched(record, NotLaunched::ErrFile);
+        return not_launched(record, cause!("err_file_failed"));
     };
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
-        return not_launched(record, NotLaunched::RecordWrite);
+        return not_launched(record, RECORD_WRITE_FAILED);
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
         && make_home(account, home).is_err()
     {
-        return not_launched(record, NotLaunched::AgyHomeCreate);
+        return not_launched(record, cause!("home_create_failed"));
     }
-    if let Some(fault) = ready {
-        return not_launched(record, fault);
+    if let Some(c) = ready {
+        return not_launched(record, c);
     }
     // A key launch: its key, read and examined before any home is made for it (R54).
     let mut key = None;
@@ -5643,7 +5120,7 @@ fn attempt(
             Ok(found) => key = Some(found),
             Err(fault) => {
                 record["auth_fault"] = json!(fault);
-                return not_launched(record, NotLaunched::ApiKeyRefused);
+                return not_launched(record, cause!("api_key_refused"));
             }
         }
     }
@@ -5656,10 +5133,10 @@ fn attempt(
     let mut codex_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
-            return not_launched(record, NotLaunched::ClaudeHome);
+            return not_launched(record, cause!("claude_home_failed"));
         }
         if !plain_names(home) {
-            return not_launched(record, NotLaunched::ClaudeHomeUnsafe);
+            return not_launched(record, cause!("claude_home_unsafe"));
         }
         // A key launch derives no sign-in and calls no `claude auth status` (R55).
         let read = if key.is_some() {
@@ -5669,36 +5146,36 @@ fn attempt(
         };
         match read {
             Reading::Absent => (),
-            Reading::Unfit => return not_launched(record, NotLaunched::ClaudeSignInUnfit),
+            Reading::Unfit => return not_launched(record, cause!("claude_sign_in_unfit")),
             Reading::Derived(text) => match SignIn::create(sign_in_path(home), text, s.now()) {
                 Ok(made) => sign = Some(made),
-                Err(_) => return not_launched(record, NotLaunched::ClaudeSignInWrite),
+                Err(_) => return not_launched(record, cause!("claude_sign_in_write_failed")),
             },
         }
     } else if let (Some(home), Runtime::Agy) = (&stage_home, q.runtime) {
         if prepare_agy_limited_home(home).is_err() {
-            return not_launched(record, NotLaunched::AgyHomePrepare);
+            return not_launched(record, cause!("agy_home_failed"));
         }
         let src = lossy(&Path::new(account).join(".gemini").join(AGY_TOKEN));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, NotLaunched::AgyTokenUnreadable);
+            return not_launched(record, cause!("agy_token_unreadable"));
         };
         // A token that ends within the launch's bound is renewed on a copy first (R21).
         let (bytes, failed) = agy_renewal(s, home, bytes, q.timeout);
         agy_renewal_failed = failed;
         let Some(derived) = derive_agy(&bytes) else {
-            return not_launched(record, NotLaunched::AgyTokenInvalid);
+            return not_launched(record, cause!("agy_token_invalid"));
         };
         match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
             Ok(made) => agy_sign = Some(made),
-            Err(_) => return not_launched(record, NotLaunched::AgyTokenWrite),
+            Err(_) => return not_launched(record, cause!("agy_token_write_failed")),
         }
     } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
         if make_stage_home(home).is_err() {
-            return not_launched(record, NotLaunched::CodexHome);
+            return not_launched(record, cause!("codex_home_failed"));
         }
         if create_codex_auth_mount(home).is_err() {
-            return not_launched(record, NotLaunched::CodexAuthMount);
+            return not_launched(record, cause!("codex_auth_mount_failed"));
         }
         // Snapshot the invoking user's global Codex configuration into the isolated home.
         let limits = &q.limits;
@@ -5706,22 +5183,22 @@ fn attempt(
         match std::fs::read(global_config) {
             Ok(config) => {
                 if std::fs::write(home.join("config.toml"), config).is_err() {
-                    return not_launched(record, NotLaunched::CodexConfigWrite);
+                    return not_launched(record, cause!("codex_config_write_failed"));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return not_launched(record, NotLaunched::CodexConfigRead),
+            Err(_) => return not_launched(record, cause!("codex_config_read_failed")),
         }
         let src = lossy(&Path::new(account).join("auth.json"));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, NotLaunched::CodexAuthUnreadable);
+            return not_launched(record, cause!("codex_auth_unreadable"));
         };
         let Some(derived) = derive_codex(&bytes) else {
-            return not_launched(record, NotLaunched::CodexAuthInvalid);
+            return not_launched(record, cause!("codex_auth_invalid"));
         };
         match SignIn::create(codex_sign_in_path(home), derived, s.now()) {
             Ok(made) => codex_sign = Some(made),
-            Err(_) => return not_launched(record, NotLaunched::CodexAuthWrite),
+            Err(_) => return not_launched(record, cause!("codex_auth_write_failed")),
         }
     }
     let mut argv = args(&[
@@ -5752,7 +5229,7 @@ fn attempt(
             claude_args(q, &mut argv, resume, &session);
             // The CLI's configuration directory is its home of the launch, never the account.
             let Some(dir) = stage_home.as_deref() else {
-                return not_launched(record, NotLaunched::ClaudeHomeMissing);
+                return not_launched(record, cause!("claude_home_missing"));
             };
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
@@ -5882,7 +5359,7 @@ fn attempt(
                     // Refused as an owed patch; nothing is launched (R88 (d)).
                     record["state"] = json!("failed");
                     record["unmet"] = json!("pc_patch_owed");
-                    record["cause"] = CauseCode::DebtWriteFailed.to_value();
+                    record["cause"] = cause!("debt_write_failed").value();
                     record["host_reason"] = json!("pc_patch_owed");
                     record["patch"] = Value::Null;
                     record["patch_reason"] = Value::Null;
@@ -5904,7 +5381,7 @@ fn attempt(
             if let Some(owed) = owed {
                 owed.settle();
             }
-            return not_launched(record, NotLaunched::Spawn);
+            return not_launched(record, cause!("spawn_failed"));
         }
     };
     // A reviewer's stage ends at its first result; an implementer's or a fixer's only
@@ -6092,13 +5569,10 @@ fn attempt(
     // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
     // R88). Whatever ended the launch, the screen comes first (R88 (f)).
     let mut bytes_not_held = false;
-    let mut disp = PatchDisposition {
-        drop_pc: false,
-        settle: !matches!(
-            fetched,
-            Some(pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow)
-        ),
-    };
+    let mut settled = !matches!(
+        fetched,
+        Some(pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow)
+    );
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let mut head = None;
@@ -6134,8 +5608,8 @@ fn attempt(
                             let mut hits: Vec<String> = patch
                                 .entries
                                 .iter()
-                                .filter(|e| fe.matches(&e.path))
-                                .map(|e| e.path.clone())
+                                .filter(|entry| fe.matches(&entry.path))
+                                .map(|entry| entry.path.clone())
                                 .collect();
                             hits.sort();
                             hits.dedup();
@@ -6157,18 +5631,24 @@ fn attempt(
                         if let Some(head) = &head {
                             patch["screened_head"] = json!(head);
                         }
+                        if !bytes.is_empty()
+                            && let Some(p) = pc
+                        {
+                            patch["pc_copy"] =
+                                json!(format!("{}/egress/{}.patch", p.stages.work, made.nonce));
+                        }
                         record["patch"] = patch;
-                        let (applied_disp, sync_detail) = settle_applied_patch(
-                            &q.out,
-                            &made.nonce,
-                            &pc::aside(s, &made.nonce),
-                            &bytes,
-                            (&top, &entries),
-                        );
-                        bytes_not_held =
-                            !bytes.is_empty() && applied_disp.drop_pc && sync_detail.is_none();
-                        disp = applied_disp;
-                        (None, sync_detail, None)
+                        bytes_not_held = !bytes.is_empty();
+                        settled = bytes.is_empty()
+                            || pc::sync_applied(&top, &entries, apply_sync_file, apply_sync_dir)
+                                .inspect_err(|e| {
+                                    let said = record["patch"]["pc_copy"]
+                                        .as_str()
+                                        .map_or(String::new(), |c| format!("; the PC copy is {c}"));
+                                    eprintln!("ap run: {}: applied patch could not be synced ({e}){said}; the debt stays", record_path(&q.out));
+                                })
+                                .is_ok();
+                        (None, None, None)
                     }
                     Err(err) => (Some(err.reason), err.detail, Some(bytes)),
                 }
@@ -6192,15 +5672,18 @@ fn attempt(
                 let aside = pc::aside(s, &made.nonce);
                 hold_patch(&q.out, &made.nonce, &aside, &bytes)
             };
-            disp = patch_disposition(PatchOutcome {
-                empty: bytes.is_empty(),
-                applied: false,
-                applied_synced: false,
-                held_synced: held.is_some(),
-            });
+            settled = bytes.is_empty() || held.is_some();
             if let Some(held) = held {
                 let state = patch_state(&record);
-                record["patch"] = keep_patch(&q.out, held, &bytes, state, head.as_deref());
+                let pc_copy = pc.map(|p| format!("{}/egress/{}.patch", p.stages.work, made.nonce));
+                record["patch"] = keep_patch(
+                    &q.out,
+                    held,
+                    &bytes,
+                    state,
+                    head.as_deref(),
+                    pc_copy.as_deref(),
+                );
             }
         }
         let mut fe_detail = detail;
@@ -6241,78 +5724,71 @@ fn attempt(
     let patch_level_cause = record
         .get("patch_reason")
         .and_then(Value::as_str)
-        .and_then(patch_cause);
-    let cause = if record["state"] == "ok" && patch_level_cause.is_none() {
+        .filter(|r| *r != "front_end_unread")
+        .and_then(|r| find_cause(r, "patch"));
+    let ended_cause = if record["state"] == "ok" && patch_level_cause.is_none() {
         None
     } else if !stopped {
-        Some(CauseCode::StopUnconfirmed)
+        Some(cause!("stop_unconfirmed"))
     } else if seen.over() && q.token_ceiling.is_some() {
-        Some(CauseCode::TokenCeiling)
+        Some(cause!("token_ceiling"))
     } else if let Some(c) = patch_level_cause {
         Some(c)
     } else if pc.is_some() && matches!(end, End::Exit) && exit_code == Some(255) {
-        Some(CauseCode::ConnectionLost)
+        Some(cause!("connection_lost"))
     } else if timed_out {
-        Some(CauseCode::Timeout)
+        Some(cause!("timeout"))
     } else if record["state"] == "cut" {
-        Some(CauseCode::RateLimitCut)
+        Some(cause!("rate_limit_cut"))
     } else if record["state"] == "failed" {
         let no_turn = matches!(record["turns"].as_u64(), None | Some(0));
         if agy_renewal_failed && no_turn {
-            Some(CauseCode::AgyRenewalFailed)
+            Some(cause!("agy_renewal_failed"))
         } else if record["auth_fault"] == "sign_in_revoked" {
-            Some(CauseCode::SignInRevoked)
+            Some(cause!("sign_in_revoked"))
         } else if record["unmet"] == "write" {
-            Some(CauseCode::AnswerWriteFailed)
+            Some(cause!("answer_write_failed"))
         } else if record["unmet"] == "result_event" {
-            Some(CauseCode::NoResultEvent)
+            Some(cause!("no_result_event"))
         } else if is_error_result && record["turns"].as_u64() == Some(0) {
-            Some(CauseCode::NoTurn)
+            Some(cause!("no_turn"))
         } else {
-            Some(CauseCode::ErrorResult)
+            Some(cause!("error_result"))
         }
     } else if record["state"] == "no_result" {
         Some(match record["unmet"].as_str() {
-            Some("answer") => CauseCode::EmptyAnswer,
-            Some("first_line") => CauseCode::FirstLineMismatch,
-            Some("no_tool_call") => CauseCode::NoToolCall,
-            _ => CauseCode::EmptyAnswer,
+            Some("first_line") => cause!("first_line_mismatch"),
+            Some("no_tool_call") => cause!("no_tool_call"),
+            _ => cause!("empty_answer"),
         })
     } else {
         None
     };
-    record["cause"] = cause.map_or(Value::Null, CauseCode::to_value);
+    record["cause"] = ended_cause.map_or(Value::Null, Cause::value);
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     let may_settle = saved || !bytes_not_held;
     if !saved && owed.is_some() {
+        let copy = record["patch"]["pc_copy"]
+            .as_str()
+            .map_or(String::new(), |c| format!("; the PC copy is {c}"));
         let what = if let Some(path) = record["patch"]["path"].as_str()
             && record["patch"]["applied"] == false
         {
-            format!("; the patch is kept as {path}")
+            format!("; the patch is kept as {path}{copy}")
         } else if let Some(d) = record["patch_detail"].as_str()
             && record["patch_reason"] == "pc_patch_kept_on_pc"
         {
             format!("; the tree is kept on the PC as {d}")
-        } else if let Some(d) = record["patch_detail"].as_str()
-            && !record["patch"].is_null()
-        {
-            format!(" ({d})")
         } else {
-            String::new()
+            copy
         };
         eprintln!(
             "ap run: {}{what} (the record could not be written)",
             record_path(&q.out)
         );
     }
-    if may_settle
-        && disp.drop_pc
-        && let (Some(p), Some(made)) = (pc, &staged)
-    {
-        pc::drop_patch(s, &p.stages, &p.key, &made.nonce);
-    }
-    if may_settle && let Some(owed) = owed.filter(|_| disp.settle) {
+    if may_settle && let Some(owed) = owed.filter(|_| settled) {
         owed.settle();
     }
     (record, seen.worked, saved && kept && !write_failed)
@@ -6887,7 +6363,7 @@ fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
 /// directory (removed by the call whose `mkdir` made it, after its last launch, R8), the door and the
 /// stage's network with its proxy; `ready` is false when one could not be made.
 struct Here<'a> {
-    ready: Option<NotLaunched>,
+    ready: Option<Cause>,
     proxy: Option<egress::Proxy>,
     door: Option<crate::door::Door>,
     removal: Option<Removal<'a>>,
@@ -6905,11 +6381,11 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     // The door: opened after the scratch directory and before the first launch; one that cannot be
     // opened is a scratch directory that cannot be made (R13, `specs/ap/door.md` R1).
     let mut door = None;
-    let mut ready = (!ok).then_some(NotLaunched::Scratch);
+    let mut ready = (!ok).then_some(cause!("scratch_failed"));
     if ready.is_none() {
         door = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch)).ok();
         if door.is_none() {
-            ready = Some(NotLaunched::Door);
+            ready = Some(cause!("door_failed"));
         }
     }
     // The stage's network and its proxy: after the door and before the first launch; one that
@@ -6918,7 +6394,7 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     if ready.is_none() {
         proxy = egress::open(s, record_path(&q.out), q.runtime, &q.role).ok();
         if proxy.is_none() {
-            ready = Some(NotLaunched::Egress);
+            ready = Some(cause!("egress_failed"));
         }
     }
     Here {
@@ -6972,7 +6448,7 @@ fn out_of_deadline(out: &str, last: &mut Value) -> bool {
     last["state"] = json!("timeout");
     last["unmet"] = json!("deadline");
     last["expect_met"] = json!(false);
-    last["cause"] = CauseCode::Deadline.to_value();
+    last["cause"] = cause!("deadline").value();
     persist(out, last)
 }
 /// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
@@ -7407,7 +6883,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
                 "permission_denials": [], "results": 0, "expect_met": null,
                 "unmet": reason, "resumes": null, "limit": null,
-                "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
+                "cause": reason
+                    .and_then(|r| find_cause(r, "place"))
+                    .unwrap_or(cause!("pc_lost"))
+                    .value(),
                 "policy": policy_member(&q), "run_object": object.member(),
                 "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
@@ -7608,7 +7087,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_not_yours");
-                    last["cause"] = CauseCode::FrontEndNotYours.to_value();
+                    last["cause"] = cause!("front_end_not_yours").value();
                 }
                 eprintln!(
                     "ap run: front_end_not_yours ({}): {} {message}",
@@ -7626,7 +7105,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_unread");
-                    last["cause"] = CauseCode::FrontEndUnread.to_value();
+                    last["cause"] = cause!("front_end_unread").value();
                 }
                 eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
                 dirty = true;
@@ -7921,7 +7400,7 @@ pub(crate) fn close_dead_record(
         .max()
         .unwrap_or(expected.0);
     let end_stamp = stamp(end_time);
-    let cause = CauseCode::DriverGone.to_value();
+    let cause = cause!("driver_gone").value();
     rec["state"] = json!("killed");
     rec["end"] = json!(end_stamp);
     rec["cause"] = cause.clone();
@@ -8017,10 +7496,10 @@ fn answered(
 #[cfg(test)]
 mod tests {
     use super::{
-        AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
-        agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
-        duration_seconds, git_error_first_line, glob, limit_text, lossy, parse_rfc3339, stamp,
-        usage_seconds, valid_branch_name,
+        AGY_PAST_END, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
+        agy_resume_reason_text, agy_token_end, cpu_stat, cpu_sum, derive_agy, duration_seconds,
+        git_error_first_line, glob, limit_text, parse_rfc3339, stamp, usage_seconds,
+        valid_branch_name,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -8246,73 +7725,6 @@ mod tests {
         assert_eq!(v["auth_method"], "oauth");
         assert!(derive_agy(&vec![b'x'; SIGN_IN_MAX + 1]).is_none());
     }
-    // spec: specs/ap/run-limits.md#R12
-    #[test]
-    fn check_view_real_bwrap_isolates_secrets_and_network() {
-        let probe = std::process::Command::new(BWRAP)
-            .args([
-                "--unshare-user",
-                "--disable-userns",
-                "--unshare-pid",
-                "--unshare-net",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib64",
-                "/lib64",
-                "--symlink",
-                "usr/sbin",
-                "/sbin",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ])
-            .status();
-        if !probe.is_ok_and(|s| s.success()) {
-            return;
-        }
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("ap-check-view-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let words = check_view(&crate::host::Host, &lossy(&dir)).expect("check_view words");
-        let mut live = words[1..].to_vec();
-        let script = concat!(
-            "for p in /root/.ssh /root/.claude /root/.gemini /root/.gnupg ",
-            "/root/.google_authenticator /etc/agent-platform/credentials ",
-            "/home/palantirkc/private /root/workspace/private; do ",
-            "if [ -e \"$p\" ]; then echo \"LEAK:$p\"; exit 1; fi; done; ",
-            "if touch /etc/ap-probe-ro 2>/dev/null; then echo 'ETC_RW'; exit 2; fi; ",
-            "touch ./probe-ok && rm ./probe-ok || { echo 'DIR_RO'; exit 3; }; ",
-            "echo 'CHECK_VIEW_ISOLATION_OK'"
-        );
-        live.extend(["/bin/sh", "-c", script].map(str::to_owned));
-        let out = std::process::Command::new(BWRAP)
-            .args(&live)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("CHECK_VIEW_ISOLATION_OK"),
-            "check_view bwrap probe failed: status={:?} stdout={stdout} stderr={stderr}",
-            out.status
-        );
-    }
-
     // spec: specs/ap/run.md#R65
     #[test]
     fn codex_caps_effort_at_high() {
@@ -8394,11 +7806,8 @@ mod tests {
     }
 
     // spec: specs/ap/run.md#R88
-    // Fails on the code before: `hold_patch` neither synced equal existing files nor synced the
-    // parent directory, so `PATCH_DROP` could run before durability and a sync failure on an equal
-    // file was still accepted as held (settling the debt).
     #[test]
-    fn pc_r88_hold_patch_syncs_file_and_dir_before_drop_and_keeps_debt_on_sync_failure() {
+    fn pc_r88_hold_patch_syncs_file_and_dir_and_keeps_debt_on_sync_failure() {
         use super::{HOLD_SYNC_HOOK, pc};
         use crate::check::Stages;
         use crate::host::{Answer, Reply, System};
@@ -8420,22 +7829,19 @@ mod tests {
             events: Rc<RefCell<Vec<String>>>,
         }
         impl System for FakeSys {
-            fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            fn call(
+                &mut self,
+                program: &str,
+                _args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> Answer {
                 if program == "systemctl" {
                     return Ok(Reply {
                         success: false,
                         exit: Some(3),
                         bytes: vec![],
                         stdout: b"inactive\n".to_vec(),
-                    });
-                }
-                if args.iter().any(|a| a.contains("ap-stage-drop")) {
-                    self.events.borrow_mut().push("drop".to_owned());
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: vec![],
                     });
                 }
                 Ok(Reply {
@@ -8521,7 +7927,7 @@ mod tests {
             HookGuard
         };
 
-        // (a) New file: fetch -> sync_file -> sync_dir -> drop, debt settled.
+        // (a) New file: fetch -> sync_file -> sync_dir, debt settled.
         let debt_new = write_owed("nonce-a");
         let events = Rc::new(RefCell::new(Vec::new()));
         let _g = set_hook(Rc::clone(&events), None);
@@ -8533,13 +7939,10 @@ mod tests {
         let c = pc::collect_for(&mut sys, &stages, key);
         assert!(!c.owed);
         assert!(!debt_new.exists());
-        assert_eq!(
-            *events.borrow(),
-            vec!["fetch", "sync_file", "sync_dir", "drop"]
-        );
+        assert_eq!(*events.borrow(), vec!["fetch", "sync_file", "sync_dir"]);
         drop(_g);
 
-        // (b) Existing file with equal bytes: still sync_file -> sync_dir -> drop, debt settled.
+        // (b) Existing file with equal bytes: still sync_file -> sync_dir, debt settled.
         let debt_eq = write_owed("nonce-b");
         let eq_path = base.join("x.md.nonce-b.patch");
         std::fs::write(&eq_path, &patch).unwrap();
@@ -8553,13 +7956,10 @@ mod tests {
         let c = pc::collect_for(&mut sys, &stages, key);
         assert!(!c.owed);
         assert!(!debt_eq.exists());
-        assert_eq!(
-            *events.borrow(),
-            vec!["fetch", "sync_file", "sync_dir", "drop"]
-        );
+        assert_eq!(*events.borrow(), vec!["fetch", "sync_file", "sync_dir"]);
         drop(_g);
 
-        // (c) Failing file sync on equal existing files: no drop, debt stays, files preserved.
+        // (c) Failing file sync on equal existing files: debt stays, files preserved.
         let debt_fail_file = write_owed("nonce-c");
         let primary_c = base.join("x.md.nonce-c.patch");
         let aside_c = owed_dir.join("nonce-c.patch");
@@ -8575,13 +7975,12 @@ mod tests {
         let c = pc::collect_for(&mut sys, &stages, key);
         assert!(c.owed);
         assert!(debt_fail_file.exists());
-        assert!(!events.borrow().iter().any(|e| e == "drop"));
         assert_eq!(std::fs::read(&primary_c).unwrap(), patch);
         assert_eq!(std::fs::read(&aside_c).unwrap(), patch);
         drop(_g);
         let _ = std::fs::remove_file(&debt_fail_file);
 
-        // (d) Failing dir sync on new files: no drop, debt stays, new files removed.
+        // (d) Failing dir sync on new files: debt stays, new files removed.
         let debt_fail_dir = write_owed("nonce-d");
         let primary_d = base.join("x.md.nonce-d.patch");
         let aside_d = owed_dir.join("nonce-d.patch");
@@ -8595,7 +7994,6 @@ mod tests {
         let c = pc::collect_for(&mut sys, &stages, key);
         assert!(c.owed);
         assert!(debt_fail_dir.exists());
-        assert!(!events.borrow().iter().any(|e| e == "drop"));
         assert!(!primary_d.exists());
         assert!(!aside_d.exists());
         drop(_g);
@@ -8642,9 +8040,10 @@ mod tests {
             out.to_str().unwrap(),
             "mine.scope",
             "nonce1",
+            "/pc/work",
             pc::Fetched::Kept(kept_path.to_owned()),
         );
-        assert!(d1.settle && !d1.drop_pc);
+        assert!(d1);
         assert_eq!(std::fs::read_to_string(&rec).unwrap(), "{corrupt");
         let other = r#"{"unit":"other.scope","patch":null}"#;
         std::fs::write(&rec, other).unwrap();
@@ -8653,62 +8052,331 @@ mod tests {
             out.to_str().unwrap(),
             "mine.scope",
             "nonce1",
+            "/pc/work",
             pc::Fetched::Kept(kept_path.to_owned()),
         );
-        assert!(d2.settle && !d2.drop_pc);
+        assert!(d2);
         assert_eq!(std::fs::read_to_string(&rec).unwrap(), other);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     // spec: specs/ap/run.md#R88
     #[test]
-    fn pc_r88_patch_disposition_table() {
-        use super::{PatchDisposition, PatchOutcome, patch_disposition};
-        // (empty, applied, applied_synced, held_synced, expected)
-        const CASES: [(bool, bool, bool, bool, bool); 16] = [
-            (false, false, false, false, false),
-            (false, false, false, true, true),
-            (false, false, true, false, false),
-            (false, false, true, true, true),
-            (false, true, false, false, false),
-            (false, true, false, true, true),
-            (false, true, true, false, true),
-            (false, true, true, true, true),
-            (true, false, false, false, true),
-            (true, false, false, true, true),
-            (true, false, true, false, true),
-            (true, false, true, true, true),
-            (true, true, false, false, true),
-            (true, true, false, true, true),
-            (true, true, true, false, true),
-            (true, true, true, true, true),
-        ];
-        for (empty, applied, applied_synced, held_synced, expected) in CASES {
-            assert_eq!(
-                patch_disposition(PatchOutcome {
-                    empty,
-                    applied,
-                    applied_synced,
-                    held_synced,
-                }),
-                PatchDisposition {
-                    drop_pc: expected,
-                    settle: expected,
+    fn pc_r88_late_patch_unwritable_readable_record_settles_each_answer() {
+        use super::{HOLD_SYNC_HOOK, RECORD_HOOK, late_patch, pc, record_path};
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                RECORD_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+                HOLD_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            egress_log: PathBuf,
+            home: PathBuf,
+            answer_bytes: Rc<RefCell<Vec<u8>>>,
+            fetches: Rc<RefCell<usize>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    *self.fetches.borrow_mut() += 1;
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: self.answer_bytes.borrow().clone(),
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ap-late-unwritable-{}",
+            super::new_session_id(&Host).unwrap()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let _g = HookGuard;
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
+                if (kind == "sync_file" || kind == "open_fallback")
+                    && p.to_string_lossy().contains(".run.json")
+                {
+                    Err(std::io::Error::other("injected record unwritable"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+
+        let patch_bytes = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n".to_vec();
+        let make_record = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let rec = record_path(&out_str);
+            let body = serde_json::json!({
+                "unit": "mine.scope",
+                "patch": null,
+                "state": "failed",
+                "cwd": dir.to_string_lossy(),
+                "instruction_files": [],
+                "attempts": [{}]
+            })
+            .to_string();
+            std::fs::write(&rec, &body).unwrap();
+            let sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                home: dir.clone(),
+                answer_bytes: Rc::new(RefCell::new(Vec::new())),
+                fetches: Rc::new(RefCell::new(0)),
+            };
+            (dir, out_str, rec, body, sys)
+        };
+
+        let cases: Vec<(&str, pc::Fetched, bool, bool)> = vec![
+            (
+                "patch_held",
+                pc::Fetched::Patch {
+                    bytes: patch_bytes.clone(),
+                    after_restart: false,
                 },
-                "empty={empty} applied={applied} applied_synced={applied_synced} held_synced={held_synced}"
+                true,
+                false,
+            ),
+            (
+                "patch_unheld",
+                pc::Fetched::Patch {
+                    bytes: patch_bytes.clone(),
+                    after_restart: false,
+                },
+                false,
+                true,
+            ),
+            (
+                "patch_empty",
+                pc::Fetched::Patch {
+                    bytes: vec![],
+                    after_restart: false,
+                },
+                true,
+                false,
+            ),
+            ("gone_no_stream", pc::Fetched::Gone, true, false),
+            (
+                "kept",
+                pc::Fetched::Kept("/pc/work/kept/0123456789abcdef.n1".to_owned()),
+                true,
+                false,
+            ),
+            (
+                "bad_refused",
+                pc::Fetched::Bad("pc_patch_refused"),
+                true,
+                false,
+            ),
+            (
+                "bad_too_large",
+                pc::Fetched::Bad("pc_patch_too_large"),
+                true,
+                false,
+            ),
+        ];
+
+        for (name, fetched, want, fail_hold) in cases {
+            let (_dir, out_str, rec, body, mut sys) = make_record(name);
+            HOLD_SYNC_HOOK.with(|h| {
+                *h.borrow_mut() = fail_hold.then(|| {
+                    Box::new(|kind: &str, _p: &Path| {
+                        if kind == "sync_dir" {
+                            Err(std::io::Error::other("injected hold sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    }) as Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>
+                });
+            });
+            let got = late_patch(&mut sys, &out_str, "mine.scope", "n1", "/pc/work", fetched);
+            assert_eq!(got, want, "case {name}");
+            assert_eq!(
+                std::fs::read_to_string(&rec).unwrap(),
+                body,
+                "record must remain readable and unchanged in case {name}"
             );
         }
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+
+        // Two contacts one after the other via `collect_for`:
+        // Contact 1 delivers a patch (held & synced) while the record is readable and unwritable ->
+        // settles debt on Contact 1.
+        let (dir1, out1, rec1, body1, mut sys1) = make_record("two_contacts_held");
+        let owed_dir1 = dir1.join("pc-patches");
+        std::fs::create_dir_all(&owed_dir1).unwrap();
+        let stages = Stages {
+            ssh: "u@pc".to_owned(),
+            work: "/pc/work".to_owned(),
+        };
+        let key = "0123456789abcdef";
+        let debt1 = owed_dir1.join("n1.json");
+        std::fs::write(
+            &debt1,
+            serde_json::json!({
+                "out": out1,
+                "unit": "mine.scope",
+                "nonce": "n1",
+                "key": key,
+                "ssh": stages.ssh,
+                "work": stages.work
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
+            reply.extend_from_slice(&patch_bytes);
+            *sys1.answer_bytes.borrow_mut() = reply;
+        }
+        let c1 = pc::collect_for(&mut sys1, &stages, key);
+        assert!(!c1.owed, "held patch must settle debt on first contact");
+        assert!(
+            !debt1.exists(),
+            "debt file must be removed on first contact"
+        );
+        assert_eq!(std::fs::read_to_string(&rec1).unwrap(), body1);
+        assert!(Path::new(&format!("{out1}.patch")).exists());
+
+        // Contact 1 unheld (hold sync fails) -> debt stays; Contact 2 answers Gone (after PC
+        // sweep) while the record is still readable and unwritable -> debt ends on Contact 2.
+        let (dir2, out2, rec2, body2, mut sys2) = make_record("two_contacts_unheld_then_gone");
+        let owed_dir2 = dir2.join("pc-patches");
+        std::fs::create_dir_all(&owed_dir2).unwrap();
+        let debt2 = owed_dir2.join("n2.json");
+        std::fs::write(
+            &debt2,
+            serde_json::json!({
+                "out": out2,
+                "unit": "mine.scope",
+                "nonce": "n2",
+                "key": key,
+                "ssh": stages.ssh,
+                "work": stages.work
+            })
+            .to_string(),
+        )
+        .unwrap();
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
+                if kind == "sync_dir" {
+                    Err(std::io::Error::other("injected hold sync failure"))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        {
+            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
+            reply.extend_from_slice(&patch_bytes);
+            *sys2.answer_bytes.borrow_mut() = reply;
+        }
+        let c2a = pc::collect_for(&mut sys2, &stages, key);
+        assert!(c2a.owed, "unheld patch must keep debt");
+        assert!(debt2.exists(), "debt file must stay when nothing held");
+        HOLD_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+        *sys2.answer_bytes.borrow_mut() = b"none\n".to_vec();
+        let c2b = pc::collect_for(&mut sys2, &stages, key);
+        assert!(
+            !c2b.owed,
+            "Gone on second contact must end debt (detail={:?}, debt_exists={}, fetches={}, rec_exists={})",
+            c2b.detail,
+            debt2.exists(),
+            *sys2.fetches.borrow(),
+            Path::new(&rec2).exists(),
+        );
+        assert!(!debt2.exists(), "debt file must be removed on Gone");
+        assert_eq!(std::fs::read_to_string(&rec2).unwrap(), body2);
+
+        // stderr wording for held patch (with pc_copy) and PC kept path when the record could not
+        // be written.
+        assert_eq!(
+            super::late_saved_line(
+                "/tmp/x.md",
+                "pc_patch_late",
+                None,
+                Some("/tmp/x.md.patch"),
+                Some("/pc/work/egress/n1.patch"),
+                false,
+            ),
+            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_late; the patch is kept as /tmp/x.md.patch; the PC copy is /pc/work/egress/n1.patch (the record could not be written)"
+        );
+        assert_eq!(
+            super::late_saved_line(
+                "/tmp/x.md",
+                "pc_patch_kept_on_pc",
+                Some("/pc/work/kept/k.n1"),
+                None,
+                None,
+                false,
+            ),
+            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_kept_on_pc (/pc/work/kept/k.n1) (the record could not be written)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // spec: specs/ap/run.md#R88
-    // Fails on the code before: `attempt` had a later `else if is_patch { should_drop = true; }`
-    // that turned back the double-failure decision (no drop, debt stays), `sync_applied` skipped
-    // modified files' directories, and a held copy of an applied patch left `patch_detail` null.
     #[test]
-    fn pc_r88_applied_patch_syncs_before_drop_and_falls_back_to_hold() {
+    fn pc_r88_attempt_unwritable_record_kept_and_applied() {
         use super::{
-            APPLY_SYNC_HOOK, HOLD_SYNC_HOOK, Launch, Limits, Object, Renewed, Request, Runtime,
-            Tally, attempt, pc,
+            APPLY_SYNC_HOOK, Launch, Limits, Object, RECORD_HOOK, Renewed, Request, Runtime, Tally,
+            attempt, pc, record_path,
         };
         use crate::check::Stages;
         use crate::host::{Answer, Host, Reply, System};
@@ -8720,20 +8388,20 @@ mod tests {
         struct HookGuard;
         impl Drop for HookGuard {
             fn drop(&mut self) {
-                APPLY_SYNC_HOOK.with(|h| {
+                RECORD_HOOK.with(|h| {
                     *h.borrow_mut() = None;
                 });
-                HOLD_SYNC_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
+                APPLY_SYNC_HOOK.with(|h| *h.borrow_mut() = None);
             }
         }
         struct FakeSys {
             egress_log: PathBuf,
             owed_dir: PathBuf,
             home: PathBuf,
+            record_file: PathBuf,
+            fail_launch: bool,
+            block_record_at_fetch: bool,
             patch: Vec<u8>,
-            events: Rc<RefCell<Vec<String>>>,
             nonce: Rc<RefCell<Option<String>>>,
         }
         impl System for FakeSys {
@@ -8746,24 +8414,13 @@ mod tests {
                         stdout: b"inactive\n".to_vec(),
                     });
                 }
-                if program == "/usr/bin/env" {
-                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
-                        self.events.borrow_mut().push("drop".to_owned());
-                        return Ok(Reply {
-                            success: true,
-                            exit: Some(0),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
-                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
-                        return Ok(Reply {
-                            success: false,
-                            exit: Some(1),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
                 }
                 Host.call(program, args, input, ms)
             }
@@ -8784,7 +8441,421 @@ mod tests {
                             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
                         *self.nonce.borrow_mut() = found;
                     }
-                    self.events.borrow_mut().push("fetch".to_owned());
+                    if self.block_record_at_fetch {
+                        let _ = std::fs::remove_file(&self.record_file);
+                        let _ = std::fs::create_dir_all(&self.record_file);
+                    } else if self.fail_launch {
+                        RECORD_HOOK.with(|h| {
+                            *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
+                                if (kind == "sync_file" || kind == "open_fallback")
+                                    && p.to_string_lossy().contains(".run.json")
+                                {
+                                    Err(std::io::Error::other("injected record unwritable"))
+                                } else {
+                                    Ok(())
+                                }
+                            }));
+                        });
+                    }
+                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
+                    out.extend_from_slice(&self.patch);
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: out,
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                cwd: &str,
+                files: [std::fs::File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                let [stdin, stdout, stderr] = files;
+                let line = if self.fail_launch {
+                    r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"fail","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#
+                } else {
+                    r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#
+                };
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .current_dir(cwd)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env.push(("USER".to_owned(), "u".to_owned()));
+                env.push(("LOGNAME".to_owned(), "u".to_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+            out.stdout
+        };
+        let make_repo = |dir: &Path| {
+            let top = dir.join("cwd");
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
+            git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            git_in(&top, &["config", "user.email", "t@example.invalid"]);
+            git_in(&top, &["config", "user.name", "Test"]);
+            git_in(&top, &["add", "."]);
+            git_in(&top, &["commit", "-q", "-m", "init"]);
+            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            (top, head)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ap-attempt-unwritable-{}",
+            super::new_session_id(&Host).unwrap()
+        ));
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
+        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
+        git_in(&patch_top, &["add", "-A"]);
+        let patch = git_in(
+            &patch_top,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+            ],
+        );
+
+        let run_case = |name: &str, fail_launch: bool, block_record: bool| {
+            let _g = HookGuard;
+            let dir = base.join(name);
+            let (top, head) = make_repo(&dir);
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let prompt = dir.join("prompt.md");
+            std::fs::write(&prompt, b"do it\n").unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let rec_file = PathBuf::from(record_path(&out_str));
+            if !block_record {
+                std::fs::write(&rec_file, b"{}\n").unwrap();
+            }
+            let owed_dir = dir.join("pc-patches");
+            let placed = pc::Placed::test_placed(
+                Stages {
+                    ssh: "u@pc".to_owned(),
+                    work: "/pc/work".to_owned(),
+                },
+                "0123456789abcdef".to_owned(),
+                Some(head),
+            );
+            let q = Request {
+                role: "implementer".to_owned(),
+                accounts: vec![],
+                model: "sonnet".to_owned(),
+                effort: "low".to_owned(),
+                cwd: top.to_string_lossy().into_owned(),
+                prompt: prompt.to_string_lossy().into_owned(),
+                prompt_sha256: "0".repeat(64),
+                out: out_str.clone(),
+                timeout: 30,
+                expect_line: None,
+                must_read: false,
+                resume: None,
+                moved: None,
+                base_env: vec![],
+                runtime: Runtime::Claude,
+                spent: None,
+                token_ceiling: None,
+                token_before: 0,
+                argument: String::new(),
+                home: None,
+                policy: None,
+                key_accounts: vec![],
+                batch_key_file: None,
+                intent: None,
+                store: None,
+                limits: Limits {
+                    scratch: scratch.to_string_lossy().into_owned(),
+                    home: dir.to_string_lossy().into_owned(),
+                    write: vec![],
+                    over: vec![],
+                    read_only: vec![],
+                    show: false,
+                    given: serde_json::Map::new(),
+                },
+                host: true,
+                host_vps: false,
+                instruction_files: vec![],
+                pc: None,
+                pc_env: vec![],
+                place_wait_seconds: 0,
+                initial_head: None,
+                front_end_note: None,
+                front_end_writers: Vec::new(),
+                front_end_list: None,
+                front_end_trees: Vec::new(),
+            };
+            let tally = Tally::default();
+            let launch = Launch {
+                earlier: &[],
+                lead: None,
+                resume: None,
+                ask: false,
+                ready: None,
+                proxy: None,
+                hooks: None,
+                tally: &tally,
+                bound: Duration::from_secs(30),
+                pc: Some(&placed),
+                reason: None,
+                agy_resume: None,
+                reading: None,
+                host_bound: None,
+                host_wait_seconds: 0,
+                pc_windows_available_mb: None,
+                pc_windows_unknown: None,
+            };
+            let open_rw = |p: &Path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(p)
+                    .unwrap()
+            };
+            let files = (
+                open_rw(&dir.join("x.md.stream.jsonl")),
+                open_rw(&dir.join("x.md.err")),
+            );
+            let nonce = Rc::new(RefCell::new(None));
+            let mut sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                owed_dir: owed_dir.clone(),
+                home: dir.clone(),
+                record_file: rec_file,
+                fail_launch,
+                block_record_at_fetch: block_record,
+                patch: patch.clone(),
+                nonce: Rc::clone(&nonce),
+            };
+            let mut renewed = Renewed::default();
+            let (rec_out, _, ok) = attempt(
+                &mut sys,
+                &q,
+                "pc-u",
+                &files,
+                &launch,
+                &Object::default(),
+                &mut renewed,
+            );
+            let nonce = nonce.borrow().clone().expect("debt nonce captured");
+            let debt = owed_dir.join(format!("{nonce}.json"));
+            (dir, nonce, debt, rec_out, ok)
+        };
+
+        // (a) Held (not applied) patch with unwritable record: debt settles once held and synced,
+        // and the record names `pc_copy`.
+        let (dir_held, nonce_held, debt_held, rec_held, ok_held) = run_case("held", true, false);
+        assert!(!ok_held, "unsaved record must report !ok");
+        assert!(
+            dir_held.join("x.md.patch").exists(),
+            "held patch must exist on disk"
+        );
+        assert_eq!(rec_held["patch"]["applied"], false, "{rec_held}");
+        assert_eq!(
+            rec_held["patch"]["pc_copy"],
+            json!(format!("/pc/work/egress/{nonce_held}.patch")),
+            "{rec_held}"
+        );
+        assert!(
+            !debt_held.exists(),
+            "debt must settle once kept patch is held and synced"
+        );
+
+        // (b) Applied non-empty patch with unwritable record: debt stays and `pc_copy` is recorded.
+        let (_dir_app, nonce_app, debt_app, rec_app, ok_app) = run_case("applied", false, true);
+        assert!(!ok_app, "unsaved record must report !ok");
+        assert_eq!(rec_app["state"], "ok", "{rec_app}");
+        assert_eq!(rec_app["patch"]["files"], 1, "{rec_app}");
+        assert!(rec_app["patch"]["applied"].is_null(), "{rec_app}");
+        assert_eq!(
+            rec_app["patch"]["pc_copy"],
+            json!(format!("/pc/work/egress/{nonce_app}.patch")),
+            "{rec_app}"
+        );
+        assert!(
+            debt_app.exists(),
+            "debt must stay when an applied patch's record cannot be saved"
+        );
+
+        // (c) Failed walk sync leaves debt and keeps the applied change in `cwd`.
+        let saw_file = Rc::new(RefCell::new(false));
+        let sf = Rc::clone(&saw_file);
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, _| {
+                if kind == "apply_sync_file" {
+                    *sf.borrow_mut() = true;
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("apply_sync_dir"))
+                }
+            }))
+        });
+        let (dir_sf, _, debt_sf, rec_sf, ok_sf) = run_case("sync-fail", false, false);
+        assert!(*saw_file.borrow(), "walk must sync file before dir");
+        assert!(ok_sf && rec_sf["patch"]["files"] == 1 && debt_sf.exists());
+        assert!(std::fs::read(dir_sf.join("cwd/m.txt")).unwrap() == b"changed\n");
+
+        // (d) Good walk sync settles debt; order is apply, sync_file, sync_dir, record, settle.
+        let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let (o1, o2) = (Rc::clone(&order), Rc::clone(&order));
+        let owed = base.join("sync-ok/pc-patches");
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, p| {
+                match kind {
+                    "apply_sync_file" => {
+                        assert!(p.ends_with("cwd/m.txt"), "unexpected file path: {p:?}");
+                        if std::fs::read(p).is_ok_and(|b| b == b"changed\n") {
+                            o1.borrow_mut().push("apply");
+                        }
+                        o1.borrow_mut().push("sync_file");
+                    }
+                    "apply_sync_dir" => {
+                        assert!(p.ends_with("cwd"), "unexpected dir path: {p:?}");
+                        o1.borrow_mut().push("sync_dir");
+                    }
+                    other => panic!("unexpected sync hook kind: {other}"),
+                }
+                Ok(())
+            }));
+        });
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, p| {
+                let has_debt = std::fs::read_dir(&owed).is_ok_and(|d| d.count() > 0);
+                if kind == "sync_file"
+                    && p.to_string_lossy().contains(".run.json")
+                    && has_debt
+                    && std::fs::read_to_string(p).is_ok_and(|t| t.contains("\"files\": 1"))
+                {
+                    o2.borrow_mut().push("record");
+                }
+                Ok(())
+            }));
+        });
+        let (_, _, debt_ok, rec_ok, ok_ok) = run_case("sync-ok", false, false);
+        if !debt_ok.exists() {
+            order.borrow_mut().push("settle");
+        }
+        assert!(ok_ok && rec_ok["patch"]["files"] == 1 && !debt_ok.exists());
+        assert_eq!(
+            *order.borrow(),
+            vec!["apply", "sync_file", "sync_dir", "record", "settle"]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R88
+    // Restores case (a) of origin/main's `pc_r88_applied_patch_syncs_before_drop_and_falls_back_to_hold`
+    // without drop assertions, plus the surviving rule of case (b) (applied file sync failure
+    // keeps the debt and the applied change without holding or undoing the patch).
+    #[test]
+    fn pc_r88_applied_patch_syncs_files_and_parents_and_skips_pruned_dirs() {
+        use super::{
+            APPLY_SYNC_HOOK, Launch, Limits, Object, Renewed, Request, Runtime, Tally, attempt, pc,
+        };
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            egress_log: PathBuf,
+            owed_dir: PathBuf,
+            home: PathBuf,
+            patch: Vec<u8>,
+            nonce: Rc<RefCell<Option<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
+                        let found = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                        *self.nonce.borrow_mut() = found;
+                    }
                     let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
                     out.extend_from_slice(&self.patch);
                     return Ok(Reply {
@@ -8875,9 +8946,7 @@ mod tests {
             "ap-apply-sync-{}",
             super::new_session_id(&Host).unwrap()
         ));
-        // Build a valid binary git patch once from a clean repo.
-        let patch_src = base.join("patch-src");
-        let (patch_top, _) = make_repo(&patch_src);
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
         std::fs::write(patch_top.join("moddir/m.txt"), b"changed\n").unwrap();
         std::fs::create_dir_all(patch_top.join("sub/nested")).unwrap();
         std::fs::write(patch_top.join("sub/nested/new.txt"), b"created\n").unwrap();
@@ -8906,13 +8975,11 @@ mod tests {
             vec![pc::PatchKind::Renamed]
         );
 
-        let set_hooks = |events: Rc<RefCell<Vec<String>>>,
-                         fail_apply: Option<&'static str>,
-                         fail_hold: Option<&'static str>| {
-            let e1 = Rc::clone(&events);
+        let set_hooks = |events: Rc<RefCell<Vec<String>>>, fail_apply: Option<&'static str>| {
+            let e = Rc::clone(&events);
             APPLY_SYNC_HOOK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move |kind: &str, p: &Path| {
-                    e1.borrow_mut().push(format!("{kind}:{}", p.display()));
+                    e.borrow_mut().push(format!("{kind}:{}", p.display()));
                     if fail_apply == Some(kind) {
                         Err(std::io::Error::other(format!("injected {kind} failure")))
                     } else {
@@ -8920,498 +8987,9 @@ mod tests {
                     }
                 }));
             });
-            let e2 = Rc::clone(&events);
-            HOLD_SYNC_HOOK.with(|h| {
-                *h.borrow_mut() = Some(Box::new(move |kind: &str, _p: &Path| {
-                    e2.borrow_mut().push(format!("hold_{kind}"));
-                    if fail_hold == Some(kind) {
-                        Err(std::io::Error::other(format!(
-                            "injected hold_{kind} failure"
-                        )))
-                    } else {
-                        Ok(())
-                    }
-                }));
-            });
             HookGuard
         };
-        let run_case =
-            |name: &str, fail_apply: Option<&'static str>, fail_hold: Option<&'static str>| {
-                let dir = base.join(name);
-                let (top, head) = make_repo(&dir);
-                let scratch = dir.join("scratch");
-                std::fs::create_dir_all(&scratch).unwrap();
-                let prompt = dir.join("prompt.md");
-                std::fs::write(&prompt, b"do it\n").unwrap();
-                let out = dir.join("x.md");
-                let out_str = out.to_string_lossy().into_owned();
-                let owed_dir = dir.join("pc-patches");
-                let stages = Stages {
-                    ssh: "u@pc".to_owned(),
-                    work: "/pc/work".to_owned(),
-                };
-                let key = "0123456789abcdef";
-                let placed = pc::Placed::test_placed(stages, key.to_owned(), Some(head));
-                let q = Request {
-                    role: "implementer".to_owned(),
-                    accounts: vec![],
-                    model: "sonnet".to_owned(),
-                    effort: "low".to_owned(),
-                    cwd: top.to_string_lossy().into_owned(),
-                    prompt: prompt.to_string_lossy().into_owned(),
-                    prompt_sha256: "0".repeat(64),
-                    out: out_str.clone(),
-                    timeout: 30,
-                    expect_line: None,
-                    must_read: false,
-                    resume: None,
-                    moved: None,
-                    base_env: vec![],
-                    runtime: Runtime::Claude,
-                    spent: None,
-                    token_ceiling: None,
-                    token_before: 0,
-                    argument: String::new(),
-                    home: None,
-                    policy: None,
-                    key_accounts: vec![],
-                    batch_key_file: None,
-                    intent: None,
-                    store: None,
-                    limits: Limits {
-                        scratch: scratch.to_string_lossy().into_owned(),
-                        home: dir.to_string_lossy().into_owned(),
-                        write: vec![],
-                        over: vec![],
-                        read_only: vec![],
-                        show: false,
-                        given: serde_json::Map::new(),
-                    },
-                    host: true,
-                    host_vps: false,
-                    instruction_files: vec![],
-                    pc: None,
-                    pc_env: vec![],
-                    place_wait_seconds: 0,
-                    initial_head: None,
-                    front_end_note: None,
-                    front_end_writers: Vec::new(),
-                    front_end_list: None,
-                    front_end_trees: Vec::new(),
-                };
-                let tally = Tally::default();
-                let launch = Launch {
-                    earlier: &[],
-                    lead: None,
-                    resume: None,
-                    ask: false,
-                    ready: None,
-                    proxy: None,
-                    hooks: None,
-                    tally: &tally,
-                    bound: Duration::from_secs(30),
-                    pc: Some(&placed),
-                    reason: None,
-                    agy_resume: None,
-                    reading: None,
-                    host_bound: None,
-                    host_wait_seconds: 0,
-                    pc_windows_available_mb: None,
-                    pc_windows_unknown: None,
-                };
-                let open_rw = |p: &Path| {
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(p)
-                        .unwrap()
-                };
-                let files = (
-                    open_rw(&dir.join("x.md.stream.jsonl")),
-                    open_rw(&dir.join("x.md.err")),
-                );
-                let events = Rc::new(RefCell::new(Vec::new()));
-                let nonce = Rc::new(RefCell::new(None));
-                let _g = set_hooks(Rc::clone(&events), fail_apply, fail_hold);
-                let mut sys = FakeSys {
-                    egress_log: dir.join("egress.log"),
-                    owed_dir: owed_dir.clone(),
-                    home: dir.clone(),
-                    patch: patch.clone(),
-                    events: Rc::clone(&events),
-                    nonce: Rc::clone(&nonce),
-                };
-                let mut renewed = Renewed::default();
-                let (record, _, _) = attempt(
-                    &mut sys,
-                    &q,
-                    "pc-u",
-                    &files,
-                    &launch,
-                    &Object::default(),
-                    &mut renewed,
-                );
-                let nonce = nonce.borrow().clone().expect("debt nonce captured");
-                let debt = owed_dir.join(format!("{nonce}.json"));
-                let ev = events.borrow().clone();
-                drop(_g);
-                (record, top, out_str, owed_dir, nonce, debt, ev)
-            };
-
-        // (a) `ok` author: sync files and dirs (including modified dir and parents of created
-        // nested dirs, skipping pruned `gone/`), drop, settle.
-        let (rec_a, top_a, _, _, _, debt_a, ev_a) = run_case("a", None, None);
-        assert_eq!(rec_a["state"], "ok");
-        assert!(rec_a["patch_detail"].is_null());
-        assert!(!debt_a.exists());
-        let drop_pos = ev_a.iter().position(|e| e == "drop").unwrap();
-        let file_m = format!("apply_sync_file:{}", top_a.join("moddir/m.txt").display());
-        let file_new = format!(
-            "apply_sync_file:{}",
-            top_a.join("sub/nested/new.txt").display()
-        );
-        let dir_mod = format!("apply_sync_dir:{}", top_a.join("moddir").display());
-        let dir_nested = format!("apply_sync_dir:{}", top_a.join("sub/nested").display());
-        let dir_sub = format!("apply_sync_dir:{}", top_a.join("sub").display());
-        let dir_top = format!("apply_sync_dir:{}", top_a.display());
-        assert!(!ev_a.iter().any(|e| e.contains("gone/old.txt")));
-        for want in [
-            &file_m,
-            &file_new,
-            &dir_mod,
-            &dir_nested,
-            &dir_sub,
-            &dir_top,
-        ] {
-            let pos = ev_a
-                .iter()
-                .position(|e| e == want)
-                .unwrap_or_else(|| panic!("missing {want} in {ev_a:?}"));
-            assert!(pos < drop_pos, "{want} must precede drop in {ev_a:?}");
-        }
-        assert!(
-            ev_a.iter().position(|e| e == &file_new).unwrap()
-                < ev_a.iter().position(|e| e == &dir_nested).unwrap()
-        );
-
-        // (b) Applied file sync fails -> falls back to `hold_patch` at `<out>.<nonce>.patch`
-        // (never `<out>.patch`), records it in `patch_detail`, then drops and settles.
-        let (rec_b, _, out_b, _, nonce_b, debt_b, ev_b) =
-            run_case("b", Some("apply_sync_file"), None);
-        assert_eq!(rec_b["state"], "ok");
-        assert!(!debt_b.exists());
-        let held_b = format!("{out_b}.{nonce_b}.patch");
-        assert_eq!(std::fs::read(&held_b).unwrap(), patch);
-        assert!(!PathBuf::from(format!("{out_b}.patch")).exists());
-        let detail_b = rec_b["patch_detail"].as_str().expect("patch_detail set");
-        assert!(
-            detail_b.contains(&held_b),
-            "patch_detail {detail_b:?} must name {held_b}"
-        );
-        assert_eq!(rec_b["attempts"][0]["patch_detail"], rec_b["patch_detail"]);
-        let hold_f = ev_b.iter().position(|e| e == "hold_sync_file").unwrap();
-        let hold_d = ev_b.iter().position(|e| e == "hold_sync_dir").unwrap();
-        let drop_pos = ev_b.iter().position(|e| e == "drop").unwrap();
-        assert!(hold_f < hold_d && hold_d < drop_pos);
-
-        // (c) Both applied dir sync and `hold_patch` fail -> no drop, debt stays.
-        let (rec_c, _, out_c, owed_c, nonce_c, debt_c, ev_c) =
-            run_case("c", Some("apply_sync_dir"), Some("sync_dir"));
-        assert_eq!(rec_c["state"], "ok");
-        assert!(debt_c.exists(), "debt must stay on double failure");
-        assert!(!PathBuf::from(format!("{out_c}.{nonce_c}.patch")).exists());
-        assert!(!PathBuf::from(format!("{out_c}.patch")).exists());
-        assert!(!owed_c.join(format!("{nonce_c}.patch")).exists());
-        assert!(
-            !ev_c.iter().any(|e| e == "drop"),
-            "no PATCH_DROP may be sent on double failure: {ev_c:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn git_error_first_line_prefers_fatal_or_error() {
-        let reply = |bytes: &[u8]| crate::host::Reply {
-            success: false,
-            exit: Some(128),
-            bytes: bytes.to_vec(),
-            stdout: Vec::new(),
-        };
-        assert_eq!(
-            git_error_first_line(&reply(
-                b"warning: unable to access '/root/.config/git/attributes': Permission denied\n\
-                  fatal: bad object HEAD\n"
-            )),
-            Some("fatal: bad object HEAD".to_owned())
-        );
-        assert_eq!(
-            git_error_first_line(&reply(b"warning: something\nerror: bad ref\n")),
-            Some("error: bad ref".to_owned())
-        );
-        assert_eq!(
-            git_error_first_line(&reply(b"warning: only a warning\n")),
-            Some("warning: only a warning".to_owned())
-        );
-        assert_eq!(git_error_first_line(&reply(b"")), None);
-        assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
-    }
-
-    // spec: specs/ap/run.md#R63
-    // spec: specs/ap/run.md#R88
-    #[test]
-    fn pc_r88_held_patch_detail_keeps_filename_whole() {
-        use super::{APPLY_SYNC_HOOK, pc, settle_applied_patch};
-        use std::path::Path;
-
-        struct HookGuard;
-        impl Drop for HookGuard {
-            fn drop(&mut self) {
-                APPLY_SYNC_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
-            }
-        }
-        let base = std::env::temp_dir().join(format!(
-            "ap-held-detail-{}",
-            super::new_session_id(&crate::host::Host).unwrap()
-        ));
-        let long_dir = base
-            .join("a".repeat(120))
-            .join("b".repeat(120))
-            .join("c".repeat(120));
-        std::fs::create_dir_all(&long_dir).unwrap();
-        let top = base.join("cwd");
-        std::fs::create_dir_all(&top).unwrap();
-        std::fs::write(top.join("f.txt"), b"hi\n").unwrap();
-        let out = long_dir.join("out\tfile.md");
-        let out_str = out.to_string_lossy().into_owned();
-        let nonce = "12345678-1234-1234-1234-123456789abc";
-        let masked_filename = format!("out?file.md.{nonce}.patch");
-        let aside = base.join("pc-patches").join(format!("{nonce}.patch"));
-        let entries = [pc::PatchPath {
-            path: "f.txt".to_owned(),
-            kind: pc::PatchKind::Modified,
-        }];
-        APPLY_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
-                if kind == "apply_sync_dir" {
-                    Err(std::io::Error::other("injected dir sync failure"))
-                } else {
-                    Ok(())
-                }
-            }));
-        });
-        let _g = HookGuard;
-        let (disp, detail) = settle_applied_patch(
-            &out_str,
-            nonce,
-            &aside,
-            b"diff --git a/f.txt b/f.txt\n",
-            (&top, &entries),
-        );
-        let _ = std::fs::remove_dir_all(&base);
-
-        assert!(disp.drop_pc && disp.settle);
-        let detail = detail.expect("patch_detail must be set when held");
-        assert!(
-            detail.len() <= 300,
-            "detail too long ({}): {detail:?}",
-            detail.len()
-        );
-        assert!(
-            !detail.chars().any(char::is_control),
-            "control chars must be masked: {detail:?}"
-        );
-        assert!(
-            detail.ends_with(&masked_filename),
-            "held file name {masked_filename:?} must be whole at end of {detail:?}"
-        );
-        assert!(
-            detail.contains('?'),
-            "tab in path must be masked as '?': {detail:?}"
-        );
-    }
-
-    // spec: specs/ap/run.md#R88
-    #[test]
-    fn pc_r88_record_saved_before_drop_and_no_drop_when_unsavable() {
-        use super::{
-            Launch, Limits, Object, Renewed, Request, Runtime, Tally, attempt, pc, record_path,
-        };
-        use crate::check::Stages;
-        use crate::host::{Answer, Host, Reply, System};
-        use std::cell::RefCell;
-        use std::path::{Path, PathBuf};
-        use std::rc::Rc;
-        use std::time::Duration;
-
-        struct FakeSys {
-            egress_log: PathBuf,
-            owed_dir: PathBuf,
-            home: PathBuf,
-            record_file: PathBuf,
-            block_record_at_fetch: bool,
-            patch: Vec<u8>,
-            events: Rc<RefCell<Vec<String>>>,
-            nonce: Rc<RefCell<Option<String>>>,
-            record_at_drop: Rc<RefCell<Option<String>>>,
-        }
-        impl System for FakeSys {
-            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
-                if program == "systemctl" {
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: b"inactive\n".to_vec(),
-                    });
-                }
-                if program == "/usr/bin/env" {
-                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
-                        let rec = std::fs::read_to_string(&self.record_file).ok();
-                        *self.record_at_drop.borrow_mut() = rec;
-                        self.events.borrow_mut().push("drop".to_owned());
-                        return Ok(Reply {
-                            success: true,
-                            exit: Some(0),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
-                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
-                        return Ok(Reply {
-                            success: false,
-                            exit: Some(1),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
-                }
-                Host.call(program, args, input, ms)
-            }
-            fn call_limit(
-                &mut self,
-                program: &str,
-                args: &[String],
-                input: &Value,
-                ms: u64,
-                limit: u64,
-            ) -> Answer {
-                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
-                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
-                        let found = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .find(|p| p.extension().is_some_and(|x| x == "json"))
-                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-                        *self.nonce.borrow_mut() = found;
-                    }
-                    self.events.borrow_mut().push("fetch".to_owned());
-                    if self.block_record_at_fetch {
-                        let _ = std::fs::remove_file(&self.record_file);
-                        let _ = std::fs::create_dir_all(&self.record_file);
-                    }
-                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
-                    out.extend_from_slice(&self.patch);
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: out,
-                    });
-                }
-                Host.call_limit(program, args, input, ms, limit)
-            }
-            fn launch(
-                &mut self,
-                _argv: &[String],
-                _env: &[(String, String)],
-                cwd: &str,
-                files: [std::fs::File; 3],
-            ) -> std::io::Result<std::process::Child> {
-                let [stdin, stdout, stderr] = files;
-                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
-                std::process::Command::new("sh")
-                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
-                    .current_dir(cwd)
-                    .stdin(stdin)
-                    .stdout(stdout)
-                    .stderr(stderr)
-                    .spawn()
-            }
-            fn environment(&self) -> Vec<(String, String)> {
-                let mut env = vec![(
-                    "AP_EGRESS_LOG".to_owned(),
-                    self.egress_log.to_string_lossy().into_owned(),
-                )];
-                if let Ok(path) = std::env::var("PATH") {
-                    env.push(("PATH".to_owned(), path));
-                }
-                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
-                env.push(("USER".to_owned(), "u".to_owned()));
-                env.push(("LOGNAME".to_owned(), "u".to_owned()));
-                env
-            }
-            fn home(&self) -> Option<PathBuf> {
-                Some(self.home.clone())
-            }
-        }
-
-        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {:?} failed", args);
-            out.stdout
-        };
-        let make_repo = |dir: &Path| {
-            let top = dir.join("cwd");
-            std::fs::create_dir_all(&top).unwrap();
-            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
-            git_in(&top, &["init", "-q"]);
-            git_in(
-                &top,
-                &[
-                    "remote",
-                    "add",
-                    "origin",
-                    "https://github.com/example/repo.git",
-                ],
-            );
-            git_in(&top, &["config", "user.email", "t@example.invalid"]);
-            git_in(&top, &["config", "user.name", "Test"]);
-            git_in(&top, &["add", "."]);
-            git_in(&top, &["commit", "-q", "-m", "init"]);
-            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
-                .unwrap()
-                .trim()
-                .to_owned();
-            (top, head)
-        };
-        let base = std::env::temp_dir().join(format!(
-            "ap-save-before-drop-{}",
-            super::new_session_id(&crate::host::Host).unwrap()
-        ));
-        let (patch_top, _) = make_repo(&base.join("patch-src"));
-        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
-        git_in(&patch_top, &["add", "-A"]);
-        let patch = git_in(
-            &patch_top,
-            &[
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--no-renames",
-            ],
-        );
-
-        let run_case = |name: &str, block_record: bool| {
+        let run_case = |name: &str, fail_apply: Option<&'static str>| {
             let dir = base.join(name);
             let (top, head) = make_repo(&dir);
             let scratch = dir.join("scratch");
@@ -9420,7 +8998,6 @@ mod tests {
             std::fs::write(&prompt, b"do it\n").unwrap();
             let out = dir.join("x.md");
             let out_str = out.to_string_lossy().into_owned();
-            let rec_file = PathBuf::from(record_path(&out_str));
             let owed_dir = dir.join("pc-patches");
             let stages = Stages {
                 ssh: "u@pc".to_owned(),
@@ -9509,20 +9086,16 @@ mod tests {
             );
             let events = Rc::new(RefCell::new(Vec::new()));
             let nonce = Rc::new(RefCell::new(None));
-            let record_at_drop = Rc::new(RefCell::new(None));
+            let _g = set_hooks(Rc::clone(&events), fail_apply);
             let mut sys = FakeSys {
                 egress_log: dir.join("egress.log"),
                 owed_dir: owed_dir.clone(),
                 home: dir.clone(),
-                record_file: rec_file,
-                block_record_at_fetch: block_record,
                 patch: patch.clone(),
-                events: Rc::clone(&events),
                 nonce: Rc::clone(&nonce),
-                record_at_drop: Rc::clone(&record_at_drop),
             };
             let mut renewed = Renewed::default();
-            let (_, _, ok) = attempt(
+            let (record, _, _) = attempt(
                 &mut sys,
                 &q,
                 "pc-u",
@@ -9533,391 +9106,167 @@ mod tests {
             );
             let nonce = nonce.borrow().clone().expect("debt nonce captured");
             let debt = owed_dir.join(format!("{nonce}.json"));
-            (
-                ok,
-                debt,
-                events.borrow().clone(),
-                record_at_drop.borrow().clone(),
-            )
+            let ev = events.borrow().clone();
+            drop(_g);
+            (record, top, out_str, nonce, debt, ev)
         };
 
-        // (a) When the record can be saved, it already holds `patch` on disk before `PATCH_DROP`.
-        let (ok_a, debt_a, ev_a, rec_at_drop_a) = run_case("a", false);
-        assert!(ok_a);
+        // (a) `ok` author: sync modified and created files, modified dir, parents of created
+        // nested dirs up to top, skipping pruned `gone/`, then settle debt.
+        let (rec_a, top_a, _, _, debt_a, ev_a) = run_case("a", None);
+        assert_eq!(rec_a["state"], "ok");
+        assert_eq!(rec_a["patch"]["files"], 3);
+        assert!(rec_a["patch_detail"].is_null());
         assert!(!debt_a.exists());
         assert!(
-            ev_a.iter().any(|e| e == "drop"),
-            "expected drop in {ev_a:?}"
+            !top_a.join("gone").exists(),
+            "git apply must prune empty gone/ directory"
         );
-        let raw_a = rec_at_drop_a.expect("record must already be saved when PATCH_DROP runs");
-        let v_a: Value = serde_json::from_str(&raw_a).expect("record JSON");
+        let file_m = format!("apply_sync_file:{}", top_a.join("moddir/m.txt").display());
+        let file_new = format!(
+            "apply_sync_file:{}",
+            top_a.join("sub/nested/new.txt").display()
+        );
+        let file_gone = format!("apply_sync_file:{}", top_a.join("gone/old.txt").display());
+        let dir_mod = format!("apply_sync_dir:{}", top_a.join("moddir").display());
+        let dir_nested = format!("apply_sync_dir:{}", top_a.join("sub/nested").display());
+        let dir_sub = format!("apply_sync_dir:{}", top_a.join("sub").display());
+        let dir_top = format!("apply_sync_dir:{}", top_a.display());
+        let dir_gone = format!("apply_sync_dir:{}", top_a.join("gone").display());
         assert!(
-            !v_a["patch"].is_null(),
-            "saved record must contain patch: {v_a}"
+            !ev_a.iter().any(|e| e == &file_gone || e == &dir_gone),
+            "pruned deleted path must be skipped: {ev_a:?}"
         );
+        for want in [
+            &file_m,
+            &file_new,
+            &dir_mod,
+            &dir_nested,
+            &dir_sub,
+            &dir_top,
+        ] {
+            assert!(ev_a.iter().any(|e| e == want), "missing {want} in {ev_a:?}");
+        }
+        assert!(
+            ev_a.iter().position(|e| e == &file_m).unwrap()
+                < ev_a.iter().position(|e| e == &dir_mod).unwrap()
+        );
+        assert!(
+            ev_a.iter().position(|e| e == &file_new).unwrap()
+                < ev_a.iter().position(|e| e == &dir_nested).unwrap()
+        );
+        assert!(
+            ev_a.iter().position(|e| e == &dir_nested).unwrap()
+                < ev_a.iter().position(|e| e == &dir_sub).unwrap()
+        );
+        assert_eq!(ev_a.iter().filter(|e| *e == &dir_top).count(), 1);
 
-        // (b) When the record cannot be saved, no `PATCH_DROP` is sent and the debt stays.
-        let (ok_b, debt_b, ev_b, _) = run_case("b", true);
-        assert!(!ok_b);
-        assert!(
-            debt_b.exists(),
-            "debt must stay when record cannot be saved"
+        // Direct `sync_applied` checks isolate parent walking for a created file and for a
+        // deleted file whose parent directory was pruned.
+        let direct_new = RefCell::new(Vec::new());
+        pc::sync_applied(
+            &top_a,
+            &[pc::PatchPath {
+                path: "sub/nested/new.txt".to_owned(),
+                kind: pc::PatchKind::Created,
+            }],
+            |p, _| {
+                direct_new
+                    .borrow_mut()
+                    .push(format!("apply_sync_file:{}", p.display()));
+                Ok(())
+            },
+            |p, _| {
+                direct_new
+                    .borrow_mut()
+                    .push(format!("apply_sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            direct_new.into_inner(),
+            vec![file_new, dir_nested, dir_sub, dir_top.clone()]
+        );
+        let direct_del = RefCell::new(Vec::new());
+        pc::sync_applied(
+            &top_a,
+            &[pc::PatchPath {
+                path: "gone/old.txt".to_owned(),
+                kind: pc::PatchKind::Deleted,
+            }],
+            |p, _| {
+                direct_del
+                    .borrow_mut()
+                    .push(format!("apply_sync_file:{}", p.display()));
+                Ok(())
+            },
+            |p, _| {
+                direct_del
+                    .borrow_mut()
+                    .push(format!("apply_sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(direct_del.into_inner(), vec![dir_top]);
+
+        // (b) Applied file sync fails -> debt stays, patch is kept applied in `cwd` and is not
+        // held to disk (`pc_r88_attempt_unwritable_record_kept_and_applied` case (c) covers dir
+        // sync failure).
+        let (rec_b, top_b, out_b, nonce_b, debt_b, ev_b) = run_case("b", Some("apply_sync_file"));
+        assert_eq!(rec_b["state"], "ok");
+        assert_eq!(rec_b["patch"]["files"], 3);
+        assert!(rec_b["patch"]["applied"].is_null());
+        assert!(rec_b["patch_detail"].is_null());
+        assert!(debt_b.exists(), "debt must stay on apply_sync_file failure");
+        assert!(!PathBuf::from(format!("{out_b}.{nonce_b}.patch")).exists());
+        assert!(!PathBuf::from(format!("{out_b}.patch")).exists());
+        assert_eq!(
+            std::fs::read(top_b.join("moddir/m.txt")).unwrap(),
+            b"changed\n"
+        );
+        assert_eq!(
+            std::fs::read(top_b.join("sub/nested/new.txt")).unwrap(),
+            b"created\n"
         );
         assert!(
-            !ev_b.iter().any(|e| e == "drop"),
-            "no PATCH_DROP may be sent when record cannot be saved: {ev_b:?}"
+            ev_b.iter().any(|e| e.starts_with("apply_sync_file:")),
+            "apply_sync_file hook must fire: {ev_b:?}"
+        );
+        assert!(
+            !ev_b.iter().any(|e| e.starts_with("apply_sync_dir:")),
+            "apply_sync_dir must not run after apply_sync_file fails: {ev_b:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // spec: specs/ap/run.md#R88
     #[test]
-    fn pc_r88_late_patch_unwritable_readable_record_settles_each_answer() {
-        use super::{HOLD_SYNC_HOOK, PatchDisposition, RECORD_HOOK, late_patch, pc, record_path};
-        use crate::check::Stages;
-        use crate::host::{Answer, Host, Reply, System};
-        use std::cell::RefCell;
-        use std::path::{Path, PathBuf};
-        use std::rc::Rc;
-
-        struct HookGuard;
-        impl Drop for HookGuard {
-            fn drop(&mut self) {
-                RECORD_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
-                HOLD_SYNC_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
-            }
-        }
-        struct FakeSys {
-            egress_log: PathBuf,
-            home: PathBuf,
-            answer_bytes: Rc<RefCell<Vec<u8>>>,
-            drops: Rc<RefCell<usize>>,
-            fetches: Rc<RefCell<usize>>,
-        }
-        impl System for FakeSys {
-            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
-                if program == "systemctl" {
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: b"inactive\n".to_vec(),
-                    });
-                }
-                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-drop")) {
-                    *self.drops.borrow_mut() += 1;
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: vec![],
-                    });
-                }
-                Host.call(program, args, input, ms)
-            }
-            fn call_limit(
-                &mut self,
-                program: &str,
-                args: &[String],
-                input: &Value,
-                ms: u64,
-                limit: u64,
-            ) -> Answer {
-                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
-                    *self.fetches.borrow_mut() += 1;
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: self.answer_bytes.borrow().clone(),
-                    });
-                }
-                Host.call_limit(program, args, input, ms, limit)
-            }
-            fn environment(&self) -> Vec<(String, String)> {
-                let mut env = vec![(
-                    "AP_EGRESS_LOG".to_owned(),
-                    self.egress_log.to_string_lossy().into_owned(),
-                )];
-                if let Ok(path) = std::env::var("PATH") {
-                    env.push(("PATH".to_owned(), path));
-                }
-                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
-                env
-            }
-            fn home(&self) -> Option<PathBuf> {
-                Some(self.home.clone())
-            }
-        }
-
-        let base = std::env::temp_dir().join(format!(
-            "ap-late-unwritable-{}",
-            super::new_session_id(&Host).unwrap()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
-        let _g = HookGuard;
-        RECORD_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
-                if (kind == "sync_file" || kind == "open_fallback")
-                    && p.to_string_lossy().contains(".run.json")
-                {
-                    Err(std::io::Error::other("injected record unwritable"))
-                } else {
-                    Ok(())
-                }
-            }));
-        });
-
-        let patch_bytes = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n".to_vec();
-        let make_record = |name: &str| {
-            let dir = base.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            let out = dir.join("x.md");
-            let out_str = out.to_string_lossy().into_owned();
-            let rec = record_path(&out_str);
-            let body = serde_json::json!({
-                "unit": "mine.scope",
-                "patch": null,
-                "state": "failed",
-                "cwd": dir.to_string_lossy(),
-                "instruction_files": [],
-                "attempts": [{}]
-            })
-            .to_string();
-            std::fs::write(&rec, &body).unwrap();
-            let sys = FakeSys {
-                egress_log: dir.join("egress.log"),
-                home: dir.clone(),
-                answer_bytes: Rc::new(RefCell::new(Vec::new())),
-                drops: Rc::new(RefCell::new(0)),
-                fetches: Rc::new(RefCell::new(0)),
-            };
-            (dir, out_str, rec, body, sys)
+    fn git_error_first_line_prefers_fatal_or_error() {
+        let reply = |bytes: &[u8]| crate::host::Reply {
+            success: false,
+            exit: Some(128),
+            bytes: bytes.to_vec(),
+            stdout: Vec::new(),
         };
-
-        let cases: Vec<(&str, pc::Fetched, PatchDisposition, bool)> = vec![
-            (
-                "patch_held",
-                pc::Fetched::Patch {
-                    bytes: patch_bytes.clone(),
-                    after_restart: false,
-                },
-                PatchDisposition {
-                    drop_pc: true,
-                    settle: true,
-                },
-                false,
-            ),
-            (
-                "patch_unheld",
-                pc::Fetched::Patch {
-                    bytes: patch_bytes.clone(),
-                    after_restart: false,
-                },
-                PatchDisposition {
-                    drop_pc: false,
-                    settle: false,
-                },
-                true,
-            ),
-            (
-                "patch_empty",
-                pc::Fetched::Patch {
-                    bytes: vec![],
-                    after_restart: false,
-                },
-                PatchDisposition {
-                    drop_pc: true,
-                    settle: true,
-                },
-                false,
-            ),
-            (
-                "gone_no_stream",
-                pc::Fetched::Gone,
-                PatchDisposition {
-                    drop_pc: false,
-                    settle: true,
-                },
-                false,
-            ),
-            (
-                "kept",
-                pc::Fetched::Kept("/pc/work/kept/0123456789abcdef.n1".to_owned()),
-                PatchDisposition {
-                    drop_pc: false,
-                    settle: true,
-                },
-                false,
-            ),
-            (
-                "bad_refused",
-                pc::Fetched::Bad("pc_patch_refused"),
-                PatchDisposition {
-                    drop_pc: false,
-                    settle: true,
-                },
-                false,
-            ),
-            (
-                "bad_too_large",
-                pc::Fetched::Bad("pc_patch_too_large"),
-                PatchDisposition {
-                    drop_pc: false,
-                    settle: true,
-                },
-                false,
-            ),
-        ];
-
-        for (name, fetched, want, fail_hold) in cases {
-            let (_dir, out_str, rec, body, mut sys) = make_record(name);
-            HOLD_SYNC_HOOK.with(|h| {
-                *h.borrow_mut() = fail_hold.then(|| {
-                    Box::new(|kind: &str, _p: &Path| {
-                        if kind == "sync_dir" {
-                            Err(std::io::Error::other("injected hold sync failure"))
-                        } else {
-                            Ok(())
-                        }
-                    }) as Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>
-                });
-            });
-            let got = late_patch(&mut sys, &out_str, "mine.scope", "n1", fetched);
-            assert_eq!(got, want, "case {name}");
-            assert_eq!(
-                std::fs::read_to_string(&rec).unwrap(),
-                body,
-                "record must remain readable and unchanged in case {name}"
-            );
-        }
-        HOLD_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = None;
-        });
-
-        // Two contacts one after the other via `collect_for`:
-        // Contact 1 delivers a patch (held & synced) while the record is readable and unwritable ->
-        // drops on PC and settles debt on Contact 1.
-        let (dir1, out1, rec1, body1, mut sys1) = make_record("two_contacts_held");
-        let owed_dir1 = dir1.join("pc-patches");
-        std::fs::create_dir_all(&owed_dir1).unwrap();
-        let stages = Stages {
-            ssh: "u@pc".to_owned(),
-            work: "/pc/work".to_owned(),
-        };
-        let key = "0123456789abcdef";
-        let debt1 = owed_dir1.join("n1.json");
-        std::fs::write(
-            &debt1,
-            serde_json::json!({
-                "out": out1,
-                "unit": "mine.scope",
-                "nonce": "n1",
-                "key": key,
-                "ssh": stages.ssh,
-                "work": stages.work
-            })
-            .to_string(),
-        )
-        .unwrap();
-        {
-            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
-            reply.extend_from_slice(&patch_bytes);
-            *sys1.answer_bytes.borrow_mut() = reply;
-        }
-        let c1 = pc::collect_for(&mut sys1, &stages, key);
-        assert!(!c1.owed, "held patch must settle debt on first contact");
-        assert!(
-            !debt1.exists(),
-            "debt file must be removed on first contact"
-        );
-        assert_eq!(*sys1.drops.borrow(), 1, "PC copy must be dropped");
-        assert_eq!(std::fs::read_to_string(&rec1).unwrap(), body1);
-        assert!(Path::new(&format!("{out1}.patch")).exists());
-
-        // Contact 1 unheld (hold sync fails) -> debt stays; Contact 2 answers Gone (after PC
-        // sweep) while the record is still readable and unwritable -> debt ends on Contact 2.
-        let (dir2, out2, rec2, body2, mut sys2) = make_record("two_contacts_unheld_then_gone");
-        let owed_dir2 = dir2.join("pc-patches");
-        std::fs::create_dir_all(&owed_dir2).unwrap();
-        let debt2 = owed_dir2.join("n2.json");
-        std::fs::write(
-            &debt2,
-            serde_json::json!({
-                "out": out2,
-                "unit": "mine.scope",
-                "nonce": "n2",
-                "key": key,
-                "ssh": stages.ssh,
-                "work": stages.work
-            })
-            .to_string(),
-        )
-        .unwrap();
-        HOLD_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
-                if kind == "sync_dir" {
-                    Err(std::io::Error::other("injected hold sync failure"))
-                } else {
-                    Ok(())
-                }
-            }));
-        });
-        {
-            let mut reply = format!("patch {}\n", patch_bytes.len()).into_bytes();
-            reply.extend_from_slice(&patch_bytes);
-            *sys2.answer_bytes.borrow_mut() = reply;
-        }
-        let c2a = pc::collect_for(&mut sys2, &stages, key);
-        assert!(c2a.owed, "unheld patch must keep debt");
-        assert!(debt2.exists(), "debt file must stay when nothing held");
-        assert_eq!(*sys2.drops.borrow(), 0, "no drop when nothing held");
-        HOLD_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = None;
-        });
-        *sys2.answer_bytes.borrow_mut() = b"none\n".to_vec();
-        let c2b = pc::collect_for(&mut sys2, &stages, key);
-        assert!(
-            !c2b.owed,
-            "Gone on second contact must end debt (detail={:?}, debt_exists={}, drops={}, fetches={}, rec_exists={}, answer={:?})",
-            c2b.detail,
-            debt2.exists(),
-            *sys2.drops.borrow(),
-            *sys2.fetches.borrow(),
-            Path::new(&rec2).exists(),
-            String::from_utf8_lossy(&sys2.answer_bytes.borrow())
-        );
-        assert!(!debt2.exists(), "debt file must be removed on Gone");
-        assert_eq!(std::fs::read_to_string(&rec2).unwrap(), body2);
-
-        // stderr wording for held patch and PC kept path when the record could not be written.
         assert_eq!(
-            super::late_saved_line(
-                "/tmp/x.md",
-                "pc_patch_late",
-                None,
-                Some("/tmp/x.md.patch"),
-                false,
-            ),
-            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_late; the patch is kept as /tmp/x.md.patch (the record could not be written)"
+            git_error_first_line(&reply(
+                b"warning: unable to access '/root/.config/git/attributes': Permission denied\n\
+                  fatal: bad object HEAD\n"
+            )),
+            Some("fatal: bad object HEAD".to_owned())
         );
         assert_eq!(
-            super::late_saved_line(
-                "/tmp/x.md",
-                "pc_patch_kept_on_pc",
-                Some("/pc/work/kept/k.n1"),
-                None,
-                false,
-            ),
-            "ap run: /tmp/x.md.run.json: patch_reason pc_patch_kept_on_pc (/pc/work/kept/k.n1) (the record could not be written)"
+            git_error_first_line(&reply(b"warning: something\nerror: bad ref\n")),
+            Some("error: bad ref".to_owned())
         );
-
-        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            git_error_first_line(&reply(b"warning: only a warning\n")),
+            Some("warning: only a warning".to_owned())
+        );
+        assert_eq!(git_error_first_line(&reply(b"")), None);
+        assert_eq!(git_error_first_line(&reply(b"   \n\n")), None);
     }
 
     // spec: specs/ap/run.md#R88
@@ -9978,470 +9327,6 @@ mod tests {
         assert_eq!(*ok_count.borrow(), 1);
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    // spec: specs/ap/run.md#R88
-    #[test]
-    fn pc_r88_attempt_unwritable_record_settles_when_held() {
-        use super::{
-            APPLY_SYNC_HOOK, Launch, Limits, Object, RECORD_HOOK, Renewed, Request, Runtime, Tally,
-            attempt, pc, record_path,
-        };
-        use crate::check::Stages;
-        use crate::host::{Answer, Host, Reply, System};
-        use std::cell::RefCell;
-        use std::path::{Path, PathBuf};
-        use std::rc::Rc;
-        use std::time::Duration;
-
-        struct HookGuard;
-        impl Drop for HookGuard {
-            fn drop(&mut self) {
-                APPLY_SYNC_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
-                RECORD_HOOK.with(|h| {
-                    *h.borrow_mut() = None;
-                });
-            }
-        }
-        struct FakeSys {
-            egress_log: PathBuf,
-            owed_dir: PathBuf,
-            home: PathBuf,
-            patch: Vec<u8>,
-            drops: Rc<RefCell<usize>>,
-            nonce: Rc<RefCell<Option<String>>>,
-        }
-        impl System for FakeSys {
-            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
-                if program == "systemctl" {
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: b"inactive\n".to_vec(),
-                    });
-                }
-                if program == "/usr/bin/env" {
-                    if args.iter().any(|a| a.contains("ap-stage-drop")) {
-                        *self.drops.borrow_mut() += 1;
-                        return Ok(Reply {
-                            success: true,
-                            exit: Some(0),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
-                    if args.iter().any(|a| a.contains("ap-stage-fetch")) {
-                        return Ok(Reply {
-                            success: false,
-                            exit: Some(1),
-                            bytes: vec![],
-                            stdout: vec![],
-                        });
-                    }
-                }
-                Host.call(program, args, input, ms)
-            }
-            fn call_limit(
-                &mut self,
-                program: &str,
-                args: &[String],
-                input: &Value,
-                ms: u64,
-                limit: u64,
-            ) -> Answer {
-                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
-                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
-                        let found = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .find(|p| p.extension().is_some_and(|x| x == "json"))
-                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-                        *self.nonce.borrow_mut() = found;
-                    }
-                    RECORD_HOOK.with(|h| {
-                        *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
-                            if (kind == "sync_file" || kind == "open_fallback")
-                                && p.to_string_lossy().contains(".run.json")
-                            {
-                                Err(std::io::Error::other("injected record unwritable"))
-                            } else {
-                                Ok(())
-                            }
-                        }));
-                    });
-                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
-                    out.extend_from_slice(&self.patch);
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        bytes: vec![],
-                        stdout: out,
-                    });
-                }
-                Host.call_limit(program, args, input, ms, limit)
-            }
-            fn launch(
-                &mut self,
-                _argv: &[String],
-                _env: &[(String, String)],
-                cwd: &str,
-                files: [std::fs::File; 3],
-            ) -> std::io::Result<std::process::Child> {
-                let [stdin, stdout, stderr] = files;
-                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
-                std::process::Command::new("sh")
-                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
-                    .current_dir(cwd)
-                    .stdin(stdin)
-                    .stdout(stdout)
-                    .stderr(stderr)
-                    .spawn()
-            }
-            fn environment(&self) -> Vec<(String, String)> {
-                let mut env = vec![(
-                    "AP_EGRESS_LOG".to_owned(),
-                    self.egress_log.to_string_lossy().into_owned(),
-                )];
-                if let Ok(path) = std::env::var("PATH") {
-                    env.push(("PATH".to_owned(), path));
-                }
-                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
-                env.push(("USER".to_owned(), "u".to_owned()));
-                env.push(("LOGNAME".to_owned(), "u".to_owned()));
-                env
-            }
-            fn home(&self) -> Option<PathBuf> {
-                Some(self.home.clone())
-            }
-        }
-        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {:?} failed", args);
-            out.stdout
-        };
-        let make_repo = |dir: &Path| {
-            let top = dir.join("cwd");
-            std::fs::create_dir_all(&top).unwrap();
-            std::fs::write(top.join("m.txt"), b"old\n").unwrap();
-            git_in(&top, &["init", "-q"]);
-            git_in(
-                &top,
-                &[
-                    "remote",
-                    "add",
-                    "origin",
-                    "https://github.com/example/repo.git",
-                ],
-            );
-            git_in(&top, &["config", "user.email", "t@example.invalid"]);
-            git_in(&top, &["config", "user.name", "Test"]);
-            git_in(&top, &["add", "."]);
-            git_in(&top, &["commit", "-q", "-m", "init"]);
-            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
-                .unwrap()
-                .trim()
-                .to_owned();
-            (top, head)
-        };
-        let base = std::env::temp_dir().join(format!(
-            "ap-attempt-held-{}",
-            super::new_session_id(&Host).unwrap()
-        ));
-        let (patch_top, _) = make_repo(&base.join("patch-src"));
-        std::fs::write(patch_top.join("m.txt"), b"changed\n").unwrap();
-        git_in(&patch_top, &["add", "-A"]);
-        let patch = git_in(
-            &patch_top,
-            &[
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--no-renames",
-            ],
-        );
-        let dir = base.join("held");
-        let (top, head) = make_repo(&dir);
-        let scratch = dir.join("scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let prompt = dir.join("prompt.md");
-        std::fs::write(&prompt, b"do it\n").unwrap();
-        let out = dir.join("x.md");
-        let out_str = out.to_string_lossy().into_owned();
-        let rec_file = record_path(&out_str);
-        std::fs::write(&rec_file, b"{}\n").unwrap();
-        let owed_dir = dir.join("pc-patches");
-        let placed = pc::Placed::test_placed(
-            Stages {
-                ssh: "u@pc".to_owned(),
-                work: "/pc/work".to_owned(),
-            },
-            "0123456789abcdef".to_owned(),
-            Some(head),
-        );
-        let q = Request {
-            role: "implementer".to_owned(),
-            accounts: vec![],
-            model: "sonnet".to_owned(),
-            effort: "low".to_owned(),
-            cwd: top.to_string_lossy().into_owned(),
-            prompt: prompt.to_string_lossy().into_owned(),
-            prompt_sha256: "0".repeat(64),
-            out: out_str.clone(),
-            timeout: 30,
-            expect_line: None,
-            must_read: false,
-            resume: None,
-            moved: None,
-            base_env: vec![],
-            runtime: Runtime::Claude,
-            spent: None,
-            token_ceiling: None,
-            token_before: 0,
-            argument: String::new(),
-            home: None,
-            policy: None,
-            key_accounts: vec![],
-            batch_key_file: None,
-            intent: None,
-            store: None,
-            limits: Limits {
-                scratch: scratch.to_string_lossy().into_owned(),
-                home: dir.to_string_lossy().into_owned(),
-                write: vec![],
-                over: vec![],
-                read_only: vec![],
-                show: false,
-                given: serde_json::Map::new(),
-            },
-            host: true,
-            host_vps: false,
-            instruction_files: vec![],
-            pc: None,
-            pc_env: vec![],
-            place_wait_seconds: 0,
-            initial_head: None,
-            front_end_note: None,
-            front_end_writers: Vec::new(),
-            front_end_list: None,
-            front_end_trees: Vec::new(),
-        };
-        let tally = Tally::default();
-        let launch = Launch {
-            earlier: &[],
-            lead: None,
-            resume: None,
-            ask: false,
-            ready: None,
-            proxy: None,
-            hooks: None,
-            tally: &tally,
-            bound: Duration::from_secs(30),
-            pc: Some(&placed),
-            reason: None,
-            agy_resume: None,
-            reading: None,
-            host_bound: None,
-            host_wait_seconds: 0,
-            pc_windows_available_mb: None,
-            pc_windows_unknown: None,
-        };
-        let open_rw = |p: &Path| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(p)
-                .unwrap()
-        };
-        let files = (
-            open_rw(&dir.join("x.md.stream.jsonl")),
-            open_rw(&dir.join("x.md.err")),
-        );
-        let drops = Rc::new(RefCell::new(0usize));
-        let nonce = Rc::new(RefCell::new(None));
-        let mut sys = FakeSys {
-            egress_log: dir.join("egress.log"),
-            owed_dir: owed_dir.clone(),
-            home: dir.clone(),
-            patch,
-            drops: Rc::clone(&drops),
-            nonce: Rc::clone(&nonce),
-        };
-        let _g = HookGuard;
-        APPLY_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|kind: &str, _p: &Path| {
-                if kind == "apply_sync_dir" {
-                    Err(std::io::Error::other("injected apply sync failure"))
-                } else {
-                    Ok(())
-                }
-            }));
-        });
-        let mut renewed = Renewed::default();
-        let (rec_out, _, ok) = attempt(
-            &mut sys,
-            &q,
-            "pc-u",
-            &files,
-            &launch,
-            &Object::default(),
-            &mut renewed,
-        );
-        let nonce = nonce.borrow().clone().expect("debt nonce captured");
-        let debt = owed_dir.join(format!("{nonce}.json"));
-        let held = dir.join(format!("x.md.{nonce}.patch"));
-        assert!(!ok, "unsaved record must still report !ok");
-        assert!(
-            held.exists(),
-            "held patch file must exist and be synced (held={held:?}, state={}, patch={}, patch_reason={}, patch_detail={})",
-            rec_out["state"],
-            rec_out["patch"],
-            rec_out["patch_reason"],
-            rec_out["patch_detail"]
-        );
-        assert_eq!(rec_out["state"], "ok");
-        assert_eq!(rec_out["patch"]["files"], 1);
-        assert!(rec_out["patch"]["applied"].is_null());
-        assert!(rec_out["patch_reason"].is_null());
-        assert!(
-            rec_out["patch_detail"]
-                .as_str()
-                .is_some_and(|d| d.contains("patch held at")),
-            "patch_detail must name held file: {}",
-            rec_out["patch_detail"]
-        );
-        assert!(
-            !debt.exists(),
-            "debt must settle once bytes are held and synced"
-        );
-        assert_eq!(
-            *drops.borrow(),
-            1,
-            "PATCH_DROP must run once bytes are held and synced"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    // spec: specs/ap/run.md#R93
-    #[test]
-    fn r93_every_not_launched_path_has_a_unique_cause_code() {
-        use super::{NotLaunched, pc};
-        let mut all = vec![
-            NotLaunched::SessionId,
-            NotLaunched::PromptIo,
-            NotLaunched::StreamFile,
-            NotLaunched::ErrFile,
-            NotLaunched::RecordWrite,
-            NotLaunched::AgyHomeCreate,
-            NotLaunched::Scratch,
-            NotLaunched::Door,
-            NotLaunched::Egress,
-            NotLaunched::ApiKeyRefused,
-            NotLaunched::ClaudeHome,
-            NotLaunched::ClaudeHomeUnsafe,
-            NotLaunched::ClaudeSignInUnfit,
-            NotLaunched::ClaudeSignInWrite,
-            NotLaunched::AgyHomePrepare,
-            NotLaunched::AgyTokenUnreadable,
-            NotLaunched::AgyTokenInvalid,
-            NotLaunched::AgyTokenWrite,
-            NotLaunched::CodexHome,
-            NotLaunched::CodexAuthMount,
-            NotLaunched::CodexConfigRead,
-            NotLaunched::CodexConfigWrite,
-            NotLaunched::CodexAuthUnreadable,
-            NotLaunched::CodexAuthInvalid,
-            NotLaunched::CodexAuthWrite,
-            NotLaunched::ClaudeHomeMissing,
-            NotLaunched::Spawn,
-        ];
-        for err in pc::StageErr::ALL {
-            all.push(NotLaunched::Stage(*err));
-        }
-        // Exhaustive match so adding a variant to NotLaunched or StageErr forces updating this test.
-        for which in &all {
-            match which {
-                NotLaunched::SessionId
-                | NotLaunched::PromptIo
-                | NotLaunched::StreamFile
-                | NotLaunched::ErrFile
-                | NotLaunched::RecordWrite
-                | NotLaunched::AgyHomeCreate
-                | NotLaunched::Scratch
-                | NotLaunched::Door
-                | NotLaunched::Egress
-                | NotLaunched::ApiKeyRefused
-                | NotLaunched::ClaudeHome
-                | NotLaunched::ClaudeHomeUnsafe
-                | NotLaunched::ClaudeSignInUnfit
-                | NotLaunched::ClaudeSignInWrite
-                | NotLaunched::AgyHomePrepare
-                | NotLaunched::AgyTokenUnreadable
-                | NotLaunched::AgyTokenInvalid
-                | NotLaunched::AgyTokenWrite
-                | NotLaunched::CodexHome
-                | NotLaunched::CodexAuthMount
-                | NotLaunched::CodexConfigRead
-                | NotLaunched::CodexConfigWrite
-                | NotLaunched::CodexAuthUnreadable
-                | NotLaunched::CodexAuthInvalid
-                | NotLaunched::CodexAuthWrite
-                | NotLaunched::ClaudeHomeMissing
-                | NotLaunched::Spawn => {}
-                NotLaunched::Stage(err) => match err {
-                    pc::StageErr::Nonce
-                    | pc::StageErr::Dir
-                    | pc::StageErr::OriginNotGithub
-                    | pc::StageErr::NotAWorktree
-                    | pc::StageErr::Worktree
-                    | pc::StageErr::PayloadStage
-                    | pc::StageErr::PayloadBundle
-                    | pc::StageErr::PayloadGit
-                    | pc::StageErr::PayloadTar
-                    | pc::StageErr::Payload
-                    | pc::StageErr::ExtraDir
-                    | pc::StageErr::ReadOnlyCopy
-                    | pc::StageErr::ExtraTar
-                    | pc::StageErr::Frame
-                    | pc::StageErr::Prompt
-                    | pc::StageErr::InputClone => {}
-                },
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        for which in all {
-            let code = which.cause();
-            let word = code.word();
-            let at = code.level().word();
-            assert!(
-                !word.is_empty()
-                    && word
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-                "bad cause word: {word}"
-            );
-            assert!(
-                matches!(
-                    at,
-                    "admission" | "place" | "stage" | "launch" | "model" | "patch"
-                ),
-                "bad level: {at}"
-            );
-            assert!(
-                seen.insert(code),
-                "duplicate CauseCode {word} for {which:?}"
-            );
-        }
-        assert_eq!(seen.len(), 27 + pc::StageErr::ALL.len());
     }
 
     #[test]

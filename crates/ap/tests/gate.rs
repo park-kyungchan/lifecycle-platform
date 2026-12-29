@@ -492,6 +492,91 @@ fn a_check_that_never_ends_times_out() {
     assert_eq!(gh.clock, Duration::from_secs(120));
 }
 
+// spec: specs/ap/gate.md#R6
+/// No run of the required workflow at any reading for three minutes ends `check_absent` (exit 11)
+/// with a hint, instead of waiting to `check_minutes`.
+#[test]
+fn no_run_ends_check_absent_after_three_minutes() {
+    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![], vec![])]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_absent"), 11), "{v}");
+    assert_eq!(
+        v["hint"],
+        "no run of the required workflow stood for this head for three minutes. Usual causes: the repository has no such workflow, the pull request has a conflict or comes from a fork. If you just pushed, ask again",
+        "{v}"
+    );
+    assert_eq!(gh.clock, Duration::from_secs(180));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run that waits past 180 s, followed by one empty reading and then a pass, ends `passed`:
+/// the three-minute absent timer starts at the empty reading, not at the first reading.
+#[test]
+fn an_empty_reading_after_a_waiting_run_passes() {
+    let pending = view(
+        "OPEN",
+        false,
+        H,
+        vec![check("rust", "IN_PROGRESS", None, true)],
+        vec![],
+    );
+    let mut views = vec![pending; 7];
+    views.push(view("OPEN", false, H, vec![], vec![]));
+    views.push(green(vec![bot(H, "completed")]));
+    let mut gh = Gh::new(views);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(240));
+}
+
+// spec: specs/ap/gate.md#R6
+/// An empty reading followed by failed readings for more than three minutes and another empty
+/// reading stays waiting (a failed reading resets `absent_since`), then passes.
+#[test]
+fn failed_readings_reset_the_absent_timer() {
+    let mut views = vec![view("OPEN", false, H, vec![], vec![])];
+    views.extend(std::iter::repeat_n(Value::Null, 7));
+    views.push(view("OPEN", false, H, vec![], vec![]));
+    views.push(green(vec![bot(H, "completed")]));
+    let mut gh = Gh::new(views);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(270));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run that appears one minute after the first successful reading and passes ends `passed`.
+#[test]
+fn a_run_that_appears_after_one_minute_passes() {
+    let mut gh = Gh::new(vec![
+        view("OPEN", false, H, vec![], vec![]),
+        view("OPEN", false, H, vec![], vec![]),
+        green(vec![bot(H, "completed")]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(60));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run whose job is skipped is not an absent run: it still waits past three minutes to the bound.
+#[test]
+fn a_skipped_run_still_waits_past_three_minutes() {
+    let checks = vec![started("rust", "SKIPPED", "2026-12-10T14:09:38Z")];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 5}));
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_timeout"), 11),
+        "{v}"
+    );
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(300));
+}
+
 /// await-autoreview took the last marker of any author: a marker in a user's comment does not
 /// count, even one that names the head as completed (the review then times out).
 #[test]

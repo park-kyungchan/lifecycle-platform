@@ -1,0 +1,243 @@
+#!/bin/bash
+# One reading of Windows' free memory, appended to windows-free.txt; exit 1 when it cannot be read.
+# Runtime state lives in PC_PLACES_STATE_DIR (or PC_PLACES_DIR; default /var/lib/agent-platform/pc-places-state).
+# SSH target comes from PC_WIN_SSH_TARGET (with optional PC_WIN_SSH_IDENTITY), or from
+# hosts.pc.windows.target in AP_POLICY_FILE (default /etc/agent-platform/policy.json), matching scripts/ap-pc-memory.
+set -euo pipefail
+
+STATE="${PC_PLACES_STATE_DIR:-${PC_PLACES_DIR:-/var/lib/agent-platform/pc-places-state}}"
+# Strip trailing slashes so POSIX lstat checks see the symlink itself.
+while [ "$STATE" != "/" ] && [ "${STATE%/}" != "$STATE" ]; do
+  STATE="${STATE%/}"
+done
+OUT="${STATE%/}/windows-free.txt"
+
+if [ -L "$STATE" ]; then
+  echo "pc-places: refusing symlink state dir" >&2
+  exit 1
+fi
+if [ -e "$STATE" ] && [ ! -d "$STATE" ]; then
+  echo "pc-places: refusing non-directory state dir" >&2
+  exit 1
+fi
+if [ -L "$OUT" ]; then
+  echo "pc-places: refusing symlink output file" >&2
+  exit 1
+fi
+if [ -e "$OUT" ] && [ ! -f "$OUT" ]; then
+  echo "pc-places: refusing non-regular output file" >&2
+  exit 1
+fi
+
+SSH_TARGET=""
+SSH_IDENTITY=""
+if ! IFS=$'\t' read -r SSH_TARGET SSH_IDENTITY < <(
+  python3 -I -B - <<'PY'
+import errno
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+
+DEFAULT_POLICY = "/etc/agent-platform/policy.json"
+MAX_TARGET_BYTES = 4096
+MAX_PATH_LEN = 1024
+_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+_TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def bad_str(value):
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def ssh_ok(value):
+    if not isinstance(value, str) or "@" not in value:
+        return False
+    user, host = value.split("@", 1)
+    return bool(_SSH_USER_RE.match(user) and _SSH_HOST_RE.match(host))
+
+
+def target_path_ok(value):
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_PATH_LEN
+        or not value.startswith("/")
+        or not _TARGET_PATH_RE.fullmatch(value)
+    ):
+        return False
+    return all(part not in ("", ".", "..") for part in value[1:].split("/"))
+
+
+def fail(kind):
+    print(f"pc-places: win-free-once {kind}", file=sys.stderr)
+    sys.exit(1)
+
+
+env_target = os.environ.get("PC_WIN_SSH_TARGET", "")
+env_identity = os.environ.get("PC_WIN_SSH_IDENTITY", "")
+if env_target:
+    if bad_str(env_target) or not ssh_ok(env_target):
+        fail("target_invalid")
+    if env_identity and (not env_identity.startswith("/") or bad_str(env_identity)):
+        fail("identity_invalid")
+    print(f"{env_target}\t{env_identity}")
+    sys.exit(0)
+
+policy_path = os.environ.get("AP_POLICY_FILE") or DEFAULT_POLICY
+try:
+    with open(policy_path, "r", encoding="utf-8") as fh:
+        policy = json.load(fh)
+except FileNotFoundError:
+    fail("policy_missing")
+except (OSError, ValueError):
+    fail("policy_invalid")
+
+if not isinstance(policy, dict):
+    fail("policy_invalid")
+hosts = policy.get("hosts")
+pc = hosts.get("pc") if isinstance(hosts, dict) else None
+win = pc.get("windows") if isinstance(pc, dict) else None
+target_path = win.get("target") if isinstance(win, dict) else None
+if not target_path_ok(target_path):
+    fail("policy_target_invalid")
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(target_path, flags)
+except OSError as exc:
+    if exc.errno == errno.ENOENT:
+        fail("target_missing")
+    fail("target_unsafe")
+
+try:
+    st = os.fstat(fd)
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or (stat.S_IMODE(st.st_mode) & 0o077)
+    ):
+        fail("target_unsafe")
+    if st.st_size > MAX_TARGET_BYTES:
+        fail("target_invalid")
+    with os.fdopen(fd, "rb") as fh:
+        fd = -1
+        raw = fh.read(MAX_TARGET_BYTES + 1)
+except OSError:
+    fail("target_missing")
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+if len(raw) > MAX_TARGET_BYTES:
+    fail("target_invalid")
+try:
+    data = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, ValueError):
+    fail("target_invalid")
+if not isinstance(data, dict) or set(data.keys()) != {"ssh", "identity"}:
+    fail("target_invalid")
+ssh_target = data["ssh"]
+identity = data["identity"]
+if not isinstance(ssh_target, str) or bad_str(ssh_target) or not ssh_ok(ssh_target):
+    fail("target_invalid")
+if not isinstance(identity, str) or not identity.startswith("/") or bad_str(identity):
+    fail("target_invalid")
+print(f"{ssh_target}\t{identity}")
+PY
+); then
+  exit 1
+fi
+
+SSH_ARGS=(-o BatchMode=yes -o ConnectTimeout=12 -o StrictHostKeyChecking=yes)
+if [ -n "$SSH_IDENTITY" ]; then
+  SSH_ARGS+=(-i "$SSH_IDENTITY" -o IdentitiesOnly=yes)
+fi
+
+RAW=""
+if ! RAW="$(timeout 40 ssh "${SSH_ARGS[@]}" -- "$SSH_TARGET" '/mnt/c/Windows/System32/typeperf.exe "\Memory\Available MBytes" -sc 1' </dev/null 2>/dev/null)"; then
+  echo "pc-places: win-free-once ssh_failed" >&2
+  exit 1
+fi
+
+python3 -I -B -c '
+import datetime as dt
+import errno
+import os
+import re
+import stat
+import sys
+
+state = sys.argv[1].rstrip("/") or "/"
+raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+line_re = re.compile(r"^\"[^\"]+\",\"([0-9]+(?:\.[0-9]+)?)\"$")
+values = []
+for line in raw.replace("\r", "").splitlines():
+    match = line_re.match(line.strip())
+    if match:
+        values.append(int(match.group(1).split(".", 1)[0]))
+if len(values) != 1:
+    print("pc-places: win-free-once bad_output", file=sys.stderr)
+    sys.exit(1)
+
+if os.path.islink(state):
+    print("pc-places: refusing symlink state dir", file=sys.stderr)
+    sys.exit(1)
+try:
+    os.makedirs(state, exist_ok=True)
+except FileExistsError:
+    pass
+except OSError as exc:
+    print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
+    sys.exit(1)
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+try:
+    dir_fd = os.open(state, dir_flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        print("pc-places: refusing symlink state dir", file=sys.stderr)
+    elif exc.errno == errno.ENOTDIR:
+        print("pc-places: refusing non-directory state dir", file=sys.stderr)
+    else:
+        print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
+    sys.exit(1)
+
+fd = -1
+try:
+    file_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | os.O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open("windows-free.txt", file_flags, 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print("pc-places: refusing symlink output file", file=sys.stderr)
+        else:
+            print(f"pc-places: win-free-once write_failed ({type(exc).__name__})", file=sys.stderr)
+        sys.exit(1)
+
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        print("pc-places: refusing non-regular output file", file=sys.stderr)
+        sys.exit(1)
+    at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = f"{at} {values[0]}\n".encode("ascii")
+    os.write(fd, payload)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    os.close(dir_fd)
+' "$STATE" <<<"$RAW"

@@ -752,9 +752,9 @@ class ApArchiveWave14Tests(unittest.TestCase):
             self.assertNotIn(forbidden, env)
         self.assertEqual(env["AP_BACKUP_CONFIG"], os.path.abspath(str(self.cfg)))
         self.assertEqual(env["AP_ARCHIVE_STATE"], os.path.abspath(str(self.state_dir)))
-        self.assertEqual(len(self.hook.CLASSES), 10)
+        self.assertEqual(len(self.hook.CLASSES), 9)
         self.assertIn("ont-v2-frozen", self.hook.UPLOAD_ONLY_CLASSES)
-        self.assertIn("pg-hot-dumps-old", self.hook.UPLOAD_ONLY_CLASSES)
+        self.assertNotIn("pg-hot-dumps-old", self.hook.UPLOAD_ONLY_CLASSES)
 
     # W14-T18 (M4, SF-R2-1): prune refuses upload_only_class via real CLI stderr JSON; scoped deletion spy
     def test_w14_t18_prune_refused_and_scoped_deletion_spy(self):
