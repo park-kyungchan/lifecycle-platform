@@ -146,15 +146,110 @@ struct RecallTelemetry {
     stop_log_cut: bool,
 }
 
+/// Landed `merge` rows cached alongside the `(since, until)` window they were read for.
+type CachedMerges = ((String, String), Vec<(String, Value)>);
+
+/// Recall-specific cached full-store reads, kept separate so `all_units` can stay borrowed alongside them.
+#[derive(Default)]
+struct RecallCache {
+    stop_log: Option<store::Logged>,
+    packet_reviews: Option<Vec<(String, Value)>>,
+}
+
+/// Cached full-store reads shared across repeated `flow` evaluations on one store (e.g. `ap measure routing`).
+#[derive(Default)]
+pub(super) struct FlowSnapshot {
+    known_intents: Option<BTreeSet<String>>,
+    all_units: Option<Vec<(String, Value)>>,
+    merges: Option<CachedMerges>,
+    page_reviews: Option<Vec<(String, Value)>>,
+    recall: RecallCache,
+}
+
+impl FlowSnapshot {
+    /// Create a snapshot seeded with intent keys already confirmed to exist by the caller.
+    pub(super) fn with_known_intents(intents: BTreeSet<String>) -> Self {
+        Self {
+            known_intents: Some(intents),
+            ..Self::default()
+        }
+    }
+}
+
+fn load_units<'a>(
+    slot: &'a mut Option<Vec<(String, Value)>>,
+    s: &mut impl System,
+    st: Option<&str>,
+) -> Result<&'a [(String, Value)], Failure> {
+    if let Some(rows) = slot {
+        return Ok(rows.as_slice());
+    }
+    let rows = store::search_every(s, st, "unit", store::STATUS_PAGE)?.0;
+    Ok(slot.insert(rows).as_slice())
+}
+
+fn load_merges<'a>(
+    slot: &'a mut Option<CachedMerges>,
+    s: &mut impl System,
+    st: Option<&str>,
+    since: &str,
+    until: &str,
+) -> Result<&'a [(String, Value)], Failure> {
+    let hit = slot
+        .as_ref()
+        .is_some_and(|((ws, wu), _)| ws == since && wu == until);
+    if !hit {
+        // Count landed merges in `[since, until]` (inclusive) via the half-open `[since, until_next)` range.
+        let until_next = day_start(until)
+            .and_then(|t| t.checked_add(DAY))
+            .map(|t| crate::watch::utc(t)[..10].to_owned())
+            .unwrap_or_else(|| until.to_owned());
+        let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", since]}, {"lt": ["closed_at", until_next]}]});
+        let msel = ["outcome", "closed_at", "intent", "unit"];
+        let rows = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
+        *slot = Some(((since.to_owned(), until.to_owned()), rows));
+    }
+    match slot {
+        Some((_, rows)) => Ok(rows.as_slice()),
+        None => Ok(&[]),
+    }
+}
+
+fn load_reviews<'a>(
+    slot: &'a mut Option<Vec<(String, Value)>>,
+    s: &mut impl System,
+    st: Option<&str>,
+    kind: &str,
+) -> Result<&'a [(String, Value)], Failure> {
+    if let Some(rows) = slot {
+        return Ok(rows.as_slice());
+    }
+    let filter = json!({"all": [{"eq": ["kind", kind]}, {"eq": ["status", "closed"]}]});
+    let rows = store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0;
+    Ok(slot.insert(rows).as_slice())
+}
+
+fn load_stop_log<'a>(
+    slot: &'a mut Option<store::Logged>,
+    s: &mut impl System,
+    st: Option<&str>,
+) -> Result<&'a store::Logged, Failure> {
+    match slot {
+        Some(log) => Ok(log),
+        None => Ok(slot.insert(store::logged(s, st, "stop_unit")?)),
+    }
+}
+
 fn collect_recall(
     s: &mut impl System,
     st: Option<&str>,
     intent: &str,
-    all_units: &[(String, Value)],
+    snapshot: &mut FlowSnapshot,
     in_window: &dyn Fn(&str) -> bool,
     merged_keys: &BTreeSet<&str>,
     extra_landed: usize,
 ) -> Result<RecallTelemetry, Failure> {
+    let all_units = load_units(&mut snapshot.all_units, s, st)?;
     let mut stopped_units: BTreeMap<String, &Value> = BTreeMap::new();
     for (k, u) in all_units {
         if u["intent"]["native_key"] == intent && u["state"] == "stopped" {
@@ -176,9 +271,9 @@ fn collect_recall(
     }
 
     if !merged_keys.is_empty() || !stopped_units.is_empty() {
-        let stop_log = store::logged(s, st, "stop_unit")?;
+        let stop_log = load_stop_log(&mut snapshot.recall.stop_log, s, st)?;
         stop_log_cut = stop_log.withheld > 0;
-        for row in stop_log.rows {
+        for row in &stop_log.rows {
             let params = &row["parameters"];
             let Some(uk) = params["unit"]["native_key"].as_str() else {
                 continue;
@@ -206,10 +301,7 @@ fn collect_recall(
 
     let mut reviews_by_unit: BTreeMap<String, Vec<PacketReview>> = BTreeMap::new();
     if !scope_units.is_empty() {
-        let filter = json!({"all": [{"eq": ["kind", "packet"]}, {"eq": ["status", "closed"]}]});
-        for (key, r) in
-            store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
-        {
+        for (key, r) in load_reviews(&mut snapshot.recall.packet_reviews, s, st, "packet")? {
             let Some(unit) = r["unit"]["native_key"]
                 .as_str()
                 .filter(|u| scope_units.contains(*u))
@@ -224,13 +316,13 @@ fn collect_recall(
                 .entry(unit.to_owned())
                 .or_default()
                 .push(PacketReview {
-                    key,
+                    key: key.clone(),
                     head: text("head"),
                     round: r.get("round").and_then(Value::as_i64),
                     round_id: (false, 0),
                     verdict: text("verdict"),
                     closed_at: text("closed_at"),
-                    label: extract_label(&r),
+                    label: extract_label(r),
                 });
         }
     }
@@ -428,6 +520,16 @@ type Look = (String, String, String);
 
 /// `flow` over the store `st` (the engine's default when none) with the parameters `p`.
 pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<Value, Failure> {
+    flow_with_snapshot(s, st, p, &mut FlowSnapshot::default())
+}
+
+/// Like `flow`, reusing preloaded/cached full-store collections in `snapshot`.
+pub(super) fn flow_with_snapshot(
+    s: &mut impl System,
+    st: Option<&str>,
+    p: &Value,
+    snapshot: &mut FlowSnapshot,
+) -> Result<Value, Failure> {
     let mut rest = p.clone();
     let by = rest.as_object_mut().and_then(|o| o.remove("by"));
     let (since, until, intent) = parameters(&rest, true)?;
@@ -437,7 +539,11 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         Some(_) => return Err(error("invalid_input", "by")),
     };
     let intent = intent.unwrap_or_default();
-    if store::get(s, st, "intent", &intent)?.is_none() {
+    let known = snapshot
+        .known_intents
+        .as_ref()
+        .is_some_and(|set| set.contains(&intent));
+    if !known && store::get(s, st, "intent", &intent)?.is_none() {
         return Err(error("unknown_intent", "intent"));
     }
     let indicators = status::execute(s, st, &Call::Indicators(Some(intent.clone())))?;
@@ -455,19 +561,13 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         .collect();
     let unit_merged = rows.len();
     let mine: BTreeSet<&str> = rows.iter().filter_map(|r| r["unit"].as_str()).collect();
-    let all_units = store::search_every(s, st, "unit", store::STATUS_PAGE)?.0;
+    let all_units = load_units(&mut snapshot.all_units, s, st)?;
     let unit_intent: BTreeMap<&str, &str> = all_units
         .iter()
         .filter_map(|(k, u)| Some((k.as_str(), u["intent"]["native_key"].as_str()?)))
         .collect();
     // Count landed merges of the intent in `[since, until]` (inclusive) that are not already counted via `rows`.
-    let until_next = day_start(&until)
-        .and_then(|t| t.checked_add(DAY))
-        .map(|t| crate::watch::utc(t)[..10].to_owned())
-        .unwrap_or_else(|| until.clone());
-    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", since]}, {"lt": ["closed_at", until_next]}]});
-    let msel = ["outcome", "closed_at", "intent", "unit"];
-    let merges = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
+    let merges = load_merges(&mut snapshot.merges, s, st, &since, &until)?;
     let extra_landed = merges
         .iter()
         .filter(|(_, m)| {
@@ -514,10 +614,7 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     // The page looks of the merged units: their closed reviews of kind `page`, in the order of their closing.
     let mut looks: BTreeMap<String, Vec<Look>> = BTreeMap::new();
     if unit_merged > 0 {
-        let filter = json!({"all": [{"eq": ["kind", "page"]}, {"eq": ["status", "closed"]}]});
-        for (key, r) in
-            store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
-        {
+        for (key, r) in load_reviews(&mut snapshot.page_reviews, s, st, "page")? {
             let unit = r["unit"]["native_key"]
                 .as_str()
                 .filter(|u| mine.contains(u));
@@ -528,7 +625,7 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 let text = |m: &str| r[m].as_str().unwrap_or_default().to_owned();
                 looks.entry(unit.to_owned()).or_default().push((
                     text("closed_at"),
-                    key,
+                    key.clone(),
                     text("verdict"),
                 ));
             }
@@ -543,7 +640,7 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             after += l.len() - n - 1;
         }
     }
-    let recall = collect_recall(s, st, &intent, &all_units, &in_window, &mine, extra_landed)?;
+    let recall = collect_recall(s, st, &intent, snapshot, &in_window, &mine, extra_landed)?;
     let log_cut = rows.iter().any(|r| r["log_cut"] == true) || recall.stop_log_cut;
     let (units_stopped_v, stops_v) = if no_unit_merges {
         (Value::Null, Value::Null)
@@ -571,4 +668,303 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         answer["groups"] = tiers(&rows);
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn oid(kind: &str, key: &str) -> Value {
+        json!({
+            "object_type": kind,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key,
+        })
+    }
+
+    fn wrap(fields: &Value) -> Value {
+        fields
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+            .collect::<serde_json::Map<String, Value>>()
+            .into()
+    }
+
+    fn reply(v: &Value) -> Answer {
+        let bytes = serde_json::to_vec(v).unwrap();
+        Ok(Reply {
+            success: v["status"] == "ok",
+            exit: None,
+            stdout: bytes.clone(),
+            bytes,
+        })
+    }
+
+    struct FlowFake {
+        wall: u64,
+        objects: BTreeMap<(String, String), Value>,
+        log: Vec<Value>,
+        calls: Vec<(Vec<String>, Value)>,
+    }
+
+    impl FlowFake {
+        fn new() -> Self {
+            Self {
+                wall: 1_795_393_200, // 2026-11-23T00:20:00Z
+                objects: BTreeMap::new(),
+                log: vec![],
+                calls: vec![],
+            }
+        }
+
+        fn put(&mut self, kind: &str, key: &str, fields: Value) {
+            self.objects
+                .insert((kind.to_owned(), key.to_owned()), fields);
+        }
+
+        fn count_search(&self, kind: &str, filter_eq: Option<(&str, &str)>) -> usize {
+            self.calls
+                .iter()
+                .filter(|(args, body)| {
+                    if args.first().map(String::as_str) != Some("search")
+                        || body["object_type"] != kind
+                    {
+                        return false;
+                    }
+                    match filter_eq {
+                        None => body.get("where").is_none(),
+                        Some((field, val)) => body["where"]["all"]
+                            .as_array()
+                            .is_some_and(|all| all.iter().any(|c| c["eq"] == json!([field, val]))),
+                    }
+                })
+                .count()
+        }
+
+        fn count_log(&self, action: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|(args, body)| {
+                    args.first().map(String::as_str) == Some("log") && body["action_type"] == action
+                })
+                .count()
+        }
+
+        fn count_get(&self, kind: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|(args, body)| {
+                    args.first().map(String::as_str) == Some("get")
+                        && body["id"]["object_type"] == kind
+                })
+                .count()
+        }
+
+        fn matches_where(fields: &Value, body: &Value) -> bool {
+            let Some(all) = body["where"]["all"].as_array() else {
+                return true;
+            };
+            all.iter().all(|c| {
+                if let Some(eq) = c.get("eq") {
+                    fields[eq[0].as_str().unwrap()] == eq[1]
+                } else if let Some(inc) = c.get("in") {
+                    inc[1]
+                        .as_array()
+                        .unwrap()
+                        .contains(&fields[inc[0].as_str().unwrap()])
+                } else if let Some(ge) = c.get("ge") {
+                    fields[ge[0].as_str().unwrap()].as_str() >= ge[1].as_str()
+                } else if let Some(lt) = c.get("lt") {
+                    fields[lt[0].as_str().unwrap()].as_str() < lt[1].as_str()
+                } else {
+                    false
+                }
+            })
+        }
+
+        fn ok(&self, result: Value) -> Answer {
+            reply(&json!({
+                "status": "ok",
+                "now": self.wall,
+                "schema": {"work": {"version": 25}},
+                "result": result,
+            }))
+        }
+
+        fn seed(&mut self) {
+            for intent in ["i1", "i2"] {
+                self.put("intent", intent, json!({"status": "confirmed"}));
+                let uk = format!("{intent}-u1");
+                let sk = format!("{intent}-s1");
+                self.put(
+                    "unit",
+                    &uk,
+                    json!({"state": "merged", "intent": oid("intent", intent), "class": "plain", "kind": "rust"}),
+                );
+                self.put(
+                    "unit",
+                    &sk,
+                    json!({"state": "stopped", "intent": oid("intent", intent), "class": "plain", "kind": "rust", "ended_at": "2026-11-18T10:00:00Z"}),
+                );
+                self.put(
+                    "run",
+                    &format!("{uk}-impl"),
+                    json!({"role": "implementer", "runtime": "claude", "model": "claude-sonnet-4-6", "status": "closed", "started_at": "2026-11-17T08:00:00Z", "unit": oid("unit", &uk)}),
+                );
+                self.put(
+                    "review",
+                    &format!("{uk}-pkt-1"),
+                    json!({"unit": oid("unit", &uk), "kind": "packet", "status": "closed", "head": "h1", "round": 1, "verdict": "accept", "closed_at": "2026-11-17T08:30:00Z"}),
+                );
+                self.put(
+                    "review",
+                    &format!("{uk}-pg-1"),
+                    json!({"unit": oid("unit", &uk), "kind": "page", "status": "closed", "verdict": "accept", "closed_at": "2026-11-17T08:40:00Z"}),
+                );
+                self.put(
+                    "review",
+                    &format!("{sk}-pkt-1"),
+                    json!({"unit": oid("unit", &sk), "kind": "packet", "status": "closed", "head": "hs", "round": 1, "verdict": "accept", "closed_at": "2026-11-18T08:00:00Z"}),
+                );
+                self.put(
+                    "merge",
+                    &format!("{intent}-extra"),
+                    json!({"outcome": "landed", "closed_at": "2026-11-19T12:00:00Z", "intent": oid("intent", intent)}),
+                );
+                self.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-11-17T08:00:00Z", "parameters": {"unit": oid("unit", &uk)}}));
+                self.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-17T09:00:00Z", "parameters": {"unit": oid("unit", &uk)}}));
+                self.log.push(json!({"action_type": "stop_unit", "submitted_at": "2026-11-18T09:00:00Z", "parameters": {"unit": oid("unit", &sk), "cause": "lead_rejected", "detail": {"ground_truth_defect": true, "defect_class": "missing_guard"}}}));
+            }
+            // Extra landed merge in an earlier window to prove merge cache refreshes when window changes.
+            self.put(
+                "merge",
+                "i1-earlier",
+                json!({"outcome": "landed", "closed_at": "2026-11-10T12:00:00Z", "intent": oid("intent", "i1")}),
+            );
+        }
+    }
+
+    impl System for FlowFake {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            assert_eq!(program, "ont");
+            self.calls.push((args.to_vec(), input.clone()));
+            match args[0].as_str() {
+                "search" => {
+                    let want = input["object_type"].as_str().unwrap();
+                    let objects: Vec<Value> = self
+                        .objects
+                        .iter()
+                        .filter(|((k, _), f)| k == want && Self::matches_where(f, input))
+                        .map(
+                            |((k, key), f)| json!({"id": oid(k, key), "head": {"fields": wrap(f)}}),
+                        )
+                        .collect();
+                    self.ok(json!({
+                        "basis": {"qualified": true},
+                        "objects": objects,
+                        "continuation": null,
+                    }))
+                }
+                "get" => {
+                    let id = &input["id"];
+                    let key = (
+                        id["object_type"].as_str().unwrap().to_owned(),
+                        id["native_key"].as_str().unwrap().to_owned(),
+                    );
+                    let Some(f) = self.objects.get(&key) else {
+                        return reply(&json!({"status": "refused", "code": "unavailable"}));
+                    };
+                    self.ok(json!({
+                        "objects": [{"id": id, "head": "r1", "observations": [{"revision": "r1", "fields": wrap(f)}]}],
+                    }))
+                }
+                "log" => {
+                    let action = &input["action_type"];
+                    let rows: Vec<Value> = self
+                        .log
+                        .iter()
+                        .filter(|r| r["action_type"] == *action)
+                        .cloned()
+                        .collect();
+                    self.ok(json!({
+                        "rows": rows,
+                        "withheld": 0,
+                        "continuation": null,
+                    }))
+                }
+                other => panic!("unexpected ont {other}"),
+            }
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn wall(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.wall)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[test]
+    fn flow_snapshot_matches_uncached_and_loads_each_collection_once() {
+        let mut uncached = FlowFake::new();
+        uncached.seed();
+        let mut cached = FlowFake::new();
+        cached.seed();
+
+        let known: BTreeSet<String> = ["i1", "i2"].into_iter().map(str::to_owned).collect();
+        let mut snapshot = FlowSnapshot::with_known_intents(known);
+
+        for intent in ["i1", "i2"] {
+            let p = json!({"intent": intent, "since": "2026-11-16", "until": "2026-11-22", "by": "tier"});
+            let want = flow(&mut uncached, None, &p).unwrap();
+            let got = flow_with_snapshot(&mut cached, None, &p, &mut snapshot).unwrap();
+            assert_eq!(got, want, "mismatch for {intent}");
+            assert_eq!(got["merged"], json!(2));
+            assert_eq!(got["late_lead_rejected_rounds"], json!(1));
+        }
+
+        // Uncached scanned each shared full-store collection once per intent (2 each).
+        assert_eq!(uncached.count_search("unit", None), 2);
+        assert_eq!(
+            uncached.count_search("merge", Some(("outcome", "landed"))),
+            2
+        );
+        assert_eq!(uncached.count_search("review", Some(("kind", "page"))), 2);
+        assert_eq!(uncached.count_search("review", Some(("kind", "packet"))), 4); // 2 indicators + 2 collect_recall
+        assert_eq!(uncached.count_log("stop_unit"), 4); // 2 indicators + 2 collect_recall
+        assert_eq!(uncached.count_get("intent"), 4); // 2 flow + 2 indicators head_now
+
+        // Shared FlowSnapshot loaded each shared collection once across both intents.
+        assert_eq!(cached.count_search("unit", None), 1);
+        assert_eq!(cached.count_search("merge", Some(("outcome", "landed"))), 1);
+        assert_eq!(cached.count_search("review", Some(("kind", "page"))), 1);
+        assert_eq!(cached.count_search("review", Some(("kind", "packet"))), 3); // 2 indicators + 1 collect_recall
+        assert_eq!(cached.count_log("stop_unit"), 3); // 2 indicators + 1 collect_recall
+        assert_eq!(cached.count_get("intent"), 2); // 0 flow + 2 indicators head_now
+
+        // Changing the window refreshes the cached merge search while keeping other caches intact.
+        let p_old =
+            json!({"intent": "i1", "since": "2026-11-09", "until": "2026-11-15", "by": "tier"});
+        let want_old = flow(&mut uncached, None, &p_old).unwrap();
+        let got_old = flow_with_snapshot(&mut cached, None, &p_old, &mut snapshot).unwrap();
+        assert_eq!(got_old, want_old);
+        assert_eq!(got_old["merged"], json!(1));
+        assert_eq!(cached.count_search("merge", Some(("outcome", "landed"))), 2);
+        assert_eq!(cached.count_search("unit", None), 1);
+        assert_eq!(cached.count_search("review", Some(("kind", "page"))), 1);
+        assert_eq!(cached.count_search("review", Some(("kind", "packet"))), 4); // 3 indicators + 1 collect_recall
+        assert_eq!(cached.count_log("stop_unit"), 4); // 3 indicators + 1 collect_recall
+
+        // Unknown intent absent from known_intents still returns unknown_intent via store::get.
+        let p_missing = json!({"intent": "missing", "since": "2026-11-16", "until": "2026-11-22"});
+        let err = flow_with_snapshot(&mut cached, None, &p_missing, &mut snapshot).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), ("unknown_intent", "intent"));
+    }
 }

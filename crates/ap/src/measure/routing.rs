@@ -70,10 +70,13 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let mut intents = store::search_every(s, st, "intent", store::BULK_PAGE)?.0;
     intents.retain(|(_, f)| f["status"] == "confirmed");
     intents.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut snapshot = super::flow::FlowSnapshot::with_known_intents(
+        intents.iter().map(|(k, _)| k.clone()).collect(),
+    );
     let mut sums: BTreeMap<(String, String, String), Sum> = BTreeMap::new();
     for (intent, _) in &intents {
         let p = json!({"intent": intent, "since": since, "until": until, "by": "tier"});
-        let answer = super::flow::flow(s, st, &p)?;
+        let answer = super::flow::flow_with_snapshot(s, st, &p, &mut snapshot)?;
         for g in answer["groups"].as_array().into_iter().flatten() {
             let (Some(runtime), Some(model), Some(kind)) = (
                 g["runtime"].as_str(),

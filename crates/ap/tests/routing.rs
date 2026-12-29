@@ -1382,3 +1382,43 @@ fn tier_not_qualified_refuses_schema_unit_outside_ontology_qualified() {
     f.policy(p_default["routing"].clone());
     assert!(routing::check_ready(&mut f, None, &u_bad_impl).is_ok());
 }
+
+// spec: specs/ap/routing.md#R10
+#[test]
+fn routing_pass_preloads_shared_flow_collections_once() {
+    let mut f = Fake::new();
+    bar_store(&mut f);
+    let (line, status) = pass(&mut f, &["--store", "/scratch/store.sqlite"]);
+    assert_eq!(status, 0, "{line}");
+
+    let count_search = |kind: &str, eq_filter: Option<(&str, &str)>| {
+        f.calls
+            .iter()
+            .filter(|(a, b)| {
+                if a[0] != "search" || b["object_type"] != kind {
+                    return false;
+                }
+                match eq_filter {
+                    None => b.get("where").is_none(),
+                    Some((field, val)) => b["where"]["all"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|c| c["eq"] == json!([field, val]))),
+                }
+            })
+            .count()
+    };
+    let count_log = |action: &str| {
+        f.calls
+            .iter()
+            .filter(|(a, b)| a[0] == "log" && b["action_type"] == action)
+            .count()
+    };
+    // Shared full-store collections in `flow` are loaded once across both confirmed intents (`gadget`, `widget`).
+    assert_eq!(count_search("unit", None), 1);
+    assert_eq!(count_search("merge", Some(("outcome", "landed"))), 1);
+    assert_eq!(count_search("review", Some(("kind", "page"))), 1);
+    // `packet` reviews and `stop_unit` logs are each loaded once by `collect_recall` + once per intent by `status::indicators` (2).
+    assert_eq!(count_search("review", Some(("kind", "packet"))), 3);
+    assert_eq!(count_log("stop_unit"), 3);
+    assert_eq!(count_log("merge_unit"), 2);
+}
