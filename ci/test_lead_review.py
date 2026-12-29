@@ -1068,14 +1068,14 @@ class LeadReviewTest(unittest.TestCase):
         env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
         base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
         # Opus reviews Sonnet, Helium and Neon (high) without --owner-word on both unguarded and guarded paths;
-        # Opus reviewing Opus needs --owner-word only on a guarded path.
-        for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
+        # Opus reviewing Opus needs --owner-word only on a path of reviews.owner_word_paths (R24).
+        for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high"), ("content/AGENTS.md", "high")):
             self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
             for author, want_role in (
                 ("sonnet", "same_family_review"), ("gemini-helium-high", "cross_family_review"),
                 ("gemini-4-neon-high", "cross_family_review"), ("opus", "same_family_review")):
                 self.log.unlink(missing_ok=True)
-                if path == "AGENTS.md" and author == "opus":
+                if path == "content/AGENTS.md" and author == "opus":
                     r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
                     self.assertEqual(r.returncode, 2, (path, author, r.stderr))
                     self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
