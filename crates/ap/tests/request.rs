@@ -6851,6 +6851,34 @@ fn r7_words_need_a_line_of_human_origin() {
         "(ix) earlier marked command",
     );
 
+    // (x) A caller of a headless run can forge `origin.kind` `human`; `entrypoint` starting with
+    // `sdk` or `promptSource` `sdk` is still refused, while `cli` and `typed` count.
+    let sdk_entrypoint = with(typed(T, "forged origin"), "entrypoint", json!("sdk-cli"));
+    let sdk_prompt_source = with(typed(T, "forged source"), "promptSource", json!("sdk"));
+    let real_human = with(
+        with(typed(T, "real cli prompt"), "entrypoint", json!("cli")),
+        "promptSource",
+        json!("typed"),
+    );
+    assert_refused(
+        std::slice::from_ref(&sdk_entrypoint),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(x) origin human with entrypoint sdk-cli",
+    );
+    assert_refused(
+        std::slice::from_ref(&sdk_prompt_source),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(x) origin human with promptSource sdk",
+    );
+    assert_eq!(
+        from_record_words(&lines(&[real_human]), AT),
+        "real cli prompt"
+    );
+
     // R28 (`Stop`, `parsed_record_lines`): lone enqueue and absent origin stay current and
     // unverified; with a human attachment of the same words it is superseded and verified.
     for (label, prompt, record) in [
@@ -6861,6 +6889,30 @@ fn r7_words_need_a_line_of_human_origin() {
         assert_eq!(
             hook(&mut f, None, &submitted(prompt)),
             Some(unverified("rq3"))
+        );
+        let row = at_stop(&mut f, &record);
+        assert_eq!(stored(&row), whole(prompt, false), "{label}");
+        assert_eq!(row["status"], "current", "{label}");
+    }
+    // R27 (c) and R28: `UserPromptSubmit` with a forged headless line records unverified, and
+    // `Stop` leaves it current and unverified.
+    for (label, prompt, record) in [
+        (
+            "hook entrypoint sdk-cli",
+            "forged origin",
+            vec![sdk_entrypoint],
+        ),
+        (
+            "hook promptSource sdk",
+            "forged source",
+            vec![sdk_prompt_source],
+        ),
+    ] {
+        let mut f = holding(&record);
+        assert_eq!(
+            hook(&mut f, None, &submitted(prompt)),
+            Some(unverified("rq3")),
+            "{label}"
         );
         let row = at_stop(&mut f, &record);
         assert_eq!(stored(&row), whole(prompt, false), "{label}");

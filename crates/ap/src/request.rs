@@ -404,6 +404,15 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
 fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
     slash_command(w).is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
 }
+/// Whether a Claude Code session-record line came from a headless run: a caller of a headless run
+/// can set `origin` itself, while `entrypoint` (`sdk-*`) and `promptSource` (`sdk`) stay set by
+/// the CLI.
+fn headless(v: &Value) -> bool {
+    v["entrypoint"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("sdk"))
+        || v["promptSource"] == "sdk"
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
 /// command giving no string of its own; the one string counts only when the record also holds, at
@@ -438,7 +447,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     true,
                     false,
                     origin_human,
-                    origin_human,
+                    origin_human && !headless(&v),
                 )
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
@@ -454,7 +463,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                     false,
                     false,
                     true,
-                    true,
+                    !headless(&v),
                 )
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
@@ -1752,6 +1761,7 @@ fn prompt_line(bytes: &[u8], prompt: &str) -> Option<(String, bool)> {
                     .into_iter()
                     .any(flagged)
                     && v["origin"]["kind"] == "human"
+                    && !headless(&v)
                     && let Some(said) = v["message"]["content"].as_str().map(line_said)
                     && is_prompt(said) =>
             {
@@ -1947,6 +1957,9 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
             continue;
         }
         let (time, said, by_user, allow_list) = if claude {
+            if headless(&v) {
+                continue;
+            }
             match v["type"].as_str() {
                 Some("user") => {
                     let row = v["rowSource"].as_str();
