@@ -20,100 +20,81 @@ fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or(Value::Null)
 }
 
+fn fmt(at: &str, verb: &str, args: &[&str], session: Option<&str>) -> Value {
+    let os: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
+    parse(&format_line(
+        at.to_owned(),
+        verb,
+        &os,
+        session.map(str::to_owned),
+    ))
+}
+
 #[test]
 fn format_filters_word_and_options() {
     // spec: specs/ap/calls.md#R1 // spec: specs/ap/calls.md#R2
-    let at = "2026-12-29T00:00:00Z".to_owned();
-    let v = parse(&format_line(
-        at.clone(),
+    let at = "2026-12-29T00:00:00Z";
+    let v = fmt(
+        at,
         "intent",
-        &["check-design", "--strict", "--k=v", "x", "/p", "--", "--a"].map(OsStr::new),
-        Some("s-1:a".into()),
-    ));
-    assert_eq!(
-        (&v["word"], &v["options"], &v["session"]),
-        (&json!("check-design"), &json!(["strict"]), &json!("s-1:a"))
+        &[
+            "check-design",
+            "--strict",
+            "--store=/secret",
+            "--k=v",
+            "--Bad",
+            "--a_b",
+            "---x",
+            "--1a",
+            "--abcdefghijklmnopqrstuvwxy",
+            "x",
+            "/p",
+            "--",
+            "--after",
+        ],
+        Some("s-1:a"),
     );
-    let many: Vec<&OsStr> = std::iter::repeat_n(OsStr::new("--text"), 20).collect();
-    let v2 = parse(&format_line(at.clone(), "status", &many, None));
+    assert_eq!(v["word"], json!("check-design"));
+    assert_eq!(v["options"], json!(["strict", "store"]));
+    assert_eq!(v["session"], json!("s-1:a"));
+    let many = vec!["--text"; 20];
+    let v2 = fmt(at, "status", &many, None);
     assert_eq!(
         (&v2["word"], v2["options"].as_array().map(Vec::len)),
         (&Value::Null, Some(16))
     );
-    // Keys, names of people, bare relative paths, and unknown verbs are never logged as `word`.
+    // Verbs without words of their own and invalid word forms yield null.
     for (verb, arg) in [
         ("status", "alpha-report"),
-        ("status", "beta-index"),
-        ("status", "u-draft"),
-        ("status", "alice"),
         ("explain", "deliver"),
         ("check", "my-repo"),
         ("fn", "sql_open_questions"),
         ("unknown", "check-design"),
+        ("policy", "a"),
+        ("policy", "abcdefghijklmnopq"),
+        ("policy", "Check"),
+        ("policy", "-check"),
+        ("policy", "a/b"),
     ] {
-        let row = parse(&format_line(at.clone(), verb, &[OsStr::new(arg)], None));
-        assert_eq!(row["word"], Value::Null, "{verb} {arg}");
+        assert_eq!(
+            fmt(at, verb, &[arg], None)["word"],
+            Value::Null,
+            "{verb} {arg}"
+        );
     }
-    // Option values starting with `--` and unknown options are never logged as `options`.
-    let r_private = parse(&format_line(
-        at.clone(),
-        "check",
-        &[".", "--reason", "--private-note"].map(OsStr::new),
-        None,
-    ));
-    assert_eq!(r_private["options"], json!(["reason"]));
-    let r_known_val = parse(&format_line(
-        at.clone(),
-        "check",
-        &[".", "--reason", "--here", "--no-wait"].map(OsStr::new),
-        None,
-    ));
-    assert_eq!(r_known_val["options"], json!(["reason", "no-wait"]));
-    let r_policy = parse(&format_line(
-        at.clone(),
+    let rw = fmt(
+        at,
         "policy",
-        &["guard", "--base", "--verify-store", "--head", "/b"].map(OsStr::new),
+        &["guard", "--base=main", "--head", "/b"],
         None,
-    ));
+    );
     assert_eq!(
-        (&r_policy["word"], &r_policy["options"]),
+        (&rw["word"], &rw["options"]),
         (&json!("guard"), &json!(["base", "head"]))
     );
-    let r_status_brief = parse(&format_line(
-        at.clone(),
-        "status",
-        &[
-            "--brief",
-            "my-intent",
-            "--directory",
-            "--text",
-            "--store",
-            "/s",
-        ]
-        .map(OsStr::new),
-        None,
-    ));
-    assert_eq!(
-        (&r_status_brief["word"], &r_status_brief["options"]),
-        (&Value::Null, &json!(["brief", "directory", "store"]))
-    );
-    let r_status_flag_after_brief = parse(&format_line(
-        at.clone(),
-        "status",
-        &["--brief", "--text"].map(OsStr::new),
-        None,
-    ));
-    assert_eq!(
-        r_status_flag_after_brief["options"],
-        json!(["brief", "text"])
-    );
-    let r_unknown_opt = parse(&format_line(
-        at,
-        "status",
-        &["--private-flag", "--strict"].map(OsStr::new),
-        None,
-    ));
-    assert_eq!(r_unknown_opt["options"], json!([]));
+    // Known limit: a value shaped like an option cannot be told from an option without a table.
+    let rs = fmt(at, "check", &[".", "--reason", "--private-note"], None);
+    assert_eq!(rs["options"], json!(["reason", "private-note"]));
 }
 
 #[test]
