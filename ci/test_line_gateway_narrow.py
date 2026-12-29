@@ -60,6 +60,7 @@ class LineGatewayNarrowTest(unittest.TestCase):
         self.assertEqual(values_for(svc, "ProtectKernelLogs"), ["yes"])
         self.assertEqual(values_for(svc, "ProtectControlGroups"), ["yes"])
         self.assertEqual(values_for(svc, "ProtectProc"), ["ptraceable"])
+        self.assertEqual(values_for(svc, "PrivateUsers"), ["yes"])
         self.assertEqual(
             tokens_for(svc, "TemporaryFileSystem"),
             {"/run:ro", "/var/lib:ro", "/dev/shm:mode=1777"},
@@ -140,6 +141,7 @@ class LineGatewayNarrowTest(unittest.TestCase):
         self.assertIn("/run/systemd/private", text)
         self.assertIn("PrivateDevices=yes", text)
         self.assertIn("ProtectProc=ptraceable", text)
+        self.assertIn("PrivateUsers=yes", text)
         self.assertIn("systemd-run", text)
         self.assertIn("/dev/sda1", text)
         self.assertIn("AGENT_HANDLER_CMD", text)
