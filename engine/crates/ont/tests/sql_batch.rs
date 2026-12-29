@@ -1106,12 +1106,12 @@ fn busy_jsonl_rewrite_keeps_locked_lines_and_uses_temp_file() {
     assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "stale");
     std::fs::remove_file(&tmp).unwrap();
 
-    // Once the lock clears, the kept line imports and busy.jsonl is replaced cleanly.
+    // Once the lock clears, the kept line imports and only the trailing partial line stays.
     holder.execute_batch("ROLLBACK").unwrap();
     drop(holder);
     let (code, ans) = t.apply(json!({"action_type":"create_tag","parameters":{"label":"after"}}));
     assert_eq!(code, 0, "{ans}");
-    assert_eq!(std::fs::read(t.busy()).unwrap(), b"");
+    assert_eq!(std::fs::read(t.busy()).unwrap(), b"{\"partial\"");
     assert!(!tmp.exists(), "busy.jsonl.new left behind");
     let refused = t.rows_of("work", "refused");
     assert_eq!(refused.len(), 1, "{refused:?}");
