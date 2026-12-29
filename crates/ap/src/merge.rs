@@ -623,8 +623,10 @@ fn request(
             .filter(|k| !k.is_empty())
             .map(str::to_owned)
         {
-            Some(uk) => match store::get_of::<objects::Unit>(s, store, &uk)? {
-                Some(u) if u["state"] == "accepted" && u["head"] == head => {
+            Some(uk) => {
+                let u = store::get_of::<objects::Unit>(s, store, &uk)?.unwrap_or_default();
+                // R26: nobody decided here to leave the unit out, so the store judges it.
+                if unattended || (u["state"] == "accepted" && u["head"] == head) {
                     let intent = intent.or_else(|| {
                         u["intent"]["native_key"]
                             .as_str()
@@ -632,9 +634,10 @@ fn request(
                             .map(str::to_owned)
                     });
                     (Some(uk), intent)
+                } else {
+                    (None, intent)
                 }
-                _ => (None, intent),
-            },
+            }
             None => (None, intent),
         },
     };

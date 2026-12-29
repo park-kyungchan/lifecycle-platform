@@ -6500,6 +6500,13 @@ fn ready_bed<'a>(repo: &'a BareRepo, numbers: &[u64]) -> Bed<'a> {
 fn ready_head(n: u64) -> String {
     format!("{n:040x}")
 }
+/// The accepting review of 10 names a unit of class `contract` that no Lead has approved.
+fn review_names_unit(bed: &mut Bed<'_>, state: &str) {
+    let unit = json!({"state": state, "head": ready_head(10), "class": "contract",
+        "repository": REPO});
+    bed.store.units.insert("u-10".to_owned(), unit);
+    bed.store.reviews.get_mut("rev-10").unwrap()["unit"] = FakeStore::obj_id("unit", "u-10");
+}
 /// One pass that must succeed: its member `ready`.
 fn ready_pass(bed: &mut Bed<'_>) -> Value {
     let out = bed.run_all().unwrap();
@@ -6541,7 +6548,7 @@ fn r26_a_ready_head_is_queued_once_as_dispatch() {
 #[test]
 fn r26_a_head_that_is_not_ready_is_counted_and_leaves_no_trace() {
     type Change = fn(&mut Bed<'_>);
-    let asked: [(&str, Change); 5] = [
+    let asked: [(&str, Change); 9] = [
         ("draft", |b| b.prs.get_mut(&10).unwrap().is_draft = true),
         ("closed", |b| {
             b.prs.get_mut(&10).unwrap().state = "CLOSED".to_owned();
@@ -6554,6 +6561,16 @@ fn r26_a_head_that_is_not_ready_is_counted_and_leaves_no_trace() {
         }),
         ("held", |b| {
             let subject = FakeStore::obj_id("trunk", "o-r-main");
+            let hold = json!({"status": "active", "subject": subject});
+            b.store.holds.insert("h".to_owned(), hold);
+        }),
+        // The unit that the review names goes with the request, whatever its state.
+        ("unit_not_accepted", |b| review_names_unit(b, "running")),
+        ("unit_not_accepted", |b| review_names_unit(b, "stopped")),
+        ("not_approved", |b| review_names_unit(b, "accepted")),
+        ("unit_held", |b| {
+            review_names_unit(b, "running");
+            let subject = FakeStore::obj_id("unit", "u-10");
             let hold = json!({"status": "active", "subject": subject});
             b.store.holds.insert("h".to_owned(), hold);
         }),
