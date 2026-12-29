@@ -5344,14 +5344,35 @@ fn r2_request_refuses_unit_and_does_not_auto_carry_review_unit() {
     assert!(bed.systemctl_calls.is_empty());
     assert!(ledger_lines(&repo).is_empty());
 
-    // Omitting `unit` succeeds and never auto-carries the review's unit, while keeping its intent.
+    // Accepting review carrying a unit is refused with the same code/field/detail plus a hint, before any write or ledger entry.
+    let err = bed.req(&req_body(41, &head)).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert_eq!(err.field, "unit");
+    assert!(
+        err.detail
+            .as_str()
+            .is_some_and(|d| d.contains("units are retired") && d.contains("new review")),
+        "detail must keep units are retired and hint a new review: {}",
+        err.detail
+    );
+    assert!(bed.store.merges.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+    assert!(bed.systemctl_calls.is_empty());
+    assert!(ledger_lines(&repo).is_empty());
+
+    // The same head with a newer accepting review without a unit is queued.
+    bed.add_accept_review("rev-41b", 41, &head);
+    if let Some(rev) = bed.store.reviews.get_mut("rev-41b") {
+        rev["closed_at"] = json!("2026-12-29T00:00:00Z");
+        rev["intent"] = FakeStore::obj_id("intent", "int-ac1");
+    }
     let m = bed.req(&req_body(41, &head)).unwrap().value["merge"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(
         bed.store.merges[&m].get("unit").is_none(),
-        "review unit must not be auto-carried: {}",
+        "review unit must not be carried: {}",
         bed.store.merges[&m]
     );
     assert_eq!(bed.store.merges[&m]["intent"]["native_key"], "int-ac1");
@@ -5440,6 +5461,109 @@ fn queued_and_started_merges_with_a_unit_close_failed_without_landing() {
             .iter()
             .any(|(a, _, _)| a == "permit_landing")
     );
+
+    // Started unpermitted machine_merge carrying a unit closes failed and deletes train/<merge>.
+    let tip = repo.commit_on("main", "m.txt", "m\n", "main move");
+    let built = match merge::build_candidate(
+        &mut Host,
+        repo.work.to_str().unwrap(),
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 53,
+            head_branch: "feat/ur",
+            merge_key: "mrg-s-unit-mm",
+            tip: &tip,
+            head: &head,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!(),
+    };
+    BareRepo::git(
+        &repo.work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{}:refs/heads/train/mrg-s-unit-mm", built.candidate),
+        ],
+    );
+    assert!(repo.has_branch("train/mrg-s-unit-mm"));
+    let mut bed3 = Bed::new(&repo);
+    bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+        FakeStore::obj_id("merge", "mrg-s-unit-mm");
+    bed3.add_pr(53, "feat/ur", &head, &tip);
+    bed3.add_accept_review("rev-53", 53, &head);
+    bed3.store.merges.insert(
+        "mrg-s-unit-mm".to_owned(),
+        json!({
+            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO,
+            "pull_request": 53,
+            "head": head,
+            "head_branch": "feat/ur",
+            "review": FakeStore::obj_id("review", "rev-53"),
+            "unit": FakeStore::obj_id("unit", "u-s-mm"),
+            "intent": null,
+            "status": "started",
+            "outcome": "pending",
+            "mode": "machine_merge",
+            "base": tip,
+            "candidate": built.candidate,
+            "candidate_tree": built.candidate_tree,
+            "permitted_at": null,
+            "queued_at": "2026-12-25T00:00:00Z",
+            "started_at": "2026-12-25T00:00:05Z",
+        }),
+    );
+    let out3 = bed3.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out3.exit, 11, "{}", out3.value);
+    assert_eq!(bed3.store.merges["mrg-s-unit-mm"]["status"], "closed");
+    assert_eq!(bed3.store.merges["mrg-s-unit-mm"]["outcome"], "failed");
+    assert_eq!(bed3.store.merges["mrg-s-unit-mm"]["detail"], "unit_retired");
+    assert!(bed3.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+    assert!(
+        !repo.has_branch("train/mrg-s-unit-mm"),
+        "recovery close of started machine_merge with a unit must delete train/<merge>"
+    );
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_approve_refuses_merge_carrying_a_unit() {
+    let repo = BareRepo::new("r13-approve-unit-retired");
+    let mut bed = Bed::new(&repo);
+    let head = "f".repeat(40);
+    bed.store.intents.insert(
+        "int-u".to_owned(),
+        json!({"status": "confirmed", "lead_session": "sess-lead"}),
+    );
+    needs_approval_merge(&mut bed, "m-unit-appr", "rev-unit-appr", 71, &head, "int-u");
+    bed.store.merges.get_mut("m-unit-appr").unwrap()["unit"] = FakeStore::obj_id("unit", "u-appr");
+    bed.env_role = Some("lead".to_owned());
+    let err = bed
+        .approve(&json!({
+            "merge": "m-unit-appr",
+            "agent": "claude",
+            "session": "sess-lead",
+            "reason": "approve guarded overlap",
+        }))
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert_eq!(err.field, "unit");
+    assert!(
+        err.detail
+            .as_str()
+            .is_some_and(|d| d.contains("units are retired") && d.contains("new review")),
+        "detail must keep units are retired and hint a new review: {}",
+        err.detail
+    );
+    assert_eq!(bed.store.merges.len(), 1);
+    assert!(bed.store.applied_actions.is_empty());
+    assert!(bed.systemctl_calls.is_empty());
 }
 
 /// A bed with one pull request whose accepting review names `of_review` (no unit), and its head.
@@ -5489,18 +5613,12 @@ fn r25_another_intent_than_the_reviews_is_refused() {
     let (mut bed, head) = intent_bed(&repo, Some("int-rv"));
     let mut body = req_body(46, &head);
     body["intent"] = json!("int-other");
-    for unit_on_review in [false, true] {
-        if unit_on_review {
-            bed.store.reviews.get_mut("rev-46").unwrap()["unit"] =
-                FakeStore::obj_id("unit", "u-in");
-        }
-        let err = bed.req(&body).unwrap_err();
-        assert_eq!(err.code, "review_intent_differs", "{body}");
-        assert_eq!(err.field, "intent");
-        assert_eq!(err.detail["intent"], "int-rv");
-        assert_eq!(err.detail["review"], "rev-46");
-        assert!(err.detail["hint"].as_str().is_some_and(|h| !h.is_empty()));
-    }
+    let err = bed.req(&body).unwrap_err();
+    assert_eq!(err.code, "review_intent_differs", "{body}");
+    assert_eq!(err.field, "intent");
+    assert_eq!(err.detail["intent"], "int-rv");
+    assert_eq!(err.detail["review"], "rev-46");
+    assert!(err.detail["hint"].as_str().is_some_and(|h| !h.is_empty()));
     assert!(bed.store.merges.is_empty());
     assert!(bed.store.applied_actions.is_empty());
     assert!(bed.systemctl_calls.is_empty());

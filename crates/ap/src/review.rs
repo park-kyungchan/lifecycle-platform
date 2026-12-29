@@ -1025,72 +1025,6 @@ fn start_admission(
     }
     Ok((false, derived_author_family))
 }
-/// When `ap review start` has a pull request with no `unit`, look for a unique open unit
-/// (not `dropped`, `merged`, or `done`) matching the PR's `headRefName` (and whose `repository`,
-/// when present, matches `repository` via `same_repository`):
-/// - Pass 1 (exact branch): search `unit` with `{"eq": ["branch", head_branch]}`.
-/// - Pass 2 (fallback, only when Pass 1 has 0 matches): when `head_branch` contains `/` and the
-///   segment after the last `/` is non-empty, read the single unit whose `_key` (`native_key`)
-///   equals that suffix via `store::get_of`.
-///
-/// Returns `Ok(Some((unit_id, optional_intent_id)))` only when exactly one unit matches in the
-/// selected pass; multiple matches in Pass 1 fail closed without falling back.
-fn resolve_unit_by_branch(
-    s: &mut impl System,
-    r: &Value,
-    repository: &str,
-    head_branch: &str,
-) -> Result<Option<(Value, Option<Value>)>, Failure> {
-    let open_and_repo = |state: &str, repo: Option<&str>| {
-        if matches!(state, "dropped" | "merged" | "done") {
-            return false;
-        }
-        match repo {
-            Some(repo) => crate::policy::same_repository(repo, repository),
-            None => true,
-        }
-    };
-    let all = vec![json!({"eq": ["branch", head_branch]})];
-    let (units, _) = objects(s, r, "unit", all)?;
-    let exact: Vec<Value> = units
-        .into_iter()
-        .filter(|o| {
-            open_and_repo(
-                field(o, "state").as_str().unwrap_or(""),
-                field(o, "repository").as_str(),
-            ) && field(o, "branch").as_str() == Some(head_branch)
-        })
-        .collect();
-    let (unit_id, intent_id) = match exact.as_slice() {
-        [only] => (only["id"].clone(), field(only, "intent").clone()),
-        [] => {
-            let Some((_, suffix)) = head_branch.rsplit_once('/').filter(|(_, s)| !s.is_empty())
-            else {
-                return Ok(None);
-            };
-            let store = r.get("store").and_then(Value::as_str);
-            let Some(fields) =
-                crate::store::get_of::<crate::store::work::objects::Unit>(s, store, suffix)?
-            else {
-                return Ok(None);
-            };
-            if !open_and_repo(
-                fields["state"].as_str().unwrap_or(""),
-                fields["repository"].as_str(),
-            ) {
-                return Ok(None);
-            }
-            (crate::host::id("unit", suffix), fields["intent"].clone())
-        }
-        _ => return Ok(None),
-    };
-    if !complete_id(&unit_id) || unit_id["object_type"] != "unit" {
-        return Ok(None);
-    }
-    let intent_id = Some(intent_id).filter(|i| complete_id(i) && i["object_type"] == "intent");
-    Ok(Some((unit_id, intent_id)))
-}
-
 /// Bound of `crate::host::ont`, used by `apply`.
 const APPLY_ONT_MS: u64 = 30_000;
 
@@ -1191,19 +1125,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let p = pr(s, repository, number)?;
         if p["state"] != "OPEN" || p["headRefOid"] != head {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
-        }
-        if !names_unit(r)
-            && p["isCrossRepository"].as_bool() == Some(false)
-            && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
-            && let Some((unit_id, intent_id)) =
-                resolve_unit_by_branch(s, r, repository, head_branch)?
-        {
-            parameters["unit"] = unit_id;
-            if parameters.get("intent").is_none_or(Value::is_null)
-                && let Some(intent_id) = intent_id
-            {
-                parameters["intent"] = intent_id;
-            }
         }
     }
     if let Some(cap) = &delegated_cap

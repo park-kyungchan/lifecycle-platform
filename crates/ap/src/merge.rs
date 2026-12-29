@@ -55,6 +55,9 @@ const DEFAULT_HOME: &str = "/nonexistent";
 /// The detector of the finding the train opens when its post of `lead-review` fails (R22).
 const LEAD_REVIEW_POST_FAILED: &str = "lead_review_post_failed";
 const MAX_START_RETRIES: usize = 5;
+const UNIT_RETIRED: &str = "units are retired";
+const UNIT_RETIRED_NEW_REVIEW: &str =
+    "units are retired; a new review of the head without a unit is needed";
 
 const REQUEST_MEMBERS: [&str; 6] = [
     "repository",
@@ -509,7 +512,7 @@ pub(crate) fn request(
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
     if obj.contains_key("unit") {
-        return Err(fail("invalid_input", "unit", json!("units are retired")));
+        return Err(fail("invalid_input", "unit", json!(UNIT_RETIRED)));
     }
     if let Some(k) = obj.keys().find(|k| !REQUEST_MEMBERS.contains(&k.as_str())) {
         return Err(error("invalid_input", k));
@@ -582,6 +585,13 @@ pub(crate) fn request(
             "review_missing",
             "review",
             json!({"review": review_key, "verdict": review_fields["verdict"]}),
+        ));
+    }
+    if !review_fields["unit"].is_null() {
+        return Err(fail(
+            "invalid_input",
+            "unit",
+            json!(UNIT_RETIRED_NEW_REVIEW),
         ));
     }
 
@@ -708,6 +718,13 @@ fn execute_approve(
     let Some(m) = store::get_of::<objects::Merge>(s, store, &merge_key)? else {
         return Err(error("merge_not_found", "merge"));
     };
+    if !m["unit"].is_null() {
+        return Err(fail(
+            "invalid_input",
+            "unit",
+            json!(UNIT_RETIRED_NEW_REVIEW),
+        ));
+    }
     if m["status"] != "closed" || m["outcome"] != "needs_approval" {
         return Err(fail(
             "merge_not_needs_approval",
@@ -779,7 +796,6 @@ fn execute_approve(
     let head_branch = m["head_branch"]
         .as_str()
         .ok_or_else(|| error("store_answer_unreadable", "merge"))?;
-    let unit_key = m["unit"]["native_key"].as_str();
     let intent_key = m["intent"]["native_key"].as_str();
 
     // R13: refuse an older refusal once a newer `needs_approval` refusal of the same trunk,
@@ -804,7 +820,7 @@ fn execute_approve(
         pull_request,
         head: CommitOrDigest(head.to_owned()),
         review: Id::new(review_key),
-        unit: unit_key.map(Id::new),
+        unit: None,
         intent: intent_key.map(Id::new),
         head_branch: NonemptyText(head_branch.to_owned()),
         requested_by: NonemptyText(session.clone()),
@@ -2557,6 +2573,11 @@ fn recover_started_merge(
                 detail: Some("unit_retired"),
             },
         )?;
+        if sm.mode == MergeMode::MachineMerge
+            && let Ok(wt) = ensure_trunk_clone(s, clones, &repository)
+        {
+            delete_train_branch_best_effort(s, wt, &sm.key);
+        }
         return Ok(json!({
             "merge": sm.key,
             "trunk": sm.trunk_key,
