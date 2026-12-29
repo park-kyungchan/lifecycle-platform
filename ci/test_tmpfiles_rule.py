@@ -22,7 +22,8 @@ class TmpfilesRuleTest(unittest.TestCase):
                                  capture_output=True, text=True, check=True).stdout
         self.assertTrue(RULES)
         for words in RULES:
-            self.assertEqual(words[2:], ["-", "-", "-", "7d"], words)
+            expected_age = "1d" if words[1] == "/tmp/ap-academy-rehearse-*" else "7d"
+            self.assertEqual(words[2:], ["-", "-", "-", expected_age], words)
             self.assertTrue(words[1].startswith(("/tmp/ap-", "/tmp/check-skips.")), words)
             self.assertTrue(words[1].endswith("*") and words[1].count("*") == 1, words)
             self.assertIn(words[1][len("/tmp/"):-1], tracked, words)
@@ -33,21 +34,40 @@ class TmpfilesRuleTest(unittest.TestCase):
             root = Path(root)
             conf = root / "etc" / "tmpfiles.d" / "scratch.conf"
             conf.parent.mkdir(parents=True)
-            conf.write_text("".join(f"e {words[1]} - - - m:7d\n" for words in RULES), encoding="utf-8")
+            conf.write_text("".join(f"e {words[1]} - - - m:{words[5]}\n" for words in RULES), encoding="utf-8")
             old = time.time() - 8 * 86400
+            two_days = time.time() - 2 * 86400
             files = {}
-            for label, name, aged in (("gone", "ap-check.1.0/a", True), ("fresh", "ap-check.1.0/b", False),
-                                      ("shared", "tmp.abcdef/a", True), ("other", "ap-other/a", True)):
+            for label, name, stamp in (
+                ("gone", "ap-check.1.0/a", old),
+                ("fresh", "ap-check.1.0/b", None),
+                ("two_day_check", "ap-check.1.0/c", two_days),
+                ("rehearse_gone", "ap-academy-rehearse-123/a", two_days),
+                ("rehearse_fresh", "ap-academy-rehearse-123/b", None),
+                ("shared", "tmp.abcdef/a", old),
+                ("other", "ap-other/a", old),
+            ):
                 files[label] = root / "tmp" / name
                 files[label].parent.mkdir(parents=True, exist_ok=True)
                 files[label].write_text("x", encoding="utf-8")
-                if aged:
-                    os.utime(files[label], (old, old))
+                if stamp is not None:
+                    os.utime(files[label], (stamp, stamp))
             done = subprocess.run(["systemd-tmpfiles", f"--root={root}", "--clean", conf.name],
                                   capture_output=True, text=True, check=False)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual({label: path.exists() for label, path in files.items()},
-                             {"gone": False, "fresh": True, "shared": True, "other": True}, done.stderr)
+            self.assertEqual(
+                {label: path.exists() for label, path in files.items()},
+                {
+                    "gone": False,
+                    "fresh": True,
+                    "two_day_check": True,
+                    "rehearse_gone": False,
+                    "rehearse_fresh": True,
+                    "shared": True,
+                    "other": True,
+                },
+                done.stderr,
+            )
 
 
 if __name__ == "__main__":

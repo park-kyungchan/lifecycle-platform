@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and loopback integration tests for scripts/ap-google-mcp-proxy and scripts/ap-drive."""
+"""Unit and loopback integration tests for scripts/ap-google-mcp-proxy."""
 import importlib.machinery
 import importlib.util
 import io
@@ -17,7 +17,6 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROXY_SCRIPT = REPO_ROOT / "scripts" / "ap-google-mcp-proxy"
-DRIVE_SCRIPT = REPO_ROOT / "scripts" / "ap-drive"
 
 
 def load_script_module(name, path):
@@ -29,7 +28,6 @@ def load_script_module(name, path):
 
 
 proxy_mod = load_script_module("ap_google_mcp_proxy", PROXY_SCRIPT)
-drive_mod = load_script_module("ap_drive", DRIVE_SCRIPT)
 
 
 class TestUrlAllowlist(unittest.TestCase):
@@ -101,11 +99,11 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
             },
             clear=False,
         ):
-            for env in (proxy_mod.gcloud_env(), drive_mod.gcloud_env("/tmp/non-agy")):
-                self.assertEqual(env["CLOUDSDK_CORE_LOG_HTTP"], "false")
-                self.assertEqual(env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"], "true")
-                self.assertEqual(env["CLOUDSDK_CORE_VERBOSITY"], "none")
-                self.assertEqual(env["CLOUDSDK_CORE_DISABLE_PROMPTS"], "1")
+            env = proxy_mod.gcloud_env()
+            self.assertEqual(env["CLOUDSDK_CORE_LOG_HTTP"], "false")
+            self.assertEqual(env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"], "true")
+            self.assertEqual(env["CLOUDSDK_CORE_VERBOSITY"], "none")
+            self.assertEqual(env["CLOUDSDK_CORE_DISABLE_PROMPTS"], "1")
 
     def test_token_provider_passes_hardened_gcloud_flags(self):
         captured = {}
@@ -160,8 +158,6 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
             ):
                 p_env = proxy_mod.gcloud_env(host_root=str(host_root))
                 self.assertEqual(p_env["HOME"], str(synthetic_agy))
-                d_home = drive_mod.resolve_host_home(synthetic_agy, host_root=str(host_root))
-                self.assertEqual(str(d_home), str(synthetic_agy))
 
             # 2. Exact configured AGY home (and symlink to it) DOES promote via AP_POLICY_FILE.
             for candidate in (allowed_agy, symlink_agy):
@@ -176,8 +172,6 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
                 ):
                     p_env = proxy_mod.gcloud_env(host_root=str(host_root))
                     self.assertEqual(p_env["HOME"], str(host_root))
-                    d_home = drive_mod.resolve_host_home(candidate, host_root=str(host_root))
-                    self.assertEqual(str(d_home), str(host_root))
 
             # 3. Missing policy file or JSON-array policy fails closed without AttributeError.
             array_policy = tmp / "array-policy.json"
@@ -194,8 +188,6 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
                 ):
                     p_env = proxy_mod.gcloud_env(host_root=str(host_root))
                     self.assertEqual(p_env["HOME"], str(allowed_agy))
-                    d_home = drive_mod.resolve_host_home(allowed_agy, host_root=str(host_root))
-                    self.assertEqual(str(d_home), str(allowed_agy))
 
     def test_billing_project_resolution_precedence_and_cloudsdk_config(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1154,20 +1146,17 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
             srv.server_close()
 
 
-class TestApDriveEndToEnd(unittest.TestCase):
-    def test_shell_scripts_pass(self):
-        for script in (
-            REPO_ROOT / "scripts" / "test-ap-drive.sh",
-            REPO_ROOT / "scripts" / "test-ap-google-mcp-proxy.sh",
-        ):
-            proc = subprocess.run(
-                ["bash", str(script)],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(proc.returncode, 0, f"{script.name} failed:\n{proc.stdout}\n{proc.stderr}")
+class TestProxyShellScript(unittest.TestCase):
+    def test_shell_script_passes(self):
+        script = REPO_ROOT / "scripts" / "test-ap-google-mcp-proxy.sh"
+        proc = subprocess.run(
+            ["bash", str(script)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"{script.name} failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":
