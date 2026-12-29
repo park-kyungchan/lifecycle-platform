@@ -7476,3 +7476,83 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     assert!(msg.contains("(verified, unrouted)"), "{msg}");
     assert_eq!(f.request("rq5")["said_at"], "2026-11-16T10:20:00Z");
 }
+
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R30
+#[test]
+fn r28_r30_antigravity_stop_ignores_owner_line_answered_before_said_at() {
+    let words = "approved";
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let typed = json!({
+        "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+        "status": "DONE", "created_at": "2026-11-16T10:00:00Z",
+        "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+    });
+    let hist = lines(&[agy_history_entry(
+        "conv-1",
+        words,
+        "2026-11-16T10:00:00Z",
+        true,
+    )]);
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"
+    });
+    let stop = json!({
+        "hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record
+    });
+    let run_case = |said_at: &str, after: Value| {
+        let mut f = F::new();
+        f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+        f.wall = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(ap::watch::epoch(said_at).unwrap());
+        let msg = hook(&mut f, None, &pre).unwrap();
+        assert!(msg.contains("(unverified, unrouted)"), "{said_at}: {msg}");
+        let old_key = f
+            .requests()
+            .into_iter()
+            .find(|(_, o)| o["status"] == "current")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(f.request(&old_key)["said_at"], said_at);
+        f.files
+            .insert(record.clone(), lines(&[typed.clone(), after]));
+        f.files.insert(history.clone(), hist.clone());
+        hook(&mut f, None, &stop).unwrap();
+        let old_status = f.request(&old_key)["status"].clone();
+        let now = current(&f);
+        (old_status, now)
+    };
+
+    // Typed at 10:00:00, answered by MODEL (`PLANNER_RESPONSE` or `GENERIC`) at 10:00:05:
+    // said at 10:00:01 is settled; said at 10:20:00 is not.
+    for kind in ["PLANNER_RESPONSE", "GENERIC"] {
+        let ans = json!({
+            "step_index": 1, "source": "MODEL", "type": kind,
+            "created_at": "2026-11-16T10:00:05Z"
+        });
+        let (old_status, now) = run_case("2026-11-16T10:00:01Z", ans.clone());
+        assert_eq!(old_status, "superseded", "{kind}: 10:00:01");
+        assert_eq!(stored(&now), whole(words, true), "{kind}: 10:00:01");
+        assert_eq!(now["said_at"], "2026-11-16T10:00:01Z", "{kind}: 10:00:01");
+
+        let (old_status, now) = run_case("2026-11-16T10:20:00Z", ans);
+        assert_eq!(old_status, "current", "{kind}: 10:20:00");
+        assert_eq!(stored(&now), whole(words, false), "{kind}: 10:20:00");
+        assert_eq!(now["said_at"], "2026-11-16T10:20:00Z", "{kind}: 10:20:00");
+    }
+
+    // `SYSTEM` and `SYSTEM_SDK` lines alone are not answers, so 10:20:00 still settles.
+    for src in ["SYSTEM", "SYSTEM_SDK"] {
+        let sys = json!({
+            "step_index": 1, "source": src, "type": "GENERIC",
+            "created_at": "2026-11-16T10:00:05Z"
+        });
+        let (old_status, now) = run_case("2026-11-16T10:20:00Z", sys);
+        assert_eq!(old_status, "superseded", "{src}: 10:20:00");
+        assert_eq!(stored(&now), whole(words, true), "{src}: 10:20:00");
+        assert_eq!(now["said_at"], "2026-11-16T10:20:00Z", "{src}: 10:20:00");
+    }
+}

@@ -2198,10 +2198,12 @@ fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &st
     })
 }
 /// User lines of human origin in a session record (R7 (a) with `origin.kind` `human` and (c) for
-/// Claude Code, else (d)) with, for Claude Code, the time of the first main-thread `assistant` line
-/// after each, and timer lines (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent,
-/// null or not `human`, `turnOrigin` `scheduled`) with valid timestamps, parsed once per settling so
-/// each unverified request checks them without re-parsing the file.
+/// Claude Code, else (d)) with the time of the first answer line after each (main-thread
+/// `assistant` with `timestamp` for Claude Code; `source` `MODEL` with `created_at` for
+/// Antigravity, never `SYSTEM` or `SYSTEM_SDK`), and timer lines (`type` `user`, `isMeta` true,
+/// not `isSidechain`, `origin` absent, null or not `human`, `turnOrigin` `scheduled`) with valid
+/// timestamps, parsed once per settling so each unverified request checks them without re-parsing
+/// the file.
 fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>) -> ParsedRecord {
     let mut owner: Vec<OwnerLine> = vec![];
     let mut unanswered = 0;
@@ -2214,6 +2216,17 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
         if claude && v["type"] == "assistant" {
             if v["isSidechain"] != true
                 && let Some(secs) = record_epoch(&v["timestamp"])
+            {
+                for entry in &mut owner[unanswered..] {
+                    entry.first_answer = Some(secs);
+                }
+                unanswered = owner.len();
+            }
+            continue;
+        }
+        if !claude && v["source"] == "MODEL" {
+            if v["isSidechain"] != true
+                && let Some(secs) = record_epoch(&v["created_at"])
             {
                 for entry in &mut owner[unanswered..] {
                     entry.first_answer = Some(secs);
@@ -2991,5 +3004,79 @@ mod w16_seen_cache_tests {
             parsed_record_lines(&mixed, false, Some(&agy3)).owner.len(),
             0
         );
+    }
+
+    // spec: specs/ap/request.md#R28
+    // spec: specs/ap/request.md#R30
+    #[test]
+    fn agy_owner_line_answered_before_said_at_does_not_settle_later_request() {
+        let record =
+            "/h/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl";
+        let history = "/h/.gemini/antigravity-cli/history.jsonl".to_owned();
+        let to_bytes = |rows: &[Value]| {
+            let mut out = Vec::new();
+            for row in rows {
+                out.extend(serde_json::to_vec(row).unwrap());
+                out.push(b'\n');
+            }
+            out
+        };
+        let words = "approved";
+        let typed = json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "created_at": "2026-11-16T10:00:00Z",
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        });
+        let hist = to_bytes(&[json!({
+            "display": words,
+            "timestamp": crate::watch::epoch("2026-11-16T10:00:00Z").unwrap() * 1000,
+            "conversationId": "conv-1"
+        })]);
+        let files = std::collections::HashMap::from([(history.clone(), hist)]);
+        let read = |p: &str| {
+            files
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let agy = AgySidecars::new((history, "conv-1"), record, &read);
+        let ans_secs = crate::watch::epoch("2026-11-16T10:00:05Z").unwrap();
+
+        // Both observed model line types (`PLANNER_RESPONSE`, `GENERIC`) stamp `first_answer`,
+        // so a request said at 10:00:01 settles while one said at 10:20:00 does not.
+        for kind in ["PLANNER_RESPONSE", "GENERIC"] {
+            let answer = json!({
+                "step_index": 1, "source": "MODEL", "type": kind,
+                "created_at": "2026-11-16T10:00:05Z"
+            });
+            let rec = to_bytes(&[typed.clone(), answer]);
+            let parsed = parsed_record_lines(&rec, false, Some(&agy));
+            assert_eq!(parsed.owner.len(), 1, "{kind}");
+            assert_eq!(parsed.owner[0].first_answer, Some(ans_secs), "{kind}");
+            assert!(
+                settled(&parsed.owner, words, false, Some("2026-11-16T10:00:01Z")).is_some(),
+                "{kind}: 10:00:01 settles"
+            );
+            assert!(
+                settled(&parsed.owner, words, false, Some("2026-11-16T10:20:00Z")).is_none(),
+                "{kind}: 10:20:00 does not settle"
+            );
+        }
+
+        // `SYSTEM` and `SYSTEM_SDK` lines alone are not answers.
+        for src in ["SYSTEM", "SYSTEM_SDK"] {
+            let sys = json!({
+                "step_index": 1, "source": src, "type": "GENERIC",
+                "created_at": "2026-11-16T10:00:05Z"
+            });
+            let rec = to_bytes(&[typed.clone(), sys]);
+            let parsed = parsed_record_lines(&rec, false, Some(&agy));
+            assert_eq!(parsed.owner.len(), 1, "{src}");
+            assert_eq!(parsed.owner[0].first_answer, None, "{src}");
+            assert!(
+                settled(&parsed.owner, words, false, Some("2026-11-16T10:20:00Z")).is_some(),
+                "{src}: system line does not block settling"
+            );
+        }
     }
 }
