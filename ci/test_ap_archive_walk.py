@@ -32,7 +32,7 @@ REPO = Path(__file__).resolve().parent.parent
 RUNNER_PATH = REPO / "scripts" / "ap-auto-prune"
 ARCHIVE_PATH = REPO / "scripts" / "ap-archive"
 
-BASE_NOW_ISO = "2026-12-26T08:00:00Z"  # Saturday 08:00 UTC (not lesson hours)
+BASE_NOW_ISO = "2026-12-26T18:00:00Z"  # Saturday 18:00 UTC (not lesson hours)
 LESSON_NOW_ISO = "2026-12-28T04:00:00Z"  # Monday 04:00 UTC (lesson hours)
 FUTURE_ISO = "2027-01-20T08:00:00Z"
 PAST_ISO = "2026-12-19T08:00:00Z"
@@ -226,7 +226,7 @@ def _valid_enforce_for(policies, cls, now_iso):
 
 def _in_lesson_hours(now_iso):
     dt = datetime.datetime.strptime(now_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    return dt.weekday() == 0 and 4 <= dt.hour < 13
+    return 4 <= dt.hour < 13
 
 
 def _shrink_events(events, check_fn):
