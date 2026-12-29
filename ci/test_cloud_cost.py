@@ -982,7 +982,9 @@ else:
             env, _, _, now = self._make_env(Path(tmp), trial_used=100000.0)
             cfg_path = Path(env["AP_CLOUD_COST_CONFIG"])
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            cfg["vm"]["day_hours"] = 1
+            # The guard counts from midnight in Korea: in that day's first hour a VM started 2h ago has under one hour of today.
+            today_hours = ((now + 9 * 3600) % 86400) / 3600
+            cfg["vm"]["day_hours"] = min(1, today_hours / 2)
             cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
             Path(env["AP_CLOUD_USAGE_PATH"]).write_text(
                 json.dumps({"spans": {_iso(now - 5 * 86400): _iso(now - 4 * 86400)}}), encoding="utf-8",
