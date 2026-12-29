@@ -18,6 +18,8 @@ if cmd == 'gh':
         print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
     if a[:2] == ['review', 'start']:
+        if S.get('start_says'): print(S['start_says'], file=sys.stderr)
+        if S.get('start_refuses'): print(json.dumps({'error': {'code': S['start_refuses']}}), file=sys.stderr); sys.exit(3)
         if S.get('start_rc'):
             print(json.dumps({'error': {'code': S.get('start_error', 'start_refused'), 'field': S.get('start_error_field', 'pull_request')}})); sys.exit(S['start_rc'])
         print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
@@ -1617,4 +1619,11 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         self.assertNotIn("author_session", start)
+    def test_what_start_says_reaches_the_caller(self):
+        g = self.task / "g.md"; g.write_text("Goal."); line = "ap review: repaired, green and not looked at for 33h: o/r#2 T"
+        self.cfg["start_says"] = line; self._save(); r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn(line + "\n", r.stderr); self.assertNotIn(line, r.stdout)
+        # A refusal after the line keeps its code.
+        self.cfg["start_refuses"] = "review_head_differs"; self._save(); r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2); self.assertTrue(r.stderr.startswith(line + "\nreview_head_differs: "), r.stderr)
 if __name__ == "__main__": unittest.main()

@@ -1,5 +1,6 @@
 //! Store-owned reviews; a derived GitHub status is posted only after local checks.
 mod gate;
+mod waiting;
 use crate::host::{
     Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, json_cli,
     ont, ont_within, parse, refused, require, text,
@@ -7,6 +8,7 @@ use crate::host::{
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
+    io::Write,
     path::{Component, Path},
     process::ExitCode,
 };
@@ -2184,8 +2186,24 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
     };
     Ok((value, 0))
 }
+/// The verb as the command runs it: `start` first says on `err` which repaired heads wait for a look (R24).
+pub fn execute_saying(
+    s: &mut impl System,
+    verb: &str,
+    r: &Value,
+    err: &mut impl Write,
+) -> Result<(Value, u8), Failure> {
+    if verb == "start" {
+        for line in waiting::lines(s, r) {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    execute(s, verb, r)
+}
 pub fn cli(args: &[OsString]) -> ExitCode {
-    json_cli(args, execute)
+    json_cli(args, |s, verb, r| {
+        execute_saying(s, verb, r, &mut std::io::stderr())
+    })
 }
 
 #[cfg(test)]

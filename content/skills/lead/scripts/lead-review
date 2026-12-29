@@ -188,7 +188,9 @@ if cross_family:
     if model_family == author_family and not a.owner_word and not standing_pair:
         fail("review_same_family", f"{model} ({model_family}) matches author_model {a.author_model} ({author_family})")
 def ap(verb, body):
-    r = run(["ap", "review", verb], input=json.dumps(body), timeout=180 if verb in ("gate", "close") else 60); text = r.stdout.strip() or r.stderr.strip()
+    r = run(["ap", "review", verb], input=json.dumps(body), timeout=180 if verb in ("gate", "close") else 60); err = r.stderr.strip().splitlines()
+    text = r.stdout.strip() or (err.pop() if err else "")  # a refusal is the last line of standard error
+    if verb == "start" and err: print("\n".join(err), file=sys.stderr)
     try: return r.returncode, (json.loads(text.splitlines()[0]) if text else {})
     except ValueError: return r.returncode, {"error": {"code": "ap_unreadable", "detail": text[-400:]}}
 def split_diff(diff, limit):
