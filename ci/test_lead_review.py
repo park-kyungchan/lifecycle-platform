@@ -1551,7 +1551,7 @@ class LeadReviewTest(unittest.TestCase):
         base = put({b"a.py": b"start\n"})
         git("update-ref", "refs/remotes/origin/main", base)
         first = put({b"a.py": b"start\nfirst\n"})
-        big = ("start\nfirst\n" + "".join(f"line_{i:05d}_" + "x" * 60 + "\n" for i in range(2800))).encode()
+        big = ("start\nfirst\n" + "".join(f"line_{i:05d}_" + "x" * 60 + "\n" for i in range(2650))).encode()
         head = put({b"a.py": big})
         git("update-ref", "refs/remotes/origin/b", head)
         rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\na.py:2: fix\n")
@@ -1744,21 +1744,23 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(closes[0].get("verdict"), "abandoned")
         self.assertNotIn("report", closes[0])
     # spec: specs/ap/review.md#R21
-    def test_63_default_part_size_400k(self):
+    def test_63_default_part_size_200k(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         deleted_note = "The text of these deleted files is not shown; search the head for uses that remain and treat a remaining use as a finding."
-        one_380k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(3800))
-        self.assertGreater(len(one_380k), 370000); self.assertLess(len(one_380k), 390000)
-        self.cfg["diff"] = one_380k; self._save(); self.log.unlink(missing_ok=True)
+        one_190k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(1900))
+        self.assertGreater(len(one_190k), 185000); self.assertLess(len(one_190k), 195000)
+        self.cfg["diff"] = one_190k; self._save(); self.log.unlink(missing_ok=True)
         r1 = self._run(REVIEW, self._rargs(g))
         self.assertEqual(r1.returncode, 0, r1.stderr)
         prompts1 = [c["text"] for c in self._calls("prompt")]
         self.assertEqual(len(prompts1), 1)
         self.assertNotIn(deleted_note, prompts1[0])
-        file_200k = lambda name: f"diff --git a/{name} b/{name}\n" + "".join(f"+{name}_{i:04d}_" + "b" * 88 + "\n" for i in range(2005))
-        two_401k = file_200k("p1.py") + file_200k("p2.py")
-        self.assertGreater(len(file_200k("p1.py")), 200000)
-        self.cfg["diff"] = two_401k; self._save(); self.log.unlink(missing_ok=True)
+        file_100k = lambda name: f"diff --git a/{name} b/{name}\n" + "".join(f"+{name}_{i:04d}_" + "b" * 88 + "\n" for i in range(1010))
+        two_204k = file_100k("p1.py") + file_100k("p2.py")
+        self.assertGreater(len(file_100k("p1.py")), 100000)
+        self.assertGreater(len(file_100k("p2.py")), 100000)
+        self.assertGreater(len(two_204k), 200000)
+        self.cfg["diff"] = two_204k; self._save(); self.log.unlink(missing_ok=True)
         r2 = self._run(REVIEW, self._rargs(g))
         self.assertEqual(r2.returncode, 0, r2.stderr)
         prompts2 = [c["text"] for c in self._calls("prompt")]
