@@ -2,7 +2,7 @@
 use super::{STALE_RUNNING_SECONDS, field, objects, policy_of};
 use crate::{
     gate::REQUIRED_CHECK,
-    host::{Failure, System, args, error, parse, require},
+    host::{Failure, System, args, error, fail, parse, require},
     policy::same_repository,
     watch::{cut, epoch},
 };
