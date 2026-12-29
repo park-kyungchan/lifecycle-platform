@@ -1577,57 +1577,23 @@ class LeadReviewTest(unittest.TestCase):
         r_full_ok = self._run(REVIEW, self._rargs(g, "--part", "95000", "--clone", str(repo)))
         self.assertEqual(r_full_ok.returncode, 0, r_full_ok.stderr)
         self.assertGreaterEqual(len(self._calls("prompt")), 3)
-    # spec: specs/ap/review.md#R23
-    def test_62_author_session_sent_for_opus_only(self):
+    def test_62_author_session_option_accepted_and_ignored(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
         help_r = subprocess.run([sys.executable, str(REVIEW), "--help"], text=True, capture_output=True)
         self.assertEqual(help_r.returncode, 0, help_r.stderr)
-        self.assertIn("the session that wrote the change itself; default: this one; 'none' if nobody knows", " ".join(help_r.stdout.split()))
-        # 1. opus with calling session and effort sends session, model, and effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "opus", "effort": "high"})
-        # 2. claude-opus-5-6 also sends author_session (with xhigh).
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "claude-opus-5-6"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "xhigh"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "claude-opus-5-6", "effort": "xhigh"})
-        # 3. claude-sonnet-5-6 and gemini-helium-high send nothing.
-        for author in ("claude-sonnet-5-6", "gemini-helium-high"):
-            self.log.unlink(missing_ok=True)
-            r = self._run(REVIEW, self._rargs(g, "--author-model", author), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-            self.assertEqual(r.returncode, 0, (author, r.stderr))
-            start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-            self.assertNotIn("author_session", start, author)
-        # 4. --author-session none sends nothing even for opus.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus", "--author-session", "none"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertNotIn("author_session", start)
-        # 5. Another session id sends no effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus", "--author-session", "lead-install-2"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "lead-install-2", "model": "opus"})
-        # 6. Unknown CLAUDE_EFFORT omits effort.
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--author-model", "opus"), extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "ultra"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertEqual(start.get("author_session"), {"session": "sess-calling", "model": "opus"})
-        # 7. Unset CLAUDE_CODE_SESSION_ID sends nothing when --author-session is omitted.
-        env_no_sess = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_EFFORT")}
-        self.log.unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, str(REVIEW), *self._rargs(g, "--author-model", "opus")], env={**env_no_sess, **no_pol, "PATH": f"{self.bin}:{env_no_sess.get('PATH', '')}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log)}, text=True, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-        self.assertNotIn("author_session", start)
+        self.assertIn("ignored since 2026-12-29", " ".join(help_r.stdout.split()))
+        for extra_args in ([], ["--author-session", "none"], ["--author-session", "lead-install-2"]):
+            for author in ("opus", "claude-opus-5-6", "claude-sonnet-5-6", "gemini-helium-high"):
+                self.log.unlink(missing_ok=True)
+                r = self._run(
+                    REVIEW,
+                    self._rargs(g, "--author-model", author, *extra_args),
+                    extra={**no_pol, "CLAUDE_CODE_SESSION_ID": "sess-calling", "CLAUDE_EFFORT": "high"},
+                )
+                self.assertEqual(r.returncode, 0, (author, extra_args, r.stderr))
+                start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                self.assertNotIn("author_session", start, (author, extra_args))
     # spec: specs/ap/adhoc-run.md#R3
     def test_lead_review_refuses_accept_verdict_on_model_downgraded(self):
         g = self.task / "g.md"; g.write_text("Goal.")
