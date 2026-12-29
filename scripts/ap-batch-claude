@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
@@ -627,12 +628,17 @@ def inject_system_cache_control(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+POST_TIMEOUT_SECONDS = 60
+RELEASE_GRACE_SECONDS = POST_TIMEOUT_SECONDS + 60
+MAX_LIST_PAGES = 10
+
+
 def api_request(
     method: str,
     url: str,
     key: str,
     body: dict[str, Any] | None = None,
-    timeout: int = 60,
+    timeout: int = POST_TIMEOUT_SECONDS,
 ) -> tuple[int, bytes]:
     headers = {
         "x-api-key": key,
@@ -653,7 +659,7 @@ def api_request(
             exc.close()
 
 
-def api_ok(method: str, url: str, key: str, body: dict[str, Any] | None = None, timeout: int = 60) -> tuple[int, bytes]:
+def api_ok(method: str, url: str, key: str, body: dict[str, Any] | None = None, timeout: int = POST_TIMEOUT_SECONDS) -> tuple[int, bytes]:
     try:
         code, raw = api_request(method, url, key, body=body, timeout=timeout)
     except Exception as exc:
@@ -661,6 +667,55 @@ def api_ok(method: str, url: str, key: str, body: dict[str, Any] | None = None, 
     if not 200 <= code < 300:
         fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
     return code, raw
+
+
+def _parse_json_object(raw: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        fail("api_invalid_response", f"{type(exc).__name__}: {exc}", exit_code=3)
+    if not isinstance(data, dict):
+        fail("api_invalid_response", "expected JSON object", exit_code=3)
+    return data
+
+
+def list_api_batches(
+    key: str, since: dt.datetime, limit: int = 100, max_pages: int = MAX_LIST_PAGES
+) -> list[dict[str, Any]]:
+    """List batches back to `since` across at most `max_pages`; fails closed on any API or shape error."""
+    per_page = max(1, min(100, limit))
+    items: list[dict[str, Any]] = []
+    after_id: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(max_pages):
+        url = f"{API_BASE}/messages/batches?limit={per_page}"
+        if after_id:
+            url += f"&after_id={urllib.parse.quote(after_id, safe='')}"
+        _, raw = api_ok("GET", url, key)
+        data = _parse_json_object(raw)
+        page = data.get("data")
+        if not isinstance(page, list):
+            fail("api_invalid_response", "expected JSON object with data list", exit_code=3)
+        for entry in page:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+                fail("api_invalid_response", "batch entry missing id", exit_code=3)
+            items.append(entry)
+        has_more = data.get("has_more", False)
+        if not isinstance(has_more, bool):
+            fail("api_invalid_response", "expected boolean has_more", exit_code=3)
+        if not has_more:
+            return items
+        if page:
+            last_raw = page[-1].get("created_at")
+            last_dt = parse_utc_time(last_raw) if isinstance(last_raw, str) else None
+            if last_dt is not None and last_dt < since:
+                return items
+        last_id = data.get("last_id")
+        if not isinstance(last_id, str) or not last_id or last_id in seen_cursors:
+            fail("api_invalid_response", "has_more without usable last_id", exit_code=3)
+        seen_cursors.add(last_id)
+        after_id = last_id
+    fail("api_list_incomplete", f"exceeded {max_pages} pages without reaching reservation start", exit_code=3)
 
 
 def job_limits(job_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -876,7 +931,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         raise
     hint = f"reservation {reservation_id} kept; check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>` or `--release`"
     try:
-        code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list})
+        code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list}, timeout=POST_TIMEOUT_SECONDS)
     except Exception as exc:
         fail("batch_submit_unknown", f"{type(exc).__name__}: {exc}; {hint}", exit_code=3)
     if 400 <= code < 500:
@@ -915,10 +970,22 @@ def cmd_submit(args: argparse.Namespace) -> None:
 def cmd_list(args: argparse.Namespace) -> None:
     key = read_key_file(str(load_api_policy().get("key_file", "")))
     _, raw = api_ok("GET", f"{API_BASE}/messages/batches?limit={max(1, min(100, args.limit))}", key)
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+    data = _parse_json_object(raw)
+    if not isinstance(data.get("data"), list):
         fail("api_invalid_response", "expected JSON object with data list", exit_code=3)
-    emit({"status": "ok", "batches": data["data"]})
+    _, open_rsv = reconcile_ledger(load_ledger(ledger_path()))
+    open_list = sorted(
+        (
+            {
+                "reservation_id": rid,
+                "started_at": rec.get("started_at"),
+                "reserved_usd": rec.get("reserved_usd"),
+            }
+            for rid, rec in open_rsv.items()
+        ),
+        key=lambda r: (str(r.get("started_at") or ""), r["reservation_id"]),
+    )
+    emit({"status": "ok", "batches": data["data"], "open_reservations": open_list})
 
 
 def cmd_resolve(args: argparse.Namespace) -> None:
@@ -927,12 +994,63 @@ def cmd_resolve(args: argparse.Namespace) -> None:
         batches, open_rsv = reconcile_ledger(ledger.rows())
         if rid not in open_rsv:
             fail("reservation_not_open", rid)
-        if args.release:
+        rsv = open_rsv[rid]
+        if not args.release:
+            bid = args.batch_id.strip()
+            if not bid:
+                fail("batch_id_empty", rid)
+            if "/" in bid or "\\" in bid or bid in (".", ".."):
+                fail("batch_id_invalid", bid)
+            if bid in batches and batches[bid].get("reservation_id") not in (None, rid):
+                fail("batch_already_attached", bid)
+
+    if args.release:
+        started_raw = rsv.get("started_at")
+        started_dt = parse_utc_time(started_raw) if isinstance(started_raw, str) else None
+        if started_dt is None:
+            fail("batch_maybe_running", {"reservation_id": rid, "reason": "started_at_unreadable"})
+        age = (utc_now() - started_dt).total_seconds()
+        if age < RELEASE_GRACE_SECONDS:
+            fail("batch_maybe_running", {"reservation_id": rid, "wait_seconds": max(0, math.ceil(RELEASE_GRACE_SECONDS - age))})
+        key = read_key_file(str(load_api_policy().get("key_file", "")))
+        api_batches = list_api_batches(key, since=started_dt)
+        with locked_ledger(ledger_path()) as ledger:
+            batches, open_rsv = reconcile_ledger(ledger.rows())
+            if rid not in open_rsv:
+                fail("reservation_not_open", rid)
+            found = list(
+                dict.fromkeys(
+                    b["id"]
+                    for b in api_batches
+                    if b["id"] not in batches
+                    and (
+                        (created_dt := parse_utc_time(b["created_at"]) if isinstance(b.get("created_at"), str) else None) is None
+                        or created_dt >= started_dt
+                    )
+                )
+            )
+            if found:
+                fail("batch_found", {"batch_ids": found})
             ledger.append({"reservation_id": rid, "released_at": utc_now().strftime(TIME_FORMAT)})
-            emit({"status": "ok", "reservation_id": rid, "action": "released"})
-        bid = args.batch_id.strip()
-        if not bid:
-            fail("batch_id_empty", rid)
+        emit({"status": "ok", "reservation_id": rid, "action": "released"})
+
+    key = read_key_file(str(load_api_policy().get("key_file", "")))
+    url = f"{API_BASE}/messages/batches/{urllib.parse.quote(bid, safe='')}"
+    try:
+        code, raw = api_request("GET", url, key, timeout=POST_TIMEOUT_SECONDS)
+    except Exception as exc:
+        fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
+    if code == 404:
+        fail("batch_not_found", bid)
+    if not 200 <= code < 300:
+        fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
+    batch = _parse_json_object(raw)
+    if batch.get("id") != bid:
+        fail("api_invalid_response", "batch id mismatch", exit_code=3)
+    with locked_ledger(ledger_path()) as ledger:
+        batches, open_rsv = reconcile_ledger(ledger.rows())
+        if rid not in open_rsv:
+            fail("reservation_not_open", rid)
         if bid in batches and batches[bid].get("reservation_id") not in (None, rid):
             fail("batch_already_attached", bid)
         ledger.append({**open_rsv[rid], "batch_id": bid})
@@ -1044,7 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--dry-run", action="store_true", help="Validate budget/schema without sending")
     ps.set_defaults(func=cmd_submit)
 
-    pl = sub.add_parser("list", help="List recent batches at Anthropic")
+    pl = sub.add_parser("list", help="List recent batches at Anthropic and open ledger reservations")
     pl.add_argument("--limit", type=int, default=20)
     pl.set_defaults(func=cmd_list)
 

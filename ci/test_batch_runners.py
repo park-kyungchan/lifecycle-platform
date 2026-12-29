@@ -904,9 +904,14 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
 
         # A 4xx POST and a key-read refusal release their reservation; 5xx and errors keep it.
-        with mock.patch.object(mod, "api_request", return_value=(400, b"bad")):
+        def refused_post(method, url, key, body=None, timeout=60):
+            seen.append(self.ledger_rows())
+            return 400, b"bad"
+
+        with mock.patch.object(mod, "api_request", side_effect=refused_post):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "api_http_error"))
+        self.assertEqual(len(seen[-1]), 3)
         with mock.patch.object(mod, "api_request", return_value=(500, b"boom")):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
@@ -924,6 +929,11 @@ class TestClaudeGrantPreflight(unittest.TestCase):
 
         rows = self.ledger_rows()
         self.assertEqual(len(rows), 2 + 4 * 2 - 2)
+        for rsv_row in (rows[2], rows[4], rows[5], rows[6]):
+            self.assertNotIn("batch_id", rsv_row)
+        for rsv_row, release in ((rows[2], rows[3]), (rows[6], rows[7])):
+            self.assertEqual(set(release), {"reservation_id", "released_at"})
+            self.assertEqual(release["reservation_id"], rsv_row["reservation_id"])
         released_rids = {r["reservation_id"] for r in rows if r.get("released_at")}
         self.assertEqual(released_rids, {rows[2]["reservation_id"], rows[6]["reservation_id"]})
         self.assertEqual(len({r["reservation_id"] for r in rows}), 5)
@@ -1050,13 +1060,25 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_a): pass
             def do_GET(self):
+                if mode.get("get_status") is not None:
+                    self.send_response(mode["get_status"]); self.end_headers()
+                    self.wfile.write(mode.get("get_body", b"{}"))
+                    return
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/v1/messages/batches/"):
+                    want = path.rsplit("/", 1)[-1]
+                    hit = next((b for b in mode["created"] if b["id"] == want), None)
+                    self.send_response(200 if hit else 404); self.end_headers()
+                    self.wfile.write(json.dumps(hit or {"error": "not_found"}).encode("utf-8"))
+                    return
                 self.send_response(200); self.end_headers()
                 self.wfile.write(json.dumps({"data": mode["created"]}).encode("utf-8"))
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 k = mode["kind"]
                 if k == "drop":
-                    mode["created"].append({"id": "msgbatch_lost"}); self.connection.close()
+                    mode["created"].append({"id": "msgbatch_lost", "created_at": self.headers.get("X-Fake-At", "2026-12-08T12:00:01Z")})
+                    self.connection.close()
                     return
                 status, body = (k, b'{"error":"e"}') if k in (400, 500) else (
                     (200, b"not-json") if k == "badjson" else (200, json.dumps({"id": f"msgbatch_{len(mode['created']) + 1}"}).encode("utf-8"))
@@ -1083,18 +1105,50 @@ class TestClaudeGrantPreflight(unittest.TestCase):
                 self.assertAlmostEqual(spend["day_total_usd"], round(3 * self.estimate, 4), places=4)
 
                 # list + resolve attach (with prior collect) and release reconcile without double-counting.
-                def call(fn, ns):
+                def call(fn, ns, now=None):
                     buf = io.StringIO()
-                    with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                    env = self.env() if now is None else {**self.env(), "AP_BATCH_NOW": now}
+                    with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
                         fn(ns)
                     return ctx.exception.code, json.loads(buf.getvalue())
 
-                self.assertEqual(call(mod.cmd_list, argparse.Namespace(limit=10)), (0, {"status": "ok", "batches": [{"id": "msgbatch_lost"}]}))
                 _, open_rsv = mod.reconcile_ledger(rows)
-                r_drop, r_500, _ = sorted(open_rsv, key=lambda k: [r.get("reservation_id") for r in rows].index(k))
+                r_drop, r_500, r_bad = sorted(open_rsv, key=lambda k: [r.get("reservation_id") for r in rows].index(k))
+                listed = call(mod.cmd_list, argparse.Namespace(limit=10))
+                self.assertEqual(listed[0], 0)
+                self.assertEqual(listed[1]["batches"], [{"id": "msgbatch_lost", "created_at": "2026-12-08T12:00:01Z"}])
+                self.assertEqual(
+                    [r["reservation_id"] for r in listed[1]["open_reservations"]],
+                    sorted([r_drop, r_500, r_bad]),
+                )
+                for item in listed[1]["open_reservations"]:
+                    self.assertEqual(set(item), {"reservation_id", "started_at", "reserved_usd"})
+                # resolve --batch-id refuses an unknown batch id before modifying the ledger.
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_missing", release=False))[1]["code"],
+                    "batch_not_found",
+                )
+                # resolve --release refuses while younger than POST timeout + 60s, on unknown API batch, and on API error.
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:01:59Z")[1]["code"],
+                    "batch_maybe_running",
+                )
+                found_rc, found_out = call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")
+                self.assertEqual((found_rc, found_out["code"], found_out["detail"]), (2, "batch_found", {"batch_ids": ["msgbatch_lost"]}))
+                mode["get_status"] = 500
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[0],
+                    3,
+                )
+                mode["get_status"], mode["get_body"] = 200, b"not-json"
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[1]["code"],
+                    "api_invalid_response",
+                )
+                mode["get_status"] = None
                 mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
                 self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost", release=False))[1]["action"], "attached")
-                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True))[1]["action"], "released")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[1]["action"], "released")
                 self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x", release=False))[1]["code"], "reservation_not_open")
                 after = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
                 self.assertAlmostEqual(after["month_settled_usd"], 0.0001, places=4)
