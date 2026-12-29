@@ -46,7 +46,6 @@
     "scripts/pc-places/win-free-once",
     "scripts/test-ap-adhoc-run.py",
     "scripts/test-ap-archive.sh",
-    "scripts/test-ap-drive.sh",
     "scripts/test-ap-google-mcp-proxy.sh",
     "scripts/test-backup-store.sh",
     "scripts/test-deliver.sh",

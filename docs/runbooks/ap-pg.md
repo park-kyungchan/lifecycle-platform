@@ -315,11 +315,9 @@ python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg roles  
 rm -rf -- "$W"
 ```
 
-## Scratch databases: the rehearsal of the work store
+## Scratch databases
 
-`scripts/ap-store-rehearse` (deploy/README.md, section "The work store's rehearsal") creates `rehearse_<UTC stamp>` and
-`rehearse_<stamp>_restore` with `scratch-create`, owned by `ont_engine`, which reaches them on the socket without a
-password, and drops both with `scratch-drop` at its end, also on failure. By hand:
+By hand:
 
 ```sh
 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg scratch-create rehearse_manual   # {"ok":true,"verb":"scratch-create","database":"rehearse_manual","owner":"ont_engine"}
