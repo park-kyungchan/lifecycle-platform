@@ -1,41 +1,25 @@
 ---
 name: report
-description: "The form of messages to the user: Korean prose keeping English terms; board, cards, decisions and footnotes for status, approvals and design reports; short answers stay short."
+description: "The form of messages to the user: Korean prose keeping English terms; board, decisions and what is not verified for status, approvals and design reports; short answers stay short."
 ---
 
 # Report
 
-Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings. When the user asks for a form, that form comes first.
+He reads in a terminal, does not program, and wants to know three things: how it stands, what he must decide, and what you are not sure of. A form he asks for comes first. A short question gets a short answer without the four parts below.
 
-## Language
+1. **The first sentence** is the result, the state or your recommendation. Do not repeat the question or announce a report.
+2. **Board** (`상황판`, reading: "status board") when there are several items: one row each, with `✔` done, `▶` running, `?` waits for him, `✖` failed, `◐` partly done, `·` not started.
+3. **Decisions**: what he has to decide, your recommendation with its reason, the alternative, and what happens without an answer.
+4. **Not done and not verified**, and what you decided yourself and why.
 
-- Write Korean prose and keep every term, name, command, path and value in its original English (`worktree`, `ruleset`).
-- Explain a new term once, in a footnote: what it is and does, with an example from this host. The user should not have to look anything up.
-- Be concrete instead of figurative: name the path, the command and the value rather than a metaphor.
+Each fact stands in one place only, and a part that would be empty or only repeat is left out. A tree of what depends on what helps only where it explains why something waits. A whole report fits on one screen.
 
-## Form
-
-The first sentence is the answer: the overall state, the result or the recommendation. Do not open by repeating the question or by announcing a report. Then come the parts below. Each fact stands in one place only: once the board shows a state, a later part adds what the board cannot show, such as a reason, your next act or a choice, and a part that would only repeat is left out. A small report is a board and a few lines.
-
-1. **Board** (`상황판`, reading: "status board"): one row for each item with its mark (`✔` done, `▶` running, `?` waits for the user, `✖` failed, `◐` partly done, `·` not started), and measured values with their source and time.
-2. **Chain**: what depends on what, as a tree, when that explains why something waits.
-3. **Cards**: a question, its answer, the evidence (`path:line`, a command or a time) and what comes next.
-4. **Decisions**: what the user has to decide, your recommendation with its reason, and the alternative.
-5. **Footnotes** for the terms marked in the text.
-
-A report that settles an intent, a design, a plan, a deployment or a matter of the whole host carries one line that proves how it was decided: `근거` (reading: "basis"), the `path:line` of the corpus or what was searched in vain, and `자문` (reading: "counsel"), what the fresh Opus over the whole work changed, or "nothing", or why none was needed. He cannot see that a rule was followed unless you show it.
-
-A report on progress also says what is not done or not verified, and what you decided yourself and why. [board-sample.md](references/board-sample.md) shows the whole form and the form of an explanation; read it before your first full report in a session.
-
-The user reads in a terminal: put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables.
-
-## Values and evidence
-
-- Give no number alone. Say what it counts, where it comes from and which direction is good, and mark it `MEASURED` or `PROJECTED`.
-- What is unknown stays unknown. Keep facts, conclusions and examples apart, and label an example as one: it permits nothing.
-- That something is documented, configured, available, executed and effective are five different statements. A timeout shows neither success nor failure; read the target.
+- Write Korean prose and keep terms, names, commands, paths and values in English. Explain a new term once, with an example from this host. Name the thing itself, not a metaphor and not a number of ours: say what #1273 changes, not only "#1273".
+- Every number says what it counts, where it comes from and which direction is good; an estimate is marked `PROJECTED`. What is unknown stays unknown.
+- Documented, configured, installed and used are different statements. A timeout shows neither success nor failure; read the target.
+- Put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables. [board-sample.md](references/board-sample.md) shows the form.
 - Never show a credential or private data.
 
-End with one line: what is complete, or what waits and what comes next.
+Say what comes next, and then end every final answer with the four lines of the standing rules, each as short as what it has to say: `근거` (reading: "basis"), the `path:line`, the command or the reading that decided it; `자문` (reading: "counsel"), what the fresh Opus over the whole work changed, or why none was needed; `반론` (reading: "objection"), the strongest one and what you did to test it; `미확인` (reading: "not verified"). He cannot see that a rule was followed unless you show it.
 
-Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes. The page of an interview he has asked for once and for all: the skill [interview](../interview/SKILL.md) says when.
+Make a standalone HTML page only when he asks for one ([standalone-html.md](references/standalone-html.md)) or for an [interview](../interview/SKILL.md).
