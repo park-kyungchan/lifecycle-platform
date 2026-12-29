@@ -2574,49 +2574,255 @@ fn r5_dependabot_author_family_is_refused_invalid_input() {
 
 // spec: specs/ap/review.md#R10
 #[test]
-fn r10_start_does_not_auto_link_unit_by_branch_name() {
-    fn pr_with_branch(head: &str, branch: &str, is_cross_repo: bool) -> Step {
+fn r10_start_refuses_open_unit_by_branch() {
+    let pr_branch = |branch: &str, cross: bool| {
         step(
             "gh",
             "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
             Value::Null,
-            json!({
-                "state": "OPEN",
-                "baseRefName": "main",
-                "headRefOid": head,
-                "headRefName": branch,
-                "isCrossRepository": is_cross_repo,
-            }),
+            json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":branch,"isCrossRepository":cross}),
         )
-    }
-
+    };
+    let su = |branch: &str, units: Vec<Value>| {
+        step(
+            "ont",
+            "search",
+            json!({"object_type":"unit","where":{"all":[{"eq":["branch",branch]}]},"limit":200}),
+            json!({"status":"ok","result":{"basis":{"qualified":true},"objects":units,"continuation":null}}),
+        )
+    };
+    let uo = |k: &str, st: &str, br: &str, repo: &str| json!({"id":id_of("unit",k),"head":{"fields":{"state":{"kind":"value","value":st},"branch":{"kind":"value","value":br},"repository":{"kind":"value","value":repo}}}});
+    let detail = |k: &str| {
+        json!(format!(
+            "units are retired; end the unit {k} first (drop_unit), then review the pull request without it"
+        ))
+    };
     let ph = hash(b"Review this head\n");
     let req_id = format!(
         "rv-start-{}",
         &hash(format!("example\npacket\n{HEAD}\n{ph}").as_bytes())[..40]
     );
-    let plain_params = json!({
-        "kind": "packet",
-        "head": HEAD,
-        "base": BASE,
-        "repository": "owner/repo",
-        "pull_request": 12,
-        "model": "model",
-        "effort": "high",
-        "prompt": PROMPT,
-        "prompt_sha256": ph,
-    });
+    let plain = json!({"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"model":"model","effort":"high","prompt":PROMPT,"prompt_sha256":ph});
 
-    // Neither exact branch match nor suffix matching an old unit key queries `unit` or attaches one.
-    for branch in ["feat/autolink", "feat/rs-merge-audit", "fix/deep/u-old"] {
-        let mut s = Script::new(vec![
-            search_reviews(vec![]),
-            pr_with_branch(HEAD, branch, false),
-            apply("start_unit_review", req_id.clone(), plain_params.clone()),
-        ]);
-        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
-        assert_eq!((&v["status"], code), (&json!("started"), 0));
+    // Exact match ignores ended states and other repo; ambiguous refuses and names one; suffix fallback refuses open and ignores ended; no match and fork pass.
+    let cases = [
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/a", false),
+                su(
+                    "feat/a",
+                    vec![
+                        uo("u-d", "dropped", "feat/a", "owner/repo"),
+                        uo("u-m", "merged", "feat/a", "owner/repo"),
+                        uo("u-n", "done", "feat/a", "owner/repo"),
+                        uo("u-o", "running", "feat/a", "other/repo"),
+                        uo("u-active", "running", "feat/a", "owner/repo"),
+                    ],
+                ),
+            ],
+            Some("u-active"),
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/amb", false),
+                su(
+                    "feat/amb",
+                    vec![
+                        uo("u-1", "running", "feat/amb", "owner/repo"),
+                        uo("u-2", "accepted", "feat/amb", "owner/repo"),
+                    ],
+                ),
+            ],
+            Some("u-1"),
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"running","repository":"owner/repo"}),
+                ),
+            ],
+            Some("fb"),
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"merged","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"dropped","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/fb", false),
+                su("feat/fb", vec![]),
+                get_of(
+                    "unit",
+                    "fb",
+                    json!({"state":"done","repository":"owner/repo"}),
+                ),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/no", false),
+                su("feat/no", vec![]),
+                unavailable_get("unit", "no"),
+                apply("start_unit_review", req_id.clone(), plain.clone()),
+            ],
+            None,
+        ),
+        (
+            vec![
+                search_reviews(vec![]),
+                pr_branch("feat/a", true),
+                apply("start_unit_review", req_id, plain),
+            ],
+            None,
+        ),
+    ];
+    for (steps, want_key) in cases {
+        let mut s = Script::new(steps);
+        if let Some(k) = want_key {
+            assert_eq!(
+                refusal(&mut s, "start", &start_request(), "invalid_input", "unit"),
+                detail(k)
+            );
+        } else {
+            assert_eq!(execute(&mut s, "start", &start_request()).unwrap().1, 0);
+        }
         s.finish();
+    }
+
+    // Scale: >4,000 unrelated units still refuse exact and suffix matches via filtered search.
+    struct UnitStore {
+        units: Vec<Value>,
+        files: BTreeMap<String, Vec<u8>>,
+        branch: String,
+        saw_filter: bool,
+        saw_get: bool,
+    }
+    impl System for UnitStore {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
+            let reply = |ok: bool, v: Value| {
+                let bytes = serde_json::to_vec(&v).unwrap();
+                Ok(Reply {
+                    success: ok,
+                    exit: Some(if ok { 0 } else { 1 }),
+                    stdout: bytes.clone(),
+                    bytes,
+                })
+            };
+            if program == "gh" {
+                return reply(
+                    true,
+                    json!({"state":"OPEN","baseRefName":"main","headRefOid":HEAD,"headRefName":self.branch,"isCrossRepository":false}),
+                );
+            }
+            if program == "ont" && argv == ["search"] {
+                let objs = if body["object_type"] == "unit" {
+                    assert!(
+                        body["where"]["all"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!({"eq":["branch",self.branch]}))
+                    );
+                    self.saw_filter = true;
+                    self.units
+                        .iter()
+                        .filter(|o| o["head"]["fields"]["branch"]["value"] == self.branch)
+                        .cloned()
+                        .collect()
+                } else {
+                    vec![]
+                };
+                return reply(
+                    true,
+                    json!({"status":"ok","result":{"basis":{"qualified":true},"objects":objs,"continuation":null}}),
+                );
+            }
+            if program == "ont" && argv == ["get"] {
+                self.saw_get = true;
+                let k = body["id"]["native_key"].as_str().unwrap_or("");
+                if let Some(u) = self.units.iter().find(|o| o["id"]["native_key"] == k) {
+                    return reply(
+                        true,
+                        json!({"status":"ok","result":{"objects":[{"id":u["id"],"head":"current","observations":[{"revision":"current","change":"update","fields":u["head"]["fields"]}]}]}}),
+                    );
+                }
+                return reply(false, json!({"status":"refused","code":"unavailable"}));
+            }
+            panic!("unexpected call: {program} {argv:?} {body}");
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    let mut units: Vec<Value> = (0..4_500usize)
+        .map(|i| {
+            uo(
+                &format!("u-{i}"),
+                "running",
+                &format!("feat/o-{i}"),
+                "owner/repo",
+            )
+        })
+        .collect();
+    units.push(uo("u-target", "running", "feat/target", "owner/repo"));
+    units.push(uo("suffix-target", "running", "unit/diff", "owner/repo"));
+    for (branch, key, want_get) in [
+        ("feat/target", "u-target", false),
+        ("feat/suffix-target", "suffix-target", true),
+    ] {
+        let mut s = UnitStore {
+            units: units.clone(),
+            files: BTreeMap::from([(PROMPT.into(), b"Review this head\n".to_vec())]),
+            branch: branch.into(),
+            saw_filter: false,
+            saw_get: false,
+        };
+        let e = execute(&mut s, "start", &start_request()).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), e.detail),
+            ("invalid_input", "unit", detail(key))
+        );
+        assert!(s.saw_filter && s.saw_get == want_get);
     }
 }
 
@@ -6619,7 +6825,7 @@ fn r7_pr_packet_reviews_filters_by_pull_request_over_4000_others() {
     assert_eq!(v["status"], "started");
     assert!(v.get("author_run_search").is_none());
     assert!(s.saw_review_filter);
-    assert!(!s.saw_unit_search);
+    assert!(s.saw_unit_search);
     assert!(!s.saw_start_run);
 }
 
