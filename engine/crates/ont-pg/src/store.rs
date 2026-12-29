@@ -45,7 +45,8 @@ pub const DEFAULT_READER_ROLE: &str = "corpus_reader";
 pub const DEFAULT_SELECT_TIMEOUT_MS: u64 = 5000;
 /// The `lock_timeout` of a write transaction or an install.
 pub const LOCK_TIMEOUT_MS: u64 = 10_000;
-/// The `lock_timeout` of `write_domain` (read-side log writes and busy imports).
+/// The `lock_timeout` of `write_domain` (read-side `busy.jsonl` imports and
+/// refused-row writes).
 pub const LOG_LOCK_TIMEOUT_MS: u64 = 250;
 const SELECT_SAVEPOINT: &str = "ont_select";
 const STEP_SAVEPOINT: &str = "ont_step";
@@ -645,6 +646,7 @@ impl PgStore {
         set: &SchemaSet,
         keep: bool,
         lock_ms: u64,
+        lock_mode: Option<&str>,
         f: impl FnOnce(&mut PgWrite<'_>) -> Result<T, Refusal>,
     ) -> Result<(T, Option<SchemaSet>), Refusal> {
         self.ready()?;
@@ -661,10 +663,12 @@ impl PgStore {
                 .map_err(pg)?;
             c.batch_execute(&format!("SET LOCAL lock_timeout = {lock_ms}"))
                 .map_err(pg)?;
-            c.batch_execute(&format!(
-                "LOCK TABLE {schema_q}.schema_installs IN EXCLUSIVE MODE"
-            ))
-            .map_err(pg)?;
+            if let Some(mode) = lock_mode {
+                c.batch_execute(&format!(
+                    "LOCK TABLE {schema_q}.schema_installs IN {mode} MODE"
+                ))
+                .map_err(pg)?;
+            }
             refresh(&mut c, &schema_q, &domain.name, &domain.pg_schema, set)
         })();
         let refreshed = match begun {
@@ -1205,7 +1209,14 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        let (out, fresh) = self.tx(&d, &self.set, true, LOCK_TIMEOUT_MS, f)?;
+        let (out, fresh) = self.tx(
+            &d,
+            &self.set,
+            true,
+            LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )?;
         if let Some(fresh) = fresh {
             self.set = fresh;
         }
@@ -1217,8 +1228,50 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, true, LOG_LOCK_TIMEOUT_MS, f)
-            .map(|(out, _)| out)
+        self.tx(
+            &d,
+            &self.set,
+            true,
+            LOG_LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )
+        .map(|(out, _)| out)
+    }
+    fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+    ) -> Result<(), Refusal> {
+        let d = self.check_domain(domain)?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        // No LOCK TABLE: `fn_calls` references `schema_installs(version)` with
+        // ROW SHARE, which does not conflict with SHARE ROW EXCLUSIVE writers;
+        // only a running install holding EXCLUSIVE blocks it (up to 10 s).
+        self.tx(&d, &self.set, true, LOCK_TIMEOUT_MS, None, |w| {
+            for call in calls {
+                if each_in_step {
+                    w.begin_step()?;
+                    if let Err(e) = w.log_fn_call(call) {
+                        let _ = w.end_step(false);
+                        if e.code == "store_busy"
+                            || w.conn.try_borrow().is_ok_and(|c| c.is_broken())
+                        {
+                            return Err(e);
+                        }
+                    } else {
+                        w.end_step(true)?;
+                    }
+                } else {
+                    w.log_fn_call(call)?;
+                }
+            }
+            Ok(())
+        })
+        .map(|(out, _)| out)
     }
     fn trial<T>(
         &mut self,
@@ -1226,8 +1279,15 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, false, LOCK_TIMEOUT_MS, f)
-            .map(|(out, _)| out)
+        self.tx(
+            &d,
+            &self.set,
+            false,
+            LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )
+        .map(|(out, _)| out)
     }
     /// A copy of a PostgreSQL schema is `pg_dump`'s, outside the engine:
     /// `unknown_domain` for a domain not configured or not installed, else

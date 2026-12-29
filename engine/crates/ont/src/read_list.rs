@@ -6,7 +6,7 @@ use crate::sql::{SqlGetRequest, SqlSearchRequest, open_read_only, parse_log_requ
 use crate::usage::Command;
 use crate::{Answer, Context, Failure, MAX_REQUEST, Refusal};
 use ont_core::schema::Schema;
-use ont_sql::{DomainRead, DomainWrite, FnCall, StoreBackend};
+use ont_sql::{DomainRead, FnCall, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -806,15 +806,7 @@ pub(crate) fn read_list(ctx: &Context, bytes: &[u8], dir: &Path) -> Result<Answe
     // Drop the snapshot before opening the write transaction for fn_calls.
     drop(snapshot);
     if !ctx.read_only && !fn_calls.is_empty() {
-        let _ = store.write_domain(&req.domain, |w| {
-            for call in &fn_calls {
-                if w.begin_step().is_ok() {
-                    let ok = w.log_fn_call(call).is_ok();
-                    let _ = w.end_step(ok);
-                }
-            }
-            Ok(())
-        });
+        let _ = store.log_fn_calls(&req.domain, &fn_calls, true);
     }
 
     Ok(Answer::Plain(json!({

@@ -241,6 +241,18 @@ impl StoreBackend for Store {
             }),
         }
     }
+    fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+    ) -> Result<(), ont_sql::Refusal> {
+        check_freeze(&self.dir)?;
+        match &self.backend {
+            Backend::Sql(s) => StoreBackend::log_fn_calls(s, domain, calls, each_in_step),
+            Backend::Pg(p) => p.log_fn_calls(domain, calls, each_in_step),
+        }
+    }
     fn trial<T>(
         &mut self,
         domain: &str,

@@ -2967,6 +2967,30 @@ fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) 
         .unwrap();
     assert_eq!(fn_seq, 1);
 
+    // Exercise StoreBackend::log_fn_calls (empty, single, batched in steps, unknown).
+    assert_eq!(
+        store.log_fn_calls("missing", &[], false).unwrap_err().code,
+        "unknown_domain"
+    );
+    store.log_fn_calls("alpha", &[], false).unwrap();
+    store
+        .log_fn_calls(
+            "alpha",
+            &[echo_call("gen", "c", json!({"word": "one"}))],
+            false,
+        )
+        .unwrap();
+    store
+        .log_fn_calls(
+            "alpha",
+            &[
+                echo_call("missing_fn", "d", json!({})),
+                echo_call("gen", "e", json!({"word": "two"})),
+            ],
+            true,
+        )
+        .unwrap();
+
     // Exercise StoreBackend::trial (rolls back appends).
     let trial_seen = store
         .trial("alpha", |w| {

@@ -22,7 +22,7 @@ use crate::principal::{
 };
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
-use ont_sql::{DomainRead, DomainWrite, SelectRefusal, SelectRows, SqlCell, StoreBackend};
+use ont_sql::{DomainRead, SelectRefusal, SelectRows, SqlCell, StoreBackend};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -717,9 +717,9 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
             found.elapsed().as_millis() as u64,
             action_seq,
         );
-        // The answer never depends on the append (R32, R42); open only this
-        // domain's file read-write for the append, skipping silently on EROFS/EACCES.
-        let _ = store.write_domain(&domain, |w| w.log_fn_call(&call));
+        // The answer never depends on the append (R32, R42); skip silently on
+        // EROFS/EACCES. On PostgreSQL no LOCK TABLE is taken on schema_installs.
+        let _ = store.log_fn_calls(&domain, std::slice::from_ref(&call), false);
     }
     result.map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Fn, f))
 }

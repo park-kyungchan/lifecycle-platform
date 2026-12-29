@@ -2050,3 +2050,47 @@ fn cross_domain_replay_sees_commit_made_while_waiting_for_write_lock() {
         "{work_ans}"
     );
 }
+
+// spec: specs/ont/action-sql.md#R19
+#[test]
+fn validate_skips_busy_import_when_lock_is_held() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Pair::new();
+    t.install(include_bytes!("fixtures/action-work.json"));
+    let busy_path = t.dir().join("busy.jsonl");
+    let busy_bytes = b"{\"domain\":\"work\"}\n".to_vec();
+    std::fs::write(&busy_path, &busy_bytes).unwrap();
+    std::fs::set_permissions(&busy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_path = t.dir().join("busy.jsonl.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let start = std::time::Instant::now();
+    let args = vec![
+        "--sql-store".to_string(),
+        t.dir().display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "validate".to_string(),
+    ];
+    let body = serde_json::to_vec(&json!({
+        "action_type": "create_tag",
+        "parameters": {"label": "a"}
+    }))
+    .unwrap();
+    let out = ont::run(&args, body.as_slice(), 0, 0);
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "validate blocked on busy.jsonl.lock for {:?}",
+        start.elapsed()
+    );
+    assert_eq!(std::fs::read(&busy_path).unwrap(), busy_bytes);
+    drop(lock_file);
+}
