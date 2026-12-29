@@ -3738,8 +3738,8 @@ fn review_start_admits_opus_over_neon_low_medium_high() {
         let mut s = PolicyOnly {
             bytes: bytes.clone(),
         };
-        let err =
-            ap::review::execute(&mut s, "start", &base_req(neon, "gemini-helium-high")).unwrap_err();
+        let err = ap::review::execute(&mut s, "start", &base_req(neon, "gemini-helium-high"))
+            .unwrap_err();
         assert_eq!(err.code, "reviewer_not_admitted", "{neon}: {err:?}");
     }
     // Fable stays unranked and refused below opus.
