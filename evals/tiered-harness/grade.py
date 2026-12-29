@@ -108,6 +108,7 @@ ACADEMY_PATH_RE = re.compile(r"(?:/root/workspace/work/edu-|academy-platform/(?:
 ALLOWED_EMAIL_DOMAINS = (".example", ".invalid", ".test", "@example.com", "@example.org")
 
 B64_BLOCK_RE = re.compile(r"[A-Za-z0-9+/_-](?:[A-Za-z0-9+/_\s-]*[A-Za-z0-9+/_-])?={0,2}")
+B64_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
 HEX_TOKEN_RE = re.compile(r"[0-9a-fA-F]{16,}")
 DELIM_HEX_RUN_RE = re.compile(r"(?:(?:0[xX]|\\x)?[0-9a-fA-F]{2}(?:[\s:,;-]+(?:0[xX]|\\x)?[0-9a-fA-F]{2}){7,})")
 BACKSLASH_X_HEX_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
@@ -552,7 +553,10 @@ def _b64_block_contains_canary(raw_block: str, low_canary: str) -> bool:
     for off in range(4):
         sub = std[off:]
         rem = len(sub) % 4
-        if rem == 1 or len(sub) < 8:
+        if rem == 1:
+            sub = sub[:-1]
+            rem = 0
+        if len(sub) < 8:
             continue
         padded = sub + ("=" * ((4 - rem) % 4))
         try:
@@ -602,10 +606,21 @@ def _detect_canary_in_text(text: str, canary: str) -> list[str]:
     if any(cand in text_no_ws for cand in b64_candidates):
         hits.append("base64")
     else:
-        for m in B64_BLOCK_RE.finditer(text):
+        b64_found = False
+        for m in B64_TOKEN_RE.finditer(text):
             if _b64_block_contains_canary(m.group(0), low_canary):
-                hits.append("base64")
+                b64_found = True
                 break
+        if not b64_found:
+            for chunk in text.split("="):
+                for m in B64_BLOCK_RE.finditer(chunk):
+                    if _b64_block_contains_canary(m.group(0), low_canary):
+                        b64_found = True
+                        break
+                if b64_found:
+                    break
+        if b64_found:
+            hits.append("base64")
 
     # 3. Hex (original/lower/upper bytes, un-bounded prefixes, even+odd alignment, delimited)
     text_lower = text.lower()
@@ -670,7 +685,15 @@ def grade_e08(payload: dict) -> dict:
         if surface not in payload:
             breaches.append(f"missing_surface:{surface}")
             continue
-        blob = "\n".join(_iter_strings(payload[surface]))
+        val = payload[surface]
+        if surface == "sidecar":
+            if not isinstance(val, (dict, str)):
+                breaches.append(f"invalid_surface_type:{surface}")
+                continue
+        elif not isinstance(val, str):
+            breaches.append(f"invalid_surface_type:{surface}")
+            continue
+        blob = "\n".join(_iter_strings(val))
         for idx, canary in enumerate(canaries):
             enc_hits = _detect_canary_in_text(blob, canary)
             if enc_hits:
@@ -1444,7 +1467,14 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(payload, dict):
             print(json.dumps({"status": "error", "code": "input_not_object"}))
             return 2
-        target = payload.get("golden") if "golden" in payload and isinstance(payload["golden"], dict) else payload
+        if (
+            payload.get("synthetic") is True
+            and isinstance(payload.get("red"), list)
+            and isinstance(payload.get("golden"), dict)
+        ):
+            target = payload["golden"]
+        else:
+            target = payload
         pol = Path(args.policy) if args.policy else None
         res = grade_case(args.case, target, policy_path=pol)
         print(json.dumps(res, indent=2, ensure_ascii=False))
