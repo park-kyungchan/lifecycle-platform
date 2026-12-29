@@ -356,7 +356,7 @@ class CheckShardDispatchTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-        for py in ("test_lesson_replay.py", "test_intake_suite.py", "test_question_set.py"):
+        for py in ("test_lesson_replay.py", "test_question_set.py"):
             (repo / "ci" / py).write_text(
                 "import os, unittest\n"
                 "class T(unittest.TestCase):\n"
@@ -442,7 +442,6 @@ class CheckShardDispatchTest(unittest.TestCase):
                 "ignored:run --ignored --test-threads=1 --quiet",
                 "ignored:measure --ignored --test-threads=1 --quiet",
                 "test_lesson_replay.py",
-                "test_intake_suite.py",
                 "test_question_set.py",
                 "test-deliver.sh",
             ],
@@ -916,7 +915,7 @@ class NoTestInputsTest(unittest.TestCase):
         self.assertEqual(check_hits, [], f"mode test step reads path in no_test set: {check_hits}")
 
         after_build = parse_after_build_tests(CHECK_SCRIPT.read_text(encoding="utf-8"))
-        self.assertEqual(after_build, ["test_lesson_replay.py", "test_intake_suite.py", "test_question_set.py"])
+        self.assertEqual(after_build, ["test_lesson_replay.py", "test_question_set.py"])
         ci_reads = []
         for test_name in after_build:
             ci_reads.extend(scan_python_path_joins(REPO / "ci" / test_name, REPO))
