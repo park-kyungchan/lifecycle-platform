@@ -32,7 +32,7 @@ Write the draft first (`<task directory>/DESIGN.md` or `<task directory>/PLAN.md
 
 - **Whose question is it?** Play both ways through one real case of his. If he would do, see, wait, pay, risk and lose the same, decide it yourself and list it at the end by its effect, one line each, under `우리가 정한 것` (reading: "what we decided"). Libraries, names, schemas, tests, models and pull requests are never questions. Every question of these two stages has a `show`: what he does or sees differently.
 - **Design**: one round, a second only for what he opened, about 20 items at most. Three to five real cases that he can play, among them one that fails and one that must never happen; which datum goes where and who sees it; where two ways remain, both on the same case, side by side, with the best argument for each; what it will not do.
-- **Plan**: one round, on the page of the design when the work is small. Each step is what he can use after it, what he must do himself, what pauses meanwhile, and the way back, with the point after which there is none. He may reorder, cut, and choose the first day of use.
+- **Plan**: one round, on the page of the design. Each step is what he can use after it, what he must do himself, what pauses meanwhile, and the way back, with the point after which there is none. He may reorder, cut, and choose the first day of use.
 - An answer that changes the intent goes back to the intent. Only work that is hard to undo or new to him gets these pages.
 
 ## The page: a fixed core, a free design
