@@ -29,7 +29,7 @@ Moved from crates/ont/README.md ("mcp") at cf328f3c07623d39f300cb3a84599bed30ca2
 | `ont_search` | Filter objects. |
 | `ont_index` | Refresh indexed sources. |
 | `ont_action_list` | List action types with parameters and criteria codes; optional `domain` only. |
-| `ont_action_options` | List actions ready, blocked or ambiguous for one object id (optional `action_type`); read-only (`action-sql.md` R29 to R32). |
+| `ont_action_options` | List actions open, blocked or ambiguous for one object id (criteria only, rules not checked; `action-sql.md` R29 to R32). |
 | `ont_action_validate` | Preview criteria, basis revisions and edits without writing. |
 | `ont_action_apply` | Apply an action with a required `request_id` and optional `expected` revisions. |
 | `ont_log` | Read applied actions or recorded refusals, newest first (the request of `ont log`). |

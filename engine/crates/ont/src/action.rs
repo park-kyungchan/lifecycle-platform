@@ -1720,36 +1720,26 @@ impl<'a> Planner<'a> {
         self.rule_target(at, rule, object_type)?
             .ok_or_else(|| self.missing_target(at, rule, object_type, what))
     }
-    /// The parameter supplying `object_type`'s primary key, or `None` for `$action_id`.
-    fn create_key_param<'b>(
-        &self,
-        at: &'b ActionType,
-        object_type: &str,
-    ) -> Result<Option<&'b str>, Failure> {
+    fn create_key(&self, at: &ActionType, object_type: &str) -> Result<String, Failure> {
         let ty = self
             .schema
             .object_types
             .get(object_type)
             .ok_or_else(|| Failure::from(Refusal::new("unknown_type")))?;
         if ty.primary_key.from.as_deref() == Some("$action_id") {
-            return Ok(None);
+            return Ok(self.action_id.clone());
         }
-        ty.primary_key
+        let name = ty
+            .primary_key
             .from
             .as_deref()
             .and_then(|pointer| at.create_key_parameter(object_type, pointer))
-            .map(Some)
             .ok_or_else(|| {
                 invalid_parameter(
                     "/parameters",
                     "schema does not determine the primary-key parameter",
                 )
-            })
-    }
-    fn create_key(&self, at: &ActionType, object_type: &str) -> Result<String, Failure> {
-        let Some(name) = self.create_key_param(at, object_type)? else {
-            return Ok(self.action_id.clone());
-        };
+            })?;
         let value = self.params.get(name).and_then(|v| v.get("native_key"));
         value
             .and_then(Value::as_str)
@@ -1872,19 +1862,7 @@ impl<'a> Planner<'a> {
     fn plan_with(
         &mut self,
         at: &ActionType,
-        run: Option<FnRun<'_>>,
-    ) -> Result<Vec<Value>, Failure> {
-        self.plan_with_mode(at, run, false)
-    }
-    /// Run `at`'s rules over the snapshot and overlay. With `partial = true`
-    /// (`specs/ont/action-sql.md` R31), rules whose target or key parameter is
-    /// not yet supplied are skipped so `action options` shares this exact
-    /// planner without inventing parameter values.
-    fn plan_with_mode(
-        &mut self,
-        at: &ActionType,
         mut run: Option<FnRun<'_>>,
-        partial: bool,
     ) -> Result<Vec<Value>, Failure> {
         let mut edits = Vec::new();
         for rule in &at.rules {
@@ -1948,21 +1926,11 @@ impl<'a> Planner<'a> {
                     || rule.create_or_modify_object.is_some())
             {
                 if let Some(t) = &rule.modify_object {
-                    if partial && self.rule_target(at, rule, t)?.is_none() {
-                        continue;
-                    }
                     self.modify_target(at, rule, t, None)?;
                 }
                 continue;
             }
             if let Some(t) = &rule.create_object {
-                if partial
-                    && self
-                        .create_key_param(at, t)?
-                        .is_some_and(|n| !self.params.contains_key(n))
-                {
-                    continue;
-                }
                 edits.push(self.do_create(at, rule, t, &set_map, false)?);
             } else if let Some(t) = &rule.create_or_modify_object {
                 // Pointer keys designate the upsert target as well as new keys.
@@ -1973,13 +1941,6 @@ impl<'a> Planner<'a> {
                     .and_then(|ty| ty.primary_key.from.as_deref())
                     .is_some_and(|p| p.starts_with('/'))
                 {
-                    if partial
-                        && self
-                            .create_key_param(at, t)?
-                            .is_some_and(|n| !self.params.contains_key(n))
-                    {
-                        continue;
-                    }
                     edits.push(self.do_create(at, rule, t, &set_map, true)?);
                 } else {
                     // Action-id keyed types edit the object of their target
@@ -1999,14 +1960,8 @@ impl<'a> Planner<'a> {
                     }
                 }
             } else if let Some(t) = &rule.modify_object {
-                if partial && self.rule_target(at, rule, t)?.is_none() {
-                    continue;
-                }
                 edits.push(self.do_modify(at, rule, t, &set_map, None)?);
             } else if let Some(t) = &rule.delete_object {
-                if partial && self.rule_target(at, rule, t)?.is_none() {
-                    continue;
-                }
                 let id = self.required_target(
                     at,
                     rule,
@@ -2016,14 +1971,8 @@ impl<'a> Planner<'a> {
                 let (_, head, _, scope) = self.target_state(&id)?;
                 edits.push(self.push(id, scope, Change::Retraction, head, BTreeMap::new()));
             } else if let Some(r) = &rule.set_reference {
-                if partial && self.rule_target(at, rule, &r.object_type)?.is_none() {
-                    continue;
-                }
                 edits.extend(self.do_set_ref(at, rule, r, false)?);
             } else if let Some(r) = &rule.clear_reference {
-                if partial && self.rule_target(at, rule, &r.object_type)?.is_none() {
-                    continue;
-                }
                 edits.extend(self.do_set_ref(at, rule, r, true)?);
             }
             if !actor_set.is_empty() {
@@ -3184,59 +3133,6 @@ fn action_options_sql_inner(
     )
 }
 
-type PlannedAction = (
-    Vec<Value>,
-    BTreeMap<usize, Map<String, Value>>,
-    BTreeMap<String, Value>,
-);
-
-/// Build and run the shared planner (called by `validate_with` and `action_options_bound`).
-#[allow(clippy::too_many_arguments)]
-fn plan_for(
-    action_name: &str,
-    principal: &Principal,
-    schema: &Schema,
-    set: &SchemaSet,
-    snap: Snapshot,
-    params: &BTreeMap<String, Value>,
-    actor: &Value,
-    action_id: String,
-    now: u64,
-    max_heads: usize,
-    at: &ActionType,
-    source: &mut dyn ActionSource,
-    calls: &mut FunctionCalls,
-    partial: bool,
-) -> Result<PlannedAction, Failure> {
-    let mut planner = Planner {
-        action_name: action_name.to_string(),
-        principal,
-        schema,
-        set,
-        snap,
-        params,
-        actor,
-        actor_values: BTreeMap::new(),
-        action_id,
-        now,
-        basis: BTreeMap::new(),
-        edit_index: 0,
-        planned: Vec::new(),
-        overlay: BTreeMap::new(),
-    };
-    augment_planner(&mut planner, at, max_heads, &mut *source)?;
-    let run = FnRun {
-        source: &mut *source,
-        calls,
-        grants: principal.view(),
-    };
-    let edits = planner.plan_with_mode(at, Some(run), partial)?;
-    if !partial {
-        check_planned(set, &planner)?;
-    }
-    Ok((edits, planner.actor_values, planner.basis))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn action_options_bound(
     ctx: &Context,
@@ -3251,8 +3147,7 @@ fn action_options_bound(
     let actor = actor_json(ctx, identity, &None, &None);
     let id_value = serde_json::to_value(&req.id)
         .map_err(|_| Failure::Internal(internal!("id_serialize_failed")))?;
-    let (mut ready, mut blocked, mut ambiguous) = (Vec::new(), Vec::new(), Vec::new());
-    let mut cached_log_len = None;
+    let (mut open, mut blocked, mut ambiguous) = (Vec::new(), Vec::new(), Vec::new());
     let action_names: Vec<&String> = match &req.action_type {
         Some(name) => schema
             .action_types
@@ -3266,7 +3161,6 @@ fn action_options_bound(
                         at: &ActionType,
                         action_principal: &Principal|
      -> Result<Option<(&'static str, Value)>, Failure> {
-        refuse_function_values(source.runs_functions(), at)?;
         let admits = |required: bool| -> Vec<&str> {
             at.parameters
                 .iter()
@@ -3306,10 +3200,9 @@ fn action_options_bound(
             .filter(|(k, d)| d.required && k.as_str() != p)
             .map(|(k, d)| json!({"name": k, "type": d.ty}))
             .collect();
-        check_create_keys(schema, at, name).and_then(|()| check_rule_targets(schema, at, name))?;
         let mut params = BTreeMap::from([(p.to_string(), id_value.clone())]);
-        let params_value = Value::Object(Map::from_iter([(p.to_string(), id_value.clone())]));
         if missing.is_empty() {
+            let params_value = Value::Object(Map::from_iter([(p.to_string(), id_value.clone())]));
             check_parameters_size(&params_value)?;
             params = validate_parameters(schema, at, &params_value)?;
         }
@@ -3318,122 +3211,54 @@ fn action_options_bound(
             .iter()
             .partition(|c| criterion_uses_only_param(c, p));
         let undecided: Vec<String> = undecided_crits.iter().map(|c| c.code.clone()).collect();
-        let mut snap_at = at.clone();
-        snap_at.submission_criteria = judgeable.iter().copied().cloned().collect();
-        let snap = load_snapshot(
-            ctx,
-            set,
-            schema,
-            action_principal,
-            &snap_at,
-            &params,
-            &None,
-            &mut *source,
-        )?;
-        let references = check_reference_inputs(action_principal, &snap, at, &params, ctx.now)?;
-        let mut first_blocked = None;
-        let mut stale_ref = references.stale;
-        let mut basis_map = BTreeMap::new();
-        let mut calls = FunctionCalls::default();
-        for crit in &judgeable {
-            let mut one_at = at.clone();
-            one_at.submission_criteria = vec![(*crit).clone()];
-            let run = FnRun {
-                source: &mut *source,
-                calls: &mut calls,
-                grants: action_principal.view(),
-            };
-            match eval_criteria(
+        if !judgeable.is_empty() {
+            let mut snap_at = at.clone();
+            snap_at.submission_criteria = judgeable.iter().copied().cloned().collect();
+            snap_at.rules = Vec::new();
+            let snap = load_snapshot(
+                ctx,
+                set,
+                schema,
+                action_principal,
+                &snap_at,
+                &params,
+                &None,
+                &mut *source,
+            )?;
+            let mut calls = FunctionCalls::default();
+            let (results, _, failed) = eval_criteria(
                 action_principal,
                 set,
                 schema,
                 &snap,
-                &one_at,
+                &snap_at,
                 &params,
                 &actor,
                 ctx.now,
-                Some(run),
-            ) {
-                Ok((results, crit_basis, failed)) => {
-                    basis_map.extend(crit_basis);
-                    if results
-                        .first()
-                        .is_some_and(|r| r["precondition"] == "rule_value_stale")
-                    {
-                        stale_ref = true;
-                    } else if !failed.is_empty() && first_blocked.is_none() {
-                        first_blocked = Some((crit.code.clone(), crit.message.clone()));
-                    }
-                }
-                Err(Failure::Refused(r)) if r.code == "rule_value_stale" => stale_ref = true,
-                Err(e) => return Err(e),
+                Some(FnRun {
+                    source: &mut *source,
+                    calls: &mut calls,
+                    grants: action_principal.view(),
+                }),
+            )?;
+            if results
+                .iter()
+                .any(|r| r["precondition"] == "rule_value_stale")
+            {
+                return Ok(Some((
+                    "blocked",
+                    blocked_entry(name, "rule_value_stale", "rule_value_stale"),
+                )));
+            }
+            if let Some(crit) = failed.first() {
+                return Ok(Some((
+                    "blocked",
+                    blocked_entry(name, &crit.code, &crit.message),
+                )));
             }
         }
-        if stale_ref {
-            return Ok(Some((
-                "blocked",
-                blocked_entry(name, "rule_value_stale", "rule_value_stale"),
-            )));
-        }
-        if let Some((code, msg)) = first_blocked {
-            return Ok(Some(("blocked", blocked_entry(name, &code, msg))));
-        }
-        // Run the shared planner even when missing or undecided is non-empty (R31).
-        let partial = !missing.is_empty() || !undecided.is_empty();
-        let needs_action_id = !partial
-            || at.rules.iter().any(|r| {
-                [&r.create_object, &r.create_or_modify_object]
-                    .into_iter()
-                    .flatten()
-                    .any(|t| {
-                        schema
-                            .object_types
-                            .get(t)
-                            .and_then(|ty| ty.primary_key.from.as_deref())
-                            == Some("$action_id")
-                    })
-            });
-        let action_id = if needs_action_id {
-            let log_len = match cached_log_len {
-                Some(n) => n,
-                None => *cached_log_len.insert(source.action_count()?),
-            };
-            let mut basis: Vec<Value> = references.basis.values().cloned().collect();
-            for b in basis_map.values() {
-                if !basis.contains(b) {
-                    basis.push(b.clone());
-                }
-            }
-            let basis_json = Value::Array(basis);
-            allocate_action_id(
-                ctx.now,
-                name,
-                &canonical(&params_value),
-                &basis_json,
-                log_len,
-                &None,
-            )
-        } else {
-            String::new()
-        };
-        plan_for(
-            name,
-            action_principal,
-            schema,
-            set,
-            snap,
-            &params,
-            &actor,
-            action_id,
-            ctx.now,
-            ctx.snapshot_max_heads,
-            at,
-            &mut *source,
-            &mut calls,
-            partial,
-        )?;
         Ok(Some((
-            "ready",
+            "open",
             json!({"action_type": name, "parameter": p, "missing": missing, "undecided": undecided}),
         )))
     };
@@ -3452,7 +3277,7 @@ fn action_options_bound(
             Err(e) => return Err(e),
         };
         match eval_one(name, at, &action_principal) {
-            Ok(Some(("ready", v))) => ready.push(v),
+            Ok(Some(("open", v))) => open.push(v),
             Ok(Some(("blocked", v))) => blocked.push(v),
             Ok(Some(("ambiguous", v))) => ambiguous.push(v),
             Ok(_) => {}
@@ -3462,14 +3287,19 @@ fn action_options_bound(
     }
     let pins = pins_for(set, &schema.domain);
     let revision = principal.revision()?;
-    let mut result =
-        json!({"id": req.id, "ready": ready, "blocked": blocked, "ambiguous": ambiguous});
+    let mut result = json!({
+        "id": req.id,
+        "rules_checked": false,
+        "open": open,
+        "blocked": blocked,
+        "ambiguous": ambiguous
+    });
     if req.action_type.is_none() {
         let mut omitted = 0usize;
         while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now)
             > MAX_OPTIONS_BYTES
         {
-            let popped = ["ambiguous", "blocked", "ready"]
+            let popped = ["ambiguous", "blocked", "open"]
                 .into_iter()
                 .find_map(|k| result[k].as_array_mut().and_then(Vec::pop));
             if popped.is_none() {
@@ -3713,31 +3543,40 @@ fn validate_with(
                 )
             }
         };
-        let (planned_edits, actor_values, planner_basis) = plan_for(
-            &req.action_type,
-            &principal,
-            &schema,
+        let mut planner = Planner {
+            action_name: req.action_type.clone(),
+            principal: &principal,
+            schema: &schema,
             set,
-            snap.clone(),
-            &params,
-            &actor,
+            snap: snap.clone(),
+            params: &params,
+            actor: &actor,
+            actor_values: BTreeMap::new(),
             action_id,
-            ctx.now,
-            ctx.snapshot_max_heads,
+            now: ctx.now,
+            basis: BTreeMap::new(),
+            edit_index: 0,
+            planned: Vec::new(),
+            overlay: BTreeMap::new(),
+        };
+        augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut *source)?;
+        edits = planner.plan_with(
             &at,
-            &mut *source,
-            &mut *calls,
-            false,
+            Some(FnRun {
+                source: &mut *source,
+                calls: &mut *calls,
+                grants: principal.view(),
+            }),
         )?;
-        edits = planned_edits;
+        check_planned(set, &planner)?;
         // R120: the edit of a rule that sets `$actor.role` shows the value;
         // the apply answer's and the log's edits keep their form.
-        for (i, values) in &actor_values {
+        for (i, values) in &planner.actor_values {
             if let Some(edit) = edits.get_mut(*i) {
                 edit["values"] = Value::Object(values.clone());
             }
         }
-        for b in planner_basis.values() {
+        for b in planner.basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
             }
@@ -5434,344 +5273,6 @@ mod tests {
                 );
             });
         }
-    }
-
-    #[test]
-    fn action_options_fn_internal_error_is_fatal() {
-        // spec: specs/ont/action-sql.md#R31
-        struct StubFnSource {
-            head: SchemaHead,
-            store_failure: bool,
-        }
-        impl SnapshotSource for StubFnSource {
-            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
-                Ok((id == &self.head.id).then(|| HeadAccess {
-                    id: self.head.id.clone(),
-                    scope: self.head.scope.clone(),
-                    retracted: false,
-                }))
-            }
-            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
-                Ok((access.id == self.head.id).then(|| self.head.clone()))
-            }
-            fn fetch_linked(
-                &mut self,
-                _: &str,
-                _: &str,
-                _: &Id,
-                _: &[Scope],
-                _: u64,
-                _: usize,
-                _: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                Ok(vec![])
-            }
-            fn fetch_scan(
-                &mut self,
-                _: &str,
-                _: usize,
-                _: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                Ok(vec![])
-            }
-        }
-        impl ActionSource for StubFnSource {
-            fn action_count(&mut self) -> Result<usize, Failure> {
-                Ok(0)
-            }
-            fn runs_functions(&self) -> bool {
-                true
-            }
-            fn run_function(
-                &mut self,
-                _: &Schema,
-                _: &str,
-                _: &FunctionDef,
-                _: &BTreeMap<String, Value>,
-                _: u64,
-                _: &GrantView,
-            ) -> Result<Value, Failure> {
-                if self.store_failure {
-                    Err(Failure::Internal(internal!("store_failure")))
-                } else {
-                    Err(Failure::Internal(internal!("function_boom")))
-                }
-            }
-            fn last_applied_seq(&mut self, _: &str) -> Result<Option<u64>, Failure> {
-                Ok(None)
-            }
-        }
-        let wire = json!({
-            "format": "ontology-schema/v1",
-            "domain": "work",
-            "version": 1,
-            "namespace": {"instance": "vps://palantirkc", "account": "root"},
-            "scope_keys": [],
-            "object_types": {
-                "item": {
-                    "owner": "ontology",
-                    "primary_key": {"from": "$action_id"},
-                    "properties": {"label": {"type": "string", "required": true}}
-                }
-            },
-            "functions": {
-                "probe": {
-                    "kind": "sql",
-                    "parameters": {},
-                    "returns": "integer",
-                    "sql": "SELECT 1",
-                    "answer_bytes": 64
-                }
-            },
-            "action_types": {
-                "fn_err": {
-                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                    "submission_criteria": [
-                        {"code": "probe_ok", "message": "Probe must be 1.", "all": [{"eq": [{"fn": "probe", "args": {}}, 1]}]}
-                    ],
-                    "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-                },
-                "plain_ready": {
-                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                    "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-                }
-            },
-            "grants": [{
-                "principal": "agent",
-                "scope": {},
-                "read": ["item"],
-                "derive": [],
-                "actions": ["fn_err", "plain_ready"],
-                "functions": ["probe"]
-            }]
-        });
-        let checked =
-            Schema::check_bytes(&serde_json::to_vec(&wire).unwrap(), &BTreeSet::new()).unwrap();
-        let set = SchemaSet::new(vec![checked]).unwrap();
-        let schema = set.schema("work").unwrap();
-        let principal = Principal::bind(&set).unwrap();
-        let id = Id {
-            object_type: "item".into(),
-            namespace: schema.namespace.clone(),
-            native_key: "i1".into(),
-        };
-        let pin = ont_core::schema::SchemaPin {
-            domain: "work".into(),
-            version: schema.version,
-            sha256: "0".repeat(64),
-        };
-        let head = SchemaHead {
-            id: id.clone(),
-            scope: Scope::domain(id.namespace.clone(), "work", BTreeMap::new()).unwrap(),
-            head: SchemaObservation {
-                observation: serde_json::from_value(json!({
-                    "revision":"r0","source_revision":"s0","observed_at":1,"fresh_until":2000,
-                    "change":"initial","coverage":"complete","fields":{"label":{"kind":"value","value":"demo"}},
-                    "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
-                }))
-                .unwrap(),
-                ingested_at: 1,
-                schema_pin: pin.clone(),
-            },
-            retracted: false,
-            schema_pin: pin,
-        };
-        let ctx = Context::new(PathBuf::from("."), 1000);
-        let identity = EngineIdentity {
-            principal: "uid:1000".into(),
-            host: "test".into(),
-        };
-        let roles = RoleResolver::new(Path::new("roles.json"), &identity.principal, None);
-        let req = ActionOptionsRequest {
-            op: None,
-            id,
-            action_type: None,
-        };
-        let mut non_store = StubFnSource {
-            head: head.clone(),
-            store_failure: false,
-        };
-        let err = action_options_bound(
-            &ctx,
-            &req,
-            &identity,
-            &set,
-            schema,
-            &principal,
-            &roles,
-            &mut non_store,
-        )
-        .unwrap_err();
-        match err {
-            Failure::Internal(i) => assert_eq!(i.code, "function_boom"),
-            other => panic!("expected function_boom, got {other:?}"),
-        }
-
-        let mut store_err = StubFnSource {
-            head,
-            store_failure: true,
-        };
-        let err = action_options_bound(
-            &ctx,
-            &req,
-            &identity,
-            &set,
-            schema,
-            &principal,
-            &roles,
-            &mut store_err,
-        )
-        .unwrap_err();
-        match err {
-            Failure::Internal(i) => assert_eq!(i.code, "store_failure"),
-            other => panic!("expected store_failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn action_options_action_id_includes_criteria_basis() {
-        // spec: specs/ont/action-sql.md#R31
-        struct StubHeads(Vec<SchemaHead>);
-        impl SnapshotSource for StubHeads {
-            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
-                Ok(self.0.iter().find(|h| &h.id == id).map(|h| HeadAccess {
-                    id: h.id.clone(),
-                    scope: h.scope.clone(),
-                    retracted: h.retracted,
-                }))
-            }
-            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
-                Ok(self.0.iter().find(|h| h.id == access.id).cloned())
-            }
-            fn fetch_linked(
-                &mut self,
-                _: &str,
-                _: &str,
-                _: &Id,
-                _: &[Scope],
-                _: u64,
-                _: usize,
-                _: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                Ok(vec![])
-            }
-            fn fetch_scan(
-                &mut self,
-                _: &str,
-                _: usize,
-                _: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                Ok(vec![])
-            }
-        }
-        impl ActionSource for StubHeads {
-            fn action_count(&mut self) -> Result<usize, Failure> {
-                Ok(0)
-            }
-        }
-        let wire = json!({
-            "format": "ontology-schema/v1",
-            "domain": "work",
-            "version": 1,
-            "namespace": {"instance": "vps://palantirkc", "account": "root"},
-            "scope_keys": [],
-            "object_types": {
-                "item": {
-                    "owner": "ontology",
-                    "primary_key": {"from": "$action_id"},
-                    "properties": {"label": {"type": "string", "required": true}}
-                },
-                "note": {
-                    "owner": "ontology",
-                    "primary_key": {"from": "$action_id"},
-                    "properties": {"label": {"type": "string", "required": true}}
-                }
-            },
-            "action_types": {
-                "make_note": {
-                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                    "submission_criteria": [
-                        {"code": "label_demo", "message": "Must be demo.", "all": [{"eq": ["$item.label", "demo"]}]}
-                    ],
-                    "rules": [{"create_object": "note", "set": {"label": "ok"}}]
-                }
-            },
-            "grants": [{
-                "principal": "agent",
-                "scope": {},
-                "read": ["item", "note"],
-                "derive": [],
-                "actions": ["make_note"]
-            }]
-        });
-        let checked =
-            Schema::check_bytes(&serde_json::to_vec(&wire).unwrap(), &BTreeSet::new()).unwrap();
-        let set = SchemaSet::new(vec![checked]).unwrap();
-        let schema = set.schema("work").unwrap();
-        let principal = Principal::bind(&set).unwrap();
-        let pin = ont_core::schema::SchemaPin {
-            domain: "work".into(),
-            version: schema.version,
-            sha256: "0".repeat(64),
-        };
-        let make_head = |ty: &str, key: &str, rev: &str| {
-            let id = Id {
-                object_type: ty.into(),
-                namespace: schema.namespace.clone(),
-                native_key: key.into(),
-            };
-            SchemaHead {
-                id: id.clone(),
-                scope: Scope::domain(id.namespace.clone(), "work", BTreeMap::new()).unwrap(),
-                head: SchemaObservation {
-                    observation: serde_json::from_value(json!({
-                        "revision":rev,"source_revision":"s0","observed_at":1,"fresh_until":2000,
-                        "change":"initial","coverage":"complete","fields":{"label":{"kind":"value","value":"demo"}},
-                        "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
-                    }))
-                    .unwrap(),
-                    ingested_at: 1,
-                    schema_pin: pin.clone(),
-                },
-                retracted: false,
-                schema_pin: pin.clone(),
-            }
-        };
-        let item = make_head("item", "i1", "r0");
-        let params_canon = canonical(&json!({"item": item.id}));
-        let basis_json = json!([{"id": item.id, "revision": "r0"}]);
-        let validate_aid =
-            allocate_action_id(1000, "make_note", &params_canon, &basis_json, 0, &None);
-        let note = make_head("note", &validate_aid, "r1");
-        let mut source = StubHeads(vec![item.clone(), note]);
-        let ctx = Context::new(PathBuf::from("."), 1000);
-        let identity = EngineIdentity {
-            principal: "uid:1000".into(),
-            host: "test".into(),
-        };
-        let roles = RoleResolver::new(Path::new("roles.json"), &identity.principal, None);
-        let req = ActionOptionsRequest {
-            op: None,
-            id: item.id,
-            action_type: None,
-        };
-        let Answer::Enveloped { result, .. } = action_options_bound(
-            &ctx,
-            &req,
-            &identity,
-            &set,
-            schema,
-            &principal,
-            &roles,
-            &mut source,
-        )
-        .unwrap() else {
-            panic!("expected enveloped");
-        };
-        let blocked = result["blocked"].as_array().unwrap();
-        assert_eq!(blocked.len(), 1, "{result}");
-        assert_eq!(blocked[0]["action_type"], "make_note", "{result}");
-        assert_eq!(blocked[0]["code"], "revision_conflict", "{result}");
     }
 
     #[test]

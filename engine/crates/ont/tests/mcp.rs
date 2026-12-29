@@ -1406,10 +1406,22 @@ fn action_schemas_match_request_and_actor_bounds_and_validate_expected() {
     {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
-        if matches!(
-            tool["name"].as_str(),
-            Some("ont_action_list" | "ont_action_options")
-        ) {
+        if tool["name"] == "ont_action_list" {
+            continue;
+        }
+        if tool["name"] == "ont_action_options" {
+            let mut props: Vec<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            props.sort_unstable();
+            assert_eq!(props, vec!["action_type", "id", "role"]);
+            assert_eq!(
+                schema["properties"]["role"]["pattern"],
+                "^[A-Za-z0-9._:-]{1,64}$"
+            );
             continue;
         }
         assert_eq!(

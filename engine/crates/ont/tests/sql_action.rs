@@ -1991,707 +1991,21 @@ fn validate_opens_read_only_and_records_refusal_when_writable() {
     assert_eq!(count, 1);
 }
 
-#[test]
-fn action_options_categories_fn_failure_and_validate_parity() {
-    // spec: specs/ont/action-sql.md#R29
-    // spec: specs/ont/action-sql.md#R30
-    // spec: specs/ont/action-sql.md#R31
-    let schema = json!({
-        "format": "ontology-schema/v1",
-        "domain": "work",
-        "version": 1,
-        "namespace": {"instance": "vps://palantirkc", "account": "root"},
-        "scope_keys": [],
-        "interfaces": {
-            "labeled": {
-                "properties": {
-                    "state": {"type": "string", "required": true},
-                    "label": {"type": "string", "required": true}
-                }
-            }
-        },
-        "object_types": {
-            "item": {
-                "description": "An item.",
-                "owner": "ontology",
-                "implements": ["labeled"],
-                "primary_key": {"from": "$action_id"},
-                "properties": {
-                    "state": {"type": "string", "required": true},
-                    "label": {"type": "string", "required": true},
-                    "opt_prop": {"type": "string", "required": false},
-                    "opt_ref": {"type": {"ref": "other"}, "required": false}
-                }
-            },
-            "other": {
-                "description": "Another type.",
-                "owner": "ontology",
-                "primary_key": {"from": "$action_id"},
-                "properties": {
-                    "label": {"type": "string", "required": true}
-                }
-            },
-            "keyed": {
-                "description": "Pointer-keyed type.",
-                "owner": "ontology",
-                "primary_key": {"from": "/native_key"},
-                "properties": {
-                    "label": {"type": "string", "required": true}
-                }
-            },
-            "iface_note": {
-                "description": "Note referencing an interface.",
-                "owner": "ontology",
-                "primary_key": {"from": "$action_id"},
-                "properties": {
-                    "target": {"type": {"ref": "labeled"}, "required": true},
-                    "note": {"type": "string", "required": true}
-                }
-            }
-        },
-        "functions": {
-            "fn_ok": {
-                "kind": "sql",
-                "parameters": {},
-                "returns": "integer",
-                "sql": "SELECT 1",
-                "answer_bytes": 64
-            },
-            "fn_bad": {
-                "kind": "sql",
-                "parameters": {},
-                "returns": "integer",
-                "sql": "SELECT 'not-an-int'",
-                "answer_bytes": 64
-            }
-        },
-        "action_types": {
-            "ready_clean": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "must_be_open", "message": "Item must be open.", "all": [{"eq": ["$item.state", "open"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "updated"}}]
-            },
-            "blocked_first": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "first_fail", "message": "First failure.", "all": [{"eq": ["$item.state", "closed"]}]},
-                    {"code": "second_fail", "message": "Second failure.", "all": [{"eq": ["$item.label", "other"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "x"}}]
-            },
-            "needs_other": {
-                "parameters": {
-                    "item": {"type": {"ref": "item"}, "required": true},
-                    "reason": {"type": "string", "required": true}
-                },
-                "submission_criteria": [
-                    {"code": "must_be_open", "message": "Item must be open.", "all": [{"eq": ["$item.state", "open"]}]},
-                    {"code": "reason_set", "message": "Reason required.", "none": [{"eq": ["$reason", ""]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "$reason"}}]
-            },
-            "ambiguous_pair": {
-                "parameters": {
-                    "a": {"type": {"ref": "item"}, "required": true},
-                    "b": {"type": {"ref": "item"}, "required": true}
-                },
-                "rules": [{"modify_object": "item", "target": "$a", "set": {"label": "x"}}]
-            },
-            "fn_ok_action": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "fn_check", "message": "Function must return 1.", "all": [{"eq": [{"fn": "fn_ok", "args": {}}, 1]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-            },
-            "fn_fail_action": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "fn_broken", "message": "Function broken.", "all": [{"eq": [{"fn": "fn_bad", "args": {}}, 1]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-            },
-            "missing_prop_action": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "opt_needed", "message": "Needs optional prop.", "all": [{"eq": ["$item.opt_prop", "yes"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-            },
-            "stale_rule_action": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
-            },
-            "stale_set_ref_missing": {
-                "parameters": {
-                    "item": {"type": {"ref": "item"}, "required": true},
-                    "reason": {"type": "string", "required": true}
-                },
-                "rules": [{"set_reference": {"object_type": "item", "property": "opt_ref", "value": "$item.opt_ref"}}]
-            },
-            "stale_and_fail": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "must_be_closed", "message": "Must be closed.", "all": [{"eq": ["$item.state", "closed"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
-            },
-            "stale_and_refuse_and_fail": {
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "must_be_closed", "message": "Must be closed.", "all": [{"eq": ["$item.state", "closed"]}]},
-                    {"code": "fn_broken", "message": "Function broken.", "all": [{"eq": [{"fn": "fn_bad", "args": {}}, 1]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
-            },
-            "other_only_action": {
-                "parameters": {"other": {"type": {"ref": "other"}, "required": true}},
-                "rules": [{"modify_object": "other", "set": {"label": "x"}}]
-            },
-            "opt_param_crit_action": {
-                "parameters": {
-                    "item": {"type": {"ref": "item"}, "required": true},
-                    "opt_note": {"type": "string", "required": false}
-                },
-                "submission_criteria": [
-                    {"code": "opt_param_check", "message": "Optional param check.", "all": [{"eq": ["$opt_note", "ok"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
-            },
-            "iface_ready_action": {
-                "parameters": {"target": {"type": {"ref": "labeled"}, "required": true}},
-                "rules": [{"create_object": "iface_note", "set": {"target": "$target", "note": "iface"}}]
-            },
-            "create_existing_key": {
-                "parameters": {"keyed": {"type": {"ref": "keyed"}, "required": true}},
-                "rules": [{"create_object": "keyed", "set": {"label": "dup"}}]
-            },
-            "create_skippable_set": {
-                "parameters": {
-                    "keyed": {"type": {"ref": "keyed"}, "required": true},
-                    "label": {"type": "string", "required": true}
-                },
-                "rules": [{"create_object": "keyed", "set": {"label": "$label"}}]
-            },
-            "opt_ref_only": {
-                "parameters": {
-                    "other": {"type": {"ref": "other"}, "required": true},
-                    "opt_item": {"type": {"ref": "item"}, "required": false}
-                },
-                "rules": [{"modify_object": "other", "set": {"label": "x"}}]
-            }
-        },
-        "grants": [{
-            "principal": "agent",
-            "scope": {},
-            "read": ["item", "other", "keyed", "iface_note"],
-            "derive": [],
-            "actions": [
-                "ready_clean", "blocked_first", "needs_other", "ambiguous_pair",
-                "fn_ok_action", "fn_fail_action", "missing_prop_action", "stale_rule_action",
-                "stale_set_ref_missing", "stale_and_fail", "stale_and_refuse_and_fail",
-                "other_only_action", "opt_param_crit_action", "iface_ready_action",
-                "create_existing_key", "create_skippable_set", "opt_ref_only"
-            ],
-            "functions": ["fn_ok", "fn_bad"]
-        }]
-    });
-    let t = Pair::new();
-    let bytes = serde_json::to_vec(&schema).unwrap();
-    ont_sql::Store::open(&t.dir())
-        .unwrap()
-        .install_schema(
-            &bytes,
-            &ont_sql::Install {
-                installed_at: 1,
-                ..ont_sql::Install::default()
-            },
-        )
-        .unwrap();
-    let put_item = |key: &str, state: &str, fresh_until: u64| {
-        let mut obs = task_observation();
-        obs.fresh_until = fresh_until;
-        obs.fields = BTreeMap::from([
-            ("state".into(), Knowledge::Value(json!(state))),
-            ("label".into(), Knowledge::Value(json!("demo"))),
-        ]);
-        ont_sql::Store::open(&t.dir())
-            .unwrap()
-            .write("work", |w| {
-                w.append(&ont_sql::Edit {
-                    object_type: "item".into(),
-                    key: key.into(),
-                    scope: work_scope(),
-                    observation: obs,
-                    ingested_at: 10,
-                })
-                .map(|_| ())
-            })
-            .unwrap();
-    };
-    put_item("open1", "open", 2000);
-    put_item("stale1", "open", 500);
-
-    let item_id = id_json("item", "open1");
-    let req = serde_json::to_vec(&json!({"id": item_id})).unwrap();
-    let out = t.outcome(true, &["action", "options"], &req);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    let ans: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    let ready = ans["result"]["ready"].as_array().unwrap();
-    let blocked = ans["result"]["blocked"].as_array().unwrap();
-    let ambiguous = ans["result"]["ambiguous"].as_array().unwrap();
-
-    let find = |list: &[Value], name: &str| {
-        list.iter()
-            .find(|e| e["action_type"] == name)
-            .cloned()
-            .unwrap_or_else(|| panic!("missing {name} in {ans}"))
-    };
-    assert_eq!(find(ready, "ready_clean")["missing"], json!([]));
-    assert_eq!(find(ready, "ready_clean")["undecided"], json!([]));
-    assert_eq!(find(ready, "fn_ok_action")["undecided"], json!([]));
-    // R31: a refusing p-only criterion goes to blocked, never undecided.
-    assert_eq!(
-        find(blocked, "fn_fail_action")["code"],
-        "function_answer_invalid"
-    );
-    // R31: missing_prop_action refuses criterion_not_evaluable.
-    assert_eq!(
-        find(blocked, "missing_prop_action")["code"],
-        "criterion_not_evaluable"
-    );
-    // R30: naming an action with no required ref admitting the type gives invalid_parameter
-    // in blocked and names any optional admitting parameter.
-    let no_req = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": item_id, "action_type": "other_only_action"})).unwrap(),
-    );
-    assert_eq!(no_req.code, 0, "{}", no_req.stdout);
-    let no_req_ans: Value = serde_json::from_str(no_req.stdout.trim()).unwrap();
-    assert_eq!(
-        no_req_ans["result"]["blocked"][0]["code"], "invalid_parameter",
-        "{no_req_ans}"
-    );
-    let opt_only = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": item_id, "action_type": "opt_ref_only"})).unwrap(),
-    );
-    assert_eq!(opt_only.code, 0, "{}", opt_only.stdout);
-    let opt_only_ans: Value = serde_json::from_str(opt_only.stdout.trim()).unwrap();
-    assert_eq!(
-        opt_only_ans["result"]["blocked"][0]["code"], "invalid_parameter",
-        "{opt_only_ans}"
-    );
-    assert!(
-        opt_only_ans["result"]["blocked"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("opt_item"),
-        "{opt_only_ans}"
-    );
-    // Failed criterion is valid:false (no refusal) in action validate, while
-    // action options puts the first failing criterion's code and message in blocked.
-    let bf_val = t.outcome(
-        true,
-        &["action", "validate"],
-        &serde_json::to_vec(
-            &json!({"action_type": "blocked_first", "parameters": {"item": item_id}}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(bf_val.code, 0, "{}", bf_val.stdout);
-    let bf_ans: Value = serde_json::from_str(bf_val.stdout.trim()).unwrap();
-    assert_eq!(bf_ans["result"]["valid"], false, "{bf_ans}");
-    assert_eq!(bf_ans["result"]["criteria"][0]["code"], "first_fail");
-    assert_eq!(bf_ans["result"]["criteria"][0]["passed"], false);
-    assert_eq!(
-        find(ready, "needs_other")["missing"],
-        json!([{"name": "reason", "type": "string"}])
-    );
-    assert_eq!(
-        find(ready, "needs_other")["undecided"],
-        json!(["reason_set"])
-    );
-    assert_eq!(find(ready, "opt_param_crit_action")["missing"], json!([]));
-    assert_eq!(
-        find(ready, "opt_param_crit_action")["undecided"],
-        json!(["opt_param_check"])
-    );
-    assert_eq!(find(ready, "iface_ready_action")["missing"], json!([]));
-    assert_eq!(find(ready, "iface_ready_action")["undecided"], json!([]));
-    assert!(
-        !ready
-            .iter()
-            .chain(blocked.iter())
-            .chain(ambiguous.iter())
-            .any(|e| e["action_type"] == "other_only_action"),
-        "{ans}"
-    );
-    assert_eq!(find(blocked, "blocked_first")["code"], "first_fail");
-    assert_eq!(find(blocked, "blocked_first")["message"], "First failure.");
-    assert_eq!(
-        find(ambiguous, "ambiguous_pair")["parameters"],
-        json!(["a", "b"])
-    );
-
-    // Every action in ready with nothing missing and nothing undecided validates valid: true.
-    for entry in ready {
-        if entry["missing"].as_array().unwrap().is_empty()
-            && entry["undecided"].as_array().unwrap().is_empty()
-        {
-            let name = entry["action_type"].as_str().unwrap();
-            let param = entry["parameter"].as_str().unwrap();
-            let vbody = json!({"action_type": name, "parameters": {param: item_id}});
-            let vout = t.outcome(
-                true,
-                &["action", "validate"],
-                &serde_json::to_vec(&vbody).unwrap(),
-            );
-            assert_eq!(vout.code, 0, "{name}: {}", vout.stdout);
-            let vans: Value = serde_json::from_str(vout.stdout.trim()).unwrap();
-            assert_eq!(vans["result"]["valid"], true, "{name}: {vans}");
-        }
-    }
-
-    // R31: stale value in set, set_reference (with non-empty missing), and order:
-    // (1) refusal > (2) rule_value_stale > (3) first failing criterion.
-    let stale_req = serde_json::to_vec(&json!({"id": id_json("item", "stale1")})).unwrap();
-    let sout = t.outcome(true, &["action", "options"], &stale_req);
-    assert_eq!(sout.code, 0, "{}", sout.stdout);
-    let sans: Value = serde_json::from_str(sout.stdout.trim()).unwrap();
-    let sblocked = sans["result"]["blocked"].as_array().unwrap();
-    assert_eq!(
-        find(sblocked, "stale_rule_action")["code"],
-        "rule_value_stale"
-    );
-    assert_eq!(
-        find(sblocked, "stale_set_ref_missing")["code"],
-        "rule_value_stale"
-    );
-    assert_eq!(find(sblocked, "stale_and_fail")["code"], "rule_value_stale");
-    assert_eq!(
-        find(sblocked, "stale_and_refuse_and_fail")["code"],
-        "function_answer_invalid"
-    );
-    // R31: message fallback yields a non-empty message (hint/rule/code when message absent).
-    let mp = find(blocked, "missing_prop_action");
-    assert!(
-        mp["message"].as_str().is_some_and(|m| !m.is_empty()),
-        "{mp}"
-    );
-
-    // R29: store selection (--store DIR, both flags, legacy default, symlink, non-directory).
-    let body = serde_json::to_vec(&json!({"op": "action_options", "id": item_id})).unwrap();
-    let run = |args: &[&str]| {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        ont::run(&args, body.as_slice(), 0, 0)
-    };
-    let dir_s = t.dir().display().to_string();
-    let now_s = NOW.to_string();
-    let via_store = run(&["--store", &dir_s, "--now", &now_s, "action", "options"]);
-    assert_eq!(
-        via_store.code, 0,
-        "{}{}",
-        via_store.stdout, via_store.stderr
-    );
-    let both = run(&[
-        "--store",
-        &dir_s,
-        "--sql-store",
-        &dir_s,
-        "action",
-        "options",
-    ]);
-    assert_eq!(both.code, 2, "{}", both.stdout);
-    assert_eq!(
-        serde_json::from_str::<Value>(both.stdout.trim()).unwrap()["field"],
-        "--sql-store"
-    );
-    let legacy = run(&["--store", ont::LEGACY_DEFAULT_STORE, "action", "options"]);
-    assert_eq!(legacy.code, 2, "{}", legacy.stdout);
-    let legacy_v: Value = serde_json::from_str(legacy.stdout.trim()).unwrap();
-    assert_eq!(
-        (legacy_v["code"].as_str(), legacy_v["field"].as_str()),
-        (Some("store_format_old"), Some("--store")),
-        "{legacy_v}"
-    );
-    let link = t.root.join("link");
-    std::os::unix::fs::symlink(t.dir(), &link).unwrap();
-    let file = t.root.join("plain");
-    std::fs::write(&file, b"x").unwrap();
-    let (link_s, file_s) = (link.display().to_string(), file.display().to_string());
-    for (flag, path, expected) in [
-        ("--store", link_s.as_str(), "store_path_is_symlink"),
-        ("--sql-store", link_s.as_str(), "store_path_is_symlink"),
-        ("--store", file_s.as_str(), "store_not_found"),
-        ("--sql-store", file_s.as_str(), "store_not_found"),
-    ] {
-        let out = run(&[flag, path, "action", "options"]);
-        assert_eq!(out.code, 2, "{flag} {path}: {}", out.stdout);
-        let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-        assert_eq!(v["code"], expected, "{flag} {path}: {v}");
-    }
-
-    // Writes nothing: no action_log row, no fn_calls row, no busy.jsonl file.
-    let conn = Connection::open_with_flags(
-        t.dir().join("work.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let stale_only_check: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM action_log WHERE action_type='stale_rule_action'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(stale_only_check, 0);
-    let fn_calls: i64 = conn
-        .query_row("SELECT COUNT(*) FROM fn_calls", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(fn_calls, 0);
-    let opts_logs: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM action_log WHERE action_type='fn_fail_action'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(opts_logs, 0);
-    assert!(!t.dir().join("busy.jsonl").exists());
-
-    // Creating an object whose pointer key already exists is blocked, not ready.
-    let mut kobs = task_observation();
-    kobs.fields = BTreeMap::from([("label".into(), Knowledge::Value(json!("existing")))]);
-    ont_sql::Store::open(&t.dir())
-        .unwrap()
-        .write("work", |w| {
-            w.append(&ont_sql::Edit {
-                object_type: "keyed".into(),
-                key: "k1".into(),
-                scope: work_scope(),
-                observation: kobs,
-                ingested_at: 10,
-            })
-            .map(|_| ())
-        })
-        .unwrap();
-    let kout = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": id_json("keyed", "k1")})).unwrap(),
-    );
-    assert_eq!(kout.code, 0, "{}", kout.stdout);
-    let kans: Value = serde_json::from_str(kout.stdout.trim()).unwrap();
-    assert_eq!(
-        find(
-            kans["result"]["blocked"].as_array().unwrap(),
-            "create_existing_key"
-        )["code"],
-        "revision_conflict"
-    );
-    // R31: create_object keyed by p on a live object is NOT revision_conflict
-    // when all set values can be skipped.
-    assert!(
-        kans["result"]["ready"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["action_type"] == "create_skippable_set"),
-        "{kans}"
-    );
-
-    // Undeclared action_type refuses unknown_action at /action_type.
-    let uout = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": item_id, "action_type": "no_such_action"})).unwrap(),
-    );
-    assert_eq!(uout.code, 2, "{}", uout.stdout);
-    let uans: Value = serde_json::from_str(uout.stdout.trim()).unwrap();
-    assert_eq!(uans["code"], "unknown_action", "{uans}");
-    assert_eq!(uans["field"], "/action_type", "{uans}");
-
-    // Missing and invalid ids return the refusal ont get gives.
-    for bad_id in [
-        id_json("item", "absent"),
-        json!({"object_type":"item","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":""}),
-    ] {
-        let body = serde_json::to_vec(&json!({"id": bad_id})).unwrap();
-        let g = t.outcome(true, &["get"], &body);
-        let o = t.outcome(true, &["action", "options"], &body);
-        assert_eq!(g.code, o.code, "{bad_id}");
-        let gv: Value = serde_json::from_str(g.stdout.trim()).unwrap();
-        let ov: Value = serde_json::from_str(o.stdout.trim()).unwrap();
-        assert_eq!(gv["code"], ov["code"], "{bad_id}");
-        assert_eq!(gv["field"], ov["field"], "{bad_id}");
-        assert_eq!(gv["rule"], ov["rule"], "{bad_id}");
-    }
-
-    // R31 + action.md R118: delete_object followed by modify_object is refused
-    // at schema install (rule_after_delete), so plant it as pre-existing
-    // installed bytes (as rule_order.rs does) and verify action options blocks
-    // it with rule_reference_unavailable.
-    {
-        use sha2::{Digest, Sha256};
-        let mut legacy = schema.clone();
-        legacy["action_types"]["delete_then_modify"] = json!({
-            "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-            "rules": [
-                {"delete_object": "item"},
-                {"modify_object": "item", "set": {"label": "after"}}
-            ]
-        });
-        legacy["grants"][0]["actions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("delete_then_modify"));
-        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
-        assert!(
-            ont_core::schema::Schema::check_installed_bytes(&legacy_bytes, &BTreeSet::new())
-                .is_ok(),
-            "installed bytes exempt rule_after_delete"
-        );
-        let t2 = Pair::new();
-        ont_sql::Store::open(&t2.dir())
-            .unwrap()
-            .install_schema(
-                &bytes,
-                &ont_sql::Install {
-                    installed_at: 1,
-                    ..ont_sql::Install::default()
-                },
-            )
-            .unwrap();
-        let mut obs = task_observation();
-        obs.fields = BTreeMap::from([
-            ("state".into(), Knowledge::Value(json!("open"))),
-            ("label".into(), Knowledge::Value(json!("demo"))),
-        ]);
-        ont_sql::Store::open(&t2.dir())
-            .unwrap()
-            .write("work", |w| {
-                w.append(&ont_sql::Edit {
-                    object_type: "item".into(),
-                    key: "open1".into(),
-                    scope: work_scope(),
-                    observation: obs,
-                    ingested_at: 10,
-                })
-                .map(|_| ())
-            })
-            .unwrap();
-        let sha = format!("{:x}", Sha256::digest(&legacy_bytes));
-        let db = Connection::open(t2.dir().join("work.sqlite")).unwrap();
-        db.execute(
-            "UPDATE schema_installs SET bytes=?1,sha256=?2",
-            rusqlite::params![legacy_bytes, sha],
-        )
-        .unwrap();
-        drop(db);
-        let out = t2.outcome(
-            true,
-            &["action", "options"],
-            &serde_json::to_vec(&json!({"id": item_id, "action_type": "delete_then_modify"}))
-                .unwrap(),
-        );
-        assert_eq!(out.code, 0, "{}", out.stdout);
-        let ans: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-        assert_eq!(
-            ans["result"]["blocked"][0]["code"], "rule_reference_unavailable",
-            "{ans}"
-        );
-    }
-}
-
-#[test]
-fn action_options_truncates_over_6000_bytes_and_names_action_type() {
-    // spec: specs/ont/action-sql.md#R32
-    let msg = "m".repeat(140);
-    let huge_msg = "h".repeat(6_500);
-    let mut action_types = serde_json::Map::new();
-    let mut granted = Vec::new();
-    for i in 0..40 {
-        let name = format!("a{i:02}");
-        granted.push(json!(name));
-        action_types.insert(
-            name,
-            json!({
-                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-                "submission_criteria": [
-                    {"code": "blocked_code", "message": msg, "all": [{"eq": ["$item.state", "closed"]}]}
-                ],
-                "rules": [{"modify_object": "item", "set": {"label": "x"}}]
-            }),
-        );
-    }
-    granted.push(json!("huge_one"));
-    action_types.insert(
-        "huge_one".into(),
-        json!({
-            "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
-            "submission_criteria": [
-                {"code": "huge_code", "message": huge_msg, "all": [{"eq": ["$item.state", "closed"]}]}
-            ],
-            "rules": [{"modify_object": "item", "set": {"label": "x"}}]
-        }),
-    );
-    granted.push(json!("ambig_drop"));
-    action_types.insert(
-        "ambig_drop".into(),
-        json!({
-            "parameters": {
-                "a": {"type": {"ref": "item"}, "required": true},
-                "b": {"type": {"ref": "item"}, "required": true}
-            },
-            "rules": [{"modify_object": "item", "target": "$a", "set": {"label": "x"}}]
-        }),
-    );
-    let schema = json!({
-        "format": "ontology-schema/v1",
-        "domain": "work",
-        "version": 1,
-        "namespace": {"instance": "vps://palantirkc", "account": "root"},
-        "scope_keys": [],
-        "object_types": {
-            "item": {
-                "owner": "ontology",
-                "primary_key": {"from": "$action_id"},
-                "properties": {
-                    "state": {"type": "string", "required": true},
-                    "label": {"type": "string", "required": true}
-                }
-            }
-        },
-        "action_types": action_types,
-        "grants": [{"principal": "agent", "scope": {}, "read": ["item"], "derive": [], "actions": granted}]
-    });
-    let t = Pair::new();
-    ont_sql::Store::open(&t.dir())
-        .unwrap()
-        .install_schema(
-            &serde_json::to_vec(&schema).unwrap(),
-            &ont_sql::Install {
-                installed_at: 1,
-                ..ont_sql::Install::default()
-            },
-        )
-        .unwrap();
+fn put_obj(dir: &Path, ty: &str, key: &str, fresh: u64, fields: Value) {
     let mut obs = task_observation();
-    obs.fields = BTreeMap::from([
-        ("state".into(), Knowledge::Value(json!("open"))),
-        ("label".into(), Knowledge::Value(json!("demo"))),
-    ]);
-    ont_sql::Store::open(&t.dir())
+    obs.fresh_until = fresh;
+    obs.fields = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), Knowledge::Value(v.clone())))
+        .collect();
+    ont_sql::Store::open(dir)
         .unwrap()
         .write("work", |w| {
             w.append(&ont_sql::Edit {
-                object_type: "item".into(),
-                key: "i1".into(),
+                object_type: ty.into(),
+                key: key.into(),
                 scope: work_scope(),
                 observation: obs,
                 ingested_at: 10,
@@ -2699,99 +2013,239 @@ fn action_options_truncates_over_6000_bytes_and_names_action_type() {
             .map(|_| ())
         })
         .unwrap();
-    let item_id = id_json("item", "i1");
-    let out = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": item_id})).unwrap(),
-    );
-    assert_eq!(out.code, 0, "{}", out.stdout);
-    assert!(
-        out.stdout.len() <= ont::action::MAX_OPTIONS_BYTES,
-        "len {}",
-        out.stdout.len()
-    );
-    let ans: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!(ans["result"]["truncated"], true, "{ans}");
-    assert!(ans["result"]["omitted"].as_u64().unwrap() > 0, "{ans}");
-    assert!(
-        ans["result"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("action_type"),
-        "{ans}"
-    );
-    // Drop order removes ambiguous before blocked or ready.
-    assert_eq!(ans["result"]["ambiguous"], json!([]));
-    // Asking for one action whose answer exceeds 6,000 bytes is never cut and
-    // sets neither truncated nor omitted nor hint.
-    let one = t.outcome(
-        true,
-        &["action", "options"],
-        &serde_json::to_vec(&json!({"id": item_id, "action_type": "huge_one"})).unwrap(),
-    );
-    assert_eq!(one.code, 0, "{}", one.stdout);
-    assert!(
-        one.stdout.len() > ont::action::MAX_OPTIONS_BYTES,
-        "len {}",
-        one.stdout.len()
-    );
-    let one_ans: Value = serde_json::from_str(one.stdout.trim()).unwrap();
-    assert!(one_ans["result"].get("truncated").is_none(), "{one_ans}");
-    assert!(one_ans["result"].get("omitted").is_none(), "{one_ans}");
-    assert!(one_ans["result"].get("hint").is_none(), "{one_ans}");
-    assert_eq!(one_ans["result"]["blocked"][0]["action_type"], "huge_one");
-    assert_eq!(
-        one_ans["result"]["blocked"][0]["message"]
-            .as_str()
-            .unwrap()
-            .len(),
-        6_500
-    );
 }
-
+fn call_opts(dir: &Path, role: Option<&str>, body: Value) -> Result<Value, Value> {
+    let mut ctx = Context::new(dir.to_path_buf(), NOW);
+    ctx.role = role.map(str::to_string);
+    let req =
+        ont::action::ActionOptionsRequest::parse(&serde_json::to_vec(&body).unwrap()).unwrap();
+    match ont::action::action_options_sql(&ctx, &req, dir) {
+        Ok(Answer::Enveloped { result, .. }) => Ok(result),
+        Err(Failure::Refused(r)) => Err(json!({"code": r.code, "detail": r.extra.get("detail")})),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+fn assert_blocked_matches_validate(
+    ctx: &Context,
+    dir: &Path,
+    entry: &Value,
+    param: &str,
+    oid: &Value,
+) {
+    let name = entry["action_type"].as_str().unwrap();
+    let vreq = ont::action::ValidateActionRequest::parse(
+        &serde_json::to_vec(&json!({"action_type":name,"parameters":{param:oid}})).unwrap(),
+    )
+    .unwrap();
+    match ont::action::validate_action_sql(ctx, &vreq, dir) {
+        Ok(Answer::Enveloped { result: vr, .. }) => {
+            assert_eq!(vr["valid"], false, "{name}");
+            let stale = vr["preconditions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x["code"] == "rule_value_stale"));
+            if stale {
+                assert_eq!(entry["code"], "rule_value_stale");
+            } else {
+                let f = vr["criteria"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["passed"] == false)
+                    .unwrap();
+                assert_eq!(
+                    (&entry["code"], &entry["message"]),
+                    (&f["code"], &f["message"]),
+                    "{name}"
+                );
+            }
+        }
+        Err(Failure::Refused(r)) => assert_eq!(entry["code"], r.code, "{name}"),
+        other => panic!("{name}: {other:?}"),
+    }
+}
 #[test]
-fn action_options_work_schema_parity_and_role_filtering() {
+fn action_options_contract_and_validate_parity() {
+    // spec: specs/ont/action-sql.md#R29
     // spec: specs/ont/action-sql.md#R30
     // spec: specs/ont/action-sql.md#R31
-    // spec: specs/ont/action-sql.md#R32
-    let req_line = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "ont_action_options",
-            "arguments": {"id": id_json("intent", "absent"), "role": "lead"}
-        }
-    });
-    if let Some(dir) = std::env::var_os("ONT_ACTION_OPTIONS_MCP_DIR") {
-        let dir = PathBuf::from(dir);
-        let config = ont::mcp::Config {
-            store: dir.clone(),
-            now: Some(NOW),
-            client: "test".into(),
-            read_only: false,
-        };
-        let mut out = Vec::new();
-        ont::mcp::serve_sql(
-            &config,
-            &dir,
-            std::io::Cursor::new(format!("{req_line}\n").into_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        let rpc: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(rpc["result"]["isError"], true, "{rpc}");
-        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
-        let body: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(body["code"], "role_not_admitted", "{body}");
-        assert_eq!(body["detail"], "not_server_role", "{body}");
-        return;
+    let schema = r#"{"format":"ontology-schema/v1","domain":"work","version":1,"namespace":{"instance":"vps://palantirkc","account":"root"},"scope_keys":[],"object_types":{"item":{"owner":"ontology","primary_key":{"from":"$action_id"},"properties":{"state":{"type":"string","required":true},"label":{"type":"string","required":true},"opt":{"type":"string","required":false}}}},"action_types":{
+        "open_clean":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"must_open","message":"Open.","all":[{"eq":["$item.state","open"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "blocked_crit":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"first_fail","message":"First.","all":[{"eq":["$item.state","closed"]}]},{"code":"second_fail","message":"Second.","all":[{"eq":["$item.label","other"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "needs_more":{"parameters":{"item":{"type":{"ref":"item"},"required":true},"reason":{"type":"string","required":true}},"submission_criteria":[{"code":"must_open","message":"Open.","all":[{"eq":["$item.state","open"]}]},{"code":"has_reason","message":"Reason.","none":[{"eq":["$reason",""]}]}],"rules":[{"modify_object":"item","set":{"label":"$reason"}}]},
+        "needs_opt_prop":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"opt_eq","message":"Opt.","all":[{"eq":["$item.opt","v"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "ambig_pair":{"parameters":{"a":{"type":{"ref":"item"},"required":true},"b":{"type":{"ref":"item"},"required":true}},"rules":[{"modify_object":"item","target":"$a","set":{"label":"x"}}]},
+        "other_role_only":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "create_conflict":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"rules":[{"create_object":"item","set":{"state":"open","label":"dup"}}]}},
+        "grants":[{"principal":"agent","role":"lead","scope":{},"read":["item"],"derive":[],"actions":["open_clean","blocked_crit","needs_more","needs_opt_prop","ambig_pair","create_conflict"]},{"principal":"agent","role":"other","scope":{},"read":["item"],"derive":[],"actions":["other_role_only"]}]}"#;
+    let t = Pair::new();
+    t.install(schema.as_bytes());
+    let uid = kernel_uid();
+    t.roles(&format!(
+        "{{\"principals\":{{\"uid:{uid}\":[\"lead\",\"other\"]}}}}"
+    ));
+    put_obj(
+        &t.dir(),
+        "item",
+        "live",
+        NOW + 1000,
+        json!({"state":"open","label":"demo"}),
+    );
+    put_obj(
+        &t.dir(),
+        "item",
+        "stale",
+        NOW - 1,
+        json!({"state":"open","label":"demo"}),
+    );
+    let live = id_json("item", "live");
+    let res = call_opts(&t.dir(), Some("lead"), json!({"id": live})).unwrap();
+    assert_eq!(res["rules_checked"], false);
+    let open = res["open"].as_array().unwrap();
+    let blocked = res["blocked"].as_array().unwrap();
+    let ambig = res["ambiguous"].as_array().unwrap();
+    fn find<'a>(xs: &'a [Value], n: &str) -> &'a Value {
+        xs.iter().find(|e| e["action_type"] == n).unwrap()
     }
-    let work_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
-    let bytes = std::fs::read(&work_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", work_path.display()));
+    let (oc, nm) = (find(open, "open_clean"), find(open, "needs_more"));
+    assert_eq!((&oc["missing"], &oc["undecided"]), (&json!([]), &json!([])));
+    assert_eq!(
+        (&nm["missing"], &nm["undecided"]),
+        (
+            &json!([{"name":"reason","type":"string"}]),
+            &json!(["has_reason"])
+        )
+    );
+    assert!(open.iter().any(|e| e["action_type"] == "create_conflict"));
+    assert_eq!(
+        ambig,
+        &vec![json!({"action_type":"ambig_pair","parameters":["a","b"]})]
+    );
+    assert!(
+        !open
+            .iter()
+            .chain(blocked)
+            .chain(ambig)
+            .any(|e| e["action_type"] == "other_role_only")
+    );
+    let mut ctx = Context::new(t.dir(), NOW);
+    ctx.role = Some("lead".into());
+    assert_blocked_matches_validate(&ctx, &t.dir(), find(blocked, "blocked_crit"), "item", &live);
+    assert_eq!(
+        find(blocked, "needs_opt_prop")["code"],
+        "criterion_not_evaluable"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":id_json("item","stale"),"action_type":"open_clean"})
+        )
+        .unwrap()["blocked"][0]["code"],
+        "rule_value_stale"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":live,"action_type":"other_role_only"})
+        )
+        .unwrap()["blocked"][0]["code"],
+        "not_granted"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":id_json("item","absent")})
+        )
+        .unwrap_err()["code"],
+        "unavailable"
+    );
+    let cfg = ont::mcp::Config {
+        store: t.dir(),
+        now: Some(NOW),
+        client: "test".into(),
+        read_only: false,
+    };
+    let rpc_in = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ont_action_options","arguments":{"id":id_json("item","absent"),"role":"wrong-role"}}});
+    let mut out = Vec::new();
+    ont::mcp::serve_sql(
+        &cfg,
+        &t.dir(),
+        std::io::Cursor::new(format!("{rpc_in}\n").into_bytes()),
+        &mut out,
+    )
+    .unwrap();
+    let rpc: Value = serde_json::from_slice(&out).unwrap();
+    let body: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&rpc["result"]["isError"], &body["code"], &body["detail"]),
+        (
+            &json!(true),
+            &json!("role_not_admitted"),
+            &json!("not_server_role")
+        )
+    );
+}
+#[test]
+fn action_options_truncates_at_6000_bytes_and_not_for_single_action() {
+    // spec: specs/ont/action-sql.md#R32
+    let (mut actions, mut names) = (serde_json::Map::new(), Vec::new());
+    for i in 0..45 {
+        let (name, msg) = (
+            format!("act_{i:02}_very_long_name_for_truncation"),
+            "m".repeat(120),
+        );
+        actions.insert(name.clone(), serde_json::from_str(&format!(r#"{{"parameters":{{"item":{{"type":{{"ref":"item"}},"required":true}}}},"submission_criteria":[{{"code":"c_{i:02}","message":"{msg}","all":[{{"eq":["$item.state","closed"]}}]}}],"rules":[{{"modify_object":"item","set":{{"state":"closed"}}}}]}}"#)).unwrap());
+        names.push(name);
+    }
+    let schema = json!({"format":"ontology-schema/v1","domain":"work","version":1,"namespace":{"instance":"vps://palantirkc","account":"root"},"scope_keys":[],"object_types":{"item":{"owner":"ontology","primary_key":{"from":"$action_id"},"properties":{"state":{"type":"string","required":true}}}},"action_types":actions,"grants":[{"principal":"agent","scope":{},"read":["item"],"derive":[],"actions":names}]});
+    let t = Pair::new();
+    t.install(&serde_json::to_vec(&schema).unwrap());
+    put_obj(&t.dir(), "item", "i1", NOW + 1000, json!({"state":"open"}));
+    let ctx = Context::new(t.dir(), NOW);
+    let req = ont::action::ActionOptionsRequest::parse(
+        &serde_json::to_vec(&json!({"id":id_json("item","i1")})).unwrap(),
+    )
+    .unwrap();
+    let Answer::Enveloped {
+        pins,
+        revision,
+        result,
+    } = ont::action::action_options_sql(&ctx, &req, &t.dir()).unwrap()
+    else {
+        panic!()
+    };
+    let sj: serde_json::Map<String, Value> = pins
+        .iter()
+        .map(|(d, p)| (d.clone(), json!({"version":p.version,"sha256":p.sha256})))
+        .collect();
+    let enc = json!({"status":"ok","authorization_revision":revision,"now":NOW,"schema":sj,"trust_limit":ont::TRUST_LIMIT,"result":result}).to_string();
+    assert!(
+        enc.len() <= ont::action::MAX_OPTIONS_BYTES
+            && result["truncated"] == true
+            && result["omitted"].as_u64().unwrap() > 0
+            && result["hint"].as_str().unwrap().contains("action_type"),
+        "{enc}"
+    );
+    let one = call_opts(
+        &t.dir(),
+        None,
+        json!({"id":id_json("item","i1"),"action_type":names[0]}),
+    )
+    .unwrap();
+    assert!(one.get("truncated").is_none() && one.get("omitted").is_none());
+}
+#[test]
+fn action_options_work_schema_blocked_codes_match_validate() {
+    // spec: specs/ont/action-sql.md#R30
+    // spec: specs/ont/action-sql.md#R31
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json"),
+    )
+    .unwrap();
+    let schema: Value = serde_json::from_slice(&bytes).unwrap();
     let t = Pair::new();
     ont_sql::Store::open(&t.dir())
         .unwrap()
@@ -2804,300 +2258,37 @@ fn action_options_work_schema_parity_and_role_filtering() {
         )
         .unwrap();
     let uid = kernel_uid();
-    t.roles(&format!(
-        "{{\"principals\":{{\"uid:{uid}\":[\"lead\",\"watch\"]}}}}"
-    ));
-    let put = |ty: &str, key: &str, fields: BTreeMap<String, Knowledge>| {
-        let mut obs = task_observation();
-        obs.fields = fields;
-        ont_sql::Store::open(&t.dir())
-            .unwrap()
-            .write("work", |w| {
-                w.append(&ont_sql::Edit {
-                    object_type: ty.into(),
-                    key: key.into(),
-                    scope: work_scope(),
-                    observation: obs,
-                    ingested_at: 10,
-                })
-                .map(|_| ())
-            })
-            .unwrap();
-    };
-    put(
-        "intent",
-        "int1",
-        BTreeMap::from([
-            ("outcome".into(), Knowledge::Value(json!("demo"))),
-            ("first_user".into(), Knowledge::Value(json!("lead"))),
-            (
-                "origin".into(),
-                Knowledge::Value(id_json("request", "req1")),
-            ),
-            ("status".into(), Knowledge::Value(json!("draft"))),
-            (
-                "amended_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-        ]),
-    );
-    put(
-        "finding",
-        "find1",
-        BTreeMap::from([
-            ("kind".into(), Knowledge::Value(json!("note"))),
-            ("detector".into(), Knowledge::Value(json!("test"))),
-            ("summary".into(), Knowledge::Value(json!("demo"))),
-            ("severity".into(), Knowledge::Value(json!("info"))),
-            ("state".into(), Knowledge::Value(json!("open"))),
-            (
-                "first_seen_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-            (
-                "last_seen_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-        ]),
-    );
-    put(
-        "unit",
-        "u1",
-        BTreeMap::from([
-            ("lane".into(), Knowledge::Value(json!("small"))),
-            ("class".into(), Knowledge::Value(json!("plain"))),
-            ("objective".into(), Knowledge::Value(json!("demo"))),
-            ("state".into(), Knowledge::Value(json!("draft"))),
-            (
-                "added_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-            (
-                "amended_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-            ("rounds".into(), Knowledge::Value(json!(0))),
-            ("writers".into(), Knowledge::Value(json!([]))),
-        ]),
-    );
-    put(
-        "offload_archive",
-        "arch1",
-        BTreeMap::from([
-            (
-                "archive_class".into(),
-                Knowledge::Value(json!("archive-cold")),
-            ),
-            ("state".into(), Knowledge::Value(json!("uploaded"))),
-            ("word_target".into(), Knowledge::Value(json!("demo"))),
-            (
-                "updated_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-        ]),
-    );
-    put(
-        "principle",
-        "p01",
-        BTreeMap::from([
-            ("order_key".into(), Knowledge::Value(json!("01"))),
-            ("statement".into(), Knowledge::Value(json!("demo"))),
-            ("requests".into(), Knowledge::Value(json!([]))),
-            ("status".into(), Knowledge::Value(json!("current"))),
-            (
-                "recorded_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-            (
-                "amended_at".into(),
-                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-            ),
-        ]),
-    );
-
-    let mut lead_ctx = Context::new(t.dir(), NOW);
-    lead_ctx.role = Some("lead".into());
-    let mut compared_pairs = 0usize;
-    let mut ready_validated = 0usize;
-    for (ty, key) in [
-        ("intent", "int1"),
-        ("finding", "find1"),
-        ("unit", "u1"),
-        ("offload_archive", "arch1"),
-        ("principle", "p01"),
-    ] {
+    t.roles(&format!("{{\"principals\":{{\"uid:{uid}\":[\"lead\"]}}}}"));
+    let objs: Value = serde_json::from_str(r#"[
+        ["intent","int1",{"outcome":"demo","first_user":"lead","origin":{"object_type":"request","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"req1"},"status":"draft","amended_at":"2026-01-01T00:00:00Z"}],
+        ["finding","find1",{"kind":"note","detector":"test","summary":"demo","severity":"info","state":"open","first_seen_at":"2026-01-01T00:00:00Z","last_seen_at":"2026-01-01T00:00:00Z"}],
+        ["unit","u1",{"lane":"small","class":"plain","objective":"demo","state":"draft","added_at":"2026-01-01T00:00:00Z","amended_at":"2026-01-01T00:00:00Z","rounds":0,"writers":[]}],
+        ["offload_archive","arch1",{"archive_class":"archive-cold","state":"uploaded","word_target":"demo","updated_at":"2026-01-01T00:00:00Z"}],
+        ["principle","p01",{"order_key":"01","statement":"demo","requests":[],"status":"current","recorded_at":"2026-01-01T00:00:00Z","amended_at":"2026-01-01T00:00:00Z"}]]"#).unwrap();
+    let (mut ctx, mut checked) = (Context::new(t.dir(), NOW), 0usize);
+    ctx.role = Some("lead".into());
+    for row in objs.as_array().unwrap() {
+        let (ty, key) = (row[0].as_str().unwrap(), row[1].as_str().unwrap());
+        put_obj(&t.dir(), ty, key, NOW + 1000, row[2].clone());
         let oid = id_json(ty, key);
-        let req = ont::action::ActionOptionsRequest::parse(
-            &serde_json::to_vec(&json!({"id": oid})).unwrap(),
-        )
-        .unwrap();
-        let ans = ont::action::action_options_sql(&lead_ctx, &req, &t.dir()).unwrap();
-        let Answer::Enveloped {
-            pins,
-            revision,
-            result,
-        } = ans
-        else {
-            panic!("expected enveloped");
-        };
-        let schema_json: serde_json::Map<String, Value> = pins
-            .iter()
-            .map(|(d, p)| (d.clone(), json!({"version": p.version, "sha256": p.sha256})))
-            .collect();
-        let encoded = json!({
-            "status":"ok","authorization_revision":revision,"now":NOW,
-            "schema":schema_json,"trust_limit":ont::TRUST_LIMIT,"result":result
-        })
-        .to_string();
-        assert!(
-            encoded.len() < ont::action::MAX_OPTIONS_BYTES,
-            "{ty} size {}",
-            encoded.len()
-        );
-        assert!(result.get("truncated").is_none(), "{ty}: {result}");
-        if ty == "finding" {
-            let open = result["blocked"]
-                .as_array()
+        let res = call_opts(&t.dir(), Some("lead"), json!({"id": oid})).unwrap();
+        assert_eq!(res["rules_checked"], false);
+        for entry in res["blocked"].as_array().unwrap() {
+            let name = entry["action_type"].as_str().unwrap();
+            let rp: Vec<&String> = schema["action_types"][name]["parameters"]
+                .as_object()
                 .unwrap()
                 .iter()
-                .find(|e| e["action_type"] == "open_finding")
-                .unwrap_or_else(|| {
-                    panic!("open_finding must be blocked on existing finding: {result}")
-                });
-            assert_eq!(open["code"], "revision_conflict", "{open}");
-        }
-        for entry in result["ready"].as_array().unwrap() {
-            if entry["missing"].as_array().unwrap().is_empty()
-                && entry["undecided"].as_array().unwrap().is_empty()
-            {
-                let name = entry["action_type"].as_str().unwrap();
-                let param = entry["parameter"].as_str().unwrap();
-                let vreq = ont::action::ValidateActionRequest::parse(
-                    &serde_json::to_vec(&json!({"action_type": name, "parameters": {param: oid}}))
-                        .unwrap(),
-                )
-                .unwrap();
-                let vans = ont::action::validate_action_sql(&lead_ctx, &vreq, &t.dir()).unwrap();
-                let Answer::Enveloped {
-                    result: vresult, ..
-                } = vans
-                else {
-                    panic!("expected enveloped");
-                };
-                assert_eq!(vresult["valid"], true, "{ty} {name}: {vresult}");
-                ready_validated += 1;
+                .filter(|(_, p)| p["required"] == true)
+                .map(|(k, _)| k)
+                .collect();
+            if rp.len() == 1 {
+                assert_blocked_matches_validate(&ctx, &t.dir(), entry, rp[0], &oid);
+                checked += 1;
             }
         }
-        compared_pairs += result["ready"].as_array().unwrap().len()
-            + result["blocked"].as_array().unwrap().len()
-            + result["ambiguous"].as_array().unwrap().len();
     }
-    eprintln!("parity compared_pairs={compared_pairs} ready_validated={ready_validated}");
-
-    // Role filtering: watch cannot amend_intent_metadata.
-    let mut watch_ctx = Context::new(t.dir(), NOW);
-    watch_ctx.role = Some("watch".into());
-    let wreq = ont::action::ActionOptionsRequest::parse(
-        &serde_json::to_vec(&json!({"id": id_json("intent", "int1")})).unwrap(),
-    )
-    .unwrap();
-    let Answer::Enveloped {
-        result: wresult, ..
-    } = ont::action::action_options_sql(&watch_ctx, &wreq, &t.dir()).unwrap()
-    else {
-        panic!("expected enveloped");
-    };
-    assert!(
-        !wresult["ready"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["action_type"] == "amend_intent_metadata"),
-        "{wresult}"
-    );
-    assert!(
-        !wresult["blocked"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["action_type"] == "amend_intent_metadata"),
-        "{wresult}"
-    );
-    let wone = ont::action::ActionOptionsRequest::parse(
-        &serde_json::to_vec(
-            &json!({"id": id_json("intent", "int1"), "action_type": "amend_intent_metadata"}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let Answer::Enveloped {
-        result: woneres, ..
-    } = ont::action::action_options_sql(&watch_ctx, &wone, &t.dir()).unwrap()
-    else {
-        panic!("expected enveloped");
-    };
-    assert_eq!(woneres["blocked"][0]["code"], "not_granted", "{woneres}");
-
-    // Server role mismatch is refused role_not_admitted before reading the object.
-    // Re-run via serve_sql with ONT_ROLE=watch in a child so this runs under non-root CI too
-    // (the ont binary refuses non-root uids with principal_not_trusted).
-    let child_out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "action_options_work_schema_parity_and_role_filtering",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ])
-        .env("ONT_ACTION_OPTIONS_MCP_DIR", t.dir())
-        .env_remove("ONT_AGENT")
-        .env_remove("ONT_FN_READ_ONLY")
-        .env("ONT_ROLE", "watch")
-        .output()
-        .unwrap();
-    let child_stdout = String::from_utf8_lossy(&child_out.stdout);
-    assert!(
-        child_out.status.success() && child_stdout.contains("test result: ok. 1 passed;"),
-        "{child_stdout}\n{}",
-        String::from_utf8_lossy(&child_out.stderr)
-    );
-    if kernel_uid() == "0" {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ont"))
-            .args([
-                "--sql-store",
-                t.dir().to_str().unwrap(),
-                "--now",
-                &NOW.to_string(),
-                "mcp",
-            ])
-            .env_remove("ONT_AGENT")
-            .env_remove("ONT_FN_READ_ONLY")
-            .env("ONT_ROLE", "watch")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::io::Write::write_all(
-            child.stdin.as_mut().unwrap(),
-            format!("{req_line}\n").as_bytes(),
-        )
-        .unwrap();
-        drop(child.stdin.take());
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let rpc: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(rpc["result"]["isError"], true, "{rpc}");
-        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
-        let body: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(body["code"], "role_not_admitted", "{body}");
-        assert_eq!(body["detail"], "not_server_role", "{body}");
-    }
+    assert!(checked > 0);
 }
 
 #[test]

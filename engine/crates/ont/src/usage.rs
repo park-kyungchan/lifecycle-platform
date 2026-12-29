@@ -156,7 +156,7 @@ const SPECS: &[Spec] = &[
         form: "search",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: search|null; object_type: string; where?: filter|null; select?: [string]|null; limit?: null or integer 1-1000; continuation?: null or string from previous result. Filter: eq|ne|lt|le|gt|ge|prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]",
+        fields: "op?: search|null; object_type; where?: filter; select?: [string]; limit?: 1-1000; continuation?: string. Filter: eq|ne|lt|le|gt|ge|prefix [prop,val], in [prop,[vals]], unresolved prop, all|any|none [filters]",
         example: "echo '{\"object_type\":\"task\",\"limit\":10}' | ont search",
     },
     Spec {
@@ -235,8 +235,8 @@ const SPECS: &[Spec] = &[
         form: "action options",
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: action_options|null; id: as get; action_type?: string|null; role?: as validate",
-        example: "echo '{\"id\":{\"object_type\":\"task\",\"namespace\":{\"instance\":\"local\",\"account\":\"root\"},\"native_key\":\"demo\"}}' | ont action options",
+        fields: "op?: action_options|null; id: as get; action_type?: string|null; role?: as validate; criteria only",
+        example: "echo '{\"id\":...}' | ont action options",
     },
     Spec {
         command: ActionValidate,
@@ -245,8 +245,8 @@ const SPECS: &[Spec] = &[
         form: "action validate",
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: validate_action|null; action_type: string; parameters: object (names/types from action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-]; expected?: null or [{id,revision:string}]",
-        example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action validate",
+        fields: "op?: validate_action|null; action_type; parameters: object (action list); agent?,session?,request_id?,expected?: as apply",
+        example: "echo '{\"action_type\":\"t\",\"parameters\":{}}' | ont action validate",
     },
     Spec {
         command: ActionApply,
@@ -255,7 +255,7 @@ const SPECS: &[Spec] = &[
         form: "action apply",
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: apply_action|null; action_type: string; parameters: object (action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-] (reuse unchanged on retry); expected?: null or [{id,revision:string}] from validate basis; id form as get",
+        fields: "op?: apply_action|null; action_type; parameters: object (action list); agent?,session?: 1-64 of [A-Za-z0-9._:-]; request_id?: 1-64 of [A-Za-z0-9._-] (reuse on retry); expected?: [{id,revision}] from validate basis; id as get",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action apply",
     },
     Spec {
@@ -266,7 +266,7 @@ const SPECS: &[Spec] = &[
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: apply_batch|null; request_id: 1-64 of [A-Za-z0-9._-]; domain?,agent?,session?: as apply; actions: 1-64 of {action_type, parameters, request_id, expected?} as apply's; needs --sql-store DIR",
-        example: "echo '{\"request_id\":\"b-1\",\"actions\":[{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"i-1\"}]}' | ont --sql-store DIR action batch",
+        example: "echo '{\"request_id\":\"b-1\",\"actions\":[{\"action_type\":\"t\",\"parameters\":{},\"request_id\":\"i-1\"}]}' | ont --sql-store DIR action batch",
     },
     Spec {
         command: Scenario,
@@ -276,7 +276,7 @@ const SPECS: &[Spec] = &[
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "domain: string; schema?: null or candidate schema FILE; agent?,session?: as apply; steps: 1-64 of {action_type, parameters, expected?, request_id?} as apply's or {fn, args?}; all rolled back; needs --sql-store DIR",
-        example: "echo '{\"domain\":\"demo\",\"steps\":[{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"}},{\"fn\":\"lookup\"}]}' | ont --sql-store DIR scenario",
+        example: "echo '{\"domain\":\"d\",\"steps\":[{\"action_type\":\"t\",\"parameters\":{}},{\"fn\":\"f\"}]}' | ont --sql-store DIR scenario",
     },
     Spec {
         command: Fn,
@@ -414,31 +414,19 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--store", "PATH"),
     ("--sql-store", "DIR"),
     ("--now", "U64 (requires --store or --sql-store)"),
-    (
-        "--client",
-        "NAME: ASCII lowercase letter/digit then lowercase letters/digits/'-', 1-32 bytes",
-    ),
+    ("--client", "NAME: 1-32 of [a-z0-9-], first [a-z0-9]"),
     ("--door-assertion-fd", "FD (root-only inherited pipe/memfd)"),
     ("--bind", "ADDR:PORT (Tailscale IP only)"),
     (
         "--tailscale-socket",
         "PATH (absolute, default /run/tailscale/tailscaled.sock)",
     ),
-    (
-        "--allow-host",
-        "NAME:PORT (another Host value ont serve answers; repeatable)",
-    ),
-    (
-        "--source-repository",
-        "OWNER/REPO: nonempty parts of ASCII letters/digits/._-",
-    ),
+    ("--allow-host", "NAME:PORT (repeatable)"),
+    ("--source-repository", "OWNER/REPO ([A-Za-z0-9._-]+)"),
     ("--source-commit", "40 ASCII hex (0-9, a-f, A-F)"),
     ("--from", "CHECKOUT"),
     ("--commit", "40 lowercase hex"),
-    (
-        "--path",
-        "nonempty relative PATH without a parent (..) component",
-    ),
+    ("--path", "relative PATH, no .."),
     ("--markdown", ""),
     ("--full", ""),
     (
@@ -617,9 +605,9 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18), and by ~550 bytes when backup retire-stale-v2 and --no-prune were added, and by 118 bytes when serve took --allow-host, and by 385 bytes when action options was added.
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18), and by ~550 bytes when backup retire-stale-v2 and --no-prune were added, and by 118 bytes when serve took --allow-host.
         assert!(
-            help.to_string().len() < 11903,
+            help.to_string().len() < 11518,
             "help length {}",
             help.to_string().len()
         );

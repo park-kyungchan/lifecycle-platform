@@ -15,7 +15,7 @@ Read this when you need more from the store than `ap status --brief` gives, or w
 | What waits in the merge train? | `ap merge status --text` |
 | Which decisions are due to be judged? | `ont fn sql_decisions_due <<< '{"parameters":{"kind":"judge_decision"}}'` |
 | Did a pull request land? | `ap status --wait --pr <n>` waits for the end; add `--installed` to wait for the installation |
-| What can be done with one object now, and what holds back the rest? | `ont action options <<< '{"id":<Id>}'` (optional `"action_type"`; read-only, no log row) |
+| Which actions may submit this object under the criteria? | `ont action options <<< '{"id":<Id>}'` (optional `"action_type"`; read-only, criteria only, rules via `action validate`) |
 | What does a rule, a refusal code or a word of the store mean? | `ap explain <word>` |
 
 `ap explain <type>` says what a type is for, and `ont describe <<< '{"object_type":"unit"}'` prints every property of it, which is long; `ont describe < /dev/null` names all types, views and functions. The member `select` of `ont search` cuts an answer to the properties you name. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.

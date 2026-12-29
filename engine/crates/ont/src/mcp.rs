@@ -202,7 +202,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::ActionOptions,
             spec: json!({
                 "name":"ont_action_options",
-                "description":"Before choosing an action on one object: ready lists candidates (missing: required params; undecided: criteria needing them), blocked lists refusals.",
+                "description":"Object options (criteria only, rules not checked): open, blocked, ambiguous. Use ont_action_validate for rules.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],
                     "properties":{"id":id,"action_type":s,"role":actor}}
             }),
