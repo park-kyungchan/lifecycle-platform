@@ -21,7 +21,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 RUNNER = REPO / "scripts" / "ap-auto-prune"
 DEPLOY = REPO / "deploy"
-NOW_ISO = "2026-12-26T08:00:00Z"
+NOW_ISO = "2026-12-26T18:00:00Z"
 
 FAKE_ARCHIVE = textwrap.dedent("""\
     #!/usr/bin/env python3
@@ -316,20 +316,22 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertTrue((self.state / "auto-prune-last.json").exists())
 
     # spec: specs/ap/archive.md#R65
-    def test_monday_lesson_hours_edges(self):
+    def test_lesson_hours_edges_every_day(self):
         self.seed_log([make_rec("g1", state="restorable")])
-        for ts, quiet in (("2026-12-28T03:59:59Z", False), ("2026-12-28T04:00:00Z", True),
-                          ("2026-12-28T12:59:59Z", True), ("2026-12-28T13:00:00Z", False)):
-            with self.subTest(ts=ts):
-                self.clear_logs()
-                out = self.run_runner(now_iso=ts)
-                if quiet:
-                    self.assertEqual((out["status"], out["reason"]), ("ok", "lesson_hours"))
-                    self.assertEqual(self.archive_calls(), [])
-                    self.assertFalse(any(c["args"] == ["search"] for c in self.ont_calls()))
-                else:
-                    self.assertNotEqual(out["reason"], "lesson_hours")
-                    self.assertTrue(len(self.archive_calls()) > 0)
+        for day in ("2026-12-26", "2026-12-28", "2026-12-31"):  # Saturday, Monday, Thursday
+            for clock, quiet in (("03:59:59Z", False), ("04:00:00Z", True),
+                                 ("12:59:59Z", True), ("13:00:00Z", False)):
+                ts = f"{day}T{clock}"
+                with self.subTest(ts=ts):
+                    self.clear_logs()
+                    out = self.run_runner(now_iso=ts)
+                    if quiet:
+                        self.assertEqual((out["status"], out["reason"]), ("ok", "lesson_hours"))
+                        self.assertEqual(self.archive_calls(), [])
+                        self.assertFalse(any(c["args"] == ["search"] for c in self.ont_calls()))
+                    else:
+                        self.assertNotEqual(out["reason"], "lesson_hours")
+                        self.assertTrue(len(self.archive_calls()) > 0)
 
     # spec: specs/ap/archive.md#R65
     def test_stop_file_stops_before_reading_anything(self):
@@ -655,7 +657,7 @@ class ApAutoPruneTest(unittest.TestCase):
             "gate_answers": {"ap-archive:agy-sessions:u1": "grace_not_elapsed"},
         })
         self.set_archive_cfg({"uploads": {"agy-sessions": [make_rec("u1", state="verified", size=150)]}})
-        out1 = self.run_runner(now_iso="2026-12-26T08:00:00Z")
+        out1 = self.run_runner(now_iso="2026-12-26T18:00:00Z")
         calls1 = self.archive_calls()
         cs1 = out1["classes"]["agy-sessions"]
         self.assertEqual((out1["status"], cs1["error"], cs1["uploaded"], cs1["proved"], cs1["pruned"]), ("ok", None, 1, 1, 0))
@@ -666,7 +668,7 @@ class ApAutoPruneTest(unittest.TestCase):
         # One day later: gate now answers ok -> pruned
         self.clear_logs()
         self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
-        out2 = self.run_runner(now_iso="2026-12-27T08:00:00Z")
+        out2 = self.run_runner(now_iso="2026-12-27T18:00:00Z")
         cs2 = out2["classes"]["agy-sessions"]
         self.assertEqual((out2["status"], cs2["pruned"], cs2["gate_blocked"], cs2["gate"]), ("ok", 1, 0, {}))
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["u1"])

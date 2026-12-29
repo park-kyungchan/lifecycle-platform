@@ -10,6 +10,7 @@
     "version",
     "host",
     "help",
+    "calls",
     "evolve",
     "unit_scan",
     "roles",

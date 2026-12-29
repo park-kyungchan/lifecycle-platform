@@ -60,6 +60,7 @@ fn json_cli_refuses_a_bad_stdin() {
     for input in [b"{} {}".to_vec(), b"[]".to_vec(), vec![b' '; 1_048_577]] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(["review", "start"])
+            .env("AP_CALLS_LOG", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

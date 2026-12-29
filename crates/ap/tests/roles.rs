@@ -536,6 +536,7 @@ fn every_service_names_its_role() {
                 | "ap-disk-series"
                 | "ap-live-copy"
                 | "ap-pupil-terms"
+                | "ap-pupil-texts"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"
@@ -602,6 +603,7 @@ impl Bed {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("HOME", &self.dir)
+            .env("AP_CALLS_LOG", "")
             .env("AP_POLICY_FILE", self.dir.join("no-policy.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

@@ -32,7 +32,7 @@ const VERBS: [(&str, &str, &str); 18] = [
     ),
     (
         "status",
-        "status [--store <path>], or ap status --brief [<intent>] [--directory <absolute path>] [--store <path>], or ap status <key> [--requests | --full] [--text] [--store <path>], or ap status --all [--text] [--store <path>], or ap status --sql-brief [--text] [--store <path>], or ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>], or ap status --indicators [<intent>] [--text] [--store <path>], or ap status --quota [--text]",
+        "status [--store <path>], or ap status --brief [<intent>] [--directory <absolute path>] [--store <path>], or ap status <key> [--requests | --full] [--text] [--store <path>], or ap status --all [--text] [--store <path>], or ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>], or ap status --indicators [<intent>] [--text] [--store <path>], or ap status --quota [--text]",
         "The status",
     ),
     (
@@ -81,7 +81,7 @@ const RUN_HELP: &str = "Usage: ap run < request.json\nOne headless Claude Code s
 const GATE_HELP: &str = "Usage: ap gate < request.json\nWaits on a pull request's head for its required checks, and for an automatic review when the request names its reviewer; one JSON answer.\n";
 const DELIVER_HELP: &str = "Usage: ap deliver [check] < request.json\n       ap deliver accepts --clone <dir> <commit>\nInstalls the accepted tip of main (ap and content) and records the attempt in the store; one JSON record. With check it only checks the request and prints {\"status\":\"ok\"} or the refusal record; it writes nothing. With accepts it runs the pinned merge-tree test for one commit of <dir> and prints {\"commit\",\"tree\"} without reading standard input or the store.\n";
 const INTENT_HELP: &str = "Usage: ap intent [--store <path>] [--text] < request.json\n       ap intent check-design [--strict] <absolute path>\nDrafts, amends, clarifies, leads, confirms and closes the intent of an objective with its success criteria, names its design record, or shows it; one JSON answer. The op design of an intent of the lane objective (a unit of that lane, or no unit yet) reads the design file and refuses it without a section ## Ontology of the fixed form (design_ontology_missing, design_ontology_malformed, design_unreadable). check-design reads that one file only, with no standard input, store or write, and prints {\"status\":\"ok\",\"path\",\"ontology\":\"table\"|\"none\",\"rows\",\"null_hypothesis\":{\"ok\", \"code\", ...},\"warnings\":[...]} with exit 0 (default warns on missing/malformed ## Null Hypothesis / ## Alternatives; --strict exits 2 with design_null_hypothesis_*), or {\"status\":<code>,\"field\",\"detail\"} with exit 2.\n";
-const STATUS_HELP: &str = "Usage: ap status [--store <path>]\n       ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]\n       ap status <key> [--requests | --full] [--text] [--store <path>]\n       ap status --all [--text] [--store <path>]\n       ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]\n       ap status --wait --pr <n> [--repo <repository>] [--installed] [--timeout <seconds>] [--store <path>]\n       ap status --sql-brief [--text] [--store <path>]\n       ap status --indicators [<intent>] [--text] [--store <path>]\n       ap status --quota [--text]\nWithout an argument, as with --brief alone, it prints the current 00. first rules whole in at most 3,072 bytes ahead of what to do next in at most 2,048 bytes (5,120 bytes in all): the next step of each open intent (those of the task directory first), what waits for the owner, what is broken, the active holds, what is installed, and what was left out. --brief <intent> prints one intent in at most 40 short lines. A key prints one intent (with the newest five requests, or all of them with --requests) or one unit (short, or with every property with --full). --all prints everything that is asked, planned, running, waiting and broken. --wait returns, in one JSON answer, when a unit of the intent needs the Lead (unit_accepted, unit_stopped), a finding of severity act or urgent opens, every unit has ended, or the timeout (30 to 86400 seconds, default 14400) passes; with --since-seq <seq> it polls every 5 seconds and also wakes with seq_advanced when head_seq advances past <seq>; with --pr it returns when the pull request landed or was refused. --sql-brief prints routing, write-set overlaps, the queue of ready units and service health. --indicators prints, for each merged unit, its minutes from the first start to the merge, review rounds, repairs, first verdict, stop causes and tokens by role, and their medians. --quota prints what each configured account has left, from one reading that all callers share and that is made again when it is two minutes old; with --text in one short line per account, with the time to the reset and whether the present pace reaches the limit first. It reads only. What a word means: ap explain <word>.\n";
+const STATUS_HELP: &str = "Usage: ap status [--store <path>]\n       ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]\n       ap status <key> [--requests | --full] [--text] [--store <path>]\n       ap status --all [--text] [--store <path>]\n       ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]\n       ap status --wait --pr <n> [--repo <repository>] [--installed] [--timeout <seconds>] [--store <path>]\n       ap status --indicators [<intent>] [--text] [--store <path>]\n       ap status --quota [--text]\nWithout an argument, as with --brief alone, it prints the current 00. first rules whole in at most 3,072 bytes, every active hold (effect cut to 200 bytes, never dropped), and a body of at most 1,024 bytes: this directory's open intents (at most two, with next step and up to five stopped or accepted units), open questions to the user (at most three here; others counted with ont fn sql_open_questions to=user), up to three open urgent findings, and what is installed. --brief <intent> prints one intent in at most 40 short lines. A key prints one intent (with the newest five requests, or all of them with --requests) or one unit (short, or with every property with --full). --all prints everything that is asked, planned, running, waiting and broken. --wait returns, in one JSON answer, when a unit of the intent needs the Lead (unit_accepted, unit_stopped), a finding of severity act or urgent opens, every unit has ended, or the timeout (30 to 86400 seconds, default 14400) passes; with --since-seq <seq> it polls every 5 seconds and also wakes with seq_advanced when head_seq advances past <seq>; with --pr it returns when the pull request landed or was refused. --indicators prints, for each merged unit, its minutes from the first start to the merge, review rounds, repairs, first verdict, stop causes and tokens by role, and their medians. --quota prints what each configured account has left, from one reading that all callers share and that is made again when it is two minutes old; with --text in one short line per account, with the time to the reset and whether the present pace reaches the limit first. It reads only. What a word means: ap explain <word>.\n";
 const POLICY_HELP: &str = "Usage: ap policy check [<file>]\nRuns the policy file (the given one, else AP_POLICY_FILE, else /etc/agent-platform/policy.json) through every reader ap has of it and prints {\"status\":\"ok\",...} or the first refusal with its reader; it writes nothing.\n";
 const WATCH_HELP: &str = "Usage: ap watch [--read-settings | --feed-quota | --record-login --totp-file <path> [--replace]]\nOne pass of the detectors delivery, login, services, host, records, accounts, checks, runtimes and drift: opens, sees again, reopens and closes the findings of the store whose detector is watch:<name>, and prints one JSON answer. With --read-settings it runs github/apply --check under settings.lock and writes settings.json. With --feed-quota it reads live and observed account quota under quota.lock and updates credit_pool rows (quota-agy, quota-codex, quota-claude) in one ont action batch. With --record-login it records the login reading the detector login compares with (login.json) and prints it.\n";
 const CHECK_HELP: &str = "Usage: ap check [--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]\nRuns a repository's check (default ./check; a given command without a shell) for the worktree <dir>: on the local PC when the policy file names it in hosts.pc and it answers, is not busy and has Linux's MemAvailable of at least hosts.pc.min_available_mb (default 2048) MB (with Windows' free memory judged against a floor of its own, hosts.pc.windows.min_free_mb, only when the policy names it and the number of ap-pc-memory is fresh). A PC that answers and cannot take the call yet is waited for within hosts.pc.slot_wait_seconds (default 180); then hosts.cloud is asked. --cloud-only (or AP_CHECK_CLOUD_ONLY=1) skips the PC and asks hosts.cloud alone; it is refused with --here or without hosts.cloud. When no worker takes the call under a policy with hosts.pc and without --here, it is not run, whatever its command is (host not_run, exit 75). --here runs it in <dir> on this host at once, at the lowest CPU priority and giving way to a delivery. The output streams back, the exit status is the command's (124 at the timeout, 1 to 14400 seconds, default 2580; 75 when not run because no worker took the call or --no-wait met a busy lock), and one record line is appended to AP_CHECKS_LOG (default /var/lib/agent-platform/checks.jsonl), with what the probe read of the PC, the lowest MemAvailable of its Linux while the command ran there and the seconds a command run here waited for the host's build lock. Inside a stage with limits (AP_DOOR) every call asks the stage's door: a verifier's whole check needs --reason <text> (1 to 500 bytes, one line), else the door refuses it reason_required (exit 2, nothing runs).\n";
@@ -105,34 +105,6 @@ struct Detail<'a> {
     hint: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct RetiredFailure<'a> {
-    error: RetiredDetail<'a>,
-}
-
-#[derive(Serialize)]
-struct RetiredDetail<'a> {
-    code: &'a str,
-    field: &'a str,
-    detail: Option<&'a str>,
-}
-
-fn retired_function(field: &str) -> ExitCode {
-    let value = RetiredFailure {
-        error: RetiredDetail {
-            code: "function_retired",
-            field,
-            detail: None,
-        },
-    };
-    if serde_json::to_writer(io::stderr().lock(), &value).is_err()
-        || io::stderr().lock().write_all(b"\n").is_err()
-    {
-        return ExitCode::from(4);
-    }
-    ExitCode::from(2)
-}
-
 fn fail(code: &str, field: &str, status: u8) -> ExitCode {
     let hint = (code == "usage").then(|| HELP.trim_end_matches('\n'));
     let value = Failure {
@@ -149,6 +121,13 @@ fn fail(code: &str, field: &str, status: u8) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(verb) = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .filter(|arg| VERBS.iter().any(|(verb, ..)| *verb == *arg))
+    {
+        ap::calls::record(verb, &args[1..]);
+    }
     if args.len() == 1 && (args[0] == "--version" || args[0] == "version") {
         let line = format!("ap {} {}\n", env!("CARGO_PKG_VERSION"), BUILD_REVISION);
         return if io::stdout().lock().write_all(line.as_bytes()).is_ok() {
@@ -328,11 +307,6 @@ fn main() -> ExitCode {
     // `ap measure` prints its own usage (`specs/ap/measure.md` R1).
     if args.first().is_some_and(|arg| arg == "measure") {
         return ap::measure::cli(&args[1..]);
-    }
-    // No argument: the function the store's engine names in the environment (`specs/ont/fn.md` R8), when `ap`
-    // answers it; else the usage refusal below.
-    if args.is_empty() && std::env::var_os("ONT_FN_NAME").is_some_and(|name| name == "horizon") {
-        return retired_function("horizon");
     }
     // The functions of `ap measure` (`specs/ap/measure.md` R9 to R11): `flow` and `share` are refused there.
     if args.is_empty()

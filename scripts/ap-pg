@@ -8,9 +8,11 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 make RUNTIME_DIRECTORY (0711) and socket/ (0755; entrypoint sets 3775, owner postgres)
   roles                         wait for the server, ensure kcpalantir-feed (uid/gid 972) in the container, then create
                                 or update the login roles corpus_writer and corpus_reader and the postgres password from
-                                secrets.json, the login role ont_engine without a password, the database corpus,
-                                extension vector and the grants (corpus_reader reads public's tables now and later;
-                                ont_engine has CREATE on corpus and reads the schema corpus when it exists); then write
+                                secrets.json, the login roles ont_engine and kcpalantir_ro without passwords, the
+                                database corpus, extension vector and the grants (corpus_reader reads public's tables
+                                now and later; ont_engine has CREATE on corpus and reads the schema corpus when it
+                                exists; kcpalantir_ro gets its grants only from the dump and deploy/kcpalantir-feed.sql);
+                                then write
                                 data/pg_hba.conf (local peer for postgres, root as ont_engine via map ont, and
                                 kcpalantir-feed as kcpalantir_ro on corpus via map kcpalantir; TCP scram-sha-256 only)
                                 and data/pg_ident.conf, keep the first pg_hba.conf it replaces as
@@ -403,6 +405,7 @@ def roles_sql(passwords):
         "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_writer') THEN CREATE ROLE corpus_writer; END IF;\n"
         "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_reader') THEN CREATE ROLE corpus_reader; END IF;\n"
         f"  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ENGINE_ROLE}') THEN CREATE ROLE {ENGINE_ROLE}; END IF;\n"
+        f"  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{FEED_ROLE}') THEN CREATE ROLE {FEED_ROLE}; END IF;\n"
         "END $$;\n"
         f"ALTER ROLE postgres PASSWORD {v['postgres']};\n"
         "ALTER ROLE corpus_writer WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
@@ -410,6 +413,8 @@ def roles_sql(passwords):
         "ALTER ROLE corpus_reader WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
         f" PASSWORD {v['corpus_reader']};\n"
         f"ALTER ROLE {ENGINE_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        " PASSWORD NULL;\n"
+        f"ALTER ROLE {FEED_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
         " PASSWORD NULL;\n"
         f"SELECT 'CREATE DATABASE {DATABASE}' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{DATABASE}')"
         " \\gexec\n"
@@ -1535,7 +1540,8 @@ def restore(args):
             if own_objects(into) != (0, 0):
                 raise Fail("target_not_empty", f"{into} holds objects of its own; nothing was restored")
             # One transaction: a failure leaves the target as empty as it was. The roles of the archive's grants must
-            # exist (roles, private-create, and kcpalantir_ro of deploy/kcpalantir-feed.sql for corpus).
+            # exist (roles creates corpus_writer, corpus_reader, ont_engine and kcpalantir_ro; private-create the private
+            # database's role).
             argv = ["docker", "exec", "-i", "--user", "postgres", container(), "pg_restore", "-U", "postgres",
                     "-d", into, "--exit-on-error", "--single-transaction"]
             with tempfile.TemporaryFile() as err:
