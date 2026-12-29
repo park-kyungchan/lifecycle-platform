@@ -5,7 +5,7 @@ from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
 for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--lead-decision", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--author-session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"), help="the session that wrote the change itself; default: this one; 'none' if nobody knows")
-p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
+p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "400000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
     try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
@@ -264,9 +264,11 @@ if a.since and earlier_unread:
 # No line may be hidden. A `.gitattributes` of the change (`-diff`) is not read (the attributes come from the base), nor an `ignore`
 # of its `.gitmodules`, and every file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Paths
 # and lines are read as bytes: Python's text mode turns a carriage return into a line feed, which renames a path and makes the rest
-# of an added line look unchanged. Every listed path must have its section in the diff. Left out, by name, are only the sections of
+# of an added line look unchanged. Every listed path must have its section in the diff. Left out, by name, are the sections of
 # a picture or font that cannot be run as it lies there: every side of it absent or of mode 100644 (so no change of the mode), with
-# the first bytes of the format that its suffix names and a NUL byte as Git looks for one.
+# the first bytes of the format that its suffix names and a NUL byte as Git looks for one; and, by header and removed-line count,
+# a deleted file (status D) whose diff section holds more than 10,000 characters, unless it is a picture or font, a gate file, or
+# a path containing "test" in any case.
 # A format that no repository here holds (GIF, AVIF, EOT, BMP, TIFF) is shown whole. The first bytes prove no harmless file: the name
 # is always given, and the prompt asks the reviewer to judge each line that runs or reads one.
 MAGIC = {suffix: re.compile(first, re.S) for suffixes, first in (
@@ -287,6 +289,30 @@ def header(path):
     esc = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\"}
     name = "".join("\\" + esc[c] if c in esc else chr(c) if 32 <= c < 127 else f"\\{c:03o}" for c in path); q = '"' if "\\" in name else ""
     return f"diff --git {q}a/{name}{q} {q}b/{name}{q}".encode()
+DELETE_LIMIT = 10000
+DELETED_LINE_RE = re.compile(r"(?m)^deleted file, \d+ lines, text not shown$")
+def decode_diff(raw):
+    return raw.decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d")
+def count_removed_lines(section):
+    in_hunk = saw_hunk = False; count = 0
+    for ln in section.split(b"\n"):
+        if ln.startswith(b"diff --git "): in_hunk = saw_hunk = False
+        elif ln.startswith((b"@@ ", b"@@\t")): in_hunk = saw_hunk = True
+        elif in_hunk and ln.startswith(b"-"): count += 1
+        elif not saw_hunk and ln.startswith(b"-") and not ln.startswith(b"--- "): count += 1
+    return count
+def build_diff(sections, named, deleted, gate_hdrs=()):
+    named_set, gate_set = set(named), set(gate_hdrs)
+    kept, elided = [], []
+    for first, x in sections:
+        if first in named_set:
+            continue
+        text = decode_diff(x)
+        if first in deleted and first not in gate_set and b"test" not in deleted[first].lower() and len(text) > DELETE_LIMIT:
+            elided.append(f"{first.decode()}\ndeleted file, {count_removed_lines(x)} lines, text not shown\n")
+        else:
+            kept.append(text)
+    return "".join(kept) + "".join(elided) + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
 diff_git = git + ["-c", "core.quotePath=true", f"--attr-source={base}", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"]
 ends = [a.since if narrow else base, head]
 *fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
@@ -315,10 +341,11 @@ if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
     if fe_hits:
         fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
 named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
+deleted = {header(path): path for (_, _, _, _, st), path in listed if st == b"D"}
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
 missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
 if missing: fail("path_not_shown", f"{len(missing)} changed path(s) without a section in the diff: {missing[0].decode()}")
-diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
+diff = build_diff(sections, named, deleted)
 if not diff.strip(): fail("empty_diff", "diff is empty")
 not_refreshed_printed = False
 def note_not_refreshed(res):
@@ -356,19 +383,22 @@ else:
     if not isinstance(guarded, list) or (guarded and matches_guarded(guarded, get_all_changed_paths())) or gate_files or changed_lines > 1000: effort = "high"
     elif changed_lines <= 150: effort = "low"
     else: effort = "medium"
+gate_hdrs = {header(gf.encode()) for gf in gate_files}
 if narrow and gate_files:
-    gate_hdrs = {header(gf.encode()) for gf in gate_files}
     g_raw = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head, "--", *gate_files], "diff_failed").split(b"\0")
     *g_fields, g_end = g_raw
     g_listed = [(m.split(b" "), path) for m, path in zip(g_fields[::2], g_fields[1::2])]
     if g_end or len(g_fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in g_listed): fail("paths_unread", "the list of changed gate paths is not of its form")
     g_named = [header(path) for (old, new, was, now, _), path in g_listed if picture(path, old[1:], was) and picture(path, new, now)]
+    g_deleted = {header(path): path for (_, _, _, _, st), path in g_listed if st == b"D"}
     g_sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", base, head, "--", *gate_files], "diff_failed")) if x]
     g_missing = [h for h in (header(path) for _, path in g_listed) if h not in {first for first, _ in g_sections}]
     if g_missing: fail("path_not_shown", f"{len(g_missing)} changed gate path(s) without a section in the diff: {g_missing[0].decode()}")
     sections = [(first, x) for first, x in sections if first not in gate_hdrs] + g_sections
     named = [h for h in named if h not in gate_hdrs] + g_named
-    diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
+    deleted = {h: pt for h, pt in deleted.items() if h not in gate_hdrs} | g_deleted
+if gate_files:
+    diff = build_diff(sections, named, deleted, gate_hdrs)
 hdr_to_path = {header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in listed}
 if narrow and gate_files:
     hdr_to_path.update({header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in g_listed})
@@ -384,7 +414,7 @@ def diff_files_in_part(part):
             name = m.group(1) if m else hdr
         if name not in seen: seen.add(name); out.append(name)
     return out
-parts = split_diff(diff, max(a.part, 400000) if narrow else a.part)
+parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
 def check_series_limit(trace_id, num_parts):
     if a.lead_decision:
@@ -479,7 +509,8 @@ TEST_QUESTION = "\nWhich tests does this change remove, skip or loosen?\n"
 pol_r = run(git + ["show", "origin/main:REVIEW.md"]); policy = pol_r.stdout if pol_r.returncode == 0 else (Path(a.clone, "REVIEW.md").read_text(encoding="utf-8") if Path(a.clone, "REVIEW.md").is_file() else "")
 goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); stem = str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{head_note}{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
+deleted_note = lambda body: "The text of these deleted files is not shown; search the head for uses that remain and treat a remaining use as a finding.\n" if DELETED_LINE_RE.search(body) else ""
+prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); a picture or a font (by its name and first bytes) and a large deleted file (not a test or gate file) are named and not shown, so judge any line that runs or reads one.\n{deleted_note(body)}{head_note}{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
 def is_opus_model(m):
     return m == "opus" or m.startswith("claude-opus-")
