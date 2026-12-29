@@ -2425,7 +2425,7 @@ fn sync<S: System>(
     if existed && in_qs_opt.is_some() && (merged_qs != stored_qs || merged_rounds != stored_rounds)
     {
         let mut clarify_p = json!({"intent": id("intent", intent_key), "questions": merged_qs});
-        if !merged_rounds.is_empty() {
+        if !merged_rounds.is_empty() || !stored_rounds.is_empty() {
             clarify_p["clarify_rounds"] = Value::from(merged_rounds.clone());
         }
         let clarify_plan = Plan::on(
@@ -2560,8 +2560,27 @@ fn run<S: System>(
     r: &Value,
     done: &mut Done,
 ) -> Result<Value, Failure> {
+    if !r.is_object() {
+        return Err(bad("stdin"));
+    }
+    if r.get("op").is_none() && r.get("sync").is_some() {
+        only(r, "sync diagnostics", "")?;
+        if let Some(d) = r.get("diagnostics")
+            && !d.is_object()
+            && !d.is_null()
+        {
+            return Err(bad("diagnostics"));
+        }
+        let inner = &r["sync"];
+        if !inner.is_object() {
+            return Err(bad("sync"));
+        }
+        if inner["op"].as_str() != Some("sync") {
+            return Err(bad("op"));
+        }
+        return sync(s, store, inner, done);
+    }
     match r["op"].as_str() {
-        _ if !r.is_object() => Err(bad("stdin")),
         Some("show") => show(s, store, r),
         Some("readiness") => readiness(s, store, r, done),
         Some("sync") => sync(s, store, r, done),

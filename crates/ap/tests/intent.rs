@@ -4454,24 +4454,26 @@ fn r33_close_and_readiness_block_open_findings_with_close_hint() {
 fn r34_sync_accepts_interview_envelope_with_diagnostics_and_auto_routes_by() {
     let mut f = F::new();
     let req = json!({
-        "op": "sync",
-        "request_id": "sy1",
-        "agent": "agy",
-        "session": "s-lead",
-        "intent": "sync-demo",
-        "round": 1,
-        "origin": "q-start",
-        "outcome": "Sync works end to end.",
-        "first_user": "the owner",
-        "entry_mode": "requirements_first",
-        "priority": 1,
-        "notes": "Round 1 notes.",
-        "questions": [
-            {"question": "[r1/q1] Which mode?", "default": "auto", "answer": "", "round": 1, "focus": "niche_problem"}
-        ],
-        "by": "q-free",
-        "answers": [{"question": 1, "answer": "[owner:q-free] manual"}],
-        "criteria": [{"statement": "It runs once.", "check": "See log."}],
+        "sync": {
+            "op": "sync",
+            "request_id": "sy1",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "sync-demo",
+            "round": 1,
+            "origin": "q-start",
+            "outcome": "Sync works end to end.",
+            "first_user": "the owner",
+            "entry_mode": "requirements_first",
+            "priority": 1,
+            "notes": "Round 1 notes.",
+            "questions": [
+                {"question": "[r1/q1] Which mode?", "default": "auto", "answer": "", "round": 1, "focus": "niche_problem"}
+            ],
+            "by": "q-free",
+            "answers": [{"question": 1, "answer": "[owner:q-free] manual"}],
+            "criteria": [{"statement": "It runs once.", "check": "See log."}],
+        },
         "diagnostics": {"ready_to_assume": true, "open_first": []},
     });
     let v = run(&mut f, &req);
@@ -4493,6 +4495,61 @@ fn r34_sync_accepts_interview_envelope_with_diagnostics_and_auto_routes_by() {
             .iter()
             .any(|a| a["action_type"] == "route_request" && a["request_id"] == "sy1-route-by")
     );
+
+    // Direct flat `{"op":"sync",...,"diagnostics":...}` form also remains accepted.
+    let mut flat = req["sync"].clone();
+    flat["request_id"] = json!("sy1-flat");
+    flat["intent"] = json!("sync-demo-flat");
+    flat["diagnostics"] = json!({"ready_to_assume": true});
+    flat.as_object_mut().unwrap().remove("by");
+    flat.as_object_mut().unwrap().remove("answers");
+    let vf = run(&mut f, &flat);
+    assert_eq!(vf["intent"], "sync-demo-flat");
+    assert_eq!(vf["status"], "draft");
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_envelope_refuses_op_smuggling_extra_outer_keys_and_bad_diagnostics() {
+    let mut f = F::new();
+    let base_sync = json!({
+        "op": "sync",
+        "request_id": "env-bad",
+        "agent": "agy",
+        "session": "s-lead",
+        "intent": "sync-bad",
+        "origin": "q-start",
+        "outcome": "Refused.",
+        "first_user": "the owner",
+    });
+
+    // Non-sync op smuggled inside {"sync": ...} must be refused on field "op".
+    let mut retire_inner = base_sync.clone();
+    retire_inner["op"] = json!("retire");
+    let e = refusal(&mut f, &json!({"sync": retire_inner}));
+    assert_eq!(e.code, "invalid_input");
+    assert_eq!(e.field, "op");
+    assert!(e.after.is_none());
+
+    // Unknown outer key on the envelope must be refused.
+    let e = refusal(&mut f, &json!({"sync": base_sync, "extra": 1}));
+    assert_eq!(e.code, "invalid_input");
+    assert_eq!(e.field, "extra");
+    assert!(e.after.is_none());
+
+    // Non-object/non-null outer diagnostics must be refused.
+    let e = refusal(&mut f, &json!({"sync": base_sync, "diagnostics": "bad"}));
+    assert_eq!(e.code, "invalid_input");
+    assert_eq!(e.field, "diagnostics");
+    assert!(e.after.is_none());
+
+    // Non-object sync value must be refused on field "sync".
+    let e = refusal(&mut f, &json!({"sync": "bad"}));
+    assert_eq!(e.code, "invalid_input");
+    assert_eq!(e.field, "sync");
+    assert!(e.after.is_none());
+
+    assert!(f.applies().is_empty());
 }
 
 // spec: specs/ap/intent.md#R34
@@ -4566,6 +4623,77 @@ fn r34_sync_multi_round_merges_tagged_questions_shifts_answers_and_archives_defa
         .find(|q| q["question"].as_str().unwrap().starts_with("[r2/b]"))
         .unwrap();
     assert_eq!(qb["answer"], "[owner:q-free] pick B");
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_archiving_clears_stale_clarify_rounds_to_empty_array() {
+    let mut f = F::new();
+    let r1_qs: Vec<Value> = (1..=25)
+        .map(|i| {
+            let mut q = json!({
+                "question": format!("[r1/q{i}] Question {i}?"),
+                "default": "d",
+                "answer": "[default_taken]",
+            });
+            if i == 1 {
+                q["round"] = json!(1);
+                q["focus"] = json!("niche_problem");
+            }
+            q
+        })
+        .collect();
+    run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "cr1",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "clear-rounds",
+            "origin": "q-start",
+            "outcome": "Clear stale clarify_rounds.",
+            "first_user": "the owner",
+            "questions": r1_qs,
+            "criteria": [{"statement": "First use: owner tried it.", "check": "Log."}],
+        }),
+    );
+    assert_eq!(
+        f.o("clear-rounds")["clarify_rounds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Round 2 adds one question without round/focus, archiving q1 and emptying merged_rounds.
+    let v = run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "cr2",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "clear-rounds",
+            "questions": [
+                {"question": "[r2/new] Follow up?", "default": "x", "answer": ""},
+            ],
+        }),
+    );
+    assert!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "questions_archived_at_cap")
+    );
+    let clarify_call = f
+        .applies()
+        .into_iter()
+        .find(|a| a["request_id"] == "cr2-clarify")
+        .expect("cr2-clarify applied");
+    assert_eq!(clarify_call["parameters"]["clarify_rounds"], json!([]));
+    assert_eq!(f.o("clear-rounds")["clarify_rounds"], json!([]));
 }
 
 // spec: specs/ap/intent.md#R34
