@@ -3028,7 +3028,7 @@ fn value_uses_only_param(v: &Value, param: &str) -> bool {
 }
 
 /// Whether a criterion's conditions reference no `$name` other than `param`
-/// and `$now` (`specs/ont/action-sql.md` R29).
+/// and `$now` (`specs/ont/action-sql.md` R30).
 fn criterion_uses_only_param(crit: &Criterion, param: &str) -> bool {
     [&crit.all, &crit.any, &crit.none]
         .into_iter()
@@ -3062,7 +3062,7 @@ pub fn action_options(ctx: &Context, req: &ActionOptionsRequest) -> Result<Answe
 }
 
 /// Read-only `action options` on the SQL store core under `dir`
-/// (`specs/ont/action-sql.md` R29, R30). Writes no row, imports no
+/// (`specs/ont/action-sql.md` R29 to R32). Writes no row, imports no
 /// `busy.jsonl`, holds no writer lock, and refuses missing or unreadable
 /// objects exactly as `ont get` does.
 pub fn action_options_sql(
@@ -3241,7 +3241,7 @@ fn action_options_bound(
         let mut calls = FunctionCalls::default();
         let mut loaded_snap: Option<Snapshot> = None;
 
-        if !judgeable.is_empty() || missing.is_empty() {
+        if !judgeable.is_empty() || (missing.is_empty() && undecided.is_empty()) {
             let mut snap_at = at.clone();
             snap_at.submission_criteria = judgeable.clone();
             match load_snapshot(
@@ -3287,6 +3287,9 @@ fn action_options_bound(
                                 stale_ref = true;
                             }
                             Err(Failure::Refused(_)) => {
+                                undecided.push(crit.code.clone());
+                            }
+                            Err(Failure::Internal(ref i)) if i.code != "store_failure" => {
                                 undecided.push(crit.code.clone());
                             }
                             Err(e) => return Err(e),
@@ -3393,37 +3396,33 @@ fn action_options_bound(
         "blocked": blocked,
         "ambiguous": ambiguous,
     });
-    let mut omitted = 0usize;
-    while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now) > MAX_OPTIONS_BYTES
-    {
-        if req.action_type.is_some() {
+    if req.action_type.is_none() {
+        let mut omitted = 0usize;
+        while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now)
+            > MAX_OPTIONS_BYTES
+        {
+            let popped = if result["ambiguous"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                result["ambiguous"].as_array_mut().and_then(Vec::pop)
+            } else if result["blocked"].as_array().is_some_and(|a| !a.is_empty()) {
+                result["blocked"].as_array_mut().and_then(Vec::pop)
+            } else if result["ready"].as_array().is_some_and(|a| !a.is_empty()) {
+                result["ready"].as_array_mut().and_then(Vec::pop)
+            } else {
+                None
+            };
+            if popped.is_none() {
+                break;
+            }
+            omitted += 1;
             result["truncated"] = json!(true);
+            result["omitted"] = json!(omitted);
             result["hint"] = json!(
                 "Answer exceeded 6000 bytes; ask for one action with \"action_type\" in the request."
             );
-            break;
         }
-        let popped = if result["ambiguous"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        {
-            result["ambiguous"].as_array_mut().and_then(Vec::pop)
-        } else if result["blocked"].as_array().is_some_and(|a| !a.is_empty()) {
-            result["blocked"].as_array_mut().and_then(Vec::pop)
-        } else if result["ready"].as_array().is_some_and(|a| !a.is_empty()) {
-            result["ready"].as_array_mut().and_then(Vec::pop)
-        } else {
-            None
-        };
-        if popped.is_none() {
-            break;
-        }
-        omitted += 1;
-        result["truncated"] = json!(true);
-        result["omitted"] = json!(omitted);
-        result["hint"] = json!(
-            "Answer exceeded 6000 bytes; ask for one action with \"action_type\" in the request."
-        );
     }
     Ok(Answer::Enveloped {
         pins,
@@ -5384,6 +5383,200 @@ mod tests {
                         .is_some()
                 );
             });
+        }
+    }
+
+    #[test]
+    fn action_options_fn_internal_error_is_undecided_not_fatal() {
+        // spec: specs/ont/action-sql.md#R30
+        struct StubFnSource {
+            head: SchemaHead,
+            store_failure: bool,
+        }
+        impl SnapshotSource for StubFnSource {
+            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+                Ok((id == &self.head.id).then(|| HeadAccess {
+                    id: self.head.id.clone(),
+                    scope: self.head.scope.clone(),
+                    retracted: false,
+                }))
+            }
+            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+                Ok((access.id == self.head.id).then(|| self.head.clone()))
+            }
+            fn fetch_linked(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &Id,
+                _: &[Scope],
+                _: u64,
+                _: usize,
+                _: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                Ok(vec![])
+            }
+            fn fetch_scan(
+                &mut self,
+                _: &str,
+                _: usize,
+                _: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                Ok(vec![])
+            }
+        }
+        impl ActionSource for StubFnSource {
+            fn action_count(&mut self) -> Result<usize, Failure> {
+                Ok(0)
+            }
+            fn runs_functions(&self) -> bool {
+                true
+            }
+            fn run_function(
+                &mut self,
+                _: &Schema,
+                _: &str,
+                _: &FunctionDef,
+                _: &BTreeMap<String, Value>,
+                _: u64,
+                _: &GrantView,
+            ) -> Result<Value, Failure> {
+                if self.store_failure {
+                    Err(Failure::Internal(internal!("store_failure")))
+                } else {
+                    Err(Failure::Internal(internal!("function_boom")))
+                }
+            }
+            fn last_applied_seq(&mut self, _: &str) -> Result<Option<u64>, Failure> {
+                Ok(None)
+            }
+        }
+        let wire = json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": 1,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "scope_keys": [],
+            "object_types": {
+                "item": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"label": {"type": "string", "required": true}}
+                }
+            },
+            "functions": {
+                "probe": {
+                    "kind": "sql",
+                    "parameters": {},
+                    "returns": "integer",
+                    "sql": "SELECT 1",
+                    "answer_bytes": 64
+                }
+            },
+            "action_types": {
+                "fn_err": {
+                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                    "submission_criteria": [
+                        {"code": "probe_ok", "message": "Probe must be 1.", "all": [{"eq": [{"fn": "probe", "args": {}}, 1]}]}
+                    ],
+                    "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
+                },
+                "plain_ready": {
+                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                    "rules": [{"modify_object": "item", "set": {"label": "ok"}}]
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {},
+                "read": ["item"],
+                "derive": [],
+                "actions": ["fn_err", "plain_ready"],
+                "functions": ["probe"]
+            }]
+        });
+        let checked =
+            Schema::check_bytes(&serde_json::to_vec(&wire).unwrap(), &BTreeSet::new()).unwrap();
+        let set = SchemaSet::new(vec![checked]).unwrap();
+        let schema = set.schema("work").unwrap();
+        let principal = Principal::bind(&set).unwrap();
+        let id = Id {
+            object_type: "item".into(),
+            namespace: schema.namespace.clone(),
+            native_key: "i1".into(),
+        };
+        let pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: schema.version,
+            sha256: "0".repeat(64),
+        };
+        let head = SchemaHead {
+            id: id.clone(),
+            scope: Scope::domain(id.namespace.clone(), "work", BTreeMap::new()).unwrap(),
+            head: SchemaObservation {
+                observation: serde_json::from_value(json!({
+                    "revision":"r0","source_revision":"s0","observed_at":1,"fresh_until":2000,
+                    "change":"initial","coverage":"complete","fields":{"label":{"kind":"value","value":"demo"}},
+                    "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
+                }))
+                .unwrap(),
+                ingested_at: 1,
+                schema_pin: pin.clone(),
+            },
+            retracted: false,
+            schema_pin: pin,
+        };
+        let ctx = Context::new(PathBuf::from("."), 1000);
+        let identity = EngineIdentity {
+            principal: "uid:1000".into(),
+            host: "test".into(),
+        };
+        let roles = RoleResolver::new(Path::new("roles.json"), &identity.principal, None);
+        let req = ActionOptionsRequest {
+            op: None,
+            id,
+            action_type: None,
+        };
+        let mut non_store = StubFnSource {
+            head: head.clone(),
+            store_failure: false,
+        };
+        let Answer::Enveloped { result, .. } = action_options_bound(
+            &ctx,
+            &req,
+            &identity,
+            &set,
+            schema,
+            &principal,
+            &roles,
+            &mut non_store,
+        )
+        .unwrap() else {
+            panic!("expected enveloped");
+        };
+        let ready = result["ready"].as_array().unwrap();
+        let fn_err = ready.iter().find(|e| e["action_type"] == "fn_err").unwrap();
+        assert_eq!(fn_err["undecided"], json!(["probe_ok"]));
+        assert!(ready.iter().any(|e| e["action_type"] == "plain_ready"));
+
+        let mut store_err = StubFnSource {
+            head,
+            store_failure: true,
+        };
+        let err = action_options_bound(
+            &ctx,
+            &req,
+            &identity,
+            &set,
+            schema,
+            &principal,
+            &roles,
+            &mut store_err,
+        )
+        .unwrap_err();
+        match err {
+            Failure::Internal(i) => assert_eq!(i.code, "store_failure"),
+            other => panic!("expected store_failure, got {other:?}"),
         }
     }
 }
