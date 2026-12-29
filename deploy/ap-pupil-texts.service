@@ -9,10 +9,8 @@ Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=15%
-TimeoutStartSec=2100
+TimeoutStartSec=900
 UMask=0077
-StateDirectory=agent-platform/pupil-texts
-StateDirectoryMode=0700
 Environment=TZ=UTC
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -27,4 +25,3 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 ProtectSystem=full
-ReadWritePaths=/var/lib/agent-platform/pupil-texts
