@@ -1418,6 +1418,7 @@ fn format_front_body(b: &FrontBody<'_>) -> Vec<String> {
     out
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct FrontData {
     rules: Vec<String>,
     holds: Vec<Found>,
@@ -1459,7 +1460,7 @@ fn front_intents(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>,
         "intent",
         "intents",
         vec![any("status", &["draft", "assumed", "confirmed"])],
-        &["status", "directory", "amended_at", "notes"],
+        &["status", "directory", "amended_at", "noted_at", "notes"],
     )
 }
 
@@ -1611,7 +1612,7 @@ fn front_door(
     matching.sort_by_key(|(len, (k, i))| {
         (
             Reverse(*len),
-            Reverse(text(&i["amended_at"]).to_owned()),
+            Reverse(text(&i["amended_at"]).max(text(&i["noted_at"])).to_owned()),
             k.clone(),
         )
     });
@@ -1625,7 +1626,12 @@ fn front_door(
 
     let newest_open: Vec<String> = if own.is_empty() {
         let mut all_open: Vec<&Found> = intents.iter().collect();
-        all_open.sort_by_key(|(k, i)| (Reverse(text(&i["amended_at"]).to_owned()), k.clone()));
+        all_open.sort_by_key(|(k, i)| {
+            (
+                Reverse(text(&i["amended_at"]).max(text(&i["noted_at"])).to_owned()),
+                k.clone(),
+            )
+        });
         all_open.into_iter().take(3).map(|(k, _)| one(k)).collect()
     } else {
         vec![]
@@ -3249,4 +3255,89 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    type Gate = Arc<(Mutex<(usize, usize)>, Condvar)>;
+
+    #[derive(Clone, Default)]
+    struct MockFrontDoor(BTreeMap<&'static str, &'static str>, Option<Gate>);
+
+    impl System for MockFrontDoor {
+        fn call(&mut self, _p: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            if let Some(g) = &self.1 {
+                let (mut s, cv) = (g.0.lock().unwrap(), &g.1);
+                (s.0, s.1) = (s.0 + 1, s.1.max(s.0 + 1));
+                cv.notify_all();
+                let _ = cv.wait_timeout_while(s, Duration::from_secs(2), |s| s.1 < 2);
+            }
+            assert_eq!(args.first().map(String::as_str), Some("search"));
+            let kind = input["object_type"].as_str().unwrap_or("");
+            let (ok, exit, body) = match self.0.get(kind) {
+                Some(code) => (false, 2, json!({"status": "refused", "code": code})),
+                None => {
+                    let t = "2026-12-28T00:00:00Z";
+                    let objs = json!({
+                        "principle": {"order_key": "00.01", "statement": "r"},
+                        "hold": {"effect": "e", "until": "u", "set_at": t},
+                        "intent": {"status": "draft", "directory": "/w", "amended_at": t, "noted_at": "2026-12-28T01:00:00Z", "notes": "n"},
+                        "unit": {"intent": {"object_type": "intent", "native_key": "i"}, "state": "stopped"},
+                        "question": {"intent": {"object_type": "intent", "native_key": "i"}, "text": "q", "asked_at": t},
+                        "finding": {"severity": "urgent", "summary": "f", "last_seen_at": t},
+                    });
+                    let obj = objs[kind].as_object().expect("unexpected object_type");
+                    let mut f = serde_json::Map::new();
+                    for (n, v) in obj {
+                        f.insert(n.clone(), json!({"kind": "value", "value": v}));
+                    }
+                    let id = json!({"object_type": kind, "native_key": &kind[..1]});
+                    let res = json!({"basis": {"qualified": true}, "objects": [{"id": id, "head": {"fields": f}}], "continuation": null});
+                    let doc = json!({"status": "ok", "domain": "work", "result": res});
+                    (true, 0, doc)
+                }
+            };
+            if let Some(g) = &self.1 {
+                g.0.lock().unwrap().0 -= 1;
+            }
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let stdout = bytes.clone();
+            Ok(Reply {
+                success: ok,
+                exit: Some(exit),
+                bytes,
+                stdout,
+            })
+        }
+    }
+
+    #[test]
+    fn parallel_front_door_matches_serial_and_runs_concurrently() {
+        let ser = MockFrontDoor::default();
+        let serial = read_front_data(&mut ser.clone(), false, || ser.clone(), None).unwrap();
+        let gate: Gate = Arc::default();
+        let par = MockFrontDoor(BTreeMap::new(), Some(Arc::clone(&gate)));
+        let p = read_front_data(&mut par.clone(), true, || par.clone(), None).unwrap();
+        assert!(gate.0.lock().unwrap().1 >= 2, "expected concurrent calls");
+        assert_eq!(p, serial);
+        assert!(!p.rules.is_empty() && !p.holds.is_empty() && !p.intents.is_empty());
+        assert!(!p.units.is_empty() && !p.questions.is_empty() && !p.findings.is_empty());
+    }
+
+    #[test]
+    fn parallel_front_door_preserves_error_precedence() {
+        let err = |fail: &[(&'static str, &'static str)], par| {
+            let d = MockFrontDoor(fail.iter().copied().collect(), None);
+            read_front_data(&mut d.clone(), par, || d.clone(), None).unwrap_err()
+        };
+        let all = [("principle", "e1"), ("hold", "e2"), ("intent", "e3")];
+        assert_eq!(store::code(&err(&all, false)), "e1");
+        assert_eq!(store::code(&err(&all, true)), "e1");
+        let h = err(&[("hold", "eh")], true);
+        assert_eq!((store::code(&h), h.field), ("eh".into(), "holds".into()));
+    }
 }

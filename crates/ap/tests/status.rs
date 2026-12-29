@@ -6080,6 +6080,36 @@ fn r63_task_directory_shows_only_its_own_intents_deepest_first() {
 
 // spec: specs/ap/status.md#R63
 #[test]
+fn r63_orders_open_intents_by_later_of_amended_and_noted_at() {
+    let mut f = F::empty();
+    let base = ("/w/n", "next: s");
+    for (k, a, n) in [
+        ("i-a", "2026-11-17T10:00:00Z", ""),
+        ("i-n", "2026-11-17T08:00:00Z", "2026-11-17T11:00:00Z"),
+        ("i-o", "2026-11-17T09:00:00Z", ""),
+    ] {
+        let mut v = json!({"directory": base.0, "amended_at": a, "notes": base.1});
+        if !n.is_empty() {
+            v["noted_at"] = json!(n);
+        }
+        intent(&mut f, k, "confirmed", v);
+    }
+    f.cwd = Some("/w/n".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let shown: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("this directory: "))
+        .collect();
+    let want = [
+        "this directory: i-n (confirmed)",
+        "this directory: i-a (confirmed)",
+    ];
+    assert_eq!(shown, want);
+    assert!(lines.contains(&"(+1 more intent here: ap status --all)".to_owned()));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
 fn r63_short_brief_selects_and_filters_urgent_findings_and_counts_hidden_intent_units() {
     let mut f = F::empty();
     for (k, at) in [
