@@ -608,6 +608,42 @@ class SecondPassTest(unittest.TestCase):
             self.assertEqual((p.returncode, any(e["cmd"] == "ap" for e in self._events())), (1, False), repr(body))
             self.assertFalse(Path(f"{self.out}.prompt.md").exists())
 
+    # spec: specs/ap/routing.md#R18
+    def test_agy_pick_uses_home_and_fails_open_to_a(self):
+        picker = self.root / "agy-print" / "scripts" / "agy-pick"
+        picker.parent.mkdir(parents=True, exist_ok=True)
+        # Returns account "b" with home "/root/.agy-accounts/b": must use home, never "b".
+        picker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "assert sys.argv[1:] == ['gemini-helium-high'], sys.argv[1:]\n"
+            "print(json.dumps({'account': 'b', 'home': '/root/.agy-accounts/b'}))\n",
+            encoding="utf-8",
+        )
+        picker.chmod(0o755)
+        p = self._run_pr()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        req = json.loads([e for e in self._events() if e["cmd"] == "ap"][0]["stdin"])
+        self.assertEqual(req["account"], "/root/.agy-accounts/b")
+        self.assertEqual(req["host"], "pc")
+
+        # Exit 3 (exhausted) still fails open to /root/.agy-accounts/a and never blocks host "pc".
+        self.out.unlink()
+        Path(f"{self.out}.prompt.md").unlink()
+        picker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'status': 'exhausted'}))\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        picker.chmod(0o755)
+        p2 = self._run_pr()
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        req2 = json.loads([e for e in self._events() if e["cmd"] == "ap"][0]["stdin"])
+        self.assertEqual(req2["account"], "/root/.agy-accounts/a")
+        self.assertEqual(req2["host"], "pc")
+
 
 if __name__ == "__main__":
     unittest.main()

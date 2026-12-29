@@ -758,7 +758,7 @@ def handle(c):
                 if free_fd is None: free_fd = fd
                 else: os.close(fd)
             avail = mem_avail()
-            mem_ok = True if min_avail_mb == 0 else (avail is not None and held < min(max_slots, avail // min_avail_mb))
+            mem_ok = True if min_avail_mb == 0 else (avail is not None and avail >= min_avail_mb)
             if free_fd is not None and mem_ok:
                 sfd = free_fd; os.lseek(sfd, 0, os.SEEK_SET); os.ftruncate(sfd, 0)
                 os.write(sfd, (stage_key + "\n").encode("ascii")); os.close(qfd); qfd = None
@@ -769,7 +769,7 @@ def handle(c):
             now = time.monotonic()
             if now >= td: c.sendall(b"timeout\n"); return
             if now >= qd:
-                c.sendall((f"memory_low {0 if avail is None else avail} {min_avail_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
+                c.sendall(("queue_timeout\n" if free_fd is None else f"memory_low {0 if avail is None else avail} {min_avail_mb}\n").encode("ascii")); return
             time.sleep(min(0.25, max(0.01, qd - now)))
     except OSError: pass
     finally:

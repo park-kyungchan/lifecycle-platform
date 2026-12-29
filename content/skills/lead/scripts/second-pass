@@ -25,6 +25,30 @@ NONE_FOR_RE = re.compile(r"^none for ([1-6](?:\s*,\s*(?:and\s+)?[1-6]|\s+and\s+[
 TOKEN_KEYS = ("input", "output", "cache_read", "cache_creation")
 PLACEHOLDERS = ("{{base}}", "{{head}}", "{{goal}}")
 TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "second-pass.md"
+AGY_PICK = Path(__file__).resolve().parent.parent.parent / "agy-print" / "scripts" / "agy-pick"
+DEFAULT_AGY_ACCOUNT = "/root/.agy-accounts/a"
+
+
+def pick_agy_account(model):
+    """Select an agy account home for R62 fallback, failing open to account `a`."""
+    if not os.path.isfile(AGY_PICK):
+        return DEFAULT_AGY_ACCOUNT
+    try:
+        proc = run([sys.executable, str(AGY_PICK), model], timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return DEFAULT_AGY_ACCOUNT
+    if proc.returncode != 0:
+        return DEFAULT_AGY_ACCOUNT
+    try:
+        picked = json.loads(proc.stdout)
+    except ValueError:
+        return DEFAULT_AGY_ACCOUNT
+    if not isinstance(picked, dict) or picked.get("status") not in (None, "ok"):
+        return DEFAULT_AGY_ACCOUNT
+    home = picked.get("home")
+    if isinstance(home, str) and home.startswith("/"):
+        return home
+    return DEFAULT_AGY_ACCOUNT
 
 
 def die(msg):
@@ -348,13 +372,14 @@ def main(argv):
         return die(f"cannot write {qpath(prompt_path)}: {fmt_path(str(exc))}")
     tmp = tempfile.mkdtemp(prefix="second-pass-")
     try:
+        model = f"gemini-helium-{args.effort}"
         req = {
             "role": "reviewer",
             "runtime": "agy",
-            "model": f"gemini-helium-{args.effort}",
+            "model": model,
             "effort": args.effort,
             "host": "pc",
-            "account": "/root/.agy-accounts/a",
+            "account": pick_agy_account(model),
             "cwd": wt,
             "prompt": prompt_path,
             "out": out_path,

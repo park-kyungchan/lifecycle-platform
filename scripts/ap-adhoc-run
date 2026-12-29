@@ -490,12 +490,12 @@ def _is_allowed_read_dir(resolved: Path) -> bool:
 def _prepare_child_cwd(runtime: str, task: str | None = None) -> tuple[str | None, str | None]:
     """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs.
 
-    Claude review runs always start in a new empty directory of their own so only --read-dir
+    Claude and agy review runs always start in a new empty directory of their own so only --read-dir
     is readable (`specs/ap/review.md` R14).
     """
     if runtime not in ("agy", "claude"):
         return None, None
-    always_fresh = runtime == "claude" and task == "review"
+    always_fresh = runtime in ("claude", "agy") and task == "review"
     if not always_fresh:
         try:
             caller_cwd = Path(os.path.realpath(os.getcwd()))

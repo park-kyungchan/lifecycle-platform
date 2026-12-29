@@ -443,8 +443,8 @@ pub fn unreviewable(r: &Routing, admit: impl Fn(&str) -> bool) -> Option<String>
     None
 }
 
-/// Same-family admission override is disabled under fail-closed `routing.cross_family == true`
-/// (`specs/ap/routing.md` R5, `specs/ap/policy.md` R22): never admits same-family via `others_short`.
+/// Same-family admission override is disabled: `others_short` never overrides `cross_family`
+/// (`specs/ap/routing.md` R5, `specs/ap/policy.md` R22), regardless of whether `routing.cross_family` is set.
 pub fn admitted(
     _s: &mut impl System,
     _policy: &Value,

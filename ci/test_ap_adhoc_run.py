@@ -1811,20 +1811,17 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual(records[0]["entries"], [])
                 self.assertFalse(Path(seen).exists())
 
-            # Caller below /tmp: agy keeps its directory; claude review always gets a new empty directory.
+            # Caller below /tmp: claude and agy reviews always get a new empty directory (specs/ap/routing.md R18).
             with self.subTest(runtime=runtime, caller=str(tmp_caller)):
                 r = run_case(runtime, str(tmp_caller), "tmp")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(records), 1)
                 seen = os.path.realpath(records[0]["cwd"])
-                if runtime == "claude":
-                    self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
-                    self.assertNotEqual(seen, os.path.realpath(str(tmp_caller)))
-                    self.assertEqual(records[0]["entries"], [])
-                    self.assertFalse(Path(seen).exists())
-                else:
-                    self.assertEqual(seen, os.path.realpath(str(tmp_caller)))
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath(str(tmp_caller)))
+                self.assertEqual(records[0]["entries"], [])
+                self.assertFalse(Path(seen).exists())
 
             # Disallowed system temp directory refuses before running the child.
             with self.subTest(runtime=runtime, caller="/", tmpdir="/var/tmp"):
@@ -1839,6 +1836,25 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                     self.mod._prepare_child_cwd(runtime)
                 self.assertEqual(cm.exception.code, 2)
                 self.assertEqual(json.loads(stderr_buf.getvalue())["code"], "forbidden_read_dir")
+
+    # spec: specs/ap/routing.md#R18
+    def test_prepare_child_cwd_isolates_agy_and_claude_reviews(self) -> None:
+        tmp_caller = self.t / "allowed-caller"
+        tmp_caller.mkdir()
+        for runtime in ("claude", "agy"):
+            with (
+                mock.patch("os.getcwd", return_value=str(tmp_caller)),
+                mock.patch("tempfile.gettempdir", return_value=str(self.tmp_dir)),
+            ):
+                child_cwd, tmp_dir = self.mod._prepare_child_cwd(runtime, "review")
+                try:
+                    self.assertIsNotNone(child_cwd, f"{runtime} review must isolate CWD")
+                    self.assertIsNotNone(tmp_dir)
+                    self.assertNotEqual(child_cwd, os.path.realpath(str(tmp_caller)))
+                    self.assertEqual(os.listdir(child_cwd), [])
+                finally:
+                    if tmp_dir:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def test_agy_refused_read_records_paths_and_prints_hint_line(self) -> None:
         prompt = self.t / "rr-prompt.md"

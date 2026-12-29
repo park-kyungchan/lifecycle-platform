@@ -18,32 +18,56 @@ struct Sum {
     stopped_or_repaired: u64,
 }
 
-/// The options of the pass: the day and the store, each at most once, as `ap measure kpis` takes them (R9).
-fn options(argv: &[OsString]) -> Result<(Option<String>, Option<String>), Failure> {
+/// The options of the pass: the day, the store, and optional `--dry-run`, each at most once (R9, R18).
+fn options(argv: &[OsString]) -> Result<(Option<String>, Option<String>, bool), Failure> {
     let usage = || error("usage", "args");
     let mut words = vec![];
     for a in argv {
         words.push(a.to_str().ok_or_else(usage)?.to_owned());
     }
-    let (mut day, mut store) = (None, None);
+    let (mut day, mut store, mut dry_run) = (None, None, false);
     let mut it = words.into_iter();
     while let Some(w) = it.next() {
-        let slot = match w.as_str() {
-            "--day" => &mut day,
-            "--store" => &mut store,
+        match w.as_str() {
+            "--dry-run" => {
+                if dry_run {
+                    return Err(usage());
+                }
+                dry_run = true;
+            }
+            "--day" => {
+                let value = it.next().ok_or_else(usage)?;
+                if day.replace(value).is_some() {
+                    return Err(usage());
+                }
+            }
+            "--store" => {
+                let value = it.next().ok_or_else(usage)?;
+                if store.replace(value).is_some() {
+                    return Err(usage());
+                }
+            }
             _ => return Err(usage()),
-        };
-        let value = it.next().ok_or_else(usage)?;
-        if slot.replace(value).is_some() {
-            return Err(usage());
         }
     }
-    Ok((day, store))
+    Ok((day, store, dry_run))
 }
 
-/// The pass (R9 to R12): the answer line and its exit status.
+/// Decides the action and result key for a tier/kind whose merged count meets `min_merged` (R11, R18).
+fn decide_action(above: bool, state: Option<&str>) -> Option<(&'static str, &'static str)> {
+    match (above, state) {
+        (true, None) => Some(("open_finding", "opened")),
+        (true, Some("open" | "planned")) => Some(("see_finding_again", "seen")),
+        (true, Some("closed")) => Some(("reopen_finding", "reopened")),
+        (false, Some("open" | "planned")) => Some(("close_finding", "closed")),
+        // A dismissed finding is the Lead's waiver; a closed one under the bar stays closed.
+        _ => None,
+    }
+}
+
+/// The pass (R9 to R12, R18): the answer line and its exit status.
 pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failure> {
-    let (day, store) = options(argv)?;
+    let (day, store, dry_run) = options(argv)?;
     if store.as_deref().is_some_and(|p| !p.starts_with('/')) {
         return Err(error("invalid_input", "store"));
     }
@@ -94,6 +118,67 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         .into_iter()
         .filter(|(k, f)| k.starts_with(KEY_PREFIX) && f["detector"] == DETECTOR)
         .collect();
+    if dry_run {
+        let mut rows = vec![];
+        for ((runtime, model, kind), sum) in &sums {
+            let key = bar_key(runtime, model, kind);
+            let state = found.get(&key).and_then(|f| f["state"].as_str());
+            let (rate_val, status, would_action) = if sum.merged == 0 {
+                (Value::Null, "insufficient_data", None)
+            } else {
+                let rate = sum.stopped_or_repaired as f64 / sum.merged as f64;
+                let rounded = (rate * 1000.0).round() / 1000.0;
+                if sum.merged < r.bar.min_merged {
+                    (json!(rounded), "insufficient_data", None)
+                } else {
+                    let above = rate > r.bar.rate;
+                    let status = if above { "over_bar" } else { "under_bar" };
+                    let action = decide_action(above, state).map(|(a, _)| a);
+                    (json!(rounded), status, action)
+                }
+            };
+            rows.push(json!({
+                "runtime": runtime,
+                "model": model,
+                "kind": kind,
+                "finding": key,
+                "state": state,
+                "merged": sum.merged,
+                "stopped_or_repaired": sum.stopped_or_repaired,
+                "rate": rate_val,
+                "bar_rate": r.bar.rate,
+                "min_merged": r.bar.min_merged,
+                "status": status,
+                "would_action": would_action,
+            }));
+        }
+        let overall = if rows.is_empty() {
+            "insufficient_data"
+        } else {
+            "ok"
+        };
+        let line = json!({
+            "at": at,
+            "day": day,
+            "since": since,
+            "until": until,
+            "dry_run": true,
+            "bar": {
+                "rate": r.bar.rate,
+                "window_days": r.bar.window_days,
+                "min_merged": r.bar.min_merged,
+            },
+            "status": overall,
+            "rows": rows,
+            "opened": [],
+            "seen": [],
+            "reopened": [],
+            "closed": [],
+            "unchanged": 0,
+            "failed": [],
+        });
+        return Ok((line, 0));
+    }
     let session = format!("measure-{now}");
     let actor = Actor {
         agent: "ap-measure",
@@ -123,38 +208,25 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         let state = found.get(&key).and_then(|f| f["state"].as_str());
         let finding = id("finding", &key);
         let above = rate > r.bar.rate;
-        let (action, word, p) = match (above, state) {
-            (true, None) => {
+        let Some((action, word)) = decide_action(above, state) else {
+            continue;
+        };
+        let p = match action {
+            "open_finding" => {
                 let summary = format!(
                     "The tier {runtime} {model} stopped or was repaired on units of kind {kind} above the bar of the routing map: no unit of that kind starts on it until the Lead closes or dismisses this finding."
                 );
-                let p = json!({"finding": finding, "kind": "incident", "detector": DETECTOR,
-                    "summary": summary, "evidence": evidence, "severity": "act"});
-                ("open_finding", "opened", p)
+                json!({"finding": finding, "kind": "incident", "detector": DETECTOR,
+                    "summary": summary, "evidence": evidence, "severity": "act"})
             }
-            (true, Some("open" | "planned")) => (
-                "see_finding_again",
-                "seen",
-                json!({"finding": finding, "evidence": evidence}),
-            ),
-            (true, Some("closed")) => (
-                "reopen_finding",
-                "reopened",
-                json!({"finding": finding, "evidence": evidence}),
-            ),
-            (false, Some("open" | "planned")) => {
+            "close_finding" => {
                 let reason = format!(
                     "stop_repair_rate {rate:.3} at or under the bar {}: {counts}",
                     r.bar.rate
                 );
-                (
-                    "close_finding",
-                    "closed",
-                    json!({"finding": finding, "reason": reason}),
-                )
+                json!({"finding": finding, "reason": reason})
             }
-            // A dismissed finding is the Lead's waiver; a closed one under the bar stays closed.
-            _ => continue,
+            _ => json!({"finding": finding, "evidence": evidence}),
         };
         let rid = format!(
             "routing-{}-{word}-{}",
@@ -179,4 +251,310 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "opened": done["opened"], "seen": done["seen"], "reopened": done["reopened"],
         "closed": done["closed"], "unchanged": unchanged, "failed": failed});
     Ok((line, status))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU32, Ordering},
+        time::{Duration, SystemTime},
+    };
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct DryRunFake {
+        dir: PathBuf,
+        policy: PathBuf,
+        wall: u64,
+        objects: BTreeMap<(String, String), Value>,
+        log: Vec<Value>,
+        actions_called: usize,
+    }
+
+    impl DryRunFake {
+        fn new(objects: BTreeMap<(String, String), Value>, log: Vec<Value>) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ap-routing-dryrun-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let policy = dir.join("policy.json");
+            let doc = json!({
+                "models": {
+                    "allowed": ["gemini-helium-medium", "gemini-helium-high", "opus"],
+                    "never": []
+                },
+                "accounts": {"agy": ["/scratch/a"], "claude": ["/scratch/c"]},
+                "routing": {
+                    "cross_family": false,
+                    "order": [["agy", "gemini-helium-medium"], ["agy", "gemini-helium-high"], ["claude", "opus"]],
+                    "large_lines": 500,
+                    "map": {
+                        "default": {
+                            "small": {"implementer": ["agy", "gemini-helium-medium"], "verifier": ["claude", "opus"]},
+                            "large": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["claude", "opus"]}
+                        }
+                    },
+                    "bar": {"rate": 0.34, "window_days": 14, "min_merged": 5}
+                }
+            });
+            std::fs::write(&policy, doc.to_string()).unwrap();
+            Self {
+                dir,
+                policy,
+                wall: crate::watch::epoch("2026-12-28T12:00:00Z").unwrap(),
+                objects,
+                log,
+                actions_called: 0,
+            }
+        }
+
+        fn ok(&self, result: Value) -> Answer {
+            let bytes = json!({"status": "ok", "now": self.wall, "schema": {"work": {"version": 25}}, "result": result})
+                .to_string()
+                .into_bytes();
+            Ok(Reply {
+                success: true,
+                exit: None,
+                stdout: bytes.clone(),
+                bytes,
+            })
+        }
+    }
+
+    impl Drop for DryRunFake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl System for DryRunFake {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            assert_eq!(program, "ont");
+            match args[0].as_str() {
+                "action" => {
+                    self.actions_called += 1;
+                    panic!("dry-run must perform zero store writes");
+                }
+                "search" => {
+                    let kind = input["object_type"].as_str().unwrap();
+                    let all = input["where"]["all"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let objects: Vec<Value> = self
+                        .objects
+                        .iter()
+                        .filter(|((k, _), f)| {
+                            k == kind
+                                && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
+                                    (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
+                                    (_, Some(i)) => i[1]
+                                        .as_array()
+                                        .unwrap()
+                                        .contains(&f[i[0].as_str().unwrap()]),
+                                    _ => true,
+                                })
+                        })
+                        .map(|((k, key), f)| {
+                            let fields: Value = f
+                                .as_object()
+                                .unwrap()
+                                .iter()
+                                .map(|(n, v)| (n.clone(), json!({"kind": "value", "value": v})))
+                                .collect();
+                            json!({
+                                "id": {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": key},
+                                "head": {"fields": fields}
+                            })
+                        })
+                        .collect();
+                    self.ok(json!({"basis": {"qualified": true}, "objects": objects, "continuation": null}))
+                }
+                "get" => {
+                    let id = &input["id"];
+                    let key = (
+                        id["object_type"].as_str().unwrap().to_owned(),
+                        id["native_key"].as_str().unwrap().to_owned(),
+                    );
+                    let Some(f) = self.objects.get(&key) else {
+                        let bytes = json!({"status": "refused", "code": "unavailable"})
+                            .to_string()
+                            .into_bytes();
+                        return Ok(Reply {
+                            success: false,
+                            exit: None,
+                            stdout: bytes.clone(),
+                            bytes,
+                        });
+                    };
+                    let fields: Value = f
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(n, v)| (n.clone(), json!({"kind": "value", "value": v})))
+                        .collect();
+                    self.ok(json!({"objects": [{"id": id, "head": "r1", "observations": [{"revision": "r1", "fields": fields}]}]}))
+                }
+                "render" => {
+                    let unit = input["args"]["unit"].as_str().unwrap_or_default();
+                    let kind = match input["view"].as_str() {
+                        Some("reviews_of_unit") => "review",
+                        _ => "run",
+                    };
+                    let keys: Vec<&String> = self
+                        .objects
+                        .iter()
+                        .filter(|((k, _), f)| k == kind && f["unit"]["native_key"] == unit)
+                        .map(|((_, key), _)| key)
+                        .collect();
+                    let table: String = keys.iter().map(|k| format!("| {k} |\n")).collect();
+                    let bytes = json!({"status": "ok", "now": self.wall, "truncated": false, "markdown": format!("| Key |\n| --- |\n{table}"), "rows": keys.len()})
+                        .to_string()
+                        .into_bytes();
+                    Ok(Reply {
+                        success: true,
+                        exit: None,
+                        stdout: bytes.clone(),
+                        bytes,
+                    })
+                }
+                "log" => {
+                    let action = &input["action_type"];
+                    let rows: Vec<Value> = self
+                        .log
+                        .iter()
+                        .filter(|r| &r["action_type"] == action)
+                        .cloned()
+                        .collect();
+                    self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
+                }
+                other => panic!("unexpected ont subcommand {other}"),
+            }
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn wall(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.wall)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            Some(self.policy.clone())
+        }
+    }
+
+    // spec: specs/ap/routing.md#R18
+    #[test]
+    fn r18_dry_run_empty_window_reports_insufficient_data_with_zero_writes() {
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ("intent".into(), "i1".into()),
+            json!({"status": "confirmed", "outcome": "o", "first_user": "u"}),
+        );
+        let mut f = DryRunFake::new(objects, vec![]);
+        let (line, status) = pass(
+            &mut f,
+            &[
+                OsString::from("--dry-run"),
+                OsString::from("--store"),
+                OsString::from("/scratch/s.sqlite"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(f.actions_called, 0);
+        assert_eq!(line["dry_run"], json!(true));
+        assert_eq!(line["status"], json!("insufficient_data"));
+        assert_eq!(line["rows"], json!([]));
+        assert_eq!(line["bar"]["rate"], json!(0.34));
+    }
+
+    // spec: specs/ap/routing.md#R18
+    #[test]
+    fn r18_dry_run_reports_helium_over_bar_with_zero_writes() {
+        let oid = |k: &str, key: &str| json!({"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": key});
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ("intent".into(), "i1".into()),
+            json!({"status": "confirmed", "outcome": "o", "first_user": "u"}),
+        );
+        let mut log = vec![];
+        for idx in 0..5 {
+            let key = format!("u{idx}");
+            objects.insert(
+                ("unit".into(), key.clone()),
+                json!({
+                    "state": "merged",
+                    "intent": oid("intent", "i1"),
+                    "class": "plain",
+                    "kind": "rust"
+                }),
+            );
+            objects.insert(
+                ("run".into(), format!("{key}-impl")),
+                json!({
+                    "role": "implementer",
+                    "runtime": "agy",
+                    "model": "gemini-helium-high",
+                    "status": "closed",
+                    "started_at": "2026-12-20T08:00:00Z",
+                    "unit": oid("unit", &key),
+                    "days": [{"day": "2026-12-20", "messages": 3}]
+                }),
+            );
+            log.push(json!({
+                "action_type": "start_unit",
+                "submitted_at": "2026-12-20T08:00:00Z",
+                "parameters": {"unit": oid("unit", &key)}
+            }));
+            log.push(json!({
+                "action_type": "merge_unit",
+                "submitted_at": "2026-12-20T09:00:00Z",
+                "parameters": {"unit": oid("unit", &key)}
+            }));
+            if idx < 3 {
+                log.push(json!({
+                    "action_type": "stop_unit",
+                    "submitted_at": "2026-12-20T08:30:00Z",
+                    "parameters": {"unit": oid("unit", &key), "cause": "ci_failed"}
+                }));
+            }
+        }
+        let mut f = DryRunFake::new(objects, log);
+        let (line, status) = pass(
+            &mut f,
+            &[
+                OsString::from("--dry-run"),
+                OsString::from("--store"),
+                OsString::from("/scratch/s.sqlite"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(f.actions_called, 0);
+        assert_eq!(line["dry_run"], json!(true));
+        assert_eq!(line["status"], json!("ok"));
+        let rows = line["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["model"], json!("gemini-helium-high"));
+        assert_eq!(rows[0]["merged"], json!(5));
+        assert_eq!(rows[0]["stopped_or_repaired"], json!(3));
+        assert_eq!(rows[0]["rate"], json!(0.6));
+        assert_eq!(rows[0]["bar_rate"], json!(0.34));
+        assert_eq!(rows[0]["status"], json!("over_bar"));
+        assert_eq!(rows[0]["would_action"], json!("open_finding"));
+    }
+
+    // spec: specs/ap/routing.md#R18
+    #[test]
+    fn r18_dry_run_duplicate_flag_is_usage_error() {
+        let e = options(&[OsString::from("--dry-run"), OsString::from("--dry-run")]).unwrap_err();
+        assert_eq!((e.code, e.field.as_str()), ("usage", "args"));
+    }
 }
