@@ -966,7 +966,7 @@ def finish_word(body, weak_files, gate_notes):
     if not is_closed_ok(arc, ares, "repair"):
         try: os.unlink(sidecar_path)
         except OSError: pass
-        fail((ares.get("error") or {}).get("code", "close_refused"), f"word report kept at {rep}; close repair failed: {json.dumps(ares)}")
+        abandon((ares.get("error") or {}).get("code", "close_refused"), f"word report kept at {rep}; close repair failed: {json.dumps(ares)}")
     if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": "word"}), encoding="utf-8")
     print(rep_text, end="")
     if gate_notes:

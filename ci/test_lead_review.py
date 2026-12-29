@@ -1969,6 +1969,10 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 2, r2.stderr)
         self.assertTrue(r2.stderr.startswith("close_refused: "), r2.stderr)
         self.assertFalse(Path(str(self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md.word.json")).exists())
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2, closes)
+        self.assertIn("report", closes[0])
+        self.assertEqual(closes[1].get("verdict"), "abandoned")
     # spec: specs/ap/review.md#R24
     def test_67_word_and_admit_edge_cases(self):
         g = self.task / "g.md"; g.write_text("Goal.")
