@@ -112,11 +112,19 @@ fn r1_a_rule_is_printed_for_each_way_to_name_it() {
         "/state/house".into(),
         (true, printed(&[("specs/ap/long.md", &wrapped)])),
     );
-    let commit = "a".repeat(40);
     let said = explain(&read(&mut g, false).unwrap(), "long R3").unwrap();
+    // The commit is the one the program was built from, or the one the record names: never a branch.
+    let commit = &g.calls[0][g.calls[0].iter().position(|a| a == "--").unwrap() - 1];
+    assert!(
+        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{commit}"
+    );
     assert!(said.len() <= BYTES && said.len() > 1200, "{}", said.len());
     assert!(
-        said.ends_with(&format!(
+        said.starts_with(&format!(
+            "specs/ap/long.md#R3 (installed {})\n",
+            &commit[..8]
+        )) && said.ends_with(&format!(
             " more bytes: git -C /state/house show {commit}:specs/ap/long.md | sed -n '3,84p']\n"
         )),
         "{said}"
