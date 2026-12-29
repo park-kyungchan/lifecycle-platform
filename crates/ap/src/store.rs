@@ -173,6 +173,249 @@ fn call_store(
     }
     crate::door::call_service(std::path::Path::new(&sock), &req, ms)
 }
+/// Direct `ont` call for `ap evolve`, stripping inherited `ONT_AGENT`/`ONT_ROLE` so the caller's
+/// role never leaks into `record_eval_run` or preflight reads. Never touches `Host::ont_within`.
+fn evolve_call_direct(
+    ont_bin: &str,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+) -> Result<crate::host::Reply, Failure> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let failed = |cause: &str, stream: Option<&str>| {
+        let mut detail = json!({
+            "cause": cause,
+            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "bound_ms": ms,
+        });
+        if let Some(stream) = stream {
+            detail["stream"] = json!(stream);
+        }
+        if cause == "timeout" {
+            detail["store"] = json!(crate::host::STORE_DOWN);
+        }
+        fail("process_failed", ont_bin, detail)
+    };
+    let mut cmd = Command::new(ont_bin);
+    cmd.args(args)
+        .env_remove("ONT_AGENT")
+        .env_remove("ONT_ROLE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| failed("spawn", None))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| failed("spawn", None))?;
+    let body = if input.is_null() {
+        vec![]
+    } else {
+        serde_json::to_vec(input).map_err(|_| failed("stdin", None))?
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = tx.send(stdin.write_all(&body));
+    });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
+    let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
+    for (which, pipe, limit) in [
+        (
+            true,
+            Box::new(stdout) as Box<dyn Read + Send>,
+            crate::host::ANSWER_LIMIT,
+        ),
+        (false, Box::new(stderr) as Box<dyn Read + Send>, LIMIT),
+    ] {
+        let tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| (which, bytes, limit));
+            let _ = tx.send(result);
+        });
+    }
+    let deadline = start + Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill().and_then(|()| child.wait());
+                return Err(failed("timeout", None));
+            }
+        }
+    };
+    let written = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| failed("stdin", None))?;
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
+    let mut out = vec![];
+    let mut err = vec![];
+    for _ in 0..2 {
+        let (which, bytes, limit) = out_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failed("output_read", None))?
+            .map_err(|_| failed("output_read", None))?;
+        if bytes.len() as u64 > limit {
+            return Err(failed(
+                "output_too_large",
+                Some(if which { "stdout" } else { "stderr" }),
+            ));
+        }
+        if which {
+            out = bytes;
+        } else {
+            err = bytes;
+        }
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
+    Ok(crate::host::Reply {
+        success: status.success(),
+        exit,
+        bytes: if out.is_empty() { err } else { out.clone() },
+        stdout: out,
+    })
+}
+
+fn evolve_call_store(
+    s: &mut impl System,
+    ont_bin: Option<&str>,
+    store: Option<&str>,
+    command: &[&str],
+    body: &Value,
+    ms: u64,
+    role: Option<&str>,
+) -> Result<crate::host::Reply, Failure> {
+    if ont_bin.is_none()
+        && store.is_none()
+        && let Some(sock) = service_socket(s)
+    {
+        let mut req = door_request(command, body)?;
+        if let Some(r) = role {
+            req["role"] = json!(r);
+        }
+        // Intentionally omit inherited ONT_AGENT / ONT_ROLE.
+        return crate::door::call_service(std::path::Path::new(&sock), &req, ms);
+    }
+    let bin = ont_bin.unwrap_or("ont");
+    let mut a = crate::host::args(command);
+    if let Some(path) = store {
+        a.extend(crate::host::args(&["--store", path]));
+    }
+    evolve_call_direct(bin, &a, body, ms)
+}
+
+fn evolve_answer_in(
+    s: &mut impl System,
+    ont_bin: Option<&str>,
+    store: Option<&str>,
+    command: &[&str],
+    body: &Value,
+    role: Option<&str>,
+    (retries, ms): (usize, u64),
+) -> Result<Value, Failure> {
+    let mut tries = 0;
+    loop {
+        let reply = evolve_call_store(s, ont_bin, store, command, body, ms, role)?;
+        let v: Value = serde_json::from_slice(&reply.bytes)
+            .map_err(|_| unread("store_answer_unreadable", command[0], &reply.bytes))?;
+        if v["code"] == "store_busy" && tries < retries {
+            tries += 1;
+            s.pause(WAIT);
+            continue;
+        }
+        let refused = v["status"] == "refused" && v["code"].is_string();
+        if refused {
+            return Err(fail(REFUSED, command[0], v));
+        }
+        if !reply.success || v["status"] != "ok" {
+            return Err(error("store_answer_unreadable", command[0]));
+        }
+        return Ok(v);
+    }
+}
+
+/// Read one object head for `ap evolve` (`specs/ap/evolve.md` R8), honoring `ont_bin` or `store`
+/// directly (stripping `ONT_AGENT`/`ONT_ROLE`) without diverting to `/run/ap-door/door.sock`.
+pub fn evolve_get(
+    s: &mut impl System,
+    ont_bin: Option<&str>,
+    store: Option<&str>,
+    object_type: &str,
+    key: &str,
+) -> Result<Option<Value>, Failure> {
+    let object = id(object_type, key);
+    let v = match evolve_answer_in(
+        s,
+        ont_bin,
+        store,
+        &["get"],
+        &json!({ "id": object }),
+        None,
+        (RETRIES, 30_000),
+    ) {
+        Err(f) if f.code == REFUSED && f.detail["code"] == "unavailable" => return Ok(None),
+        other => other?,
+    };
+    if !v["result"].is_object() {
+        return Err(error("store_answer_unreadable", object_type));
+    }
+    let unreadable = || error("store_answer_unreadable", object_type);
+    let objects = v["result"]["objects"].as_array().ok_or_else(unreadable)?;
+    let [o] = objects.as_slice() else {
+        return Err(unreadable());
+    };
+    let head = o["head"]
+        .as_str()
+        .filter(|_| o["id"] == object)
+        .ok_or_else(unreadable)?;
+    let observation = o["observations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|ob| ob["revision"] == head)
+        .ok_or_else(unreadable)?;
+    let fields = observation["fields"].as_object().ok_or_else(unreadable)?;
+    Ok(Some(values(fields)))
+}
+
+/// Record one `eval_run` for `ap evolve` (`specs/ap/evolve.md` R6), honoring `ont_bin` or `store`
+/// directly (stripping `ONT_AGENT`/`ONT_ROLE`) without diverting to `/run/ap-door/door.sock`,
+/// retrying `store_busy` up to five times, and returning the full `{"status":"ok",...}` envelope.
+pub fn evolve_record_eval_run(
+    s: &mut impl System,
+    ont_bin: Option<&str>,
+    store: Option<&str>,
+    actor: &Actor,
+    request_id: String,
+    parameters: Value,
+) -> Result<Value, Failure> {
+    let body = body(actor, "record_eval_run", request_id, parameters);
+    let v = evolve_answer_in(
+        s,
+        ont_bin,
+        store,
+        &["action", "apply", "--client", "ap"],
+        &body,
+        Some(actor.role),
+        (RETRIES, 30_000),
+    )?;
+    if let Some(outcome) = v.pointer("/result/outcome")
+        && !matches!(outcome.as_str(), Some("applied" | "already_applied"))
+    {
+        return Err(error("store_answer_unreadable", "record_eval_run"));
+    }
+    Ok(v)
+}
+
 /// One call whose answer is `ok`, with or without a `result` object (`render` has none).
 pub(crate) fn answer_in(
     s: &mut impl System,

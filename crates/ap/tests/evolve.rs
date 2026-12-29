@@ -91,6 +91,8 @@ summary = {
 }
 if "model" in cfg:
     summary["model"] = cfg["model"]
+if "effort" in cfg:
+    summary["effort"] = cfg["effort"]
 print(json.dumps(summary))
 "#
 }
@@ -552,7 +554,7 @@ fn r6_record_uses_reported_model_and_whole_numbers() {
     let fake_ont = s.write(
         "fake-ont",
         &format!(
-            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\"}}}}'\n",
+            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\",\"edits\":[{{\"id\":{{\"object_type\":\"eval_run\",\"native_key\":\"act-rq-1\"}},\"change\":\"initial\"}}]}}}}'\n",
             recorded_body_path.display()
         ),
         true,
@@ -584,6 +586,10 @@ fn r6_record_uses_reported_model_and_whole_numbers() {
     assert_eq!(proposal["model"], "claude-test-1");
     assert_eq!(proposal["verdict"], "accept");
     assert_eq!(proposal["recorded"]["status"], "ok");
+    assert_eq!(
+        proposal["recorded"]["result"]["edits"][0]["id"]["native_key"],
+        "act-rq-1"
+    );
 
     let sent: Value =
         serde_json::from_str(&fs::read_to_string(&recorded_body_path).unwrap()).unwrap();
@@ -620,7 +626,7 @@ fn r6_record_sums_two_runs_and_floors_score_bps() {
     let fake_ont = s.write(
         "fake-ont",
         &format!(
-            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\"}}}}'\n",
+            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\",\"edits\":[{{\"id\":{{\"object_type\":\"eval_run\",\"native_key\":\"act-rq-1\"}},\"change\":\"initial\"}}]}}}}'\n",
             recorded_body_path.display()
         ),
         true,
@@ -650,6 +656,10 @@ fn r6_record_sums_two_runs_and_floors_score_bps() {
     );
     let proposal: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(proposal["recorded"]["status"], "ok");
+    assert_eq!(
+        proposal["recorded"]["result"]["edits"][0]["id"]["native_key"],
+        "act-rq-1"
+    );
 
     let sent: Value =
         serde_json::from_str(&fs::read_to_string(&recorded_body_path).unwrap()).unwrap();
@@ -670,7 +680,7 @@ fn run_rec(s: &Scratch, base: &str, name: &str, cand: &str) -> (std::process::Ou
     let suite = s.write("suite.py", mock_suite_script(), true);
     let log = s.dir.join("recorded.json");
     let sh = format!(
-        "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\"}}'\n",
+        "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\",\"edits\":[{{\"id\":{{\"object_type\":\"eval_run\",\"native_key\":\"act-rq-1\"}},\"change\":\"initial\"}}]}}}}'\n",
         log.display()
     );
     let ont = s.write("fake-ont", &sh, true);
@@ -714,6 +724,627 @@ fn r6_record_falls_back_to_candidate_filename() {
     assert_eq!(sent["parameters"]["target_model"], "fallback-cand.json");
 }
 
+// spec: specs/ap/evolve.md#R6
+#[test]
+fn r6_record_retries_store_busy_via_store_rs_and_replays_explicit_request_id() {
+    let s = Scratch::new("r6-retry-rid");
+    let base = s.write(
+        "base.json",
+        r#"{"suite":"retry-suite","model":"claude-test-1","passed":18,"total":20,"elapsed_ms":150,"cost_usd_micros":10000}"#,
+        false,
+    );
+    let cand = s.write(
+        "cand.json",
+        r#"{"suite":"retry-suite","model":"claude-test-1","passed":20,"total":20,"elapsed_ms":140,"cost_usd_micros":9000}"#,
+        false,
+    );
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let count_path = s.dir.join("ont_count.txt");
+    let body_path = s.dir.join("ont_body.json");
+    let fake_ont = s.write(
+        "fake-ont.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+cnt_file = Path({cnt:?})
+n = int(cnt_file.read_text()) if cnt_file.exists() else 0
+n += 1
+cnt_file.write_text(str(n))
+body = sys.stdin.read()
+Path({body:?}).write_text(body)
+if n < 3:
+    print(json.dumps({{"status":"refused","code":"store_busy"}}))
+    sys.exit(1)
+print(json.dumps({{"status":"ok","result":{{"outcome":"already_applied","edits":[{{"id":{{"object_type":"eval_run","native_key":"act-rq-replay"}},"change":"initial"}}]}}}}))
+"#,
+            cnt = count_path.to_str().unwrap(),
+            body = body_path.to_str().unwrap(),
+        ),
+        true,
+    );
+
+    let out = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--candidate",
+            cand.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--request-id",
+            "my-replay-id.01",
+            "--agent",
+            "agent-x",
+            "--session",
+            "sess-y",
+            "--record",
+        ],
+        &[("ONT_BIN", fake_ont.to_str().unwrap())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proposal: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(proposal["recorded"]["status"], "ok");
+    assert_eq!(proposal["recorded"]["result"]["outcome"], "already_applied");
+    assert_eq!(fs::read_to_string(&count_path).unwrap(), "3");
+    let sent: Value = serde_json::from_str(&fs::read_to_string(&body_path).unwrap()).unwrap();
+    assert_eq!(sent["request_id"], "my-replay-id.01");
+    assert_eq!(sent["agent"], "agent-x");
+    assert_eq!(sent["session"], "sess-y");
+    assert_eq!(sent["role"], "measure");
+
+    // Non-busy store_failure@ preserves R66 guidance and exits 3.
+    let fail_ont = s.write(
+        "fail-ont.sh",
+        "#!/bin/sh\ncat >/dev/null\necho 'store_failure@db'\nexit 1\n",
+        true,
+    );
+    let out_fail = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--candidate",
+            cand.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--record",
+        ],
+        &[("ONT_BIN", fail_ont.to_str().unwrap())],
+    );
+    assert_eq!(out_fail.status.code(), Some(3));
+    let err_fail: Value = serde_json::from_slice(&out_fail.stderr).unwrap();
+    assert_eq!(err_fail["error"]["code"], "store_refused");
+    assert!(
+        err_fail["error"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("holds are unknown"),
+        "{err_fail}"
+    );
+}
+
+// spec: specs/ap/evolve.md#R6
+#[test]
+fn r6_record_honors_ont_bin_and_strips_ont_role_without_touching_global_host() {
+    let s = Scratch::new("r6-env-strip");
+    let base = s.write(
+        "base.json",
+        r#"{"suite":"env-suite","model":"claude-test-1","passed":18,"total":20,"elapsed_ms":150,"cost_usd_micros":10000}"#,
+        false,
+    );
+    let cand = s.write(
+        "cand.json",
+        r#"{"suite":"env-suite","model":"claude-test-1","passed":20,"total":20,"elapsed_ms":140,"cost_usd_micros":9000}"#,
+        false,
+    );
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let env_log = s.dir.join("env.json");
+    let fake_ont = s.write(
+        "fake-ont.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+body = json.loads(sys.stdin.read())
+Path({env_log:?}).write_text(json.dumps({{
+    "has_ont_role": "ONT_ROLE" in os.environ,
+    "has_ont_agent": "ONT_AGENT" in os.environ,
+    "role": body.get("role"),
+    "request_id": body.get("request_id"),
+}}))
+print(json.dumps({{"status":"ok","result":{{"outcome":"applied","edits":[{{"id":{{"object_type":"eval_run","native_key":"act-rq-env"}},"change":"initial"}}]}}}}))
+"#,
+            env_log = env_log.to_str().unwrap(),
+        ),
+        true,
+    );
+
+    // Point AP_DOOR_SERVICE at a nonexistent socket to prove ONT_BIN bypasses door.sock.
+    let dead_sock = s.dir.join("does-not-exist.sock");
+    let out = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--candidate",
+            cand.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--record",
+        ],
+        &[
+            ("ONT_BIN", fake_ont.to_str().unwrap()),
+            ("ONT_ROLE", "lead"),
+            ("ONT_AGENT", "stale-agent"),
+            ("AP_DOOR_SERVICE", dead_sock.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen: Value = serde_json::from_str(&fs::read_to_string(&env_log).unwrap()).unwrap();
+    assert_eq!(seen["has_ont_role"], false);
+    assert_eq!(seen["has_ont_agent"], false);
+    assert_eq!(seen["role"], "measure");
+    let rid = seen["request_id"].as_str().unwrap();
+    assert!(
+        rid.starts_with("evolve-") && rid.split('-').count() == 4 && rid.len() <= 64,
+        "unexpected default request_id: {rid}"
+    );
+}
+
+// spec: specs/ap/evolve.md#R6
+#[test]
+fn r6_record_stores_suite_or_flag_effort_never_goal_and_clamps_bounds() {
+    let s = Scratch::new("r6-effort-bounds");
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let long_suite = "s".repeat(160);
+    let long_model = "m".repeat(110);
+    let base_no_effort = s.write(
+        "base_no_effort.json",
+        &format!(
+            r#"{{"suite":"{long_suite}","model":"{long_model}","passed":18,"total":20,"elapsed_ms":150,"cost_usd_micros":10000}}"#
+        ),
+        false,
+    );
+    let cand_no_effort = s.write(
+        "cand_no_effort.json",
+        &format!(
+            r#"{{"suite":"{long_suite}","model":"{long_model}","passed":20,"total":20,"elapsed_ms":140,"cost_usd_micros":9000}}"#
+        ),
+        false,
+    );
+    let body_path = s.dir.join("body.json");
+    let fake_ont = s.write(
+        "fake-ont",
+        &format!(
+            "#!/bin/sh\ncat > \"{}\"\necho '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\",\"edits\":[{{\"id\":{{\"object_type\":\"eval_run\",\"native_key\":\"act-rq-eff\"}},\"change\":\"initial\"}}]}}}}'\n",
+            body_path.display()
+        ),
+        true,
+    );
+
+    // 1. Omitted effort -> null in proposal, "unspecified" in record_eval_run (never goal),
+    //    and suite/target_model clamped to 128 / 80 bytes.
+    let out1 = ap_evolve(
+        &[
+            "--target",
+            base_no_effort.to_str().unwrap(),
+            "--candidate",
+            cand_no_effort.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--record",
+        ],
+        &[("ONT_BIN", fake_ont.to_str().unwrap())],
+    );
+    assert_eq!(out1.status.code(), Some(0));
+    let p1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(p1["effort"].is_null());
+    let sent1: Value = serde_json::from_str(&fs::read_to_string(&body_path).unwrap()).unwrap();
+    assert_eq!(sent1["parameters"]["effort"], "unspecified");
+    assert_ne!(sent1["parameters"]["effort"], "improve_accuracy");
+    assert_eq!(sent1["parameters"]["suite"].as_str().unwrap().len(), 128);
+    assert_eq!(
+        sent1["parameters"]["target_model"].as_str().unwrap().len(),
+        80
+    );
+
+    // 2. Shared suite effort -> used in proposal and record_eval_run.
+    let base_suite_eff = s.write(
+        "base_suite_eff.json",
+        r#"{"suite":"eff","model":"m1","effort":"medium","passed":18,"total":20,"elapsed_ms":150,"cost_usd_micros":10000}"#,
+        false,
+    );
+    let cand_suite_eff = s.write(
+        "cand_suite_eff.json",
+        r#"{"suite":"eff","model":"m1","effort":"medium","passed":20,"total":20,"elapsed_ms":140,"cost_usd_micros":9000}"#,
+        false,
+    );
+    let out2 = ap_evolve(
+        &[
+            "--target",
+            base_suite_eff.to_str().unwrap(),
+            "--candidate",
+            cand_suite_eff.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--record",
+        ],
+        &[("ONT_BIN", fake_ont.to_str().unwrap())],
+    );
+    assert_eq!(out2.status.code(), Some(0));
+    let p2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(p2["effort"], "medium");
+    let sent2: Value = serde_json::from_str(&fs::read_to_string(&body_path).unwrap()).unwrap();
+    assert_eq!(sent2["parameters"]["effort"], "medium");
+
+    // 3. Explicit --effort overrides suite effort.
+    let out3 = ap_evolve(
+        &[
+            "--target",
+            base_suite_eff.to_str().unwrap(),
+            "--candidate",
+            cand_suite_eff.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--effort",
+            "high",
+            "--record",
+        ],
+        &[("ONT_BIN", fake_ont.to_str().unwrap())],
+    );
+    assert_eq!(out3.status.code(), Some(0));
+    let p3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(p3["effort"], "high");
+    let sent3: Value = serde_json::from_str(&fs::read_to_string(&body_path).unwrap()).unwrap();
+    assert_eq!(sent3["parameters"]["effort"], "high");
+
+    // 4. --effort > 20 bytes refused preflight (exit 2, invalid_input).
+    let out4 = ap_evolve(
+        &[
+            "--target",
+            base_suite_eff.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--effort",
+            "123456789012345678901",
+        ],
+        &[],
+    );
+    assert_eq!(out4.status.code(), Some(2));
+    let err4: Value = serde_json::from_slice(&out4.stderr).unwrap();
+    assert_eq!(err4["error"]["code"], "invalid_input");
+    assert_eq!(err4["error"]["field"], "effort");
+}
+
+fn preflight_fake_ont(s: &Scratch, name: &str) -> PathBuf {
+    s.write(
+        name,
+        r#"#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.read())
+oid = req.get("id", {})
+ot = oid.get("object_type")
+nk = oid.get("native_key")
+
+def ok_obj(fields):
+    return {
+        "status": "ok",
+        "result": {
+            "objects": [{
+                "id": oid,
+                "head": "rev-1",
+                "observations": [{"revision": "rev-1", "fields": fields}],
+            }]
+        }
+    }
+
+if ot == "intent":
+    if nk == "open-intent":
+        print(json.dumps(ok_obj({"status": {"kind": "value", "value": "confirmed"}})))
+    elif nk == "met-intent":
+        print(json.dumps(ok_obj({"status": {"kind": "value", "value": "met"}})))
+    elif nk == "retired-intent":
+        print(json.dumps(ok_obj({"status": {"kind": "value", "value": "retired"}})))
+    else:
+        print(json.dumps({"status": "refused", "code": "unavailable"}))
+        sys.exit(1)
+elif ot == "criterion":
+    if nk == "crit-ok":
+        print(json.dumps(ok_obj({
+            "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "open-intent"}},
+            "state": {"kind": "value", "value": "open"},
+        })))
+    elif nk == "crit-other":
+        print(json.dumps(ok_obj({
+            "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "other-intent"}},
+            "state": {"kind": "value", "value": "open"},
+        })))
+    elif nk == "crit-waived":
+        print(json.dumps(ok_obj({
+            "intent": {"kind": "value", "value": {"object_type": "intent", "native_key": "open-intent"}},
+            "state": {"kind": "value", "value": "waived"},
+        })))
+    else:
+        print(json.dumps({"status": "refused", "code": "unavailable"}))
+        sys.exit(1)
+else:
+    print(json.dumps({"status": "ok", "result": {"outcome": "applied", "edits": [{"id": {"object_type": "eval_run", "native_key": "act-rq-eval-9"}, "change": "initial"}]}}))
+"#,
+        true,
+    )
+}
+
+// spec: specs/ap/evolve.md#R8
+#[test]
+fn r8_preflight_refuses_closed_intent_mismatched_or_waived_criterion_before_running_suite() {
+    let s = Scratch::new("r8-preflight");
+    let base = s.write(
+        "base.json",
+        r#"{"suite":"s","model":"m1","passed":18,"total":20,"elapsed_ms":100,"cost_usd_micros":1000}"#,
+        false,
+    );
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let call_log = s.dir.join("suite_calls.jsonl");
+    let ont = preflight_fake_ont(&s, "fake-ont.py");
+
+    // 1. --criterion without --intent -> invalid_input (exit 2).
+    let out_no_intent = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--criterion",
+            "crit-ok",
+        ],
+        &[("AP_EVOLVE_CALL_LOG", call_log.to_str().unwrap())],
+    );
+    assert_eq!(out_no_intent.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&out_no_intent.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "invalid_input");
+    assert!(!call_log.exists());
+
+    for (intent, criterion, want_code) in [
+        ("missing-intent", None, "unknown_intent"),
+        ("met-intent", None, "intent_closed"),
+        ("retired-intent", None, "intent_closed"),
+        ("open-intent", Some("missing-crit"), "unknown_criterion"),
+        (
+            "open-intent",
+            Some("crit-other"),
+            "criterion_intent_mismatch",
+        ),
+        ("open-intent", Some("crit-waived"), "criterion_waived"),
+    ] {
+        let mut args = vec![
+            "--target",
+            base.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--intent",
+            intent,
+        ];
+        if let Some(c) = criterion {
+            args.extend(["--criterion", c]);
+        }
+        let out = ap_evolve(
+            &args,
+            &[
+                ("ONT_BIN", ont.to_str().unwrap()),
+                ("AP_EVOLVE_CALL_LOG", call_log.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {intent}/{criterion:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"]["code"], want_code);
+        assert!(
+            !call_log.exists(),
+            "suite ran before preflight refused {want_code}"
+        );
+    }
+}
+
+// spec: specs/ap/evolve.md#R8
+#[test]
+fn r8_check_criterion_payload_is_null_on_not_decided_and_cost_reject_and_pass_on_accept() {
+    let s = Scratch::new("r8-payload-null-pass");
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let ont = preflight_fake_ont(&s, "fake-ont.py");
+
+    let base_eq = s.write(
+        "base_eq.json",
+        r#"{"suite":"s","model":"m1","effort":"low","passed":18,"total":20,"elapsed_ms":200,"cost_usd_micros":80000}"#,
+        false,
+    );
+    let better_acc = s.write(
+        "better_acc.json",
+        r#"{"suite":"s","model":"m1","effort":"low","passed":20,"total":20,"elapsed_ms":200,"cost_usd_micros":80000}"#,
+        false,
+    );
+    let other_model = s.write(
+        "other_model.json",
+        r#"{"suite":"s","model":"m2","effort":"low","passed":20,"total":20,"elapsed_ms":100,"cost_usd_micros":10000}"#,
+        false,
+    );
+
+    // 1. not_decided (models_differ) -> check_criterion_payload is null.
+    let out_nd = ap_evolve(
+        &[
+            "--target",
+            base_eq.to_str().unwrap(),
+            "--candidate",
+            other_model.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--intent",
+            "open-intent",
+            "--criterion",
+            "crit-ok",
+        ],
+        &[("ONT_BIN", ont.to_str().unwrap())],
+    );
+    assert_eq!(out_nd.status.code(), Some(0));
+    let p_nd: Value = serde_json::from_slice(&out_nd.stdout).unwrap();
+    assert_eq!(p_nd["verdict"], "not_decided");
+    assert!(p_nd.get("check_criterion_payload").is_some());
+    assert!(p_nd["check_criterion_payload"].is_null());
+
+    // 2. reject (no_cost_reduction) -> check_criterion_payload is null.
+    let out_cost = ap_evolve(
+        &[
+            "--target",
+            base_eq.to_str().unwrap(),
+            "--candidate",
+            base_eq.to_str().unwrap(),
+            "--goal",
+            "reduce_cost",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--intent",
+            "open-intent",
+            "--criterion",
+            "crit-ok",
+        ],
+        &[("ONT_BIN", ont.to_str().unwrap())],
+    );
+    assert_eq!(out_cost.status.code(), Some(0));
+    let p_cost: Value = serde_json::from_slice(&out_cost.stdout).unwrap();
+    assert_eq!(p_cost["verdict"], "reject");
+    assert_eq!(p_cost["reason"], "no_cost_reduction");
+    assert!(p_cost.get("check_criterion_payload").is_some());
+    assert!(p_cost["check_criterion_payload"].is_null());
+
+    // 3. accept with --record -> state "pass" and evidence contains eval_run native key.
+    let out_acc = ap_evolve(
+        &[
+            "--target",
+            base_eq.to_str().unwrap(),
+            "--candidate",
+            better_acc.to_str().unwrap(),
+            "--goal",
+            "improve_accuracy",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--intent",
+            "open-intent",
+            "--criterion",
+            "crit-ok",
+            "--agent",
+            "ap-bot",
+            "--session",
+            "sess-1",
+            "--record",
+        ],
+        &[("ONT_BIN", ont.to_str().unwrap())],
+    );
+    assert_eq!(out_acc.status.code(), Some(0));
+    let p_acc: Value = serde_json::from_slice(&out_acc.stdout).unwrap();
+    assert_eq!(p_acc["verdict"], "accept");
+    let cc = &p_acc["check_criterion_payload"];
+    assert_eq!(cc["op"], "criterion");
+    assert_eq!(cc["do"], "check");
+    assert_eq!(cc["criterion"], "crit-ok");
+    assert_eq!(cc["state"], "pass");
+    assert_eq!(cc["agent"], "ap-bot");
+    assert_eq!(cc["session"], "sess-1");
+    assert!(cc["request_id"].as_str().unwrap().len() <= 44);
+    assert!(
+        cc["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("eval_run=act-rq-eval-9"),
+        "{cc}"
+    );
+}
+
+// spec: specs/ap/evolve.md#R8
+#[test]
+fn r8_check_criterion_payload_marks_fail_only_on_accuracy_regressed_and_clamps_1000_bytes() {
+    let s = Scratch::new("r8-payload-fail-clamp");
+    let suite = s.write("suite.py", mock_suite_script(), true);
+    let ont = preflight_fake_ont(&s, "fake-ont.py");
+    let long_suite = "가".repeat(400);
+    let base = s.write(
+        "base.json",
+        &format!(
+            r#"{{"suite":"{long_suite}","model":"m1","passed":18,"total":20,"elapsed_ms":200,"cost_usd_micros":80000}}"#
+        ),
+        false,
+    );
+    let worse = s.write(
+        "worse.json",
+        &format!(
+            r#"{{"suite":"{long_suite}","model":"m1","passed":16,"total":20,"elapsed_ms":100,"cost_usd_micros":40000}}"#
+        ),
+        false,
+    );
+
+    let out = ap_evolve(
+        &[
+            "--target",
+            base.to_str().unwrap(),
+            "--candidate",
+            worse.to_str().unwrap(),
+            "--goal",
+            "reduce_cost",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--intent",
+            "open-intent",
+            "--criterion",
+            "crit-ok",
+            "--request-id",
+            &"r".repeat(44),
+            "--record",
+        ],
+        &[("ONT_BIN", ont.to_str().unwrap())],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let p: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(p["verdict"], "reject");
+    assert_eq!(p["reason"], "accuracy_regressed");
+    let cc = &p["check_criterion_payload"];
+    assert_eq!(cc["state"], "fail");
+    assert!(cc["request_id"].as_str().unwrap().len() <= 44);
+    let ev = cc["evidence"].as_str().unwrap();
+    assert!(ev.len() <= 1000, "evidence length {} > 1000", ev.len());
+    assert!(ev.contains("eval_run=act-rq-eval-9"), "{ev}");
+}
+
 // spec: specs/ap/evolve.md#R7
 #[test]
 fn r7_help_and_readme_document_evolve() {
@@ -725,6 +1356,12 @@ fn r7_help_and_readme_document_evolve() {
         "--goal",
         "--suite",
         "--candidate",
+        "--effort",
+        "--request-id",
+        "--intent",
+        "--criterion",
+        "--agent",
+        "--session",
         "--record",
         "--store",
     ] {
@@ -741,6 +1378,12 @@ fn r7_help_and_readme_document_evolve() {
         .unwrap();
     assert_eq!(top.status.code(), Some(0));
     let top_text = String::from_utf8(top.stdout).unwrap();
+    for flag in ["--effort", "--request-id", "--intent", "--criterion"] {
+        assert!(
+            top_text.contains(flag),
+            "missing {flag} in ap --help: {top_text}"
+        );
+    }
     assert!(
         !top_text.contains("--max-iterations"),
         "unexpected --max-iterations in ap --help: {top_text}"
@@ -748,4 +1391,6 @@ fn r7_help_and_readme_document_evolve() {
     let readme =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
     assert!(readme.contains("## Evolve"));
+    assert!(readme.contains("check_criterion_payload"));
+    assert!(readme.contains("env -u ONT_ROLE ap intent"));
 }
