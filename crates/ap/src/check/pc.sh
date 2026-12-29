@@ -177,11 +177,16 @@ while [ "$slot_acquired" -eq 0 ]; do
     if flock -n 11; then
       if [ "$min_available_mb" -gt 0 ]; then
         avail=$(mem)
-        case $avail in '' | *[!0-9]*) avail_mb=0 ;; *) avail_mb=$((avail / 1024)) ;; esac
-        if [ "$avail_mb" -lt "$(( (i + 1) * min_available_mb ))" ]; then
-          exec 11>&-
-          break
-        fi
+        case $avail in
+          '' | *[!0-9]*) ;;
+          *)
+            avail_mb=$((10#$avail / 1024))
+            if [ "$avail_mb" -lt "$(( (i + 1) * min_available_mb ))" ]; then
+              exec 11>&-
+              break
+            fi
+            ;;
+        esac
       fi
       slot_acquired=1
       break

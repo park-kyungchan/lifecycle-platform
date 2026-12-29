@@ -5813,7 +5813,7 @@ fn stage_shim_refuses_a_whole_suite() {
                 let has_bare_name = rest
                     .iter()
                     .any(|w| !w.starts_with('-') && *w != "ap" && *w != "door");
-                let has_doc = rest.iter().any(|w| *w == "--doc");
+                let has_doc = rest.contains(&"--doc");
                 if is_whole {
                     !has_scope
                 } else {
@@ -5824,7 +5824,8 @@ fn stage_shim_refuses_a_whole_suite() {
                         && !has_bare_name
                 }
             }
-            ["cargo", ..] | ["python3", ..] | ["/usr/local/bin/check", ..] => true,
+            ["cargo", sub, ..] if !sub.starts_with('+') && !sub.starts_with('-') => true,
+            ["python3", ..] | ["/usr/local/bin/check", ..] => true,
             _ => false,
         };
         if shim_covered {
