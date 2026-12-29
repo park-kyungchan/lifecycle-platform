@@ -2337,39 +2337,6 @@ impl ActionSource for SqlActionRead<'_> {
     }
 }
 
-/// Look up `action_ids` in every domain other than `own_domain`, in name
-/// order, through read snapshots taken and dropped before any write lock is
-/// acquired (`specs/ont/action-sql.md` R5).
-pub(crate) fn precheck_other_actions(
-    store: &Store,
-    own_domain: &str,
-    action_ids: &[String],
-) -> Result<BTreeMap<String, ActionLogEntry>, Failure> {
-    let mut found = BTreeMap::new();
-    if action_ids.is_empty() {
-        return Ok(found);
-    }
-    let unique: BTreeSet<&str> = action_ids.iter().map(String::as_str).collect();
-    for domain in store.domains() {
-        if domain == own_domain {
-            continue;
-        }
-        let snapshot = store.snapshot(domain).map_err(action_err)?;
-        for action_id in action_ids {
-            if found.contains_key(action_id) {
-                continue;
-            }
-            if let Some(row) = snapshot.find_action(action_id).map_err(action_err)? {
-                found.insert(action_id.clone(), logged_entry(row));
-            }
-        }
-        if found.len() == unique.len() {
-            break;
-        }
-    }
-    Ok(found)
-}
-
 /// The sources and the effects of `action apply` on the second core
 /// (`specs/ont/action-sql.md` R4 to R7): the transaction of the action
 /// type's domain file, a snapshot of each other domain file opened at its
@@ -2380,9 +2347,6 @@ pub(crate) struct SqlActionTx<'t, 'w> {
     now: u64,
     request_id: Option<String>,
     others: BTreeMap<String, SqlSnapshot>,
-    /// Matches for this call's derived action ids found in other domains
-    /// before the write lock was acquired (`specs/ont/action-sql.md` R5).
-    prechecked_others: BTreeMap<String, ActionLogEntry>,
     sequences: Vec<i64>,
     /// The entries of the action's function runs for its applied row
     /// (`specs/ont/action-sql.md` R24).
@@ -2404,15 +2368,10 @@ impl<'t, 'w> SqlActionTx<'t, 'w> {
             now,
             request_id,
             others: BTreeMap::new(),
-            prechecked_others: BTreeMap::new(),
             sequences: Vec::new(),
             functions: Vec::new(),
             started: std::time::Instant::now(),
         }
-    }
-    /// Install other-domain replay matches collected before the write lock.
-    pub(crate) fn set_prechecked_others(&mut self, others: BTreeMap<String, ActionLogEntry>) {
-        self.prechecked_others = others;
     }
     /// Sets the wall-clock start instant for the next applied row's `elapsed_ms`.
     pub(crate) fn set_started(&mut self, started: std::time::Instant) {
@@ -2584,14 +2543,22 @@ impl ActionTx for SqlActionTx<'_, '_> {
             Err(store_err(StoreRefusal::busy()))
         }
     }
-    /// The replay across files: its own file inside the transaction first,
-    /// then any match found in other domains' snapshots taken before the
-    /// write lock was acquired (R5).
+    /// The replay across files: its own file first, then every other
+    /// domain's in name order (R5).
     fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure> {
         if let Some(row) = self.w.find_action(action_id).map_err(action_err)? {
             return Ok(Some(logged_entry(row)));
         }
-        Ok(self.prechecked_others.get(action_id).cloned())
+        for domain in self.other_domains() {
+            let found = self
+                .other(&domain)?
+                .find_action(action_id)
+                .map_err(action_err)?;
+            if let Some(row) = found {
+                return Ok(Some(logged_entry(row)));
+            }
+        }
+        Ok(None)
     }
     fn append(&mut self, item: &Append) -> Result<(), Failure> {
         let set = self.w.schema_set();

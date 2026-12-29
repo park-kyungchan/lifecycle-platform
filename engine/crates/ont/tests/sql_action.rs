@@ -1990,3 +1990,63 @@ fn validate_opens_read_only_and_records_refusal_when_writable() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn cross_domain_replay_sees_commit_made_while_waiting_for_write_lock() {
+    // spec: specs/ont/action-sql.md#R5
+    let t = Pair::new();
+    t.install(FIXTURE);
+    t.install(&desk_schema());
+    let dir = t.dir();
+    let work_db = dir.join("work.sqlite");
+    // Hold work's write lock so the apply on work blocks inside Store::write.
+    let holder = Connection::open_with_flags(&work_db, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let worker_dir = dir.clone();
+    let handle = std::thread::spawn(move || {
+        let args = vec![
+            "--sql-store".to_string(),
+            worker_dir.display().to_string(),
+            "--now".to_string(),
+            NOW.to_string(),
+            "action".to_string(),
+            "apply".to_string(),
+        ];
+        let body = serde_json::to_vec(&json!({
+            "action_type": "create_tag",
+            "parameters": {"label": "a"},
+            "request_id": "race-rid"
+        }))
+        .unwrap();
+        ont::run(&args, body.as_slice(), 0, 0)
+    });
+    // Let the worker pass open and block on work's write lock.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Commit the same request_id in desk while work's write lock is still held.
+    let desk_args = vec![
+        "--sql-store".to_string(),
+        dir.display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "apply".to_string(),
+    ];
+    let desk_body = serde_json::to_vec(&json!({
+        "action_type": "write_memo",
+        "parameters": {"text": "m"},
+        "request_id": "race-rid"
+    }))
+    .unwrap();
+    let desk_out = ont::run(&desk_args, desk_body.as_slice(), 0, 0);
+    assert_eq!(desk_out.code, 0, "{} {}", desk_out.stdout, desk_out.stderr);
+    // Release work's write lock so the worker enters its transaction and checks replay.
+    holder.execute_batch("COMMIT").unwrap();
+    drop(holder);
+    let work_out = handle.join().unwrap();
+    let work_ans: Value = serde_json::from_str(work_out.stdout.trim()).unwrap();
+    assert_eq!(
+        (work_out.code, work_ans["code"].as_str()),
+        (2, Some("request_id_reused")),
+        "{work_ans}"
+    );
+}
