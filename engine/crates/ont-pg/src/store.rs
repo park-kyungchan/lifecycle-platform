@@ -1243,34 +1243,45 @@ impl StoreBackend for PgStore {
         domain: &str,
         calls: &[FnCall],
         each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         let d = self.check_domain(domain)?;
         if calls.is_empty() {
             return Ok(());
         }
-        // No LOCK TABLE: `fn_calls` references `schema_installs(version)` with
-        // ROW SHARE, which does not conflict with SHARE ROW EXCLUSIVE writers;
-        // only a running install holding EXCLUSIVE blocks it (up to 10 s).
-        self.tx(&d, &self.set, true, LOCK_TIMEOUT_MS, None, |w| {
-            for call in calls {
-                if each_in_step {
-                    w.begin_step()?;
-                    if let Err(e) = w.log_fn_call(call) {
-                        let _ = w.end_step(false);
-                        if e.code == "store_busy"
-                            || w.conn.try_borrow().is_ok_and(|c| c.is_broken())
-                        {
-                            return Err(e);
+        // Take ROW SHARE on `schema_installs` before inserting into `fn_calls`
+        // to match the install lock order (EXCLUSIVE on `schema_installs`,
+        // then SHARE on `fn_calls` for CREATE INDEX IF NOT EXISTS). ROW SHARE
+        // does not conflict with SHARE ROW EXCLUSIVE writers; only a running
+        // install holding EXCLUSIVE blocks it (up to 10 s).
+        self.tx(
+            &d,
+            &self.set,
+            true,
+            LOCK_TIMEOUT_MS,
+            Some("ROW SHARE"),
+            |w| {
+                before()?;
+                for call in calls {
+                    if each_in_step {
+                        w.begin_step()?;
+                        if let Err(e) = w.log_fn_call(call) {
+                            let _ = w.end_step(false);
+                            if e.code == "store_busy"
+                                || w.conn.try_borrow().is_ok_and(|c| c.is_broken())
+                            {
+                                return Err(e);
+                            }
+                        } else {
+                            w.end_step(true)?;
                         }
                     } else {
-                        w.end_step(true)?;
+                        w.log_fn_call(call)?;
                     }
-                } else {
-                    w.log_fn_call(call)?;
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .map(|(out, _)| out)
     }
     fn trial<T>(

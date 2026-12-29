@@ -806,7 +806,7 @@ pub(crate) fn read_list(ctx: &Context, bytes: &[u8], dir: &Path) -> Result<Answe
     // Drop the snapshot before opening the write transaction for fn_calls.
     drop(snapshot);
     if !ctx.read_only && !fn_calls.is_empty() {
-        let _ = store.log_fn_calls(&req.domain, &fn_calls, true);
+        let _ = store.log_fn_calls(&req.domain, &fn_calls, true, || Ok(()));
     }
 
     Ok(Answer::Plain(json!({

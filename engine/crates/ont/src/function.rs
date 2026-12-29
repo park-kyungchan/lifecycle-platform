@@ -718,8 +718,8 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
             action_seq,
         );
         // The answer never depends on the append (R32, R42); skip silently on
-        // EROFS/EACCES. On PostgreSQL no LOCK TABLE is taken on schema_installs.
-        let _ = store.log_fn_calls(&domain, std::slice::from_ref(&call), false);
+        // EROFS/EACCES. On PostgreSQL ROW SHARE is taken on schema_installs.
+        let _ = store.log_fn_calls(&domain, std::slice::from_ref(&call), false, || Ok(()));
     }
     result.map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Fn, f))
 }

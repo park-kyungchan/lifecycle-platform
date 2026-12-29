@@ -18,7 +18,7 @@ use ont_pg::{
     Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgParam, PgStore, PgStoreConfig,
     translate_select,
 };
-use ont_sql::{DomainRead, DomainWrite, Edit, Install, PushdownForm, StoreBackend};
+use ont_sql::{DomainRead, DomainWrite, Edit, FnCall, Install, PushdownForm, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -3625,7 +3625,66 @@ fn fn_answers_under_one_second_while_write_lock_held() {
         "write_domain waited {:?} behind EXCLUSIVE",
         start_rev.elapsed()
     );
-    lock_conn.batch_execute("ROLLBACK").unwrap();
+
+    // Paused install holding EXCLUSIVE + CREATE INDEX IF NOT EXISTS must not deadlock log_fn_calls.
+    let cfg2 = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let call = FnCall {
+        function: "tag_count".into(),
+        kind: "sql".into(),
+        text_sha256: "1".repeat(64),
+        actor: json!({"principal": "agent"}),
+        called_at: 1002,
+        parameters_sha256: "2".repeat(64),
+        answer: Ok(json!(1)),
+        elapsed_ms: 1,
+        action_seq: None,
+    };
+    let appender = std::thread::spawn(move || {
+        PgStore::open(cfg2).unwrap().log_fn_calls(
+            "work",
+            std::slice::from_ref(&call),
+            false,
+            || Ok(()),
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = probe_conn
+            .query(
+                "SELECT count(*) FROM pg_locks WHERE relation = 'work.schema_installs'::regclass AND NOT granted",
+                &[],
+            )
+            .unwrap()
+            .rows[0]
+            .get(0)
+            .unwrap()
+            .parse()
+            .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "log_fn_calls never waited on work.schema_installs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    lock_conn
+        .batch_execute(
+            "CREATE INDEX IF NOT EXISTS fn_calls_by_call ON work.fn_calls(function, parameters_sha256, seq)",
+        )
+        .unwrap();
+    lock_conn.batch_execute("COMMIT").unwrap();
+    appender.join().unwrap().unwrap();
+    assert_eq!(count_fn_calls(&mut probe_conn), 5);
 
     drop(probe_conn);
     drop(lock_conn);

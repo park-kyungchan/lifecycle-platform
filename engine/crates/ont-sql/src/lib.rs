@@ -134,16 +134,20 @@ pub trait StoreBackend {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal>;
     /// Append `calls` to `fn_calls` of `domain` (`fn.md` R32, R42;
-    /// `store-pg.md` R27; `store-sql.md` R41): on PostgreSQL without
-    /// `LOCK TABLE` on `schema_installs` (only a running install blocks it,
-    /// up to `LOCK_TIMEOUT_MS`); on SQLite with `BUSY_TIMEOUT` (10 s). When
-    /// `each_in_step` is true, each row runs in its own savepoint so a refused
-    /// row leaves the others intact (`read-sql.md` R48).
+    /// `store-pg.md` R27; `store-sql.md` R41): on PostgreSQL with
+    /// `LOCK TABLE <schema>.schema_installs IN ROW SHARE MODE` (same lock
+    /// order as an install, without blocking `SHARE ROW EXCLUSIVE` writers;
+    /// only a running install blocks it, up to `LOCK_TIMEOUT_MS`); on SQLite
+    /// with `BUSY_TIMEOUT` (10 s). `before` runs inside the transaction after
+    /// the lock is held, before any insert. When `each_in_step` is true, each
+    /// row runs in its own savepoint so a refused row leaves the others intact
+    /// (`read-sql.md` R48).
     fn log_fn_calls(
         &self,
         domain: &str,
         calls: &[FnCall],
         each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<(), Refusal>;
     /// One write transaction on `domain` rolled back whatever `f` returns (R39).
     fn trial<T>(
@@ -293,12 +297,14 @@ impl Store {
     }
 
     /// Append `calls` to `fn_calls` of `domain` with the 10 s `BUSY_TIMEOUT`
-    /// (`specs/ont/store-sql.md` R41, `specs/ont/fn.md` R32).
+    /// (`specs/ont/store-sql.md` R41, `specs/ont/fn.md` R32), running `before`
+    /// inside the `IMMEDIATE` transaction before any insert.
     pub fn log_fn_calls(
         &self,
         domain: &str,
         calls: &[FnCall],
         each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         if !self.files.contains_key(domain) {
             return Err(Refusal::new("unknown_domain"));
@@ -307,6 +313,7 @@ impl Store {
             return Ok(());
         }
         self.write_domain_with_timeout(domain, BUSY_TIMEOUT, |w| {
+            before()?;
             for call in calls {
                 if each_in_step {
                     if w.begin_step().is_ok() {
@@ -514,8 +521,9 @@ impl StoreBackend for Store {
         domain: &str,
         calls: &[FnCall],
         each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        Store::log_fn_calls(self, domain, calls, each_in_step)
+        Store::log_fn_calls(self, domain, calls, each_in_step, before)
     }
     fn trial<T>(
         &mut self,

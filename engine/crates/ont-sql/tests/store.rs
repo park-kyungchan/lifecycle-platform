@@ -2967,17 +2967,21 @@ fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) 
         .unwrap();
     assert_eq!(fn_seq, 1);
 
-    // Exercise StoreBackend::log_fn_calls (empty, single, batched in steps, unknown).
+    // Exercise StoreBackend::log_fn_calls (empty, single, batched in steps, unknown, refused before).
     assert_eq!(
-        store.log_fn_calls("missing", &[], false).unwrap_err().code,
+        store
+            .log_fn_calls("missing", &[], false, || Ok(()))
+            .unwrap_err()
+            .code,
         "unknown_domain"
     );
-    store.log_fn_calls("alpha", &[], false).unwrap();
+    store.log_fn_calls("alpha", &[], false, || Ok(())).unwrap();
     store
         .log_fn_calls(
             "alpha",
             &[echo_call("gen", "c", json!({"word": "one"}))],
             false,
+            || Ok(()),
         )
         .unwrap();
     store
@@ -2988,8 +2992,26 @@ fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) 
                 echo_call("gen", "e", json!({"word": "two"})),
             ],
             true,
+            || Ok(()),
         )
         .unwrap();
+    assert_eq!(
+        store
+            .log_fn_calls(
+                "alpha",
+                &[echo_call("gen", "f", json!({"word": "blocked"}))],
+                false,
+                || {
+                    Err(Refusal {
+                        code: "store_frozen",
+                        violations: Vec::new(),
+                    })
+                },
+            )
+            .unwrap_err()
+            .code,
+        "store_frozen"
+    );
 
     // Exercise StoreBackend::trial (rolls back appends).
     let trial_seen = store
@@ -3445,6 +3467,15 @@ fn store_backend_and_domain_traits_work_generically() {
     exercise_store_backend(&mut store, &backup);
     let pin = store.schema_set().pin("alpha").unwrap().clone();
     ont_sql::verify_copy(&backup, &pin).unwrap();
+    let conn = ont_sql::rusqlite::Connection::open_with_flags(
+        t.0.join("alpha.sqlite"),
+        ont_sql::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let logged: i64 = conn
+        .query_row("SELECT count(*) FROM fn_calls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(logged, 4);
 }
 
 #[test]

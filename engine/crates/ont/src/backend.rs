@@ -246,11 +246,18 @@ impl StoreBackend for Store {
         domain: &str,
         calls: &[FnCall],
         each_in_step: bool,
+        before: impl FnOnce() -> Result<(), ont_sql::Refusal>,
     ) -> Result<(), ont_sql::Refusal> {
-        check_freeze(&self.dir)?;
+        let dir = self.dir.clone();
+        check_freeze(&dir)?;
+        let guard = || {
+            // Re-check after acquiring the backend transaction/lock to close the in-flight race.
+            check_freeze(&dir)?;
+            before()
+        };
         match &self.backend {
-            Backend::Sql(s) => StoreBackend::log_fn_calls(s, domain, calls, each_in_step),
-            Backend::Pg(p) => p.log_fn_calls(domain, calls, each_in_step),
+            Backend::Sql(s) => StoreBackend::log_fn_calls(s, domain, calls, each_in_step, guard),
+            Backend::Pg(p) => p.log_fn_calls(domain, calls, each_in_step, guard),
         }
     }
     fn trial<T>(

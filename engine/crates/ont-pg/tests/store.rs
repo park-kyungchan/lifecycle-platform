@@ -509,7 +509,10 @@ fn serves_corpus_only_and_snapshots_its_pin() {
             "unknown_domain"
         );
         assert_eq!(
-            store.log_fn_calls(domain, &[], false).unwrap_err().code,
+            store
+                .log_fn_calls(domain, &[], false, || Ok(()))
+                .unwrap_err()
+                .code,
             "unknown_domain"
         );
         assert_eq!(
@@ -3214,7 +3217,7 @@ fn action_log_and_refused_queries_push_action_type_outcome_and_param_intent_key(
 // spec: specs/ont/store-pg.md#R23
 // spec: specs/ont/store-pg.md#R27
 #[test]
-fn log_fn_calls_takes_no_lock_table_and_uses_ten_second_limit() {
+fn log_fn_calls_takes_row_share_and_checks_before_insert() {
     let mock = write_mock();
     let store = PgStore::open(mock.config()).unwrap();
     let call = FnCall {
@@ -3230,19 +3233,24 @@ fn log_fn_calls_takes_no_lock_table_and_uses_ten_second_limit() {
     };
 
     mock.clear();
-    store.log_fn_calls(DOMAIN, &[], false).unwrap();
+    store.log_fn_calls(DOMAIN, &[], false, || Ok(())).unwrap();
     assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
 
     mock.clear();
     store
-        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false)
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || Ok(()))
         .unwrap();
     let sqls = mock.sqls();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
-    assert!(
-        sqls.iter().all(|s| !s.contains("LOCK TABLE")),
-        "log_fn_calls must not lock schema_installs: {sqls:?}"
+    assert_eq!(
+        sqls[2],
+        "LOCK TABLE \"corpus\".schema_installs IN ROW SHARE MODE"
+    );
+    assert_eq!(
+        sqls.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
+        "{sqls:?}"
     );
     assert!(
         sqls.iter()
@@ -3251,12 +3259,30 @@ fn log_fn_calls_takes_no_lock_table_and_uses_ten_second_limit() {
     assert_eq!(sqls.last().unwrap(), "COMMIT");
 
     mock.clear();
+    let err = store
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || {
+            Err(ont_sql::Refusal {
+                code: "store_frozen",
+                violations: Vec::new(),
+            })
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "store_frozen");
+    let refused = mock.sqls();
+    assert!(
+        refused.iter().all(|s| !s.contains("INSERT INTO")),
+        "{refused:?}"
+    );
+    assert_eq!(refused.last().unwrap(), "ROLLBACK");
+
+    mock.clear();
     store
-        .log_fn_calls(DOMAIN, &[call.clone(), call], true)
+        .log_fn_calls(DOMAIN, &[call.clone(), call], true, || Ok(()))
         .unwrap();
     let batched = mock.sqls();
-    assert!(
-        batched.iter().all(|s| !s.contains("LOCK TABLE")),
+    assert_eq!(
+        batched.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
         "{batched:?}"
     );
     assert_eq!(
