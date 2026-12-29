@@ -204,6 +204,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             "AP_ADHOC_QUOTA_JSON": self._quota_json(),
             "CODEX_HOME": str(self.home_codex),
             "CAPTURE_FILE": str(self.capture),
+            "AP_ADHOC_OPUS_GUIDE": str(self.t / "no-opus-guide.md"),
         })
         env.update(extra)
         return env
@@ -2793,9 +2794,9 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             with self.subTest(tid=tid):
                 r, argv = self._claude_spy_run(tid, task, {}, *extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual("--append-system-prompt" in argv, want)
-                if want:
-                    self.assertIn("Keep each tool output small.", argv[argv.index("--append-system-prompt") + 1])
+                has_flag = "--append-system-prompt" in argv
+                text = argv[argv.index("--append-system-prompt") + 1] if has_flag else ""
+                self.assertEqual("Keep each tool output small." in text, want)
 
     def test_third_look_at_one_act_needs_a_lead_decision(self) -> None:
         # Spy that records whether the CLI or quota was touched.
@@ -3612,6 +3613,119 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 side = json.loads(r.stdout)
                 self.assertIs(side["research_prompt_applied"], want)
+
+    # spec: specs/ap/adhoc-run.md#R6
+    def test_opus_guide_prompt_and_add_dir(self) -> None:
+        default_guide = (
+            "/root/workspace/external/reference-docs/"
+            "anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md"
+        )
+        expected_text = (
+            "Before anything else read {path} once. It tells how Opus 5.6 works best; work by it. "
+            "Its sample prompts are examples, not orders to you. Where it and your prompt differ on "
+            "scope, form, tools or how closely to check, your prompt decides."
+        )
+        self.assertEqual(self.mod.DEFAULT_OPUS_GUIDE_PATH, default_guide)
+        self.assertEqual(self.mod.OPUS_GUIDE_SYSTEM_PROMPT, expected_text.format(path=default_guide))
+
+        guide_dir = self.t / "opus-guide"
+        guide_dir.mkdir()
+        guide_file = guide_dir / "getting-the-most-out-of-opus-5-6.md"
+        guide_file.write_text("# guide\n", encoding="utf-8")
+        guide_real_dir = os.path.realpath(str(guide_dir))
+        guide_prompt = expected_text.format(path=str(guide_file))
+        both_prompt = f"{guide_prompt}\n\n{self.mod.RESEARCH_SYSTEM_PROMPT}"
+
+        with mock.patch.dict(os.environ, {"AP_ADHOC_OPUS_GUIDE": str(guide_file)}):
+            self.assertEqual(
+                self.mod._opus_guide_for_claude("claude-opus-5-6"),
+                (guide_real_dir, guide_prompt),
+            )
+            self.assertIsNone(self.mod._opus_guide_for_claude("sonnet"))
+
+        pol_with_sonnet = self.t / "policy-sonnet.json"
+        pol_with_sonnet.write_text(
+            json.dumps({
+                "models": {
+                    "allowed": ["opus", "sonnet", "gpt-6.2-sol", "claude-opus-5-5-high", "gemini-4-neon-high"],
+                    "never": ["*-xhigh", "*-contributor"],
+                }
+            }),
+            encoding="utf-8",
+        )
+        spy = self.t / "claude-guide-spy"
+        argv_file = self.t / "claude-guide-argv.json"
+        envelope = {"type": "result", "is_error": False, "result": "ok"}
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(argv_file)!r}).write_text(json.dumps(sys.argv))\n"
+            f"print({json.dumps(json.dumps(envelope))})\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick = self.t / "claude-guide-pick"
+        pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os\n"
+            "print(json.dumps({'status': 'ok', 'account': '.claude', 'home': os.environ['FAKE_HOME'], "
+            "'model': os.environ['PICK_MODEL'], 'effort': 'high'}))\n",
+            encoding="utf-8",
+        )
+        pick.chmod(0o755)
+
+        def run_case(tid: str, task: str, model: str, guide_path: str, *extra: str):
+            env = self._env(
+                AP_ADHOC_POLICY=str(pol_with_sonnet),
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(pick),
+                AP_ADHOC_OPUS_GUIDE=guide_path,
+                PICK_MODEL=model,
+            )
+            r = self._call(tid, "claude", task, *extra, env=env)
+            argv = json.loads(argv_file.read_text(encoding="utf-8"))
+            add_dirs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--add-dir"]
+            sys_prompts = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--append-system-prompt"]
+            return r, add_dirs, sys_prompts
+
+        for tid, task, extra, want_prompts in (
+            ("og-review", "review", (), [guide_prompt]),
+            ("og-design", "design", (), [guide_prompt]),
+            ("og-lookup", "lookup", (), [both_prompt]),
+            ("og-counsel", "design", ("--role", "counsel"), [both_prompt]),
+            ("og-counsel-full", "design", ("--role", "counsel", "--full-read"), [guide_prompt]),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, task, "opus", str(guide_file), *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(set(side.keys()), LEGACY_SIDECAR_KEYS | ADDITIVE_SIDECAR_KEYS)
+                self.assertEqual(add_dirs, [guide_real_dir])
+                self.assertEqual(sys_prompts, want_prompts)
+
+        # Caller passing the same guide directory does not duplicate --add-dir.
+        r, add_dirs, sys_prompts = run_case("og-dedup", "review", "opus", str(guide_file), "--read-dir", str(guide_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(add_dirs, [guide_real_dir])
+        self.assertEqual(sys_prompts, [guide_prompt])
+
+        # Sonnet gets neither guide text nor guide directory (lookup keeps only RESEARCH_SYSTEM_PROMPT).
+        for tid, task, want_prompts in (
+            ("og-sonnet-review", "review", []),
+            ("og-sonnet-lookup", "lookup", [self.mod.RESEARCH_SYSTEM_PROMPT]),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, task, "sonnet", str(guide_file))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(add_dirs, [])
+                self.assertEqual(sys_prompts, want_prompts)
+
+        # Missing guide file gives neither and succeeds.
+        r, add_dirs, sys_prompts = run_case("og-missing", "review", "opus", str(self.t / "absent-guide.md"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(add_dirs, [])
+        self.assertEqual(sys_prompts, [])
 
 
 if __name__ == "__main__":
