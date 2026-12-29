@@ -16,6 +16,7 @@ Lifting the hold requires the owner's word.
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import stat
@@ -51,11 +52,19 @@ CONFIRM_SLEEP_SECONDS = 10
 CANCEL_POLLS = 12
 CANCEL_SLEEP_SECONDS = 10
 POST_SHUTDOWN_WAIT_SECONDS = 150
+RESUME_CANCEL_RESERVE_SECONDS = 30
+RESUME_SHUTDOWN_WAIT_SECONDS = 120 + RESUME_CANCEL_RESERVE_SECONDS
+RESUME_CANCEL_POLLS = RESUME_SHUTDOWN_WAIT_SECONDS // CANCEL_SLEEP_SECONDS + 1
+OFF_CONFIRM_READS = 4
+OFF_CONFIRM_SLEEP_SECONDS = 20
+OFF_CONFIRM_SECONDS = 60
 INCIDENT_COOLDOWN_SECONDS = 600
 # A shutdown command that failed disturbed nobody and the battery is nearly empty: try again soon.
 SHUTDOWN_RETRY_SECONDS = 120
 # Windows ERROR_SHUTDOWN_IN_PROGRESS (1190); WSL truncates exit codes to 8 bits (1190 & 0xff == 166).
 SHUTDOWN_ALREADY_SCHEDULED_RCS = (1190, 166)
+# Windows ERROR_NO_SHUTDOWN_IN_PROGRESS (1116); WSL truncates exit codes to 8 bits (1116 & 0xff == 92).
+NO_SHUTDOWN_PENDING_RCS = (1116, 92)
 
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
@@ -193,6 +202,8 @@ def load_state(path=None):
     if not isinstance(data, dict):
         say("state not object")
         raise ValueError("state_not_object")
+    if "request_id" not in data and "cooldown_until" in data:
+        return data
     req_id = data.get("request_id")
     if not isinstance(req_id, str) or not req_id.strip():
         say("state missing request_id")
@@ -588,6 +599,55 @@ def incident_age_ok(state, now=None):
     return -MAX_FUTURE_SKEW_SECONDS <= age <= MAX_INCIDENT_AGE_SECONDS
 
 
+def parse_cooldown_state(state, now=None, mono=None):
+    """Return monotonic cooldown deadline from a cooldown-only state dict, or None if invalid/expired."""
+    raw = state.get("cooldown_until")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        say("state invalid cooldown_until; clearing cooldown and watching")
+        return None
+    cur_wall = time.time() if now is None else now
+    remaining = raw - cur_wall
+    if remaining <= 0:
+        return None
+    remaining = min(remaining, INCIDENT_COOLDOWN_SECONDS)
+    cur_mono = time.monotonic() if mono is None else mono
+    return cur_mono + remaining
+
+
+def start_cooldown(seconds):
+    """Persist cooldown_until (wall clock) in state.json and return monotonic deadline."""
+    try:
+        save_state({"cooldown_until": time.time() + seconds})
+    except OSError as exc:
+        say(f"cooldown save error: {type(exc).__name__}")
+    return time.monotonic() + seconds
+
+
+def cancel_with_retries(label, max_polls=RESUME_CANCEL_POLLS, deadline=None, sleep_seconds=CANCEL_SLEEP_SECONDS):
+    """Send shutdown /a and retry transient (-1, 255) failures until cancelled, none pending, or bounded out."""
+    rc = None
+    for attempt in range(max_polls):
+        rc = windows("/a")
+        if rc == 0:
+            say("%s: shutdown called off, rc=%s; returning to normal monitoring" % (label, rc))
+            return rc
+        if rc in NO_SHUTDOWN_PENDING_RCS:
+            say("%s: no shutdown pending, rc=%s; returning to normal monitoring" % (label, rc))
+            return rc
+        if rc not in (-1, 255):
+            say("%s: cancel shutdown failed, rc=%s; returning to normal monitoring" % (label, rc))
+            return rc
+        if attempt + 1 >= max_polls or (deadline is not None and time.monotonic() >= deadline):
+            say("%s: cancel shutdown failed, rc=%s; returning to normal monitoring" % (label, rc))
+            return rc
+        say("%s: cancel attempt failed transiently, rc=%s; retrying" % (label, rc))
+        wait = sleep_seconds if deadline is None else min(sleep_seconds, max(0.0, deadline - time.monotonic()))
+        if wait > 0:
+            time.sleep(wait)
+    say("%s: cancel shutdown failed, rc=%s; returning to normal monitoring" % (label, rc))
+    return rc
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     if args == ["check"]:
@@ -615,6 +675,11 @@ def main(argv=None):
             say(f"state load failed: {exc}; exiting without starting a new incident")
             return 1
         cooldown_until = None
+        if state is not None and "request_id" not in state:
+            cooldown_until = parse_cooldown_state(state)
+            if cooldown_until is None:
+                clear_state()
+            state = None
         while True:
             limit = base_limit
             if state is None:
@@ -634,6 +699,7 @@ def main(argv=None):
                         continue
                     mains_online, capacity, energy_now, energy_full, power_now = reading
                     if mains_online == 1 and cooldown_until is not None:
+                        clear_state()
                         cooldown_until = None
                         cooldown_logged = False
                         say("mains is back: clearing incident cooldown")
@@ -655,6 +721,7 @@ def main(argv=None):
                             low = 0
                             time.sleep(60)
                             continue
+                        clear_state()
                         cooldown_until = None
                         cooldown_logged = False
                     low, triggered = update_low_streak(reading, low, limit)
@@ -755,51 +822,66 @@ def main(argv=None):
 
             if not state.get("shutdown_asked") or state.get("shutdown_rc") is None:
                 notice = f'/s /t 120 /c "배터리 {limit}%: 2분 뒤 PC를 끕니다. 저장해 주세요. 충전기를 꽂으면 취소됩니다."'
+                resume_unknown_shutdown = (
+                    resumed and bool(state.get("shutdown_asked")) and state.get("shutdown_rc") is None
+                )
+                resume_deadline = (
+                    time.monotonic() + RESUME_SHUTDOWN_WAIT_SECONDS if resume_unknown_shutdown else None
+                )
+                confirm_polls = RESUME_CANCEL_POLLS if resume_unknown_shutdown else CONFIRM_POLLS
                 logged_unreadable = False
                 reading = None
-                for attempt in range(CONFIRM_POLLS):
+                for attempt in range(confirm_polls):
                     reading = read_battery()
                     if reading is not None:
                         break
                     if not logged_unreadable:
-                        say("battery unreadable after notify; waiting for confirmed mains state before shutdown")
-                        logged_unreadable = True
-                    if attempt + 1 < CONFIRM_POLLS:
-                        time.sleep(CONFIRM_SLEEP_SECONDS)
-                if reading is None:
-                    say(
-                        "battery still unreadable after notify; not scheduling Windows shutdown; "
-                        "clearing state and returning to normal monitoring"
-                    )
-                    clear_state()
-                    state = None
-                    continue
-                if reading[0] == 1:
-                    cooldown_until = None
-                    if state.get("shutdown_asked"):
-                        rc = windows("/a")
-                        if rc == 0:
-                            say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
+                        if resume_unknown_shutdown:
+                            say(
+                                "battery unreadable after resume with unknown shutdown status; "
+                                "waiting up to %d s for mains or recovery" % RESUME_SHUTDOWN_WAIT_SECONDS
+                            )
                         else:
-                            say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
+                            say("battery unreadable after notify; waiting for confirmed mains state before shutdown")
+                        logged_unreadable = True
+                    if resume_deadline is not None and time.monotonic() >= resume_deadline:
+                        break
+                    if attempt + 1 < confirm_polls:
+                        wait = (
+                            CONFIRM_SLEEP_SECONDS
+                            if resume_deadline is None
+                            else min(CONFIRM_SLEEP_SECONDS, max(0.0, resume_deadline - time.monotonic()))
+                        )
+                        if wait > 0:
+                            time.sleep(wait)
+                if reading is None:
+                    if resume_unknown_shutdown:
+                        say(
+                            "battery still unreadable after %d s on resumed shutdown; "
+                            "assuming shutdown window passed; clearing state and returning to normal monitoring"
+                            % RESUME_SHUTDOWN_WAIT_SECONDS
+                        )
                     else:
-                        say("mains is back: power stays on; returning to normal monitoring")
+                        say(
+                            "battery still unreadable after notify; not scheduling Windows shutdown; "
+                            "clearing state and returning to normal monitoring"
+                        )
                     clear_state()
                     state = None
                     continue
-                if resumed and reading[1] > limit:
+                if reading[0] == 1 or (resumed and reading[1] > limit):
+                    label = (
+                        "mains is back"
+                        if reading[0] == 1
+                        else ("resumed incident battery %d %% is above limit %d %%" % (reading[1], limit))
+                    )
                     if state.get("shutdown_asked"):
-                        rc = windows("/a")
-                        say(
-                            "resumed incident battery %d %% is above limit %d %%; cancel rc=%s; "
-                            "clearing state and returning to normal monitoring"
-                            % (reading[1], limit, rc)
-                        )
+                        cancel_with_retries(label, max_polls=RESUME_CANCEL_POLLS, deadline=resume_deadline)
+                    elif reading[0] == 1:
+                        say("mains is back: power stays on; returning to normal monitoring")
                     else:
-                        say(
-                            "resumed incident battery %d %% is above limit %d %%; clearing state and returning to normal monitoring"
-                            % (reading[1], limit)
-                        )
+                        say("%s; clearing state and returning to normal monitoring" % label)
+                    cooldown_until = None
                     clear_state()
                     state = None
                     continue
@@ -831,9 +913,10 @@ def main(argv=None):
                     state = None
                     continue
 
+            cancel_deadline = time.monotonic() + RESUME_SHUTDOWN_WAIT_SECONDS
             logged_cancel_unreadable = False
             ended = False
-            for _ in range(CANCEL_POLLS):
+            for poll in range(CANCEL_POLLS):
                 time.sleep(CANCEL_SLEEP_SECONDS)
                 reading = read_battery()
                 if reading is None:
@@ -842,19 +925,14 @@ def main(argv=None):
                         logged_cancel_unreadable = True
                     continue
                 logged_cancel_unreadable = False
-                if reading[0] == 1:
-                    rc = windows("/a")
-                    if rc == 0:
-                        say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
-                        clear_state()
-                        cooldown_until = None
-                        state = None
-                        ended = True
-                        break
-                    if rc in (-1, 255):
-                        say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
-                        continue
-                    say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
+                if reading[0] == 1 or (resumed and reading[1] > limit):
+                    label = (
+                        "mains is back"
+                        if reading[0] == 1
+                        else ("resumed incident battery %d %% is above limit %d %%" % (reading[1], limit))
+                    )
+                    max_polls = 1 + max(CANCEL_POLLS - poll, RESUME_CANCEL_RESERVE_SECONDS // CANCEL_SLEEP_SECONDS)
+                    cancel_with_retries(label, max_polls=max_polls, deadline=cancel_deadline)
                     clear_state()
                     cooldown_until = None
                     state = None
@@ -863,23 +941,44 @@ def main(argv=None):
             if ended:
                 continue
             time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
-            reading = read_battery()
-            if reading is not None and reading[0] == 1:
-                rc = windows("/a")
-                if rc == 0:
-                    say("mains is back: shutdown called off, rc=%s; returning to normal monitoring" % rc)
-                else:
-                    say("mains is back: cancel shutdown failed, rc=%s; returning to normal monitoring" % rc)
+            off_start = time.monotonic()
+            failed_reads = 0
+            reading = None
+            for attempt in range(OFF_CONFIRM_READS):
+                reading = read_battery()
+                if reading is not None:
+                    break
+                failed_reads += 1
+                if attempt + 1 < OFF_CONFIRM_READS:
+                    time.sleep(OFF_CONFIRM_SLEEP_SECONDS)
+            if reading is not None and (reading[0] == 1 or (resumed and reading[1] > limit)):
+                label = (
+                    "mains is back"
+                    if reading[0] == 1
+                    else ("resumed incident battery %d %% is above limit %d %%" % (reading[1], limit))
+                )
+                cancel_with_retries(
+                    label,
+                    max_polls=1 + RESUME_CANCEL_RESERVE_SECONDS // CANCEL_SLEEP_SECONDS,
+                    deadline=time.monotonic() + RESUME_CANCEL_RESERVE_SECONDS,
+                )
                 clear_state()
                 cooldown_until = None
                 state = None
                 continue
             if reading is not None:
                 say("PC still answers; cooling down %d s; returning to normal monitoring" % INCIDENT_COOLDOWN_SECONDS)
-                cooldown_until = time.monotonic() + INCIDENT_COOLDOWN_SECONDS
-            else:
+                cooldown_until = start_cooldown(INCIDENT_COOLDOWN_SECONDS)
+            elif failed_reads >= OFF_CONFIRM_READS and (time.monotonic() - off_start) >= OFF_CONFIRM_SECONDS:
                 say("PC is off; returning to normal monitoring")
-            clear_state()
+                clear_state()
+                cooldown_until = None
+            else:
+                say(
+                    "PC did not answer (%d failed reads over %d s); cooling down %d s; returning to normal monitoring"
+                    % (failed_reads, int(max(0, time.monotonic() - off_start)), INCIDENT_COOLDOWN_SECONDS)
+                )
+                cooldown_until = start_cooldown(INCIDENT_COOLDOWN_SECONDS)
             state = None
             continue
     finally:
