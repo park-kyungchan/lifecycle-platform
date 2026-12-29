@@ -535,7 +535,6 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-live-copy"
-                | "ap-live-copy-drill"
                 | "ap-pupil-terms"
                 | "ap-pupil-texts"
                 | "ap-load-series"

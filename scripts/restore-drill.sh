@@ -22,7 +22,7 @@
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
 #      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed),
-#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only), runs only checks,
+#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only; second ExecStart= of ap-live-copy.service), runs only checks,
 #      /dev/shm directory, ephemeral key import, stream verification of the newest live-copy-*.tar.gz.gpg from
 #      <remote>:vps-live-copy-enc (remote size/MD5, filename SHA-256 prefix, RESTORE.txt, archive-state/log.jsonl
 #      and host-state/ without unpacking to disk), cleanup, and one JSON line (no eval_run; failing live_copy_old
@@ -383,7 +383,7 @@ try:
         age_s = (dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ") - dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ")).total_seconds()
     except ValueError: emit(False, "live_copy_unreadable", "bad_stamp")
     age_h = age_s / 3600.0
-    if age_s > 26 * 3600: emit(False, "live_copy_old", "too_old", age_h)
+    if age_s > 26 * 3600: emit(False, "live_copy_old", "too_old", age_h)  # minutes old nightly; matters for manual runs
     if age_s < -3600: emit(False, "live_copy_unreadable", "future_stamp", age_h)
     rows = records[name]
     try:

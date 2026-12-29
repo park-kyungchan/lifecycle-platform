@@ -1398,27 +1398,17 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("OnCalendar=*-*-01 20:00:00 UTC", tmr)
         self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
 
-    def test_live_copy_drill_units_contract(self) -> None:
-        svc = (DEPLOY_DIR / "ap-live-copy-drill.service").read_text(encoding="utf-8")
-        tmr = (DEPLOY_DIR / "ap-live-copy-drill.timer").read_text(encoding="utf-8")
-        for line in (
+    def test_live_copy_read_back_unit_contract(self) -> None:
+        self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.service").exists())
+        self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.timer").exists())
+        lines = (DEPLOY_DIR / "ap-live-copy.service").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([l for l in lines if l.startswith("ExecStart=")], [
+            "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs",
             "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh",
-            "ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'",
-            "TemporaryFileSystem=/dev/shm:size=4G,mode=0700",
-            "Environment=AP_DRILL_ONLY=live-copy",
-            "Slice=agents.slice",
-            "Nice=10",
-            "IOSchedulingClass=idle",
-            "TimeoutStartSec=1800",
-            "UMask=0077",
-        ):
-            self.assertIn(line, svc)
-        self.assertNotIn("Environment=ONT_ROLE=", svc)
-        self.assertNotIn("SuccessExitStatus=", svc)
-        self.assertIn("OnCalendar=Sun *-*-* 19:30:00 UTC", tmr)
-        self.assertIn("RandomizedDelaySec=10m", tmr)
-        self.assertIn("Persistent=true", tmr)
-        self.assertIn("WantedBy=timers.target", tmr)
+        ])
+        for line in ("Type=oneshot", "ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", "TemporaryFileSystem=/dev/shm:size=4G,mode=0700", "Environment=AP_DRILL_ONLY=live-copy", "TimeoutStartSec=10800"):
+            self.assertIn(line, lines)
+        self.assertFalse([l for l in lines if l.startswith(("Environment=ONT_ROLE=", "SuccessExitStatus="))])
 
     def test_each_drill_has_a_unit_of_its_own_so_that_neither_hides_the_other(self) -> None:
         run = "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh"
