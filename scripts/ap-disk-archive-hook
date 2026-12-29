@@ -2,7 +2,7 @@
 """Non-destructive post-hook for ap-disk-series.service (specs/ap/archive.md, deploy/README.md).
 
 Runs only when the configured rclone remote in AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json)
-is `gdrive-lifecycle`. Operates strictly over the 9 scheduled `work@58` cold-offload classes (`pg-hot-dumps-old` stays in `ap-archive` `CLASSES` for listing/restore, not uploaded by this hook):
+is `gdrive-lifecycle`. Operates strictly over the 9 scheduled `work@58` cold-offload classes (`pg-hot-dumps-old` is no longer planned or uploaded by this hook, but existing `log.jsonl` records still get reconcile-only, verify retry, and manifest integrity checks, and it stays in `ap-archive` `CLASSES` for `upload --reconcile-only`, `upload --verify`, `check-restore`, `prove`, and `restore`):
 - Serializes the full cycle under non-blocking `AP_ARCHIVE_STATE/hook.lock` (mode 0600).
 - Validates the entire ancestor directory chain of `AP_ARCHIVE_STATE` (no symlinks, safe ownership/mode bits).
 - Dispatches explicit `ap-archive upload --reconcile-only <class>` for any record in state `uploading`
@@ -53,6 +53,10 @@ UPLOAD_ONLY_CLASSES = (
     "ont-v2-frozen",
 )
 CLASSES = PRUNABLE_CLASSES + UPLOAD_ONLY_CLASSES
+# Existing records of classes no longer planned or uploaded by this hook still receive
+# lifecycle maintenance (reconcile-only, verify retry, manifest integrity check).
+MAINTAIN_ONLY_CLASSES = ("pg-hot-dumps-old",)
+MAINTAINED_CLASSES = CLASSES + MAINTAIN_ONLY_CLASSES
 # Wave 19A (R43/MF-3): verified/restorable archives awaiting Phase 19B do NOT stall uploads;
 # only `uploaded` (awaiting remote verification) stalls the class.
 PRUNABLE_PENDING_STATES = frozenset({"uploaded"})
@@ -565,13 +569,14 @@ def _inspect_open_verified(dir_fd, recs, now_epoch=None):
     for rid, rec in recs.items():
         cls = rec.get("class")
         st = rec.get("state")
-        if cls not in CLASSES:
+        if cls not in MAINTAINED_CLASSES:
             continue
         if st in ("verified", "restorable"):
-            open_counts[cls] = open_counts.get(cls, 0) + 1
+            if cls in CLASSES:
+                open_counts[cls] = open_counts.get(cls, 0) + 1
             if not _verify_manifest_single_fd(dir_fd, rid, rec.get("sha256")):
                 corrupt_ids.append(rid)
-        if st in ("uploaded", "verified", "restorable", "pruned", "closed"):
+        if cls in CLASSES and st in ("uploaded", "verified", "restorable", "pruned", "closed"):
             ts = _record_timestamp_epoch(rec)
             if ts is not None and (cls not in latest_ts or ts > latest_ts[cls]):
                 latest_ts[cls] = ts
@@ -649,7 +654,7 @@ def main(argv):
         uploading_classes = sorted({
             rec.get("class")
             for rec in recs.values()
-            if rec.get("class") in CLASSES and rec.get("state") == "uploading"
+            if rec.get("class") in MAINTAINED_CLASSES and rec.get("state") == "uploading"
         })
         deferred_classes = set()
         for cls in uploading_classes:
@@ -687,7 +692,7 @@ def main(argv):
         for rid, rec in recs.items():
             if deadline_hit:
                 break
-            if rec.get("state") == "uploaded" and rec.get("class") in CLASSES:
+            if rec.get("state") == "uploaded" and rec.get("class") in MAINTAINED_CLASSES:
                 budget = step_budget(args.verify_timeout)
                 if budget is None:
                     entry = {"class": rec.get("class"), "error_code": "deadline_exceeded"}

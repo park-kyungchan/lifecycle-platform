@@ -217,6 +217,54 @@ class ApDiskArchiveHookTests(unittest.TestCase):
         self.assertEqual(len(st2["plan_errors"]), 9)
         self.assertTrue(all(e["error_code"] == "held_paths_unreadable" and e["rc"] == 2 for e in st2["plan_errors"]))
 
+    def test_retired_pg_hot_dumps_old_still_maintained_not_planned_or_uploaded(self):
+        rid_uploading = "pg-hot-dumps-old-older-1d-20261218T000000Z-aaaa1111"
+        rid_uploaded = "pg-hot-dumps-old-older-1d-20261218T010000Z-bbbb2222"
+        rid_verified_corrupt = "pg-hot-dumps-old-older-1d-20261218T020000Z-cccc3333"
+        (self.state / f"{rid_verified_corrupt}.manifest.gz").write_bytes(b"not-gzip")
+        (self.state / "log.jsonl").write_text(
+            "\n".join([
+                json.dumps({"id": rid_uploading, "class": "pg-hot-dumps-old", "state": "uploading"}),
+                json.dumps({"id": rid_uploaded, "class": "pg-hot-dumps-old", "state": "uploaded"}),
+                json.dumps({"id": rid_verified_corrupt, "class": "pg-hot-dumps-old", "state": "verified", "sha256": "0" * 64}),
+            ]) + "\n"
+        )
+        seen = self.tmp / "seen.jsonl"
+        fake = self.tmp / "fake.py"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(seen)!r}, 'a') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['upload', '--reconcile-only']:\n"
+            "    print(json.dumps({'state': 'reconciled', 'class': sys.argv[3]}))\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:3] == ['upload', '--verify']:\n"
+            "    print(json.dumps({'state': 'verified', 'id': sys.argv[3]}))\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1] == 'plan':\n"
+            "    print(json.dumps({'class': sys.argv[2], 'bytes': 0}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        os.chmod(fake, 0o755)
+        cp = self._run_hook(fake, ["--free-bytes", str(50 * (1 << 30))])
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        st = json.loads((self.state / "hook-last.json").read_text())
+        calls = [json.loads(l) for l in seen.read_text().splitlines()]
+        self.assertEqual(st["reconciled"], ["pg-hot-dumps-old"])
+        self.assertIn(["upload", "--reconcile-only", "pg-hot-dumps-old"], calls)
+        self.assertEqual(st["verified_tried"], [rid_uploaded])
+        self.assertIn(["upload", "--verify", rid_uploaded], calls)
+        self.assertEqual(st["manifest_corrupt_archives"], [rid_verified_corrupt])
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["skip_reason"], "manifest_corrupt")
+        self.assertFalse(any(c[0] == "plan" and c[1] == "pg-hot-dumps-old" for c in calls))
+        self.assertFalse(any(c[0] == "upload" and len(c) == 2 and c[1] == "pg-hot-dumps-old" for c in calls))
+        self.assertNotIn("pg-hot-dumps-old", st["skipped_cap"])
+        self.assertNotIn("pg-hot-dumps-old", st["skipped_cadence"])
+        self.assertNotIn("pg-hot-dumps-old", st["skipped_pending"])
+
 
 if __name__ == "__main__":
     unittest.main()
