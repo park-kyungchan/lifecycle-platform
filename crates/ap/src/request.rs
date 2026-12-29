@@ -2522,8 +2522,9 @@ fn upgrade_unverified_hook_records(
     }
     Ok(replaced)
 }
-/// The one open intent (`draft`, `assumed`, `confirmed`) naming `session` in `lead_session`
-/// (one page, 2 s, no retry). Returns `None` on none, two or more, any doubt, or an error.
+/// The one open intent (`draft`, `assumed`, `confirmed`) naming `session` in `lead_session`,
+/// only when it is `confirmed` (one page, 2 s, no retry). Returns `None` on none, two or more,
+/// a `draft` or `assumed` one, any doubt, or an error.
 fn search_lead_intent(s: &mut impl System, store: Option<&str>, session: &str) -> Option<String> {
     let q = json!({
         "object_type": "intent",
@@ -2550,11 +2551,15 @@ fn search_lead_intent(s: &mut impl System, store: Option<&str>, session: &str) -
             if open.is_some() {
                 return None;
             }
-            let k = o["id"]["native_key"].as_str().filter(|k| !k.is_empty())?;
-            open = Some(k.to_owned());
+            open = Some(if status == "confirmed" {
+                let k = o["id"]["native_key"].as_str().filter(|k| !k.is_empty())?;
+                Some(k.to_owned())
+            } else {
+                None
+            });
         }
     }
-    open
+    open.flatten()
 }
 /// `Stop` (R28): upgrades current unverified hook records of the session when their line is now in
 /// `transcript_path`, then advises without blocking on any current unrouted requests; nothing on failure.

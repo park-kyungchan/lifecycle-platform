@@ -8551,9 +8551,9 @@ fn r28_route_by_lead_files_settled_unrouted_at_stop_and_next_prompt() {
             .count()
     };
 
-    // Typed prompt -> Stop files under each open status (draft, assumed, confirmed); an intent
-    // without `lead_session` does not spoil qualification (read-sql.md R11), and a closed intent
-    // alongside the single open intent is ignored.
+    // Typed prompt -> Stop files only when the single open intent is `confirmed`; `draft` and
+    // `assumed` stay unrouted. An intent without `lead_session` does not spoil qualification
+    // (read-sql.md R11), and a closed intent alongside the single open intent is ignored.
     for status in ["draft", "assumed", "confirmed"] {
         let mut f = F::new();
         f.objects.insert(
@@ -8572,13 +8572,22 @@ fn r28_route_by_lead_files_settled_unrouted_at_stop_and_next_prompt() {
             hooked(),
             lines(&[typed("2026-11-17T12:00:00.250Z", "first order")]),
         );
-        assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-        assert_eq!(f.request("rq3")["status"], "superseded");
-        assert_eq!(f.request("rq4")["status"], "current");
-        assert_eq!(f.request("rq4")["words_verified"], true);
-        assert_eq!(f.request("rq4")["route"], "subject");
-        assert_eq!(f.request("rq4")["subject"], oid("intent", "i1"));
-        assert_eq!(intent_searches(&f), 1);
+        let msg = hook(&mut f, None, &stopped("sess-1"));
+        assert_eq!(f.request("rq3")["status"], "superseded", "{status}");
+        assert_eq!(f.request("rq4")["status"], "current", "{status}");
+        assert_eq!(f.request("rq4")["words_verified"], true, "{status}");
+        if status == "confirmed" {
+            assert_eq!(msg, None, "{status}");
+            assert_eq!(f.request("rq4")["route"], "subject", "{status}");
+            assert_eq!(f.request("rq4")["subject"], oid("intent", "i1"), "{status}");
+        } else {
+            assert!(
+                msg.as_deref().is_some_and(|m| m.contains("rq4")),
+                "{status}: {msg:?}"
+            );
+            assert_eq!(f.request("rq4")["route"], "unrouted", "{status}");
+        }
+        assert_eq!(intent_searches(&f), 1, "{status}");
     }
 
     // Two settled unrouted requests in one Stop run search intent exactly once and file both.
@@ -8609,7 +8618,7 @@ fn r28_route_by_lead_files_settled_unrouted_at_stop_and_next_prompt() {
     // Next prompt (UserPromptSubmit) settles & files rq3, keeps new unverified rq4 unrouted,
     // and keeps the printed lines unchanged.
     let mut f = F::new();
-    lead(&mut f, "i1", "assumed", "sess-1");
+    lead(&mut f, "i1", "confirmed", "sess-1");
     f.wall = wall_at("2026-11-17T11:59:55Z");
     assert_eq!(
         hook(&mut f, None, &submitted("earlier msg")),
@@ -8634,12 +8643,12 @@ fn r28_route_by_lead_files_settled_unrouted_at_stop_and_next_prompt() {
     assert_eq!(f.request("rq5")["subject"], oid("intent", "i1"));
     assert_eq!(intent_searches(&f), 1);
 
-    // Antigravity Stop settles via the same function and files under conv-1's open intent.
+    // Antigravity Stop settles via the same function and files under conv-1's confirmed intent.
     let words = "agy order";
     let record = agy_record();
     let history = agy_history_path(&record);
     let mut f = F::new();
-    lead(&mut f, "ia", "draft", "conv-1");
+    lead(&mut f, "ia", "confirmed", "conv-1");
     f.wall = wall_at("2026-11-16T10:00:00Z");
     let pre = json!({
         "hookEventName": "PreInvocation", "conversationId": "conv-1",
@@ -8784,12 +8793,12 @@ fn r28_route_by_lead_leaves_unrouted_on_ambiguity_closed_or_failure() {
     // failed intent search, refused/failed route_request: settled as today, unrouted.
     let bad_row = json!({
         "id": oid("wave", "w1"),
-        "head": {"fields": {"status": {"kind": "value", "value": "draft"},
+        "head": {"fields": {"status": {"kind": "value", "value": "confirmed"},
             "lead_session": {"kind": "value", "value": "sess-1"}}}
     });
     let good_row = json!({
         "id": oid("intent", "i1"),
-        "head": {"fields": {"status": {"kind": "value", "value": "draft"},
+        "head": {"fields": {"status": {"kind": "value", "value": "confirmed"},
             "lead_session": {"kind": "value", "value": "sess-1"}}}
     });
     for (name, fail_search, fail_route, refuse_route, ans, expect_route_call) in [
@@ -8836,7 +8845,7 @@ fn r28_route_by_lead_leaves_unrouted_on_ambiguity_closed_or_failure() {
         ("refused route", false, false, true, None, true),
     ] {
         let mut w = Wrap {
-            inner: setup(&[("i1", "draft")]),
+            inner: setup(&[("i1", "confirmed")]),
             fail_intent_search: fail_search,
             fail_route,
             refuse_route,
@@ -8865,7 +8874,7 @@ fn r28_route_by_lead_leaves_unrouted_on_ambiguity_closed_or_failure() {
     let mut f = F::new();
     f.objects.insert(
         "i1".into(),
-        json!({"object_type": "intent", "status": "draft", "lead_session": "sess-1"}),
+        json!({"object_type": "intent", "status": "confirmed", "lead_session": "sess-1"}),
     );
     f.wall = wall_at("2026-11-17T11:59:55Z");
     assert_eq!(
@@ -8900,7 +8909,7 @@ fn r28_route_by_lead_leaves_unrouted_on_ambiguity_closed_or_failure() {
 
     // A supersede answering `already_applied` never searches intent or files.
     let mut w = Wrap {
-        inner: setup(&[("i1", "draft")]),
+        inner: setup(&[("i1", "confirmed")]),
         fail_intent_search: false,
         fail_route: false,
         refuse_route: false,
