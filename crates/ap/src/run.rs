@@ -9668,7 +9668,7 @@ mod tests {
 
         // Direct `sync_applied` checks isolate parent walking for a created file and for a
         // deleted file whose parent directory was pruned.
-        let mut direct_new = Vec::new();
+        let direct_new = RefCell::new(Vec::new());
         pc::sync_applied(
             &top_a,
             &[pc::PatchPath {
@@ -9676,25 +9676,24 @@ mod tests {
                 kind: pc::PatchKind::Created,
             }],
             |p, _| {
-                direct_new.push(format!("apply_sync_file:{}", p.display()));
+                direct_new
+                    .borrow_mut()
+                    .push(format!("apply_sync_file:{}", p.display()));
                 Ok(())
             },
             |p, _| {
-                direct_new.push(format!("apply_sync_dir:{}", p.display()));
+                direct_new
+                    .borrow_mut()
+                    .push(format!("apply_sync_dir:{}", p.display()));
                 Ok(())
             },
         )
         .unwrap();
         assert_eq!(
-            direct_new,
-            vec![
-                file_new.clone(),
-                dir_nested.clone(),
-                dir_sub.clone(),
-                dir_top.clone(),
-            ]
+            direct_new.into_inner(),
+            vec![file_new, dir_nested, dir_sub, dir_top.clone()]
         );
-        let mut direct_del = Vec::new();
+        let direct_del = RefCell::new(Vec::new());
         pc::sync_applied(
             &top_a,
             &[pc::PatchPath {
@@ -9702,16 +9701,20 @@ mod tests {
                 kind: pc::PatchKind::Deleted,
             }],
             |p, _| {
-                direct_del.push(format!("apply_sync_file:{}", p.display()));
+                direct_del
+                    .borrow_mut()
+                    .push(format!("apply_sync_file:{}", p.display()));
                 Ok(())
             },
             |p, _| {
-                direct_del.push(format!("apply_sync_dir:{}", p.display()));
+                direct_del
+                    .borrow_mut()
+                    .push(format!("apply_sync_dir:{}", p.display()));
                 Ok(())
             },
         )
         .unwrap();
-        assert_eq!(direct_del, vec![dir_top.clone()]);
+        assert_eq!(direct_del.into_inner(), vec![dir_top]);
 
         // (b) Applied file sync fails -> debt stays, patch is kept applied in `cwd` and is not
         // held to disk (`pc_r88_attempt_unwritable_record_kept_and_applied` case (c) covers dir
