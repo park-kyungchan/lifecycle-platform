@@ -3712,15 +3712,6 @@ fn r11_a_failed_unit_starting_with_dash_passes_double_dash() {
     assert!(dash < unit, "{:?}", shown.1);
 }
 
-// ---- host: cpu over (R12).
-
-/// The `cpu ` counters of a baseline: 2,000 ticks, half idle.
-const CPU0: [u64; 8] = [1_000, 0, 0, 1_000, 0, 0, 0, 0];
-/// 1,000 ticks after `CPU0`, 250 of them idle, iowait or steal: 75 per cent busy.
-const CPU75: [u64; 8] = [1_600, 0, 150, 1_100, 50, 0, 0, 100];
-/// 1,000 ticks after `CPU0`, 500 of them idle, iowait or steal: 50 per cent busy.
-const CPU50: [u64; 8] = [1_400, 0, 100, 1_300, 100, 0, 0, 100];
-
 fn set_policy(f: &mut F, v: Value) {
     let path = "/invented/policy.json";
     f.policy = Some(PathBuf::from(path));
@@ -11044,6 +11035,7 @@ fn w16_r56_info_hysteresis_opens_on_2_and_closes_on_3_and_error_freezes() {
     f.at(20);
     assert_eq!(f.pass()["closed"], json!([]));
     std::fs::remove_file(f.dir.join("settings.json")).unwrap();
+    f.settings = None;
     f.at(25);
     let v = f.pass();
     assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
