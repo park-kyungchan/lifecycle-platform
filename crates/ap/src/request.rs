@@ -369,8 +369,7 @@ fn unwrap_agy_user_request(content: &str) -> &str {
         return content;
     };
     let Some((close_at, _)) = body
-        .match_indices("</USER_REQUEST>")
-        .rev()
+        .rmatch_indices("</USER_REQUEST>")
         .find(|&(i, _)| only_agy_envelopes(&body[i + "</USER_REQUEST>".len()..]))
     else {
         return content;
