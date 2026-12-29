@@ -58,7 +58,13 @@ elif cmd == "ap":
     elif argv[:2] == ["review", "gate"]:
         print(json.dumps({"files": []}))
     elif argv[:2] == ["review", "close"]:
-        print(json.dumps({"closed": True}))
+        creq = json.loads(body or "{}")
+        verdict = creq.get("verdict")
+        if not verdict and creq.get("report") and os.path.isfile(creq["report"]):
+            with open(creq["report"], encoding="utf-8", errors="replace") as fh:
+                first = fh.readline().strip()
+            verdict = "accept" if first == "Verdict: accept" else "repair" if first == "Verdict: repair" else None
+        print(json.dumps({"status": "closed", "verdict": verdict}))
 elif cmd == "ont":
     if state.get("ont_spawn_file"):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
