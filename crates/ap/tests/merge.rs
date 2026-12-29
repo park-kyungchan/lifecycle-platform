@@ -4412,6 +4412,7 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
@@ -4795,6 +4796,7 @@ fn r14_no_admin() {
     // R16: `ap gate merge` is removed and answered `usage` (exit 2), while `ap gate` stays.
     let gate_merge = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["gate", "merge"])
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -4807,6 +4809,7 @@ fn r14_no_admin() {
     // `ap gate` without `merge` still reads stdin and validates the gate request.
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["gate"])
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

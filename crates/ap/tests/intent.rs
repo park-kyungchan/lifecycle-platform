@@ -807,6 +807,7 @@ fn ap(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Value) {
         .arg("intent")
         .args(args)
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .env_remove("ONT_ROLE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

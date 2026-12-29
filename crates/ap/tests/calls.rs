@@ -34,15 +34,86 @@ fn format_filters_word_and_options() {
         (&v["word"], &v["options"], &v["session"]),
         (&json!("check-design"), &json!(["strict"]), &json!("s-1:a"))
     );
-    let many: Vec<&OsStr> = std::iter::repeat_n(OsStr::new("--opt"), 20).collect();
+    let many: Vec<&OsStr> = std::iter::repeat_n(OsStr::new("--text"), 20).collect();
     let v2 = parse(&format_line(at.clone(), "status", &many, None));
     assert_eq!(
         (&v2["word"], v2["options"].as_array().map(Vec::len)),
         (&Value::Null, Some(16))
     );
-    let long = "a".repeat(65);
-    let v3 = parse(&format_line(at, "status", &[OsStr::new(&long)], None));
-    assert_eq!(v3["word"], Value::Null);
+    // Keys, names of people, bare relative paths, and unknown verbs are never logged as `word`.
+    for (verb, arg) in [
+        ("status", "alpha-report"),
+        ("status", "beta-index"),
+        ("status", "u-draft"),
+        ("status", "alice"),
+        ("explain", "deliver"),
+        ("check", "my-repo"),
+        ("fn", "sql_open_questions"),
+        ("unknown", "check-design"),
+    ] {
+        let row = parse(&format_line(at.clone(), verb, &[OsStr::new(arg)], None));
+        assert_eq!(row["word"], Value::Null, "{verb} {arg}");
+    }
+    // Option values starting with `--` and unknown options are never logged as `options`.
+    let r_private = parse(&format_line(
+        at.clone(),
+        "check",
+        &[".", "--reason", "--private-note"].map(OsStr::new),
+        None,
+    ));
+    assert_eq!(r_private["options"], json!(["reason"]));
+    let r_known_val = parse(&format_line(
+        at.clone(),
+        "check",
+        &[".", "--reason", "--here", "--no-wait"].map(OsStr::new),
+        None,
+    ));
+    assert_eq!(r_known_val["options"], json!(["reason", "no-wait"]));
+    let r_policy = parse(&format_line(
+        at.clone(),
+        "policy",
+        &["guard", "--base", "--verify-store", "--head", "/b"].map(OsStr::new),
+        None,
+    ));
+    assert_eq!(
+        (&r_policy["word"], &r_policy["options"]),
+        (&json!("guard"), &json!(["base", "head"]))
+    );
+    let r_status_brief = parse(&format_line(
+        at.clone(),
+        "status",
+        &[
+            "--brief",
+            "my-intent",
+            "--directory",
+            "--text",
+            "--store",
+            "/s",
+        ]
+        .map(OsStr::new),
+        None,
+    ));
+    assert_eq!(
+        (&r_status_brief["word"], &r_status_brief["options"]),
+        (&Value::Null, &json!(["brief", "directory", "store"]))
+    );
+    let r_status_flag_after_brief = parse(&format_line(
+        at.clone(),
+        "status",
+        &["--brief", "--text"].map(OsStr::new),
+        None,
+    ));
+    assert_eq!(
+        r_status_flag_after_brief["options"],
+        json!(["brief", "text"])
+    );
+    let r_unknown_opt = parse(&format_line(
+        at,
+        "status",
+        &["--private-flag", "--strict"].map(OsStr::new),
+        None,
+    ));
+    assert_eq!(r_unknown_opt["options"], json!([]));
 }
 
 #[test]
@@ -73,6 +144,15 @@ fn append_mode_rotate_and_symlink() {
     assert!(fs::write(&target, "keep").is_ok() && symlink(&target, &link).is_ok());
     append_at(&link, "{\"c\":3}\n");
     assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("keep"));
+    // FIFO is never written to.
+    let fifo = dir.join("pipe.jsonl");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+    );
+    append_at(&fifo, "{\"d\":4}\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -103,6 +183,14 @@ fn cli_logs_known_verb_and_ignores_errors() {
         Command::new(bin)
             .arg("version")
             .env("AP_CALLS_LOG", dir.join("no/such/calls.jsonl"))
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+    );
+    // Empty AP_CALLS_LOG disables logging.
+    assert!(
+        Command::new(bin)
+            .arg("version")
+            .env("AP_CALLS_LOG", "")
             .output()
             .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
     );

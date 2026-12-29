@@ -45,7 +45,10 @@ impl Drop for Scratch {
 
 fn ap_evolve(args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ap"));
-    cmd.arg("evolve").args(args).stdin(Stdio::null());
+    cmd.arg("evolve")
+        .args(args)
+        .env("AP_CALLS_LOG", "")
+        .stdin(Stdio::null());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -736,6 +739,7 @@ fn r7_help_and_readme_document_evolve() {
     );
     let top = Command::new(env!("CARGO_BIN_EXE_ap"))
         .arg("--help")
+        .env("AP_CALLS_LOG", "")
         .stdin(Stdio::null())
         .output()
         .unwrap();
