@@ -5489,7 +5489,7 @@ fn r28_r29_the_clones_are_those_of_the_host_s_request() {
     assert_eq!(UNIT_DIR, "/etc/systemd/system");
 }
 
-// ---- pc down (R30).
+// ---- check fallback (R58).
 
 fn pc_policy(f: &mut F) {
     set_policy(
@@ -5497,7 +5497,7 @@ fn pc_policy(f: &mut F) {
         json!({"hosts": {"pc": {"ssh": "agent@ap-checks", "work": "/invented/work", "busy_load": 0.5}}}),
     );
 }
-/// A line of the checks log ending at `end`, with the members R30 must never repeat planted.
+/// A line of the checks log ending at `end`, with the members R58 must never repeat planted.
 fn checks_line(end: u64, host: &str, reason: Value) -> String {
     json!({"start": utc(end - 5), "end": utc(end), "seconds": 5.0, "host": host, "reason": reason,
         "dir": "/planted/dir-7", "repository": "planted-owner/planted-repo", "head": "c".repeat(40),
@@ -5505,7 +5505,10 @@ fn checks_line(end: u64, host: &str, reason: Value) -> String {
         "pc_available_mb": 4096})
     .to_string()
 }
-/// A line of the door's record arriving at `at` and closed `ms` milliseconds later.
+fn put(f: &mut F, path: &str, lines: &[String]) {
+    f.files
+        .insert(path.into(), format!("{}\n", lines.join("\n")).into_bytes());
+}
 // spec: specs/ap/watch.md#R58
 // spec: specs/ap/watch.md#R7
 #[test]
@@ -5598,6 +5601,136 @@ fn r58_checks_that_did_not_run_count_and_are_not_said_to_have_run_here() {
             utc(now - 6_000)
         )
     );
+}
+
+// spec: specs/ap/watch.md#R58
+// spec: specs/ap/watch.md#R7
+#[test]
+fn r58_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves_it_open() {
+    let key = k("host", "check fallback");
+    let mut f = F::quiet();
+    f.at(10);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[
+            checks_line(now - 60, "local", json!("pc_unreachable")),
+            checks_line(now - 50, "local", json!("pc_unreachable")),
+            checks_line(now - 40, "local", json!("pc_unreachable")),
+        ],
+    );
+    let open = stored(
+        "host",
+        "check fallback: no worker took these checks",
+        "act",
+        "open",
+        now - 7_200,
+    );
+    f.plant(&key, open);
+    f.reset();
+    // No policy file: unknown, `host` reads, nothing is changed and no checks log is read.
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    assert_eq!(f.actions(), vec![]);
+    assert_eq!(f.finding(&key)["state"], "open");
+    // A policy that does not parse: the same.
+    f.policy = Some(PathBuf::from("/invented/policy.json"));
+    f.files
+        .insert("/invented/policy.json".into(), b"{not json".to_vec());
+    f.at(11);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    assert!(f.actions().iter().all(|(_, k)| k != &key));
+    assert_eq!(f.finding(&key)["state"], "open");
+    // A policy without `hosts.pc` (or whose `hosts.pc` is no object): known, no signal, closed.
+    for policy in [
+        json!({}),
+        json!({"hosts": {}}),
+        json!({"hosts": {"pc": null}}),
+    ] {
+        set_policy(&mut f, policy);
+        f.plant(
+            &key,
+            stored(
+                "host",
+                "check fallback: no worker took these checks",
+                "act",
+                "open",
+                now - 7_200,
+            ),
+        );
+        f.reset();
+        f.at(12);
+        let v = f.pass_close2();
+        assert!(v["closed"].as_array().unwrap().contains(&json!(key)), "{v}");
+        let reads = f.reads.borrow();
+        assert!(!reads.iter().any(|p| p == CHECKS_LOG), "{reads:?}");
+    }
+}
+
+// spec: specs/ap/watch.md#R58
+#[test]
+fn r58_the_evidence_holds_no_byte_of_a_planted_dir_command_or_repository() {
+    let key = k("host", "check fallback");
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(20);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[
+            checks_line(now - 60, "local", json!("pc_lost")),
+            checks_line(now - 50, "local", json!("pc_lost")),
+            checks_line(now - 40, "local", json!("pc_lost")),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(f.finding(&key)["state"], "open", "{v}");
+    let o = f.finding(&key);
+    let text = format!("{} {}", o["summary"], o["evidence"]);
+    for planted in [
+        "/planted", "planted-", "run-9", "cccccccc", "--flag", "pc_cpus", "pc_load", "4096",
+    ] {
+        assert!(!text.contains(planted), "{planted} in {text}");
+    }
+}
+
+// spec: specs/ap/watch.md#R58
+#[test]
+fn r58_a_record_that_exists_and_cannot_be_read_makes_host_unreadable() {
+    let key = k("host", "check fallback");
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(20);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[checks_line(now - 60, "local", json!("pc_unreachable"))],
+    );
+    f.unreadable.insert(CHECKS_LOG.into());
+    f.plant(
+        &key,
+        stored(
+            "host",
+            "check fallback: no worker took these checks",
+            "act",
+            "open",
+            now - 7_200,
+        ),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "unreadable", "{v}");
+    assert!(v["closed"].as_array().unwrap().is_empty(), "{v}");
+    assert!(f.finding(&k("host", "unreadable"))["summary"].is_string());
+    assert_eq!(f.finding(&key)["state"], "open");
+    // A record that does not exist adds nothing and is no cause of `unreadable`.
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
 }
 
 fn apcheck_policy(f: &mut F) {
@@ -10973,6 +11106,59 @@ fn w16_r56_pre_upgrade_open_info_not_regated_and_warn_state_loads() {
     let _ = f.pass();
     assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
     assert_eq!(f.finding(&key)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_unopened_info_unknown_family_freezes_streak() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let key = k("checks", &format!("settings {repo} ruleset:extra"));
+    let write_settings = |f: &F| {
+        let v = json!({
+            "read_at": utc(f.now()),
+            "exit": 1,
+            "cause": Value::Null,
+            "answer": {"mode": "check", "repositories": [{
+                "repository": repo,
+                "result": "differs",
+                "code": Value::Null,
+                "differences": [{"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}],
+                "undo": null
+            }]},
+            "last_good": Value::Null,
+            "last_good_repos": {}
+        });
+        std::fs::write(f.dir.join("settings.json"), format!("{v}\n")).unwrap();
+    };
+    // Pass 1: 1st Info breach (N_open = 2 defers opening, breach_streak = 1 saved with family).
+    write_settings(&f);
+    f.at(5);
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+    assert_eq!(
+        f.state()["hysteresis"][&key]["family"],
+        format!("settings {repo}")
+    );
+
+    // Pass 2: no policy file -> `settings` is unknown; unopened streak must freeze, not prune.
+    f.policy = None;
+    f.at(10);
+    let v2 = f.pass();
+    assert_eq!(v2["detectors"]["checks"]["state"], "ok", "{v2}");
+    assert!(
+        !v2["opened"].as_array().unwrap().contains(&json!(key)),
+        "{v2}"
+    );
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+
+    // Pass 3: policy returns + 2nd breach -> opens immediately (streak reached 2).
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    write_settings(&f);
+    f.at(15);
+    let v = f.pass();
+    assert!(v["opened"].as_array().unwrap().contains(&json!(key)), "{v}");
 }
 
 // spec: specs/ap/watch.md#R57

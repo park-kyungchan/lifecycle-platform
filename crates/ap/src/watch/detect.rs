@@ -272,7 +272,7 @@ pub(crate) fn delivery(
                 "same" | "installed" => {}
                 "unreachable" => {
                     // Intermittent spoke offline: preserve prior blocked state and findings without
-                    // falsely closing them; reachability is covered by `pc down` (R30).
+                    // falsely closing them; `pc down` (R30) is retired.
                     r.unknown.push("pc".into());
                     pc_blocked = prior_pc_blocked;
                 }
@@ -549,7 +549,11 @@ fn check_fallback(
     policy: &Result<Option<Value>, String>,
     r: &mut Read,
 ) -> Result<(), String> {
-    if !matches!(policy, Ok(Some(p)) if p["hosts"]["pc"].is_object()) {
+    let Ok(Some(p)) = policy else {
+        r.unknown.push("check fallback".into());
+        return Ok(());
+    };
+    if !p["hosts"]["pc"].is_object() {
         return Ok(());
     }
     let log = text(s, CHECKS_LOG)?.unwrap_or_default();
