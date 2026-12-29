@@ -2438,13 +2438,48 @@ fn r10_an_absent_last_json_makes_delivery_unreadable() {
 #[test]
 fn r11_failed_units_except_those_of_delivery_and_records() {
     let mut f = F::quiet();
+    let t = f.now() - 60;
     probe(&mut f, "ap-deliver.service");
     probe(&mut f, "ont-backup.service");
     probe(&mut f, "ap-pg-dump.service");
     probe(&mut f, "ap-pg-dump-hot.service");
     probe(&mut f, "nginx.service");
+    // In the ordinary case `records` yields a signal for each failed dump unit, so `services` sets
+    // `failed <unit>` aside (one failure, one finding).
+    let inv_d = "99999999999944448888aaaaaaaa0001";
+    let inv_h = "99999999999944448888aaaaaaaa0002";
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&[
+            j_start("ap-pg-dump.service", inv_d, t, "rd1"),
+            j_failed("ap-pg-dump.service", inv_d, t + 2, "rd2", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&[
+            j_start("ap-pg-dump-hot.service", inv_h, t, "rh1"),
+            j_failed("ap-pg-dump-hot.service", inv_h, t + 2, "rh2", "exit-code"),
+        ]
+        .join("\n")),
+    );
     let v = f.pass();
-    assert_eq!(v["opened"], json!([k("services", "failed nginx.service")]));
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        opened,
+        BTreeSet::from([
+            k("services", "failed nginx.service"),
+            k("records", "pass unit ap-pg-dump.service exit-code"),
+            k("records", "pass unit ap-pg-dump-hot.service exit-code"),
+        ]),
+        "{v}"
+    );
 }
 
 // spec: specs/ap/watch.md#R11
@@ -11423,4 +11458,182 @@ fn accounts_makes_no_run_search_and_compliance_uses_24h_window() {
     assert_eq!(run_ge.len(), 1, "{run_ge:?}");
     let since = epoch(&run_ge[0]).unwrap();
     assert_eq!((BASE + 300).saturating_sub(since), 86_400, "{run_ge:?}");
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn dump_unfinished_invocation_before_failed_one_falls_back_to_services() {
+    let mut f = F::quiet();
+    let t = f.now() - 120;
+    let inv_open = "88888888888844448888aaaaaaaa0001";
+    let inv_fail = "88888888888844448888aaaaaaaa0002";
+    probe(&mut f, "ap-pg-dump.service");
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&[
+            j_start("ap-pg-dump.service", inv_open, t, "u1"),
+            j_start("ap-pg-dump.service", inv_fail, t + 10, "u2"),
+            j_failed("ap-pg-dump.service", inv_fail, t + 12, "u3", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    let kd = k("services", "failed ap-pg-dump.service");
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn dump_failed_with_journal_missing_unit_falls_back_to_services() {
+    let mut f = F::quiet();
+    probe(&mut f, "ap-pg-dump.service");
+    f.journalctl_out.insert("ap-pg-dump.service".into(), ok(""));
+    let kd = k("services", "failed ap-pg-dump.service");
+    let v = f.pass();
+    assert_eq!(v["detectors"]["records"]["state"], "ok", "{v}");
+    assert_eq!(v["opened"], json!([kd]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_and_still_holding_stays_silent() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["reopened"], json!([]), "{v2}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_breach_again_reopens_and_rings_and_can_be_dismissed() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    // Clean pass ends the dismissal in the store.
+    f.df = " Avail\n20000M\n".into();
+    f.at(10);
+    let v3 = f.pass();
+    assert_eq!(v3["closed"], json!([kd]), "{v3}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Breach after the clean pass is a new incident: reopens, rings, and can be dismissed again.
+    f.df = " Avail\n7317M\n".into();
+    f.at(15);
+    let v4 = f.pass();
+    assert_eq!(v4["reopened"], json!([kd]), "{v4}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], false);
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(20);
+    let v5 = f.pass();
+    assert_eq!(v5["reopened"], json!([]), "{v5}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_lost_state_breach_again_reopens_and_rings() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.pass();
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    // Losing state.json while still holding must not reopen a dismissed finding.
+    std::fs::remove_file(f.dir.join("state.json")).unwrap();
+    f.at(10);
+    let vh = f.pass();
+    assert_eq!(vh["reopened"], json!([]), "{vh}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Clean pass closes the dismissed finding; losing state.json before the next breach must not
+    // silence the new incident.
+    f.df = " Avail\n20000M\n".into();
+    f.at(15);
+    let vc = f.pass();
+    assert_eq!(vc["closed"], json!([kd]), "{vc}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    std::fs::remove_file(f.dir.join("state.json")).unwrap();
+
+    f.df = " Avail\n7317M\n".into();
+    f.at(20);
+    let vb = f.pass();
+    assert_eq!(vb["reopened"], json!([kd]), "{vb}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_while_family_unknown_stops_ringing_at_that_pass() {
+    let mut f = F::quiet();
+    f.deliver.as_mut().unwrap()["end"] = json!("failed");
+    f.deliver.as_mut().unwrap()["code"] = json!("x_y");
+    let ke = k("delivery", "end failed x_y");
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([ke]), "{v1}");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "x_y"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&ke]["dismissed"], false);
+
+    // Dismiss the finding, then make `end` unknown (no prior `delivery` state + `build_busy` < 30m)
+    // while keeping the existing `hysteresis` entry with `dismissed: false`.
+    f.findings.get_mut(&ke).unwrap()["state"] = json!("dismissed");
+    let mut st = f.state();
+    st.as_object_mut().unwrap().remove("delivery");
+    std::fs::write(f.dir.join("state.json"), format!("{st}\n")).unwrap();
+    f.deliver.as_mut().unwrap()["end"] = json!("refused");
+    f.deliver.as_mut().unwrap()["code"] = json!("build_busy");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["detectors"]["delivery"]["state"], "ok", "{v2}");
+    assert_eq!(f.finding(&ke)["state"], "dismissed");
+    assert_eq!(f.state()["hysteresis"][&ke]["dismissed"], true);
+    assert_eq!(f.alerts(), json!([]));
 }

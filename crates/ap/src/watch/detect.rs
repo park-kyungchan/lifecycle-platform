@@ -25,8 +25,8 @@ const COVERED: [&str; 4] = [
     "ap-pg-dump.service",
     "ap-pg-dump-hot.service",
 ];
-/// The dump units `services` delegates to `records`, falling back to `failed <unit>` when
-/// `records` cannot read its sources or fails to ingest that unit's journal.
+/// The dump units `services` delegates to `records`, falling back to `failed <unit>` whenever
+/// `records` cannot read its sources or yields no signal for that unit in this pass.
 const DUMP_COVERED: [&str; 2] = ["ap-pg-dump.service", "ap-pg-dump-hot.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
@@ -391,7 +391,7 @@ fn timestamp(t: &str) -> Result<Option<u64>, String> {
 }
 /// `services` (R11): the failed units and the timers that did not fire.
 /// Returns the reading alongside fallback `failed <unit>` signals for `DUMP_COVERED` units so
-/// `pass` can emit them when `records` fails or cannot ingest a dump unit's journal.
+/// `pass` can emit them when `records` fails or yields no signal for that unit in this pass.
 pub(crate) fn services(s: &mut impl System, now: u64) -> (Reading, Vec<(String, Signal)>) {
     let mut dump_fallback = Vec::new();
     let reading = services_read(s, now, &mut dump_fallback);
@@ -623,7 +623,7 @@ pub(crate) fn records(
     now: u64,
     prior: Option<&Value>,
     pass_failed: &mut Vec<Value>,
-    dump_read_failed: &mut Vec<&'static str>,
+    dump_signaled: &mut Vec<&'static str>,
 ) -> Reading {
     let mut r = Read::default();
     let last = record(s, BACKUP)?;
@@ -739,8 +739,8 @@ pub(crate) fn records(
             pass_failed,
         );
         observed |= ingested.observed;
-        if ingested.read_failed && DUMP_COVERED.contains(&service) {
-            dump_read_failed.push(service);
+        if ingested.signaled && DUMP_COVERED.contains(&service) {
+            dump_signaled.push(service);
         }
     }
     if !observed {
@@ -1162,8 +1162,10 @@ fn mark_pass_unknown(r: &mut Read) {
     }
 }
 
-fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) {
+fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) -> bool {
+    let mut emitted = false;
     for (sig, ev) in active {
+        emitted = true;
         let evidence = ev.as_str().unwrap_or_default().to_owned();
         if let Some(existing) = r.signals.iter_mut().find(|s| s.signature == *sig) {
             if !evidence.is_empty() && !existing.evidence.contains(&evidence) {
@@ -1182,6 +1184,7 @@ fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &
         r.signals
             .push(Signal::new(sig.clone(), Severity::Act, &what, evidence));
     }
+    emitted
 }
 
 fn write_pass_state(
@@ -1204,7 +1207,7 @@ fn write_pass_state(
 
 struct PassIngest {
     observed: bool,
-    read_failed: bool,
+    signaled: bool,
 }
 
 /// Ingest journald invocations for `service` by cursor into `record_service_pass` and emit
@@ -1294,13 +1297,10 @@ fn ingest_pass(
     };
     let Ok(journal) = out else {
         mark_pass_unknown(r);
-        emit_pass_active(service, &active, r);
+        let signaled = emit_pass_active(service, &active, r);
         let observed = !seen.is_empty() || !active.is_empty();
         write_pass_state(state, state_prefix, cursor, seen, active);
-        return PassIngest {
-            observed,
-            read_failed: true,
-        };
+        return PassIngest { observed, signaled };
     };
     let mut invocations = parse_journal_invocations(service, &journal);
     // The delivery unit runs its command twice (`specs/ap/deliver.md` R84): a run that has not
@@ -1401,12 +1401,9 @@ fn ingest_pass(
         mark_pass_unknown(r);
     }
     let observed = !seen.is_empty() || !active.is_empty();
-    emit_pass_active(service, &active, r);
+    let signaled = emit_pass_active(service, &active, r);
     write_pass_state(state, state_prefix, cursor, seen, active);
-    PassIngest {
-        observed,
-        read_failed: record_failed,
-    }
+    PassIngest { observed, signaled }
 }
 
 #[cfg(test)]

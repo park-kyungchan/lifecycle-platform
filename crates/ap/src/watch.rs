@@ -697,6 +697,17 @@ enum Done {
     Reopened,
     Closed,
 }
+/// True for a legacy `transcripts` `secret <form>` summary lacking the 16-hex path digest (R50).
+fn is_legacy_transcript(summary: &str) -> bool {
+    let sig = summary.split(':').next().unwrap_or(summary);
+    sig.starts_with("secret ")
+        && !sig.rsplit(' ').next().is_some_and(|last| {
+            last.len() == 16
+                && last
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+}
 /// The subject a signal's finding names (R32): the host `local` for a signal of the detector
 /// `host`; none for another detector.
 fn subject(detector: &str, _sig: &Signal) -> Option<Value> {
@@ -945,7 +956,13 @@ impl Pass {
             let fam = family(d, summary).unwrap_or_default();
             let known = fam.is_empty() || !family_unknown(d, unknown, &fam);
             if !known {
-                // Unknown family: freeze both streaks (R56).
+                // Unknown family: freeze both streaks (R56), but sync `dismissed` from the store
+                // so a dismissed finding stops ringing in `alerts.json` at this pass (R57).
+                if let Some(state) = f["state"].as_str()
+                    && let Some(streak) = self.hysteresis.get_mut(key)
+                {
+                    streak.dismissed = !matches!(state, "open" | "planned" | "closed");
+                }
                 continue;
             }
             if live {
@@ -975,6 +992,41 @@ impl Pass {
                     let reason = format!("not seen by ap watch {d} at {}", self.at);
                     let p = json!({"finding": id("finding", key), "reason": reason});
                     if self.apply(s, "close_finding", key, p, Some(Done::Closed)) {
+                        self.hysteresis.remove(key);
+                    }
+                }
+            } else if f["state"].as_str() == Some("dismissed")
+                && f["kind"] != "lesson"
+                && !RETIRED.contains(&d)
+                && !(d == "transcripts" && is_legacy_transcript(summary))
+            {
+                // A dismissal lasts only for the incident (R5, R57): once a clean pass with a known
+                // family arrives, reopen and close the finding so a later breach opens a new
+                // incident even if `state.json` is lost.
+                let reason = format!("not seen by ap watch {d} at {}", self.at);
+                let evidence = f["evidence"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                    .map(|e| cut(e, EVIDENCE))
+                    .unwrap_or_else(|| reason.clone());
+                let mut p = json!({
+                    "finding": id("finding", key),
+                    "evidence": evidence,
+                });
+                if !summary.is_empty() {
+                    p["summary"] = json!(cut(summary, SUMMARY));
+                }
+                if d == "host"
+                    && let Some(subject) = store::subject_of("host", "local")
+                {
+                    p["subject"] = subject.to_value();
+                }
+                if self.apply(s, actions::ReopenFinding::NAME, key, p, None) {
+                    let cp = json!({
+                        "finding": id("finding", key),
+                        "reason": reason,
+                    });
+                    if self.apply(s, actions::CloseFinding::NAME, key, cp, Some(Done::Closed)) {
                         self.hysteresis.remove(key);
                     }
                 }
@@ -1081,7 +1133,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let mut runs_cache: accounts::RunsCache = None;
     let mut pass_failed: Vec<Value> = vec![];
     let mut dump_fallback: Vec<(String, Signal)> = vec![];
-    let mut dump_read_failed: Vec<&'static str> = vec![];
+    let mut dump_signaled: Vec<&'static str> = vec![];
     for d in PASS_ORDER {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d), &mut pass_failed),
@@ -1092,9 +1144,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
                 reading
             }
             "host" => detect::host(s, now, &policy),
-            "records" => {
-                detect::records(s, now, member(d), &mut pass_failed, &mut dump_read_failed)
-            }
+            "records" => detect::records(s, now, member(d), &mut pass_failed, &mut dump_signaled),
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
@@ -1106,13 +1156,13 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         };
         readings.push((d, reading));
     }
-    // If `records` could not read its sources or failed to ingest a dump unit's journal, fall back
-    // to `services`'s `failed <unit>` signal for the affected dump unit (R11, R13).
+    // Set `failed <unit>` aside only when `records` is readable and yields a signal for that very
+    // unit in this pass (R11, R13).
     if !dump_fallback.is_empty() {
         let records_err = readings.iter().any(|(d, r)| *d == "records" && r.is_err());
         if let Some((_, Ok(sr))) = readings.iter_mut().find(|(d, _)| *d == "services") {
             for (unit, sig) in dump_fallback {
-                if records_err || dump_read_failed.contains(&unit.as_str()) {
+                if records_err || !dump_signaled.contains(&unit.as_str()) {
                     sr.signals.push(sig);
                 }
             }
