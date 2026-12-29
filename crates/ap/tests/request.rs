@@ -2606,6 +2606,39 @@ fn agy_record() -> String {
         home.to_str().unwrap()
     )
 }
+fn agy_history_path(record: &str) -> String {
+    let (before, _) = record.split_once("/brain/").unwrap();
+    format!("{before}/history.jsonl")
+}
+fn agy_conv_of(record: &str) -> &str {
+    let (_, rest) = record.split_once("/brain/").unwrap();
+    rest.split('/').next().unwrap()
+}
+fn agy_full_path(record: &str) -> String {
+    let (dir, _) = record.rsplit_once('/').unwrap();
+    format!("{dir}/transcript_full.jsonl")
+}
+fn agy_history_entry(conv: &str, display: &str, at: &str, as_string: bool) -> Value {
+    let stamp = if at.len() == 19 {
+        format!("{at}Z")
+    } else {
+        at.to_owned()
+    };
+    let ms = ap::watch::epoch(&stamp).unwrap() * 1000;
+    let ts = if as_string {
+        json!(ms.to_string())
+    } else {
+        json!(ms)
+    };
+    json!({"display": display, "timestamp": ts, "workspace": "/w/work", "conversationId": conv})
+}
+fn push_agy_history(f: &mut F, record: &str, display: &str, at: &str) {
+    let path = agy_history_path(record);
+    let conv = agy_conv_of(record).to_owned();
+    let mut line = serde_json::to_vec(&agy_history_entry(&conv, display, at, true)).unwrap();
+    line.push(b'\n');
+    f.files.entry(path).or_default().extend(line);
+}
 // spec: specs/ap/request.md#R33
 // spec: specs/ap/request.md#R27
 // spec: specs/ap/request.md#R28
@@ -2776,9 +2809,30 @@ fn r33_words_from_reads_the_words_of_a_commands_line() {
         assert_eq!(from_record_words(&rec, AT), said);
     }
     let agy = |c: &str| json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-11-16T05:00:00Z", "content": c});
-    let rec = lines(&[agy("<USER_REQUEST>\n/plan do it\n</USER_REQUEST>")]);
-    assert_eq!(from_record_words(&rec, AT), "/plan do it");
-    assert_eq!(from_record_words(&lines(&[agy("/tmp")]), AT), "/tmp");
+    for (content, expected, slash) in [
+        (
+            "<USER_REQUEST>\n/plan do it\n</USER_REQUEST>",
+            "/plan do it",
+            true,
+        ),
+        ("/tmp", "/tmp", false),
+    ] {
+        let mut f = F::new();
+        f.files.insert(agy_record(), lines(&[agy(content)]));
+        let mut entry = agy_history_entry("conv-1", expected, "2026-11-16T05:00:00Z", true);
+        if slash {
+            entry["type"] = json!("slash_command");
+        }
+        f.files
+            .insert(agy_history_path(&agy_record()), lines(&[entry]));
+        let q = json!({
+            "op": "record", "request_id": "agy-cmd", "agent": "lead", "session": "conv-1",
+            "runtime": "agy", "topic": "walk/one", "kind": "order", "reading": "the reading",
+            "words_from": {"record": agy_record(), "at": AT}
+        });
+        run(&mut f, &q);
+        assert_eq!(applied_params(&f, "record_request")["words"], expected);
+    }
     // A command without words is no words of the user.
     for bare in [commanded(T, "/lead", None), commanded(T, "/lead", Some(""))] {
         let mut f = F::new();
@@ -2802,14 +2856,22 @@ fn r33_antigravity_records_the_whole_line() {
             let held = lines(&[line(&content)]);
             let mut f = F::new();
             f.files.insert(agy_record(), held.clone());
+            push_agy_history(&mut f, &agy_record(), said, "2026-11-16T05:00:00Z");
             let message = injected(&mut f, &agy_record(), said);
             assert!(message.contains("(verified, unrouted)"), "{message}");
             assert_eq!(stored(f.request("rq3")), whole(said, true));
-            assert_eq!(from_record_words(&held, AT), said);
+            let q = json!({
+                "op": "record", "request_id": "agy-r33", "agent": "lead", "session": "conv-1",
+                "runtime": "agy", "topic": "walk/one", "kind": "order", "reading": "the reading",
+                "words_from": {"record": agy_record(), "at": AT}
+            });
+            run(&mut f, &q);
+            assert_eq!(applied_params(&f, "record_request")["words"], said);
             // Unverified first; a line of the remainder verifies nothing, the line itself does.
             let mut f = F::new();
             let message = injected(&mut f, &agy_record(), said);
             assert!(message.contains("(unverified, unrouted)"), "{message}");
+            push_agy_history(&mut f, &agy_record(), said, "2026-11-16T05:00:00Z");
             let (_, rest) = said.split_once(' ').unwrap();
             for (held, verified) in [(lines(&[line(rest)]), false), (held, true)] {
                 f.files.insert(agy_record(), held);
@@ -3752,6 +3814,12 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     );
     f.files
         .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+    push_agy_history(
+        &mut f,
+        &agy_record,
+        "ship stage 2b cleanly",
+        "2026-11-16T03:04:05Z",
+    );
 
     // 1. R25 + R7(d): explicit hookless `ap request` reads verified words from Antigravity transcript.jsonl,
     // while refusing `.gemini/antigravity-cli/antigravity-oauth-token` and `.gemini/config/...`.
@@ -3880,6 +3948,12 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     );
     f.files
         .insert(agy_record_2.clone(), transcript_2.as_bytes().to_vec());
+    push_agy_history(
+        &mut f,
+        &agy_record_2,
+        "brand new unverified prompt",
+        "2026-11-17T12:00:00Z",
+    );
     let unv_key_before = f
         .requests()
         .into_iter()
@@ -4351,6 +4425,12 @@ fn r25_admits_agy_account_brain_transcripts_and_refuses_traversal() {
         );
         f.files
             .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+        push_agy_history(
+            &mut f,
+            &agy_record,
+            "approve helium policy",
+            "2026-11-16T03:04:05Z",
+        );
         let q = json!({
             "op": "record", "request_id": format!("agy-acct-{i}"), "agent": "lead", "session": format!("conv-{i}"),
             "runtime": "agy", "topic": "ws-wc", "kind": "order", "reading": "Approve Helium.",
@@ -4501,6 +4581,7 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
     );
     f.files
         .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+    push_agy_history(&mut f, &agy_record, inner_words, "2026-11-16T03:04:05Z");
 
     // (a) PreInvocation matches `<USER_REQUEST>\n...\n</USER_REQUEST>` and records verified
     // with the exact unwrapped inner words (R10: no trimming/normalization).
@@ -4567,6 +4648,7 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
     );
     f.files
         .insert(agy_record_2.clone(), transcript_2.as_bytes().to_vec());
+    push_agy_history(&mut f, &agy_record_2, stop_words, "2026-11-17T12:00:00Z");
     let stop = json!({
         "hookEventName": "Stop",
         "conversationId": "conv-env-2",
@@ -4907,6 +4989,7 @@ fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_st
     });
     f.files
         .insert(agy_rec.clone(), format!("{agy_line}\n").into_bytes());
+    push_agy_history(&mut f, &agy_rec, &prompt_with_code, "2026-11-17T12:00:00Z");
     let stop = json!({
         "hookEventName": "Stop",
         "conversationId": "conv-mask",
@@ -7081,4 +7164,255 @@ fn r28_an_owner_line_answered_before_said_at_does_not_settle_a_later_request() {
         whole("mid-turn msg", true),
         "(c) mid-turn queued verified"
     );
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R30
+#[test]
+fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
+    let words = "keep literal </USER_REQUEST> inside\nand verify";
+    let wrapped = format!(
+        "<USER_REQUEST>\n{words}\n</USER_REQUEST>\n\
+         <ADDITIONAL_METADATA>\nlocal time note\n</ADDITIONAL_METADATA>  \n\
+         <USER_SETTINGS_CHANGE>\nsetting note\n</USER_SETTINGS_CHANGE>\n"
+    );
+    let reversed = format!(
+        "<USER_REQUEST>\n{words}\n</USER_REQUEST>\n\
+         <USER_SETTINGS_CHANGE>\nsetting note\n</USER_SETTINGS_CHANGE>\n\
+         <ADDITIONAL_METADATA>\nlocal time note\n</ADDITIONAL_METADATA>\n\
+         <ADDITIONAL_METADATA>\nsecond note\n</ADDITIONAL_METADATA>"
+    );
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let full = agy_full_path(&record);
+    let from_agy = |rec: &str, at: &str| {
+        json!({
+            "op": "record", "request_id": "agy-mark", "agent": "lead", "session": "conv-1",
+            "runtime": "agy", "topic": "walk/one", "kind": "order", "reading": "the reading",
+            "words_from": {"record": rec, "at": at}
+        })
+    };
+    let line = |step: u64, content: &str, at: &str| {
+        json!({"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at, "content": content})
+    };
+
+    // 1. Both trailing envelopes (either order, repeated, whitespace between) and a literal
+    // `</USER_REQUEST>` inside the words verify in `record`, `PreInvocation` and `Stop`.
+    for (idx, content) in [wrapped.as_str(), reversed.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = F::new();
+        f.files.insert(
+            record.clone(),
+            lines(&[line(idx as u64, content, "2026-11-16T05:00:00Z")]),
+        );
+        let mut h = lines(&[agy_history_entry(
+            "conv-1",
+            words,
+            "2026-11-16T05:01:00Z",
+            idx == 0,
+        )]);
+        // Prepend a broken line and exercise numeric timestamp for idx == 1 (within 60 s).
+        h.splice(0..0, b"{not json\n".iter().copied());
+        f.files.insert(history.clone(), h);
+
+        let v = run(&mut f, &from_agy(&record, AT));
+        assert_eq!(v["words_verified"], true);
+        let key = v["request"].as_str().unwrap().to_owned();
+        assert_eq!(f.request(&key)["words"], words);
+
+        let message = injected(&mut f, &record, words);
+        assert!(message.contains("(verified, unrouted)"), "{message}");
+    }
+    // `Stop` upgrades an unverified request once transcript + history arrive with both envelopes.
+    let mut f = F::new();
+    let msg = injected(&mut f, &record, words);
+    assert!(msg.contains("(unverified, unrouted)"), "{msg}");
+    f.files.insert(
+        record.clone(),
+        lines(&[line(0, &wrapped, "2026-11-16T05:00:00Z")]),
+    );
+    f.files.insert(
+        history.clone(),
+        lines(&[agy_history_entry(
+            "conv-1",
+            words,
+            "2026-11-16T04:59:00Z",
+            false,
+        )]),
+    );
+    hook(
+        &mut f,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record}),
+    )
+    .unwrap();
+    assert_eq!(stored(&current(&f)), whole(words, true));
+
+    // 2. Without a history line, with another conversationId, with a display that differs, and
+    // 5 minutes away (either side): `words_from` refuses `words_not_found`, hooks stay unverified.
+    let rejects: [(&str, Option<Vec<u8>>); 5] = [
+        ("missing history", None),
+        (
+            "other conversationId",
+            Some(lines(&[agy_history_entry(
+                "conv-other",
+                words,
+                "2026-11-16T05:00:00Z",
+                true,
+            )])),
+        ),
+        (
+            "different display",
+            Some(lines(&[agy_history_entry(
+                "conv-1",
+                "other words",
+                "2026-11-16T05:00:00Z",
+                true,
+            )])),
+        ),
+        (
+            "5 minutes earlier",
+            Some(lines(&[agy_history_entry(
+                "conv-1",
+                words,
+                "2026-11-16T04:55:00Z",
+                true,
+            )])),
+        ),
+        (
+            "5 minutes later",
+            Some(lines(&[agy_history_entry(
+                "conv-1",
+                words,
+                "2026-11-16T05:05:00Z",
+                true,
+            )])),
+        ),
+    ];
+    for (label, hist_bytes) in rejects {
+        let mut f = F::new();
+        f.files.insert(
+            record.clone(),
+            lines(&[line(0, &wrapped, "2026-11-16T05:00:00Z")]),
+        );
+        if let Some(hb) = hist_bytes {
+            f.files.insert(history.clone(), hb);
+        }
+        assert_eq!(
+            refusal(&mut f, &from_agy(&record, AT)).code,
+            "words_not_found",
+            "{label}"
+        );
+        let msg = injected(&mut f, &record, words);
+        assert!(msg.contains("(unverified, unrouted)"), "{label}: {msg}");
+        hook(
+            &mut f,
+            None,
+            &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record}),
+        )
+        .unwrap();
+        assert_eq!(stored(&current(&f)), whole(words, false), "{label}");
+    }
+
+    // 3. Truncated `content`: verified when `transcript_full.jsonl` holds the same `step_index`,
+    // not counted when `transcript_full.jsonl` is absent or lacks that `step_index`.
+    let trunc = json!({
+        "step_index": 7, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+        "created_at": "2026-11-16T05:00:00Z", "content": "<USER_REQUEST>\ncut...",
+        "truncated_fields": ["content"]
+    });
+    let mut f = F::new();
+    f.files.insert(record.clone(), lines(&[trunc.clone()]));
+    f.files.insert(
+        full.clone(),
+        lines(&[line(7, &wrapped, "2026-11-16T05:00:00Z")]),
+    );
+    push_agy_history(&mut f, &record, words, "2026-11-16T05:00:00Z");
+    let v = run(&mut f, &from_agy(&record, AT));
+    assert_eq!(v["words_verified"], true);
+    let key = v["request"].as_str().unwrap().to_owned();
+    assert_eq!(f.request(&key)["words"], words);
+    let msg = injected(&mut f, &record, words);
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+    // Exactly 1 transcript + 1 history + 1 full read during PreInvocation (never double-read).
+    f.reads.set(0);
+    let _ = injected(&mut f, &record, words);
+    assert_eq!(f.reads.get(), 3, "sidecars read at most once per call");
+
+    for (label, full_bytes) in [
+        ("missing transcript_full", None),
+        (
+            "wrong step_index in transcript_full",
+            Some(lines(&[line(8, &wrapped, "2026-11-16T05:00:00Z")])),
+        ),
+    ] {
+        let mut f = F::new();
+        f.files.insert(record.clone(), lines(&[trunc.clone()]));
+        if let Some(fb) = full_bytes {
+            f.files.insert(full.clone(), fb);
+        }
+        push_agy_history(&mut f, &record, words, "2026-11-16T05:00:00Z");
+        assert_eq!(
+            refusal(&mut f, &from_agy(&record, AT)).code,
+            "words_not_found",
+            "{label}"
+        );
+        let msg = injected(&mut f, &record, words);
+        assert!(msg.contains("(unverified, unrouted)"), "{label}: {msg}");
+    }
+
+    // 4. Unreadable history file (PermissionDenied): `words_not_found` in `record`, unverified in hooks.
+    struct UnreadableHistory {
+        inner: F,
+        history: String,
+    }
+    impl System for UnreadableHistory {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == self.history {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.inner.read(path)
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut inner = F::new();
+    inner.files.insert(
+        record.clone(),
+        lines(&[line(0, &wrapped, "2026-11-16T05:00:00Z")]),
+    );
+    push_agy_history(&mut inner, &record, words, "2026-11-16T05:00:00Z");
+    let mut denied = UnreadableHistory {
+        inner,
+        history: history.clone(),
+    };
+    let e = execute(&mut denied, None, &from_agy(&record, AT)).expect_err("permission denied");
+    assert_eq!(e.code, "words_not_found");
+    let pre = json!({"hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"});
+    let out = hook(&mut denied, None, &pre).unwrap();
+    assert!(out.contains("(unverified, unrouted)"), "{out}");
+    hook(
+        &mut denied,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record}),
+    )
+    .unwrap();
+    assert_eq!(stored(&current(&denied.inner)), whole(words, false));
 }

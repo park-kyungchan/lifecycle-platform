@@ -333,18 +333,213 @@ fn lead_message(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
+const AGY_HISTORY_WINDOW_SECS: u64 = 60;
+const AGY_TRAILING_ENVELOPES: [(&str, &str); 2] = [
+    ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+    ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+];
+fn only_agy_envelopes(mut s: &str) -> bool {
+    loop {
+        s = s.trim_start();
+        if s.is_empty() {
+            return true;
+        }
+        let Some((open, close)) = AGY_TRAILING_ENVELOPES
+            .iter()
+            .copied()
+            .find(|(o, _)| s.starts_with(o))
+        else {
+            return false;
+        };
+        let rest = &s[open.len()..];
+        let Some((_, after)) = rest.split_once(close) else {
+            return false;
+        };
+        s = after;
+    }
+}
 /// Strips an outer Antigravity `<USER_REQUEST>` envelope from a `USER_INPUT` line's `content`
-/// without trimming or normalizing the inner user words (R7 (d), R10).
+/// when only whitespace and `<ADDITIONAL_METADATA>` or `<USER_SETTINGS_CHANGE>` envelopes follow
+/// the last matching `</USER_REQUEST>`, without trimming or normalizing the inner user words
+/// (R7 (d), R10). Any other form is returned unchanged.
 fn unwrap_agy_user_request(content: &str) -> &str {
-    content
-        .strip_prefix("<USER_REQUEST>\n")
-        .and_then(|s| s.strip_suffix("\n</USER_REQUEST>"))
-        .or_else(|| {
-            content
-                .strip_prefix("<USER_REQUEST>")
-                .and_then(|s| s.strip_suffix("</USER_REQUEST>"))
-        })
-        .unwrap_or(content)
+    let Some(body) = content.strip_prefix("<USER_REQUEST>") else {
+        return content;
+    };
+    let Some((close_at, _)) = body
+        .match_indices("</USER_REQUEST>")
+        .rev()
+        .find(|&(i, _)| only_agy_envelopes(&body[i + "</USER_REQUEST>".len()..]))
+    else {
+        return content;
+    };
+    let inner = &body[..close_at];
+    inner
+        .strip_prefix('\n')
+        .and_then(|s| s.strip_suffix('\n'))
+        .unwrap_or(inner)
+}
+struct AgyHistoryEntry {
+    conversation_id: String,
+    display: String,
+    timestamp_secs: u64,
+    is_slash_command: bool,
+}
+fn parse_agy_history(bytes: &[u8]) -> Vec<AgyHistoryEntry> {
+    let mut entries = Vec::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let (Some(conversation_id), Some(display)) =
+            (v["conversationId"].as_str(), v["display"].as_str())
+        else {
+            continue;
+        };
+        let Some(ms) = v["timestamp"]
+            .as_u64()
+            .or_else(|| v["timestamp"].as_str()?.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        entries.push(AgyHistoryEntry {
+            conversation_id: conversation_id.to_owned(),
+            display: display.to_owned(),
+            timestamp_secs: ms / 1000,
+            is_slash_command: v["type"] == "slash_command",
+        });
+    }
+    entries
+}
+fn agy_history_matches(
+    entries: &[AgyHistoryEntry],
+    conv: &str,
+    words: &str,
+    line_secs: u64,
+) -> bool {
+    let slash = slash_command(words).is_some();
+    let bounded = (!slash).then(|| bound(words.to_owned()));
+    entries.iter().any(|e| {
+        if e.conversation_id != conv
+            || e.timestamp_secs.abs_diff(line_secs) > AGY_HISTORY_WINDOW_SECS
+        {
+            return false;
+        }
+        if e.is_slash_command || slash {
+            e.display == words
+        } else {
+            bounded
+                .as_ref()
+                .is_some_and(|b| bound(e.display.clone()) == *b)
+        }
+    })
+}
+fn content_truncated(v: &Value) -> bool {
+    v["truncated_fields"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|f| f == "content"))
+}
+fn agy_full_path(path: &str) -> Option<String> {
+    let (dir, name) = path.rsplit_once('/')?;
+    (name != "transcript_full.jsonl").then(|| format!("{dir}/transcript_full.jsonl"))
+}
+fn parse_agy_full(bytes: &[u8]) -> std::collections::HashMap<u64, Value> {
+    let mut map = std::collections::HashMap::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if v["type"] == "USER_INPUT"
+            && let Some(step) = v["step_index"].as_u64()
+        {
+            map.insert(step, v);
+        }
+    }
+    map
+}
+/// Lazy per-call reader for Antigravity's `history.jsonl` and `transcript_full.jsonl` sidecars,
+/// reading each file at most once through the port's `read` and using only paths derived from
+/// an admitted record path (R7 (d), R25).
+struct AgySidecars<'a> {
+    read: &'a dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+    record_path: &'a str,
+    history_path: String,
+    conversation_id: &'a str,
+    history: std::cell::OnceCell<Option<Vec<AgyHistoryEntry>>>,
+    full: std::cell::OnceCell<Option<std::collections::HashMap<u64, Value>>>,
+}
+impl<'a> AgySidecars<'a> {
+    fn new(
+        target: (String, &'a str),
+        record_path: &'a str,
+        read: &'a dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+    ) -> Self {
+        let (history_path, conversation_id) = target;
+        Self {
+            read,
+            record_path,
+            history_path,
+            conversation_id,
+            history: std::cell::OnceCell::new(),
+            full: std::cell::OnceCell::new(),
+        }
+    }
+    fn resolve<'b>(&'b self, v: &'b Value) -> Option<&'b Value> {
+        if !content_truncated(v) {
+            return Some(v);
+        }
+        let step = v["step_index"].as_u64()?;
+        let map = self
+            .full
+            .get_or_init(|| {
+                let full_path = agy_full_path(self.record_path)?;
+                let bytes = (self.read)(&full_path).ok()?;
+                Some(parse_agy_full(&bytes))
+            })
+            .as_ref()?;
+        map.get(&step)
+    }
+    fn verified(&self, words: &str, time: &Value) -> bool {
+        let Some(line_secs) = record_epoch(time) else {
+            return false;
+        };
+        let Some(entries) = self
+            .history
+            .get_or_init(|| {
+                let bytes = (self.read)(&self.history_path).ok()?;
+                Some(parse_agy_history(&bytes))
+            })
+            .as_deref()
+        else {
+            return false;
+        };
+        agy_history_matches(entries, self.conversation_id, words, line_secs)
+    }
+}
+/// Resolves an Antigravity `USER_INPUT` line (reading `transcript_full.jsonl` when `content` is
+/// truncated), validates its fields, unwraps its `<USER_REQUEST>` envelope, rejects peer messages,
+/// and requires the terminal mark in `history.jsonl` (R7 (d)).
+fn agy_verified_line<'b>(
+    agy: Option<&'b AgySidecars<'_>>,
+    raw: &'b Value,
+) -> Option<(&'b str, &'b str)> {
+    let agy = agy?;
+    let v = agy.resolve(raw)?;
+    if v["type"] != "USER_INPUT"
+        || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT")
+        || ["isMeta", "isCompactSummary", "isSidechain"]
+            .iter()
+            .any(|k| v[*k] == true)
+    {
+        return None;
+    }
+    let time = v["created_at"].as_str()?;
+    let content = v["content"].as_str()?;
+    let (_, words) = user_said(content, true, true)?;
+    if !agy.verified(words, &v["created_at"]) {
+        return None;
+    }
+    Some((time, words))
 }
 /// The name of a command and the user's words (R33) in the `content` of a line of type `user`: only the
 /// mark `<command-name>` makes it a command, with the words of `<command-args>`, empty without them;
@@ -414,7 +609,7 @@ fn headless(v: &Value) -> bool {
 /// command giving no string of its own; the one string counts only when the record also holds, at
 /// or after the first entry's line, a line of human origin with those words or the marked command
 /// line of that form (an earlier one is another message).
-fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
+fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<String, Failure> {
     let mut commands: Vec<(String, String)> = vec![];
     let mut entries: Vec<(bool, String)> = vec![];
     let mut human_words: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -429,7 +624,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let (time, said, by_user, agy_user, allow_list, human_origin) = match v["type"].as_str() {
+        let (time, name, w, by_user, human_origin) = match v["type"].as_str() {
             Some("user") => {
                 let origin_human = v["origin"]["kind"] == "human";
                 let human = v["origin"].is_null() || origin_human;
@@ -437,41 +632,54 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                 if !human || matches!(row, Some("harness" | "local" | "hook")) {
                     continue;
                 }
-                (
-                    &v["timestamp"],
-                    &v["message"]["content"],
-                    true,
-                    false,
-                    origin_human,
-                    origin_human && !headless(&v),
-                )
+                let Some(time) = v["timestamp"].as_str() else {
+                    continue;
+                };
+                let Some(raw) = said_text(&v["message"]["content"], origin_human) else {
+                    continue;
+                };
+                let Some((name, w)) = user_said(raw, true, false) else {
+                    continue;
+                };
+                (time, name, w, true, origin_human && !headless(&v))
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false, false, false)
+                let Some(time) = v["timestamp"].as_str() else {
+                    continue;
+                };
+                let Some(raw) = said_text(&v["content"], false) else {
+                    continue;
+                };
+                let Some((name, w)) = user_said(raw, false, false) else {
+                    continue;
+                };
+                (time, name, w, false, false)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
-                (
-                    &v["timestamp"],
-                    &v["attachment"]["prompt"],
-                    false,
-                    false,
-                    true,
-                    !headless(&v),
-                )
+                let Some(time) = v["timestamp"].as_str() else {
+                    continue;
+                };
+                let Some(raw) = said_text(&v["attachment"]["prompt"], true) else {
+                    continue;
+                };
+                let Some((name, w)) = user_said(raw, false, false) else {
+                    continue;
+                };
+                (time, name, w, false, !headless(&v))
             }
-            Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true, false, true)
+            Some("USER_INPUT")
+                if (v["source"].is_null() || v["source"] == "USER_EXPLICIT")
+                    && v["created_at"].as_str().is_some_and(|t| t.starts_with(at)) =>
+            {
+                let Some((time, w)) = agy_verified_line(agy, &v) else {
+                    continue;
+                };
+                (time, None, w, true, true)
             }
             _ => continue,
-        };
-        let (Some(time), Some(w)) = (time.as_str(), said_text(said, allow_list)) else {
-            continue;
-        };
-        let Some((name, w)) = user_said(w, by_user, agy_user) else {
-            continue;
         };
         if time.starts_with(at) {
             if let Some(n) = name {
@@ -754,8 +962,11 @@ fn words(s: &impl System, r: &Value) -> Result<Words, Failure> {
                 .filter(|a| utc(a, false))
                 .ok_or_else(|| bad("words_from.at"))?;
             let bytes = s.read(record).map_err(|_| bad("words_from.record"))?;
+            let agy_target = agy_brain_target(s, record);
+            let read = |p: &str| s.read(p);
+            let agy = agy_target.map(|t| AgySidecars::new(t, record, &read));
             (
-                from_record(&bytes, at)?,
+                from_record(&bytes, at, agy.as_ref())?,
                 Some(record.to_owned()),
                 format!("{at}Z"),
             )
@@ -776,12 +987,7 @@ fn words(s: &impl System, r: &Value) -> Result<Words, Failure> {
 }
 /// The admitted session-record prefixes under `<home>` (R25): Claude Code projects and Antigravity
 /// brain transcripts (never `.gemini/antigravity-cli/antigravity-oauth-token` or `.gemini/config`).
-const ADMITTED_PREFIXES: [&str; 4] = [
-    ".claude/projects/",
-    ".gemini/antigravity-cli/brain/",
-    ".gemini/antigravity/brain/",
-    ".gemini/antigravity-ide/brain/",
-];
+const CLAUDE_PROJECTS_PREFIX: &str = ".claude/projects/";
 const AGY_BRAIN_PREFIXES: [&str; 3] = [
     ".gemini/antigravity-cli/brain/",
     ".gemini/antigravity/brain/",
@@ -792,6 +998,50 @@ fn valid_rest(rest: &str) -> bool {
         && rest
             .split('/')
             .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+/// For an admitted Antigravity session record path (R25), returns
+/// `(<dir holding brain/>/history.jsonl, <conversationId after brain/>)`.
+fn agy_brain_target<'a>(s: &impl System, path: &'a str) -> Option<(String, &'a str)> {
+    let home = s.home()?;
+    let home = home.to_str()?.trim_end_matches('/');
+    if path.len() > 400 || path.chars().any(char::is_control) {
+        return None;
+    }
+    for rel in AGY_BRAIN_PREFIXES {
+        let dir = format!("{home}/{rel}");
+        if let Some(rest) = path.strip_prefix(&dir)
+            && valid_rest(rest)
+        {
+            let conv = rest.split('/').next().filter(|c| !c.is_empty())?;
+            let cli_dir = dir.strip_suffix("brain/")?;
+            return Some((format!("{cli_dir}history.jsonl"), conv));
+        }
+    }
+    let agy_accounts = format!("{home}/.agy-accounts/");
+    let after_accounts = path.strip_prefix(&agy_accounts)?;
+    let (account, under_account) = after_accounts.split_once('/')?;
+    if account.is_empty()
+        || account == "."
+        || account == ".."
+        || !account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    for rel in AGY_BRAIN_PREFIXES {
+        if let Some(rest) = under_account.strip_prefix(rel)
+            && valid_rest(rest)
+        {
+            let conv = rest.split('/').next().filter(|c| !c.is_empty())?;
+            let cli_dir = rel.strip_suffix("brain/")?;
+            return Some((
+                format!("{agy_accounts}{account}/{cli_dir}history.jsonl"),
+                conv,
+            ));
+        }
+    }
+    None
 }
 /// A session record whose words count as verified (R25): `<home>/.claude/projects/`,
 /// `<home>/.gemini/antigravity{,-cli,-ide}/brain/`, or
@@ -811,31 +1061,11 @@ fn admitted(s: &impl System, path: &str) -> bool {
         return false;
     }
     let home = home.trim_end_matches('/');
-    if ADMITTED_PREFIXES.iter().any(|rel| {
-        let dir = format!("{home}/{rel}");
-        path.strip_prefix(&dir).is_some_and(valid_rest)
-    }) {
+    let claude_dir = format!("{home}/{CLAUDE_PROJECTS_PREFIX}");
+    if path.strip_prefix(&claude_dir).is_some_and(valid_rest) {
         return true;
     }
-    let agy_accounts = format!("{home}/.agy-accounts/");
-    let Some(after_accounts) = path.strip_prefix(&agy_accounts) else {
-        return false;
-    };
-    let Some((account, under_account)) = after_accounts.split_once('/') else {
-        return false;
-    };
-    if account.is_empty()
-        || account == "."
-        || account == ".."
-        || !account
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return false;
-    }
-    AGY_BRAIN_PREFIXES
-        .iter()
-        .any(|rel| under_account.strip_prefix(rel).is_some_and(valid_rest))
+    agy_brain_target(s, path).is_some()
 }
 fn require_none(r: &Value, k: &str) -> Result<(), Failure> {
     r.get(k).map_or(Ok(()), |_| Err(bad(k)))
@@ -1347,12 +1577,17 @@ fn agy_prompt_recorded(
     let session =
         shaped(r, "conversationId", 64, "._:-").map_err(|_| "invalid_input".to_owned())?;
     let line = path.and_then(|p| {
+        let target = agy_brain_target(s, p)?;
         let bytes = s.read(p).ok()?;
-        agy_prompt_line(&bytes, prompt).map(|at| (bytes, at))
+        let read = |q: &str| s.read(q);
+        let agy = AgySidecars::new(target, p, &read);
+        let at = agy_prompt_line(&bytes, prompt, Some(&agy))?;
+        let checked = from_record(&bytes, &at, Some(&agy));
+        Some((at, checked))
     });
     let (verified, at, rid) = match line {
-        Some((bytes, at)) => {
-            match from_record(&bytes, &at) {
+        Some((at, checked)) => {
+            match checked {
                 Ok(w) if w == prompt => {}
                 Ok(_) => return Err("words_not_found".to_owned()),
                 Err(f) => return Err(f.code.to_owned()),
@@ -1450,23 +1685,26 @@ fn agy_prompt_recorded(
     }
     Ok(Some((key, verified.then_some(at))))
 }
-/// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
-/// `transcript.jsonl` whose `content` equals `prompt`.
-fn agy_prompt_line(bytes: &[u8], prompt: &str) -> Option<String> {
+/// The second (`YYYY-MM-DDTHH:MM:SS`) of the last verified `USER_INPUT` line in an Antigravity
+/// `transcript.jsonl` whose unwrapped `content` equals `prompt` (R7 (d), R30).
+fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) -> Option<String> {
     let mut found = None;
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if v["type"] == "USER_INPUT"
-            && (v["source"].is_null() || v["source"] == "USER_EXPLICIT")
-            && v["content"].as_str().map(unwrap_agy_user_request) == Some(prompt)
-        {
-            found = Some(v["created_at"].clone());
+        if v["type"] != "USER_INPUT" || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT") {
+            continue;
+        }
+        let Some((time, words)) = agy_verified_line(agy, &v) else {
+            continue;
+        };
+        if words == prompt {
+            found = Some(time.to_owned());
         }
     }
     let time = found?;
-    let at = time.as_str()?.as_bytes().get(..19)?;
+    let at = time.as_bytes().get(..19)?;
     let at = std::str::from_utf8(at).ok().filter(|a| utc(a, false))?;
     Some(at.to_owned())
 }
@@ -1672,7 +1910,7 @@ fn prompt_recorded(
     };
     let (verified, at) = match (bytes.as_deref(), line) {
         (Some(bytes), Some((at, _))) => {
-            match from_record(bytes, &at) {
+            match from_record(bytes, &at, None) {
                 Ok(w) if w == words => {}
                 Ok(_) => return Err(not_found()),
                 Err(f) => return Err(f.code.to_owned()),
@@ -1912,7 +2150,7 @@ fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &st
 /// after each, and timer lines (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent,
 /// null or not `human`, `turnOrigin` `scheduled`) with valid timestamps, parsed once per settling so
 /// each unverified request checks them without re-parsing the file.
-fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
+fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>) -> ParsedRecord {
     let mut owner: Vec<OwnerLine> = vec![];
     let mut unanswered = 0;
     let mut timers = vec![];
@@ -1975,17 +2213,24 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
                 _ => continue,
             }
         } else {
-            match v["type"].as_str() {
-                Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                    (&v["created_at"], &v["content"], true, false)
-                }
-                _ => continue,
+            if v["type"] != "USER_INPUT"
+                || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT")
+            {
+                continue;
             }
+            if let Some((_, w)) = agy_verified_line(agy, &v) {
+                owner.push(OwnerLine {
+                    command: None,
+                    words: w.to_owned(),
+                    first_answer: None,
+                });
+            }
+            continue;
         };
         let (Some(w), Some(_)) = (said_text(said, allow_list), record_epoch(time)) else {
             continue;
         };
-        let Some((name, w)) = user_said(w, by_user, !claude) else {
+        let Some((name, w)) = user_said(w, by_user, false) else {
             continue;
         };
         owner.push(OwnerLine {
@@ -2096,14 +2341,24 @@ fn upgrade_unverified_hook_records(
     if unverified.is_empty() {
         return Ok(vec![]);
     }
-    let parsed = match preloaded {
-        Some(bytes) => parsed_record_lines(bytes, claude),
+    let loaded;
+    let bytes = match preloaded {
+        Some(bytes) => bytes,
         None => {
             let Ok(bytes) = s.read(path) else {
                 return Ok(vec![]);
             };
-            parsed_record_lines(&bytes, claude)
+            loaded = bytes;
+            &loaded
         }
+    };
+    let parsed = if claude {
+        parsed_record_lines(bytes, true, None)
+    } else {
+        let target = agy_brain_target(s, path);
+        let read = |q: &str| s.read(q);
+        let agy = target.map(|t| AgySidecars::new(t, path, &read));
+        parsed_record_lines(bytes, false, agy.as_ref())
     };
     unverified.sort_by_key(|o| {
         (
@@ -2396,6 +2651,7 @@ mod w16_seen_cache_tests {
     struct HookFake {
         cache: PathBuf,
         transcript: PathBuf,
+        history: PathBuf,
         home: PathBuf,
         store_calls: Vec<Vec<String>>,
     }
@@ -2432,6 +2688,9 @@ mod w16_seen_cache_tests {
             if path == self.transcript.to_str().unwrap_or_default() {
                 return std::fs::read(&self.transcript);
             }
+            if path == self.history.to_str().unwrap_or_default() {
+                return std::fs::read(&self.history);
+            }
             Err(std::io::Error::from(std::io::ErrorKind::NotFound))
         }
     }
@@ -2444,7 +2703,11 @@ mod w16_seen_cache_tests {
         let tdir = home.join(".gemini/antigravity-cli/brain/s1/.system_generated/logs");
         std::fs::create_dir_all(&tdir).unwrap();
         let transcript = tdir.join("transcript.jsonl");
+        let history = home.join(".gemini/antigravity-cli/history.jsonl");
         let cache = base.join("request-hook/seen.json");
+        let h1 = json!({"display": "계속", "timestamp": (crate::watch::epoch("2026-12-20T04:00:01Z").unwrap() * 1000).to_string(), "conversationId": "s1"});
+        let h2 = json!({"display": "계속", "timestamp": crate::watch::epoch("2026-12-20T04:02:00Z").unwrap() * 1000, "conversationId": "s1"});
+        std::fs::write(&history, format!("{h1}\n{h2}\n")).unwrap();
 
         // Turn 1: "계속" at T1
         let line1 = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n계속\n</USER_REQUEST>","created_at":"2026-12-20T04:00:01Z"});
@@ -2452,6 +2715,7 @@ mod w16_seen_cache_tests {
         let mut f = HookFake {
             cache: cache.clone(),
             transcript: transcript.clone(),
+            history,
             home: home.clone(),
             store_calls: vec![],
         };
