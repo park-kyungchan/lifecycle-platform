@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run one fresh Opus 5.6 review of a pull request head and record its verdict in the store."""
-import argparse, atexit, concurrent.futures as cf, fnmatch, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
+import argparse, atexit, concurrent.futures as cf, fnmatch, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
 for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--lead-decision", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
@@ -508,6 +508,23 @@ own = bool((a.owner_word or standing_pair or not cross_family) and model_family 
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([head_dir, a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 ld_args = ["--lead-decision", a.lead_decision] if a.lead_decision else []
+downgraded_parts = {}
+downgraded_lock = threading.Lock()
+def parse_adhoc_record(stdout):
+    for ln in reversed((stdout or "").splitlines()):
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+def valid_adhoc_record(rec):
+    # null says that the model which answered is unknown: no verdict counts from it, as from no record at all.
+    return isinstance(rec, dict) and type(rec.get("model_downgraded")) is bool
 def run_adhoc(tag, src, out):
     r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
     if r.returncode != 0 and r.stderr:
@@ -515,10 +532,24 @@ def run_adhoc(tag, src, out):
             if "series_limit" in ln or "look_limit" in ln:
                 print(ln, file=sys.stderr)
                 break
-    return r
+    rec = parse_adhoc_record(r.stdout)
+    if not valid_adhoc_record(rec):
+        print(f"adhoc record missing or unreadable, or the model that answered unknown, for {tag}", file=sys.stderr)
+        return r, None
+    if r.returncode != 0:
+        fr = rec.get("failure_reason")
+        if fr:
+            print(f"adhoc run failed for {tag}: failure_reason={fr}", file=sys.stderr)
+    if rec.get("model_downgraded") is True:
+        served = rec.get("served_models") or []
+        with downgraded_lock:
+            downgraded_parts[tag] = served
+    return r, rec
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
-    r = run_adhoc(f"p{i + 1}{again}", src, out)
+    r, rec = run_adhoc(f"p{i + 1}{again}", src, out)
+    if rec is None or rec.get("model_downgraded") is True:
+        return None
     lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
     # The pair of lines counts wherever it stands, since a model may write a sentence before it: no diff can hold its own head. Two different verdicts are none.
     at = [k for k in range(len(lines) - 1) if lines[k] in ("Verdict: accept", "Verdict: repair") and lines[k + 1].strip() == head]
@@ -577,7 +608,12 @@ def defuse_gates(text, asked):
 def ask_missing_gates(i, text, miss):
     src, out = f"{stem}.p{i + 1}-gate.md", f"{stem}.p{i + 1}-gate.out.md"; Path(out).unlink(missing_ok=True)
     Path(src).write_text(f"Repository {repo}, pull request #{a.pr}, head {head}. Your previous answer omitted required gate lines. Reply with only the missing lines below (no verdict line needed):\n{gate_section(miss)}\n## Your previous answer\n{text}\n\n## Diff\n{parts[i]}\n", encoding="utf-8")
-    r = run_adhoc(f"p{i + 1}-gate", src, out)
+    r, rec = run_adhoc(f"p{i + 1}-gate", src, out)
+    if rec is None:
+        return text
+    if rec.get("model_downgraded") is True:
+        served = rec.get("served_models") or []
+        abandon("model_downgraded", f"refusing verdict after safeguard downgrade (p{i + 1}-gate served_models={','.join(served) or 'unknown'})")
     if r.returncode != 0: return text
     extra = Path(out).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out) else ""
     cleaned = defuse_gates(text, miss)
@@ -637,10 +673,21 @@ def gate_read_refused_msg(err):
     if code == "gate_files_unread":
         return f"gate_read_refused: {code}: report kept at {rep} (gate answers were not read): {json.dumps(payload)}"
     return f"gate_read_refused: {code}: {json.dumps(payload)}"
+who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
+def abandon_if_downgraded():
+    twice = [
+        (f"p{i + 1}-again", downgraded_parts[f"p{i + 1}-again"])
+        for i in range(len(parts))
+        if f"p{i + 1}" in downgraded_parts and f"p{i + 1}-again" in downgraded_parts
+    ]
+    if not twice:
+        return
+    detail = "; ".join(f"{tag} served_models={','.join(served) or 'unknown'}" for tag, served in twice)
+    abandon("model_downgraded", f"refusing verdict after safeguard downgrade ({detail})")
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
 # A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
 answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
-who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
+abandon_if_downgraded()
 unread_parts = [i + 1 for i, x in enumerate(answers) if x is None]
 has_repair = any(x is not None and x[0] == "repair" for x in answers)
 rep = stem + ".report.md"
