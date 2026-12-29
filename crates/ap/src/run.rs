@@ -3600,17 +3600,40 @@ fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<Stri
     hold_patch_with(out, nonce, aside, bytes, hold_sync_file, hold_sync_dir)
 }
 #[cfg(test)]
+type ApplySyncHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
+#[cfg(test)]
 std::thread_local! {
-    static APPLY_SYNC_HOOK: std::cell::RefCell<Option<HoldSyncHook>> =
+    static APPLY_SYNC_HOOK: std::cell::RefCell<Option<ApplySyncHook>> =
         const { std::cell::RefCell::new(None) };
 }
-/// Makes an applied patch durable on the worktree's file system (`specs/ap/run.md` R88 (g)).
-fn apply_syncfs(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if let Some(r) = APPLY_SYNC_HOOK.with(|h| h.borrow_mut().as_mut().map(|f| f("syncfs", path))) {
-        r?;
+#[cfg(test)]
+fn apply_sync_file(path: &Path, f: &File) -> std::io::Result<()> {
+    let hook = APPLY_SYNC_HOOK.with(|h| {
+        h.borrow_mut()
+            .as_mut()
+            .map(|cb| cb("apply_sync_file", path))
+    });
+    if let Some(res) = hook {
+        res?;
     }
-    rustix::fs::syncfs(File::open(path)?).map_err(std::io::Error::from)
+    f.sync_all()
+}
+#[cfg(test)]
+fn apply_sync_dir(path: &Path, d: &File) -> std::io::Result<()> {
+    let hook =
+        APPLY_SYNC_HOOK.with(|h| h.borrow_mut().as_mut().map(|cb| cb("apply_sync_dir", path)));
+    if let Some(res) = hook {
+        res?;
+    }
+    d.sync_all()
+}
+#[cfg(not(test))]
+fn apply_sync_file(_: &Path, f: &File) -> std::io::Result<()> {
+    f.sync_all()
+}
+#[cfg(not(test))]
+fn apply_sync_dir(_: &Path, d: &File) -> std::io::Result<()> {
+    d.sync_all()
 }
 /// The held patch that was not applied, under the name `<out>.patch` when nothing has it (else it
 /// stays at `held`, and that is said), as the record names it: `applied` false, the `state` its
@@ -6024,10 +6047,10 @@ fn attempt(
                     Ok(patch) if ok => {
                         if let Some(fe) = &q.front_end_list {
                             let mut hits: Vec<String> = patch
-                                .paths
+                                .entries
                                 .iter()
-                                .filter(|path| fe.matches(path))
-                                .cloned()
+                                .filter(|entry| fe.matches(&entry.path))
+                                .map(|entry| entry.path.clone())
                                 .collect();
                             hits.sort();
                             hits.dedup();
@@ -6036,14 +6059,16 @@ fn attempt(
                         if !fe_hits.is_empty() {
                             Err(pc::PatchErr::of("front_end_not_yours"))
                         } else {
-                            pc::apply(s, q, made, &patch).map_err(pc::PatchErr::of)
+                            pc::apply(s, q, made, &patch)
+                                .map(|member| (member, patch.top, patch.entries))
+                                .map_err(pc::PatchErr::of)
                         }
                     }
                     Ok(_) => Err(pc::PatchErr::of("not_ok")),
                     Err(err) => Err(err),
                 };
                 match applied {
-                    Ok(mut patch) => {
+                    Ok((mut patch, top, entries)) => {
                         if let Some(head) = &head {
                             patch["screened_head"] = json!(head);
                         }
@@ -6056,7 +6081,7 @@ fn attempt(
                         record["patch"] = patch;
                         bytes_not_held = !bytes.is_empty();
                         settled = bytes.is_empty()
-                            || apply_syncfs(Path::new(&q.cwd))
+                            || pc::sync_applied(&top, &entries, apply_sync_file, apply_sync_dir)
                                 .inspect_err(|e| {
                                     let said = record["patch"]["pc_copy"]
                                         .as_str()
@@ -9201,25 +9226,44 @@ mod tests {
             "debt must stay when an applied patch's record cannot be saved"
         );
 
-        // (c) Failed syncfs leaves debt and keeps the applied change in `cwd`.
+        // (c) Failed walk sync leaves debt and keeps the applied change in `cwd`.
+        let saw_file = Rc::new(RefCell::new(false));
+        let sf = Rc::clone(&saw_file);
         APPLY_SYNC_HOOK.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|_, _| Err(std::io::Error::other("syncfs"))))
+            *h.borrow_mut() = Some(Box::new(move |kind, _| {
+                if kind == "apply_sync_file" {
+                    *sf.borrow_mut() = true;
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("apply_sync_dir"))
+                }
+            }))
         });
-        let (dir_sf, _, debt_sf, rec_sf, ok_sf) = run_case("syncfs-fail", false, false);
+        let (dir_sf, _, debt_sf, rec_sf, ok_sf) = run_case("sync-fail", false, false);
+        assert!(*saw_file.borrow(), "walk must sync file before dir");
         assert!(ok_sf && rec_sf["patch"]["files"] == 1 && debt_sf.exists());
         assert!(std::fs::read(dir_sf.join("cwd/m.txt")).unwrap() == b"changed\n");
 
-        // (d) Good syncfs settles debt; order is apply, syncfs, record, settle.
+        // (d) Good walk sync settles debt; order is apply, sync_file, sync_dir, record, settle.
         let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
         let (o1, o2) = (Rc::clone(&order), Rc::clone(&order));
-        let owed = base.join("syncfs-ok/pc-patches");
+        let owed = base.join("sync-ok/pc-patches");
         APPLY_SYNC_HOOK.with(|h| {
             *h.borrow_mut() = Some(Box::new(move |kind, p| {
-                assert_eq!(kind, "syncfs");
-                if std::fs::read(p.join("m.txt")).is_ok_and(|b| b == b"changed\n") {
-                    o1.borrow_mut().push("apply");
+                match kind {
+                    "apply_sync_file" => {
+                        assert!(p.ends_with("cwd/m.txt"), "unexpected file path: {p:?}");
+                        if std::fs::read(p).is_ok_and(|b| b == b"changed\n") {
+                            o1.borrow_mut().push("apply");
+                        }
+                        o1.borrow_mut().push("sync_file");
+                    }
+                    "apply_sync_dir" => {
+                        assert!(p.ends_with("cwd"), "unexpected dir path: {p:?}");
+                        o1.borrow_mut().push("sync_dir");
+                    }
+                    other => panic!("unexpected sync hook kind: {other}"),
                 }
-                o1.borrow_mut().push("syncfs");
                 Ok(())
             }));
         });
@@ -9236,12 +9280,15 @@ mod tests {
                 Ok(())
             }));
         });
-        let (_, _, debt_ok, rec_ok, ok_ok) = run_case("syncfs-ok", false, false);
+        let (_, _, debt_ok, rec_ok, ok_ok) = run_case("sync-ok", false, false);
         if !debt_ok.exists() {
             order.borrow_mut().push("settle");
         }
         assert!(ok_ok && rec_ok["patch"]["files"] == 1 && !debt_ok.exists());
-        assert_eq!(*order.borrow(), vec!["apply", "syncfs", "record", "settle"]);
+        assert_eq!(
+            *order.borrow(),
+            vec!["apply", "sync_file", "sync_dir", "record", "settle"]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

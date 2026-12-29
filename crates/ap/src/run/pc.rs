@@ -2127,12 +2127,28 @@ fn bad_mode_section(bytes: &[u8]) -> Option<Option<usize>> {
     }
     None
 }
+/// What one section of a screened patch did to its path (R88 (g)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatchKind {
+    Modified,
+    Created,
+    Deleted,
+    Renamed,
+}
+/// One screened patch path and its change kind, used to sync applied files and directories
+/// without reading the tree anew (R88 (g)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PatchPath {
+    pub(super) path: String,
+    pub(super) kind: PatchKind,
+}
 /// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
 /// is sealed memory: what Git screened there is what it applies, whatever another process does.
 pub(super) struct Screened<'a> {
     bytes: &'a [u8],
     file: File,
-    pub(super) paths: Vec<String>,
+    pub(super) top: PathBuf,
+    pub(super) entries: Vec<PatchPath>,
 }
 impl Screened<'_> {
     /// The sealed file, by a path that Git, a child of this process, opens.
@@ -2175,6 +2191,127 @@ fn sections(bytes: &[u8]) -> usize {
         .filter(|l| l.starts_with(b"diff --git "))
         .count()
 }
+/// Classifies each `diff --git` section of a patch from its header lines alone.
+pub(super) fn patch_kinds(bytes: &[u8]) -> Vec<PatchKind> {
+    let mut kinds = Vec::new();
+    let mut in_section = false;
+    let mut in_header = false;
+    let mut is_new = false;
+    let mut is_deleted = false;
+    let mut is_renamed = false;
+    let kind_of = |is_new: bool, is_deleted: bool, is_renamed: bool| {
+        if is_renamed {
+            PatchKind::Renamed
+        } else if is_new {
+            PatchKind::Created
+        } else if is_deleted {
+            PatchKind::Deleted
+        } else {
+            PatchKind::Modified
+        }
+    };
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            if in_section {
+                kinds.push(kind_of(is_new, is_deleted, is_renamed));
+            }
+            in_section = true;
+            in_header = true;
+            is_new = false;
+            is_deleted = false;
+            is_renamed = false;
+        } else if in_header {
+            if line.starts_with(b"@@ ") || line.starts_with(b"GIT binary patch") {
+                in_header = false;
+            } else if line.starts_with(b"new file mode ") || line == b"--- /dev/null" {
+                is_new = true;
+            } else if line.starts_with(b"deleted file mode ") || line == b"+++ /dev/null" {
+                is_deleted = true;
+            } else if line.starts_with(b"rename from ") || line.starts_with(b"rename to ") {
+                is_renamed = true;
+            }
+        }
+    }
+    if in_section {
+        kinds.push(kind_of(is_new, is_deleted, is_renamed));
+    }
+    kinds
+}
+/// Syncs every file an applied patch wrote or created and the directory of every modified,
+/// created, renamed or deleted path (walking up through all parent directories to `top`,
+/// inclusive, skipping `NotFound` only on pruned parents of deleted paths), using the paths
+/// already screened rather than reading the tree anew (R88 (g)). Files are synced before their
+/// directories.
+pub(super) fn sync_applied(
+    top: &Path,
+    entries: &[PatchPath],
+    mut sync_file: impl FnMut(&Path, &File) -> std::io::Result<()>,
+    mut sync_dir: impl FnMut(&Path, &File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::collections::BTreeSet;
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for entry in entries {
+        if entry.kind == PatchKind::Deleted {
+            continue;
+        }
+        let full = top.join(&entry.path);
+        let fd = open(&full, file_flags, Mode::empty()).map_err(std::io::Error::from)?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{}: not a regular file",
+                full.display()
+            )));
+        }
+        sync_file(&full, &file)?;
+    }
+    let mut synced_dirs = BTreeSet::new();
+    // Strict dirs (modified/created/renamed) first so a missing dir required by a write or create
+    // is never skipped when another entry deleted a sibling under the same parent.
+    for strict in [true, false] {
+        for entry in entries {
+            let matches = if strict {
+                matches!(
+                    entry.kind,
+                    PatchKind::Modified | PatchKind::Created | PatchKind::Renamed
+                )
+            } else {
+                entry.kind == PatchKind::Deleted
+            };
+            if !matches {
+                continue;
+            }
+            let full = top.join(&entry.path);
+            let mut cur = full.parent().unwrap_or(top);
+            while cur.starts_with(top) {
+                if synced_dirs.insert(cur.to_path_buf()) {
+                    match open(cur, dir_flags, Mode::empty()) {
+                        Ok(fd) => {
+                            let dir = File::from(fd);
+                            sync_dir(cur, &dir)?;
+                        }
+                        Err(e) if !strict && e == rustix::io::Errno::NOENT && cur != top => {
+                            // `git apply` removes empty parent directories after deleting their
+                            // last file; keep walking up to sync the surviving ancestor.
+                            synced_dirs.remove(cur);
+                        }
+                        Err(e) => return Err(std::io::Error::from(e)),
+                    }
+                }
+                if cur == top {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
 /// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
 /// touches `cwd` and before the record names it. An empty patch has nothing to screen.
 pub(super) fn screened<'a>(
@@ -2190,11 +2327,14 @@ pub(super) fn screened<'a>(
     let mut patch = Screened {
         bytes,
         file,
-        paths: Vec::new(),
+        top: PathBuf::new(),
+        entries: Vec::new(),
     };
     if !bytes.is_empty() {
         let clean = super::base_env(s, &[]);
-        patch.paths = screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
+        let (top, entries) = screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
+        patch.top = top;
+        patch.entries = entries;
     }
     Ok(patch)
 }
@@ -2210,7 +2350,7 @@ fn screen(
     file: &str,
     bytes: &[u8],
     instruction_files: &[String],
-) -> Result<Vec<String>, PatchErr> {
+) -> Result<(PathBuf, Vec<PatchPath>), PatchErr> {
     const REFUSED: &str = "pc_patch_refused";
     const UNSAFE: &str = "pc_patch_unsafe";
     let bad_mode = bad_mode_section(bytes);
@@ -2370,7 +2510,16 @@ fn screen(
             }
         }
     }
-    Ok(raw_paths)
+    let kinds = patch_kinds(bytes);
+    if kinds.len() != raw_paths.len() {
+        return Err(PatchErr::of(UNSAFE));
+    }
+    let entries = raw_paths
+        .into_iter()
+        .zip(kinds)
+        .map(|(path, kind)| PatchPath { path, kind })
+        .collect();
+    Ok((PathBuf::from(top), entries))
 }
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
 /// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole
