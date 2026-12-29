@@ -756,7 +756,7 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 /// Checks whether a pull request (or landed packet) touches a path matching `units.approval.guarded`
 /// or the R15 union of `ci/gate-files.json`, failing closed if unreadable or unrefreshed
 /// (`specs/ap/review.md` R6, R14, R15), or only one matching `reviews.owner_word_paths` when the policy
-/// has that member (R24). Returns `None` when no guarded or gate path matched, or
+/// has that member (R25). Returns `None` when no guarded or gate path matched, or
 /// `Some(detail)` describing the `review_same_family` refusal.
 fn guarded_path_refusal(
     s: &mut impl System,

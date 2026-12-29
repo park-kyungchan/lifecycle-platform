@@ -6320,7 +6320,7 @@ fn r6_r14_same_family_pairs_admission() {
     );
     h.finish();
 
-    // 12. With `reviews.owner_word_paths` (R24) a standing pair needs the owner's word for that list alone,
+    // 12. With `reviews.owner_word_paths` (R25) a standing pair needs the owner's word for that list alone,
     // and a base that is not the merge base still refuses.
     set_policy(&mut h, Some(json!([["opus", "opus"]])), true, true, true);
     let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
@@ -6635,7 +6635,7 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
         assert_eq!(detail["cause"], "gate_files_unread");
         h.finish();
 
-        // The same with `reviews.owner_word_paths` (R24): the list is still read, and refuses.
+        // The same with `reviews.owner_word_paths` (R25): the list is still read, and refuses.
         let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
         p["reviews"]["owner_word_paths"] = json!(["elsewhere/**"]);
         std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
@@ -6648,7 +6648,7 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
 
 // spec: specs/ap/review.md#R6
 // spec: specs/ap/review.md#R14
-// spec: specs/ap/review.md#R24
+// spec: specs/ap/review.md#R25
 #[test]
 fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     let mut h = GateHarness::new("cf-false-same-model");
@@ -6991,7 +6991,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 10. `reviews.owner_word_paths` (R24): that list alone decides who needs the owner's word.
+    // 10. `reviews.owner_word_paths` (R25): that list alone decides who needs the owner's word.
     let set_owner_word_paths = |h: &mut GateHarness, list: Value| {
         set_policy(h, true);
         let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();

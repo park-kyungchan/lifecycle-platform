@@ -1036,7 +1036,7 @@ class LeadReviewTest(unittest.TestCase):
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
-    # spec: specs/ap/review.md#R24
+    # spec: specs/ap/review.md#R25
     def test_63_owner_word_paths_alone_decide_who_needs_the_word(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         pol = self.root / "policy-owp.json"
