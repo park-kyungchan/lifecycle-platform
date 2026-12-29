@@ -178,7 +178,11 @@ and reach `grep` only through `-f`.
 `pre-commit` refuses with `private_term_staged` when a staged path holds a term
 (one line with a count, no path) or an added line holds a term (one line per
 path with the count). It reports `staged_unreadable` when Git cannot read the
-staged changes.
+staged changes. It also refuses with
+`not_formatted@<path>: run rustfmt --edition 2024 <path>` when a staged
+non-deleted `.rs` file fails `rustfmt --edition 2024 --check` on standard
+input, skipping the check when `rustfmt` is absent, the file does not parse, or
+the path holds a roster term.
 
 `pre-push` checks what a push brings to the remote, so that a name introduced by
 `merge`, `rebase`, `cherry-pick`, `am` or `--no-verify` is caught too:

@@ -3,6 +3,9 @@
 # refuses when the roster cannot be read. Installed as
 # /usr/local/lib/agents-git/hooks/pre-commit and run by Git through
 # core.hooksPath for the scopes in git/system.gitconfig.
+# It also refuses a staged non-deleted .rs file that rustfmt --edition 2024
+# --check reports as not formatted, skipping absent rustfmt, parse errors, and
+# paths that hold a roster term.
 #
 # It prints no roster term, no line of a diff, no roster value and no path
 # that holds a term; it makes no network call. Terms are written only to a
@@ -147,6 +150,22 @@ if (( total > 0 )); then
     if (( n > 0 )); then
       shown=${path//[[:cntrl:]]/?}
       printf 'private_term_staged@%s: %s added lines hold a roster name or id\n' "$shown" "$n" >&2
+      refused=1
+    fi
+  done <"$paths"
+fi
+
+# 4. Rust formatting: check each staged non-deleted .rs file via stdin.
+if command -v rustfmt >/dev/null 2>&1; then
+  while IFS= read -r -d '' path; do
+    [[ "$path" == *.rs ]] || continue
+    if (( path_hits > 0 )) && grep -a -q -F -f "$terms" <<<"$path"; then
+      continue
+    fi
+    fmt_out=$(git show ":$path" 2>/dev/null | rustfmt --edition 2024 --check 2>/dev/null) || true
+    if [[ "$fmt_out" == "Diff in"* ]]; then
+      shown=${path//[[:cntrl:]]/?}
+      printf 'not_formatted@%s: run rustfmt --edition 2024 %s\n' "$shown" "$shown" >&2
       refused=1
     fi
   done <"$paths"
