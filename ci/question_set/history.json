@@ -1,0 +1,2222 @@
+{
+ "action_types": {
+  "add_unit": {
+   "description": "Add a draft unit with its page. The key is the native key of the parameter unit; a used key is refused by the engine (revision_conflict).",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "lane": {
+     "type": {
+      "value_type": "unit_lane"
+     },
+     "required": true
+    },
+    "class": {
+     "type": {
+      "value_type": "unit_class"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
+    },
+    "origin": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false
+    },
+    "objective": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 2000
+    },
+    "interface": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20000
+    },
+    "invariants": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 3000
+    },
+    "acceptance": {
+     "type": {
+      "array": {
+       "struct": {
+        "check": {
+         "value_type": "nonempty_text"
+        },
+        "kind": {
+         "value_type": "acceptance_kind"
+        }
+       }
+      }
+     },
+     "required": false
+    },
+    "not_built": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1500
+    },
+    "write_set": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false
+    },
+    "read_first": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "specs": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "notes": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 3000
+    },
+    "verifier_questions": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 4000
+    },
+    "report": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1000
+    },
+    "repository": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "branch": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "implementer": {
+     "type": {
+      "struct": {
+       "runtime": "string",
+       "model": "string",
+       "effort": "string"
+      }
+     },
+     "required": false
+    },
+    "verifier": {
+     "type": {
+      "struct": {
+       "runtime": "string",
+       "model": "string",
+       "effort": "string"
+      }
+     },
+     "required": false
+    },
+    "estimate_lines": {
+     "type": "integer",
+     "required": false
+    },
+    "depends_on": {
+     "type": {
+      "array": {
+       "ref": "unit"
+      }
+     },
+     "required": false
+    },
+    "wave": {
+     "type": "integer",
+     "required": false
+    },
+    "page_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    },
+    "kind": {
+     "type": {
+      "value_type": "unit_kind"
+     },
+     "required": false
+    },
+    "use": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "depends_delivered": {
+     "type": {
+      "array": {
+       "ref": "unit"
+      }
+     },
+     "required": false
+    },
+    "plan_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "intent_required",
+     "message": "A unit of the lane objective names its intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "objective"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_not_open_for_units",
+     "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "objective"
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$intent"
+            },
+            {
+             "in": [
+              "$intent.status",
+              [
+               "confirmed",
+               "assumed"
+              ]
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "origin_required",
+     "message": "A unit of the lane small names the request it answers in origin.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "small"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$origin"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "origin_not_current",
+     "message": "Name a current request as origin; a superseded one was replaced.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "small"
+         ]
+        },
+        {
+         "present": "$origin"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$origin"
+            },
+            {
+             "eq": [
+              "$origin.status",
+              "current"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "small_must_be_plain",
+     "message": "A unit of the lane small is of class plain; a contract or an effect goes through an intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "small"
+         ]
+        },
+        {
+         "ne": [
+          "$class",
+          "plain"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "small_needs_one_repository_and_a_write_set",
+     "message": "A unit of the lane small names its repository and a nonempty write_set.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "small"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$repository"
+            },
+            {
+             "ne": [
+              "$repository",
+              ""
+             ]
+            },
+            {
+             "present": "$write_set"
+            },
+            {
+             "ne": [
+              "$write_set",
+              []
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "request_has_a_live_unit",
+     "message": "Another unit answers this request and has not ended: amend that unit, or drop it first.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$lane",
+          "small"
+         ]
+        },
+        {
+         "present": "$origin"
+        },
+        {
+         "linked": {
+          "from": "$origin",
+          "link": "request_units",
+          "where": {
+           "none": [
+            {
+             "in": [
+              "state",
+              [
+               "merged",
+               "done",
+               "dropped"
+              ]
+             ]
+            }
+           ]
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "objective_empty",
+     "message": "State the objective: the state after the merge.",
+     "all": [
+      {
+       "ne": [
+        "$objective",
+        ""
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depends_on_itself",
+     "message": "Remove the unit itself from depends_on.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$depends_on"
+        },
+        {
+         "in": [
+          "$unit",
+          "$depends_on"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "unit",
+     "set": {
+      "lane": "$lane",
+      "class": "$class",
+      "intent": "$intent",
+      "origin": "$origin",
+      "objective": "$objective",
+      "interface": "$interface",
+      "invariants": "$invariants",
+      "acceptance": "$acceptance",
+      "not_built": "$not_built",
+      "write_set": "$write_set",
+      "read_first": "$read_first",
+      "specs": "$specs",
+      "notes": "$notes",
+      "verifier_questions": "$verifier_questions",
+      "report": "$report",
+      "repository": "$repository",
+      "branch": "$branch",
+      "implementer": "$implementer",
+      "verifier": "$verifier",
+      "estimate_lines": "$estimate_lines",
+      "depends_on": "$depends_on",
+      "wave": "$wave",
+      "page_digest": "$page_digest",
+      "kind": "$kind",
+      "use": "$use",
+      "depends_delivered": "$depends_delivered",
+      "plan_digest": "$plan_digest",
+      "state": "draft",
+      "rounds": 0,
+      "writers": [],
+      "added_at": "$now",
+      "amended_at": "$now"
+     }
+    }
+   ]
+  },
+  "mark_plan_reviewed": {
+   "description": "Mark the unit's block of the plan as read by an accepting plan review of its intent: plan_reviewed becomes the digest of the block the review read. Any state; nothing else changes.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "review": {
+     "type": {
+      "ref": "review"
+     },
+     "required": true
+    },
+    "digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "review_not_accepting",
+     "message": "Give a review of kind plan, closed with the verdict accept.",
+     "all": [
+      {
+       "exists": "$review"
+      },
+      {
+       "eq": [
+        "$review.kind",
+        "plan"
+       ]
+      },
+      {
+       "eq": [
+        "$review.status",
+        "closed"
+       ]
+      },
+      {
+       "present": "$review.verdict"
+      },
+      {
+       "eq": [
+        "$review.verdict",
+        "accept"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "review_of_another_intent",
+     "message": "Give a plan review of the unit's own intent.",
+     "all": [
+      {
+       "exists": "$review"
+      },
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$review.intent"
+      },
+      {
+       "present": "$unit.intent"
+      },
+      {
+       "eq": [
+        "$review.intent",
+        "$unit.intent"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "plan_reviewed": "$digest"
+     }
+    }
+   ]
+  },
+  "ready_unit": {
+   "description": "A draft unit becomes ready: its page is complete and reviewed.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
+    },
+    "page_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_draft",
+     "message": "Choose a draft unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "draft"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "write_set_missing",
+     "message": "Give the unit a nonempty write_set (amend_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.write_set"
+      },
+      {
+       "ne": [
+        "$unit.write_set",
+        []
+       ]
+      }
+     ]
+    },
+    {
+     "code": "acceptance_missing",
+     "message": "Give the unit at least one acceptance check (amend_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.acceptance"
+      },
+      {
+       "ne": [
+        "$unit.acceptance",
+        []
+       ]
+      }
+     ]
+    },
+    {
+     "code": "tiers_missing",
+     "message": "Give the unit an implementer and a verifier (amend_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.implementer"
+      },
+      {
+       "present": "$unit.verifier"
+      }
+     ]
+    },
+    {
+     "code": "dependency_dropped",
+     "message": "A unit of depends_on was dropped: amend depends_on, or drop this unit.",
+     "none": [
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "unit_depends_on",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "state",
+            "dropped"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "code": "intent_not_open_for_units",
+     "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$intent"
+            },
+            {
+             "in": [
+              "$intent.status",
+              [
+               "confirmed",
+               "assumed"
+              ]
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_differs",
+     "message": "Give the unit's own intent, or none in the lane small.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$unit"
+            },
+            {
+             "present": "$unit.intent"
+            },
+            {
+             "eq": [
+              "$unit.intent",
+              "$intent"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_parameter_required",
+     "message": "A unit of the lane objective names its intent in the parameter intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "page_digest_differs",
+     "message": "Give the digest the unit stores, or amend the unit (amend_unit stores the digest of its page).",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$page_digest"
+        },
+        {
+         "exists": "$unit"
+        },
+        {
+         "present": "$unit.page_digest"
+        },
+        {
+         "ne": [
+          "$page_digest",
+          "$unit.page_digest"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "page_not_reviewed",
+     "message": "Review the page first: a unit without a repository, of class contract or effect, needs a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "none": [
+          {
+           "present": "$unit.repository"
+          }
+         ]
+        },
+        {
+         "in": [
+          "$unit.class",
+          [
+           "contract",
+           "effect"
+          ]
+         ]
+        },
+        {
+         "none": [
+          {
+           "linked": {
+            "from": "$unit",
+            "link": "unit_reviews",
+            "where": {
+             "all": [
+              {
+               "eq": [
+                "kind",
+                "page"
+               ]
+              },
+              {
+               "eq": [
+                "status",
+                "closed"
+               ]
+              },
+              {
+               "eq": [
+                "verdict",
+                "accept"
+               ]
+              },
+              {
+               "present": "$unit.page_digest"
+              },
+              {
+               "eq": [
+                "head",
+                "$unit.page_digest"
+               ]
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "deferred",
+     "message": "The user deferred the unit: undefer it first (undefer_unit).",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "present": "$unit.deferred_by"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "objective_use_required",
+     "message": "Give the objective unit a concrete use or a non-empty none:<reason> exemption (amend_unit).",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$unit.use"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "present": "$unit.use"
+        },
+        {
+         "in": [
+          "$unit.use",
+          [
+           "",
+           "none:",
+           "none: "
+          ]
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_over_cap",
+     "message": "This would make the unit's wave active over the cap of its class: end an active wave first.",
+     "all": [
+      {
+       "gt": [
+        {
+         "fn": "sql_wave_cap_room",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_paths_overlap",
+     "message": "This would make the unit's wave active on write paths an active wave holds.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_paths_overlap",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "state": "ready",
+      "ready_at": "$now"
+     }
+    }
+   ]
+  },
+  "start_unit": {
+   "description": "A ready unit starts running: its dependencies are merged or done and no hold names it or its intent.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_ready",
+     "message": "Choose a ready unit (ready_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "ready"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_differs",
+     "message": "Give the unit's own intent, or none in the lane small.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$unit"
+            },
+            {
+             "present": "$unit.intent"
+            },
+            {
+             "eq": [
+              "$unit.intent",
+              "$intent"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_parameter_required",
+     "message": "A unit of the lane objective names its intent in the parameter intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_not_open_for_units",
+     "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$intent"
+            },
+            {
+             "in": [
+              "$intent.status",
+              [
+               "confirmed",
+               "assumed"
+              ]
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "dependency_not_merged",
+     "message": "Wait until every unit of depends_on is merged or done.",
+     "none": [
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "unit_depends_on",
+        "where": {
+         "none": [
+          {
+           "in": [
+            "state",
+            [
+             "merged",
+             "done"
+            ]
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "code": "held",
+     "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+     "none": [
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "subject_holds",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "status",
+            "active"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "linked": {
+          "from": "$intent",
+          "link": "subject_holds",
+          "where": {
+           "all": [
+            {
+             "eq": [
+              "status",
+              "active"
+             ]
+            }
+           ]
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_not_confirmed",
+     "message": "A unit of class contract or effect enters running only under a confirmed intent: have the user confirm it.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "in": [
+          "$unit.class",
+          [
+           "contract",
+           "effect"
+          ]
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$intent"
+            },
+            {
+             "eq": [
+              "$intent.status",
+              "confirmed"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "state": "running",
+      "started_at": "$now"
+     }
+    }
+   ]
+  },
+  "record_head": {
+   "description": "Record the head of a running or stopped unit, with the whole list of writers and the new number of rounds.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "head": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": true
+    },
+    "writers": {
+     "type": {
+      "array": "string"
+     },
+     "required": true
+    },
+    "pull_request": {
+     "type": "integer",
+     "required": false
+    },
+    "rounds": {
+     "type": "integer",
+     "required": false
+    },
+    "delivered_lines": {
+     "type": "integer",
+     "required": false
+    },
+    "guarded": {
+     "type": "boolean",
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_running",
+     "message": "Choose a running or stopped unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "running",
+         "stopped"
+        ]
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "head": "$head",
+      "writers": "$writers",
+      "pull_request": "$pull_request",
+      "rounds": "$rounds",
+      "delivered_lines": "$delivered_lines",
+      "guarded": "$guarded"
+     }
+    }
+   ]
+  },
+  "accept_unit": {
+   "description": "A running unit is accepted on its head: a review of kind packet of that head, started after the last amendment, closed accept.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "head": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_running",
+     "message": "Choose a running unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "running"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "head_differs",
+     "message": "Give the unit's current head (record_head records a new one).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.head"
+      },
+      {
+       "eq": [
+        "$unit.head",
+        "$head"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "head_not_reviewed",
+     "message": "A review of kind packet of this head, started after the unit's last amendment, must be closed accept (close_unit_review or carry_review).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "unit_reviews",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "kind",
+            "packet"
+           ]
+          },
+          {
+           "eq": [
+            "status",
+            "closed"
+           ]
+          },
+          {
+           "eq": [
+            "verdict",
+            "accept"
+           ]
+          },
+          {
+           "eq": [
+            "head",
+            "$head"
+           ]
+          },
+          {
+           "gt": [
+            "started_at",
+            "$unit.amended_at"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "state": "accepted"
+     }
+    }
+   ]
+  },
+  "approve_unit_by_policy": {
+   "description": "The driver approves by policy the accepted head of a contract unit whose head changes no guarded path (specs/ap/roles.md R2).",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "head": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_accepted",
+     "message": "Choose an accepted unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "accepted"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "head_differs",
+     "message": "Give the unit's current head (record_head records a new one).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.head"
+      },
+      {
+       "eq": [
+        "$unit.head",
+        "$head"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "class_not_contract",
+     "message": "The policy approves a unit of class contract only; the Lead approves the others (approve_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "eq": [
+        "$unit.class",
+        "contract"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "guarded",
+     "message": "The head changes a guarded path, or record_head did not say: the Lead approves it (approve_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.guarded"
+      },
+      {
+       "eq": [
+        "$unit.guarded",
+        false
+       ]
+      }
+     ]
+    },
+    {
+     "code": "not_dispatch",
+     "message": "Only the driver applies this, with the role dispatch; the Lead approves with approve_unit.",
+     "all": [
+      {
+       "actor": {
+        "role": "dispatch"
+       }
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "approved_head": "$head",
+      "approved_by": "policy"
+     }
+    }
+   ]
+  },
+  "merge_unit": {
+   "description": "Record the merge of an accepted unit with a repository. Validate it (ont action validate) before the merge on the hosting service.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "head": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": true
+    },
+    "merged_commit": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_accepted",
+     "message": "Choose an accepted unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "accepted"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "head_differs",
+     "message": "Give the unit's current head (record_head records a new one).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.head"
+      },
+      {
+       "eq": [
+        "$unit.head",
+        "$head"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "head_not_reviewed",
+     "message": "A review of kind packet of this head, started after the unit's last amendment, must be closed accept (close_unit_review or carry_review).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "unit_reviews",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "kind",
+            "packet"
+           ]
+          },
+          {
+           "eq": [
+            "status",
+            "closed"
+           ]
+          },
+          {
+           "eq": [
+            "verdict",
+            "accept"
+           ]
+          },
+          {
+           "eq": [
+            "head",
+            "$head"
+           ]
+          },
+          {
+           "gt": [
+            "started_at",
+            "$unit.amended_at"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
+    },
+    {
+     "code": "intent_differs",
+     "message": "Give the unit's own intent, or none in the lane small.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$unit"
+            },
+            {
+             "present": "$unit.intent"
+            },
+            {
+             "eq": [
+              "$unit.intent",
+              "$intent"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_parameter_required",
+     "message": "A unit of the lane objective names its intent in the parameter intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "objective"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "held",
+     "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+     "none": [
+      {
+       "linked": {
+        "from": "$unit",
+        "link": "subject_holds",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "status",
+            "active"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "linked": {
+          "from": "$intent",
+          "link": "subject_holds",
+          "where": {
+           "all": [
+            {
+             "eq": [
+              "status",
+              "active"
+             ]
+            }
+           ]
+          }
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "not_approved",
+     "message": "The Lead approves this head first (approve_unit, role lead): the class is contract or effect.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "in": [
+          "$unit.class",
+          [
+           "contract",
+           "effect"
+          ]
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$unit.approved_head"
+            },
+            {
+             "eq": [
+              "$unit.approved_head",
+              "$head"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "no_repository",
+     "message": "merge_unit records a merge in a repository: choose a unit with one.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "present": "$unit.repository"
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "state": "merged",
+      "merged_commit": "$merged_commit",
+      "ended_at": "$now",
+      "merged_at": "$now"
+     }
+    }
+   ]
+  },
+  "amend_unit": {
+   "description": "Change the page of a draft, ready or stopped unit: a member given replaces its value, one not given keeps it. The unit returns to draft; its lane, intent and origin never change.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "class": {
+     "type": {
+      "value_type": "unit_class"
+     },
+     "required": false
+    },
+    "objective": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 2000
+    },
+    "interface": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20000
+    },
+    "invariants": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 3000
+    },
+    "acceptance": {
+     "type": {
+      "array": {
+       "struct": {
+        "check": {
+         "value_type": "nonempty_text"
+        },
+        "kind": {
+         "value_type": "acceptance_kind"
+        }
+       }
+      }
+     },
+     "required": false
+    },
+    "not_built": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1500
+    },
+    "write_set": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false
+    },
+    "read_first": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "specs": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "notes": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 3000
+    },
+    "verifier_questions": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 4000
+    },
+    "report": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1000
+    },
+    "repository": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "branch": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "implementer": {
+     "type": {
+      "struct": {
+       "runtime": "string",
+       "model": "string",
+       "effort": "string"
+      }
+     },
+     "required": false
+    },
+    "verifier": {
+     "type": {
+      "struct": {
+       "runtime": "string",
+       "model": "string",
+       "effort": "string"
+      }
+     },
+     "required": false
+    },
+    "estimate_lines": {
+     "type": "integer",
+     "required": false
+    },
+    "depends_on": {
+     "type": {
+      "array": {
+       "ref": "unit"
+      }
+     },
+     "required": false
+    },
+    "wave": {
+     "type": "integer",
+     "required": false
+    },
+    "page_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "kind": {
+     "type": {
+      "value_type": "unit_kind"
+     },
+     "required": false
+    },
+    "use": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "depends_delivered": {
+     "type": {
+      "array": {
+       "ref": "unit"
+      }
+     },
+     "required": false
+    },
+    "plan_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_amendable",
+     "message": "Only a draft, ready or stopped unit is amended; stop a running one first (stop_unit).",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "draft",
+         "ready",
+         "stopped"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "objective_empty",
+     "message": "State the objective: the state after the merge.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$objective"
+        },
+        {
+         "eq": [
+          "$objective",
+          ""
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "small_must_be_plain",
+     "message": "A unit of the lane small is of class plain; a contract or an effect goes through an intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$unit"
+        },
+        {
+         "eq": [
+          "$unit.lane",
+          "small"
+         ]
+        },
+        {
+         "present": "$class"
+        },
+        {
+         "ne": [
+          "$class",
+          "plain"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depends_on_itself",
+     "message": "Remove the unit itself from depends_on.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$depends_on"
+        },
+        {
+         "in": [
+          "$unit",
+          "$depends_on"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "class": "$class",
+      "objective": "$objective",
+      "interface": "$interface",
+      "invariants": "$invariants",
+      "acceptance": "$acceptance",
+      "not_built": "$not_built",
+      "write_set": "$write_set",
+      "read_first": "$read_first",
+      "specs": "$specs",
+      "notes": "$notes",
+      "verifier_questions": "$verifier_questions",
+      "report": "$report",
+      "repository": "$repository",
+      "branch": "$branch",
+      "implementer": "$implementer",
+      "verifier": "$verifier",
+      "estimate_lines": "$estimate_lines",
+      "depends_on": "$depends_on",
+      "wave": "$wave",
+      "page_digest": "$page_digest",
+      "kind": "$kind",
+      "use": "$use",
+      "depends_delivered": "$depends_delivered",
+      "plan_digest": "$plan_digest",
+      "state": "draft",
+      "amended_at": "$now"
+     }
+    }
+   ]
+  },
+  "stop_unit": {
+   "description": "A running unit stops, with a cause; resume_unit takes it up on the same page, amend_unit changes the page.",
+   "parameters": {
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": true
+    },
+    "cause": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 100
+    },
+    "detail": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1000
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unit_not_running",
+     "message": "Choose a running unit.",
+     "all": [
+      {
+       "exists": "$unit"
+      },
+      {
+       "in": [
+        "$unit.state",
+        [
+         "running"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "cause_empty",
+     "message": "Give the cause.",
+     "all": [
+      {
+       "ne": [
+        "$cause",
+        ""
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "unit",
+     "set": {
+      "state": "stopped",
+      "stop_cause": "$cause",
+      "stop_detail": "$detail",
+      "ended_at": "$now"
+     }
+    }
+   ]
+  }
+ },
+ "functions": {
+  "sql_wave_cap_room": {
+   "kind": "sql",
+   "description": "Room under the cap of a class of waves (platform standing 2, platform compiled 1, domain 1) less its active waves: not done, a unit ready or running; no line is platform. With unit, the class of its wave, 1 when that wave is done, absent or active (version 50).",
+   "parameters": {
+    "mode": {
+     "type": {
+      "value_type": "wave_mode"
+     },
+     "required": false,
+     "description": "compiled or standing."
+    },
+    "line": {
+     "type": {
+      "value_type": "wave_line"
+     },
+     "required": false,
+     "description": "platform or domain."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "A unit whose wave would turn active."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT iif(q.skip = 1, 1, (CASE q.cls WHEN 'domain' THEN 1 WHEN 'platform:compiled' THEN 1 ELSE 2 END) - (SELECT count(*) FROM object_wave AS w WHERE (w.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS u WHERE u.state IN ('ready', 'running') AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key') AND u.wave = w.number)))) AND CASE WHEN coalesce(w.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(w.mode, iif(coalesce(w.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END = q.cls)) FROM (SELECT iif(:unit IS NULL, 0, iif(t.k IS NULL OR t.active, 1, 0)) AS skip, iif(:unit IS NULL, CASE WHEN coalesce(:line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(:mode, 'standing') = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END, t.cls) AS cls FROM (SELECT 1 AS one) AS o LEFT JOIN (SELECT t._key AS k, CASE WHEN coalesce(t.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(t.mode, iif(coalesce(t.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END AS cls, (t.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS a WHERE a.state IN ('ready', 'running') AND (json_extract(a.wave_ref, '$.native_key') = t._key OR (a.wave_ref IS NULL AND json_extract(a.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND a.wave = t.number)))) AS active, t.write_paths AS write_paths FROM object_unit AS m JOIN object_wave AS t ON (json_extract(m.wave_ref, '$.native_key') = t._key OR (m.wave_ref IS NULL AND json_extract(m.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND m.wave = t.number)) WHERE m._key = json_extract(:unit, '$.native_key') AND t.state <> 'done' ORDER BY t._key LIMIT 1) AS t ON 1) AS q"
+  },
+  "sql_wave_paths_overlap": {
+   "kind": "sql",
+   "description": "Active waves whose write_paths overlap write_paths, or with unit those of its wave, compared as sql_write_set_overlap compares; 0 when that wave is done, absent or active (version 50).",
+   "parameters": {
+    "write_paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "The paths of a wave to open."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "A unit whose wave would turn active."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT count(*) FROM object_wave AS w WHERE (w.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS u WHERE u.state IN ('ready', 'running') AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key') AND u.wave = w.number)))) AND EXISTS (SELECT 1 FROM json_each(w.write_paths) AS y JOIN json_each(coalesce(iif(:unit IS NULL, :write_paths, (SELECT iif(t.active, NULL, t.write_paths) FROM (SELECT t._key AS k, CASE WHEN coalesce(t.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(t.mode, iif(coalesce(t.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END AS cls, (t.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS a WHERE a.state IN ('ready', 'running') AND (json_extract(a.wave_ref, '$.native_key') = t._key OR (a.wave_ref IS NULL AND json_extract(a.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND a.wave = t.number)))) AS active, t.write_paths AS write_paths FROM object_unit AS m JOIN object_wave AS t ON (json_extract(m.wave_ref, '$.native_key') = t._key OR (m.wave_ref IS NULL AND json_extract(m.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND m.wave = t.number)) WHERE m._key = json_extract(:unit, '$.native_key') AND t.state <> 'done' ORDER BY t._key LIMIT 1) AS t)), '[]')) AS x WHERE (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))))"
+  }
+ }
+}

@@ -62,17 +62,6 @@ fn work56_pacing_suppression_archive_contract() {
     assert!(!oa_props.contains_key("remote_object"));
     assert!(oa_props.contains_key("remote_name"));
 
-    let import_params = s["action_types"]["import_offload_archive"]["parameters"]
-        .as_object()
-        .unwrap();
-    assert_eq!(import_params["archive"]["type"]["ref"], "offload_archive");
-    assert_eq!(import_params["archive"]["required"], true);
-    assert!(!import_params.contains_key("updated_at"));
-    assert_eq!(
-        s["action_types"]["import_offload_archive"]["rules"][0]["set"]["updated_at"],
-        "$now"
-    );
-
     // SF-A: prune and close bind to $archive.word_target with no free $target parameter.
     for action in ["prune_offload_archive", "close_offload_archive"] {
         let params = s["action_types"][action]["parameters"].as_object().unwrap();
@@ -83,23 +72,6 @@ fn work56_pacing_suppression_archive_contract() {
             "{action} must bind $owner_word.target to $archive.word_target"
         );
     }
-
-    // MF-A: sql_next_units keeps pool_hard/pool_soft and adds suppressed/pool_reserve/soft_busy.
-    let nu_sql = s["functions"]["sql_next_units"]["sql"].as_str().unwrap();
-    for needle in [
-        "q.sup_key IS NOT NULL",
-        "'suppressed'",
-        "q.reserve_key IS NOT NULL",
-        "'pool_reserve'",
-        "'pool_hard'",
-        "'pool_soft'",
-        "u2.state='running'",
-        "json_extract(u2.implementer,'$.runtime')",
-    ] {
-        assert!(nu_sql.contains(needle), "sql_next_units missing {needle}");
-    }
-    assert!(!nu_sql.contains("object_role"));
-    assert!(!nu_sql.contains("in_progress"));
 
     // All new criterion codes present.
     assert_eq!(
@@ -117,15 +89,6 @@ fn work56_pacing_suppression_archive_contract() {
             "suppression_end_actor_denied",
             "suppression_not_active",
             "suppression_end_reason_empty",
-        ]
-    );
-    assert_eq!(
-        criteria_codes(&s, "import_offload_archive"),
-        vec![
-            "archive_import_actor_denied",
-            "archive_word_target_empty",
-            "archive_import_remote_proof",
-            "archive_import_owner_word_required",
         ]
     );
     assert_eq!(

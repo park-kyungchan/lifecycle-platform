@@ -1025,58 +1025,6 @@ fn start_admission(
     }
     Ok((false, derived_author_family))
 }
-/// Refuse `ap review start` when an open unit (not `dropped`, `merged`, `done`) matches the PR's
-/// `headRefName` (exact `branch` search, else `store::get_of` on the last `/` suffix) in `repository`.
-fn resolve_unit_by_branch(
-    s: &mut impl System,
-    r: &Value,
-    repository: &str,
-    head_branch: &str,
-) -> Result<(), Failure> {
-    let open_and_repo = |state: &str, repo: Option<&str>| {
-        !matches!(state, "dropped" | "merged" | "done")
-            && repo.is_none_or(|repo| crate::policy::same_repository(repo, repository))
-    };
-    let (units, _) = objects(s, r, "unit", vec![json!({"eq": ["branch", head_branch]})])?;
-    let exact = units.into_iter().find(|o| {
-        complete_id(&o["id"])
-            && o["id"]["object_type"] == "unit"
-            && open_and_repo(
-                field(o, "state").as_str().unwrap_or(""),
-                field(o, "repository").as_str(),
-            )
-            && field(o, "branch").as_str() == Some(head_branch)
-    });
-    let key = if let Some(first) = exact {
-        first["id"]["native_key"].as_str().map(str::to_string)
-    } else {
-        let Some((_, suffix)) = head_branch.rsplit_once('/').filter(|(_, s)| !s.is_empty()) else {
-            return Ok(());
-        };
-        let store = r.get("store").and_then(Value::as_str);
-        let Some(fields) =
-            crate::store::get_of::<crate::store::work::objects::Unit>(s, store, suffix)?
-        else {
-            return Ok(());
-        };
-        open_and_repo(
-            fields["state"].as_str().unwrap_or(""),
-            fields["repository"].as_str(),
-        )
-        .then(|| suffix.to_string())
-    };
-    if let Some(key) = key {
-        return Err(fail(
-            "invalid_input",
-            "unit",
-            json!(format!(
-                "units are retired; end the unit {key} first (drop_unit), then review the pull request without it"
-            )),
-        ));
-    }
-    Ok(())
-}
-
 /// Bound of `crate::host::ont`, used by `apply`.
 const APPLY_ONT_MS: u64 = 30_000;
 
@@ -1177,12 +1125,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let p = pr(s, repository, number)?;
         if p["state"] != "OPEN" || p["headRefOid"] != head {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
-        }
-        if !names_unit(r)
-            && p["isCrossRepository"].as_bool() == Some(false)
-            && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
-        {
-            resolve_unit_by_branch(s, r, repository, head_branch)?;
         }
     }
     if let Some(cap) = &delegated_cap

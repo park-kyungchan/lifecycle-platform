@@ -140,16 +140,14 @@ class CheckOntologyPrTest(unittest.TestCase):
         cases = [
             # Reviews 1, 2, and 3 removed criteria on holds, owner words, approvals, and attestation proofs.
             *[(f"drop_{a}_{c}", drop_crit(a, c), f"/action_types/{a}/submission_criteria/") for a, c in (
-                ("merge_unit", "held"), ("start_unit", "held"), ("request_merge", "held"), ("request_merge", "unit_held"),
+                ("request_merge", "held"), ("request_merge", "unit_held"),
                 ("permit_landing", "held"), ("permit_landing", "unit_held"), ("start_merge", "unit_held"),
-                ("close_offload_archive", "archive_close_owner_word"), ("merge_unit", "not_approved"),
-                ("request_merge", "approval_not_the_leads"), ("approve_unit", "not_the_lead"), ("defer_unit", "by_not_the_users_word"),
-                ("record_restore_attestation", "attestation_legacy_flag_invalid"), ("record_restore_attestation", "attestation_actor_denied"),
-                ("record_restore_attestation", "attestation_archive_mismatch"), ("record_restore_attestation", "attestation_ciphertext_mismatch"),
+                ("close_offload_archive", "archive_close_owner_word"),
+                ("request_merge", "approval_not_the_leads"),
             )],
             # Reviews 1, 2, and 3 hollowed out gate functions.
             *[(f"fn_{f}", set_at(base, ("functions", f, "sql"), "SELECT 1"), f"/functions/{f}/sql") for f in (
-                "sql_auto_prune_gate_ok", "sql_policy_expiry_valid", "sql_legacy_flag_ok")],
+                "sql_auto_prune_gate_ok", "sql_policy_expiry_valid")],
             # Review 1 changed restricted flags, review 2 edited enums, and review 3 added delete_object rules or dropped views and sources.
             ("r1_restricted_add", set_at(base, ("object_types", "request", "properties", "topic", "restricted"), True), "/object_types/request/properties/topic/restricted"),
             ("r1_restricted_del", del_at(base, ("object_types", "hold", "properties", "effect", "restricted")), "/object_types/hold/properties/effect/restricted"),
@@ -158,7 +156,7 @@ class CheckOntologyPrTest(unittest.TestCase):
             ("r2_act_class_drop", set_at(base, ("value_types", "act_class", "enum"), [v for v in base["value_types"]["act_class"]["enum"] if v != "deletion"]), "/value_types/act_class/enum"),
             ("r2_hold_status_paused", set_at(base, ("value_types", "hold_status", "enum"), [*base["value_types"]["hold_status"]["enum"], "paused"]), "/value_types/hold_status/enum"),
             *[(f"r3_del_{a}", set_at(base, ("action_types", a, "rules"), [{"delete_object": t}]), f"/action_types/{a}/rules") for a, t in (
-                ("close_run", "run"), ("revoke_review", "review"), ("record_restore_attestation", "offload_archive"))],
+                ("close_run", "run"), ("revoke_review", "review"))],
             ("r3_delete_views", set_at(base, ("views",), {}), "/views/holds_on_work"),
             ("r3_drop_source_path", set_at(base, ("sources", "installed_binaries", "paths"), base["sources"]["installed_binaries"]["paths"][:-1]), "/sources"),
             *[(f"r1_del_obj_{n}", del_at(base, ("object_types", n)), f"/object_types/{n}") for n in ("hold", "owner_word", "install", "standing_prune_policy")],
@@ -196,15 +194,15 @@ class CheckOntologyPrTest(unittest.TestCase):
         mod, base = load_module(), REAL_SCHEMA
         bumped = set_at(base, ("version",), base["version"] + 1)
         new_crit = {"code": "extra_block", "message": "Blocked.", "all": [{"exists": "$unit"}]}
-        mc = base["action_types"]["merge_unit"]["submission_criteria"]
+        mc = base["action_types"]["request_merge"]["submission_criteria"]
         harmless = [
             ("version_bump", bumped),
             ("obj_desc", set_at(bumped, ("object_types", "unit", "description"), "Updated.")),
             ("prop_desc", set_at(bumped, ("object_types", "unit", "properties", "state", "description"), "Updated.")),
-            ("act_desc", set_at(bumped, ("action_types", "merge_unit", "description"), "Updated.")),
-            ("param_desc", set_at(bumped, ("action_types", "merge_unit", "parameters", "unit", "description"), "Updated.")),
-            ("fn_desc", set_at(bumped, ("functions", "sql_work_brief", "description"), "Updated.")),
-            ("crit_msg", set_at(bumped, ("action_types", "merge_unit", "submission_criteria", 0, "message"), "New text.")),
+            ("act_desc", set_at(bumped, ("action_types", "request_merge", "description"), "Updated.")),
+            ("param_desc", set_at(bumped, ("action_types", "request_merge", "parameters", "unit", "description"), "Updated.")),
+            ("fn_desc", set_at(bumped, ("functions", "sql_decisions_due", "description"), "Updated.")),
+            ("crit_msg", set_at(bumped, ("action_types", "request_merge", "submission_criteria", 0, "message"), "New text.")),
             ("obj_title", set_at(bumped, ("object_types", "unit", "title"), "state")),
             ("example", set_at(bumped, ("object_types", "unit", "example"), "example-unit")),
             ("add_vt", set_at(bumped, ("value_types", "new_vt"), {"base": "string", "enum": ["a", "b"]})),
@@ -220,11 +218,10 @@ class CheckOntologyPrTest(unittest.TestCase):
             with self.subTest(harmless=label):
                 self.assertEqual(mod.change_class(base, head), ("ordinary", []), label)
         with_ref_crit = set_at(set_at(bumped, ("functions", "sql_new_gate"), {"kind": "sql", "sql": "SELECT 1", "returns": "integer"}),
-                               ("action_types", "merge_unit", "submission_criteria"), [*mc, {"code": "g", "message": "m", "all": [{"eq": [{"fn": "sql_new_gate", "args": {}}, 1]}]}])
+                               ("action_types", "request_merge", "submission_criteria"), [*mc, {"code": "g", "message": "m", "all": [{"eq": [{"fn": "sql_new_gate", "args": {}}, 1]}]}])
         unrole = {"version": 1, "grants": [{"principal": "agent", "scope": {}, "read": ["a"], "derive": [], "actions": []}], "functions": {}}
         idx_base = {"version": 1, "indexes": {"i1": {"properties": ["a"]}}}
         start_merge_int_bool = set_at(bumped, ("action_types", "start_merge", "submission_criteria", 10, "none", 0, "all", 0, "eq", 1), 1)
-        carry_review_int_bool = set_at(bumped, ("action_types", "carry_review", "submission_criteria", 5, "none", 0, "all", 1, "eq", 1), 1)
         authority = [
             ("enum_add", base, set_at(bumped, ("value_types", "model_family", "enum"), [*base["value_types"]["model_family"]["enum"], "other"])),
             ("add_view_restricted", base, set_at(bumped, ("views", "leak_hold"), {"object_type": "hold", "order": [{"property": "effect", "direction": "asc"}], "columns": [{"header": "E", "property": "effect"}]})),
@@ -238,15 +235,14 @@ class CheckOntologyPrTest(unittest.TestCase):
             *[(f"add_crit_{act}", base, set_at(bumped, ("action_types", act, "submission_criteria"),
                 [*base["action_types"][act]["submission_criteria"], {"code": "frozen", "message": "m", "none": [{"exists": f"${param}"}]}]))
               for act, param in (("set_hold", "subject"), ("revoke_standing_prune_policy", "policy"), ("revoke_owner_word", "owner_word"), ("revoke_review", "review"))],
-            ("add_blocking_crit_merge", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, new_crit])),
-            ("add_crit_and_msg", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [set_at(mc[0], ("message",), "Clarified."), *mc[1:], new_crit])),
+            ("add_blocking_crit_merge", base, set_at(bumped, ("action_types", "request_merge", "submission_criteria"), [*mc, new_crit])),
+            ("add_crit_and_msg", base, set_at(bumped, ("action_types", "request_merge", "submission_criteria"), [set_at(mc[0], ("message",), "Clarified."), *mc[1:], new_crit])),
             ("add_criteria_list", {"version": 1, "action_types": {"a": {"rules": []}}}, {"version": 2, "action_types": {"a": {"rules": [], "submission_criteria": [new_crit]}}}),
-            ("crit_nonblocking", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {**new_crit, "blocking": False}])),
-            ("crit_warn", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {**new_crit, "on_fail": "warn"}])),
-            ("crit_vacuous", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {"code": "empty", "message": "m", "all": []}])),
+            ("crit_nonblocking", base, set_at(bumped, ("action_types", "request_merge", "submission_criteria"), [*mc, {**new_crit, "blocking": False}])),
+            ("crit_warn", base, set_at(bumped, ("action_types", "request_merge", "submission_criteria"), [*mc, {**new_crit, "on_fail": "warn"}])),
+            ("crit_vacuous", base, set_at(bumped, ("action_types", "request_merge", "submission_criteria"), [*mc, {"code": "empty", "message": "m", "all": []}])),
             # Strict JSON equality: True != 1, False != 0, and 1 != 1.0.
             ("bool_to_int_start_merge", base, start_merge_int_bool),
-            ("bool_to_int_carry_review", base, carry_review_int_bool),
             ("false_to_zero", {"version": 1, "object_types": {"t": {"properties": {"p": {"type": "string", "required": False}}}}},
              {"version": 2, "object_types": {"t": {"properties": {"p": {"type": "string", "required": 0}}}}}),
             ("int_to_float", {"version": 1, "action_types": {"a": {"submission_criteria": [{"code": "c", "message": "m", "all": [{"eq": ["$x", 1]}]}]}}},

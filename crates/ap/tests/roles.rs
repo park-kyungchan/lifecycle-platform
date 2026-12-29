@@ -48,7 +48,7 @@ fn grants_hold_the_roles_of_the_table() {
             && s["version"] == common::current_work_schema_version()
     );
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 16);
+    assert_eq!(grants.len(), 15);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
     let functions = sorted(
         s["functions"]
@@ -76,7 +76,6 @@ fn grants_hold_the_roles_of_the_table() {
         "train",
         "rule",
         "prune_runner",
-        "attest_verifier",
     ]
     .into_iter()
     .chain(STAGES)
@@ -118,19 +117,14 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(strings(&held["lead"]["functions"]), functions);
     assert_eq!(base["functions"], held["lead"]["functions"]);
     for gate in [
-        "approve_unit",
-        "complete_unit",
         "declare_trunk",
         "grant_owner_word",
         "record_principle",
         "revoke_owner_word",
         "name_design",
-        "mark_plan_reviewed",
-        "mark_design_reviewed",
         "use_owner_word",
         "judge_decision",
         "set_decision_expectation",
-        "import_offload_archive",
         "prune_offload_archive",
         "grant_standing_prune_policy",
         "promote_standing_prune_policy",
@@ -179,11 +173,8 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "share",
             "sql_check_host",
-            "sql_merge_clearance",
             "sql_route_model",
-            "sql_stop_disposition",
-            "sql_units_owing_use",
-            "sql_work_brief"
+            "sql_units_owing_use"
         ]
     );
     assert_eq!(
@@ -206,18 +197,9 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_archives_pending_prune",
             "sql_builder_outcomes",
             "sql_check_host",
-            "sql_forest_brief",
-            "sql_merge_clearance",
-            "sql_merge_queue",
-            "sql_next_units",
-            "sql_open_sessions",
-            "sql_orchestrator_queue",
             "sql_route_model",
             "sql_service_health",
-            "sql_stop_disposition",
-            "sql_units_owing_use",
-            "sql_work_brief",
-            "sql_write_set_overlap"
+            "sql_units_owing_use"
         ]
     );
     // Schema version 52/53: `record_service_pass` stays `lead` and `watch` only;
@@ -261,41 +243,25 @@ fn grants_hold_the_roles_of_the_table() {
         held["rule"]["actions"],
         json!([
             "ask_question",
-            "block_wave",
             "end_suppression",
             "open_finding",
-            "record_use",
             "reopen_finding",
             "see_finding_again",
             "set_suppression"
         ])
     );
     assert_eq!(strings(&held["rule"]["functions"]), functions);
-    assert!(!strings(&held["rule"]["actions"]).contains(&"approve_unit".to_owned()));
     assert_eq!(
         strings(&held["dispatch"]["functions"]),
         [
             "cost",
             "share",
-            "sql_active_suppressions",
             "sql_check_host",
-            "sql_forest_brief",
-            "sql_merge_clearance",
-            "sql_merge_queue",
-            "sql_next_units",
             "sql_open_questions",
-            "sql_open_sessions",
-            "sql_orchestrator_queue",
             "sql_pace",
             "sql_route_model",
             "sql_service_health",
-            "sql_stop_disposition",
-            "sql_unit_trace",
-            "sql_units_owing_use",
-            "sql_wave_brief",
-            "sql_wave_result",
-            "sql_work_brief",
-            "sql_write_set_overlap"
+            "sql_units_owing_use"
         ]
     );
     let dispatch_actions = strings(&held["dispatch"]["actions"]);
@@ -304,42 +270,16 @@ fn grants_hold_the_roles_of_the_table() {
             && dispatch_actions.contains(&"close_run".into())
     );
     for a in [
-        "start_unit",
-        "merge_unit",
-        "amend_unit",
         "start_unit_review",
-        "carry_review",
-        "start_agent_session",
-        "transition_agent_session",
         "upsert_automation_rule",
-        "record_check_run",
         "record_host_readings",
         "request_merge",
         "withdraw_merge",
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
-    // Schema version 48: `dispatch` holds `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
-    assert!(dispatch_actions.contains(&"ready_unit".to_owned()));
-    for a in ["add_unit", "approve_unit"] {
-        assert!(!dispatch_actions.contains(&a.to_owned()), "{a}");
-    }
-    for a in ["add_unit", "ready_unit", "approve_unit"] {
-        let owners: Vec<&str> = held
-            .iter()
-            .filter(|(_, g)| strings(&g["actions"]).iter().any(|x| x == a))
-            .map(|(r, _)| *r)
-            .collect();
-        let want: &[&str] = if a == "ready_unit" {
-            &["dispatch", "lead"]
-        } else {
-            &["lead"]
-        };
-        assert_eq!(owners, want, "{a}");
-    }
     // Schema version 50: `design_lead` answers and asks the questions of a design, sees its findings and records its
-    // decisions (as itself only a departure or a choice where the design is silent); it never adds, readies or
-    // approves a unit, names a Lead, or opens, takes or blocks a wave.
+    // decisions (as itself only a departure or a choice where the design is silent).
     assert_eq!(
         held["design_lead"]["actions"],
         json!([
@@ -354,31 +294,10 @@ fn grants_hold_the_roles_of_the_table() {
     );
     assert_eq!(
         held["design_lead"]["functions"],
-        json!([
-            "sql_design_amendments",
-            "sql_design_depth",
-            "sql_design_depth_level",
-            "sql_design_forest",
-            "sql_design_ledger",
-            "sql_open_questions",
-            "sql_open_sessions",
-            "sql_write_set_overlap"
-        ])
+        json!(["sql_open_questions"])
     );
     let design_actions = strings(&held["design_lead"]["actions"]);
-    for a in [
-        "add_unit",
-        "ready_unit",
-        "approve_unit",
-        "approve_unit_by_policy",
-        "name_lead",
-        "open_wave",
-        "take_wave",
-        "block_wave",
-    ] {
-        assert!(types.contains(&a.to_owned()), "{a}");
-        assert!(!design_actions.contains(&a.to_owned()), "{a}");
-    }
+    assert!(!design_actions.contains(&"name_lead".to_owned()));
     assert_eq!(
         held["measure"]["actions"],
         json!([
@@ -386,7 +305,6 @@ fn grants_hold_the_roles_of_the_table() {
             "extend_session",
             "measure_run",
             "open_finding",
-            "record_check_run",
             "record_eval_run",
             "record_session",
             "reopen_finding",
@@ -400,25 +318,15 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "flow",
             "share",
-            "sql_ci_flow",
-            "sql_cost_by_role",
-            "sql_merge_clearance",
             "sql_merge_flow",
-            "sql_merge_queue",
-            "sql_relevels",
             "sql_route_model",
-            "sql_stop_disposition",
-            "sql_unit_trace",
-            "sql_units_owing_use",
-            "sql_waste",
-            "sql_work_brief"
+            "sql_units_owing_use"
         ]
     );
     assert_eq!(
         held["train"]["actions"],
         json!([
             "close_merge",
-            "merge_unit",
             "open_finding",
             "permit_landing",
             "refuse_merge",
@@ -426,10 +334,7 @@ fn grants_hold_the_roles_of_the_table() {
             "sync_trunk"
         ])
     );
-    assert_eq!(
-        strings(&held["train"]["functions"]),
-        ["sql_merge_flow", "sql_merge_queue"]
-    );
+    assert_eq!(strings(&held["train"]["functions"]), ["sql_merge_flow"]);
     // Every action of a service role is an action type of the schema.
     for role in SERVICES {
         for a in strings(&held[role]["actions"]) {

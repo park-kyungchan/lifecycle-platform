@@ -15,30 +15,21 @@ fn schema() -> Value {
     serde_json::from_str(SCHEMA).unwrap()
 }
 
-fn criteria_codes(s: &Value, action: &str) -> Vec<String> {
-    s["action_types"][action]["submission_criteria"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["code"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 #[test]
 fn work57_counts_and_grants_contract() {
     let s = schema();
     assert!(s["version"].as_u64().unwrap() >= 57);
     assert!(s["object_types"].as_object().unwrap().len() >= 28);
-    assert!(s["action_types"].as_object().unwrap().len() >= 104);
+    assert!(s["action_types"].as_object().unwrap().len() >= 78);
 
     let fns = s["functions"].as_object().unwrap();
-    assert!(fns.len() >= 47);
+    assert!(fns.len() >= 24);
     let sql_count = fns
         .values()
         .filter(|f| f.get("kind").and_then(Value::as_str) == Some("sql"))
         .count();
     let prog_count = fns.len() - sql_count;
-    assert!(sql_count >= 43 && prog_count == 4);
+    assert!(sql_count >= 21 && prog_count == 3);
 
     let grants = s["grants"].as_array().unwrap();
     assert!(grants.len() >= 14);
@@ -53,9 +44,8 @@ fn work57_counts_and_grants_contract() {
                 .iter()
                 .map(|v| v.as_str().unwrap())
                 .collect();
-            assert!(list.contains(&"sql_ontology_governance_metrics"));
             assert!(list.contains(&"sql_decisions_due"));
-            assert!(list.len() >= 47);
+            assert!(list.len() >= 24);
         }
     }
 }
@@ -82,8 +72,8 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
         "workflow: placeholder must be removed (FX-2)"
     );
     assert!(
-        literals.len() >= 7,
-        "expected >= 7 recommended_action literals, got {literals:?}"
+        literals.len() >= 5,
+        "expected >= 5 recommended_action literals, got {literals:?}"
     );
     for lit in literals {
         for part in lit.split("->") {
@@ -108,11 +98,11 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
     );
     assert!(sql.contains("LIMIT 80"));
 
-    // FX-4: all 6 arms truncate detail to 64 chars (whitespace-normalized check).
+    // FX-4: all 5 remaining arms truncate detail to 64 chars (whitespace-normalized check).
     let norm: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         norm.matches(", 1, 64 )").count() + norm.matches(", 1, 64)").count(),
-        6
+        5
     );
     assert!(!norm.contains(", 1, 80"));
 
@@ -127,63 +117,4 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
     assert!(sql.contains("CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC"));
     assert!(sql.contains("CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC"));
     assert!(!sql.contains("CASE WHEN :after_subject IS NOT NULL"));
-
-    // F4: case-sensitive 'none:' prefix check (SQLite/PG parity).
-    assert!(sql.contains("substr(u.use, 1, 5) != 'none:'"));
-    assert!(!sql.contains("NOT LIKE 'none:%'"));
-
-    // F14: NULL intent status does not drop use_owed rows.
-    assert!(sql.contains("coalesce(i.status, '') NOT IN ('met', 'retired')"));
-}
-
-#[test]
-fn work57_fx5_d1_governance_metrics_contract() {
-    let s = schema();
-    let d1 = &s["functions"]["sql_ontology_governance_metrics"];
-    let sql = d1["sql"].as_str().unwrap();
-    assert!(
-        sql.contains("outcome, '') = 'landed'"),
-        "D1 must match merge.outcome = 'landed' (FX-5)"
-    );
-    assert!(!sql.contains("outcome, '') = 'merged'"));
-    assert!(sql.contains("outcome, '') = 'withdrawn'"));
-    assert!(sql.contains("substr(u.use, 1, 5) != 'none:'"));
-    assert!(sql.contains("substr(u.use, 1, 5) = 'none:'"));
-    assert!(!sql.contains("LIKE 'none:%'"));
-    assert!(sql.contains("THEN -1"));
-    assert_eq!(d1["answer_bytes"], 16384);
-}
-
-#[test]
-fn work57_fx6_ready_unit_objective_use_required_criterion() {
-    let s = schema();
-    let codes = criteria_codes(&s, "ready_unit");
-    assert_eq!(
-        &codes[..12],
-        &[
-            "unit_not_draft",
-            "write_set_missing",
-            "acceptance_missing",
-            "tiers_missing",
-            "dependency_dropped",
-            "intent_not_open_for_units",
-            "intent_differs",
-            "intent_parameter_required",
-            "page_digest_differs",
-            "page_not_reviewed",
-            "deferred",
-            "objective_use_required",
-        ]
-    );
-    let c = s["action_types"]["ready_unit"]["submission_criteria"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["code"] == "objective_use_required")
-        .unwrap();
-    let raw = c.to_string();
-    assert!(raw.contains("\"none:\""));
-    assert!(raw.contains("\"none: \""));
-    assert!(raw.contains("$unit.lane"));
-    assert!(raw.contains("objective"));
 }
