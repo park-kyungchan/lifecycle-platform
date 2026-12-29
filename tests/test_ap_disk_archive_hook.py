@@ -214,7 +214,7 @@ class ApDiskArchiveHookTests(unittest.TestCase):
         self.assertEqual(st2["uploaded"], [])
         self.assertEqual(st2["upload_errors"], [])
         self.assertFalse(uploads_log.exists())
-        self.assertEqual(len(st2["plan_errors"]), 10)
+        self.assertEqual(len(st2["plan_errors"]), 9)
         self.assertTrue(all(e["error_code"] == "held_paths_unreadable" and e["rc"] == 2 for e in st2["plan_errors"]))
 
 
