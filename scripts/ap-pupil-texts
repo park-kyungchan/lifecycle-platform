@@ -56,8 +56,18 @@ def load_public_repos(path: Path) -> list[str]:
     return repos
 
 
+def path_exists_strict(path: Path, err: str) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ScanError(err)
+    return True
+
+
 def load_since(path: Path) -> str | None:
-    if not os.path.lexists(path):
+    if not path_exists_strict(path, "state_unreadable"):
         return None
     data = read_json(path, 4096, "state_unreadable")
     since = data.get("since") if isinstance(data, dict) else None
@@ -93,16 +103,16 @@ def write_state(path: Path, since: str) -> None:
 def gh_items(endpoint: str) -> list[dict]:
     cmd = ["gh", "api", "-H", "Accept: application/vnd.github+json", "--paginate", "--slurp", endpoint]
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
         raise ScanError("gh_failed")
-    if "rate limit" in proc.stderr.lower():
+    if b"rate limit" in proc.stderr.lower():
         raise ScanError("gh_rate_limited")
     if proc.returncode != 0:
         raise ScanError("gh_failed")
     try:
-        pages = json.loads(proc.stdout)
-    except ValueError:
+        pages = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         raise ScanError("gh_bad_json")
     if not isinstance(pages, list) or not pages or not all(isinstance(p, list) and all(isinstance(i, dict) for i in p) for p in pages):
         raise ScanError("gh_not_list")
@@ -128,28 +138,37 @@ def main(argv=None) -> int:
     ap.add_argument("--second-roster", default=None)
     ap.add_argument("--state", default=str(DEFAULT_STATE))
     args = ap.parse_args(argv)
+    counts, hits = {"issues": 0, "issue_comments": 0, "review_comments": 0}, []
     try:
         roster, state = Path(args.roster), Path(args.state)
         terms1 = load_roster(roster, "roster_unreadable")
         sec = Path(args.second_roster) if args.second_roster is not None else roster.parent / "roster-studio.json"
-        terms2 = load_roster(sec, "second_roster_unreadable") if (args.second_roster is not None or os.path.lexists(sec)) else ()
+        if args.second_roster is not None or path_exists_strict(sec, "second_roster_unreadable"):
+            terms2 = load_roster(sec, "second_roster_unreadable")
+        else:
+            terms2 = ()
         repos, since = load_public_repos(Path(args.repositories)), load_since(state)
         next_since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
         q = f"&since={since}" if since else ""
-        counts, hits = {"issues": 0, "issue_comments": 0, "review_comments": 0}, []
         for repo in repos:
             esc = re.escape(repo)
             for bucket, ep, fields, url_pat in (
-                ("issues", f"repos/{repo}/issues?state=all&per_page=100{q}", ("title", "body"), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+$"),
-                ("issue_comments", f"repos/{repo}/issues/comments?per_page=100{q}", ("body",), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+#issuecomment-\d+$"),
-                ("review_comments", f"repos/{repo}/pulls/comments?per_page=100{q}", ("body",), rf"^https://github\.com/{esc}/pull/\d+#discussion_r\d+$"),
+                ("issues", f"repos/{repo}/issues?state=all&per_page=100{q}", (("title", False), ("body", True)), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+$"),
+                ("issue_comments", f"repos/{repo}/issues/comments?per_page=100{q}", (("body", False),), rf"^https://github\.com/{esc}/(?:issues|pull)/\d+#issuecomment-\d+$"),
+                ("review_comments", f"repos/{repo}/pulls/comments?per_page=100{q}", (("body", False),), rf"^https://github\.com/{esc}/pull/\d+#discussion_r\d+$"),
             ):
                 for it in gh_items(ep):
                     counts[bucket] += 1
                     kind = ("pull_request" if "pull_request" in it else "issue") if bucket == "issues" else bucket[:-1]
-                    for f in fields:
-                        val = it.get(f)
-                        if val is not None and not isinstance(val, str):
+                    for f, nullable in fields:
+                        if f not in it:
+                            raise ScanError("gh_item_bad_field")
+                        val = it[f]
+                        if val is None:
+                            if not nullable:
+                                raise ScanError("gh_item_bad_field")
+                            continue
+                        if not isinstance(val, str):
                             raise ScanError("gh_item_bad_field")
                         if val and has_term(val, terms1, terms2):
                             hit = {"repo": repo, "kind": kind}
@@ -169,7 +188,11 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": True, "counts": counts}, separators=(",", ":")))
         return 0
     except ScanError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, separators=(",", ":")))
+        payload = {"ok": False, "error": str(exc)}
+        if hits:
+            payload["hits"] = hits
+            payload["counts"] = counts
+        print(json.dumps(payload, separators=(",", ":")))
         return 1
 
 

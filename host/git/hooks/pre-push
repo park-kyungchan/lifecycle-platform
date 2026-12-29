@@ -70,7 +70,7 @@ DIFF_FLAGS = [
     "--no-textconv",
     "-U0",
 ]
-GIT_PREFIX = ["git", "-c", "core.quotePath=false", "--literal-pathspecs"]
+GIT_PREFIX = ["git", "-c", "core.quotePath=false", "-c", "i18n.logOutputEncoding=utf-8", "--literal-pathspecs"]
 
 
 class RosterError(Exception):
@@ -209,7 +209,11 @@ def tag_texts(sha_bytes):
     while cur not in seen and git_run(["cat-file", "-t", cur]).stdout.strip() == b"tag":
         seen.add(cur)
         head, sep, body = git_run(["cat-file", "tag", cur]).stdout.partition(b"\n\n")
-        parts = [ln[4:] for ln in head.split(b"\n") if ln.startswith(b"tag ")] + ([body] if sep and body else [])
+        parts = [
+            ln[4:] if ln.startswith(b"tag ") else ln[7:]
+            for ln in head.split(b"\n")
+            if ln.startswith((b"tag ", b"tagger "))
+        ] + ([body] if sep and body else [])
         if parts:
             texts.append(b"\n".join(parts))
         first = head.split(b"\n", 1)[0]
@@ -452,7 +456,7 @@ def emit_line(text_bytes):
 
 def check_commit(terms_path, commit, reported_paths, counted_term_paths):
     refused = False
-    meta = git_run(["log", "-n", "1", "--format=%an%n%cn%n%B", commit]).stdout
+    meta = git_run(["log", "-n", "1", "--format=%an%n%ae%n%cn%n%ce%n%B", commit]).stdout
     if grep_hit(terms_path, meta):
         short = short_sha(commit).encode("ascii")
         emit_line(b"private_term_pushed: commit message, author or committer holds a roster name or id (" + short + b")")
@@ -590,7 +594,7 @@ def main():
             jobs.append((["diff"] + DIFF_FLAGS + ["--raw", "-p", "-z", range_pair[0], range_pair[1]], None))
         rev_stdin = (local_commit + "\n" + "".join("^" + c + "\n" for c in excludes)).encode("ascii")
         # Metadata runs without --diff-filter so empty and deletion-only commits are checked.
-        jobs.append((["log", "--format=%an%n%cn%n%B", "--stdin"], rev_stdin))
+        jobs.append((["log", "--format=%an%n%ae%n%cn%n%ce%n%B", "--stdin"], rev_stdin))
         jobs.append((["log", "--format=", "--root", "-m"] + DIFF_FLAGS + ["--raw", "-p", "-z", "--stdin"], rev_stdin))
         plans.append((local_commit, range_pair, rev_stdin, label, tags))
 

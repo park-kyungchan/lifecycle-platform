@@ -9,8 +9,17 @@ import json, os, sys
 d = os.environ["FAKE_DIR"]
 open(d + "/calls.log", "a").write(json.dumps(sys.argv[1:]) + "\\n")
 fx = json.load(open(d + "/fx.json"))
+if "per_endpoint" in fx:
+    for key, spec in fx["per_endpoint"].items():
+        if key in sys.argv[-1]:
+            if spec.get("stderr"): sys.stderr.write(spec["stderr"])
+            if spec.get("exit", 0): sys.exit(spec["exit"])
+            if "raw_hex" in spec: sys.stdout.buffer.write(bytes.fromhex(spec["raw_hex"])); sys.exit(0)
+            print(json.dumps(spec.get("pages", [[]]))); sys.exit(0)
+if "stderr_hex" in fx: sys.stderr.buffer.write(bytes.fromhex(fx["stderr_hex"]))
 if fx.get("stderr"): sys.stderr.write(fx["stderr"])
 if fx.get("exit", 0): sys.exit(fx["exit"])
+if "raw_hex" in fx: sys.stdout.buffer.write(bytes.fromhex(fx["raw_hex"])); sys.exit(0)
 if "raw" in fx: sys.stdout.write(fx["raw"]); sys.exit(0)
 if "pages" in fx: print(json.dumps(fx["pages"])); sys.exit(0)
 for key, pages in fx.get("data", {}).items():
@@ -127,7 +136,65 @@ class PupilTextsTest(unittest.TestCase):
         self.state.write_text("{bad", encoding="utf-8")
         self.assertEqual(json.loads(self.run_cmd({"data": {}}).stdout)["error"], "state_unreadable")
 
+    def test_missing_or_null_required_fields_fail_and_keep_state(self):
+        old = self.seed_state()
+        for ep, item in (
+            ("org/pub-a/issues?", {"number": 1, "body": "ok"}),
+            ("org/pub-a/issues?", {"number": 1, "title": None, "body": "ok"}),
+            ("org/pub-a/issues?", {"number": 1, "title": "clean"}),
+            ("org/pub-a/issues/comments?", {"id": 10}),
+            ("org/pub-a/issues/comments?", {"id": 10, "body": None}),
+            ("org/pub-a/pulls/comments?", {"id": 20}),
+            ("org/pub-a/pulls/comments?", {"id": 20, "body": None}),
+        ):
+            r = self.run_cmd({"data": {ep: [[item]]}})
+            self.assertEqual(r.returncode, 1, f"{ep} {item}: {r.stdout} {r.stderr}")
+            self.assertEqual(json.loads(r.stdout)["error"], "gh_item_bad_field")
+            self.assertEqual(self.state.read_text(encoding="utf-8"), old)
+
+    def test_non_utf8_gh_output_fails_with_json(self):
+        old = self.seed_state()
+        for fx in (
+            {"raw_hex": "fffe"},
+            {"exit": 1, "stderr_hex": "fffe"},
+            {"exit": 1, "stderr_hex": "fffe2072617465206c696d6974"},
+        ):
+            r = self.run_cmd(fx)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            out = json.loads(r.stdout)
+            self.assertFalse(out["ok"])
+            self.assertIn("error", out)
+            if "72617465" in fx.get("stderr_hex", ""):
+                self.assertEqual(out["error"], "gh_rate_limited")
+            self.assertEqual(self.state.read_text(encoding="utf-8"), old)
+
+    def test_later_error_preserves_earlier_hits(self):
+        old = self.seed_state()
+        self.repos.write_text(json.dumps({"visibility": {"org/pub-a": "public", "org/pub-b": "public"}}), encoding="utf-8")
+        fx = {"per_endpoint": {
+            "org/pub-a/issues?": {"pages": [[{"number": 5, "title": "Zelda Quillfeather", "body": "ok"}]]},
+            "org/pub-b/issues?": {"exit": 1, "stderr": "API rate limit exceeded"},
+        }}
+        r = self.run_cmd(fx)
+        self.assertEqual(r.returncode, 1)
+        out = json.loads(r.stdout)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"], "gh_rate_limited")
+        self.assertEqual(out["hits"], [{"repo": "org/pub-a", "kind": "issue", "number": 5}])
+        self.assertNotIn("Zelda Quillfeather", r.stdout + r.stderr)
+        self.assertEqual(self.state.read_text(encoding="utf-8"), old)
+
+    def test_state_enotdir_fails_before_gh_calls(self):
+        not_a_dir = self.dir / "not-a-dir"
+        not_a_dir.write_text("file", encoding="utf-8")
+        self.state = not_a_dir / "state.json"
+        r = self.run_cmd({"data": {}})
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["error"], "state_unreadable")
+        self.assertEqual(self.calls(), [])
+
     def test_units_and_readme(self):
+        import re
         svc = (DEPLOY / "ap-pupil-texts.service").read_text(encoding="utf-8")
         tmr = (DEPLOY / "ap-pupil-texts.timer").read_text(encoding="utf-8")
         readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
@@ -137,6 +204,11 @@ class PupilTextsTest(unittest.TestCase):
         self.assertIn("OnCalendar=*-*-* *:23:10 UTC", tmr)
         self.assertIn("ap-pupil-texts.service", readme)
         self.assertIn("no `since`", readme)
+        repos_cfg = json.loads((REPO / "github" / "repositories.json").read_text(encoding="utf-8"))
+        n_public = sum(1 for v in repos_cfg["visibility"].values() if v == "public")
+        per_call = int(re.search(r"timeout=(\d+)", SCRIPT.read_text(encoding="utf-8")).group(1))
+        unit_timeout = int(re.search(r"(?m)^TimeoutStartSec=(\d+)$", svc).group(1))
+        self.assertGreater(unit_timeout, n_public * 3 * per_call)
 
 
 if __name__ == "__main__":

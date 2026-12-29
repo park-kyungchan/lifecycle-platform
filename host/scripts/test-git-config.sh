@@ -1048,6 +1048,37 @@ rc=0
 git -C "$ws" push origin v1-ok >"$scratch/out" 2>&1 || rc=$?
 pass_if "pre-push clean annotated tag passes" equals "$rc" 0
 
+new_push_pair
+stage "$ws" ae.txt 'clean'
+GIT_AUTHOR_EMAIL='Zelda Quillfeather@example.invalid' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push author email" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" ce.txt 'clean'
+GIT_COMMITTER_EMAIL='QX7741@example.invalid' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push committer email" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+GIT_COMMITTER_NAME='Marta Vessel' git -C "$ws" tag -a v1-tagger-name -m 'clean note'
+rc=0
+git -C "$ws" push origin v1-tagger-name >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag tagger name" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+GIT_COMMITTER_EMAIL='MV-3302@example.invalid' git -C "$ws" tag -a v1-tagger-email -m 'clean note'
+rc=0
+git -C "$ws" push origin v1-tagger-email >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag tagger email" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" config i18n.logOutputEncoding ISO-8859-1
+stage "$ws" enc.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'Ünal Bergström'
+push_try "$ws"
+meta_refused "pre-push non-UTF-8 logOutputEncoding" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
 # --- 6. work/studio-* scope and two roster files (roster.json + roster-studio.json) ---
 mkdir -p "$scratch/two-rosters" "$scratch/only-first" "$scratch/only-second"
 cp "$scratch/roster/students-a.json" "$scratch/two-rosters/roster.json"

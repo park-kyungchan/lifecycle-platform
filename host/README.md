@@ -200,8 +200,8 @@ and one search over it; single commits and paths are inspected only after a hit.
 It refuses with `private_term_pushed@<path>: <n> added lines hold a roster name
 or id (<commit>)`, with `private_term_pushed` and a count (no path) when a
 path itself holds a term, or without naming the text when a commit message
-(subject or body), author or committer name, pushed branch or tag name, or
-annotated tag message holds a term (metadata is read without `--diff-filter`,
+(subject or body), author or committer name or email, pushed branch or tag name, or
+annotated tag name, tagger or message holds a term (metadata is read without `--diff-filter`,
 so empty and deletion-only commits are checked too). It refuses with
 `commits_unreadable` when Git cannot
 read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
