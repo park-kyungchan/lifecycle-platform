@@ -6733,15 +6733,6 @@ fn r63_r64_first_rules_appear_first_in_order_and_whole() {
     principle(&mut f, "p-retired", "00.03", "retired", "Old rule.");
     principle(&mut f, "p-later", "01.01", "current", "Later pillar rule.");
     principle(&mut f, "p-pillar", "00", "current", "Top pillar.");
-    f.fns.insert(
-        "sql_front_door".into(),
-        json!([front_row(
-            "intent",
-            "beta-index",
-            "install the reader",
-            "2026-11-17T10:00:00Z"
-        )]),
-    );
     f.cwd = Some("/w/one".into());
 
     let lines = brief_of(&mut f, &Call::Open(None));
@@ -6775,14 +6766,35 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
         );
     }
     let step = "x".repeat(120);
-    let step = step.as_str();
-    let heavy: Vec<Value> = ["intent", "owner", "broken", "hold"]
-        .into_iter()
-        .flat_map(|s| {
-            (0..20).map(move |i| front_row(s, &format!("{s}-{i:02}"), step, "2026-11-17T10:00:00Z"))
-        })
-        .collect();
-    f.fns.insert("sql_front_door".into(), json!(heavy));
+    for i in 0..20 {
+        intent(
+            &mut f,
+            &format!("intent-{i:02}"),
+            "confirmed",
+            json!({
+                "directory": "/w/one",
+                "amended_at": "2026-11-17T10:00:00Z",
+                "notes": format!("next: {step}"),
+            }),
+        );
+        question(
+            &mut f,
+            &format!("owner-{i:02}"),
+            "open",
+            "user",
+            "2026-11-17T10:00:00Z",
+            &step,
+            json!({"intent": oid("intent", "intent-00")}),
+        );
+        finding(
+            &mut f,
+            &format!("broken-{i:02}"),
+            "urgent",
+            "open",
+            "2026-11-17T10:00:00Z",
+            json!({"summary": &step}),
+        );
+    }
     f.cwd = Some("/w/one".into());
 
     let lines = brief_of(&mut f, &Call::Open(None));
@@ -6815,7 +6827,6 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
 
     // Even an extreme set whose key names alone exceed 3,072 bytes stays within 3,072 bytes.
     let mut extreme = F::empty();
-    extreme.fns.insert("sql_front_door".into(), json!([]));
     extreme.cwd = Some("/w/one".into());
     for i in 1..=120 {
         principle(
