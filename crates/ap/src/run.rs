@@ -3599,6 +3599,19 @@ fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<Stri
 fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
     hold_patch_with(out, nonce, aside, bytes, hold_sync_file, hold_sync_dir)
 }
+#[cfg(test)]
+std::thread_local! {
+    static APPLY_SYNC_HOOK: std::cell::RefCell<Option<HoldSyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Makes an applied patch durable on the worktree's file system (`specs/ap/run.md` R88 (g)).
+fn apply_syncfs(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(r) = APPLY_SYNC_HOOK.with(|h| h.borrow_mut().as_mut().map(|f| f("syncfs", path))) {
+        r?;
+    }
+    rustix::fs::syncfs(File::open(path)?).map_err(std::io::Error::from)
+}
 /// The held patch that was not applied, under the name `<out>.patch` when nothing has it (else it
 /// stays at `held`, and that is said), as the record names it: `applied` false, the `state` its
 /// launch had, the commit the screen saw, and the PC's copy when known (`specs/ap/run.md` R84, R88).
@@ -6042,7 +6055,15 @@ fn attempt(
                         }
                         record["patch"] = patch;
                         bytes_not_held = !bytes.is_empty();
-                        settled = true;
+                        settled = bytes.is_empty()
+                            || apply_syncfs(Path::new(&q.cwd))
+                                .inspect_err(|e| {
+                                    let said = record["patch"]["pc_copy"]
+                                        .as_str()
+                                        .map_or(String::new(), |c| format!("; the PC copy is {c}"));
+                                    eprintln!("ap run: {}: applied patch could not be synced ({e}){said}; the debt stays", record_path(&q.out));
+                                })
+                                .is_ok();
                         (None, None, None)
                     }
                     Err(err) => (Some(err.reason), err.detail, Some(bytes)),
@@ -8834,8 +8855,8 @@ mod tests {
     #[test]
     fn pc_r88_attempt_unwritable_record_kept_and_applied() {
         use super::{
-            Launch, Limits, Object, RECORD_HOOK, Renewed, Request, Runtime, Tally, attempt, pc,
-            record_path,
+            APPLY_SYNC_HOOK, Launch, Limits, Object, RECORD_HOOK, Renewed, Request, Runtime, Tally,
+            attempt, pc, record_path,
         };
         use crate::check::Stages;
         use crate::host::{Answer, Host, Reply, System};
@@ -8850,6 +8871,7 @@ mod tests {
                 RECORD_HOOK.with(|h| {
                     *h.borrow_mut() = None;
                 });
+                APPLY_SYNC_HOOK.with(|h| *h.borrow_mut() = None);
             }
         }
         struct FakeSys {
@@ -8902,7 +8924,7 @@ mod tests {
                     if self.block_record_at_fetch {
                         let _ = std::fs::remove_file(&self.record_file);
                         let _ = std::fs::create_dir_all(&self.record_file);
-                    } else {
+                    } else if self.fail_launch {
                         RECORD_HOOK.with(|h| {
                             *h.borrow_mut() = Some(Box::new(|kind: &str, p: &Path| {
                                 if (kind == "sync_file" || kind == "open_fallback")
@@ -9178,6 +9200,48 @@ mod tests {
             debt_app.exists(),
             "debt must stay when an applied patch's record cannot be saved"
         );
+
+        // (c) Failed syncfs leaves debt and keeps the applied change in `cwd`.
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_, _| Err(std::io::Error::other("syncfs"))))
+        });
+        let (dir_sf, _, debt_sf, rec_sf, ok_sf) = run_case("syncfs-fail", false, false);
+        assert!(ok_sf && rec_sf["patch"]["files"] == 1 && debt_sf.exists());
+        assert!(std::fs::read(dir_sf.join("cwd/m.txt")).unwrap() == b"changed\n");
+
+        // (d) Good syncfs settles debt; order is apply, syncfs, record, settle.
+        let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let (o1, o2) = (Rc::clone(&order), Rc::clone(&order));
+        let owed = base.join("syncfs-ok/pc-patches");
+        APPLY_SYNC_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, p| {
+                assert_eq!(kind, "syncfs");
+                if std::fs::read(p.join("m.txt")).is_ok_and(|b| b == b"changed\n") {
+                    o1.borrow_mut().push("apply");
+                }
+                o1.borrow_mut().push("syncfs");
+                Ok(())
+            }));
+        });
+        RECORD_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |kind, p| {
+                let has_debt = std::fs::read_dir(&owed).is_ok_and(|d| d.count() > 0);
+                if kind == "sync_file"
+                    && p.to_string_lossy().contains(".run.json")
+                    && has_debt
+                    && std::fs::read_to_string(p).is_ok_and(|t| t.contains("\"files\": 1"))
+                {
+                    o2.borrow_mut().push("record");
+                }
+                Ok(())
+            }));
+        });
+        let (_, _, debt_ok, rec_ok, ok_ok) = run_case("syncfs-ok", false, false);
+        if !debt_ok.exists() {
+            order.borrow_mut().push("settle");
+        }
+        assert!(ok_ok && rec_ok["patch"]["files"] == 1 && !debt_ok.exists());
+        assert_eq!(*order.borrow(), vec!["apply", "syncfs", "record", "settle"]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
