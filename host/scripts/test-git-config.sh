@@ -982,6 +982,72 @@ pass_if "pre-push remote url not passed to python3: argv excludes secret" \
 pass_if "pre-push remote url not passed to python3: argv excludes url" \
   not grep -qF "$fake_secret_url" "$scratch/py-argv"
 
+# 5t. Commit message (subject, body, empty commit), author/committer name, branch/tag names, annotated tag message.
+meta_refused() { # description, expected line pattern
+  pass_if "$1: exit status" equals "$rc" 1
+  pass_if "$1: output" out_has "$2"
+  pass_if "$1: no term in output" leak_free
+}
+new_push_pair
+stage "$ws" s.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'Zelda Quillfeather subject'
+push_try "$ws"
+meta_refused "pre-push commit subject" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" b.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'clean subject' -m 'body has QX7741'
+push_try "$ws"
+meta_refused "pre-push commit body" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+git -C "$ws" commit -q --no-verify --allow-empty -m 'empty Marta Vessel'
+push_try "$ws"
+meta_refused "pre-push empty commit message" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" d.txt 'seed'
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" rm -q d.txt
+git -C "$ws" commit -q --no-verify -m 'del MV-3302'
+push_try "$ws"
+meta_refused "pre-push deletion-only commit message" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" a.txt 'clean'
+GIT_AUTHOR_NAME='Zelda Quillfeather' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push author name" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" c.txt 'clean'
+GIT_COMMITTER_NAME='Ünal Bergström' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push committer name" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+rc=0
+git -C "$ws" push origin HEAD:refs/heads/branch-90817 >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push branch name" '^private_term_pushed: pushed ref name holds a roster name or id$'
+
+new_push_pair
+rc=0
+git -C "$ws" push origin HEAD:refs/tags/tag-QX7741 >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push lightweight tag name" '^private_term_pushed: pushed ref name holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" tag -a v1-bad -m 'tag for Zelda Quillfeather'
+rc=0
+git -C "$ws" push origin v1-bad >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag message" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" tag -a v1-ok -m 'clean release note'
+rc=0
+git -C "$ws" push origin v1-ok >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push clean annotated tag passes" equals "$rc" 0
+
 # --- 6. work/studio-* scope and two roster files (roster.json + roster-studio.json) ---
 mkdir -p "$scratch/two-rosters" "$scratch/only-first" "$scratch/only-second"
 cp "$scratch/roster/students-a.json" "$scratch/two-rosters/roster.json"

@@ -198,8 +198,12 @@ remote-tracking ref of that remote holds and, when there is a merge-base with a
 remote-tracking ref, the difference from it. A clean push runs one stream of Git
 and one search over it; single commits and paths are inspected only after a hit.
 It refuses with `private_term_pushed@<path>: <n> added lines hold a roster name
-or id (<commit>)`, or with `private_term_pushed` and a count (no path) when a
-path itself holds a term. It refuses with `commits_unreadable` when Git cannot
+or id (<commit>)`, with `private_term_pushed` and a count (no path) when a
+path itself holds a term, or without naming the text when a commit message
+(subject or body), author or committer name, pushed branch or tag name, or
+annotated tag message holds a term (metadata is read without `--diff-filter`,
+so empty and deletion-only commits are checked too). It refuses with
+`commits_unreadable` when Git cannot
 read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
 the roster cannot be read, `pre-push` passes and prints one line on stderr that
 says the check did not run here; with a readable roster it checks there as
@@ -249,6 +253,15 @@ copy from `$old` (or removes those lines). Compare each installed file with
 `cmp`. Read the result with
 `git config --show-scope --show-origin --get core.hooksPath` in a scope directory.
 
+To update only `pre-push` by hand (and undo it):
+
+```bash
+cp -a /usr/local/lib/agents-git/hooks/pre-push /var/lib/agent-platform/pre-push.before
+install -m 0755 git/hooks/pre-push /usr/local/lib/agents-git/hooks/pre-push
+# undo:
+install -m 0755 /var/lib/agent-platform/pre-push.before /usr/local/lib/agents-git/hooks/pre-push
+```
+
 **`--no-verify` is not used by an agent.** If the roster file moves, change the
 glob: `git config --system agents.roster '<new glob>'` (read back with
 `git config --show-origin --get agents.roster` in a scope directory; undone with
@@ -258,11 +271,12 @@ of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
 **What the check does not see.** `git push --no-verify` (and
 `git commit --no-verify` if the push is also skipped); `-c core.hooksPath=…`;
 `-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; `ap merge` and `ap deliver` (they
-call Git with `-c core.hooksPath=/dev/null`); commit messages; names of branches
-and tags; compressed content (a packed archive, an image); a merge on GitHub
-(makes no local commit or push); a push from inside a stage sandbox where
-`AP_DOOR` is set and the roster cannot be read (`pre-push` does not run through
-the door); commits already on the remote before the push (and, for a new ref,
-commits already held by a remote-tracking ref of that remote); a clone placed
-outside the matched directories. A push to an address without a remote name, or
-to a remote that was never fetched, checks the whole history.
+call Git with `-c core.hooksPath=/dev/null`); commit messages at commit time
+(`pre-commit` does not read them; `pre-push` does); compressed content (a
+packed archive, an image); a merge on GitHub (makes no local commit or push);
+a push from inside a stage sandbox where `AP_DOOR` is set and the roster cannot
+be read (`pre-push` does not run through the door); commits already on the
+remote before the push (and, for a new ref, commits already held by a
+remote-tracking ref of that remote); a clone placed outside the matched
+directories. A push to an address without a remote name, or to a remote that
+was never fetched, checks the whole history.

@@ -197,6 +197,28 @@ def find_merge_base(local_commit, remote_commits):
     return out or None
 
 
+def ref_label(ref_bytes):
+    for prefix in (b"refs/heads/", b"refs/tags/", b"refs/remotes/"):
+        if ref_bytes.startswith(prefix):
+            return ref_bytes[len(prefix):]
+    return ref_bytes
+
+
+def tag_texts(sha_bytes):
+    seen, texts, cur = set(), [], sha_bytes.decode("ascii")
+    while cur not in seen and git_run(["cat-file", "-t", cur]).stdout.strip() == b"tag":
+        seen.add(cur)
+        head, sep, body = git_run(["cat-file", "tag", cur]).stdout.partition(b"\n\n")
+        parts = [ln[4:] for ln in head.split(b"\n") if ln.startswith(b"tag ")] + ([body] if sep and body else [])
+        if parts:
+            texts.append(b"\n".join(parts))
+        first = head.split(b"\n", 1)[0]
+        if not first.startswith(b"object "):
+            break
+        cur = first[7:].strip().decode("ascii", "strict")
+    return texts
+
+
 def stream_has_hit(terms_path, jobs):
     """Run all Git producer commands into one `grep -a -q -F -f` process."""
     try:
@@ -214,6 +236,13 @@ def stream_has_hit(terms_path, jobs):
         for args, stdin_data in jobs:
             if grep.poll() is not None:
                 break
+            if args is None:
+                try:
+                    grep.stdin.write(stdin_data)
+                except BrokenPipeError:
+                    matched = True
+                    break
+                continue
             try:
                 prod = subprocess.Popen(
                     GIT_PREFIX + args,
@@ -423,10 +452,15 @@ def emit_line(text_bytes):
 
 def check_commit(terms_path, commit, reported_paths, counted_term_paths):
     refused = False
+    meta = git_run(["log", "-n", "1", "--format=%an%n%cn%n%B", commit]).stdout
+    if grep_hit(terms_path, meta):
+        short = short_sha(commit).encode("ascii")
+        emit_line(b"private_term_pushed: commit message, author or committer holds a roster name or id (" + short + b")")
+        refused = True
     parents = commit_parents(commit)
     paths = commit_paths(commit, parents)
     if not paths:
-        return False
+        return refused
     raw_paths = b"\0".join(paths) + b"\0"
     path_hits = grep_count(terms_path, raw_paths, nul=True)
     cc_diff = commit_diff(commit, parents)
@@ -434,7 +468,7 @@ def check_commit(terms_path, commit, reported_paths, counted_term_paths):
     total = grep_count(terms_path, added_all)
     has_bin = len(parents) >= 2 and has_binary_cc(cc_diff, len(parents))
     if path_hits == 0 and total == 0 and not has_bin:
-        return False
+        return refused
 
     short = short_sha(commit).encode("ascii")
     if path_hits > 0:
@@ -511,12 +545,12 @@ def main():
         fields = line.split()
         if len(fields) != 4:
             raise CommitsError()
-        _local_ref, local_sha, _remote_ref, remote_sha = fields
+        _local_ref, local_sha, remote_ref, remote_sha = fields
         if not valid_sha(local_sha) or not valid_sha(remote_sha):
             raise CommitsError()
         if ZERO_RE.match(local_sha):
             continue
-        updates.append((local_sha, remote_sha))
+        updates.append((local_sha, remote_ref, remote_sha))
 
     if not updates:
         return 0
@@ -531,7 +565,9 @@ def main():
     remote_commits = None
     plans = []
     jobs = []
-    for local_sha, remote_sha in updates:
+    for local_sha, remote_ref, remote_sha in updates:
+        label = ref_label(remote_ref)
+        tags = tag_texts(local_sha)
         local_commit = resolve_commit(local_sha, required=True)
         remote_commit = None
         if not ZERO_RE.match(remote_sha):
@@ -546,18 +582,31 @@ def main():
             range_pair = (mb, local_commit) if (mb is not None and mb != local_commit) else None
             excludes = remote_commits
 
+        if label:
+            jobs.append((None, label + b"\n"))
+        for t in tags:
+            jobs.append((None, t + b"\n"))
         if range_pair is not None:
             jobs.append((["diff"] + DIFF_FLAGS + ["--raw", "-p", "-z", range_pair[0], range_pair[1]], None))
         rev_stdin = (local_commit + "\n" + "".join("^" + c + "\n" for c in excludes)).encode("ascii")
+        # Metadata runs without --diff-filter so empty and deletion-only commits are checked.
+        jobs.append((["log", "--format=%an%n%cn%n%B", "--stdin"], rev_stdin))
         jobs.append((["log", "--format=", "--root", "-m"] + DIFF_FLAGS + ["--raw", "-p", "-z", "--stdin"], rev_stdin))
-        plans.append((local_commit, range_pair, rev_stdin))
+        plans.append((local_commit, range_pair, rev_stdin, label, tags))
 
     if not stream_has_hit(terms_path, jobs):
         return 0
 
     refused = False
     checked_commits = set()
-    for _local_commit, range_pair, rev_stdin in plans:
+    for _local_commit, range_pair, rev_stdin, label, tags in plans:
+        if label and grep_hit(terms_path, label):
+            emit_line(b"private_term_pushed: pushed ref name holds a roster name or id")
+            refused = True
+        for t in tags:
+            if grep_hit(terms_path, t):
+                emit_line(b"private_term_pushed: annotated tag holds a roster name or id")
+                refused = True
         reported_paths = set()
         counted_term_paths = set()
         rev_proc = git_run(["rev-list", "--stdin"], stdin=rev_stdin)

@@ -1,0 +1,30 @@
+[Unit]
+Description=Hourly pupil-terms scan of public GitHub issues, PRs, and comments
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pupil-texts
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+TimeoutStartSec=600
+UMask=0077
+StateDirectory=agent-platform/pupil-texts
+StateDirectoryMode=0700
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+ReadWritePaths=/var/lib/agent-platform/pupil-texts
