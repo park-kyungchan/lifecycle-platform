@@ -65,3 +65,7 @@ It answers from facts read today: what is true now and where that is shown; who 
 - `라우팅` (reading: "routing"): which file a reader is sent to, or which model a task goes to.
 - `컷오버` (reading: "cutover"): moving live consumers to the new thing, after checking each consumer and the way back.
 - `지표` or KPI (reading: "indicator"): write it as a criterion.
+
+## A specification rule
+
+Write each changed line of a specification over 300 characters broken after every sentence (`. ` or a quote ending in `.`) and, if a sentence is still over 300 characters, after every `; `, keeping the indent and never breaking inside code spans, links, tables, headings, quotes or fences. Check and rewrite only the lines this change brings with `python3 ci/check-spec-trace.py --wrap` (pass files only to wrap whole files). After wrapping, `not_wrapped` is silent.

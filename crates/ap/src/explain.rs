@@ -262,6 +262,7 @@ fn within(said: &str, room: usize) -> String {
         true => {
             let end = head
                 .rfind(". ")
+                .max(head.rfind(".\n"))
                 .filter(|e| *e > room / 2)
                 .map_or(head.len(), |e| e + 1);
             head[..end].to_owned()
@@ -626,7 +627,7 @@ fn code(source: &Source, word: &str) -> Option<String> {
             said.push(format!(
                 "{}{number}: {}",
                 line.path,
-                clause.trim_start_matches("- ")
+                clause.trim_start().trim_start_matches("- ")
             ));
         }
         if let (false, Some((line, _))) = (criterion, rules.first()) {
