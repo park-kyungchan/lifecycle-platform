@@ -1541,7 +1541,7 @@ fn mcp_over_http_methods_notifications_ont_index_refusal_and_bounds() {
             .as_bytes(),
     );
     assert_eq!(r.status, 200);
-    assert_eq!(r.json()["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(r.json()["result"]["tools"].as_array().unwrap().len(), 10);
 
     // tools/call ont_index -> refused operation_not_served
     let r = http_req(

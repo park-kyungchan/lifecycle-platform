@@ -53,9 +53,6 @@ pub enum Call {
     /// No argument, or `--brief` without an intent: the first command of a session, for `--directory <path>` or
     /// the working directory.
     Open(Option<String>),
-    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`,
-    /// `sql_write_set_overlap`, `sql_next_units` and `sql_service_health`.
-    SqlBrief,
 }
 pub struct Args {
     pub store: Option<String>,
@@ -71,7 +68,7 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     let usage = || error("usage", "args");
     let (mut store, mut text, mut all, mut key) = (None, false, false, None);
     let (mut wait, mut timeout, mut since_seq, mut indicators) = (None, None, None, false);
-    let (mut brief, mut requests, mut directory, mut sql_brief) = (None, false, None, false);
+    let (mut brief, mut requests, mut directory) = (None, false, None);
     let (mut full, mut pr, mut repo, mut installed) = (false, None, None, false);
     let plain = |k: &str| {
         !k.starts_with('-') && (1..=512).contains(&k.len()) && !k.chars().any(char::is_control)
@@ -90,7 +87,6 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
                 return Err(fail("usage", "args", said));
             }
             "--indicators" if !indicators => indicators = true,
-            "--sql-brief" if !sql_brief => sql_brief = true,
             "--requests" if !requests => requests = true,
             "--full" if !full => full = true,
             "--installed" if !installed => installed = true,
@@ -154,8 +150,8 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     {
         return Err(usage());
     }
-    if let (Some(pull_request), false, None, false, None, false, false) =
-        (pr, all, &key, indicators, &brief, requests, sql_brief)
+    if let (Some(pull_request), false, None, false, None, false) =
+        (pr, all, &key, indicators, &brief, requests)
     {
         if text {
             return Err(usage());
@@ -179,27 +175,23 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
         indicators,
         brief,
         requests,
-        sql_brief,
     ) {
-        (true, None, None, None, false, None, false, false) => Call::Overview,
-        (false, None, None, None, false, None, false, false) => Call::Open(None),
-        (false, Some(k), None, None, false, None, false, false) if full => Call::KeyFull(k),
-        (false, Some(k), None, None, false, None, false, false) => Call::Key(k),
-        (false, Some(k), None, None, false, None, true, false) => Call::KeyAll(k),
-        (false, None, Some(i), t, false, None, false, false) if !text => match since_seq {
+        (true, None, None, None, false, None, false) => Call::Overview,
+        (false, None, None, None, false, None, false) => Call::Open(None),
+        (false, Some(k), None, None, false, None, false) if full => Call::KeyFull(k),
+        (false, Some(k), None, None, false, None, false) => Call::Key(k),
+        (false, Some(k), None, None, false, None, true) => Call::KeyAll(k),
+        (false, None, Some(i), t, false, None, false) if !text => match since_seq {
             Some(seq) => Call::WaitSinceSeq(i.to_owned(), t.unwrap_or(14_400), seq),
             None => Call::Wait(i.to_owned(), t.unwrap_or(14_400)),
         },
-        (false, k, None, None, true, None, false, false) => Call::Indicators(k),
-        (false, None, None, None, false, Some(Some(i)), false, false)
-            if !text && directory.is_none() =>
-        {
+        (false, k, None, None, true, None, false) => Call::Indicators(k),
+        (false, None, None, None, false, Some(Some(i)), false) if !text && directory.is_none() => {
             Call::Brief(i.to_owned())
         }
-        (false, None, None, None, false, Some(None), false, false) if !text => {
+        (false, None, None, None, false, Some(None), false) if !text => {
             Call::Open(directory.map(str::to_owned))
         }
-        (false, None, None, None, false, None, false, true) => Call::SqlBrief,
         _ => return Err(usage()),
     };
     Ok(Args { store, text, call })
@@ -1841,201 +1833,7 @@ pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<
             wait(s, store, intent, *timeout, Some(*since_seq))
         }
         Call::Indicators(intent) => indicators(s, store, intent.as_deref()),
-        Call::SqlBrief => sql_brief(s, store),
     }
-}
-
-/// Maximum number of overlapping unit pairs reported by `--sql-brief`.
-const OVERLAP_LIMIT: usize = 50;
-/// Maximum number of intents reported by `--sql-brief`.
-const INTENT_LIMIT: usize = 6;
-/// Maximum number of credit-pool routes reported by `--sql-brief`.
-const ROUTE_LIMIT: usize = 3;
-/// Maximum number of unhealthy services reported by `--sql-brief`.
-const SERVICE_LIMIT: usize = 6;
-/// Maximum number of lines emitted by `--sql-brief --text`.
-const TEXT_MAX_LINES: usize = 40;
-
-/// Cap `sql_work_brief` rows to `INTENT_LIMIT`, preferring rows with `units_draft > 0` or
-/// `units_owing_use > 0` while preserving relative SQL order. Returns `(capped_rows, total)`.
-fn cap_intents(raw: Value) -> (Value, usize) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, 0);
-    };
-    let total = rows.len();
-    if total <= INTENT_LIMIT {
-        return (raw, total);
-    }
-    let is_active = |row: &Value| {
-        row["units_draft"].as_u64().unwrap_or(0) > 0
-            || row["units_owing_use"].as_u64().unwrap_or(0) > 0
-    };
-    let (mut active, rest): (Vec<Value>, Vec<Value>) = rows.iter().cloned().partition(is_active);
-    active.extend(rest);
-    active.truncate(INTENT_LIMIT);
-    (Value::Array(active), total)
-}
-
-/// Cap `sql_route_model` rows to `ROUTE_LIMIT`, keeping the top SQL order. Returns
-/// `(capped_rows, total)`.
-fn cap_routes(raw: Value) -> (Value, usize) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, 0);
-    };
-    let total = rows.len();
-    if total <= ROUTE_LIMIT {
-        return (raw, total);
-    }
-    (Value::Array(rows[..ROUTE_LIMIT].to_vec()), total)
-}
-
-/// True when a `sql_service_health` row reports a non-ok outcome or silent service.
-fn is_unhealthy_service(row: &Value) -> bool {
-    row["last_outcome"].as_str().is_some_and(|s| s != "ok") || row["silent"].as_bool() == Some(true)
-}
-
-/// Keep only unhealthy `sql_service_health` rows whose systemd unit is still installed, marking
-/// `service_degraded: true`, capped to `SERVICE_LIMIT`, preserving SQL order. Returns
-/// `(capped_unhealthy, services_total, services_unhealthy)`.
-fn cap_services(s: &impl System, raw: Value) -> (Value, Value, Value) {
-    let Some(rows) = raw.as_array() else {
-        return (raw, Value::Null, Value::Null);
-    };
-    let installed: Vec<&Value> = rows
-        .iter()
-        .filter(|r| r["service"].as_str().is_some_and(|n| s.unit_installed(n)))
-        .collect();
-    let total = installed.len();
-    let mut unhealthy: Vec<Value> = installed
-        .into_iter()
-        .filter(|r| is_unhealthy_service(r))
-        .map(|r| {
-            let mut row = r.clone();
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("service_degraded".to_owned(), json!(true));
-            }
-            row
-        })
-        .collect();
-    let unhealthy_total = unhealthy.len();
-    unhealthy.truncate(SERVICE_LIMIT);
-    (
-        Value::Array(unhealthy),
-        json!(total),
-        json!(unhealthy_total),
-    )
-}
-
-/// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
-/// whole (so `state` and `other_state` stay), capped at `OVERLAP_LIMIT` pairs. The function itself
-/// returns at most 50 rows before this keeps one per pair, so rows past 50 are not listed.
-fn first_overlaps(raw: Value) -> Value {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for row in raw.as_array().into_iter().flatten() {
-        let (Some(unit), Some(other)) = (row["unit"].as_str(), row["other_unit"].as_str()) else {
-            continue;
-        };
-        if seen.insert((unit.to_owned(), other.to_owned())) {
-            out.push(row.clone());
-            if out.len() == OVERLAP_LIMIT {
-                break;
-            }
-        }
-    }
-    Value::Array(out)
-}
-
-/// The rows of `sql_write_set_overlap` whose shared pattern is not a shared documentation file the
-/// host's policy declares (`repositories.<name>.shared_docs`, `specs/ap/policy.md` R24): the rows name
-/// no repository, so a path any repository declares is left out (R58). A policy that cannot be read
-/// leaves every row.
-fn without_shared_docs(s: &impl System, rows: Value) -> Value {
-    let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
-    let all = policy.get("repositories").and_then(Value::as_object);
-    let mut shared: Vec<String> = vec![];
-    for (name, entry) in all.into_iter().flatten() {
-        if let Ok(r) = crate::policy::resolvable(name, entry) {
-            shared.extend(r.shared_docs);
-        }
-    }
-    match rows {
-        Value::Array(rows) if !shared.is_empty() => Value::Array(
-            rows.into_iter()
-                .filter(|r| {
-                    !r["pattern"]
-                        .as_str()
-                        .is_some_and(|p| shared.iter().any(|d| d == p))
-                })
-                .collect(),
-        ),
-        rows => rows,
-    }
-}
-
-/// The queue of ready units of `sql_next_units` (schema version 43), or null when the store's
-/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
-fn next_units(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    match store::function_with_default_role(s, store, "sql_next_units", &json!({}), "watch") {
-        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
-        answer => answer,
-    }
-}
-
-/// Service health summary of `sql_service_health` (schema version 52), or null when the store's
-/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
-fn service_health(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    match store::function_with_default_role(s, store, "sql_service_health", &json!({}), "watch") {
-        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
-        answer => answer,
-    }
-}
-
-/// Deterministic fast pre-turn context packet (R58): five SQL function calls, zero writes.
-fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    let intents =
-        store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
-    let routes = store::function_with_default_role(
-        s,
-        store,
-        "sql_route_model",
-        &json!({"risk_tier": "high"}),
-        "watch",
-    )?;
-    let overlaps =
-        store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
-    let next_units = next_units(s, store)?;
-    let raw_services = service_health(s, store)?;
-    let (services, services_total, services_unhealthy) = cap_services(s, raw_services);
-    let first_intent = intents.as_array().and_then(|rows| rows.first());
-    let active_holds = first_intent
-        .and_then(|row| row["active_holds"].as_u64())
-        .unwrap_or(0);
-    let open_findings = first_intent
-        .and_then(|row| row["open_findings"].as_u64())
-        .unwrap_or(0);
-    let top_pool = routes
-        .as_array()
-        .and_then(|rows| rows.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let write_set_overlaps = first_overlaps(without_shared_docs(s, overlaps));
-    let (intents, intents_total) = cap_intents(intents);
-    let (routes, routes_total) = cap_routes(routes);
-    Ok(json!({
-        "intents": intents,
-        "intents_total": intents_total,
-        "active_holds": active_holds,
-        "open_findings": open_findings,
-        "top_pool": top_pool,
-        "routes": routes,
-        "routes_total": routes_total,
-        "write_set_overlaps": write_set_overlaps,
-        "next_units": next_units,
-        "services": services,
-        "services_total": services_total,
-        "services_unhealthy": services_unhealthy,
-    }))
 }
 
 /// The sum of one token member over the runs of a role, null where every run has none.
@@ -2984,218 +2782,6 @@ fn indicators_text(v: &Value) -> String {
         g(&m["unscoped"]),
     )
 }
-/// Compact deterministic plain-text pre-turn context packet for `--sql-brief --text` (R58).
-fn sql_brief_text(v: &Value) -> String {
-    let intents = v["intents"].as_array().map_or(&[][..], Vec::as_slice);
-    let intents_total = v["intents_total"]
-        .as_u64()
-        .map_or(intents.len(), |n| n as usize);
-    let routes = v["routes"].as_array().map_or(&[][..], Vec::as_slice);
-    let routes_total = v["routes_total"]
-        .as_u64()
-        .map_or(routes.len(), |n| n as usize);
-    let overlaps = v["write_set_overlaps"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let next_rows = v["next_units"].as_array().map(Vec::as_slice);
-    let next_label = match next_rows {
-        Some(rows) => rows.len().to_string(),
-        None => "unreadable".to_owned(),
-    };
-    let service_rows = v["services"].as_array().map(Vec::as_slice);
-    let services_total = v["services_total"].as_u64();
-    let services_unhealthy = v["services_unhealthy"]
-        .as_u64()
-        .or_else(|| service_rows.map(|rows| rows.len() as u64));
-    let services_label = match (service_rows, services_total, services_unhealthy) {
-        (Some(_), Some(total), Some(bad)) => format!("{bad}/{total}"),
-        (Some(rows), None, Some(bad)) => format!("{bad}/{}", rows.len()),
-        _ => "unreadable".to_owned(),
-    };
-    let top_pool = if v["top_pool"].is_object() {
-        format!(
-            "{} ({}, {}%)",
-            one(text(&v["top_pool"]["pool_key"])),
-            one(text(&v["top_pool"]["recommended_tier"])),
-            cell(&v["top_pool"]["remaining_pct"])
-        )
-    } else {
-        "none".to_owned()
-    };
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool} overlaps={} next={next_label} services={services_label}",
-        intents.len(),
-        cell(&v["active_holds"]),
-        cell(&v["open_findings"]),
-        overlaps.len(),
-    ));
-    if let Some(rows) = service_rows {
-        let shown = &rows[..rows.len().min(SERVICE_LIMIT)];
-        for svc in shown {
-            let outcome = match svc["last_outcome"].as_str() {
-                Some(s) if !s.is_empty() => one(s),
-                _ => "unknown".to_owned(),
-            };
-            let silent = if svc["silent"].as_bool() == Some(true) {
-                " silent"
-            } else {
-                ""
-            };
-            let reasons = match svc["failed_reasons"].as_str() {
-                Some(s) if !s.is_empty() => format!(" reasons={}", one(s)),
-                _ => String::new(),
-            };
-            let repeated = match svc["repeated_failed_reasons"].as_str() {
-                Some(s) if !s.is_empty() => format!(" repeated={}", one(s)),
-                _ => String::new(),
-            };
-            let last_ended = match svc["last_ended_at"].as_str() {
-                Some(s) if !s.is_empty() => format!(" ended={}", one(s)),
-                _ => String::new(),
-            };
-            lines.push(format!(
-                "service {} {outcome}{silent}{reasons}{repeated}{last_ended}",
-                one(text(&svc["service"])),
-            ));
-        }
-        let unhealthy_total = services_unhealthy.unwrap_or(rows.len() as u64) as usize;
-        if unhealthy_total > shown.len() {
-            lines.push(format!(
-                "services (+{} more)",
-                unhealthy_total - shown.len()
-            ));
-        }
-    }
-    let shown_intents = &intents[..intents.len().min(INTENT_LIMIT)];
-    for row in shown_intents {
-        lines.push(format!(
-            "intent {} [{}] merged={} draft={} owing_use={}: {}",
-            one(text(&row["intent_key"])),
-            one(text(&row["status"])),
-            cell(&row["units_merged"]),
-            cell(&row["units_draft"]),
-            cell(&row["units_owing_use"]),
-            one(text(&row["outcome"])),
-        ));
-    }
-    if intents_total > shown_intents.len() {
-        lines.push(format!(
-            "intents (+{} more)",
-            intents_total - shown_intents.len()
-        ));
-    }
-    let shown_routes = &routes[..routes.len().min(ROUTE_LIMIT)];
-    for route in shown_routes {
-        lines.push(format!(
-            "route {} rank={} tier={} pct={} reason={}",
-            one(text(&route["pool_key"])),
-            cell(&route["tier_rank"]),
-            one(text(&route["recommended_tier"])),
-            cell(&route["remaining_pct"]),
-            one(text(&route["route_reason"])),
-        ));
-    }
-    if routes_total > shown_routes.len() {
-        lines.push(format!(
-            "routes (+{} more)",
-            routes_total - shown_routes.len()
-        ));
-    }
-    let mut hints = Vec::new();
-    if let Some(rows) = next_rows
-        && !rows.is_empty()
-    {
-        let waiting = rows
-            .iter()
-            .filter(|r| r["decision"].as_str() == Some("wait"))
-            .count();
-        let start_now = rows
-            .iter()
-            .filter(|r| r["decision"].as_str() == Some("start_now"))
-            .count();
-        hints.push(format!("wait: {waiting} waiting, {start_now} start_now"));
-    }
-    let owing_use: u64 = intents
-        .iter()
-        .map(|r| r["units_owing_use"].as_u64().unwrap_or(0))
-        .sum();
-    if owing_use > 0 {
-        hints.push(format!("owed: {owing_use} units_owing_use"));
-    }
-    if !hints.is_empty() {
-        lines.push(hints.join("; "));
-    }
-    let next_needed = next_rows.map_or(1, |rows| rows.len());
-    let remaining = TEXT_MAX_LINES.saturating_sub(lines.len());
-    let overlap_budget = if overlaps.len() + next_needed <= remaining {
-        overlaps.len()
-    } else {
-        remaining.saturating_sub(next_needed.min(remaining / 2))
-    };
-    let overlap_show = if overlaps.len() > overlap_budget {
-        overlap_budget.saturating_sub(1)
-    } else {
-        overlaps.len()
-    };
-    for overlap in &overlaps[..overlap_show] {
-        let state = |key: &str| match overlap[key].as_str() {
-            Some(s) if !s.is_empty() => format!(" ({})", one(s)),
-            _ => String::new(),
-        };
-        lines.push(format!(
-            "overlap {} [{}]{} <-> {} [{}]{}: {}",
-            one(text(&overlap["unit"])),
-            one(text(&overlap["intent"])),
-            state("state"),
-            one(text(&overlap["other_unit"])),
-            one(text(&overlap["other_intent"])),
-            state("other_state"),
-            one(text(&overlap["pattern"])),
-        ));
-    }
-    if overlaps.len() > overlap_show {
-        lines.push(format!(
-            "overlaps (+{} more)",
-            overlaps.len() - overlap_show
-        ));
-    }
-    let next_budget = TEXT_MAX_LINES.saturating_sub(lines.len());
-    match next_rows {
-        None => lines.push("next unreadable".to_owned()),
-        Some(rows) => {
-            let next_show = if rows.len() > next_budget {
-                next_budget.saturating_sub(1)
-            } else {
-                rows.len()
-            };
-            for row in &rows[..next_show] {
-                let wait = match row["decision"].as_str() {
-                    Some("wait") => format!(
-                        " {} on {}",
-                        one(text(&row["constraint"])),
-                        one(text(&row["blocker"]))
-                    ),
-                    _ => String::new(),
-                };
-                lines.push(format!(
-                    "next {} {} [{}] {}{wait} ready {}",
-                    cell(&row["queue_pos"]),
-                    one(text(&row["unit"])),
-                    one(text(&row["intent"])),
-                    one(text(&row["decision"])),
-                    one(text(&row["ready_at"])),
-                ));
-            }
-            if rows.len() > next_show {
-                lines.push(format!("next (+{} more)", rows.len() - next_show));
-            }
-        }
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
 /// The plain lines of an answer.
 pub fn text_of(call: &Call, v: &Value) -> String {
     match call {
@@ -3206,7 +2792,6 @@ pub fn text_of(call: &Call, v: &Value) -> String {
             let lines = v["brief"].as_array().into_iter().flatten();
             lines.map(|l| format!("{}\n", text(l))).collect()
         }
-        Call::SqlBrief => sql_brief_text(v),
         Call::Key(_) | Call::KeyAll(_) | Call::KeyFull(_) => {
             let mut out = String::new();
             labelled(v, 0, &mut out);

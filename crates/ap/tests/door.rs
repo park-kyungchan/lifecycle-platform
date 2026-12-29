@@ -1670,23 +1670,23 @@ fn r10_clause_is_served_as_route_is_and_a_name_off_the_list_is_still_refused() {
     );
     assert_eq!(closing, Some(json!({"exit": 0})));
     assert!(!out.is_empty());
-    // `horizon` is in no stage role's grant: the engine refuses it, the door has no list of its own.
-    fs::write(t.join("ont.deny"), "horizon").unwrap();
+    // An ungranted function is refused by the engine; the door has no list of its own.
+    fs::write(t.join("ont.deny"), "ungranted_fn").unwrap();
     let (_, _, closing) = ask(
         &door,
-        &json!({"door": 1, "verb": "fn", "name": "horizon", "input": {}}),
+        &json!({"door": 1, "verb": "fn", "name": "ungranted_fn", "input": {}}),
     );
     assert_eq!(closing, Some(json!({"exit": 2})));
     assert_eq!(
         fs::read_to_string(t.join("ont.args")).unwrap(),
-        "fn clause\nfn horizon\n"
+        "fn clause\nfn ungranted_fn\n"
     );
     assert_eq!(fs::read_to_string(t.join("ont.input")).unwrap(), "{}\n");
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
     let lines = f.lines("door.jsonl");
     let names: Vec<Value> = lines.iter().map(|l| l["name"].clone()).collect();
-    assert_eq!(names, [json!("clause"), json!("horizon")]);
+    assert_eq!(names, [json!("clause"), json!("ungranted_fn")]);
     let ends: Vec<(&Value, &Value)> = lines.iter().map(|l| (&l["exit"], &l["reason"])).collect();
     assert_eq!(ends, [(&json!(0), &Value::Null), (&json!(2), &Value::Null)]);
 }
