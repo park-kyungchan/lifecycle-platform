@@ -758,7 +758,7 @@ def handle(c):
                 if free_fd is None: free_fd = fd
                 else: os.close(fd)
             avail = mem_avail()
-            mem_ok = True if min_avail_mb == 0 else (avail is not None and avail >= min_avail_mb)
+            mem_ok = True if min_avail_mb == 0 else (avail is not None and held < min(max_slots, avail // min_avail_mb))
             if free_fd is not None and mem_ok:
                 sfd = free_fd; os.lseek(sfd, 0, os.SEEK_SET); os.ftruncate(sfd, 0)
                 os.write(sfd, (stage_key + "\n").encode("ascii")); os.close(qfd); qfd = None

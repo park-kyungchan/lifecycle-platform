@@ -150,6 +150,12 @@ class StageBuildGateTest(unittest.TestCase):
             "queue_timeout\n",
         )
 
+    def test_r53_free_slot_with_one_held_build_and_avail_4096_preserves_r61_bound(self) -> None:
+        self.assertEqual(
+            run_build_gate_case(max_slots=3, held_slots=1, avail_mb=4096, min_avail_mb=3072),
+            "memory_low 4096 3072\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
