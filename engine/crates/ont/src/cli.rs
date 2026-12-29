@@ -985,7 +985,13 @@ pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
         }
         Err(Failure::Internal(i)) => Outcome {
             stdout: String::new(),
-            stderr: format!("{}@{}:{}\n", i.code, i.file, i.line),
+            stderr: match i.code {
+                "store_commit_unknown" => format!(
+                    "{}@{}:{}: the commit may be recorded; repeat with the same request_id, or look in ont log\n",
+                    i.code, i.file, i.line
+                ),
+                _ => format!("{}@{}:{}\n", i.code, i.file, i.line),
+            },
             code: 1,
         },
     }
@@ -1489,5 +1495,36 @@ mod tests {
                 .command,
             args
         );
+    }
+    #[test]
+    fn render_formats_store_commit_unknown_as_internal_beside_store_failure() {
+        use crate::store_types::StoreRefusal;
+        let fail = render(
+            Err(crate::refusal::store_err(StoreRefusal::new(
+                "store_failure",
+            ))),
+            0,
+        );
+        let unk = render(
+            Err(crate::refusal::store_err(StoreRefusal::new(
+                "store_commit_unknown",
+            ))),
+            0,
+        );
+        assert_eq!((fail.code, fail.stdout.is_empty()), (1, true));
+        assert!(fail.stderr.starts_with("store_failure@"), "{}", fail.stderr);
+        assert_eq!((unk.code, unk.stdout.is_empty()), (1, true));
+        assert!(
+            unk.stderr.starts_with("store_commit_unknown@"),
+            "{}",
+            unk.stderr
+        );
+        assert!(
+            unk.stderr.contains("same request_id") && unk.stderr.contains("ont log"),
+            "{}",
+            unk.stderr
+        );
+        assert_eq!(unk.stderr.matches('\n').count(), 1);
+        assert!(serde_json::from_str::<Value>(&unk.stderr).is_err());
     }
 }
