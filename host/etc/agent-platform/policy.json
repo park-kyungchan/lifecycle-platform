@@ -4,6 +4,9 @@
       "gemini-helium-low",
       "gemini-helium-medium",
       "gemini-helium-high",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
       "gemini-4-argon-low",
       "gemini-4-argon-medium",
       "gemini-4-argon-high",
@@ -16,7 +19,8 @@
     ],
     "never": [
       "*-contributor",
-      "*-xhigh"
+      "*-xhigh",
+      "*-max"
     ]
   },
   "accounts": {
@@ -57,6 +61,18 @@
       "/root/.agy-accounts/b"
     ],
     "agy/gemini-helium-medium": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-4-neon-low": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-4-neon-medium": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-4-neon-high": [
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ]
@@ -105,7 +121,7 @@
         "opus"
       ],
       [
-        "gemini-4-neon-high"
+        "gemini-4-neon-*"
       ],
       [
         "sonnet"
@@ -374,6 +390,18 @@
         "sonnet"
       ],
       [
+        "agy",
+        "gemini-4-neon-low"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-medium"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-high"
+      ],
+      [
         "claude",
         "opus"
       ]
@@ -426,6 +454,11 @@
         {
           "runtime": "agy",
           "model": "gemini-helium-high",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-neon-high",
           "effort": "high"
         },
         {
