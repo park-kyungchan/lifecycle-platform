@@ -3317,7 +3317,7 @@ fn action_options_bound(
             .submission_criteria
             .iter()
             .partition(|c| criterion_uses_only_param(c, p));
-        let mut undecided: Vec<String> = undecided_crits.iter().map(|c| c.code.clone()).collect();
+        let undecided: Vec<String> = undecided_crits.iter().map(|c| c.code.clone()).collect();
         let mut snap_at = at.clone();
         snap_at.submission_criteria = judgeable.iter().copied().cloned().collect();
         let snap = load_snapshot(
@@ -3333,6 +3333,7 @@ fn action_options_bound(
         let references = check_reference_inputs(action_principal, &snap, at, &params, ctx.now)?;
         let mut first_blocked = None;
         let mut stale_ref = references.stale;
+        let mut basis_map = BTreeMap::new();
         let mut calls = FunctionCalls::default();
         for crit in &judgeable {
             let mut one_at = at.clone();
@@ -3353,7 +3354,8 @@ fn action_options_bound(
                 ctx.now,
                 Some(run),
             ) {
-                Ok((results, _, failed)) => {
+                Ok((results, crit_basis, failed)) => {
+                    basis_map.extend(crit_basis);
                     if results
                         .first()
                         .is_some_and(|r| r["precondition"] == "rule_value_stale")
@@ -3364,9 +3366,6 @@ fn action_options_bound(
                     }
                 }
                 Err(Failure::Refused(r)) if r.code == "rule_value_stale" => stale_ref = true,
-                Err(Failure::Internal(ref i)) if i.code != "store_failure" => {
-                    undecided.push(crit.code.clone())
-                }
                 Err(e) => return Err(e),
             }
         }
@@ -3399,7 +3398,13 @@ fn action_options_bound(
                 Some(n) => n,
                 None => *cached_log_len.insert(source.action_count()?),
             };
-            let basis_json = Value::Array(references.basis.values().cloned().collect());
+            let mut basis: Vec<Value> = references.basis.values().cloned().collect();
+            for b in basis_map.values() {
+                if !basis.contains(b) {
+                    basis.push(b.clone());
+                }
+            }
+            let basis_json = Value::Array(basis);
             allocate_action_id(
                 ctx.now,
                 name,
@@ -5432,8 +5437,8 @@ mod tests {
     }
 
     #[test]
-    fn action_options_fn_internal_error_is_undecided_not_fatal() {
-        // spec: specs/ont/action-sql.md#R30
+    fn action_options_fn_internal_error_is_fatal() {
+        // spec: specs/ont/action-sql.md#R31
         struct StubFnSource {
             head: SchemaHead,
             store_failure: bool,
@@ -5586,7 +5591,7 @@ mod tests {
             head: head.clone(),
             store_failure: false,
         };
-        let Answer::Enveloped { result, .. } = action_options_bound(
+        let err = action_options_bound(
             &ctx,
             &req,
             &identity,
@@ -5596,13 +5601,11 @@ mod tests {
             &roles,
             &mut non_store,
         )
-        .unwrap() else {
-            panic!("expected enveloped");
-        };
-        let ready = result["ready"].as_array().unwrap();
-        let fn_err = ready.iter().find(|e| e["action_type"] == "fn_err").unwrap();
-        assert_eq!(fn_err["undecided"], json!(["probe_ok"]));
-        assert!(ready.iter().any(|e| e["action_type"] == "plain_ready"));
+        .unwrap_err();
+        match err {
+            Failure::Internal(i) => assert_eq!(i.code, "function_boom"),
+            other => panic!("expected function_boom, got {other:?}"),
+        }
 
         let mut store_err = StubFnSource {
             head,
@@ -5623,6 +5626,152 @@ mod tests {
             Failure::Internal(i) => assert_eq!(i.code, "store_failure"),
             other => panic!("expected store_failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn action_options_action_id_includes_criteria_basis() {
+        // spec: specs/ont/action-sql.md#R31
+        struct StubHeads(Vec<SchemaHead>);
+        impl SnapshotSource for StubHeads {
+            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+                Ok(self.0.iter().find(|h| &h.id == id).map(|h| HeadAccess {
+                    id: h.id.clone(),
+                    scope: h.scope.clone(),
+                    retracted: h.retracted,
+                }))
+            }
+            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+                Ok(self.0.iter().find(|h| h.id == access.id).cloned())
+            }
+            fn fetch_linked(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &Id,
+                _: &[Scope],
+                _: u64,
+                _: usize,
+                _: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                Ok(vec![])
+            }
+            fn fetch_scan(
+                &mut self,
+                _: &str,
+                _: usize,
+                _: Option<&Id>,
+            ) -> Result<Vec<HeadAccess>, Failure> {
+                Ok(vec![])
+            }
+        }
+        impl ActionSource for StubHeads {
+            fn action_count(&mut self) -> Result<usize, Failure> {
+                Ok(0)
+            }
+        }
+        let wire = json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": 1,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "scope_keys": [],
+            "object_types": {
+                "item": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"label": {"type": "string", "required": true}}
+                },
+                "note": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"label": {"type": "string", "required": true}}
+                }
+            },
+            "action_types": {
+                "make_note": {
+                    "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                    "submission_criteria": [
+                        {"code": "label_demo", "message": "Must be demo.", "all": [{"eq": ["$item.label", "demo"]}]}
+                    ],
+                    "rules": [{"create_object": "note", "set": {"label": "ok"}}]
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {},
+                "read": ["item", "note"],
+                "derive": [],
+                "actions": ["make_note"]
+            }]
+        });
+        let checked =
+            Schema::check_bytes(&serde_json::to_vec(&wire).unwrap(), &BTreeSet::new()).unwrap();
+        let set = SchemaSet::new(vec![checked]).unwrap();
+        let schema = set.schema("work").unwrap();
+        let principal = Principal::bind(&set).unwrap();
+        let pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: schema.version,
+            sha256: "0".repeat(64),
+        };
+        let make_head = |ty: &str, key: &str, rev: &str| {
+            let id = Id {
+                object_type: ty.into(),
+                namespace: schema.namespace.clone(),
+                native_key: key.into(),
+            };
+            SchemaHead {
+                id: id.clone(),
+                scope: Scope::domain(id.namespace.clone(), "work", BTreeMap::new()).unwrap(),
+                head: SchemaObservation {
+                    observation: serde_json::from_value(json!({
+                        "revision":rev,"source_revision":"s0","observed_at":1,"fresh_until":2000,
+                        "change":"initial","coverage":"complete","fields":{"label":{"kind":"value","value":"demo"}},
+                        "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
+                    }))
+                    .unwrap(),
+                    ingested_at: 1,
+                    schema_pin: pin.clone(),
+                },
+                retracted: false,
+                schema_pin: pin.clone(),
+            }
+        };
+        let item = make_head("item", "i1", "r0");
+        let params_canon = canonical(&json!({"item": item.id}));
+        let basis_json = json!([{"id": item.id, "revision": "r0"}]);
+        let validate_aid =
+            allocate_action_id(1000, "make_note", &params_canon, &basis_json, 0, &None);
+        let note = make_head("note", &validate_aid, "r1");
+        let mut source = StubHeads(vec![item.clone(), note]);
+        let ctx = Context::new(PathBuf::from("."), 1000);
+        let identity = EngineIdentity {
+            principal: "uid:1000".into(),
+            host: "test".into(),
+        };
+        let roles = RoleResolver::new(Path::new("roles.json"), &identity.principal, None);
+        let req = ActionOptionsRequest {
+            op: None,
+            id: item.id,
+            action_type: None,
+        };
+        let Answer::Enveloped { result, .. } = action_options_bound(
+            &ctx,
+            &req,
+            &identity,
+            &set,
+            schema,
+            &principal,
+            &roles,
+            &mut source,
+        )
+        .unwrap() else {
+            panic!("expected enveloped");
+        };
+        let blocked = result["blocked"].as_array().unwrap();
+        assert_eq!(blocked.len(), 1, "{result}");
+        assert_eq!(blocked[0]["action_type"], "make_note", "{result}");
+        assert_eq!(blocked[0]["code"], "revision_conflict", "{result}");
     }
 
     // spec: specs/ont/action-sql.md#R8
