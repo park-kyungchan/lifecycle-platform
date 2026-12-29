@@ -358,3 +358,25 @@ pub(crate) fn install(
         result,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_treats_store_commit_unknown_as_internal() {
+        let failure = refused(
+            &[],
+            ont_sql::Refusal {
+                code: "store_commit_unknown",
+                violations: vec![],
+            },
+        );
+        match failure {
+            Failure::Internal(i) => {
+                assert_eq!(i.code, "store_commit_unknown");
+            }
+            Failure::Refused(r) => panic!("{r:?}"),
+        }
+    }
+}
