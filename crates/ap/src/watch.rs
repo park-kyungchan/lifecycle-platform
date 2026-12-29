@@ -931,13 +931,14 @@ impl Pass {
             }
         }
         // Detector `Err`: freeze all streaks of this detector (never auto-close on unknown/error),
-        // but sync `dismissed` from the store so a dismissed finding stays silent in `alerts.json` (R57).
+        // and latch `dismissed` from the store so a dismissed finding stays silent in `alerts.json` (R57).
         let Some(unknown) = unknown else {
             for (k, f) in &found {
                 if let Some(state) = f["state"].as_str()
+                    && !matches!(state, "open" | "planned" | "closed")
                     && let Some(streak) = self.hysteresis.get_mut(k)
                 {
-                    streak.dismissed = !matches!(state, "open" | "planned" | "closed");
+                    streak.dismissed = true;
                 }
             }
             return;
@@ -947,6 +948,7 @@ impl Pass {
         {
             judged.retain(|sig| signals.iter().any(|s| s.signature == *sig));
         }
+        let mut keep_silent: BTreeSet<String> = BTreeSet::new();
         for (key, f) in &found {
             if yielded.contains(key) {
                 continue;
@@ -956,12 +958,13 @@ impl Pass {
             let fam = family(d, summary).unwrap_or_default();
             let known = fam.is_empty() || !family_unknown(d, unknown, &fam);
             if !known {
-                // Unknown family: freeze both streaks (R56), but sync `dismissed` from the store
+                // Unknown family: freeze both streaks (R56), and latch `dismissed` from the store
                 // so a dismissed finding stops ringing in `alerts.json` at this pass (R57).
                 if let Some(state) = f["state"].as_str()
+                    && !matches!(state, "open" | "planned" | "closed")
                     && let Some(streak) = self.hysteresis.get_mut(key)
                 {
-                    streak.dismissed = !matches!(state, "open" | "planned" | "closed");
+                    streak.dismissed = true;
                 }
                 continue;
             }
@@ -987,7 +990,6 @@ impl Pass {
                 streak.breach_streak = 0;
                 streak.clear_streak = streak.clear_streak.saturating_add(1);
                 streak.severity = existing;
-                streak.dismissed = false;
                 if streak.clear_streak >= existing.m_close() {
                     let reason = format!("not seen by ap watch {d} at {}", self.at);
                     let p = json!({"finding": id("finding", key), "reason": reason});
@@ -998,6 +1000,7 @@ impl Pass {
             } else if f["state"].as_str() == Some("dismissed")
                 && f["kind"] != "lesson"
                 && !RETIRED.contains(&d)
+                && !fam.is_empty()
                 && !(d == "transcripts" && is_legacy_transcript(summary))
             {
                 // A dismissal lasts only for the incident (R5, R57): once a clean pass with a known
@@ -1028,6 +1031,31 @@ impl Pass {
                     });
                     if self.apply(s, actions::CloseFinding::NAME, key, cp, Some(Done::Closed)) {
                         self.hysteresis.remove(key);
+                    } else {
+                        // Keep the reopened finding silent and retry close on the next clean pass (R5, R57).
+                        let existing = f["severity"]
+                            .as_str()
+                            .map(Severity::parse_tolerant)
+                            .unwrap_or(Severity::Info);
+                        let streak =
+                            self.hysteresis
+                                .entry(key.clone())
+                                .or_insert_with(|| StreakState {
+                                    detector: d.to_owned(),
+                                    family: fam.clone(),
+                                    signature: String::new(),
+                                    breach_streak: 0,
+                                    clear_streak: 0,
+                                    severity: existing,
+                                    dismissed: true,
+                                });
+                        streak.detector = d.to_owned();
+                        streak.family = fam;
+                        streak.breach_streak = 0;
+                        streak.clear_streak = streak.clear_streak.max(existing.m_close());
+                        streak.severity = existing;
+                        streak.dismissed = true;
+                        keep_silent.insert(key.clone());
                     }
                 }
             } else {
@@ -1043,7 +1071,11 @@ impl Pass {
             .map(|(k, _)| k)
             .collect();
         self.hysteresis.retain(|k, st| {
-            if st.detector != d || yielded.contains(k) || live_keys.contains(k) {
+            if st.detector != d
+                || yielded.contains(k)
+                || live_keys.contains(k)
+                || keep_silent.contains(k)
+            {
                 return true;
             }
             // Keep frozen entries for unknown families (using stored `family` even when unopened,

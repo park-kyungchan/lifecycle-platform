@@ -11637,3 +11637,161 @@ fn r57_dismissed_while_family_unknown_stops_ringing_at_that_pass() {
     assert_eq!(f.state()["hysteresis"][&ke]["dismissed"], true);
     assert_eq!(f.alerts(), json!([]));
 }
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_close_failure_stays_silent_and_closes_next_pass() {
+    // 1. Clean pass with close_finding failure, followed by clean pass: stays silent and closes on pass 4.
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.pass();
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    f.df = " Avail\n20000M\n".into();
+    f.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    f.at(10);
+    let (v3, exit3) = f.run(&[]);
+    assert_eq!(exit3, 1, "{v3}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+
+    f.refuse.clear();
+    f.at(15);
+    let v4 = f.pass();
+    assert_eq!(v4["closed"], json!([kd]), "{v4}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // 2. Clean pass with close_finding failure, followed by unreadable detector: floor does not ring.
+    let mut g = F::quiet();
+    g.df = " Avail\n7317M\n".into();
+    g.pass();
+    g.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    g.at(5);
+    g.pass();
+    assert_eq!(g.alerts(), json!([]));
+
+    g.df = " Avail\n20000M\n".into();
+    g.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    g.at(10);
+    let (vg3, exitg3) = g.run(&[]);
+    assert_eq!(exitg3, 1, "{vg3}");
+    assert_eq!(g.finding(&kd)["state"], "open");
+
+    g.refuse.clear();
+    g.dead.insert("df".into());
+    g.at(15);
+    let vg4 = g.pass();
+    assert_eq!(vg4["detectors"]["host"]["state"], "unreadable", "{vg4}");
+    assert_eq!(g.state()["hysteresis"][&kd]["dismissed"], true);
+    assert_eq!(
+        g.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "unreadable"}])
+    );
+
+    // 3. Clean pass with close_finding failure, followed by unknown family: delivery alert does not ring.
+    let mut h = F::quiet();
+    h.deliver.as_mut().unwrap()["end"] = json!("failed");
+    h.deliver.as_mut().unwrap()["code"] = json!("x_y");
+    let ke = k("delivery", "end failed x_y");
+    h.pass();
+    h.findings.get_mut(&ke).unwrap()["state"] = json!("dismissed");
+    h.at(5);
+    h.pass();
+    assert_eq!(h.alerts(), json!([]));
+
+    h.deliver.as_mut().unwrap()["end"] = json!("current");
+    h.deliver.as_mut().unwrap()["code"] = Value::Null;
+    h.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    h.at(10);
+    let (vh3, exith3) = h.run(&[]);
+    assert_eq!(exith3, 1, "{vh3}");
+    assert_eq!(h.finding(&ke)["state"], "open");
+
+    h.refuse.clear();
+    let mut st = h.state();
+    st.as_object_mut().unwrap().remove("delivery");
+    std::fs::write(h.dir.join("state.json"), format!("{st}\n")).unwrap();
+    h.deliver.as_mut().unwrap()["end"] = json!("refused");
+    h.deliver.as_mut().unwrap()["code"] = json!("build_busy");
+    h.at(15);
+    let vh4 = h.pass();
+    assert_eq!(vh4["detectors"]["delivery"]["state"], "ok", "{vh4}");
+    assert_eq!(h.state()["hysteresis"][&ke]["dismissed"], true);
+    assert_eq!(h.alerts(), json!([]));
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R6
+#[test]
+fn retired_families_in_staying_detectors_keep_dismissals_and_close_open() {
+    let mut f = F::quiet();
+    let k_apt_d = k("host", "apt 2026-11-01T00:00:00Z");
+    let k_pc_d = k("host", "pc down");
+    let k_unused_d = k("accounts", "unused claude /invented/old");
+    let k_apt_o = k("host", "apt 2026-11-02T00:00:00Z");
+    f.plant(
+        &k_apt_d,
+        stored(
+            "host",
+            "apt 2026-11-01T00:00:00Z: upgrade",
+            "info",
+            "dismissed",
+            BASE,
+        ),
+    );
+    f.plant(
+        &k_pc_d,
+        stored("host", "pc down: offline", "act", "dismissed", BASE),
+    );
+    f.plant(
+        &k_unused_d,
+        stored(
+            "accounts",
+            "unused claude /invented/old: 30d",
+            "info",
+            "dismissed",
+            BASE,
+        ),
+    );
+    f.plant(
+        &k_apt_o,
+        stored(
+            "host",
+            "apt 2026-11-02T00:00:00Z: upgrade",
+            "info",
+            "open",
+            BASE,
+        ),
+    );
+    f.reset();
+    f.at(5);
+    let v1 = f.pass();
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    f.at(10);
+    let v2 = f.pass();
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    f.at(15);
+    let v3 = f.pass();
+    assert_eq!(v3["closed"], json!([k_apt_o]), "{v3}");
+
+    assert_eq!(f.finding(&k_apt_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_pc_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_unused_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_apt_o)["state"], "closed");
+    let touched: BTreeSet<String> = f.actions().into_iter().map(|(_, key)| key).collect();
+    for dismissed in [&k_apt_d, &k_pc_d, &k_unused_d] {
+        assert!(
+            !touched.contains(dismissed),
+            "touched {dismissed}: {touched:?}"
+        );
+    }
+}
