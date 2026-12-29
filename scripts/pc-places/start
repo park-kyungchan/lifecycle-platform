@@ -39,7 +39,7 @@ AMPLE, SOON = 3200, 20
 READ = (
     os.environ.get("PC_PLACES_READ")
     or os.environ.get("PC_WIN_FREE_CMD")
-    or "/root/workspace/work/ws-security-hardening/research/win-free-once.sh"
+    or os.path.join(HERE, "win-free-once")
 )
 DROP = os.environ.get("PC_PLACES_DROP") or os.path.join(HERE, "drop-build-cache")
 WORTH = int(os.environ.get("PC_PLACES_WORTH", "30"))

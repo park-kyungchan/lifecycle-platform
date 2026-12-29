@@ -394,6 +394,20 @@ def build_hold_body(verb, now=None, request_id=None):
     return body
 
 
+def is_duplicate_active_hold(hold_detail):
+    """Return True if ont refused set_hold solely because an active hold already exists."""
+    if not isinstance(hold_detail, str) or not hold_detail.strip():
+        return False
+    try:
+        data = json.loads(hold_detail)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("code") != "submission_criteria":
+        return False
+    failed = data.get("failed")
+    return isinstance(failed, list) and failed == ["duplicate_active_hold"]
+
+
 def hold(verb, request_id=None):
     body = build_hold_body(verb, request_id=request_id)
     r = subprocess.run(
@@ -404,7 +418,11 @@ def hold(verb, request_id=None):
         timeout=60,
         env=clean_env(),
     )
-    return r.returncode, (r.stdout or r.stderr)[:500]
+    raw = r.stdout or r.stderr
+    detail = raw[:500]
+    if r.returncode == 2 and is_duplicate_active_hold(raw) and not is_duplicate_active_hold(detail):
+        detail = json.dumps({"code": "submission_criteria", "failed": ["duplicate_active_hold"]})
+    return r.returncode, detail
 
 
 def is_excluded_pane(pane):
@@ -472,13 +490,14 @@ def discover_agy_panes():
         return [], False
 
 
-def build_notify_message(hold_rc, killed_ok=True):
+def build_notify_message(hold_rc, killed_ok=True, hold_done=None):
     kill_clause = (
         "and your checks there were ended; that failure is no fault of your code."
         if killed_ok
         else "and stopping your checks there could not be confirmed (sandbox stop failed)."
     )
-    if hold_rc == 0:
+    is_held = (hold_rc == 0) if hold_done is None else bool(hold_done)
+    if is_held:
         return (
             "ORCH from ap-battery-guard, not the owner. The battery of the PC is at its limit (order of the owner): "
             f"the PC is held {kill_clause} "
@@ -645,16 +664,39 @@ def main(argv=None):
                     continue
                 limit = state.get("limit", base_limit)
                 say("resuming active incident %s" % state["request_id"])
+                if not state.get("shutdown_asked"):
+                    resumed_reading = read_battery()
+                    if resumed_reading is not None:
+                        if resumed_reading[0] == 1:
+                            say(
+                                "mains is back on resumed incident %s; clearing state and returning to normal monitoring"
+                                % state["request_id"]
+                            )
+                            clear_state()
+                            state = None
+                            continue
+                        if resumed_reading[1] > limit:
+                            say(
+                                "resumed incident battery %d %% is above limit %d %%; clearing state and returning to normal monitoring"
+                                % (resumed_reading[1], limit)
+                            )
+                            clear_state()
+                            state = None
+                            continue
 
             if not state.get("hold_done"):
+                hold_detail = ""
                 try:
                     hold_rc, hold_detail = hold("apply", request_id=state["request_id"])
                     say("hold: (%s, %r)" % (hold_rc, hold_detail))
                 except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                     hold_rc = -1
                     say(f"hold error: {type(exc).__name__}")
+                duplicate_hold = hold_rc == 2 and is_duplicate_active_hold(hold_detail)
+                if duplicate_hold:
+                    say("hold already active (duplicate_active_hold); treating PC as held")
                 state["hold_rc"] = hold_rc
-                state["hold_done"] = hold_rc == 0
+                state["hold_done"] = hold_rc == 0 or duplicate_hold
                 save_state(state)
 
             if not state.get("killed"):
@@ -675,7 +717,11 @@ def main(argv=None):
                 save_state(state)
 
             if not state.get("notified"):
-                msg = build_notify_message(state.get("hold_rc"), killed_ok=bool(state.get("killed")))
+                msg = build_notify_message(
+                    state.get("hold_rc"),
+                    killed_ok=bool(state.get("killed")),
+                    hold_done=bool(state.get("hold_done")),
+                )
                 panes, discover_ok = discover_agy_panes()
                 if discover_ok:
                     notify_panes(panes, msg)
@@ -699,9 +745,13 @@ def main(argv=None):
                     if attempt + 1 < CONFIRM_POLLS:
                         time.sleep(CONFIRM_SLEEP_SECONDS)
                 if reading is None:
-                    say("battery still unreadable after notify; not scheduling Windows shutdown")
+                    say(
+                        "battery still unreadable after notify; not scheduling Windows shutdown; "
+                        "clearing state and returning to normal monitoring"
+                    )
                     clear_state()
-                    return 0
+                    state = None
+                    continue
                 if reading[0] == 1:
                     say("mains is back: power stays on")
                     clear_state()
@@ -750,14 +800,17 @@ def main(argv=None):
                     if rc in (-1, 255):
                         say("mains is back: cancel attempt failed transiently, rc=%s; retrying" % rc)
                         continue
-                    say("mains is back: shutdown called off, rc=%s" % rc)
+                    say("mains is back: cancel shutdown failed, rc=%s" % rc)
                     clear_state()
                     return 0
             time.sleep(POST_SHUTDOWN_WAIT_SECONDS)
             reading = read_battery()
             if reading is not None and reading[0] == 1:
                 rc = windows("/a")
-                say("mains is back: shutdown called off, rc=%s" % rc)
+                if rc == 0:
+                    say("mains is back: shutdown called off, rc=%s" % rc)
+                else:
+                    say("mains is back: cancel shutdown failed, rc=%s" % rc)
                 clear_state()
                 return 0
             say("PC still answers" if reading is not None else "PC is off")
