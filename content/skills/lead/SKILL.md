@@ -79,6 +79,7 @@ One worker per file area, within machine room. [forms.md](references/forms.md) h
 ## What is looked at first
 
 - **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>` (always `claude`, `opus`; effort defaults to `low` for at most 150 changed lines with no guarded or gate path, `high` for a guarded or gate path or more than 1,000 changed lines, else `medium`; `--effort` wins; no reviewer below its author in `reviews.rank`, and no `gpt-*` until `gpt-6.3-sol` or later).
+- **A review that accepts with a gate `yes` and no `--gate-word`** exits `3` (`word`, `{"verdict":"word"}`, not counted as repair or accept); once the owner grants the word for that head, run `lead-review <n> ... --admit <report> --gate-word <key>` to record the accept without another model call.
 - **Personal data, rights, keys, a schema:** one full review by a fresh Opus 5.6 run that did not write it; when Opus wrote a change of security, rights, spending or deletion, it needs the owner's word for that pull request too.
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 
