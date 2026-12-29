@@ -2009,8 +2009,8 @@ enum Unsynced {
     Refused(String),
 }
 /// Brings the engine of a worker to this host's (R19): under the deliver lock (not waited for), the
-/// plain copy of `specs/ap/deliver.md` R62 and R63 once, then one probe, whose answer names the
-/// worktree's engine.
+/// plain copy of `specs/ap/deliver.md` R62 and R63 once (guarded by the local reviewed-attempt gate
+/// and `engine-copy.json` backoff), then one probe, whose answer names the worktree's engine.
 fn sync_engine(
     s: &mut impl System,
     env: &[(String, String)],
@@ -2022,6 +2022,11 @@ fn sync_engine(
     let Some(deliver_lock) = crate::deliver::take_deliver_lock(env) else {
         return Err(Unsynced::Busy);
     };
+    let copy_path = crate::deliver::engine_copy_path(env, None);
+    let now_secs = s
+        .wall()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let target = crate::deliver::RemoteTarget {
         host: label.to_owned(),
         ssh: remote.ssh.clone(),
@@ -2036,6 +2041,8 @@ fn sync_engine(
             env,
             scratch: p.scratch,
             expected_pin: p.pin,
+            copy_state: &copy_path,
+            defer_success_reset: true,
         },
     );
     drop(deliver_lock);
@@ -2050,15 +2057,24 @@ fn sync_engine(
             }));
         }
     }
+    let installed_sha = (pushed["result"].as_str() == Some("installed"))
+        .then(|| pushed["sha256"].as_str().map(str::to_owned))
+        .flatten();
     let Some(answer) = probe_sys(s, env, remote, p.key, 30_000, p.scratch) else {
         return Err(Unsynced::Unreachable("reprobe"));
     };
     if engine_differs(p.pin, answer.engine.as_deref()) {
+        if let Some(sha) = installed_sha.as_deref() {
+            crate::deliver::record_engine_copy(&copy_path, label, sha, false, now_secs);
+        }
         let expected = p.pin.unwrap_or("none");
         let got = answer.engine.as_deref().unwrap_or("none");
         return Err(Unsynced::Refused(format!(
             "reprobe_mismatch: expected {expected}, got {got}"
         )));
+    }
+    if let Some(sha) = installed_sha.as_deref() {
+        crate::deliver::record_engine_copy(&copy_path, label, sha, true, now_secs);
     }
     Ok(answer)
 }
@@ -2952,6 +2968,25 @@ fn place_cloud<S: System>(
         }
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
+    // Do not wake a stopped/stopping VM when `engine-copy.json` suppresses retrying the local
+    // engine (3 failures within the hour, or unreadable/corrupt file) (R4, R19).
+    if !already_up(&desc.status)
+        && let Some(pin) = p.pin
+    {
+        let copy_path = crate::deliver::engine_copy_path(env, None);
+        let now_secs = s
+            .wall()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let local_sha = crate::deliver::ont_local_env(s, env)
+            .filter(|(_, _, local_pin)| local_pin == pin)
+            .map(|(_, sha, _)| sha)
+            .unwrap_or_default();
+        if !crate::deliver::engine_copy_allowed(&copy_path, "cloud", &local_sha, now_secs, true) {
+            note("check: cloud engine sync refused (pre_wake: suppressed)");
+            return (Place::Here("cloud_engine_differs", None), None);
+        }
+    }
     while desc.status == "STOPPING" {
         let now = s.now();
         if now >= wait_end {
@@ -6977,6 +7012,7 @@ exec /usr/bin/git "$@"
         ssh_replies: std::collections::VecDeque<(i32, String)>,
         local_ont_bytes: Vec<u8>,
         local_ont_pin: String,
+        accepted_review: bool,
         start_install_hosts: Vec<String>,
         open_finding_params: Vec<Value>,
         /// The `credit_pool` rows `ont get` answers, by native key (R35); any other is `unavailable`.
@@ -7000,6 +7036,7 @@ exec /usr/bin/git "$@"
             let checks_log = root.join("checks.jsonl").to_string_lossy().into_owned();
             let usage_file = root.join("cloud-usage.json").to_string_lossy().into_owned();
             let deliver_lock = root.join("ap-deliver.lock").to_string_lossy().into_owned();
+            let engine_copy_file = root.join("engine-copy.json").to_string_lossy().into_owned();
             // Default wall clock: 2026-12-09T04:00:00Z
             let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_788_800);
             Self {
@@ -7015,6 +7052,7 @@ exec /usr/bin/git "$@"
                     ("AP_CHECKS_LOG".into(), checks_log),
                     ("AP_CLOUD_USAGE_FILE".into(), usage_file),
                     ("AP_DELIVER_LOCK".into(), deliver_lock),
+                    ("AP_ENGINE_COPY_FILE".into(), engine_copy_file),
                 ],
                 calls: vec![],
                 launches: vec![],
@@ -7028,6 +7066,7 @@ exec /usr/bin/git "$@"
                 ssh_replies: std::collections::VecDeque::new(),
                 local_ont_bytes: b"fake-ont-binary".to_vec(),
                 local_ont_pin: pin.to_owned(),
+                accepted_review: true,
                 start_install_hosts: vec![],
                 open_finding_params: vec![],
                 credit_pools: BTreeMap::new(),
@@ -7171,11 +7210,36 @@ exec /usr/bin/git "$@"
                     });
                 }
                 if argv.first().map(String::as_str) == Some("search") {
+                    let clauses = input.pointer("/where/all").and_then(Value::as_array);
+                    let has_commit = clauses.is_some_and(|a| {
+                        a.iter()
+                            .any(|c| c.pointer("/eq/0").and_then(Value::as_str) == Some("commit"))
+                    });
+                    let mut objects = vec![];
+                    if has_commit && self.accepted_review {
+                        objects.push(json!({
+                            "id": crate::host::id("install", "local-1"),
+                            "head": {
+                                "fields": {
+                                    "host": {"value": crate::host::id("host", "local")},
+                                    "status": {"value": "closed"},
+                                    "outcome": {"value": "installed"},
+                                    "commit": {"value": self.local_ont_pin},
+                                    "started_at": {"value": "2026-12-09T01:00:00Z"},
+                                    "closed_at": {"value": "2026-12-09T01:01:00Z"},
+                                    "head": {"value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                                    "review": {"value": crate::host::id("review", "rev-1")},
+                                    "reviews": {"value": [crate::host::id("review", "rev-1")]},
+                                    "repository": {"value": "park-kyungchan/lifecycle-platform"},
+                                }
+                            }
+                        }));
+                    }
                     let body = json!({
                         "status": "ok",
                         "result": {
                             "basis": {"qualified": true},
-                            "objects": [],
+                            "objects": objects,
                             "continuation": null
                         }
                     })
@@ -8006,6 +8070,221 @@ exec /usr/bin/git "$@"
             )
         );
         assert!(sys.start_install_hosts.is_empty());
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn cloud_backoff_prevents_waking_stopped_vm_and_allows_after_hour_or_new_digest() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let sha = digest(b"fake-ont-binary");
+        let other_sha = "b".repeat(64);
+        let now_secs = 1_796_788_800u64;
+
+        // 1. Three failures within the hour suppress waking the stopped VM.
+        let mut sys = FakeCloudSys::new(pin);
+        let copy_file = sys.root.join("engine-copy.json");
+        fs::write(
+            &copy_file,
+            json!({"cloud": {"sha256": sha, "fails": 3, "last_at": now_secs - 100}}).to_string(),
+        )
+        .unwrap();
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert_eq!(placed, Place::Here("cloud_engine_differs", None));
+        assert!(sys.calls.iter().all(|(p, a)| p != "gcloud"
+            || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))));
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
+        );
+
+        // 2. Unreadable/corrupt/empty file also suppresses waking the stopped VM.
+        for bad in ["", "{", "[]"] {
+            let mut sys = FakeCloudSys::new(pin);
+            fs::write(sys.root.join("engine-copy.json"), bad).unwrap();
+            let mut notes = vec![];
+            let deadline = sys.now() + Duration::from_secs(2700);
+            let placed = place_hosts_noted(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+                &mut |line| notes.push(line.to_owned()),
+            );
+            assert_eq!(placed, Place::Here("cloud_engine_differs", None), "{bad:?}");
+            assert!(
+                sys.calls.iter().all(|(p, a)| p != "gcloud"
+                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))),
+                "{bad:?}"
+            );
+            assert_eq!(
+                notes,
+                vec!["check: cloud engine sync refused (pre_wake: suppressed)"],
+                "{bad:?}"
+            );
+        }
+
+        // 3. After one hour, or with a different digest, the stopped VM wakes again.
+        for body in [
+            json!({"cloud": {"sha256": sha, "fails": 3, "last_at": now_secs - 3600}}),
+            json!({"cloud": {"sha256": other_sha, "fails": 5, "last_at": now_secs}}),
+        ] {
+            let mut sys = FakeCloudSys::new(pin);
+            fs::write(sys.root.join("engine-copy.json"), body.to_string()).unwrap();
+            sys.gcloud_describe_seq
+                .push_back(Ok(describe_json("TERMINATED", None, None)));
+            sys.gcloud_describe = Ok(describe_json("RUNNING", Some("2026-12-09T04:00:00Z"), None));
+            sys.ssh_replies
+                .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+            let deadline = sys.now() + Duration::from_secs(2700);
+            let placed = place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            );
+            assert!(matches!(placed, Place::Cloud { .. }), "{body}: {placed:?}");
+            assert!(
+                sys.calls
+                    .iter()
+                    .any(|(p, a)| p == "gcloud" && a.get(2).map(String::as_str) == Some("start")),
+                "{body}"
+            );
+        }
+
+        // 4. `reprobe_mismatch` after `fails: 2` counts up to 3 (not reset by `installed`) and
+        //    blocks the next wake.
+        let old_pin = "0000000000000000000000000000000000000001";
+        let mut sys = FakeCloudSys::new(pin);
+        let copy_file = sys.root.join("engine-copy.json");
+        fs::write(
+            &copy_file,
+            json!({"cloud": {"sha256": sha, "fails": 2, "last_at": now_secs - 10}}).to_string(),
+        )
+        .unwrap();
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((0, "ABSENT\n".into()));
+        sys.ssh_replies
+            .push_back((0, "RESULT installed ok\n".into()));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        let state: Value = serde_json::from_slice(&fs::read(&copy_file).unwrap()).unwrap();
+        assert_eq!(state["cloud"]["fails"], 3, "{state}");
+
+        sys.gcloud_describe_seq
+            .push_back(Ok(describe_json("TERMINATED", None, None)));
+        let before = sys.calls.len();
+        let mut notes2 = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed2 = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes2.push(line.to_owned()),
+        );
+        assert_eq!(placed2, Place::Here("cloud_engine_differs", None));
+        assert!(sys.calls[before..].iter().all(|(p, a)| p != "gcloud"
+            || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))));
+        assert_eq!(
+            notes2,
+            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
+        );
+
+        // 5. Without an accepted local attempt, `ap check` refuses without copying and counts a failure.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.accepted_review = false;
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((0, "ABSENT\n".into()));
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (failed: not_accepted)"]
+        );
+        assert!(
+            sys.launches
+                .iter()
+                .all(|(a, _)| { !a.iter().any(|w| w.contains("ap-deliver-pc ")) })
+        );
+        let state: Value =
+            serde_json::from_slice(&fs::read(sys.root.join("engine-copy.json")).unwrap()).unwrap();
+        assert_eq!(state["cloud"]["fails"], 1, "{state}");
     }
 
     fn describe_json(status: &str, start: Option<&str>, stop: Option<&str>) -> String {

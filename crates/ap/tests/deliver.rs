@@ -8203,6 +8203,70 @@ fn pc_target(w: &W) -> Value {
     json!({"host": "pc", "ssh": "apcheck@ap-checks", "bin": w.p("pc-bin/ont")})
 }
 
+fn plant_local_ont_installed(w: &mut W, commit: &str, rev_idx: u32) -> Value {
+    let rev = w.accepting(rev_idx);
+    let id = oid("install", &format!("act-local-ont-{}", w.installs.len()));
+    w.installs.push(json!({
+        "id": id,
+        "target": etarget(),
+        "host": oid("host", "local"),
+        "kind": "forward",
+        "repository": "o/r",
+        "commit": commit,
+        "attempt": 1,
+        "from": ec(0),
+        "from_sha256": sha(&engine_binary(&ec(0))),
+        "by": "timer:1",
+        "head": h(rev_idx),
+        "review": rev,
+        "reviews": [rev],
+        "status": "closed",
+        "outcome": "installed",
+        "to": commit,
+        "started_at": "2026-11-14T08:00:00Z",
+        "closed_at": "2026-11-14T08:01:00Z"
+    }));
+    id
+}
+
+fn plant_pc_install(
+    w: &mut W,
+    host: &str,
+    commit: &str,
+    from: &str,
+    outcome: Option<&str>,
+    attempt: usize,
+) -> Value {
+    let n = w.installs.len();
+    let id = oid("install", &format!("act-pc-{host}-{n}"));
+    let status = if outcome.is_some() {
+        "closed"
+    } else {
+        "running"
+    };
+    let mut row = json!({
+        "id": id,
+        "target": etarget(),
+        "host": oid("host", host),
+        "kind": "forward",
+        "repository": "o/engine",
+        "commit": commit,
+        "attempt": attempt,
+        "from": from,
+        "by": "timer:1",
+        "status": status,
+        "started_at": format!("2026-11-14T09:{n:02}:00Z"),
+    });
+    if let Some(out) = outcome {
+        row["outcome"] = json!(out);
+        row["closed_at"] = json!(format!("2026-11-14T09:{n:02}:30Z"));
+    } else {
+        row["running_in"] = etarget();
+    }
+    w.installs.push(row);
+    id
+}
+
 // spec: specs/ap/deliver.md#R60
 #[test]
 fn r60_pc_request_validation_and_omission_on_invalid_input() {
@@ -8298,6 +8362,89 @@ fn r60_pc_request_validation_and_omission_on_invalid_input() {
         );
         assert!(w.calls.is_empty() && !w.t.join("state").exists());
     }
+}
+
+// spec: specs/ap/deliver.md#R61
+#[test]
+fn r61_pc_attempts_are_isolated_from_local_and_running_remote_attempts_are_closed() {
+    // 1. A failed PC attempt on /usr/local/bin/ont never suppresses local VPS engine delivery
+    //    and never increments local attempt numbering.
+    let mut w = W::engine();
+    plant_pc_install(&mut w, "pc", &ec(2), &ec(0), Some("failed"), 1);
+    let r = w.timer();
+    let (v, exit) = w.run_with(&r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["target"], ENGINE);
+    assert_eq!(v["attempt"], 1);
+    let started = &w.applies("start_install")[0];
+    assert_eq!(started["parameters"]["host"], oid("host", "local"));
+
+    // 2. A running remote attempt on /usr/local/bin/ont is closed without a probe (failed,
+    //    dead_call, to: neither) and does not refuse the local install.
+    let mut w = W::engine();
+    let dead_id = plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, 1);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["target"], ENGINE);
+    let closes = w.applies("close_install");
+    assert_eq!(closes.len(), 2, "{closes:?}");
+    assert_eq!(closes[0]["request_id"], format!("pc.pc.{}.1.close", ec(2)));
+    assert_eq!(
+        close_without_timings(&closes[0]["parameters"], false),
+        json!({"install": dead_id, "outcome": "failed", "code": "dead_call", "to": "neither"})
+    );
+    assert!(!w.calls.iter().any(|(p, _, _)| p == "tailscale"));
+    assert!(w.launched().iter().all(|l| l != "ont-rollback"));
+}
+
+// spec: specs/ap/deliver.md#R62
+#[test]
+fn r62_pc_push_refuses_engine_without_accepted_local_attempt() {
+    // 1. No closed `installed` local attempt for the engine's pin -> failed / not_accepted.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(0, "ABSENT\n".into())]));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "failed", "{v}");
+    assert_eq!(v["pc"]["code"], "not_accepted", "{v}");
+    assert_eq!(
+        w.calls.iter().filter(|(p, _, _)| p == "tailscale").count(),
+        1
+    );
+
+    // 2. Local attempt exists at the pin, but lacks a 40-hex `head` and `review` -> not_accepted.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    w.installs.push(json!({
+        "id": oid("install", "act-local-no-review"),
+        "target": etarget(),
+        "host": oid("host", "local"),
+        "kind": "forward",
+        "repository": "o/r",
+        "commit": ec(2),
+        "attempt": 1,
+        "from": ec(0),
+        "status": "closed",
+        "outcome": "installed",
+        "to": ec(2),
+        "started_at": "2026-11-14T08:00:00Z",
+        "closed_at": "2026-11-14T08:01:00Z"
+    }));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(0, "ABSENT\n".into())]));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "failed", "{v}");
+    assert_eq!(v["pc"]["code"], "not_accepted", "{v}");
+    assert_eq!(
+        w.calls.iter().filter(|(p, _, _)| p == "tailscale").count(),
+        1
+    );
 }
 
 // spec: specs/ap/deliver.md#R62
@@ -8548,6 +8695,7 @@ fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     w.pc = Some(pc_target(&w));
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["pc"]["result"], "installed", "{v}");
@@ -8572,6 +8720,7 @@ fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     let old = fake_ont_script(&ec(0));
     let new = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
     std::fs::write(w.p("pc-bin/ont"), &old).unwrap();
     std::fs::set_permissions(w.p("pc-bin/ont"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8592,6 +8741,7 @@ fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     let old = fake_ont_script(&ec(0));
     let broken_new = fake_ont_script(&ec(1)); // prints ec(1) instead of expected ec(2)
     std::fs::write(w.p("ont-bin/ont"), &broken_new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(1), 2);
     std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
     std::fs::write(w.p("pc-bin/ont"), &old).unwrap();
     std::fs::set_permissions(w.p("pc-bin/ont"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8610,6 +8760,7 @@ fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     w.pc = Some(pc_target(&w));
     let new = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
         (0, "ABSENT\n".into()),
         (255, String::new()),
@@ -9187,6 +9338,7 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
     let v2 = fake_ont_script(&ec(2));
     let expected_sha = sha(&v2);
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Local;
     let mut req = w.request();
     req["cloud"] =
@@ -9226,6 +9378,7 @@ fn r62_the_pc_push_installs_the_engine_for_both_accounts() {
         (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(w, &ec(2), 2);
         w.pc = Some(pc_target(w));
         sha(&v2)
     };
@@ -9425,6 +9578,7 @@ fn r60_r62_timer_request_inherits_pc_from_policy_without_cloud_or_spoke_state() 
     w.policy = Some(policy_path);
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
         (0, "ABSENT\n".into()),
         (0, "RESULT installed ok\n".into()),
@@ -11087,6 +11241,7 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
         (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(&mut w, &ec(2), 2);
         w.pc = Some(pc_target(&w));
         w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
             (0, "ABSENT\n".into()),
@@ -11319,6 +11474,7 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
             assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
         } else {
             // Probe sees absent/different binary, push fails -> still `failed` in AP_PASS.
+            plant_local_ont_installed(&mut w, &ec(2), 2);
             w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
                 (0, "ABSENT\n".into()),
                 (1, String::new()),
