@@ -2341,7 +2341,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         self.assertTrue(smap_c["store_heads"], smap_c)
         self.assertTrue(smap_c["alerts"], smap_c)
         self.assertTrue(smap_c["panes"], smap_c)
-        expected_sess = "pane-" + hashlib.sha256(b"term_agy_1\x00w9:p1\x00ws-agy-lead").hexdigest()[:16]
+        expected_sess = "pane-" + hashlib.sha256(b'["term_agy_1","w9:p1","ws-agy-lead"]').hexdigest()[:16]
         self.assertEqual(
             inp_clean["panes"],
             [{"session": expected_sess, "name": "lead-none-3", "state": "working", "directory": "ws-agy-lead"}],
@@ -5588,7 +5588,7 @@ class TestObservatoryStage1aBackend(ObservatoryTestBase):
         panes_by_dir = {p["directory"]: p for p in inp1["panes"]}
         self.assertEqual(set(panes_by_dir), {"ws-agy-lead", "ws-other", None, "ws-claude"})
         agy = panes_by_dir["ws-agy-lead"]
-        expected_agy = "pane-" + hashlib.sha256(b"term_663ae8c903b3831\x00w93:pP\x00ws-agy-lead").hexdigest()[:16]
+        expected_agy = "pane-" + hashlib.sha256(b'["term_663ae8c903b3831","w93:pP","ws-agy-lead"]').hexdigest()[:16]
         self.assertEqual(agy, {"session": expected_agy, "name": "lead-agy-1", "state": "idle", "directory": "ws-agy-lead"})
         self.assertTrue(panes_by_dir["ws-other"]["session"].startswith("pane-"))
         self.assertIsNone(panes_by_dir["ws-other"]["name"])
@@ -5609,6 +5609,39 @@ class TestObservatoryStage1aBackend(ObservatoryTestBase):
         self.assertIn("lead-claude-1", lead_names)
         self.assertEqual(lead_names["lead-agy-1"]["state"], "idle")
         self.assertEqual(lead_names["lead-agy-1"]["works"], [0])
+
+        # Malformed pane identifiers flag panes_ok=False without aborting collect/run,
+        # missing agent_session key is skipped cleanly, and NUL bytes cannot collide.
+        mod = self._mod()
+        ok_c1, k_c1 = mod.synthetic_pane_session({"terminal_id": "a\x00b", "pane_id": "c"}, None)
+        ok_c2, k_c2 = mod.synthetic_pane_session({"terminal_id": "a", "pane_id": "b\x00c"}, None)
+        self.assertTrue(ok_c1 and ok_c2)
+        self.assertNotEqual(k_c1, k_c2)
+        for bad_label, bad_agent in (
+            ("lone-surrogate", {"agent_session": None, "pane_id": "\ud800", "agent_status": "working", "terminal_title_stripped": "lead-sur-1", "cwd": "/tmp"}),
+            ("whitespace-pane", {"agent_session": None, "pane_id": "   ", "agent_status": "working", "terminal_title_stripped": "lead-ws-1", "cwd": "/tmp"}),
+            ("non-str-pane", {"agent_session": None, "pane_id": 123, "agent_status": "working", "terminal_title_stripped": "lead-int-1", "cwd": "/tmp"}),
+            ("non-str-term", {"agent_session": None, "terminal_id": 456, "pane_id": "w1:p1", "agent_status": "working", "terminal_title_stripped": "lead-int-2", "cwd": "/tmp"}),
+        ):
+            with self.subTest(bad_pane=bad_label):
+                self.set_herdr_fixture({"payload": {"result": {"agents": [bad_agent]}}})
+                st_dir = self.root / f"state-bad-{bad_label}"
+                out_f = self.root / f"out-bad-{bad_label}.json"
+                r_bad, inp_bad = self.collect(state=st_dir)
+                self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+                assert inp_bad is not None
+                self.assertFalse({s["id"]: s["ok"] for s in inp_bad["sources"]}["panes"])
+                self.assertEqual(inp_bad["panes"], [])
+                r_run = self.run_cli(["run", "--state", str(st_dir), "--out", str(out_f), "--now", READ_AT])
+                self.assertEqual(r_run.returncode, 0, r_run.stderr)
+
+        # Missing agent_session key is skipped cleanly even when pane_id/terminal_id are set.
+        self.set_herdr_fixture({"payload": {"result": {"agents": [{"pane_id": "w1:p9", "terminal_id": "term_miss", "agent_status": "working", "terminal_title_stripped": "lead-miss-1", "cwd": "/root/workspace/work/ws-miss"}]}}})
+        r_miss, inp_miss = self.collect(state=self.root / "state-miss-key")
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        assert inp_miss is not None
+        self.assertTrue({s["id"]: s["ok"] for s in inp_miss["sources"]}["panes"])
+        self.assertEqual(inp_miss["panes"], [])
 
     # spec: specs/ap/observatory.md#R10
     # spec: specs/ap/observatory.md#R28

@@ -13,7 +13,7 @@ EXPECTED_EXEC_START = (
     "/root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record "
     "run --state /var/lib/agent-platform/observatory "
     "--out /var/lib/agent-platform/observatory/record.json "
-    "--timer-rest 300 "
+    "--timer-rest 240 "
     "--explanations /opt/observatory/current/sources.json "
     "--levels /var/lib/agent-platform/watch/ci-levels.json"
 )
@@ -108,7 +108,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
 
         obs_md = (REPO_ROOT / "specs" / "ap" / "observatory.md").read_text(encoding="utf-8")
         self.assertIn("minute 4", obs_md)
-        self.assertIn("--timer-rest 300", obs_md)
+        self.assertIn("--timer-rest 240", obs_md)
         self.assertIn("ap watch", obs_md)
         self.assertIn("specs/ap/watch.md", obs_md)
 
@@ -117,7 +117,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("`ap-observatory-record.timer`", readme)
         self.assertIn("`ap-observatory-record` `verifier`", readme)
         self.assertIn("OnCalendar=*-*-* *:04/5:00 UTC", readme)
-        self.assertIn("--timer-rest 300", readme)
+        self.assertIn("--timer-rest 240", readme)
         self.assertIn("--explanations /opt/observatory/current/sources.json", readme)
         self.assertIn("--levels /var/lib/agent-platform/watch/ci-levels.json", readme)
         self.assertIn("Undo: `systemctl disable --now ap-observatory-record.timer`", readme)

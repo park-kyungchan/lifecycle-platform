@@ -455,14 +455,32 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
         findings.sort(key=lambda x: x["key"])
     return heads_ok, alerts_ok, heads_data, findings
 
-def synthetic_pane_session(agent: dict, directory: str | None) -> str | None:
-    # R5: stable synthetic session key for Herdr agents with agent_session=None (e.g., AGY Leads)
-    pane_id = ne_str(agent.get("pane_id"))
-    term_id = ne_str(agent.get("terminal_id"))
+def _pane_ident(agent: dict, field: str) -> tuple[bool, str | None]:
+    if field not in agent or agent[field] is None:
+        return True, None
+    val = agent[field]
+    if not isinstance(val, str):
+        return False, None
+    if val == "":
+        return True, None
+    if not val.strip():
+        return False, None
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError:
+        return False, None
+    return True, val
+
+def synthetic_pane_session(agent: dict, directory: str | None) -> tuple[bool, str | None]:
+    # R5: stable synthetic session key for Herdr agents with explicit agent_session=None (e.g., AGY Leads)
+    p_ok, pane_id = _pane_ident(agent, "pane_id")
+    t_ok, term_id = _pane_ident(agent, "terminal_id")
+    if not p_ok or not t_ok:
+        return False, None
     if pane_id is None and term_id is None:
-        return None
-    parts = [term_id or "", pane_id or "", directory or ""]
-    return "pane-" + hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:16]
+        return True, None
+    payload = json.dumps([term_id or "", pane_id or "", directory or ""], separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return True, "pane-" + hashlib.sha256(payload).hexdigest()[:16]
 
 def collect_panes() -> tuple[bool, list[dict] | None]:
     rc, out = run_cmd(["herdr", "agent", "list"])
@@ -474,10 +492,12 @@ def collect_panes() -> tuple[bool, list[dict] | None]:
     panes_ok, panes = True, []
     for a in agents:
         if not isinstance(a, dict): panes_ok = False; continue
+        if "agent_session" not in a: continue
         directory = work_dir(a.get("cwd"), False)
         ag_s = a.get("agent_session")
         if ag_s is None:
-            sess = synthetic_pane_session(a, directory)
+            id_ok, sess = synthetic_pane_session(a, directory)
+            if not id_ok: panes_ok = False
             if sess is None: continue
         else:
             if not isinstance(ag_s, dict): panes_ok = False; continue
