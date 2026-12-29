@@ -296,7 +296,7 @@ fn filter_refusal_codes_have_fields_and_rules_cli_and_mcp() {
     let answer = t.mcp("ont_index", json!({"sources":[]}));
     diagnostic(&answer, "invalid_request", "/sources");
     assert!(
-        ont::mcp::tools_list().to_string().len() <= 6600,
+        ont::mcp::tools_list().to_string().len() <= 6500,
         "len {}",
         ont::mcp::tools_list().to_string().len()
     );
@@ -351,7 +351,7 @@ fn tools_list_wire_answer_is_at_most_6000_bytes() {
         .unwrap();
     // Leave one byte for the trailing newline.
     assert!(
-        answer.to_string().len() < 6600,
+        answer.to_string().len() < 6500,
         "len {}",
         answer.to_string().len()
     );
