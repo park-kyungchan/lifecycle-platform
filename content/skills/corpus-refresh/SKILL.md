@@ -64,7 +64,7 @@ python3 -I -B tools/rebase.py
 ## 4. YouTube channels
 Scope and allowlist live in `youtube/channels.yaml` (no livestreams): `cloudxberry` (`@TheCloudXBerry`, from `2026-06-05`), `aidotengineer` (`@aiDotEngineer`, from `2026-06-05`), and `palantirdev` (`@palantirdevelopers`, from `2024-01-01`).
 - **Rule by video length** (approved `2026-12-27`):
-  - **`<= 60 min`**: multimodal (audio + slides) under the single programmatic spending rule: (1) model admitted in `/etc/agent-platform/policy.json`, (2) reserved and settled in `/var/lib/agent-platform/api/vertex-ledger.jsonl`, (3) 90% credit gate open, and (4) `>= 30,000 KRW` remaining before 90% after reservation. Until the unified ledger-metered `ap-yt-transcribe` PR is installed, do **not** run bulk calls with the unmanaged `/usr/local/bin/ap-yt-transcribe`.
+  - **`<= 60 min`**: multimodal (audio + slides) under the single programmatic spending rule: (1) model admitted in `/etc/agent-platform/policy.json`, (2) reserved and settled in `/var/lib/agent-platform/api/vertex-ledger.jsonl`, (3) 90% credit gate open, and (4) `>= 30,000 KRW` remaining before 90% after reservation. Use the installed `ap-batch-vertex transcribe` runner (`LP #1218`, `specs/ap/batch-runners.md` R17; ledger `source: "ap-yt-transcribe"`). Do **not** run bulk calls with the unmanaged legacy `/usr/local/bin/ap-yt-transcribe`.
   - **`> 60 min`**: free captions only (no paid multimodal run unless the owner names the video).
   - For videos longer than ~30 min with an approved multimodal override, use the `youtube` skill's chunked driver. Learner-only transcripts stay outside the corpus.
 - **Raw WebVTT caption path (local PC; YouTube bot-checks the VPS)**:
