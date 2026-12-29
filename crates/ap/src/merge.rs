@@ -56,13 +56,12 @@ const DEFAULT_HOME: &str = "/nonexistent";
 const LEAD_REVIEW_POST_FAILED: &str = "lead_review_post_failed";
 const MAX_START_RETRIES: usize = 5;
 
-const REQUEST_MEMBERS: [&str; 7] = [
+const REQUEST_MEMBERS: [&str; 6] = [
     "repository",
     "pull_request",
     "head",
     "agent",
     "session",
-    "unit",
     "intent",
 ];
 const WITHDRAW_MEMBERS: [&str; 3] = ["merge", "agent", "session"];
@@ -509,6 +508,9 @@ pub(crate) fn request(
     let obj = r
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
+    if obj.contains_key("unit") {
+        return Err(fail("invalid_input", "unit", json!("units are retired")));
+    }
     if let Some(k) = obj.keys().find(|k| !REQUEST_MEMBERS.contains(&k.as_str())) {
         return Err(error("invalid_input", k));
     }
@@ -522,7 +524,6 @@ pub(crate) fn request(
     require!(hex40(head) => "invalid_input", "head");
     let agent = nonempty_text(r, "agent", 200)?;
     let session = nonempty_text(r, "session", 200)?;
-    let unit = optional_key(r, "unit")?;
     let intent = optional_key(r, "intent")?;
 
     // Check repository is mapped in host policy before any store or hosting-service call.
@@ -603,29 +604,6 @@ pub(crate) fn request(
     }
     let intent = intent.or_else(|| of_review.map(str::to_owned));
 
-    let (unit, intent) = match unit {
-        Some(u) => (Some(u), intent),
-        None => match review_fields["unit"]["native_key"]
-            .as_str()
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned)
-        {
-            Some(uk) => match store::get_of::<objects::Unit>(s, store, &uk)? {
-                Some(u) if u["state"] == "accepted" && u["head"] == head => {
-                    let intent = intent.or_else(|| {
-                        u["intent"]["native_key"]
-                            .as_str()
-                            .filter(|k| !k.is_empty())
-                            .map(str::to_owned)
-                    });
-                    (Some(uk), intent)
-                }
-                _ => (None, intent),
-            },
-            None => (None, intent),
-        },
-    };
-
     let actor = Actor {
         agent: &agent,
         session: &session,
@@ -637,7 +615,7 @@ pub(crate) fn request(
         pull_request: store::integer(pull_request, "request_merge")?,
         head: CommitOrDigest(head.to_owned()),
         review: Id::new(&review_key),
-        unit: unit.as_deref().map(Id::new),
+        unit: None,
         intent: intent.as_deref().map(Id::new),
         head_branch: NonemptyText(pr.head_ref),
         requested_by: NonemptyText(session.clone()),
@@ -2178,6 +2156,20 @@ fn drive_from_r7(
     mut sm: StartedMerge,
     remaining_check: Duration,
 ) -> Result<Value, Failure> {
+    if sm.unit_key.is_some() {
+        return finish_non_landed(
+            s,
+            store,
+            wt,
+            &sm,
+            NonLanded {
+                outcome: MergeOutcome::Failed,
+                detail: Some("unit_retired"),
+                check_conclusion: None,
+                check_seconds: None,
+            },
+        );
+    }
     let check_start = s.now();
     let deadline = check_start + remaining_check;
 
@@ -2507,7 +2499,10 @@ fn recover_started_merge(
         .as_str()
         .ok_or_else(|| error("store_answer_unreadable", "merge"))?
         .to_owned();
-    let unit_key = m["unit"]["native_key"].as_str().map(str::to_owned);
+    let unit_key = m["unit"]["native_key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
     let intent_key = m["intent"]["native_key"].as_str().map(str::to_owned);
     let mode = m["mode"]
         .as_str()
@@ -2544,6 +2539,33 @@ fn recover_started_merge(
         permitted,
         flake: None,
     };
+
+    // Units are retired: close an unpermitted started merge carrying one instead of landing it.
+    if !sm.permitted && sm.unit_key.is_some() {
+        let landing_seconds = wall_secs(s).saturating_sub(sm.started_at_secs) as i64;
+        apply_close_merge(
+            s,
+            store,
+            &CloseParams {
+                merge_key: &sm.key,
+                trunk_key: &sm.trunk_key,
+                outcome: MergeOutcome::Failed,
+                merged_commit: None,
+                check_conclusion: None,
+                check_seconds: None,
+                landing_seconds,
+                detail: Some("unit_retired"),
+            },
+        )?;
+        return Ok(json!({
+            "merge": sm.key,
+            "trunk": sm.trunk_key,
+            "pull_request": sm.pull_request,
+            "mode": sm.mode.as_str(),
+            "outcome": "failed",
+            "detail": "unit_retired",
+        }));
+    }
 
     let wt = ensure_trunk_clone(s, clones, &repository)?.to_owned();
     let new_tip = ensure_commits_fetched(
@@ -2712,7 +2734,27 @@ fn process_queued_merge(
             .as_str()
             .ok_or_else(|| error("store_answer_unreadable", "merge"))?
             .to_owned();
-        let unit_key = m["unit"]["native_key"].as_str().map(str::to_owned);
+        let unit_key = m["unit"]["native_key"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        if unit_key.is_some() {
+            apply_refuse_merge(
+                s,
+                store,
+                merge_key,
+                MergeOutcome::Failed,
+                None,
+                Some("unit_retired"),
+            )?;
+            return Ok(Some(json!({
+                "merge": merge_key,
+                "trunk": trunk_key,
+                "pull_request": pull_request,
+                "outcome": "failed",
+                "detail": "unit_retired",
+            })));
+        }
         let intent_key = m["intent"]["native_key"].as_str().map(str::to_owned);
         let approved = !m["approved_by"].is_null();
         let queued_at_secs = m["queued_at"]

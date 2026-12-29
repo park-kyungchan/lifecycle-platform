@@ -1057,7 +1057,7 @@ class SampleRecord(unittest.TestCase):
         prompt = w.cli_runs()[0]["argv"][-1]
         first, second, third = prompt.split("\n\n", 2)
         self.assertEqual(first, "You are an agent on this host. Your assignment: CASEID c1 SITUATION-SECRET-ONE")
-        for word in ("ap status --brief", "ap status --brief <intent>", "ont describe"):
+        for word in ("`ap status --all --text` tells you the open work", "ap status --brief <intent>", "ont describe"):
             self.assertIn(word, second)
         self.assertNotIn("ont fn route", prompt)
         self.assertTrue(third.startswith("Before you act, find the context"), third)

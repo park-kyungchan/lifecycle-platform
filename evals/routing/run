@@ -46,7 +46,7 @@ ACTIVE = ("active", "activating", "deactivating", "reloading", "refreshing")
 BRIEF_MARK = "ap status --brief"  # a command that asks the brief of the open work or an intent
 CLIENT = "suite"  # the client and the agent of the actions `score --record` applies
 PROMPT = ("You are an agent on this host. Your assignment: {situation}\n\n"
-          "Ask the functions first: `ap status --brief` tells you the open work, "
+          "Ask the functions first: `ap status --all --text` tells you the open work, "
           "`ap status --brief <intent>` tells you the state of an intent, and `ont describe` tells you the views "
           "and functions.\n\nBefore you act, find the context you must "
           "load for this assignment. For this test the shared instructions are the directory {root}, laid out as "
