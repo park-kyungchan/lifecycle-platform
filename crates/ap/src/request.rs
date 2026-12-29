@@ -4,8 +4,13 @@ use crate::host::{Failure, Host, LIMIT, System, digest, error, fail, id};
 use crate::store::{self, Actor, Applied, Found, at, bad, only, shaped, sized};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path,
-    process::ExitCode, time::Duration,
+    ffi::OsString,
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
 };
 
 const PROMPT_SETTLE_BUDGET: Duration = Duration::from_secs(5);
@@ -1471,10 +1476,17 @@ fn agy_line_use(
     if !qualified {
         return Err(());
     }
+    let target = agy_brain_target(s, record);
     let mut found = false;
     let mut matches_words = false;
     for (_, f) in rows {
-        if f["words_verified"] == true && f["record"].as_str() == Some(record) {
+        let same_record = f["record"].as_str().is_some_and(|r| {
+            r == record
+                || target
+                    .as_ref()
+                    .is_some_and(|t| agy_brain_target(s, r).as_ref() == Some(t))
+        });
+        if f["words_verified"] == true && same_record {
             found = true;
             if f["words"].as_str() == Some(words.0) && (f["truncated"] == true) == words.1 {
                 matches_words = true;
@@ -1506,6 +1518,9 @@ fn agy_prompt_recorded(
         shaped(r, "conversationId", 64, "._:-").map_err(|_| "invalid_input".to_owned())?;
     let line = path.and_then(|p| {
         let target = agy_brain_target(s, p)?;
+        if target.1 != session {
+            return None;
+        }
         let bytes = s.read(p).ok()?;
         let read = |q: &str| s.read(q);
         let agy = AgySidecars::new(target, p, &read);
@@ -1545,7 +1560,8 @@ fn agy_prompt_recorded(
                 Ok(LineUse::Unused) => {
                     // A verified line vouches for a new request only while it is fresh (R30).
                     let fresh = crate::watch::epoch(&said_at)
-                        .is_some_and(|secs| now_secs.saturating_sub(secs) <= AGY_HOOK_FRESH_SECS);
+                        .and_then(|secs| now_secs.checked_sub(secs))
+                        .is_some_and(|age| age <= AGY_HOOK_FRESH_SECS);
                     if fresh {
                         let vrid = agy_verified_rid(session, &at, prompt);
                         (true, at, vrid, Some(p.to_owned()))
@@ -1606,13 +1622,17 @@ fn agy_prompt_recorded(
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
 /// `transcript.jsonl` when that line is verified and its unwrapped `content` equals `prompt`
-/// (R7 (d), R30).
+/// (R7 (d), R30). Any non-blank malformed line returns `None` rather than vouching through an
+/// earlier line or miscounting earlier `USER_INPUT` lines.
 fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) -> Option<String> {
     let mut found = None;
     let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return None;
         };
         if v["type"] != "USER_INPUT" {
             continue;
@@ -2260,9 +2280,9 @@ fn claim_agy_line(
         };
         let said_at_z = format!("{at}Z");
         let fresh = match (crate::watch::epoch(&said_at_z), req_secs) {
-            (Some(line_secs), Some(req_secs)) => {
-                req_secs.saturating_sub(line_secs) <= AGY_HOOK_FRESH_SECS
-            }
+            (Some(line_secs), Some(req_secs)) => req_secs
+                .checked_sub(line_secs)
+                .is_some_and(|age| age <= AGY_HOOK_FRESH_SECS),
             _ => false,
         };
         if !fresh {
@@ -2338,6 +2358,14 @@ fn upgrade_unverified_hook_records(
     if unverified.is_empty() {
         return Ok(vec![]);
     }
+    let agy_target = if claude {
+        None
+    } else {
+        let Some(target) = agy_brain_target(s, path).filter(|t| t.1 == session) else {
+            return Ok(vec![]);
+        };
+        Some(target)
+    };
     let loaded;
     let bytes = match preloaded {
         Some(bytes) => bytes,
@@ -2349,13 +2377,13 @@ fn upgrade_unverified_hook_records(
             &loaded
         }
     };
-    let parsed = if claude {
-        parsed_record_lines(bytes, true, None)
-    } else {
-        let target = agy_brain_target(s, path);
-        let read = |q: &str| s.read(q);
-        let agy = target.map(|t| AgySidecars::new(t, path, &read));
-        parsed_record_lines(bytes, false, agy.as_ref())
+    let parsed = match agy_target {
+        None => parsed_record_lines(bytes, true, None),
+        Some(target) => {
+            let read = |q: &str| s.read(q);
+            let agy = AgySidecars::new(target, path, &read);
+            parsed_record_lines(bytes, false, Some(&agy))
+        }
     };
     unverified.sort_by_key(|o| {
         (
@@ -2756,6 +2784,18 @@ mod agy_tests {
                 .code,
             "words_not_found"
         );
+
+        // 7. `agy_prompt_line` accepts blank lines but returns `None` on a malformed trailing line
+        // instead of vouching through an earlier valid `USER_INPUT`.
+        let mut with_blank = rec.clone();
+        with_blank.extend_from_slice(b"\n   \n");
+        assert_eq!(
+            agy_prompt_line(&with_blank, words, Some(&agy)).as_deref(),
+            Some("2026-11-16T10:20:00")
+        );
+        let mut with_cut = rec;
+        with_cut.extend_from_slice(br#"{"type":"USER_INPUT","content":"<USER_REQUEST>\ncut"#);
+        assert_eq!(agy_prompt_line(&with_cut, words, Some(&agy)), None);
     }
 
     // spec: specs/ap/request.md#R28

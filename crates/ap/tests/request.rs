@@ -8009,3 +8009,200 @@ fn r30_antigravity_stop_raises_one_request_per_unrecorded_typed_line() {
     assert_eq!(f.request(&stale_unv)["words_verified"], false);
     assert_eq!(verified_count(&f), 0);
 }
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_line_identity_session_match_freshness_and_malformed_line() {
+    let words = "approved";
+    let record_a = agy_record();
+    let full_a = agy_full_path(&record_a);
+    let history = agy_history_path(&record_a);
+    let uline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at,
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        })
+    };
+    let hline = |conv: &str, at: &str| agy_history_entry(conv, words, at, true);
+    let seed_unv = |f: &mut F, id: &str, session: &str, said_at: &str| {
+        run(
+            f,
+            &json!({
+                "op": "record", "request_id": id, "agent": "hook", "session": session,
+                "runtime": "agy", "topic": "walk-topic", "kind": "order",
+                "reading": hook_reading(None), "words": words, "said_at": said_at
+            }),
+        )["request"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let verified_count = |f: &F| {
+        f.requests()
+            .into_iter()
+            .filter(|(_, o)| o["status"] == "current" && o["words_verified"] == true)
+            .count()
+    };
+
+    // 1. One typed line verified under `transcript.jsonl` cannot be verified a second time via
+    // `transcript_full.jsonl` (and vice versa) in either `PreInvocation` or `Stop`.
+    let mut f = F::new();
+    let body = lines(&[uline(0, "2026-11-16T10:00:00Z")]);
+    f.files.insert(record_a.clone(), body.clone());
+    f.files.insert(full_a.clone(), body.clone());
+    f.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-16T10:00:00Z")]),
+    );
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    let pre_a = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record_a, "cwd": "/w/work/walk-topic"
+    });
+    assert!(
+        hook(&mut f, None, &pre_a)
+            .unwrap()
+            .contains("(verified, unrouted)")
+    );
+    let pre_full = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": full_a, "cwd": "/w/work/walk-topic"
+    });
+    assert_eq!(hook(&mut f, None, &pre_full).unwrap(), "{}");
+    assert_eq!(f.refused_reused, 0);
+    let unv_a = seed_unv(&mut f, "unv-full-stop", "conv-1", "2026-11-16T10:00:05Z");
+    hook(
+        &mut f,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": full_a}),
+    )
+    .unwrap();
+    assert_eq!(f.request(&unv_a)["status"], "current");
+    assert_eq!(f.request(&unv_a)["words_verified"], false);
+    assert_eq!(verified_count(&f), 1);
+
+    let mut f_rev = F::new();
+    f_rev.files.insert(record_a.clone(), body.clone());
+    f_rev.files.insert(full_a.clone(), body);
+    f_rev.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-16T10:00:00Z")]),
+    );
+    f_rev.wall = wall_at("2026-11-16T10:00:05Z");
+    assert_eq!(
+        run(
+            &mut f_rev,
+            &json!({
+                "op": "record", "request_id": "wf-full", "agent": "lead", "session": "other-s",
+                "runtime": "agy", "topic": "walk-topic", "kind": "order", "reading": "r",
+                "words_from": {"record": full_a, "at": "2026-11-16T10:00:00"}
+            })
+        )["words_verified"],
+        true
+    );
+    assert_eq!(hook(&mut f_rev, None, &pre_a).unwrap(), "{}");
+    let unv_rev = seed_unv(&mut f_rev, "unv-rev-stop", "conv-1", "2026-11-16T10:00:05Z");
+    hook(
+        &mut f_rev,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record_a}),
+    )
+    .unwrap();
+    assert_eq!(f_rev.request(&unv_rev)["status"], "current");
+    assert_eq!(f_rev.request(&unv_rev)["words_verified"], false);
+    assert_eq!(verified_count(&f_rev), 1);
+
+    // 2. A hook for `conv-B` pointing at `conv-A`'s transcript never verifies in `PreInvocation`
+    // or upgrades in `Stop`.
+    let mut f_cross = F::new();
+    f_cross
+        .files
+        .insert(record_a.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f_cross.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-16T10:00:00Z")]),
+    );
+    f_cross.wall = wall_at("2026-11-16T10:00:05Z");
+    let pre_b = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-B",
+        "lastUserInput": words, "transcriptPath": record_a, "cwd": "/w/work/walk-topic"
+    });
+    let out_b = hook(&mut f_cross, None, &pre_b).unwrap();
+    assert!(out_b.contains("(unverified, unrouted)"), "{out_b}");
+    assert_eq!(verified_count(&f_cross), 0);
+    let unv_b = current(&f_cross);
+    let unv_b_key = f_cross
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(unv_b["session"], "conv-B");
+    assert!(unv_b.get("record").is_none());
+    hook(
+        &mut f_cross,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-B", "transcriptPath": record_a}),
+    )
+    .unwrap();
+    assert_eq!(f_cross.request(&unv_b_key)["status"], "current");
+    assert_eq!(f_cross.request(&unv_b_key)["words_verified"], false);
+    assert_eq!(verified_count(&f_cross), 0);
+
+    // 3. A transcript line newer than the request's `said_at` (Stop) or newer than the port's
+    // wall clock (PreInvocation) never satisfies the freshness bound.
+    let mut f_future_stop = F::new();
+    let old_unv = seed_unv(
+        &mut f_future_stop,
+        "unv-10",
+        "conv-1",
+        "2026-11-16T10:00:00Z",
+    );
+    f_future_stop
+        .files
+        .insert(record_a.clone(), lines(&[uline(0, "2026-11-16T13:00:00Z")]));
+    f_future_stop.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-16T13:00:00Z")]),
+    );
+    hook(
+        &mut f_future_stop,
+        None,
+        &json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record_a}),
+    )
+    .unwrap();
+    assert_eq!(f_future_stop.request(&old_unv)["status"], "current");
+    assert_eq!(f_future_stop.request(&old_unv)["words_verified"], false);
+    assert_eq!(verified_count(&f_future_stop), 0);
+
+    let mut f_future_pre = F::new();
+    f_future_pre.wall = wall_at(NOW);
+    f_future_pre
+        .files
+        .insert(record_a.clone(), lines(&[uline(0, "2026-11-17T12:05:00Z")]));
+    f_future_pre.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-17T12:05:00Z")]),
+    );
+    let out_fp = hook(&mut f_future_pre, None, &pre_a).unwrap();
+    assert!(out_fp.contains("(unverified, unrouted)"), "{out_fp}");
+    assert_eq!(current(&f_future_pre)["said_at"], NOW);
+    assert_eq!(verified_count(&f_future_pre), 0);
+
+    // 4. A cut/malformed trailing line in `transcriptPath` prevents `PreInvocation` from
+    // vouching through an earlier valid `USER_INPUT` line.
+    let mut f_cut = F::new();
+    let mut cut_bytes = lines(&[uline(0, "2026-11-16T10:00:00Z")]);
+    cut_bytes.extend_from_slice(br#"{"type":"USER_INPUT","content":"<USER_REQUEST>\ncut"#);
+    f_cut.files.insert(record_a.clone(), cut_bytes);
+    f_cut.files.insert(
+        history.clone(),
+        lines(&[hline("conv-1", "2026-11-16T10:00:00Z")]),
+    );
+    f_cut.wall = wall_at("2026-11-16T10:00:05Z");
+    let out_cut = hook(&mut f_cut, None, &pre_a).unwrap();
+    assert!(out_cut.contains("(unverified, unrouted)"), "{out_cut}");
+    assert_eq!(verified_count(&f_cut), 0);
+}
