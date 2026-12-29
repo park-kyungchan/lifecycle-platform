@@ -3593,11 +3593,7 @@ fn d12_rollback_exact_calls() {
     };
     let want = vec![
         search(vec![eq("target", target()), eq("status", json!("running"))]),
-        // Step 2 on every call: the PC's running attempts of the engine, then the engine's (R61).
-        search(vec![
-            eq("target", etarget()),
-            eq("status", json!("running")),
-        ]),
+        // Step 2 on every call: the engine's running attempts (R38).
         search(vec![
             eq("target", etarget()),
             eq("status", json!("running")),
@@ -4588,11 +4584,7 @@ fn d10_exact_calls_of_an_install() {
             "install",
             vec![eq("target", target()), eq("status", json!("running"))],
         ),
-        // Step 2 on every call: the PC's running attempts of the engine, then the engine's (R61).
-        search(
-            "install",
-            vec![eq("target", etarget()), eq("status", json!("running"))],
-        ),
+        // Step 2 on every call: the engine's running attempts (R38).
         search(
             "install",
             vec![eq("target", etarget()), eq("status", json!("running"))],
