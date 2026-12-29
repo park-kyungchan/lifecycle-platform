@@ -536,6 +536,7 @@ fn every_service_names_its_role() {
                 | "ap-disk-series"
                 | "ap-live-copy"
                 | "ap-pupil-terms"
+                | "ap-pupil-texts"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"
