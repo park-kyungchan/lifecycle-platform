@@ -333,7 +333,9 @@ fn lead_message(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
-const AGY_HISTORY_WINDOW_SECS: u64 = 60;
+/// Allowed skew when `history.jsonl` sits slightly after a line's `created_at`: only for clocks
+/// that differ, not a delivery window (R7 (d)).
+const AGY_HISTORY_CLOCK_SKEW_SECS: u64 = 60;
 const AGY_TRAILING_ENVELOPES: [(&str, &str); 2] = [
     ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
     ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
@@ -415,24 +417,28 @@ fn agy_history_matches(
     entries: &[AgyHistoryEntry],
     conv: &str,
     words: &str,
+    bounded: Option<(&str, bool)>,
     line_secs: u64,
+    nth: usize,
 ) -> bool {
-    let slash = slash_command(words).is_some();
-    let bounded = (!slash).then(|| bound(words.to_owned()));
-    entries.iter().any(|e| {
-        if e.conversation_id != conv
-            || e.timestamp_secs.abs_diff(line_secs) > AGY_HISTORY_WINDOW_SECS
-        {
-            return false;
-        }
-        if e.is_slash_command || slash {
-            e.display == words
-        } else {
-            bounded
-                .as_ref()
-                .is_some_and(|b| bound(e.display.clone()) == *b)
-        }
-    })
+    entries
+        .iter()
+        .filter(|e| {
+            if e.conversation_id != conv
+                || e.timestamp_secs > line_secs.saturating_add(AGY_HISTORY_CLOCK_SKEW_SECS)
+            {
+                return false;
+            }
+            match bounded {
+                Some((text, cut)) if !e.is_slash_command => {
+                    let (ed, ecut) = bound(e.display.clone());
+                    ed == text && ecut == cut
+                }
+                _ => e.display == words,
+            }
+        })
+        .count()
+        >= nth
 }
 fn content_truncated(v: &Value) -> bool {
     v["truncated_fields"]
@@ -499,7 +505,13 @@ impl<'a> AgySidecars<'a> {
             .as_ref()?;
         map.get(&step)
     }
-    fn verified(&self, words: &str, time: &Value) -> bool {
+    fn verified(
+        &self,
+        words: &str,
+        bounded: Option<(&str, bool)>,
+        time: &Value,
+        nth: usize,
+    ) -> bool {
         let Some(line_secs) = record_epoch(time) else {
             return false;
         };
@@ -513,30 +525,71 @@ impl<'a> AgySidecars<'a> {
         else {
             return false;
         };
-        agy_history_matches(entries, self.conversation_id, words, line_secs)
+        agy_history_matches(
+            entries,
+            self.conversation_id,
+            words,
+            bounded,
+            line_secs,
+            nth,
+        )
+    }
+}
+type AgySeen = std::collections::HashMap<(bool, String, bool), usize>;
+/// Comparison key matching `agy_history_matches`: exact whole text for a slash command, else the
+/// bounded (masked, possibly cut) pair (R7 (d), R11, R32).
+fn agy_words_key(words: &str) -> (bool, String, bool) {
+    if slash_command(words).is_some() {
+        (true, words.to_owned(), false)
+    } else {
+        let (text, cut) = bound(words.to_owned());
+        (false, text, cut)
     }
 }
 /// Resolves an Antigravity `USER_INPUT` line (reading `transcript_full.jsonl` when `content` is
-/// truncated), validates its fields, unwraps its `<USER_REQUEST>` envelope, rejects peer messages,
-/// and requires the terminal mark in `history.jsonl` (R7 (d)).
+/// truncated), counts it in `seen` for its words regardless of `source`, validates its fields,
+/// unwraps its `<USER_REQUEST>` envelope, rejects peer messages, and requires at least `k` matching
+/// terminal marks in `history.jsonl` at most `AGY_HISTORY_CLOCK_SKEW_SECS` after `created_at`
+/// (R7 (d)). When `at` is `Some(prefix)`, only a line whose `created_at` begins with `prefix` is
+/// checked against `history.jsonl` and returned; other lines are still counted in `seen`.
 fn agy_verified_line<'b>(
     agy: Option<&'b AgySidecars<'_>>,
     raw: &'b Value,
+    seen: &mut AgySeen,
+    at: Option<&str>,
 ) -> Option<(&'b str, &'b str)> {
     let agy = agy?;
     let v = agy.resolve(raw)?;
     if v["type"] != "USER_INPUT"
-        || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT")
         || ["isMeta", "isCompactSummary", "isSidechain"]
             .iter()
             .any(|k| v[*k] == true)
     {
         return None;
     }
-    let time = v["created_at"].as_str()?;
     let content = v["content"].as_str()?;
     let (_, words) = user_said(content, true, true)?;
-    if !agy.verified(words, &v["created_at"]) {
+    let key = agy_words_key(words);
+    let is_owner = v["source"].is_null() || v["source"] == "USER_EXPLICIT";
+    let time = v["created_at"].as_str();
+    let want = is_owner && time.is_some_and(|t| at.is_none_or(|p| t.starts_with(p)));
+    if !want {
+        *seen.entry(key).or_insert(0) += 1;
+        return None;
+    }
+    let time = time?;
+    let nth = match seen.get_mut(&key) {
+        Some(n) => {
+            *n += 1;
+            *n
+        }
+        None => {
+            seen.insert(key.clone(), 1);
+            1
+        }
+    };
+    let bounded = (!key.0).then_some((key.1.as_str(), key.2));
+    if !agy.verified(words, bounded, &v["created_at"], nth) {
         return None;
     }
     Some((time, words))
@@ -614,6 +667,7 @@ fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<
     let mut entries: Vec<(bool, String)> = vec![];
     let mut human_words: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut human_commands: Vec<(String, String)> = vec![];
+    let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -670,11 +724,8 @@ fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<
                 };
                 (time, name, w, false, !headless(&v))
             }
-            Some("USER_INPUT")
-                if (v["source"].is_null() || v["source"] == "USER_EXPLICIT")
-                    && v["created_at"].as_str().is_some_and(|t| t.starts_with(at)) =>
-            {
-                let Some((time, w)) = agy_verified_line(agy, &v) else {
+            Some("USER_INPUT") => {
+                let Some((time, w)) = agy_verified_line(agy, &v, &mut agy_seen, Some(at)) else {
                     continue;
                 };
                 (time, None, w, true, true)
@@ -1689,14 +1740,15 @@ fn agy_prompt_recorded(
 /// `transcript.jsonl` whose unwrapped `content` equals `prompt` (R7 (d), R30).
 fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) -> Option<String> {
     let mut found = None;
+    let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if v["type"] != "USER_INPUT" || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT") {
+        if v["type"] != "USER_INPUT" {
             continue;
         }
-        let Some((time, words)) = agy_verified_line(agy, &v) else {
+        let Some((time, words)) = agy_verified_line(agy, &v, &mut agy_seen, None) else {
             continue;
         };
         if words == prompt {
@@ -2154,6 +2206,7 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
     let mut owner: Vec<OwnerLine> = vec![];
     let mut unanswered = 0;
     let mut timers = vec![];
+    let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -2213,12 +2266,10 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
                 _ => continue,
             }
         } else {
-            if v["type"] != "USER_INPUT"
-                || (!v["source"].is_null() && v["source"] != "USER_EXPLICIT")
-            {
+            if v["type"] != "USER_INPUT" {
                 continue;
             }
-            if let Some((_, w)) = agy_verified_line(agy, &v) {
+            if let Some((_, w)) = agy_verified_line(agy, &v, &mut agy_seen, None) {
                 owner.push(OwnerLine {
                     command: None,
                     words: w.to_owned(),
@@ -2805,5 +2856,140 @@ mod w16_seen_cache_tests {
             "unverified PreInvocation must not add any entry to seen cache"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/request.md#R7
+    #[test]
+    fn agy_history_count_matches_late_delivery_and_rejects_extra_copies() {
+        let record =
+            "/h/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl";
+        let history = "/h/.gemini/antigravity-cli/history.jsonl".to_owned();
+        let full =
+            "/h/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript_full.jsonl"
+                .to_owned();
+        let hline = |display: &str, at: &str| {
+            let ms = crate::watch::epoch(at).unwrap() * 1000;
+            json!({"display": display, "timestamp": ms, "conversationId": "conv-1"})
+        };
+        let uline = |step: u64, source: &str, at: &str, content: &str| {
+            json!({"step_index": step, "source": source, "type": "USER_INPUT",
+                "created_at": at, "content": format!("<USER_REQUEST>\n{content}\n</USER_REQUEST>")})
+        };
+        let to_bytes = |rows: &[Value]| {
+            let mut out = Vec::new();
+            for row in rows {
+                out.extend(serde_json::to_vec(row).unwrap());
+                out.push(b'\n');
+            }
+            out
+        };
+        let words = "approved";
+
+        // 1. Typed at 10:00:00, delivered at 10:20:00: verified in all three readers.
+        let rec = to_bytes(&[uline(0, "USER_EXPLICIT", "2026-11-16T10:20:00Z", words)]);
+        let hist = to_bytes(&[hline(words, "2026-11-16T10:00:00Z")]);
+        let files = std::collections::HashMap::from([(history.clone(), hist)]);
+        let read = |p: &str| {
+            files
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let agy = AgySidecars::new((history.clone(), "conv-1"), record, &read);
+        assert_eq!(
+            from_record(&rec, "2026-11-16T10:20:00", Some(&agy)).unwrap(),
+            words
+        );
+        assert_eq!(
+            agy_prompt_line(&rec, words, Some(&agy)).as_deref(),
+            Some("2026-11-16T10:20:00")
+        );
+        assert_eq!(parsed_record_lines(&rec, false, Some(&agy)).owner.len(), 1);
+
+        // 2. Typed once, two lines with the same words: first verified, second not, in all three.
+        let two = to_bytes(&[
+            uline(0, "USER_EXPLICIT", "2026-11-16T10:00:00Z", words),
+            uline(1, "USER_EXPLICIT", "2026-11-16T10:20:00Z", words),
+        ]);
+        assert_eq!(
+            from_record(&two, "2026-11-16T10:00:00", Some(&agy)).unwrap(),
+            words
+        );
+        assert_eq!(
+            from_record(&two, "2026-11-16T10:20:00", Some(&agy))
+                .unwrap_err()
+                .code,
+            "words_not_found"
+        );
+        assert_eq!(
+            agy_prompt_line(&two, words, Some(&agy)).as_deref(),
+            Some("2026-11-16T10:00:00")
+        );
+        assert_eq!(parsed_record_lines(&two, false, Some(&agy)).owner.len(), 1);
+
+        // 3. Typed twice: both lines verified in all three readers.
+        let hist2 = to_bytes(&[
+            hline(words, "2026-11-16T10:00:00Z"),
+            hline(words, "2026-11-16T10:15:00Z"),
+        ]);
+        let files2 = std::collections::HashMap::from([(history.clone(), hist2)]);
+        let read2 = |p: &str| {
+            files2
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let agy2 = AgySidecars::new((history.clone(), "conv-1"), record, &read2);
+        assert_eq!(
+            from_record(&two, "2026-11-16T10:00:00", Some(&agy2)).unwrap(),
+            words
+        );
+        assert_eq!(
+            from_record(&two, "2026-11-16T10:20:00", Some(&agy2)).unwrap(),
+            words
+        );
+        assert_eq!(
+            agy_prompt_line(&two, words, Some(&agy2)).as_deref(),
+            Some("2026-11-16T10:20:00")
+        );
+        assert_eq!(parsed_record_lines(&two, false, Some(&agy2)).owner.len(), 2);
+
+        // 4. Earlier USER_INPUT with another source (truncated, resolved via transcript_full.jsonl)
+        // still counts for k, so the second USER_EXPLICIT line is not verified by one history line.
+        let trunc_other = json!({
+            "step_index": 0, "source": "OTHER", "type": "USER_INPUT",
+            "created_at": "2026-11-16T10:00:00Z", "content": "<USER_REQUEST>\ncut...",
+            "truncated_fields": ["content"]
+        });
+        let mixed = to_bytes(&[
+            trunc_other,
+            uline(1, "USER_EXPLICIT", "2026-11-16T10:20:00Z", words),
+        ]);
+        let full_bytes = to_bytes(&[uline(0, "OTHER", "2026-11-16T10:00:00Z", words)]);
+        let files3 = std::collections::HashMap::from([
+            (
+                history.clone(),
+                to_bytes(&[hline(words, "2026-11-16T10:00:00Z")]),
+            ),
+            (full, full_bytes),
+        ]);
+        let read3 = |p: &str| {
+            files3
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let agy3 = AgySidecars::new((history, "conv-1"), record, &read3);
+        assert_eq!(
+            from_record(&mixed, "2026-11-16T10:20:00", Some(&agy3))
+                .unwrap_err()
+                .code,
+            "words_not_found"
+        );
+        assert_eq!(agy_prompt_line(&mixed, words, Some(&agy3)), None);
+        assert_eq!(
+            parsed_record_lines(&mixed, false, Some(&agy3)).owner.len(),
+            0
+        );
     }
 }

@@ -7252,8 +7252,8 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     assert_eq!(stored(&current(&f)), whole(words, true));
 
     // 2. Without a history line, with another conversationId, with a display that differs, and
-    // 5 minutes away (either side): `words_from` refuses `words_not_found`, hooks stay unverified.
-    let rejects: [(&str, Option<Vec<u8>>); 5] = [
+    // 5 minutes after the line: `words_from` refuses `words_not_found`, hooks stay unverified.
+    let rejects: [(&str, Option<Vec<u8>>); 4] = [
         ("missing history", None),
         (
             "other conversationId",
@@ -7274,16 +7274,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
             )])),
         ),
         (
-            "5 minutes earlier",
-            Some(lines(&[agy_history_entry(
-                "conv-1",
-                words,
-                "2026-11-16T04:55:00Z",
-                true,
-            )])),
-        ),
-        (
-            "5 minutes later",
+            "5 minutes after the line",
             Some(lines(&[agy_history_entry(
                 "conv-1",
                 words,
@@ -7415,4 +7406,73 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     )
     .unwrap();
     assert_eq!(stored(&current(&denied.inner)), whole(words, false));
+
+    // 5. Late delivery: typed at 10:00:00 and delivered at 10:20:00 is verified.
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.files.insert(
+        record.clone(),
+        lines(&[line(0, &wrapped, "2026-11-16T10:20:00Z")]),
+    );
+    f.files.insert(
+        history.clone(),
+        lines(&[agy_history_entry(
+            "conv-1",
+            words,
+            "2026-11-16T10:00:00Z",
+            true,
+        )]),
+    );
+    let v = run(&mut f, &from_agy(&record, "2026-11-16T10:20:00"));
+    assert_eq!(v["words_verified"], true);
+    let msg = injected(&mut f, &record, words);
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+
+    // 6. Typed once, two lines with the same words: first verified, second not;
+    // typed twice, both verified.
+    let two_lines = lines(&[
+        line(0, &wrapped, "2026-11-16T10:00:00Z"),
+        line(1, &wrapped, "2026-11-16T10:20:00Z"),
+    ]);
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.files.insert(record.clone(), two_lines.clone());
+    f.files.insert(
+        history.clone(),
+        lines(&[agy_history_entry(
+            "conv-1",
+            words,
+            "2026-11-16T10:00:00Z",
+            true,
+        )]),
+    );
+    let v = run(&mut f, &from_agy(&record, "2026-11-16T10:00:00"));
+    assert_eq!(v["words_verified"], true);
+    assert_eq!(
+        refusal(&mut f, &from_agy(&record, "2026-11-16T10:20:00")).code,
+        "words_not_found"
+    );
+    let msg = injected(&mut f, &record, words);
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+    assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:00:00Z");
+
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.files.insert(record.clone(), two_lines);
+    f.files.insert(
+        history.clone(),
+        lines(&[
+            agy_history_entry("conv-1", words, "2026-11-16T10:00:00Z", true),
+            agy_history_entry("conv-1", words, "2026-11-16T10:15:00Z", true),
+        ]),
+    );
+    let v1 = run(&mut f, &from_agy(&record, "2026-11-16T10:00:00"));
+    assert_eq!(v1["words_verified"], true);
+    let mut second = from_agy(&record, "2026-11-16T10:20:00");
+    second["request_id"] = json!("agy-mark-2");
+    let v2 = run(&mut f, &second);
+    assert_eq!(v2["words_verified"], true);
+    let msg = injected(&mut f, &record, words);
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+    assert_eq!(f.request("rq5")["said_at"], "2026-11-16T10:20:00Z");
 }
