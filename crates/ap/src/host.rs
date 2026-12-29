@@ -500,7 +500,12 @@ pub struct Host;
 /// `is_full` is `true` when byte 0 was included (`specs/ap/request.md` R38).
 fn read_tail_file(path: &str, max_bytes: u64) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::Seek;
-    let mut file = std::fs::File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -1183,6 +1188,15 @@ mod tests {
         assert!(z_bytes.is_empty());
 
         assert!(super::Host.read_tail(dir.to_str().unwrap(), 1024).is_err());
+        let sym = dir.join("sym.jsonl");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&small, &sym).unwrap();
+            assert!(
+                super::Host.read_tail(sym.to_str().unwrap(), 1024).is_err(),
+                "read_tail must reject symlinks (O_NOFOLLOW)"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
