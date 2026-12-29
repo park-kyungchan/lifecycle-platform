@@ -355,7 +355,7 @@ fn tools_list_wire_answer_is_at_most_6000_bytes() {
         "len {}",
         answer.to_string().len()
     );
-    assert_eq!(answer["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(answer["result"]["tools"].as_array().unwrap().len(), 10);
     let index = answer["result"]["tools"]
         .as_array()
         .unwrap()

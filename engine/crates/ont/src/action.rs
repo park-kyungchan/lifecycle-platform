@@ -1720,6 +1720,38 @@ impl<'a> Planner<'a> {
         self.rule_target(at, rule, object_type)?
             .ok_or_else(|| self.missing_target(at, rule, object_type, what))
     }
+    /// Like [`Planner::create_key`], but answers `Ok(None)` when the
+    /// designated key parameter is absent from `self.params` (used by
+    /// `action options` when other required parameters are missing).
+    fn create_key_is_supplied(
+        &self,
+        at: &ActionType,
+        object_type: &str,
+    ) -> Result<Option<String>, Failure> {
+        let ty = self
+            .schema
+            .object_types
+            .get(object_type)
+            .ok_or_else(|| Failure::from(Refusal::new("unknown_type")))?;
+        if ty.primary_key.from.as_deref() == Some("$action_id") {
+            return Ok(Some(self.action_id.clone()));
+        }
+        let name = ty
+            .primary_key
+            .from
+            .as_deref()
+            .and_then(|pointer| at.create_key_parameter(object_type, pointer))
+            .ok_or_else(|| {
+                invalid_parameter(
+                    "/parameters",
+                    "schema does not determine the primary-key parameter",
+                )
+            })?;
+        if !self.params.contains_key(name) {
+            return Ok(None);
+        }
+        self.create_key(at, object_type).map(Some)
+    }
     fn create_key(&self, at: &ActionType, object_type: &str) -> Result<String, Failure> {
         let ty = self
             .schema
@@ -1862,7 +1894,19 @@ impl<'a> Planner<'a> {
     fn plan_with(
         &mut self,
         at: &ActionType,
+        run: Option<FnRun<'_>>,
+    ) -> Result<Vec<Value>, Failure> {
+        self.plan_with_mode(at, run, false)
+    }
+    /// Run `at`'s rules over the snapshot and overlay. With `partial = true`
+    /// (`specs/ont/action-sql.md` R31), rules whose target or key parameter is
+    /// not yet supplied are skipped so `action options` shares this exact
+    /// planner without inventing parameter values.
+    fn plan_with_mode(
+        &mut self,
+        at: &ActionType,
         mut run: Option<FnRun<'_>>,
+        partial: bool,
     ) -> Result<Vec<Value>, Failure> {
         let mut edits = Vec::new();
         for rule in &at.rules {
@@ -1926,11 +1970,17 @@ impl<'a> Planner<'a> {
                     || rule.create_or_modify_object.is_some())
             {
                 if let Some(t) = &rule.modify_object {
+                    if partial && self.rule_target(at, rule, t)?.is_none() {
+                        continue;
+                    }
                     self.modify_target(at, rule, t, None)?;
                 }
                 continue;
             }
             if let Some(t) = &rule.create_object {
+                if partial && self.create_key_is_supplied(at, t)?.is_none() {
+                    continue;
+                }
                 edits.push(self.do_create(at, rule, t, &set_map, false)?);
             } else if let Some(t) = &rule.create_or_modify_object {
                 // Pointer keys designate the upsert target as well as new keys.
@@ -1941,6 +1991,9 @@ impl<'a> Planner<'a> {
                     .and_then(|ty| ty.primary_key.from.as_deref())
                     .is_some_and(|p| p.starts_with('/'))
                 {
+                    if partial && self.create_key_is_supplied(at, t)?.is_none() {
+                        continue;
+                    }
                     edits.push(self.do_create(at, rule, t, &set_map, true)?);
                 } else {
                     // Action-id keyed types edit the object of their target
@@ -1960,8 +2013,14 @@ impl<'a> Planner<'a> {
                     }
                 }
             } else if let Some(t) = &rule.modify_object {
+                if partial && self.rule_target(at, rule, t)?.is_none() {
+                    continue;
+                }
                 edits.push(self.do_modify(at, rule, t, &set_map, None)?);
             } else if let Some(t) = &rule.delete_object {
+                if partial && self.rule_target(at, rule, t)?.is_none() {
+                    continue;
+                }
                 let id = self.required_target(
                     at,
                     rule,
@@ -1971,8 +2030,14 @@ impl<'a> Planner<'a> {
                 let (_, head, _, scope) = self.target_state(&id)?;
                 edits.push(self.push(id, scope, Change::Retraction, head, BTreeMap::new()));
             } else if let Some(r) = &rule.set_reference {
+                if partial && self.rule_target(at, rule, &r.object_type)?.is_none() {
+                    continue;
+                }
                 edits.extend(self.do_set_ref(at, rule, r, false)?);
             } else if let Some(r) = &rule.clear_reference {
+                if partial && self.rule_target(at, rule, &r.object_type)?.is_none() {
+                    continue;
+                }
                 edits.extend(self.do_set_ref(at, rule, r, true)?);
             }
             if !actor_set.is_empty() {
@@ -3153,6 +3218,7 @@ fn action_options_bound(
     let mut ready = Vec::new();
     let mut blocked = Vec::new();
     let mut ambiguous = Vec::new();
+    let mut cached_log_len: Option<usize> = None;
 
     let action_names: Vec<&String> = match &req.action_type {
         Some(name) => schema
@@ -3190,6 +3256,30 @@ fn action_options_bound(
             .map(|(pname, _)| pname.clone())
             .collect();
         if admitting.is_empty() {
+            if req.action_type.is_some() {
+                let optional: Vec<&str> = at
+                    .parameters
+                    .iter()
+                    .filter(|(_, p)| {
+                        !p.required
+                            && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
+                    })
+                    .map(|(pname, _)| pname.as_str())
+                    .collect();
+                let message = if optional.is_empty() {
+                    format!(
+                        "Action '{name}' has no required reference parameter admitting '{}'.",
+                        req.id.object_type
+                    )
+                } else {
+                    format!(
+                        "Action '{name}' has no required reference parameter admitting '{}'; optional: {}.",
+                        req.id.object_type,
+                        optional.join(", ")
+                    )
+                };
+                blocked.push(blocked_entry(name, "invalid_parameter", message));
+            }
             continue;
         }
         if admitting.len() > 1 {
@@ -3236,82 +3326,87 @@ fn action_options_bound(
             .map(|c| c.code.clone())
             .collect();
 
-        let mut first_blocked: Option<(String, String)> = None;
-        let mut stale_ref = false;
-        let mut calls = FunctionCalls::default();
-        let mut loaded_snap: Option<Snapshot> = None;
+        let mut snap_at = at.clone();
+        snap_at.submission_criteria = judgeable.clone();
+        let snap = match load_snapshot(
+            ctx,
+            set,
+            schema,
+            &action_principal,
+            &snap_at,
+            &params,
+            &None,
+            &mut *source,
+        ) {
+            Ok(snap) => snap,
+            Err(Failure::Refused(r)) => {
+                blocked.push(blocked_refusal(name, &r));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
-        if !judgeable.is_empty() || (missing.is_empty() && undecided.is_empty()) {
-            let mut snap_at = at.clone();
-            snap_at.submission_criteria = judgeable.clone();
-            match load_snapshot(
-                ctx,
+        let references =
+            match check_reference_inputs(&action_principal, &snap, at, &params, ctx.now) {
+                Ok(refs) => refs,
+                Err(Failure::Refused(r)) => {
+                    blocked.push(blocked_refusal(name, &r));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+        let mut first_blocked: Option<(String, String)> = None;
+        let mut crit_refused: Option<Value> = None;
+        let mut stale_ref = references.stale;
+        let mut calls = FunctionCalls::default();
+
+        for crit in &judgeable {
+            let mut one_at = at.clone();
+            one_at.submission_criteria = vec![crit.clone()];
+            match eval_criteria(
+                &action_principal,
                 set,
                 schema,
-                &action_principal,
-                &snap_at,
+                &snap,
+                &one_at,
                 &params,
-                &None,
-                &mut *source,
+                &actor,
+                ctx.now,
+                Some(FnRun {
+                    source: &mut *source,
+                    calls: &mut calls,
+                    grants: action_principal.view(),
+                }),
             ) {
-                Ok(snap) => {
-                    for crit in &judgeable {
-                        let mut one_at = at.clone();
-                        one_at.submission_criteria = vec![crit.clone()];
-                        match eval_criteria(
-                            &action_principal,
-                            set,
-                            schema,
-                            &snap,
-                            &one_at,
-                            &params,
-                            &actor,
-                            ctx.now,
-                            Some(FnRun {
-                                source: &mut *source,
-                                calls: &mut calls,
-                                grants: action_principal.view(),
-                            }),
-                        ) {
-                            Ok((results, _, failed)) => {
-                                if results
-                                    .first()
-                                    .is_some_and(|r| r["precondition"] == "rule_value_stale")
-                                {
-                                    stale_ref = true;
-                                } else if !failed.is_empty() && first_blocked.is_none() {
-                                    first_blocked = Some((crit.code.clone(), crit.message.clone()));
-                                }
-                            }
-                            Err(Failure::Refused(r)) if r.code == "rule_value_stale" => {
-                                stale_ref = true;
-                            }
-                            Err(Failure::Refused(_)) => {
-                                undecided.push(crit.code.clone());
-                            }
-                            Err(Failure::Internal(ref i)) if i.code != "store_failure" => {
-                                undecided.push(crit.code.clone());
-                            }
-                            Err(e) => return Err(e),
-                        }
+                Ok((results, _, failed)) => {
+                    if results
+                        .first()
+                        .is_some_and(|r| r["precondition"] == "rule_value_stale")
+                    {
+                        stale_ref = true;
+                    } else if !failed.is_empty() && first_blocked.is_none() {
+                        first_blocked = Some((crit.code.clone(), crit.message.clone()));
                     }
-                    loaded_snap = Some(snap);
+                }
+                Err(Failure::Refused(r)) if r.code == "rule_value_stale" => {
+                    stale_ref = true;
                 }
                 Err(Failure::Refused(r)) => {
-                    if judgeable.is_empty() {
-                        blocked.push(blocked_refusal(name, &r));
-                        continue;
-                    }
-                    undecided = at
-                        .submission_criteria
-                        .iter()
-                        .map(|c| c.code.clone())
-                        .collect();
+                    crit_refused = Some(blocked_refusal(name, &r));
+                    break;
+                }
+                Err(Failure::Internal(ref i)) if i.code != "store_failure" => {
+                    undecided.push(crit.code.clone());
                 }
                 Err(e) => return Err(e),
             }
         }
 
+        if let Some(entry) = crit_refused {
+            blocked.push(entry);
+            continue;
+        }
         if stale_ref {
             blocked.push(blocked_entry(name, "rule_value_stale", "rule_value_stale"));
             continue;
@@ -3321,63 +3416,80 @@ fn action_options_bound(
             continue;
         }
 
-        // Before reporting ready with nothing missing and nothing undecided,
-        // run the remaining checks that action validate performs.
-        if missing.is_empty() && undecided.is_empty() {
-            let Some(snap) = loaded_snap else {
-                blocked.push(blocked_entry(
-                    name,
-                    "criterion_not_evaluable",
-                    "criterion_not_evaluable",
-                ));
-                continue;
-            };
-            let check_rest = || -> Result<(), Failure> {
-                let references =
-                    check_reference_inputs(&action_principal, &snap, at, &params, ctx.now)?;
-                if references.stale {
-                    return Err(Refusal::new("rule_value_stale").into());
-                }
+        // Run the shared planner even when missing or undecided is non-empty
+        // (`partial = true`): every refusal that `{p: id}` and the action
+        // alone already cause belongs in `blocked` (`specs/ont/action-sql.md` R31).
+        let partial = !missing.is_empty() || !undecided.is_empty();
+        let needs_action_id = !partial
+            || at.rules.iter().any(|r| {
+                [
+                    r.create_object.as_deref(),
+                    r.create_or_modify_object.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|t| {
+                    schema
+                        .object_types
+                        .get(t)
+                        .and_then(|ty| ty.primary_key.from.as_deref())
+                        == Some("$action_id")
+                })
+            });
+        let mut check_rest = || -> Result<(), Failure> {
+            let action_id = if needs_action_id {
+                let log_len = match cached_log_len {
+                    Some(n) => n,
+                    None => {
+                        let n = source.action_count()?;
+                        cached_log_len = Some(n);
+                        n
+                    }
+                };
                 let params_canon = canonical(&params_value);
                 let basis_json = Value::Array(references.basis.values().cloned().collect());
-                let log_len = source.action_count()?;
-                let action_id =
-                    allocate_action_id(ctx.now, name, &params_canon, &basis_json, log_len, &None);
-                let mut planner = Planner {
-                    action_name: name.clone(),
-                    principal: &action_principal,
-                    schema,
-                    set,
-                    snap,
-                    params: &params,
-                    actor: &actor,
-                    actor_values: BTreeMap::new(),
-                    action_id,
-                    now: ctx.now,
-                    basis: BTreeMap::new(),
-                    edit_index: 0,
-                    planned: Vec::new(),
-                    overlay: BTreeMap::new(),
-                };
-                augment_planner(&mut planner, at, ctx.snapshot_max_heads, &mut *source)?;
-                planner.plan_with(
-                    at,
-                    Some(FnRun {
-                        source: &mut *source,
-                        calls: &mut calls,
-                        grants: action_principal.view(),
-                    }),
-                )?;
-                check_planned(set, &planner)
+                allocate_action_id(ctx.now, name, &params_canon, &basis_json, log_len, &None)
+            } else {
+                String::new()
             };
-            match check_rest() {
-                Ok(()) => {}
-                Err(Failure::Refused(r)) => {
-                    blocked.push(blocked_refusal(name, &r));
-                    continue;
-                }
-                Err(e) => return Err(e),
+            let mut planner = Planner {
+                action_name: name.clone(),
+                principal: &action_principal,
+                schema,
+                set,
+                snap,
+                params: &params,
+                actor: &actor,
+                actor_values: BTreeMap::new(),
+                action_id,
+                now: ctx.now,
+                basis: BTreeMap::new(),
+                edit_index: 0,
+                planned: Vec::new(),
+                overlay: BTreeMap::new(),
+            };
+            augment_planner(&mut planner, at, ctx.snapshot_max_heads, &mut *source)?;
+            planner.plan_with_mode(
+                at,
+                Some(FnRun {
+                    source: &mut *source,
+                    calls: &mut calls,
+                    grants: action_principal.view(),
+                }),
+                partial,
+            )?;
+            if !partial {
+                check_planned(set, &planner)?;
             }
+            Ok(())
+        };
+        match check_rest() {
+            Ok(()) => {}
+            Err(Failure::Refused(r)) => {
+                blocked.push(blocked_refusal(name, &r));
+                continue;
+            }
+            Err(e) => return Err(e),
         }
 
         ready.push(json!({

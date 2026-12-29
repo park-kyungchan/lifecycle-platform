@@ -164,19 +164,19 @@ fn tools() -> Vec<Tool> {
         Tool {
             op: ToolOp::Read(Op::Describe),
             spec: json!({"name":"ont_describe",
-         "description":"Call first: {} indexes what this caller may read; details by scope (domain, object_type, action_type, function, view), paged by continuation. Includes schema pins and authorization_revision.",
+         "description":"Call first: {} indexes readable schema; scope args page details.",
          "inputSchema":{"type":"object","properties":{"domain":s,"object_type":s,"action_type":s,"function":s,"view":s,"continuation":s}}}),
         },
         Tool {
             op: ToolOp::Read(Op::Get),
             spec: json!({"name":"ont_get",
-         "description":"Head and newest 100 observations in append order, head last; result.basis.older_omitted counts older ones left out. id: objects[].id from ont_search. Hidden and missing both return unavailable. Includes schema pins and authorization_revision.",
+         "description":"Head + newest 100 observations (head last); basis.older_omitted counts older. id: objects[].id from ont_search. Hidden/missing: unavailable.",
          "inputSchema":{"type":"object","required":["id"],"properties":{"id":id}}}),
         },
         Tool {
             op: ToolOp::Read(Op::SetRead),
             spec: json!({"name":"ont_search",
-         "description":"op: search (default) or search_around or aggregate. search: object_type, where e.g. {\"eq\":[\"status\",\"open\"]}; also ne lt le gt ge prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]; continuation pages. search_around: from {object_type,where?}, path 1-3 link names (ont_describe). limit 1-1000, default 100. Basis reports qualification. aggregate: object_type, where?, group_by 0-2 properties, metrics:[count]; requires derive.",
+         "description":"search (default): where e.g. {\"eq\":[\"status\",\"open\"]} (ne lt le gt ge prefix in unresolved all|any|none). search_around: from, path. aggregate: derive required. Basis reports qualification.",
          "inputSchema":{"type":"object",
             "properties":{"op":{"enum":["search","search_around","aggregate"]},"object_type":s,"where":{"type":"object"},
                 "from":{"type":"object","required":["object_type"],"properties":{"object_type":s,"where":{"type":"object"}}},
@@ -187,14 +187,14 @@ fn tools() -> Vec<Tool> {
         Tool {
             op: ToolOp::Read(Op::Index),
             spec: json!({"name":"ont_index",
-         "description":"Index installed sources and append what changed; counts per source; failed source gives isError. sources: names (default all). One run at a time (index_busy). Includes schema pins and authorization_revision.",
+         "description":"Index sources and append what changed (default all). One run at a time (index_busy).",
          "inputSchema":{"type":"object","properties":{"sources":{"type":"array","items":s,"minItems":1}}}}),
         },
         Tool {
             op: ToolOp::ListActions,
             spec: json!({
                 "name":"ont_action_list",
-                "description":"List action types with parameters and criteria codes; optional domain from ont_describe. Use this list for action_type and parameter names in ont_action_validate and ont_action_apply. Object ids come from ont_search.",
+                "description":"List action types, parameters and criteria codes; use names in validate/apply.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"domain":s}}
             }),
         },
@@ -202,7 +202,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::ActionOptions,
             spec: json!({
                 "name":"ont_action_options",
-                "description":"Actions for one object id (optional action_type): ready (parameter, missing, undecided), blocked (code, message), ambiguous (parameters). Read-only; no log row.",
+                "description":"Read-only options for one id: ready, blocked, ambiguous. No log row.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],
                     "properties":{"id":id,"action_type":s,"role":actor}}
             }),
@@ -211,7 +211,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Validate,
             spec: json!({
                 "name":"ont_action_validate",
-                "description":"Preview without writing. Use the body that will be applied, with the same request_id. action_type/parameters: ont_action_list; reference values: objects[].id from ont_search. If result.valid, apply the same arguments with result.basis as expected; otherwise fix failed criteria. agent/session are optional.",
+                "description":"Preview without writing: body that will be applied, same request_id. Names: ont_action_list; refs: objects[].id from ont_search. If result.valid, apply with result.basis as expected.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["action_type","parameters"],
                     "properties":{"action_type":s,"domain":s,"parameters":{"type":"object"},"request_id":request_id,"agent":actor,"session":actor,"role":actor,"expected":expected}}
             }),
@@ -220,7 +220,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Apply,
             spec: json!({
                 "name":"ont_action_apply",
-                "description":"Apply action_type/parameters from ont_action_list; reference values: objects[].id from ont_search; expected: validate result.basis. Every edits_log value means the change was made. On applied or already_applied continue; on refusal fix its code.",
+                "description":"Apply ont_action_list action; refs: objects[].id from ont_search; expected: validate result.basis. Any edits_log means change was made. Continue on applied/already_applied; fix refusal.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["action_type","parameters","request_id"],
                     "properties":{"action_type":s,"domain":s,"parameters":{"type":"object"},"request_id":request_id,"agent":actor,"session":actor,"role":actor,"expected":expected}}
             }),
@@ -229,7 +229,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Read(Op::Log),
             spec: json!({
                 "name":"ont_log",
-                "description":"Applied actions (outcome applied, default) or recorded refusals (outcome refused, with code and failed criteria), newest first. Filters: action_type, since/until (UTC 2026-11-17T00:00:00Z), actor members e.g. {\"role\":\"verifier\"}, actor_trust (uid|door|self_reported); parameters:true adds parameters; limit 1-1000 (default 100); continuation pages. Rows outside your grants count in withheld.",
+                "description":"Applied or refused actions, newest first. since/until: UTC 2026-11-17T00:00:00Z. parameters:true adds parameters. Unseen rows count in withheld.",
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"outcome":{"enum":["applied","refused"]},"action_type":s,"since":s,"until":s,
                         "actor":{"type":"object","additionalProperties":s},"actor_trust":{"enum":["uid","door","self_reported"]},"parameters":{"type":"boolean"},
@@ -240,7 +240,7 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Read(Op::Fn),
             spec: json!({
                 "name":"ont_fn",
-                "description":"Call a function from ont_describe functions: name, parameters as declared there, domain when several domains declare it. Answers {function,domain,answer,elapsed_ms}; reads only.",
+                "description":"Call a function from ont_describe. Answers {function,domain,answer,elapsed_ms}; reads only.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["name"],
                     "properties":{"name":s,"domain":s,"parameters":{"type":"object"}}}
             }),

@@ -1995,6 +1995,7 @@ fn validate_opens_read_only_and_records_refusal_when_writable() {
 fn action_options_categories_fn_failure_and_validate_parity() {
     // spec: specs/ont/action-sql.md#R29
     // spec: specs/ont/action-sql.md#R30
+    // spec: specs/ont/action-sql.md#R31
     let schema = json!({
         "format": "ontology-schema/v1",
         "domain": "work",
@@ -2146,6 +2147,27 @@ fn action_options_categories_fn_failure_and_validate_parity() {
             "create_existing_key": {
                 "parameters": {"keyed": {"type": {"ref": "keyed"}, "required": true}},
                 "rules": [{"create_object": "keyed", "set": {"label": "dup"}}]
+            },
+            "create_skippable_set": {
+                "parameters": {
+                    "keyed": {"type": {"ref": "keyed"}, "required": true},
+                    "label": {"type": "string", "required": true}
+                },
+                "rules": [{"create_object": "keyed", "set": {"label": "$label"}}]
+            },
+            "delete_then_modify": {
+                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                "rules": [
+                    {"delete_object": "item"},
+                    {"modify_object": "item", "set": {"label": "after"}}
+                ]
+            },
+            "opt_ref_only": {
+                "parameters": {
+                    "other": {"type": {"ref": "other"}, "required": true},
+                    "opt_item": {"type": {"ref": "item"}, "required": false}
+                },
+                "rules": [{"modify_object": "other", "set": {"label": "x"}}]
             }
         },
         "grants": [{
@@ -2157,7 +2179,8 @@ fn action_options_categories_fn_failure_and_validate_parity() {
                 "ready_clean", "blocked_first", "needs_other", "ambiguous_pair",
                 "fn_ok_action", "fn_fail_action", "missing_prop_action", "stale_rule_action",
                 "other_only_action", "opt_param_crit_action", "iface_ready_action",
-                "create_existing_key"
+                "create_existing_key", "create_skippable_set", "delete_then_modify",
+                "opt_ref_only"
             ],
             "functions": ["fn_ok", "fn_bad"]
         }]
@@ -2216,14 +2239,66 @@ fn action_options_categories_fn_failure_and_validate_parity() {
     assert_eq!(find(ready, "ready_clean")["missing"], json!([]));
     assert_eq!(find(ready, "ready_clean")["undecided"], json!([]));
     assert_eq!(find(ready, "fn_ok_action")["undecided"], json!([]));
+    // R31: a refusing p-only criterion goes to blocked, never undecided.
     assert_eq!(
-        find(ready, "fn_fail_action")["undecided"],
-        json!(["fn_broken"])
+        find(blocked, "fn_fail_action")["code"],
+        "function_answer_invalid"
     );
     assert_eq!(
-        find(ready, "missing_prop_action")["undecided"],
-        json!(["opt_needed"])
+        find(blocked, "missing_prop_action")["code"],
+        "criterion_not_evaluable"
     );
+    // R31: delete_object followed by modify_object on p gives rule_reference_unavailable.
+    assert_eq!(
+        find(blocked, "delete_then_modify")["code"],
+        "rule_reference_unavailable"
+    );
+    // R30: naming an action with no required ref admitting the type gives invalid_parameter
+    // in blocked and names any optional admitting parameter.
+    let no_req = t.outcome(
+        true,
+        &["action", "options"],
+        &serde_json::to_vec(&json!({"id": item_id, "action_type": "other_only_action"})).unwrap(),
+    );
+    assert_eq!(no_req.code, 0, "{}", no_req.stdout);
+    let no_req_ans: Value = serde_json::from_str(no_req.stdout.trim()).unwrap();
+    assert_eq!(
+        no_req_ans["result"]["blocked"][0]["code"], "invalid_parameter",
+        "{no_req_ans}"
+    );
+    let opt_only = t.outcome(
+        true,
+        &["action", "options"],
+        &serde_json::to_vec(&json!({"id": item_id, "action_type": "opt_ref_only"})).unwrap(),
+    );
+    assert_eq!(opt_only.code, 0, "{}", opt_only.stdout);
+    let opt_only_ans: Value = serde_json::from_str(opt_only.stdout.trim()).unwrap();
+    assert_eq!(
+        opt_only_ans["result"]["blocked"][0]["code"], "invalid_parameter",
+        "{opt_only_ans}"
+    );
+    assert!(
+        opt_only_ans["result"]["blocked"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("opt_item"),
+        "{opt_only_ans}"
+    );
+    // Failed criterion is valid:false (no refusal) in action validate, while
+    // action options puts the first failing criterion's code and message in blocked.
+    let bf_val = t.outcome(
+        true,
+        &["action", "validate"],
+        &serde_json::to_vec(
+            &json!({"action_type": "blocked_first", "parameters": {"item": item_id}}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(bf_val.code, 0, "{}", bf_val.stdout);
+    let bf_ans: Value = serde_json::from_str(bf_val.stdout.trim()).unwrap();
+    assert_eq!(bf_ans["result"]["valid"], false, "{bf_ans}");
+    assert_eq!(bf_ans["result"]["criteria"][0]["code"], "first_fail");
+    assert_eq!(bf_ans["result"]["criteria"][0]["passed"], false);
     assert_eq!(
         find(ready, "needs_other")["missing"],
         json!([{"name": "reason", "type": "string"}])
@@ -2343,6 +2418,16 @@ fn action_options_categories_fn_failure_and_validate_parity() {
             "create_existing_key"
         )["code"],
         "revision_conflict"
+    );
+    // R31: create_object keyed by p on a live object is NOT revision_conflict
+    // when all set values can be skipped.
+    assert!(
+        kans["result"]["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action_type"] == "create_skippable_set"),
+        "{kans}"
     );
 
     // Undeclared action_type refuses unknown_action at /action_type.
@@ -2646,6 +2731,17 @@ fn action_options_work_schema_parity_and_role_filtering() {
             encoded.len()
         );
         assert!(result.get("truncated").is_none(), "{ty}: {result}");
+        if ty == "finding" {
+            let open = result["blocked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["action_type"] == "open_finding")
+                .unwrap_or_else(|| {
+                    panic!("open_finding must be blocked on existing finding: {result}")
+                });
+            assert_eq!(open["code"], "revision_conflict", "{open}");
+        }
         for entry in result["ready"].as_array().unwrap() {
             if entry["missing"].as_array().unwrap().is_empty()
                 && entry["undecided"].as_array().unwrap().is_empty()

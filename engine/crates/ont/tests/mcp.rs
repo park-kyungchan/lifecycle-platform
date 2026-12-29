@@ -287,11 +287,11 @@ fn tools_list_is_constant_small_and_has_ten_tools() {
     let mut p = Peer::spawn(&t.store("absent.sqlite"));
     p.send_raw(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#);
     let line = p.recv_line();
-    assert!(line.len() <= 7500, "tools/list wire: {}", line.len());
+    assert!(line.len() <= 6500, "tools/list wire: {}", line.len());
     let r: Value = serde_json::from_str(&line).unwrap();
     let result = r["result"].to_string();
     eprintln!("tools/list result bytes: {}", result.len());
-    assert!(result.len() <= 7500, "{}", result.len());
+    assert!(result.len() <= 6500, "{}", result.len());
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
