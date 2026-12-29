@@ -545,6 +545,7 @@ fn ap(args: &[&str], env: Option<&Path>) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ap"));
     c.args(args)
         .stdin(Stdio::null())
+        .env("AP_CALLS_LOG", "")
         .env_remove("AP_POLICY_FILE");
     if let Some(p) = env {
         c.env("AP_POLICY_FILE", p);
