@@ -8,6 +8,11 @@ use crate::host::{
 use crate::store;
 use serde_json::{Value, json};
 mod egress;
+macro_rules! cause {
+    ($code:literal) => {
+        const { $crate::run::cause_of($code) }
+    };
+}
 pub(crate) mod pc;
 use std::{
     ffi::OsString,
@@ -112,34 +117,74 @@ const ALIVE: [&str; 5] = [
     "refreshing",
 ];
 
-/// Builds the `"cause": {"code", "at"}` object recorded by `ap run` (`specs/ap/run.md` R93).
-fn cause(code: &'static str, at: &'static str) -> Value {
-    json!({"code": code, "at": at})
+/// Closed `(level, space-separated codes)` table of `ap run` causes (`specs/ap/run.md` R93).
+const CAUSES: [(&str, &str); 6] = [
+    (
+        "place",
+        "no_pc_in_policy pc_held pc_hold_unread pc_unreachable pc_not_ready pc_signed_out pc_memory_low pc_busy pc_patch_owed pc_lost",
+    ),
+    (
+        "stage",
+        "stage_nonce_failed stage_dir_failed origin_not_github not_a_worktree worktree_failed payload_stage_failed payload_bundle_failed payload_git_failed payload_tar_failed payload_failed payload_extra_failed payload_read_only_failed payload_extra_tar_failed payload_frame_failed payload_prompt_failed payload_io_failed prompt_io_failed",
+    ),
+    (
+        "launch",
+        "session_id_failed stream_file_failed err_file_failed record_write_failed home_create_failed scratch_failed door_failed egress_failed api_key_refused claude_home_failed claude_home_unsafe claude_sign_in_unfit claude_sign_in_write_failed agy_home_failed agy_token_unreadable agy_token_invalid agy_token_write_failed agy_renewal_failed codex_home_failed codex_auth_mount_failed codex_config_read_failed codex_config_write_failed codex_auth_unreadable codex_auth_invalid codex_auth_write_failed claude_home_missing debt_write_failed spawn_failed connection_lost stop_unconfirmed sign_in_revoked answer_write_failed",
+    ),
+    (
+        "model",
+        "timeout deadline token_ceiling rate_limit_cut no_result_event no_turn error_result empty_answer first_line_mismatch no_tool_call",
+    ),
+    (
+        "patch",
+        "pc_patch_unsafe pc_patch_refused pc_patch_too_large pc_patch_kept_on_pc pc_patch_lost pc_patch_waiting front_end_not_yours front_end_unread",
+    ),
+    ("ours", "driver_gone"),
+];
+
+/// A validated `(code, level)` pair from [`CAUSES`].
+#[derive(Clone, Copy)]
+pub(crate) struct Cause(&'static str, &'static str);
+
+impl Cause {
+    fn value(self) -> Value {
+        json!({"code": self.0, "at": self.1})
+    }
 }
 
-/// Known placement failure reasons mapped to level `"place"` (`specs/ap/run.md` R93).
-const PLACE_CAUSES: [&str; 9] = [
-    "no_pc_in_policy",
-    "pc_held",
-    "pc_hold_unread",
-    "pc_unreachable",
-    "pc_not_ready",
-    "pc_signed_out",
-    "pc_memory_low",
-    "pc_busy",
-    "pc_patch_owed",
-];
+pub(crate) const fn cause_of(code: &'static str) -> Cause {
+    let b = code.as_bytes();
+    let mut i = 0;
+    while i < CAUSES.len() {
+        let (level, words) = CAUSES[i];
+        let w = words.as_bytes();
+        let mut s = 0;
+        while s <= w.len() {
+            let mut e = s;
+            while e < w.len() && w[e] != b' ' {
+                e += 1;
+            }
+            if e > s && e - s == b.len() {
+                let mut k = 0;
+                while k < b.len() && w[s + k] == b[k] {
+                    k += 1;
+                }
+                if k == b.len() {
+                    return Cause(code, level);
+                }
+            }
+            s = e + 1;
+        }
+        i += 1;
+    }
+    panic!("unknown R93 cause code")
+}
 
-/// Patch failure reasons mapped to level `"patch"` (`specs/ap/run.md` R93).
-const PATCH_CAUSES: [&str; 7] = [
-    "pc_patch_unsafe",
-    "pc_patch_refused",
-    "pc_patch_too_large",
-    "pc_patch_kept_on_pc",
-    "pc_patch_lost",
-    "pc_patch_waiting",
-    "front_end_not_yours",
-];
+fn find_cause(code: &str, level: &str) -> Option<Cause> {
+    let (lvl, words) = CAUSES.iter().copied().find(|(l, _)| *l == level)?;
+    let c = words.split_ascii_whitespace().find(|w| *w == code)?;
+    Some(Cause(c, lvl))
+}
 
 /// The CLI a stage runs on. The only value of the request's `runtime` after it is read: every
 /// place that depends on it matches on it with one arm per variant.
@@ -4765,8 +4810,8 @@ struct Launch<'a> {
     resume: Option<&'a str>,
     /// It asks the session of the launch before it again (R20).
     ask: bool,
-    /// `None` when the scratch directory, door and proxy could be made; else the launch cause code.
-    ready: Option<&'static str>,
+    /// `None` when the scratch directory, door and proxy could be made; else the launch cause.
+    ready: Option<Cause>,
     /// The proxy of a call with `limits` (`specs/ap/run-limits.md` R17), when it could be opened.
     proxy: Option<&'a egress::Proxy>,
     /// The host's Git hooks directory when R4 made the stage's `hooks/pre-commit` (R16 (k)).
@@ -4912,15 +4957,15 @@ fn attempt(
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
-    const RECORD_WRITE_FAILED: &str = "record_write_failed";
-    let not_launched = |mut record: Value, code: &'static str, at: &'static str| {
+    const RECORD_WRITE_FAILED: Cause = cause!("record_write_failed");
+    let not_launched = |mut record: Value, c: Cause| {
         record["state"] = json!("failed");
-        record["unmet"] = json!(if code == RECORD_WRITE_FAILED {
+        record["unmet"] = json!(if c.0 == RECORD_WRITE_FAILED.0 {
             "write"
         } else {
             "launch"
         });
-        record["cause"] = cause(code, at);
+        record["cause"] = c.value();
         record["end"] = json!(stamp(SystemTime::now()));
         // The text went to no launch.
         record["attempts"][earlier.len()]["continued"] = json!(false);
@@ -4936,7 +4981,7 @@ fn attempt(
             .map_or_else(|| new_session_id(s), |r| Ok(r.to_owned())),
         new_session_id(s),
     ) else {
-        return not_launched(record, "session_id_failed", "launch");
+        return not_launched(record, cause!("session_id_failed"));
     };
     let unit = format!("ap-run-{unit}.scope");
     // The `agy` and `codex` CLIs name a fresh session themselves (`init` / `thread.started`).
@@ -5038,35 +5083,35 @@ fn attempt(
                         staged = Some(made);
                         Ok(input)
                     }
-                    Err(_) => Err("payload_io_failed"),
+                    Err(_) => Err(cause!("payload_io_failed")),
                 },
-                Err(code) => Err(code),
+                Err(c) => Err(c),
             }
         }
-        None => input(q, lead, ask).map_err(|_| "prompt_io_failed"),
+        None => input(q, lead, ask).map_err(|_| cause!("prompt_io_failed")),
     };
     let prompt = match prompt {
         Ok(f) => f,
-        Err(code) => return not_launched(record, code, "stage"),
+        Err(c) => return not_launched(record, c),
     };
     let Ok(stdout) = empty(output) else {
-        return not_launched(record, "stream_file_failed", "launch");
+        return not_launched(record, cause!("stream_file_failed"));
     };
     let Ok(stderr) = empty(errs) else {
-        return not_launched(record, "err_file_failed", "launch");
+        return not_launched(record, cause!("err_file_failed"));
     };
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
-        return not_launched(record, RECORD_WRITE_FAILED, "launch");
+        return not_launched(record, RECORD_WRITE_FAILED);
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
         && make_home(account, home).is_err()
     {
-        return not_launched(record, "home_create_failed", "launch");
+        return not_launched(record, cause!("home_create_failed"));
     }
-    if let Some(code) = ready {
-        return not_launched(record, code, "launch");
+    if let Some(c) = ready {
+        return not_launched(record, c);
     }
     // A key launch: its key, read and examined before any home is made for it (R54).
     let mut key = None;
@@ -5075,7 +5120,7 @@ fn attempt(
             Ok(found) => key = Some(found),
             Err(fault) => {
                 record["auth_fault"] = json!(fault);
-                return not_launched(record, "api_key_refused", "launch");
+                return not_launched(record, cause!("api_key_refused"));
             }
         }
     }
@@ -5088,10 +5133,10 @@ fn attempt(
     let mut codex_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
-            return not_launched(record, "claude_home_failed", "launch");
+            return not_launched(record, cause!("claude_home_failed"));
         }
         if !plain_names(home) {
-            return not_launched(record, "claude_home_unsafe", "launch");
+            return not_launched(record, cause!("claude_home_unsafe"));
         }
         // A key launch derives no sign-in and calls no `claude auth status` (R55).
         let read = if key.is_some() {
@@ -5101,36 +5146,36 @@ fn attempt(
         };
         match read {
             Reading::Absent => (),
-            Reading::Unfit => return not_launched(record, "claude_sign_in_unfit", "launch"),
+            Reading::Unfit => return not_launched(record, cause!("claude_sign_in_unfit")),
             Reading::Derived(text) => match SignIn::create(sign_in_path(home), text, s.now()) {
                 Ok(made) => sign = Some(made),
-                Err(_) => return not_launched(record, "claude_sign_in_write_failed", "launch"),
+                Err(_) => return not_launched(record, cause!("claude_sign_in_write_failed")),
             },
         }
     } else if let (Some(home), Runtime::Agy) = (&stage_home, q.runtime) {
         if prepare_agy_limited_home(home).is_err() {
-            return not_launched(record, "agy_home_failed", "launch");
+            return not_launched(record, cause!("agy_home_failed"));
         }
         let src = lossy(&Path::new(account).join(".gemini").join(AGY_TOKEN));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "agy_token_unreadable", "launch");
+            return not_launched(record, cause!("agy_token_unreadable"));
         };
         // A token that ends within the launch's bound is renewed on a copy first (R21).
         let (bytes, failed) = agy_renewal(s, home, bytes, q.timeout);
         agy_renewal_failed = failed;
         let Some(derived) = derive_agy(&bytes) else {
-            return not_launched(record, "agy_token_invalid", "launch");
+            return not_launched(record, cause!("agy_token_invalid"));
         };
         match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
             Ok(made) => agy_sign = Some(made),
-            Err(_) => return not_launched(record, "agy_token_write_failed", "launch"),
+            Err(_) => return not_launched(record, cause!("agy_token_write_failed")),
         }
     } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
         if make_stage_home(home).is_err() {
-            return not_launched(record, "codex_home_failed", "launch");
+            return not_launched(record, cause!("codex_home_failed"));
         }
         if create_codex_auth_mount(home).is_err() {
-            return not_launched(record, "codex_auth_mount_failed", "launch");
+            return not_launched(record, cause!("codex_auth_mount_failed"));
         }
         // Snapshot the invoking user's global Codex configuration into the isolated home.
         let limits = &q.limits;
@@ -5138,22 +5183,22 @@ fn attempt(
         match std::fs::read(global_config) {
             Ok(config) => {
                 if std::fs::write(home.join("config.toml"), config).is_err() {
-                    return not_launched(record, "codex_config_write_failed", "launch");
+                    return not_launched(record, cause!("codex_config_write_failed"));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return not_launched(record, "codex_config_read_failed", "launch"),
+            Err(_) => return not_launched(record, cause!("codex_config_read_failed")),
         }
         let src = lossy(&Path::new(account).join("auth.json"));
         let Ok(bytes) = s.read(&src) else {
-            return not_launched(record, "codex_auth_unreadable", "launch");
+            return not_launched(record, cause!("codex_auth_unreadable"));
         };
         let Some(derived) = derive_codex(&bytes) else {
-            return not_launched(record, "codex_auth_invalid", "launch");
+            return not_launched(record, cause!("codex_auth_invalid"));
         };
         match SignIn::create(codex_sign_in_path(home), derived, s.now()) {
             Ok(made) => codex_sign = Some(made),
-            Err(_) => return not_launched(record, "codex_auth_write_failed", "launch"),
+            Err(_) => return not_launched(record, cause!("codex_auth_write_failed")),
         }
     }
     let mut argv = args(&[
@@ -5184,7 +5229,7 @@ fn attempt(
             claude_args(q, &mut argv, resume, &session);
             // The CLI's configuration directory is its home of the launch, never the account.
             let Some(dir) = stage_home.as_deref() else {
-                return not_launched(record, "claude_home_missing", "launch");
+                return not_launched(record, cause!("claude_home_missing"));
             };
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
@@ -5314,7 +5359,7 @@ fn attempt(
                     // Refused as an owed patch; nothing is launched (R88 (d)).
                     record["state"] = json!("failed");
                     record["unmet"] = json!("pc_patch_owed");
-                    record["cause"] = cause("debt_write_failed", "launch");
+                    record["cause"] = cause!("debt_write_failed").value();
                     record["host_reason"] = json!("pc_patch_owed");
                     record["patch"] = Value::Null;
                     record["patch_reason"] = Value::Null;
@@ -5336,7 +5381,7 @@ fn attempt(
             if let Some(owed) = owed {
                 owed.settle();
             }
-            return not_launched(record, "spawn_failed", "launch");
+            return not_launched(record, cause!("spawn_failed"));
         }
     };
     // A reviewer's stage ends at its first result; an implementer's or a fixer's only
@@ -5679,49 +5724,47 @@ fn attempt(
     let patch_level_cause = record
         .get("patch_reason")
         .and_then(Value::as_str)
-        .and_then(|r| PATCH_CAUSES.iter().copied().find(|c| *c == r));
+        .filter(|r| *r != "front_end_unread")
+        .and_then(|r| find_cause(r, "patch"));
     let ended_cause = if record["state"] == "ok" && patch_level_cause.is_none() {
         None
     } else if !stopped {
-        Some(("stop_unconfirmed", "launch"))
+        Some(cause!("stop_unconfirmed"))
     } else if seen.over() && q.token_ceiling.is_some() {
-        Some(("token_ceiling", "model"))
+        Some(cause!("token_ceiling"))
     } else if let Some(c) = patch_level_cause {
-        Some((c, "patch"))
+        Some(c)
     } else if pc.is_some() && matches!(end, End::Exit) && exit_code == Some(255) {
-        Some(("connection_lost", "launch"))
+        Some(cause!("connection_lost"))
     } else if timed_out {
-        Some(("timeout", "model"))
+        Some(cause!("timeout"))
     } else if record["state"] == "cut" {
-        Some(("rate_limit_cut", "model"))
+        Some(cause!("rate_limit_cut"))
     } else if record["state"] == "failed" {
         let no_turn = matches!(record["turns"].as_u64(), None | Some(0));
         if agy_renewal_failed && no_turn {
-            Some(("agy_renewal_failed", "launch"))
+            Some(cause!("agy_renewal_failed"))
         } else if record["auth_fault"] == "sign_in_revoked" {
-            Some(("sign_in_revoked", "launch"))
+            Some(cause!("sign_in_revoked"))
         } else if record["unmet"] == "write" {
-            Some(("answer_write_failed", "launch"))
+            Some(cause!("answer_write_failed"))
         } else if record["unmet"] == "result_event" {
-            Some(("no_result_event", "model"))
+            Some(cause!("no_result_event"))
         } else if is_error_result && record["turns"].as_u64() == Some(0) {
-            Some(("no_turn", "model"))
+            Some(cause!("no_turn"))
         } else {
-            Some(("error_result", "model"))
+            Some(cause!("error_result"))
         }
     } else if record["state"] == "no_result" {
-        Some((
-            match record["unmet"].as_str() {
-                Some("first_line") => "first_line_mismatch",
-                Some("no_tool_call") => "no_tool_call",
-                _ => "empty_answer",
-            },
-            "model",
-        ))
+        Some(match record["unmet"].as_str() {
+            Some("first_line") => cause!("first_line_mismatch"),
+            Some("no_tool_call") => cause!("no_tool_call"),
+            _ => cause!("empty_answer"),
+        })
     } else {
         None
     };
-    record["cause"] = ended_cause.map_or(Value::Null, |(code, at)| cause(code, at));
+    record["cause"] = ended_cause.map_or(Value::Null, Cause::value);
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     let may_settle = saved || !bytes_not_held;
@@ -6320,7 +6363,7 @@ fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
 /// directory (removed by the call whose `mkdir` made it, after its last launch, R8), the door and the
 /// stage's network with its proxy; `ready` is false when one could not be made.
 struct Here<'a> {
-    ready: Option<&'static str>,
+    ready: Option<Cause>,
     proxy: Option<egress::Proxy>,
     door: Option<crate::door::Door>,
     removal: Option<Removal<'a>>,
@@ -6338,11 +6381,11 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     // The door: opened after the scratch directory and before the first launch; one that cannot be
     // opened is a scratch directory that cannot be made (R13, `specs/ap/door.md` R1).
     let mut door = None;
-    let mut ready = (!ok).then_some("scratch_failed");
+    let mut ready = (!ok).then_some(cause!("scratch_failed"));
     if ready.is_none() {
         door = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch)).ok();
         if door.is_none() {
-            ready = Some("door_failed");
+            ready = Some(cause!("door_failed"));
         }
     }
     // The stage's network and its proxy: after the door and before the first launch; one that
@@ -6351,7 +6394,7 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     if ready.is_none() {
         proxy = egress::open(s, record_path(&q.out), q.runtime, &q.role).ok();
         if proxy.is_none() {
-            ready = Some("egress_failed");
+            ready = Some(cause!("egress_failed"));
         }
     }
     Here {
@@ -6405,7 +6448,7 @@ fn out_of_deadline(out: &str, last: &mut Value) -> bool {
     last["state"] = json!("timeout");
     last["unmet"] = json!("deadline");
     last["expect_met"] = json!(false);
-    last["cause"] = cause("deadline", "model");
+    last["cause"] = cause!("deadline").value();
     persist(out, last)
 }
 /// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
@@ -6840,12 +6883,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
                 "permission_denials": [], "results": 0, "expect_met": null,
                 "unmet": reason, "resumes": null, "limit": null,
-                "cause": cause(
-                    reason
-                        .and_then(|r| PLACE_CAUSES.iter().copied().find(|c| *c == r))
-                        .unwrap_or("pc_lost"),
-                    "place",
-                ),
+                "cause": reason
+                    .and_then(|r| find_cause(r, "place"))
+                    .unwrap_or(cause!("pc_lost"))
+                    .value(),
                 "policy": policy_member(&q), "run_object": object.member(),
                 "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
@@ -7046,7 +7087,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_not_yours");
-                    last["cause"] = cause("front_end_not_yours", "patch");
+                    last["cause"] = cause!("front_end_not_yours").value();
                 }
                 eprintln!(
                     "ap run: front_end_not_yours ({}): {} {message}",
@@ -7064,7 +7105,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if last["state"] == "ok" && last["unmet"].is_null() {
                     last["state"] = json!("failed");
                     last["unmet"] = json!("front_end_unread");
-                    last["cause"] = cause("front_end_unread", "patch");
+                    last["cause"] = cause!("front_end_unread").value();
                 }
                 eprintln!("ap run: front_end_unread ({}): {detail}", q.model);
                 dirty = true;
@@ -7359,7 +7400,7 @@ pub(crate) fn close_dead_record(
         .max()
         .unwrap_or(expected.0);
     let end_stamp = stamp(end_time);
-    let cause = cause("driver_gone", "ours");
+    let cause = cause!("driver_gone").value();
     rec["state"] = json!("killed");
     rec["end"] = json!(end_stamp);
     rec["cause"] = cause.clone();

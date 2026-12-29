@@ -1200,28 +1200,28 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, &'static str> {
-    const EXTRA_DIR: &str = "payload_extra_failed";
-    const FRAME: &str = "payload_frame_failed";
+) -> Result<Staged, super::Cause> {
+    const EXTRA_DIR: super::Cause = cause!("payload_extra_failed");
+    const FRAME: super::Cause = cause!("payload_frame_failed");
     let ctx = Ctx::own();
     let temp = ctx.temp_dir();
     check::sweep_left_stages(&ctx, &temp);
-    let nonce = new_session_id(s).map_err(|_| "stage_nonce_failed")?;
+    let nonce = new_session_id(s).map_err(|_| cause!("stage_nonce_failed"))?;
     let limits = &q.limits;
     let dir = temp.join(format!("ap-stage.{nonce}"));
-    let guard = check::create_locked_stage(dir.clone()).map_err(|_| "stage_dir_failed")?;
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| cause!("stage_dir_failed"))?;
     let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
-        "origin_not_github" => "origin_not_github",
-        "not_a_worktree" => "not_a_worktree",
-        _ => "worktree_failed",
+        "origin_not_github" => cause!("origin_not_github"),
+        "not_a_worktree" => cause!("not_a_worktree"),
+        _ => cause!("worktree_failed"),
     })?;
     let first =
         check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
-            "stage" => "payload_stage_failed",
-            "bundle" => "payload_bundle_failed",
-            "git" => "payload_git_failed",
-            "tar" => "payload_tar_failed",
-            _ => "payload_failed",
+            "stage" => cause!("payload_stage_failed"),
+            "bundle" => cause!("payload_bundle_failed"),
+            "git" => cause!("payload_git_failed"),
+            "tar" => cause!("payload_tar_failed"),
+            _ => cause!("payload_failed"),
         })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
@@ -1289,7 +1289,7 @@ pub(super) fn stage(
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
             fs::copy(path, x.join("ro").join(i.to_string()))
-                .map_err(|_| "payload_read_only_failed")?;
+                .map_err(|_| cause!("payload_read_only_failed"))?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
@@ -1298,7 +1298,7 @@ pub(super) fn stage(
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err("payload_extra_tar_failed");
+        return Err(cause!("payload_extra_tar_failed"));
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
@@ -1309,7 +1309,7 @@ pub(super) fn stage(
         writeln!(out, "{name} {size}").map_err(|_| FRAME)?;
         std::io::copy(&mut part, &mut out).map_err(|_| FRAME)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| "payload_prompt_failed")?)
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| cause!("payload_prompt_failed"))?)
         .map_err(|_| FRAME)?;
     drop(out);
     let input = File::open(&frame).map_err(|_| FRAME)?;
