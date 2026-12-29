@@ -4,6 +4,8 @@
 Scratch directories and fake ont/rclone only; no real host paths, no network.
 """
 import datetime
+import errno
+import fcntl
 import gzip
 import hashlib
 import importlib.machinery
@@ -978,7 +980,6 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
                 h.write_log([h.rec])
 
-                clock = [100.0]
                 unlinked = []
                 fired = [False]
 
@@ -987,10 +988,8 @@ class AgyPrunePolicyTests(unittest.TestCase):
                     if len(unlinked) == 2 and not fired[0]:
                         fired[0] = True
                         self._apply_recheck_mutation(kind, h, UUID_1)
-                        clock[0] += 1.0
 
-                with mock.patch.object(self.ap.time, "monotonic", side_effect=lambda: clock[0]):
-                    out = h.run(unlink_spy=spy)
+                out = h.run(unlink_spy=spy)
                 all_paths = extra_files + [h.unit_files[UUID_1]["db"]]
                 gone = [p for p in all_paths if not os.path.lexists(p)]
                 kept = [p for p in all_paths if os.path.lexists(p)]
@@ -2099,53 +2098,43 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
         self.assertEqual(out2["already_absent"], 2)
 
     # spec: specs/ap/archive.md#R64
-    def test_delete_loop_scans_proc_before_first_db_and_after_interval(self):
-        for jump_on_unlink, want_scans in ((None, 3), (2, 4)):
-            with self.subTest(jump_on_unlink=jump_on_unlink):
-                r = os.path.join(self.tmp.name, f"proc-scan-{jump_on_unlink}")
-                nd = os.path.join(r, "work", "plain")
-                os.makedirs(nd, exist_ok=True)
-                h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"b0")], state="restorable")
-                # Add 3 more brain files so todo has 4 brain files + 1 db file (5 total, <= 500).
-                brain = h.unit_files[UUID_1]["brain"]
-                extra_rows = []
-                for i in range(1, 4):
-                    fp = os.path.join(brain, "sub", f"extra{i}.txt")
-                    _write_ts(fp, f"b{i}".encode())
-                    extra_rows.append(_manifest_row(fp))
-                os.utime(os.path.dirname(h.unit_files[UUID_1]["note"]), (OLD_TS, OLD_TS))
-                os.utime(brain, (OLD_TS, OLD_TS))
-                h.rows.extend(extra_rows)
-                h.rows.sort(key=lambda x: x["path"])
-                man = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in h.rows).encode()
-                h.sha = hashlib.sha256(man).hexdigest()
-                with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
-                    gz.write(man)
-                h.rec.update(files=len(h.rows), bytes=sum(x["size"] for x in h.rows), sha256=h.sha)
-                h.write_log([h.rec])
-
-                clock, scans, unlinks = [100.0], [0], [0]
-                orig_open = self.ap.open_inodes
-                orig_probe = self.ap.probe
-
-                def spy_open():
-                    scans[0] += 1
-                    return orig_open()
-
+    def test_delete_loop_lease_blocks_late_open_and_error_and_bounds_scans(self):
+        def _prep(name, extra_count):
+            r = os.path.join(self.tmp.name, name); nd = os.path.join(r, "work", "plain"); os.makedirs(nd, exist_ok=True)
+            h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"b000")], state="restorable")
+            brain, sub = h.unit_files[UUID_1]["brain"], os.path.dirname(h.unit_files[UUID_1]["note"])
+            h.rows.extend(_manifest_row(_write_ts(os.path.join(sub, f"extra{i:03d}.txt"), f"b{i:03d}".encode())) for i in range(1, extra_count))
+            os.utime(sub, (OLD_TS, OLD_TS)); os.utime(brain, (OLD_TS, OLD_TS)); h.rows.sort(key=lambda x: x["path"])
+            man = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in h.rows).encode()
+            h.sha = hashlib.sha256(man).hexdigest()
+            with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz: gz.write(man)
+            h.rec.update(files=len(h.rows), bytes=sum(x["size"] for x in h.rows), sha256=h.sha); h.write_log([h.rec])
+            return h
+        for mode in ("reader", "mmap", "error"):
+            with self.subTest(mode=mode):
+                h = _prep(f"lease-{mode}", 2)
+                target = h.unit_files[UUID_1]["note"]
+                holder, unlinks, orig_probe, orig_fcntl = [], [0], self.ap.probe, fcntl.fcntl
                 def spy_probe(row, held, **kw):
                     res = orig_probe(row, held, **kw)
                     if kw.get("delete") and res == "deleted":
                         unlinks[0] += 1
-                        clock[0] += 1.0 if jump_on_unlink == unlinks[0] else 0.1
+                        if mode != "error" and unlinks[0] == 1:
+                            p = subprocess.Popen([sys.executable, "-c", "import mmap,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); " + ("m=mmap.mmap(fd,0,access=mmap.ACCESS_READ); os.close(fd); " if mode == "mmap" else "") + "print('r',flush=True); sys.stdin.readline()", target], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                            assert p.stdout.readline().strip() == "r"; holder.append(p)
                     return res
-
-                with mock.patch.object(self.ap.time, "monotonic", side_effect=lambda: clock[0]), \
-                     mock.patch.object(self.ap, "open_inodes", side_effect=spy_open), \
-                     mock.patch.object(self.ap, "probe", side_effect=spy_probe):
-                    out = h.run()
-                self.assertEqual(out["deleted"], 5, out)
-                # 1 pre-verdict + 1 before first file + 1 before db (+1 after 1s jump).
-                self.assertEqual(scans[0], want_scans, f"expected {want_scans} open_inodes scans, got {scans[0]}")
+                def spy_fcntl(fd, cmd, arg=0):
+                    if mode == "error" and cmd == fcntl.F_SETLEASE: raise OSError(errno.EOPNOTSUPP, "no lease")
+                    return orig_fcntl(fd, cmd, arg)
+                try:
+                    with mock.patch.object(self.ap, "probe", side_effect=spy_probe), mock.patch.object(self.ap.fcntl, "fcntl", side_effect=spy_fcntl): out = h.run()
+                finally:
+                    for p in holder: p.stdin.close(); p.stdout.close(); p.wait(timeout=5)
+                self.assertTrue(os.path.lexists(target) and os.path.lexists(h.unit_files[UUID_1]["db"]), out)
+                self.assertEqual((out["deleted"], out["kept_open"], out["kept_with_session"], out["kept_protected"]), (0, 0, 0, 3) if mode == "error" else (1, 1, 1, 0), out)
+        h, scans, orig_open = _prep("proc-scan-300", 299), [0], self.ap.open_inodes
+        with mock.patch.object(self.ap, "open_inodes", side_effect=lambda: (scans.__setitem__(0, scans[0] + 1) or orig_open())): out = h.run()
+        self.assertEqual((out["deleted"], scans[0]), (300, 3), out)
 
 
 if __name__ == "__main__":
