@@ -283,6 +283,7 @@ DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
 DEFAULT_AGY_OPUS_ACCOUNT = ".agy-accounts/a"
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
+COUNSEL_TIMEOUT_SECONDS = 1800
 MAX_TIMEOUT_SECONDS = 5400
 MAX_DESIGN_REVIEWS = 2
 MAX_ACT_LOOKS = 2
@@ -384,6 +385,7 @@ SAFE_POLICY_REASONS: frozenset[str] = frozenset({
     "policy_missing_allowed",
     "policy_bad_never",
     "model_denied_by_never",
+    "model_never_allowed",
     "model_not_allowed",
     "policy_rejected",
 })
@@ -487,15 +489,19 @@ def _is_allowed_read_dir(resolved: Path) -> bool:
     return False
 
 
-def _prepare_child_cwd(runtime: str, task: str | None = None) -> tuple[str | None, str | None]:
+def _prepare_child_cwd(
+    runtime: str,
+    task: str | None = None,
+    role: str | None = None,
+) -> tuple[str | None, str | None]:
     """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs.
 
-    Claude review runs always start in a new empty directory of their own so only --read-dir
-    is readable (`specs/ap/review.md` R14).
+    Claude review, design, and counsel runs always start in a new empty directory of their own so
+    only --read-dir is readable (`specs/ap/review.md` R14, `specs/ap/adhoc-run.md` R5).
     """
     if runtime not in ("agy", "claude"):
         return None, None
-    always_fresh = runtime == "claude" and task == "review"
+    always_fresh = runtime == "claude" and (task in ("review", "design") or role == "counsel")
     if not always_fresh:
         try:
             caller_cwd = Path(os.path.realpath(os.getcwd()))
@@ -1193,6 +1199,8 @@ def normalize_picker_code(rc: int, info: dict) -> str:
     raw = str(info.get("code") or "").strip().lower()
     if raw in SAFE_PICKER_CODES:
         return raw
+    if rc == 3 or str(info.get("status") or "").strip().lower() == "exhausted":
+        return "exhausted"
     if rc == 2:
         return "rc2"
     if rc < 0:
@@ -1210,7 +1218,12 @@ def _append_bounded(items: list[str], token: str) -> None:
         items.append(token)
 
 
-def check_model_policy(model: str, policy_path: Path) -> tuple[bool, str]:
+def check_model_policy(
+    model: str,
+    policy_path: Path,
+    effort: str | None = None,
+    runtime: str | None = None,
+) -> tuple[bool, str]:
     """Fail-closed policy check against /etc/agent-platform/policy.json models.{allowed,never}."""
     try:
         data = json.loads(policy_path.read_text(encoding="utf-8"))
@@ -1225,9 +1238,22 @@ def check_model_policy(model: str, policy_path: Path) -> tuple[bool, str]:
         return False, "policy_missing_allowed"
     if not isinstance(never, list):
         return False, "policy_bad_never"
+    model_l = model.lower()
+    effort_l = (effort or "").strip().lower()
+    composite = f"{model_l}-{effort_l}" if effort_l else ""
+    rt_l = (runtime or "").strip().lower()
+    candidates = [model_l]
+    if composite:
+        candidates.append(composite)
+    if rt_l:
+        candidates.append(f"{rt_l}/{model_l}")
+        if composite:
+            candidates.append(f"{rt_l}/{composite}")
     for pat in never:
-        if isinstance(pat, str) and fnmatch.fnmatch(model, pat):
-            return False, f"model_denied_by_never:{model}"
+        if isinstance(pat, str):
+            p = pat.strip().lower()
+            if p and any(fnmatch.fnmatchcase(cand, p) for cand in candidates):
+                return False, f"model_denied_by_never:{composite or model}"
     if model not in allowed:
         return False, f"model_not_allowed:{model}"
     return True, "ok"
@@ -1470,9 +1496,16 @@ def _read_head_text(path: Path, limit: int = 4096) -> str:
         return ""
 
 
-# `stop_reason` values of a claude result whose text is not the whole answer
-# (anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:466, 471).
-CLAUDE_INCOMPLETE_STOPS = ("max_tokens", "model_context_window_exceeded", "refusal", "schema_enforcement_failed")
+# Allowed `stop_reason` values of a claude result whose text is complete
+# (anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:466, 471). Any other non-empty
+# `stop_reason` fails closed as `claude_stop_<reason>`.
+CLAUDE_OK_STOPS = (None, "end_turn", "stop_sequence")
+# Current target model prefixes for requested Claude tiers; older-generation answers or a missing
+# current target flag `model_downgraded: true`, while auxiliary tiers (e.g. haiku) are ignored.
+CLAUDE_CURRENT_TIER_PREFIXES: dict[str, tuple[str, str]] = {
+    "opus": ("claude-opus-", "claude-opus-5-6"),
+    "sonnet": ("claude-sonnet-", "claude-sonnet-5-6"),
+}
 # Word for word from anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:480, which keeps it away from coding agents.
 RESEARCH_SYSTEM_PROMPT = (
     "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. "
@@ -1663,8 +1696,26 @@ def _claude_result_meta(raw: bytes) -> tuple[str | None, list[str]]:
     if not isinstance(obj, dict) or obj.get("type") != "result":
         return None, []
     stop = obj.get("stop_reason")
+    bad_stop = stop.strip() if isinstance(stop, str) and stop.strip() and stop not in CLAUDE_OK_STOPS else None
     usage = obj.get("modelUsage")
-    return (stop if stop in CLAUDE_INCOMPLETE_STOPS else None), sorted(usage) if isinstance(usage, dict) else []
+    return bad_stop, sorted(usage) if isinstance(usage, dict) else []
+
+
+def _claude_model_downgraded(model: str, served_models: list[str]) -> bool:
+    """Return True when Claude answered with a safeguard-downgraded model for the requested tier."""
+    if not served_models:
+        return False
+    spec = CLAUDE_CURRENT_TIER_PREFIXES.get(model)
+    if spec is not None:
+        tier_prefix, current_prefix = spec
+        tier_models = [m for m in served_models if m.startswith(tier_prefix)]
+        if not any(m.startswith(current_prefix) for m in tier_models):
+            return True
+        if any(not m.startswith(current_prefix) for m in tier_models):
+            return True
+        return False
+    same_tier = [m for m in served_models if m.startswith(f"claude-{model}-")]
+    return len(same_tier) > 1
 
 
 def _wants_research_prompt(args: argparse.Namespace) -> bool:
@@ -2032,7 +2083,8 @@ def check_candidate_eligible(
         return False, "read_dir_unsupported", 2
     if runtime == "agy" and _is_opus_model(model) and args.task != "review":
         return False, "opus_review_only", 2
-    ok_pol, why_pol = check_model_policy(model, policy_path)
+    effort = str(route.get("effort") or args.effort or "").strip()
+    ok_pol, why_pol = check_model_policy(model, policy_path, effort=effort or None, runtime=runtime)
     if not ok_pol:
         return False, normalize_policy_reason(why_pol), 2
     if args.task == "review":
@@ -2131,11 +2183,13 @@ def resolve_candidates(
             refuse(code if code != "rc2" else str(info.get("code") or "claude_pick_failed"), f"exit={rc}", exit_code=3 if rc == 3 else 2)
         if args.model:
             info["model"] = args.model
+        if args.effort:
+            info["effort"] = args.effort
         ok, why, ec = check_candidate_eligible(
             "claude", info, args, prompt_len, policy_path, policy_families, effective_author_family,
         )
         if not ok:
-            code = "model_not_allowed" if why == "model_denied_by_never" else (why or "claude_ineligible")
+            code = "model_never_allowed" if why == "model_denied_by_never" else (why or "claude_ineligible")
             refuse(code, f"runtime=claude reason={why}", exit_code=ec)
         return [("claude", info)], skipped, initial_fallback
 
@@ -2272,7 +2326,7 @@ def run_attempt(
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
-    child_cwd, tmp_cwd = _prepare_child_cwd(runtime, args.task)
+    child_cwd, tmp_cwd = _prepare_child_cwd(runtime, args.task, args.role)
     tmp_out: Path | None = None
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2581,7 +2635,10 @@ def run_attempt(
                 )
         elif exit_code == 0:
             if claude_error:
-                invalid_reason = "claude_result_error"
+                if runtime == "claude" and (CLAUDE_EXHAUSTION_RE.search(claude_head) or CLAUDE_EXHAUSTION_RE.search(diag)):
+                    invalid_reason = "claude_weekly_limit"
+                else:
+                    invalid_reason = "claude_result_error"
             elif claude_stop is not None:
                 invalid_reason = f"claude_stop_{claude_stop}"
             elif codex_diag is not None and codex_events[4]:
@@ -2595,6 +2652,15 @@ def run_attempt(
                     log_fh.write(
                         f"=== output_invalid runtime={runtime} format={validate_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
                     )
+        elif runtime == "claude":
+            if CLAUDE_EXHAUSTION_RE.search(claude_head) or CLAUDE_EXHAUSTION_RE.search(diag):
+                failure_reason = "claude_weekly_limit"
+            elif claude_stop is not None:
+                failure_reason = f"claude_stop_{claude_stop}"
+            elif claude_error:
+                failure_reason = "claude_result_error"
+            else:
+                failure_reason = f"claude_exit_{exit_code}"
         if failure_reason is not None and exit_code == 0:
             exit_code = 1
 
@@ -2659,7 +2725,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lane", choices=VALID_LANES, default="execution_order", help="Request lane recorded in sidecar.")
     p.add_argument("--family", choices=("helium", "neon", "carbon", "opus"), default=None, help="Optional agy family override (opus=claude-opus-5-5-high; opus and carbon stand in no group of reviews.rank and are refused for --task review).")
     p.add_argument("--model", default=None, help="Optional explicit model override (validated against policy.json).")
-    p.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default=None, help="Optional effort override.")
+    p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=None, help="Optional effort override.")
     p.add_argument("--floor", type=float, default=None, help="Optional picker weekly floor.")
     p.add_argument("--account", default=None, help="Optional account label/home.")
     p.add_argument("--cwd", default=None, help="Optional working directory passed to codex -C.")
@@ -2687,7 +2753,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="Path to write stdout output.")
     p.add_argument("--log", default=None, help="Path to write stderr log (default: <runs-dir>/<trace-id>.err).")
     p.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR, help="Sidecar directory (must NOT be under /root/workspace/work/).")
-    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help=f"Protected timeout seconds (1..{MAX_TIMEOUT_SECONDS}).")
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help=f"Protected timeout seconds (1..{MAX_TIMEOUT_SECONDS}; default {COUNSEL_TIMEOUT_SECONDS} for claude design counsel, {DEFAULT_TIMEOUT_SECONDS} otherwise).",
+    )
     p.add_argument("--session", default=None, help="Session label (defaults to trace-id).")
     p.add_argument("--output-format", choices=("text", "stream-json"), default="text", help="agy --output-format value.")
     p.add_argument("--full-read", action="store_true", help="Leave the small-tool-output system prompt out of a claude lookup or counsel, when a source must be read in full.")
@@ -2730,6 +2801,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"the following arguments are required: {', '.join(missing_req)}")
     if not TRACE_RE.match(args.trace_id):
         refuse("invalid_trace_id", args.trace_id, exit_code=2)
+    if args.timeout is None:
+        args.timeout = (
+            COUNSEL_TIMEOUT_SECONDS
+            if args.runtime == "claude" and args.task == "design" and args.role == "counsel"
+            else DEFAULT_TIMEOUT_SECONDS
+        )
     if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECONDS:
         refuse("timeout_out_of_bounds", f"{args.timeout} (allowed 1..{MAX_TIMEOUT_SECONDS})", exit_code=2)
     if args.floor is not None and (not math.isfinite(args.floor) or args.floor < 0.0 or args.floor > 100.0):
@@ -3086,6 +3163,8 @@ def main(argv: list[str] | None = None) -> int:
         ended_at = utc_now()
         duration_seconds = int(round(time.monotonic() - t0))
         fallback_reason = ";".join(fallback_transitions) if fallback_transitions else None
+        model_downgraded = bool(runtime == "claude" and _claude_model_downgraded(model, served_models))
+        research_prompt_applied = bool(runtime == "claude" and _wants_research_prompt(args))
         sidecar = {
             "trace_id": args.trace_id,
             "traceparent": child_traceparent,
@@ -3108,6 +3187,8 @@ def main(argv: list[str] | None = None) -> int:
             "dry_run": bool(args.dry_run),
             "failure_reason": failure_reason,
             "permission_denied_observed": permission_denied_observed,
+            "model_downgraded": model_downgraded,
+            "research_prompt_applied": research_prompt_applied,
             "tokens": final_tokens,
             "token_telemetry_status": final_token_status,
             "cost_usd": final_cost_usd,
@@ -3130,8 +3211,11 @@ def main(argv: list[str] | None = None) -> int:
             sidecar["earlier"] = earlier
         if served_models and runtime == "claude":
             sidecar["served_models"] = served_models
-            if len([m for m in served_models if m.startswith(f"claude-{model}-")]) > 1:
+            same_tier = [m for m in served_models if m.startswith(f"claude-{model}-")]
+            if len(same_tier) > 1:
                 print(f"answered by more than one {model}: {', '.join(served_models)}", file=sys.stderr)
+            elif model_downgraded:
+                print(f"model downgraded for {model}: {', '.join(served_models)}", file=sys.stderr)
         if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
             sidecar["refused_paths"] = final_refused_paths
             print(

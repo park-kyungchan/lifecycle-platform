@@ -110,6 +110,9 @@ elif cmd == 'ap-adhoc-run':
     text = S['part_outs'][key] if key is not None else ('Ready for the next part.' if silent else S['adhoc_out'])
     err_key = next((k for k in S.get('part_errs', {}) if k in out), None)
     if err_key is not None: print(S['part_errs'][err_key], file=sys.stderr)
+    stdout_key = next((k for k in S.get('part_stdouts', {}) if k in out), None)
+    if stdout_key is not None: print(S['part_stdouts'][stdout_key])
+    elif 'adhoc_stdout' in S and S['adhoc_stdout'] is not None: print(S['adhoc_stdout'])
     rc_key = next((k for k in S.get('part_rcs', {}) if k in out), None)
     if rc_key is not None: open(out, 'w').write(text); sys.exit(S['part_rcs'][rc_key])
     open(out, 'w').write(text); sys.exit(S['adhoc_rc'])
@@ -1617,4 +1620,38 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         self.assertNotIn("author_session", start)
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_lead_review_refuses_accept_verdict_on_model_downgraded(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
+        for verdict in ("accept", "repair"):
+            with self.subTest(verdict=verdict):
+                self.log.unlink(missing_ok=True)
+                self.cfg["adhoc_out"] = f"Verdict: {verdict}\n{HEAD}\n\nReviewed.\n"
+                self.cfg["adhoc_stdout"] = json.dumps({
+                    "exit_code": 0,
+                    "model": "opus",
+                    "served_models": ["claude-opus-5-5"],
+                    "model_downgraded": True,
+                })
+                self._save()
+                r = self._run(REVIEW, self._rargs(g), extra=no_pol)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertTrue(r.stderr.startswith("model_downgraded: "), r.stderr)
+                closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+                self.assertEqual(len(closes), 1, closes)
+                self.assertEqual(closes[0].get("verdict"), "abandoned")
+                self.assertNotIn("report", closes[0])
+        # Auxiliary haiku beside opus-5-6 (model_downgraded: false) is admitted normally.
+        self.log.unlink(missing_ok=True)
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nFine.\n"
+        self.cfg["adhoc_stdout"] = json.dumps({
+            "exit_code": 0,
+            "model": "opus",
+            "served_models": ["claude-haiku-5-5", "claude-opus-5-6"],
+            "model_downgraded": False,
+        })
+        self._save()
+        r_ok = self._run(REVIEW, self._rargs(g), extra=no_pol)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 if __name__ == "__main__": unittest.main()

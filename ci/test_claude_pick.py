@@ -76,7 +76,7 @@ class ClaudePickTest(unittest.TestCase):
         for locked in ("review", "design", "author"):
             code, out = self.run_pick(self.quota(9.0), "--task", locked, "--model", "haiku")
             self.assertEqual((code, out["code"]), (2, "model_not_allowed_for_task"), locked)
-        code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "xhigh")
+        code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "bogus")
         self.assertEqual((code, out["code"]), (2, "usage"))
 
     def test_default_floor_is_zero_and_explicit_floor_enforced(self):
@@ -157,6 +157,33 @@ class ClaudePickTest(unittest.TestCase):
         (self.t / "policy.json").write_text(json.dumps(pol))
         code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "high")
         self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+
+    # spec: specs/ap/adhoc-run.md#R4
+    def test_claude_pick_refuses_opus_xhigh_and_fixture_max_via_composite_models_never(self):
+        # 1) Live host/etc/agent-platform/policy.json refuses opus --effort xhigh via composite models.never.
+        host_policy = ROOT / "host" / "etc" / "agent-platform" / "policy.json"
+        env_live = dict(os.environ, CLAUDE_PICK_POLICY=str(host_policy), CLAUDE_PICK_QUOTA=json.dumps(self.quota(20.0)))
+        r_live = subprocess.run(
+            [sys.executable, str(PICK), "--task", "design", "--model", "opus", "--effort", "xhigh"],
+            env=env_live,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((r_live.returncode, json.loads(r_live.stdout)["code"]), (2, "model_never_allowed"))
+
+        # 2) Unit-test policy fixture with *-max refuses opus --effort max and xhigh via model_never_allowed (not usage).
+        pol = {
+            "models": {"allowed": ["opus", "sonnet", "haiku"], "never": ["*-contributor", "*-xhigh", "*-max"]},
+            "accounts": {"claude/opus": ["/root/.claude"], "claude/sonnet": ["/root/.claude"], "claude/haiku": ["/root/.claude"]},
+            "api_key_accounts": [],
+        }
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        for eff in ("xhigh", "max"):
+            code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", eff)
+            self.assertEqual((code, out["code"]), (2, "model_never_allowed"), eff)
+        for eff in ("low", "medium", "high"):
+            code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", eff)
+            self.assertEqual((code, out["status"], out["effort"]), (0, "ok", eff), eff)
 
 
 if __name__ == "__main__":
