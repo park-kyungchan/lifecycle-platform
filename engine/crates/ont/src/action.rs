@@ -1720,58 +1720,36 @@ impl<'a> Planner<'a> {
         self.rule_target(at, rule, object_type)?
             .ok_or_else(|| self.missing_target(at, rule, object_type, what))
     }
-    /// Like [`Planner::create_key`], but answers `Ok(None)` when the
-    /// designated key parameter is absent from `self.params` (used by
-    /// `action options` when other required parameters are missing).
-    fn create_key_is_supplied(
+    /// The parameter supplying `object_type`'s primary key, or `None` for `$action_id`.
+    fn create_key_param<'b>(
         &self,
-        at: &ActionType,
+        at: &'b ActionType,
         object_type: &str,
-    ) -> Result<Option<String>, Failure> {
+    ) -> Result<Option<&'b str>, Failure> {
         let ty = self
             .schema
             .object_types
             .get(object_type)
             .ok_or_else(|| Failure::from(Refusal::new("unknown_type")))?;
         if ty.primary_key.from.as_deref() == Some("$action_id") {
-            return Ok(Some(self.action_id.clone()));
-        }
-        let name = ty
-            .primary_key
-            .from
-            .as_deref()
-            .and_then(|pointer| at.create_key_parameter(object_type, pointer))
-            .ok_or_else(|| {
-                invalid_parameter(
-                    "/parameters",
-                    "schema does not determine the primary-key parameter",
-                )
-            })?;
-        if !self.params.contains_key(name) {
             return Ok(None);
         }
-        self.create_key(at, object_type).map(Some)
-    }
-    fn create_key(&self, at: &ActionType, object_type: &str) -> Result<String, Failure> {
-        let ty = self
-            .schema
-            .object_types
-            .get(object_type)
-            .ok_or_else(|| Failure::from(Refusal::new("unknown_type")))?;
-        if ty.primary_key.from.as_deref() == Some("$action_id") {
-            return Ok(self.action_id.clone());
-        }
-        let name = ty
-            .primary_key
+        ty.primary_key
             .from
             .as_deref()
             .and_then(|pointer| at.create_key_parameter(object_type, pointer))
+            .map(Some)
             .ok_or_else(|| {
                 invalid_parameter(
                     "/parameters",
                     "schema does not determine the primary-key parameter",
                 )
-            })?;
+            })
+    }
+    fn create_key(&self, at: &ActionType, object_type: &str) -> Result<String, Failure> {
+        let Some(name) = self.create_key_param(at, object_type)? else {
+            return Ok(self.action_id.clone());
+        };
         let value = self.params.get(name).and_then(|v| v.get("native_key"));
         value
             .and_then(Value::as_str)
@@ -1978,7 +1956,11 @@ impl<'a> Planner<'a> {
                 continue;
             }
             if let Some(t) = &rule.create_object {
-                if partial && self.create_key_is_supplied(at, t)?.is_none() {
+                if partial
+                    && self
+                        .create_key_param(at, t)?
+                        .is_some_and(|n| !self.params.contains_key(n))
+                {
                     continue;
                 }
                 edits.push(self.do_create(at, rule, t, &set_map, false)?);
@@ -1991,7 +1973,11 @@ impl<'a> Planner<'a> {
                     .and_then(|ty| ty.primary_key.from.as_deref())
                     .is_some_and(|p| p.starts_with('/'))
                 {
-                    if partial && self.create_key_is_supplied(at, t)?.is_none() {
+                    if partial
+                        && self
+                            .create_key_param(at, t)?
+                            .is_some_and(|n| !self.params.contains_key(n))
+                    {
                         continue;
                     }
                     edits.push(self.do_create(at, rule, t, &set_map, true)?);
@@ -3198,6 +3184,59 @@ fn action_options_sql_inner(
     )
 }
 
+type PlannedAction = (
+    Vec<Value>,
+    BTreeMap<usize, Map<String, Value>>,
+    BTreeMap<String, Value>,
+);
+
+/// Build and run the shared planner (called by `validate_with` and `action_options_bound`).
+#[allow(clippy::too_many_arguments)]
+fn plan_for(
+    action_name: &str,
+    principal: &Principal,
+    schema: &Schema,
+    set: &SchemaSet,
+    snap: Snapshot,
+    params: &BTreeMap<String, Value>,
+    actor: &Value,
+    action_id: String,
+    now: u64,
+    max_heads: usize,
+    at: &ActionType,
+    source: &mut dyn ActionSource,
+    calls: &mut FunctionCalls,
+    partial: bool,
+) -> Result<PlannedAction, Failure> {
+    let mut planner = Planner {
+        action_name: action_name.to_string(),
+        principal,
+        schema,
+        set,
+        snap,
+        params,
+        actor,
+        actor_values: BTreeMap::new(),
+        action_id,
+        now,
+        basis: BTreeMap::new(),
+        edit_index: 0,
+        planned: Vec::new(),
+        overlay: BTreeMap::new(),
+    };
+    augment_planner(&mut planner, at, max_heads, &mut *source)?;
+    let run = FnRun {
+        source: &mut *source,
+        calls,
+        grants: principal.view(),
+    };
+    let edits = planner.plan_with_mode(at, Some(run), partial)?;
+    if !partial {
+        check_planned(set, &planner)?;
+    }
+    Ok((edits, planner.actor_values, planner.basis))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn action_options_bound(
     ctx: &Context,
@@ -3212,11 +3251,8 @@ fn action_options_bound(
     let actor = actor_json(ctx, identity, &None, &None);
     let id_value = serde_json::to_value(&req.id)
         .map_err(|_| Failure::Internal(internal!("id_serialize_failed")))?;
-    let mut ready = Vec::new();
-    let mut blocked = Vec::new();
-    let mut ambiguous = Vec::new();
-    let mut cached_log_len: Option<usize> = None;
-
+    let (mut ready, mut blocked, mut ambiguous) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cached_log_len = None;
     let action_names: Vec<&String> = match &req.action_type {
         Some(name) => schema
             .action_types
@@ -3226,143 +3262,88 @@ fn action_options_bound(
             .collect(),
         None => schema.action_types.keys().collect(),
     };
-
-    for name in action_names {
-        let Some(at) = schema.action_types.get(name) else {
-            continue;
+    let mut eval_one = |name: &str,
+                        at: &ActionType,
+                        action_principal: &Principal|
+     -> Result<Option<(&'static str, Value)>, Failure> {
+        refuse_function_values(source.runs_functions(), at)?;
+        let admits = |required: bool| -> Vec<&str> {
+            at.parameters
+                .iter()
+                .filter(|(_, p)| {
+                    p.required == required
+                        && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
+                })
+                .map(|(k, _)| k.as_str())
+                .collect()
         };
-        let action_principal = match admit_action(set, schema, name, roles) {
-            Ok(p) => p,
-            Err(Failure::Refused(r)) if matches!(r.code, "not_granted" | "action_forbidden") => {
-                // Without action_type, omit ungranted actions (matching action list).
-                // When the caller explicitly names action_type, report why it is blocked.
-                if req.action_type.is_some() {
-                    blocked.push(blocked_refusal(name, &r));
-                }
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let admitting: Vec<String> = at
-            .parameters
-            .iter()
-            .filter(|(_, p)| {
-                p.required
-                    && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
-            })
-            .map(|(pname, _)| pname.clone())
-            .collect();
+        let admitting = admits(true);
         if admitting.is_empty() {
-            if req.action_type.is_some() {
-                let optional: Vec<&str> = at
-                    .parameters
-                    .iter()
-                    .filter(|(_, p)| {
-                        !p.required
-                            && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
-                    })
-                    .map(|(pname, _)| pname.as_str())
-                    .collect();
-                let message = if optional.is_empty() {
-                    format!(
-                        "Action '{name}' has no required reference parameter admitting '{}'.",
-                        req.id.object_type
-                    )
+            return Ok(req.action_type.as_ref().map(|_| {
+                let opt = admits(false);
+                let msg = if opt.is_empty() {
+                    format!("Action '{name}' has no required reference parameter admitting '{}'.", req.id.object_type)
                 } else {
                     format!(
-                        "Action '{name}' has no required reference parameter admitting '{}'; optional: {}.",
+                        "Action '{name}' has no required reference parameter admitting '{}'; optional (not answered here): {}.",
                         req.id.object_type,
-                        optional.join(", ")
+                        opt.join(", ")
                     )
                 };
-                blocked.push(blocked_entry(name, "invalid_parameter", message));
-            }
-            continue;
+                ("blocked", blocked_entry(name, "invalid_parameter", msg))
+            }));
         }
         if admitting.len() > 1 {
-            ambiguous.push(json!({"action_type": name, "parameters": admitting}));
-            continue;
+            return Ok(Some((
+                "ambiguous",
+                json!({"action_type": name, "parameters": admitting}),
+            )));
         }
-        let p = &admitting[0];
+        let p = admitting[0];
         let missing: Vec<Value> = at
             .parameters
             .iter()
-            .filter(|(pname, def)| def.required && *pname != p)
-            .map(|(pname, def)| json!({"name": pname, "type": def.ty}))
+            .filter(|(k, d)| d.required && k.as_str() != p)
+            .map(|(k, d)| json!({"name": k, "type": d.ty}))
             .collect();
-
-        if let Err(Failure::Refused(r)) =
-            check_create_keys(schema, at, name).and_then(|()| check_rule_targets(schema, at, name))
-        {
-            blocked.push(blocked_refusal(name, &r));
-            continue;
+        check_create_keys(schema, at, name).and_then(|()| check_rule_targets(schema, at, name))?;
+        let mut params = BTreeMap::from([(p.to_string(), id_value.clone())]);
+        let params_value = Value::Object(Map::from_iter([(p.to_string(), id_value.clone())]));
+        if missing.is_empty() {
+            check_parameters_size(&params_value)?;
+            params = validate_parameters(schema, at, &params_value)?;
         }
-
-        let mut params = BTreeMap::new();
-        params.insert(p.clone(), id_value.clone());
-        let params_value =
-            Value::Object(params.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-        if missing.is_empty()
-            && let Err(Failure::Refused(r)) = check_parameters_size(&params_value)
-                .and_then(|()| validate_parameters(schema, at, &params_value).map(|_| ()))
-        {
-            blocked.push(blocked_refusal(name, &r));
-            continue;
-        }
-
-        let judgeable: Vec<Criterion> = at
+        let (judgeable, undecided_crits): (Vec<&Criterion>, Vec<&Criterion>) = at
             .submission_criteria
             .iter()
-            .filter(|c| criterion_uses_only_param(c, p))
-            .cloned()
-            .collect();
-        let mut undecided: Vec<String> = at
-            .submission_criteria
-            .iter()
-            .filter(|c| !criterion_uses_only_param(c, p))
-            .map(|c| c.code.clone())
-            .collect();
-
+            .partition(|c| criterion_uses_only_param(c, p));
+        let mut undecided: Vec<String> = undecided_crits.iter().map(|c| c.code.clone()).collect();
         let mut snap_at = at.clone();
-        snap_at.submission_criteria = judgeable.clone();
-        let snap = match load_snapshot(
+        snap_at.submission_criteria = judgeable.iter().copied().cloned().collect();
+        let snap = load_snapshot(
             ctx,
             set,
             schema,
-            &action_principal,
+            action_principal,
             &snap_at,
             &params,
             &None,
             &mut *source,
-        ) {
-            Ok(snap) => snap,
-            Err(Failure::Refused(r)) => {
-                blocked.push(blocked_refusal(name, &r));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-
-        let references =
-            match check_reference_inputs(&action_principal, &snap, at, &params, ctx.now) {
-                Ok(refs) => refs,
-                Err(Failure::Refused(r)) => {
-                    blocked.push(blocked_refusal(name, &r));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-
-        let mut first_blocked: Option<(String, String)> = None;
-        let mut crit_refused: Option<Value> = None;
+        )?;
+        let references = check_reference_inputs(action_principal, &snap, at, &params, ctx.now)?;
+        let mut first_blocked = None;
         let mut stale_ref = references.stale;
         let mut calls = FunctionCalls::default();
-
         for crit in &judgeable {
             let mut one_at = at.clone();
-            one_at.submission_criteria = vec![crit.clone()];
+            one_at.submission_criteria = vec![(*crit).clone()];
+            let run = FnRun {
+                source: &mut *source,
+                calls: &mut calls,
+                grants: action_principal.view(),
+            };
             match eval_criteria(
-                &action_principal,
+                action_principal,
                 set,
                 schema,
                 &snap,
@@ -3370,11 +3351,7 @@ fn action_options_bound(
                 &params,
                 &actor,
                 ctx.now,
-                Some(FnRun {
-                    source: &mut *source,
-                    calls: &mut calls,
-                    grants: action_principal.view(),
-                }),
+                Some(run),
             ) {
                 Ok((results, _, failed)) => {
                     if results
@@ -3386,142 +3363,110 @@ fn action_options_bound(
                         first_blocked = Some((crit.code.clone(), crit.message.clone()));
                     }
                 }
-                Err(Failure::Refused(r)) if r.code == "rule_value_stale" => {
-                    stale_ref = true;
-                }
-                Err(Failure::Refused(r)) => {
-                    crit_refused = Some(blocked_refusal(name, &r));
-                    break;
-                }
+                Err(Failure::Refused(r)) if r.code == "rule_value_stale" => stale_ref = true,
                 Err(Failure::Internal(ref i)) if i.code != "store_failure" => {
-                    undecided.push(crit.code.clone());
+                    undecided.push(crit.code.clone())
                 }
                 Err(e) => return Err(e),
             }
         }
-
-        if let Some(entry) = crit_refused {
-            blocked.push(entry);
-            continue;
-        }
         if stale_ref {
-            blocked.push(blocked_entry(name, "rule_value_stale", "rule_value_stale"));
-            continue;
+            return Ok(Some((
+                "blocked",
+                blocked_entry(name, "rule_value_stale", "rule_value_stale"),
+            )));
         }
-        if let Some((code, message)) = first_blocked {
-            blocked.push(blocked_entry(name, &code, message));
-            continue;
+        if let Some((code, msg)) = first_blocked {
+            return Ok(Some(("blocked", blocked_entry(name, &code, msg))));
         }
-
-        // Run the shared planner even when missing or undecided is non-empty
-        // (`partial = true`): every refusal that `{p: id}` and the action
-        // alone already cause belongs in `blocked` (`specs/ont/action-sql.md` R31).
+        // Run the shared planner even when missing or undecided is non-empty (R31).
         let partial = !missing.is_empty() || !undecided.is_empty();
         let needs_action_id = !partial
             || at.rules.iter().any(|r| {
-                [
-                    r.create_object.as_deref(),
-                    r.create_or_modify_object.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|t| {
-                    schema
-                        .object_types
-                        .get(t)
-                        .and_then(|ty| ty.primary_key.from.as_deref())
-                        == Some("$action_id")
-                })
+                [&r.create_object, &r.create_or_modify_object]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| {
+                        schema
+                            .object_types
+                            .get(t)
+                            .and_then(|ty| ty.primary_key.from.as_deref())
+                            == Some("$action_id")
+                    })
             });
-        let check_rest = || -> Result<(), Failure> {
-            let action_id = if needs_action_id {
-                let log_len = match cached_log_len {
-                    Some(n) => n,
-                    None => {
-                        let n = source.action_count()?;
-                        cached_log_len = Some(n);
-                        n
-                    }
-                };
-                let params_canon = canonical(&params_value);
-                let basis_json = Value::Array(references.basis.values().cloned().collect());
-                allocate_action_id(ctx.now, name, &params_canon, &basis_json, log_len, &None)
-            } else {
-                String::new()
+        let action_id = if needs_action_id {
+            let log_len = match cached_log_len {
+                Some(n) => n,
+                None => *cached_log_len.insert(source.action_count()?),
             };
-            let mut planner = Planner {
-                action_name: name.clone(),
-                principal: &action_principal,
-                schema,
-                set,
-                snap,
-                params: &params,
-                actor: &actor,
-                actor_values: BTreeMap::new(),
-                action_id,
-                now: ctx.now,
-                basis: BTreeMap::new(),
-                edit_index: 0,
-                planned: Vec::new(),
-                overlay: BTreeMap::new(),
-            };
-            augment_planner(&mut planner, at, ctx.snapshot_max_heads, &mut *source)?;
-            planner.plan_with_mode(
-                at,
-                Some(FnRun {
-                    source: &mut *source,
-                    calls: &mut calls,
-                    grants: action_principal.view(),
-                }),
-                partial,
-            )?;
-            if !partial {
-                check_planned(set, &planner)?;
-            }
-            Ok(())
+            let basis_json = Value::Array(references.basis.values().cloned().collect());
+            allocate_action_id(
+                ctx.now,
+                name,
+                &canonical(&params_value),
+                &basis_json,
+                log_len,
+                &None,
+            )
+        } else {
+            String::new()
         };
-        match check_rest() {
-            Ok(()) => {}
-            Err(Failure::Refused(r)) => {
-                blocked.push(blocked_refusal(name, &r));
+        plan_for(
+            name,
+            action_principal,
+            schema,
+            set,
+            snap,
+            &params,
+            &actor,
+            action_id,
+            ctx.now,
+            ctx.snapshot_max_heads,
+            at,
+            &mut *source,
+            &mut calls,
+            partial,
+        )?;
+        Ok(Some((
+            "ready",
+            json!({"action_type": name, "parameter": p, "missing": missing, "undecided": undecided}),
+        )))
+    };
+    for name in action_names {
+        let Some(at) = schema.action_types.get(name) else {
+            continue;
+        };
+        let action_principal = match admit_action(set, schema, name, roles) {
+            Ok(p) => p,
+            Err(Failure::Refused(r)) if matches!(r.code, "not_granted" | "action_forbidden") => {
+                if req.action_type.is_some() {
+                    blocked.push(blocked_refusal(name, &r));
+                }
                 continue;
             }
             Err(e) => return Err(e),
+        };
+        match eval_one(name, at, &action_principal) {
+            Ok(Some(("ready", v))) => ready.push(v),
+            Ok(Some(("blocked", v))) => blocked.push(v),
+            Ok(Some(("ambiguous", v))) => ambiguous.push(v),
+            Ok(_) => {}
+            Err(Failure::Refused(r)) => blocked.push(blocked_refusal(name, &r)),
+            Err(e) => return Err(e),
         }
-
-        ready.push(json!({
-            "action_type": name,
-            "parameter": p,
-            "missing": missing,
-            "undecided": undecided,
-        }));
     }
-
     let pins = pins_for(set, &schema.domain);
     let revision = principal.revision()?;
-    let mut result = json!({
-        "id": req.id,
-        "ready": ready,
-        "blocked": blocked,
-        "ambiguous": ambiguous,
-    });
+    let mut result =
+        json!({"id": req.id, "ready": ready, "blocked": blocked, "ambiguous": ambiguous});
     if req.action_type.is_none() {
         let mut omitted = 0usize;
         while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now)
             > MAX_OPTIONS_BYTES
         {
-            let popped = if result["ambiguous"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-            {
-                result["ambiguous"].as_array_mut().and_then(Vec::pop)
-            } else if result["blocked"].as_array().is_some_and(|a| !a.is_empty()) {
-                result["blocked"].as_array_mut().and_then(Vec::pop)
-            } else if result["ready"].as_array().is_some_and(|a| !a.is_empty()) {
-                result["ready"].as_array_mut().and_then(Vec::pop)
-            } else {
-                None
-            };
+            let popped = ["ambiguous", "blocked", "ready"]
+                .into_iter()
+                .find_map(|k| result[k].as_array_mut().and_then(Vec::pop));
             if popped.is_none() {
                 break;
             }
@@ -3763,40 +3708,31 @@ fn validate_with(
                 )
             }
         };
-        let mut planner = Planner {
-            action_name: req.action_type.clone(),
-            principal: &principal,
-            schema: &schema,
+        let (planned_edits, actor_values, planner_basis) = plan_for(
+            &req.action_type,
+            &principal,
+            &schema,
             set,
-            snap: snap.clone(),
-            params: &params,
-            actor: &actor,
-            actor_values: BTreeMap::new(),
+            snap.clone(),
+            &params,
+            &actor,
             action_id,
-            now: ctx.now,
-            basis: BTreeMap::new(),
-            edit_index: 0,
-            planned: Vec::new(),
-            overlay: BTreeMap::new(),
-        };
-        augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut *source)?;
-        edits = planner.plan_with(
+            ctx.now,
+            ctx.snapshot_max_heads,
             &at,
-            Some(FnRun {
-                source: &mut *source,
-                calls: &mut *calls,
-                grants: principal.view(),
-            }),
+            &mut *source,
+            &mut *calls,
+            false,
         )?;
-        check_planned(set, &planner)?;
+        edits = planned_edits;
         // R120: the edit of a rule that sets `$actor.role` shows the value;
         // the apply answer's and the log's edits keep their form.
-        for (i, values) in &planner.actor_values {
+        for (i, values) in &actor_values {
             if let Some(edit) = edits.get_mut(*i) {
                 edit["values"] = Value::Object(values.clone());
             }
         }
-        for b in planner.basis.values() {
+        for b in planner_basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
             }
@@ -5687,305 +5623,6 @@ mod tests {
             Failure::Internal(i) => assert_eq!(i.code, "store_failure"),
             other => panic!("expected store_failure, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn measure_action_options_finding_and_intent_on_work_schema() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::Instant;
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        struct WrapSource<'a> {
-            inner: crate::sql::SqlActionRead<'a>,
-            fetch_access: usize,
-            fetch_head: usize,
-            fetch_heads: usize,
-            fetch_heads_items: usize,
-            fetch_linked: usize,
-            fetch_scan: usize,
-            action_count: usize,
-            run_function: usize,
-        }
-        impl<'a> WrapSource<'a> {
-            fn new(inner: crate::sql::SqlActionRead<'a>) -> Self {
-                Self {
-                    inner,
-                    fetch_access: 0,
-                    fetch_head: 0,
-                    fetch_heads: 0,
-                    fetch_heads_items: 0,
-                    fetch_linked: 0,
-                    fetch_scan: 0,
-                    action_count: 0,
-                    run_function: 0,
-                }
-            }
-            fn est_sql_queries(&self) -> usize {
-                // file_access = 1 SELECT; file_head = 1 file_access + 1 head_after_access;
-                // fetch_heads = 1 batch SELECT per type (upper bound if fallback runs);
-                // fetch_linked = 1 candidate SELECT; fetch_scan = 1 scan SELECT;
-                // action_count = 1 COUNT(*) SELECT per domain (work has 1 domain).
-                self.fetch_access
-                    + 2 * self.fetch_head
-                    + self.fetch_heads
-                    + self.fetch_linked
-                    + self.fetch_scan
-                    + self.action_count
-                    + self.run_function
-            }
-        }
-        impl SnapshotSource for WrapSource<'_> {
-            fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
-                self.fetch_access += 1;
-                self.inner.fetch_access(id)
-            }
-            fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
-                self.fetch_head += 1;
-                self.inner.fetch_head(access)
-            }
-            fn fetch_heads(
-                &mut self,
-                accesses: &[HeadAccess],
-            ) -> Vec<Result<Option<SchemaHead>, Failure>> {
-                if !accesses.is_empty() {
-                    self.fetch_heads += 1;
-                    self.fetch_heads_items += accesses.len();
-                }
-                self.inner.fetch_heads(accesses)
-            }
-            fn fetch_linked(
-                &mut self,
-                ty: &str,
-                via: &str,
-                target: &Id,
-                scopes: &[Scope],
-                now: u64,
-                limit: usize,
-                after: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                self.fetch_linked += 1;
-                self.inner
-                    .fetch_linked(ty, via, target, scopes, now, limit, after)
-            }
-            fn fetch_scan(
-                &mut self,
-                ty: &str,
-                limit: usize,
-                after: Option<&Id>,
-            ) -> Result<Vec<HeadAccess>, Failure> {
-                self.fetch_scan += 1;
-                self.inner.fetch_scan(ty, limit, after)
-            }
-        }
-        impl ActionSource for WrapSource<'_> {
-            fn action_count(&mut self) -> Result<usize, Failure> {
-                self.action_count += 1;
-                self.inner.action_count()
-            }
-            fn runs_functions(&self) -> bool {
-                self.inner.runs_functions()
-            }
-            fn run_function(
-                &mut self,
-                schema: &Schema,
-                name: &str,
-                def: &FunctionDef,
-                args: &BTreeMap<String, Value>,
-                now: u64,
-                grants: &GrantView,
-            ) -> Result<Value, Failure> {
-                self.run_function += 1;
-                self.inner
-                    .run_function(schema, name, def, args, now, grants)
-            }
-            fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
-                self.inner.last_applied_seq(domain)
-            }
-        }
-
-        let work_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
-        let bytes = std::fs::read(&work_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", work_path.display()));
-        let dir = std::env::temp_dir().join(format!(
-            "ont-options-measure-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut store = ont_sql::Store::open(&dir).unwrap();
-        store
-            .install_schema(
-                &bytes,
-                &ont_sql::Install {
-                    installed_at: 1,
-                    ..ont_sql::Install::default()
-                },
-            )
-            .unwrap();
-        let schema = store.schema_set().schema("work").unwrap().clone();
-        let ns = schema.namespace.clone();
-        let scope = Scope::domain(ns.clone(), "work", BTreeMap::new()).unwrap();
-        let uid = rustix::process::getuid().as_raw();
-        std::fs::write(
-            dir.join(crate::principal::ROLES_FILE),
-            format!("{{\"principals\":{{\"uid:{uid}\":[\"lead\"]}}}}"),
-        )
-        .unwrap();
-        let mk_obs = |fields: BTreeMap<String, Knowledge>| {
-            serde_json::from_value::<ont_core::Observation>(json!({
-                "revision":"r0","source_revision":"s0","observed_at":1,"fresh_until":2_000_000_000u64,
-                "change":"initial","coverage":"complete","fields":fields,
-                "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
-            }))
-            .unwrap()
-        };
-        let req_ref = serde_json::to_value(Id {
-            object_type: "request".into(),
-            namespace: ns.clone(),
-            native_key: "req0".into(),
-        })
-        .unwrap();
-        store
-            .write("work", |w| {
-                for i in 0..1_000 {
-                    w.append(&ont_sql::Edit {
-                        object_type: "finding".into(),
-                        key: format!("f{i:04}"),
-                        scope: scope.clone(),
-                        observation: mk_obs(BTreeMap::from([
-                            ("kind".into(), Knowledge::Value(json!("note"))),
-                            ("detector".into(), Knowledge::Value(json!("test"))),
-                            ("summary".into(), Knowledge::Value(json!("demo"))),
-                            ("severity".into(), Knowledge::Value(json!("info"))),
-                            ("state".into(), Knowledge::Value(json!("open"))),
-                            (
-                                "first_seen_at".into(),
-                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-                            ),
-                            (
-                                "last_seen_at".into(),
-                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-                            ),
-                        ])),
-                        ingested_at: 10,
-                    })?;
-                    w.append(&ont_sql::Edit {
-                        object_type: "intent".into(),
-                        key: format!("i{i:04}"),
-                        scope: scope.clone(),
-                        observation: mk_obs(BTreeMap::from([
-                            ("outcome".into(), Knowledge::Value(json!("demo"))),
-                            ("first_user".into(), Knowledge::Value(json!("lead"))),
-                            ("origin".into(), Knowledge::Value(req_ref.clone())),
-                            ("status".into(), Knowledge::Value(json!("draft"))),
-                            (
-                                "amended_at".into(),
-                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-                            ),
-                        ])),
-                        ingested_at: 10,
-                    })?;
-                    w.append(&ont_sql::Edit {
-                        object_type: "unit".into(),
-                        key: format!("u{i:04}"),
-                        scope: scope.clone(),
-                        observation: mk_obs(BTreeMap::from([
-                            ("lane".into(), Knowledge::Value(json!("small"))),
-                            ("class".into(), Knowledge::Value(json!("plain"))),
-                            ("objective".into(), Knowledge::Value(json!("demo"))),
-                            ("state".into(), Knowledge::Value(json!("draft"))),
-                            (
-                                "added_at".into(),
-                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-                            ),
-                            (
-                                "amended_at".into(),
-                                Knowledge::Value(json!("2026-01-01T00:00:00Z")),
-                            ),
-                            ("rounds".into(), Knowledge::Value(json!(0))),
-                            ("writers".into(), Knowledge::Value(json!([]))),
-                        ])),
-                        ingested_at: 10,
-                    })?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        drop(store);
-
-        let now = 1_000_000u64;
-        let mut ctx = Context::new(dir.clone(), now);
-        ctx.role = Some("lead".into());
-        let identity = ctx.identity().unwrap();
-        let roles_path = dir.join(crate::principal::ROLES_FILE);
-        let roles = RoleResolver::new(&roles_path, &identity.principal, ctx.role.as_deref());
-
-        for (ty, key) in [("finding", "f0500"), ("intent", "i0500")] {
-            let oid = Id {
-                object_type: ty.into(),
-                namespace: ns.clone(),
-                native_key: key.into(),
-            };
-            let req = ActionOptionsRequest {
-                op: None,
-                id: oid,
-                action_type: None,
-            };
-            let t0 = Instant::now();
-            let ans = action_options_sql(&ctx, &req, &dir).unwrap();
-            let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let Answer::Enveloped { result, .. } = ans else {
-                panic!("expected enveloped");
-            };
-
-            let ro_store = crate::sql::open_read_only(&dir).unwrap();
-            let set = ro_store.schema_set().clone();
-            let obj_schema = set.schema_of(&req.id.object_type).unwrap().clone();
-            let principal = crate::sql::read_principal(&ctx, &dir, &set, &[&obj_schema]).unwrap();
-            let opened =
-                crate::sql::check_readable_for_options(&ctx, &ro_store, &req.id, &principal)
-                    .unwrap();
-            let inner = match opened {
-                Some((d, s)) => crate::sql::SqlActionRead::new_with_snapshot(&ro_store, d, s),
-                None => crate::sql::SqlActionRead::new(&ro_store),
-            };
-            let mut wrapped = WrapSource::new(inner);
-            let t1 = Instant::now();
-            let _ = action_options_bound(
-                &ctx,
-                &req,
-                &identity,
-                &set,
-                &obj_schema,
-                &principal,
-                &roles,
-                &mut wrapped,
-            )
-            .unwrap();
-            let bound_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            // check_readable_for_options runs 3 SELECTs (head_access + head + history).
-            let total_est_queries = 3 + wrapped.est_sql_queries();
-            eprintln!(
-                "measure {ty} (3000 rows): e2e_ms={e2e_ms:.2} bound_ms={bound_ms:.2} \
-                 ready={} blocked={} ambiguous={} \
-                 access={} head={} heads={}({}) linked={} scan={} count={} fn={} \
-                 est_sql_queries={total_est_queries} (3 precheck + {})",
-                result["ready"].as_array().unwrap().len(),
-                result["blocked"].as_array().unwrap().len(),
-                result["ambiguous"].as_array().unwrap().len(),
-                wrapped.fetch_access,
-                wrapped.fetch_head,
-                wrapped.fetch_heads,
-                wrapped.fetch_heads_items,
-                wrapped.fetch_linked,
-                wrapped.fetch_scan,
-                wrapped.action_count,
-                wrapped.run_function,
-                wrapped.est_sql_queries(),
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // spec: specs/ont/action-sql.md#R8

@@ -2019,7 +2019,8 @@ fn action_options_categories_fn_failure_and_validate_parity() {
                 "properties": {
                     "state": {"type": "string", "required": true},
                     "label": {"type": "string", "required": true},
-                    "opt_prop": {"type": "string", "required": false}
+                    "opt_prop": {"type": "string", "required": false},
+                    "opt_ref": {"type": {"ref": "other"}, "required": false}
                 }
             },
             "other": {
@@ -2123,6 +2124,28 @@ fn action_options_categories_fn_failure_and_validate_parity() {
                 "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
                 "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
             },
+            "stale_set_ref_missing": {
+                "parameters": {
+                    "item": {"type": {"ref": "item"}, "required": true},
+                    "reason": {"type": "string", "required": true}
+                },
+                "rules": [{"set_reference": {"object_type": "item", "property": "opt_ref", "value": "$item.opt_ref"}}]
+            },
+            "stale_and_fail": {
+                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                "submission_criteria": [
+                    {"code": "must_be_closed", "message": "Must be closed.", "all": [{"eq": ["$item.state", "closed"]}]}
+                ],
+                "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
+            },
+            "stale_and_refuse_and_fail": {
+                "parameters": {"item": {"type": {"ref": "item"}, "required": true}},
+                "submission_criteria": [
+                    {"code": "must_be_closed", "message": "Must be closed.", "all": [{"eq": ["$item.state", "closed"]}]},
+                    {"code": "fn_broken", "message": "Function broken.", "all": [{"eq": [{"fn": "fn_bad", "args": {}}, 1]}]}
+                ],
+                "rules": [{"modify_object": "item", "set": {"label": "$item.label"}}]
+            },
             "other_only_action": {
                 "parameters": {"other": {"type": {"ref": "other"}, "required": true}},
                 "rules": [{"modify_object": "other", "set": {"label": "x"}}]
@@ -2168,6 +2191,7 @@ fn action_options_categories_fn_failure_and_validate_parity() {
             "actions": [
                 "ready_clean", "blocked_first", "needs_other", "ambiguous_pair",
                 "fn_ok_action", "fn_fail_action", "missing_prop_action", "stale_rule_action",
+                "stale_set_ref_missing", "stale_and_fail", "stale_and_refuse_and_fail",
                 "other_only_action", "opt_param_crit_action", "iface_ready_action",
                 "create_existing_key", "create_skippable_set", "opt_ref_only"
             ],
@@ -2333,18 +2357,84 @@ fn action_options_categories_fn_failure_and_validate_parity() {
         }
     }
 
-    // Stale reference in a rule blocks the action instead of claiming ready.
+    // R31: stale value in set, set_reference (with non-empty missing), and order:
+    // (1) refusal > (2) rule_value_stale > (3) first failing criterion.
     let stale_req = serde_json::to_vec(&json!({"id": id_json("item", "stale1")})).unwrap();
     let sout = t.outcome(true, &["action", "options"], &stale_req);
     assert_eq!(sout.code, 0, "{}", sout.stdout);
     let sans: Value = serde_json::from_str(sout.stdout.trim()).unwrap();
+    let sblocked = sans["result"]["blocked"].as_array().unwrap();
     assert_eq!(
-        find(
-            sans["result"]["blocked"].as_array().unwrap(),
-            "stale_rule_action"
-        )["code"],
+        find(sblocked, "stale_rule_action")["code"],
         "rule_value_stale"
     );
+    assert_eq!(
+        find(sblocked, "stale_set_ref_missing")["code"],
+        "rule_value_stale"
+    );
+    assert_eq!(find(sblocked, "stale_and_fail")["code"], "rule_value_stale");
+    assert_eq!(
+        find(sblocked, "stale_and_refuse_and_fail")["code"],
+        "function_answer_invalid"
+    );
+    // R31: message fallback yields a non-empty message (hint/rule/code when message absent).
+    let mp = find(blocked, "missing_prop_action");
+    assert!(
+        mp["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{mp}"
+    );
+
+    // R29: store selection (--store DIR, both flags, legacy default, symlink, non-directory).
+    let body = serde_json::to_vec(&json!({"op": "action_options", "id": item_id})).unwrap();
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        ont::run(&args, body.as_slice(), 0, 0)
+    };
+    let dir_s = t.dir().display().to_string();
+    let now_s = NOW.to_string();
+    let via_store = run(&["--store", &dir_s, "--now", &now_s, "action", "options"]);
+    assert_eq!(
+        via_store.code, 0,
+        "{}{}",
+        via_store.stdout, via_store.stderr
+    );
+    let both = run(&[
+        "--store",
+        &dir_s,
+        "--sql-store",
+        &dir_s,
+        "action",
+        "options",
+    ]);
+    assert_eq!(both.code, 2, "{}", both.stdout);
+    assert_eq!(
+        serde_json::from_str::<Value>(both.stdout.trim()).unwrap()["field"],
+        "--sql-store"
+    );
+    let legacy = run(&["--store", ont::LEGACY_DEFAULT_STORE, "action", "options"]);
+    assert_eq!(legacy.code, 2, "{}", legacy.stdout);
+    let legacy_v: Value = serde_json::from_str(legacy.stdout.trim()).unwrap();
+    assert_eq!(
+        (legacy_v["code"].as_str(), legacy_v["field"].as_str()),
+        (Some("store_format_old"), Some("--store")),
+        "{legacy_v}"
+    );
+    let link = t.root.join("link");
+    std::os::unix::fs::symlink(t.dir(), &link).unwrap();
+    let file = t.root.join("plain");
+    std::fs::write(&file, b"x").unwrap();
+    let (link_s, file_s) = (link.display().to_string(), file.display().to_string());
+    for (flag, path, expected) in [
+        ("--store", link_s.as_str(), "store_path_is_symlink"),
+        ("--sql-store", link_s.as_str(), "store_path_is_symlink"),
+        ("--store", file_s.as_str(), "store_not_found"),
+        ("--sql-store", file_s.as_str(), "store_not_found"),
+    ] {
+        let out = run(&[flag, path, "action", "options"]);
+        assert_eq!(out.code, 2, "{flag} {path}: {}", out.stdout);
+        let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        assert_eq!(v["code"], expected, "{flag} {path}: {v}");
+    }
 
     // Writes nothing: no action_log row, no fn_calls row, no busy.jsonl file.
     let conn = Connection::open_with_flags(
