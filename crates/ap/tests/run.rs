@@ -14502,7 +14502,6 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
 // spec: specs/ap/run-limits.md#R5
 // spec: specs/ap/run-limits.md#R6
 // spec: specs/ap/run-limits.md#R10
-// spec: specs/ap/run-limits.md#R12
 // spec: specs/ap/run-limits.md#R16
 // spec: specs/ap/run.md#R47
 // spec: specs/ap/run.md#R50
@@ -14706,8 +14705,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         ])
         .status();
     if probe.is_ok_and(|s| s.success()) {
-        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI)
-        // AND for an R12 allow-list check view!
+        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI).
         let sep = c_after.iter().position(|w| w == "--").unwrap();
         let mut live_args = c_after[1..=sep].to_vec();
         // Recreate scratch and door mountpoint targets so the recorded argv mounts cleanly.
