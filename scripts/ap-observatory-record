@@ -455,6 +455,15 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
         findings.sort(key=lambda x: x["key"])
     return heads_ok, alerts_ok, heads_data, findings
 
+def synthetic_pane_session(agent: dict, directory: str | None) -> str | None:
+    # R5: stable synthetic session key for Herdr agents with agent_session=None (e.g., AGY Leads)
+    pane_id = ne_str(agent.get("pane_id"))
+    term_id = ne_str(agent.get("terminal_id"))
+    if pane_id is None and term_id is None:
+        return None
+    parts = [term_id or "", pane_id or "", directory or ""]
+    return "pane-" + hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:16]
+
 def collect_panes() -> tuple[bool, list[dict] | None]:
     rc, out = run_cmd(["herdr", "agent", "list"])
     if rc != 0 or not out: return False, None
@@ -465,16 +474,20 @@ def collect_panes() -> tuple[bool, list[dict] | None]:
     panes_ok, panes = True, []
     for a in agents:
         if not isinstance(a, dict): panes_ok = False; continue
+        directory = work_dir(a.get("cwd"), False)
         ag_s = a.get("agent_session")
-        if ag_s is None: continue
-        if not isinstance(ag_s, dict): panes_ok = False; continue
-        rv = ag_s.get("value")
-        if rv is None or rv == "": continue
-        sess = norm_key(rv)
-        if sess is None: panes_ok = False; continue
+        if ag_s is None:
+            sess = synthetic_pane_session(a, directory)
+            if sess is None: continue
+        else:
+            if not isinstance(ag_s, dict): panes_ok = False; continue
+            rv = ag_s.get("value")
+            if rv is None or rv == "": continue
+            sess = norm_key(rv)
+            if sess is None: panes_ok = False; continue
         rs, raw_name = a.get("agent_status"), a.get("terminal_title_stripped")
         name = raw_name if parse_lead(raw_name) is not None else None
-        panes.append({"session": sess, "name": name, "state": rs if rs in PANE_STATES else "unknown", "directory": work_dir(a.get("cwd"), False)})
+        panes.append({"session": sess, "name": name, "state": rs if rs in PANE_STATES else "unknown", "directory": directory})
     panes.sort(key=lambda x: x["session"])
     return panes_ok, panes
 
@@ -1148,6 +1161,7 @@ def project_inputs(inputs: dict) -> dict:
         latest[ik], w_sts[ik], w_now[ik] = newest or (fmt_ts(cd) if cd else ""), st_objs, (best_nr[2] if best_nr else (best_r[1] if best_r else None))
     work_keys = sorted(sorted(cands, key=lambda k: (latest[k], ""), reverse=True)[:MAX_WORKS]) if len(cands) > MAX_WORKS else sorted(cands)
     work_idx = {k: i for i, k in enumerate(work_keys)}
+    open_folded = sum(1 for ik, it in intent_by_key.items() if it["status"] in OPEN_STATUSES and ik not in work_idx)
 
     # R11: leads (living panes + gone roles leading a kept work)
     sess_role: dict[str, str] = {}
@@ -1303,7 +1317,7 @@ def project_inputs(inputs: dict) -> dict:
         "waits": waits, "gate": gate_o,
         "hosts": {"server": srv_o, "pc": pc_o, "cloud": cl_o}, "alerts": alerts_o,
         "totals": {"words": len(valid_reqs), "words_without_work": sum(1 for ik in valid_reqs if ik is None), "runs": len(runs), "reviews": t_rev, "merges": t_mer, "installs": t_inst, "refused": refused_total, "decisions": t_dec, "closed": t_cls},
-        "explained": explained_o, "road": road_o, "unexplained": unexplained_o,
+        "explained": explained_o, "road": road_o, "unexplained": unexplained_o, "open_folded": open_folded,
     }
 
 def serialize_record(record: dict) -> bytes:

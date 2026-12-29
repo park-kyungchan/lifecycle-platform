@@ -2327,7 +2327,7 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
                         "agents": [
                             {"agent_status": "working", "terminal_title_stripped": "lead-none-1", "cwd": "/tmp"},
                             {"agent_session": {"value": ""}, "agent_status": "working", "terminal_title_stripped": "lead-none-2", "cwd": "/tmp"},
-                            {"agent_session": None, "agent_status": "working", "terminal_title_stripped": "lead-none-3", "cwd": "/tmp"},
+                            {"agent_session": None, "pane_id": "w9:p1", "terminal_id": "term_agy_1", "agent_status": "working", "terminal_title_stripped": "lead-none-3", "cwd": "/root/workspace/work/ws-agy-lead"},
                         ]
                     }
                 }
@@ -2341,6 +2341,11 @@ class TestCollectAndPrivacy(ObservatoryTestBase):
         self.assertTrue(smap_c["store_heads"], smap_c)
         self.assertTrue(smap_c["alerts"], smap_c)
         self.assertTrue(smap_c["panes"], smap_c)
+        expected_sess = "pane-" + hashlib.sha256(b"term_agy_1\x00w9:p1\x00ws-agy-lead").hexdigest()[:16]
+        self.assertEqual(
+            inp_clean["panes"],
+            [{"session": expected_sess, "name": "lead-none-3", "state": "working", "directory": "ws-agy-lead"}],
+        )
         row_p = inp_clean["log"][0]["p"]
         self.assertIsNone(row_p["intent"])
         self.assertIsNone(row_p["repository"])
@@ -5516,6 +5521,148 @@ class TestTimerRest(ObservatoryTestBase):
                     with self.assertRaises(SystemExit) as ctx:
                         mod.main(bad_cmd)
                 self.assertEqual(ctx.exception.code, 2)
+
+
+class TestObservatoryStage1aBackend(ObservatoryTestBase):
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R11
+    def test_agy_pane_without_agent_session_gets_stable_key_and_projects_lead(self) -> None:
+        self.set_ont_fixture(
+            {
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-agy", {"status": "confirmed", "directory": "/root/workspace/work/ws-agy-lead"}),
+                    ]
+                },
+                "log_applied_rows": [
+                    make_ont_log_row("row-agy", "2026-12-25T10:00:00Z", "draft_intent", parameters={"intent": "w-agy"}),
+                ],
+            }
+        )
+        self.set_herdr_fixture(
+            {
+                "payload": {
+                    "result": {
+                        "agents": [
+                            {
+                                "pane_id": "w93:pP",
+                                "terminal_id": "term_663ae8c903b3831",
+                                "agent_session": None,
+                                "agent_status": "idle",
+                                "terminal_title_stripped": "lead-agy-1",
+                                "cwd": "/root/workspace/work/ws-agy-lead",
+                            },
+                            {
+                                "pane_id": "w93:pQ",
+                                "agent_session": None,
+                                "agent_status": "working",
+                                "terminal_title_stripped": SENTINEL_SENTENCE,
+                                "cwd": "/root/workspace/work/ws-other",
+                            },
+                            {
+                                "terminal_id": "term_only_1",
+                                "agent_session": None,
+                                "agent_status": "blocked",
+                                "terminal_title_stripped": None,
+                                "cwd": "/tmp",
+                            },
+                            {
+                                "agent_session": None,
+                                "agent_status": "working",
+                                "terminal_title_stripped": "lead-no-ids-1",
+                                "cwd": "/tmp",
+                            },
+                            make_herdr_agent("claude-sess-1", "lead-claude-1", state="working", cwd="/root/workspace/work/ws-claude"),
+                        ]
+                    }
+                }
+            }
+        )
+        res1, inp1 = self.collect()
+        res2, inp2 = self.collect()
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        assert inp1 is not None and inp2 is not None
+        self.assertTrue({s["id"]: s["ok"] for s in inp1["sources"]}["panes"])
+        self.assertEqual(inp1["panes"], inp2["panes"])
+        panes_by_dir = {p["directory"]: p for p in inp1["panes"]}
+        self.assertEqual(set(panes_by_dir), {"ws-agy-lead", "ws-other", None, "ws-claude"})
+        agy = panes_by_dir["ws-agy-lead"]
+        expected_agy = "pane-" + hashlib.sha256(b"term_663ae8c903b3831\x00w93:pP\x00ws-agy-lead").hexdigest()[:16]
+        self.assertEqual(agy, {"session": expected_agy, "name": "lead-agy-1", "state": "idle", "directory": "ws-agy-lead"})
+        self.assertTrue(panes_by_dir["ws-other"]["session"].startswith("pane-"))
+        self.assertIsNone(panes_by_dir["ws-other"]["name"])
+        self.assertTrue(panes_by_dir[None]["session"].startswith("pane-"))
+        self.assertIsNone(panes_by_dir[None]["name"])
+        self.assertEqual(panes_by_dir["ws-claude"]["session"], "claude-sess-1")
+        self.assertEqual(panes_by_dir["ws-claude"]["name"], "lead-claude-1")
+        self.assertNotIn(SENTINEL_SENTENCE, res1.stdout)
+        saved_names = json.loads((self.state / "names.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_names[expected_agy], "lead-agy-1")
+        self.assertEqual(saved_names["claude-sess-1"], "lead-claude-1")
+
+        rec_res = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(rec_res.returncode, 0, rec_res.stderr)
+        rec = json.loads(self.out.read_text(encoding="utf-8"))
+        lead_names = {ld["name"]: ld for ld in rec["leads"]}
+        self.assertIn("lead-agy-1", lead_names)
+        self.assertIn("lead-claude-1", lead_names)
+        self.assertEqual(lead_names["lead-agy-1"]["state"], "idle")
+        self.assertEqual(lead_names["lead-agy-1"]["works"], [0])
+
+    # spec: specs/ap/observatory.md#R10
+    # spec: specs/ap/observatory.md#R28
+    def test_open_folded_counts_omitted_open_intents_and_schema_allows_optional(self) -> None:
+        # 1) Omitted only by activity window (closed quiet intent must NOT count).
+        intents_win = [
+            make_intent("w-active", status="confirmed"),
+            make_intent("w-quiet-draft", status="draft"),
+            make_intent("w-quiet-assumed", status="assumed"),
+            make_intent("w-quiet-confirmed", status="confirmed"),
+            make_intent("w-old-closed", status="met", closed_at="2026-12-20T00:00:00Z"),
+        ]
+        log_win = [make_log_row("r1", "2026-12-25T10:00:00Z", "draft_intent", p={"intent": "w-active"})]
+        _, rec_win = self.project(make_inputs(intents=intents_win, log=log_win))
+        self.assertEqual([w["key"] for w in rec_win["works"]], ["w-active"])
+        self.assertEqual(rec_win["open_folded"], 3)
+
+        # 2) Combined: 18 active open intents (2 dropped by MAX_WORKS=16) + 2 quiet open intents + 1 quiet closed.
+        intents_cap = [make_intent(f"w-a-{i:02d}", status="confirmed") for i in range(18)] + [
+            make_intent("w-q-1", status="draft"),
+            make_intent("w-q-2", status="assumed"),
+            make_intent("w-closed-cap", status="retired", closed_at="2026-12-20T00:00:00Z"),
+        ]
+        log_cap = [
+            make_log_row(f"rc-{i:02d}", at_offset("2026-12-25T02:00:00Z", minutes=i), "draft_intent", p={"intent": f"w-a-{i:02d}"})
+            for i in range(18)
+        ]
+        _, rec_cap = self.project(make_inputs(intents=intents_cap, log=log_cap))
+        self.assertEqual(len(rec_cap["works"]), 16)
+        self.assertEqual(rec_cap["open_folded"], 4)
+
+        # 3) Zero when all open intents are visible in works.
+        _, rec_zero = self.project(make_inputs(intents=[make_intent("w-only", status="confirmed")], log=[make_log_row("rz", "2026-12-25T10:00:00Z", "draft_intent", p={"intent": "w-only"})]))
+        self.assertEqual(rec_zero["open_folded"], 0)
+
+        # 4) Schema: key order, backward compatible without open_folded, rejects invalid values.
+        self.assertEqual(_keys_in_schema_order(rec_cap, self.schema_data), [])
+        old_rec = make_valid_record()
+        self.assertNotIn("open_folded", old_rec)
+        for label, doc, exp_rc in (
+            ("missing", old_rec, 0),
+            ("zero", {**old_rec, "open_folded": 0}, 0),
+            ("positive", {**old_rec, "open_folded": 11}, 0),
+            ("negative", {**old_rec, "open_folded": -1}, 1),
+            ("string", {**old_rec, "open_folded": "11"}, 1),
+            ("bool", {**old_rec, "open_folded": True}, 1),
+            ("float", {**old_rec, "open_folded": 1.5}, 1),
+            ("null", {**old_rec, "open_folded": None}, 1),
+        ):
+            with self.subTest(open_folded=label):
+                fp = self.root / f"of-{label}.json"
+                fp.write_text(json.dumps(doc), encoding="utf-8")
+                chk = self.run_cli(["check", str(fp)])
+                self.assertEqual(chk.returncode, exp_rc, f"{label}: {chk.stderr}")
 
 
 if __name__ == "__main__":

@@ -1197,6 +1197,10 @@
      "type": "null"
     }
    ]
+  },
+  "open_folded": {
+   "type": "integer",
+   "minimum": 0
   }
  }
 }
