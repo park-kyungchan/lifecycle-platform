@@ -304,7 +304,7 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
         }
         "store_busy" => "Another writer holds the SQLite lock; retry shortly.",
         "store_commit_unknown" => {
-            "The action may be recorded. Repeat it with the same request_id, or look in ont log."
+            "The commit may be recorded. Check the store before repeating; repeat only with the same request_id if one was given."
         }
         "store_frozen" => {
             "Store writes are frozen by freeze.json during cutover; reads remain available until the operator removes freeze.json."
@@ -442,7 +442,7 @@ mod tests {
                 assert_eq!(
                     r.extra.get("hint").and_then(Value::as_str),
                     Some(
-                        "The action may be recorded. Repeat it with the same request_id, or look in ont log."
+                        "The commit may be recorded. Check the store before repeating; repeat only with the same request_id if one was given."
                     )
                 );
             }

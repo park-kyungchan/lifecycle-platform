@@ -1086,6 +1086,17 @@ fn busy_jsonl_rewrite_keeps_locked_lines_and_uses_temp_file() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     std::fs::remove_file(&tmp).unwrap();
 
+    // A hard link at busy.jsonl.new is refused without truncating or overwriting the target.
+    let linked = t.root.join("linked.txt");
+    std::fs::write(&linked, b"keep-hardlink").unwrap();
+    std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&linked, &tmp).unwrap();
+    let (code, ans) = t.validate(json!({"action_type":"create_tag","parameters":{"label":"v"}}));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(std::fs::read_to_string(t.busy()).unwrap(), expected_kept);
+    assert_eq!(std::fs::read_to_string(&linked).unwrap(), "keep-hardlink");
+    std::fs::remove_file(&tmp).unwrap();
+
     // A wrong-mode busy.jsonl.new is refused without modifying busy.jsonl.
     std::fs::write(&tmp, b"stale").unwrap();
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();

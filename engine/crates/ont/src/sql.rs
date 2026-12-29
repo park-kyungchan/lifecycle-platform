@@ -368,6 +368,7 @@ fn import_busy_with(
         return;
     };
     if !tmp_meta.is_file()
+        || tmp_meta.nlink() != 1
         || tmp_meta.permissions().mode() & 0o777 != 0o600
         || tmp_meta.uid() != caller_uid
     {

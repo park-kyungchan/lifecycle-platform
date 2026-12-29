@@ -387,7 +387,12 @@ fn cstr(out: &mut Vec<u8>, text: &str) -> Result<(), PgError> {
 }
 
 fn parse_error(body: &[u8]) -> PgError {
+    parse_error_with_severity(body).0
+}
+
+fn parse_error_with_severity(body: &[u8]) -> (PgError, bool) {
     let (mut code, mut message) = (String::new(), String::new());
+    let (mut non_local, mut local) = (None, None);
     let mut fields = Body(body);
     while let Some((&kind, _)) = fields.0.split_first() {
         if kind == 0 || fields.take(1).is_err() {
@@ -397,10 +402,13 @@ fn parse_error(body: &[u8]) -> PgError {
         match kind {
             b'C' => code = value,
             b'M' => message = value,
+            b'V' if !value.is_empty() => non_local = Some(value),
+            b'S' if !value.is_empty() => local = Some(value),
             _ => {}
         }
     }
-    PgError::server(&code, &message)
+    let nonfatal = non_local.as_deref().or(local.as_deref()) == Some("ERROR");
+    (PgError::server(&code, &message), nonfatal)
 }
 
 /// The socket of a connection: TCP (R2) or a Unix socket (R35).
@@ -641,6 +649,7 @@ pub struct PgConn {
     writer: Stream,
     status: u8,
     broken: bool,
+    last_error_nonfatal: bool,
     suspended: bool,
     parameters: Vec<(String, String)>,
     prepared: HashMap<StmtKey, PreparedStmt>,
@@ -688,6 +697,7 @@ impl PgConn {
             writer,
             status: b'I',
             broken: false,
+            last_error_nonfatal: false,
             suspended: false,
             parameters: Vec::new(),
             prepared: HashMap::new(),
@@ -1197,13 +1207,17 @@ impl PgConn {
         if self.broken {
             return Err(PgError::client("connection is broken"));
         }
+        self.last_error_nonfatal = false;
         match self.simple_query_inner("COMMIT") {
             Ok(sets) => match sets.last().map(|r| r.command.as_str()) {
-                Some("COMMIT") => Ok(()),
+                Some("COMMIT") if self.status == b'I' => Ok(()),
+                Some("COMMIT") => Err(PgError::client(
+                    "connection did not return to idle at commit",
+                )),
                 _ => Err(PgError::client("transaction was rolled back at commit")),
             },
             Err(mut e) => {
-                if self.broken {
+                if self.broken && !self.last_error_nonfatal {
                     e.code = "store_commit_unknown";
                 }
                 Err(e)
@@ -1254,6 +1268,7 @@ impl PgConn {
         let mut sets = Vec::new();
         let mut current = PgRows::default();
         let mut error = None;
+        self.last_error_nonfatal = false;
         loop {
             let (tag, body) = match self.read() {
                 Ok(frame) => frame,
@@ -1422,7 +1437,11 @@ impl PgConn {
             }
             b'I' => sets.push(std::mem::take(current)),
             b'E' => {
-                error.get_or_insert_with(|| parse_error(body));
+                if error.is_none() {
+                    let (err, nonfatal) = parse_error_with_severity(body);
+                    self.last_error_nonfatal = nonfatal;
+                    *error = Some(err);
+                }
             }
             _ => return Err(PgError::client("protocol violation: unexpected message")),
         }
