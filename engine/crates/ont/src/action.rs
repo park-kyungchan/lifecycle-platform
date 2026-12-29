@@ -19,6 +19,35 @@ use std::path::Path;
 
 pub use crate::store_types::NEVER_STALE as FRESH_UNTIL_MAX;
 
+/// Maximum enveloped byte length of an `action options` answer before
+/// omitting entries and pointing to `action_type`.
+pub const MAX_OPTIONS_BYTES: usize = 6_000;
+
+/// The request of `action options` (`specs/ont/action-sql.md` R29): what can
+/// be done with one object now, and what holds back the rest.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionOptionsRequest {
+    #[serde(default)]
+    pub op: Option<String>,
+    pub id: Id,
+    #[serde(default)]
+    pub action_type: Option<String>,
+}
+impl ActionOptionsRequest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        let req: Self = crate::cli::parse_request(bytes)?;
+        if req.op.as_deref().is_some_and(|op| op != "action_options") {
+            return Err(Refusal::input(
+                "invalid_request",
+                "/op",
+                "must be action_options when non-null",
+            ));
+        }
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListActionsRequest {
@@ -2979,6 +3008,427 @@ fn list_actions_bound(
         pins,
         revision: principal.revision()?,
         result: json!({"actions":actions}),
+    })
+}
+
+/// Whether every `$name` inside a JSON value is `param` or `now`.
+fn value_uses_only_param(v: &Value, param: &str) -> bool {
+    match v {
+        Value::String(s) => match s.strip_prefix('$') {
+            Some(rest) => {
+                let name = rest.split_once('.').map_or(rest, |(n, _)| n);
+                name == param || name == "now"
+            }
+            None => true,
+        },
+        Value::Array(items) => items.iter().all(|x| value_uses_only_param(x, param)),
+        Value::Object(map) => map.values().all(|x| value_uses_only_param(x, param)),
+        _ => true,
+    }
+}
+
+/// Whether a criterion's conditions reference no `$name` other than `param`
+/// and `$now` (`specs/ont/action-sql.md` R29).
+fn criterion_uses_only_param(crit: &Criterion, param: &str) -> bool {
+    [&crit.all, &crit.any, &crit.none]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .all(|c| {
+            serde_json::to_value(c)
+                .ok()
+                .is_some_and(|v| value_uses_only_param(&v, param))
+        })
+}
+
+fn blocked_entry(name: &str, code: &str, message: impl Into<String>) -> Value {
+    json!({"action_type": name, "code": code, "message": message.into()})
+}
+
+fn blocked_refusal(name: &str, r: &Refusal) -> Value {
+    let message = r
+        .extra
+        .get("message")
+        .or_else(|| r.extra.get("hint"))
+        .or_else(|| r.extra.get("rule"))
+        .and_then(Value::as_str)
+        .unwrap_or(r.code);
+    blocked_entry(name, r.code, message)
+}
+
+/// `action options` on the SQL store directory `ctx.store`.
+pub fn action_options(ctx: &Context, req: &ActionOptionsRequest) -> Result<Answer, Failure> {
+    action_options_sql(ctx, req, &ctx.store)
+}
+
+/// Read-only `action options` on the SQL store core under `dir`
+/// (`specs/ont/action-sql.md` R29, R30). Writes no row, imports no
+/// `busy.jsonl`, holds no writer lock, and refuses missing or unreadable
+/// objects exactly as `ont get` does.
+pub fn action_options_sql(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    action_options_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionOptions, f))
+}
+
+fn action_options_sql_inner(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    let store = crate::sql::open_read_only(dir)?;
+    let set = store.schema_set().clone();
+    let obj_schema = set.schema_of(&req.id.object_type).cloned();
+    if let Some(schema) = &obj_schema
+        && role_checked(schema)
+    {
+        if let Some(role) = ctx.role.as_deref()
+            && !valid_actor_field(role)
+        {
+            return Err(invalid_actor_field("/role").into());
+        }
+        if let Some(server) = ctx.server_role.as_ref().map(Option::as_deref)
+            && server != ctx.role.as_deref()
+        {
+            return Err(crate::principal::role_not_admitted("not_server_role").into());
+        }
+    }
+    let schema_refs: Vec<&Schema> = obj_schema.iter().collect();
+    let principal = crate::sql::read_principal(ctx, dir, &set, &schema_refs)?;
+    let opened = crate::sql::check_readable_for_options(ctx, &store, &req.id, &principal)?;
+    let Some(schema) = obj_schema else {
+        return Err(Refusal::new(ont_core::Error::Unavailable.code()).into());
+    };
+    if let Some(name) = &req.action_type
+        && !schema.action_types.contains_key(name)
+    {
+        return Err(Refusal::input(
+            "unknown_action",
+            "/action_type",
+            "an installed action type; use action list",
+        )
+        .into());
+    }
+    let identity = ctx.identity()?;
+    check_actor_bounds(ctx, &None, &None)?;
+    let roles = RoleResolver::new(
+        &dir.join(crate::principal::ROLES_FILE),
+        &identity.principal,
+        ctx.role.as_deref(),
+    )
+    .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
+    let mut source = match opened {
+        Some((domain, snap)) => crate::sql::SqlActionRead::new_with_snapshot(&store, domain, snap),
+        None => crate::sql::SqlActionRead::new(&store),
+    };
+    action_options_bound(
+        ctx,
+        req,
+        &identity,
+        &set,
+        &schema,
+        &principal,
+        &roles,
+        &mut source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_options_bound(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    identity: &EngineIdentity,
+    set: &SchemaSet,
+    schema: &Schema,
+    principal: &Principal,
+    roles: &RoleResolver<'_>,
+    source: &mut dyn ActionSource,
+) -> Result<Answer, Failure> {
+    let actor = actor_json(ctx, identity, &None, &None);
+    let id_value = serde_json::to_value(&req.id)
+        .map_err(|_| Failure::Internal(internal!("id_serialize_failed")))?;
+    let mut ready = Vec::new();
+    let mut blocked = Vec::new();
+    let mut ambiguous = Vec::new();
+
+    let action_names: Vec<&String> = match &req.action_type {
+        Some(name) => schema
+            .action_types
+            .get_key_value(name)
+            .map(|(k, _)| k)
+            .into_iter()
+            .collect(),
+        None => schema.action_types.keys().collect(),
+    };
+
+    for name in action_names {
+        let Some(at) = schema.action_types.get(name) else {
+            continue;
+        };
+        let action_principal = match admit_action(set, schema, name, roles) {
+            Ok(p) => p,
+            Err(Failure::Refused(r)) if matches!(r.code, "not_granted" | "action_forbidden") => {
+                // Without action_type, omit ungranted actions (matching action list).
+                // When the caller explicitly names action_type, report why it is blocked.
+                if req.action_type.is_some() {
+                    blocked.push(blocked_refusal(name, &r));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let admitting: Vec<String> = at
+            .parameters
+            .iter()
+            .filter(|(_, p)| {
+                p.required
+                    && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
+            })
+            .map(|(pname, _)| pname.clone())
+            .collect();
+        if admitting.is_empty() {
+            continue;
+        }
+        if admitting.len() > 1 {
+            ambiguous.push(json!({"action_type": name, "parameters": admitting}));
+            continue;
+        }
+        let p = &admitting[0];
+        let missing: Vec<Value> = at
+            .parameters
+            .iter()
+            .filter(|(pname, def)| def.required && *pname != p)
+            .map(|(pname, def)| json!({"name": pname, "type": def.ty}))
+            .collect();
+
+        if let Err(Failure::Refused(r)) =
+            check_create_keys(schema, at, name).and_then(|()| check_rule_targets(schema, at, name))
+        {
+            blocked.push(blocked_refusal(name, &r));
+            continue;
+        }
+
+        let mut params = BTreeMap::new();
+        params.insert(p.clone(), id_value.clone());
+        let params_value =
+            Value::Object(params.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        if missing.is_empty()
+            && let Err(Failure::Refused(r)) = check_parameters_size(&params_value)
+                .and_then(|()| validate_parameters(schema, at, &params_value).map(|_| ()))
+        {
+            blocked.push(blocked_refusal(name, &r));
+            continue;
+        }
+
+        let judgeable: Vec<Criterion> = at
+            .submission_criteria
+            .iter()
+            .filter(|c| criterion_uses_only_param(c, p))
+            .cloned()
+            .collect();
+        let mut undecided: Vec<String> = at
+            .submission_criteria
+            .iter()
+            .filter(|c| !criterion_uses_only_param(c, p))
+            .map(|c| c.code.clone())
+            .collect();
+
+        let mut first_blocked: Option<(String, String)> = None;
+        let mut stale_ref = false;
+        let mut calls = FunctionCalls::default();
+        let mut loaded_snap: Option<Snapshot> = None;
+
+        if !judgeable.is_empty() || missing.is_empty() {
+            let mut snap_at = at.clone();
+            snap_at.submission_criteria = judgeable.clone();
+            match load_snapshot(
+                ctx,
+                set,
+                schema,
+                &action_principal,
+                &snap_at,
+                &params,
+                &None,
+                &mut *source,
+            ) {
+                Ok(snap) => {
+                    for crit in &judgeable {
+                        let mut one_at = at.clone();
+                        one_at.submission_criteria = vec![crit.clone()];
+                        match eval_criteria(
+                            &action_principal,
+                            set,
+                            schema,
+                            &snap,
+                            &one_at,
+                            &params,
+                            &actor,
+                            ctx.now,
+                            Some(FnRun {
+                                source: &mut *source,
+                                calls: &mut calls,
+                                grants: action_principal.view(),
+                            }),
+                        ) {
+                            Ok((results, _, failed)) => {
+                                if results
+                                    .first()
+                                    .is_some_and(|r| r["precondition"] == "rule_value_stale")
+                                {
+                                    stale_ref = true;
+                                } else if !failed.is_empty() && first_blocked.is_none() {
+                                    first_blocked = Some((crit.code.clone(), crit.message.clone()));
+                                }
+                            }
+                            Err(Failure::Refused(r)) if r.code == "rule_value_stale" => {
+                                stale_ref = true;
+                            }
+                            Err(Failure::Refused(_)) => {
+                                undecided.push(crit.code.clone());
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    loaded_snap = Some(snap);
+                }
+                Err(Failure::Refused(r)) => {
+                    if judgeable.is_empty() {
+                        blocked.push(blocked_refusal(name, &r));
+                        continue;
+                    }
+                    undecided = at
+                        .submission_criteria
+                        .iter()
+                        .map(|c| c.code.clone())
+                        .collect();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if stale_ref {
+            blocked.push(blocked_entry(name, "rule_value_stale", "rule_value_stale"));
+            continue;
+        }
+        if let Some((code, message)) = first_blocked {
+            blocked.push(blocked_entry(name, &code, message));
+            continue;
+        }
+
+        // Before reporting ready with nothing missing and nothing undecided,
+        // run the remaining checks that action validate performs.
+        if missing.is_empty() && undecided.is_empty() {
+            let Some(snap) = loaded_snap else {
+                blocked.push(blocked_entry(
+                    name,
+                    "criterion_not_evaluable",
+                    "criterion_not_evaluable",
+                ));
+                continue;
+            };
+            let check_rest = || -> Result<(), Failure> {
+                let references =
+                    check_reference_inputs(&action_principal, &snap, at, &params, ctx.now)?;
+                if references.stale {
+                    return Err(Refusal::new("rule_value_stale").into());
+                }
+                let params_canon = canonical(&params_value);
+                let basis_json = Value::Array(references.basis.values().cloned().collect());
+                let log_len = source.action_count()?;
+                let action_id =
+                    allocate_action_id(ctx.now, name, &params_canon, &basis_json, log_len, &None);
+                let mut planner = Planner {
+                    action_name: name.clone(),
+                    principal: &action_principal,
+                    schema,
+                    set,
+                    snap,
+                    params: &params,
+                    actor: &actor,
+                    actor_values: BTreeMap::new(),
+                    action_id,
+                    now: ctx.now,
+                    basis: BTreeMap::new(),
+                    edit_index: 0,
+                    planned: Vec::new(),
+                    overlay: BTreeMap::new(),
+                };
+                augment_planner(&mut planner, at, ctx.snapshot_max_heads, &mut *source)?;
+                planner.plan_with(
+                    at,
+                    Some(FnRun {
+                        source: &mut *source,
+                        calls: &mut calls,
+                        grants: action_principal.view(),
+                    }),
+                )?;
+                check_planned(set, &planner)
+            };
+            match check_rest() {
+                Ok(()) => {}
+                Err(Failure::Refused(r)) => {
+                    blocked.push(blocked_refusal(name, &r));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        ready.push(json!({
+            "action_type": name,
+            "parameter": p,
+            "missing": missing,
+            "undecided": undecided,
+        }));
+    }
+
+    let pins = pins_for(set, &schema.domain);
+    let revision = principal.revision()?;
+    let mut result = json!({
+        "id": req.id,
+        "ready": ready,
+        "blocked": blocked,
+        "ambiguous": ambiguous,
+    });
+    let mut omitted = 0usize;
+    while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now) > MAX_OPTIONS_BYTES
+    {
+        if req.action_type.is_some() {
+            result["truncated"] = json!(true);
+            result["hint"] = json!(
+                "Answer exceeded 6000 bytes; ask for one action with \"action_type\" in the request."
+            );
+            break;
+        }
+        let popped = if result["ambiguous"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            result["ambiguous"].as_array_mut().and_then(Vec::pop)
+        } else if result["blocked"].as_array().is_some_and(|a| !a.is_empty()) {
+            result["blocked"].as_array_mut().and_then(Vec::pop)
+        } else if result["ready"].as_array().is_some_and(|a| !a.is_empty()) {
+            result["ready"].as_array_mut().and_then(Vec::pop)
+        } else {
+            None
+        };
+        if popped.is_none() {
+            break;
+        }
+        omitted += 1;
+        result["truncated"] = json!(true);
+        result["omitted"] = json!(omitted);
+        result["hint"] = json!(
+            "Answer exceeded 6000 bytes; ask for one action with \"action_type\" in the request."
+        );
+    }
+    Ok(Answer::Enveloped {
+        pins,
+        revision,
+        result,
     })
 }
 

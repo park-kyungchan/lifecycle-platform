@@ -140,6 +140,7 @@ pub(crate) fn catch_call_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 enum ToolOp {
     Read(Op),
     ListActions,
+    ActionOptions,
     Validate,
     Apply,
 }
@@ -195,6 +196,15 @@ fn tools() -> Vec<Tool> {
                 "name":"ont_action_list",
                 "description":"List action types with parameters and criteria codes; optional domain from ont_describe. Use this list for action_type and parameter names in ont_action_validate and ont_action_apply. Object ids come from ont_search.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"domain":s}}
+            }),
+        },
+        Tool {
+            op: ToolOp::ActionOptions,
+            spec: json!({
+                "name":"ont_action_options",
+                "description":"Actions for one object id (optional action_type): ready (parameter, missing, undecided), blocked (code, message), ambiguous (parameters). Read-only; no log row.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],
+                    "properties":{"id":id,"action_type":s,"role":actor}}
             }),
         },
         Tool {
@@ -477,11 +487,13 @@ impl<'a> Server<'a> {
         // before the request struct parses the rest (`Err` for a wrong type).
         let mut arguments = arguments.clone();
         let role = match (op, arguments.as_object_mut()) {
-            (ToolOp::Validate | ToolOp::Apply, Some(object)) => match object.remove("role") {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(role)) => Ok(Some(role)),
-                Some(_) => Err(()),
-            },
+            (ToolOp::ActionOptions | ToolOp::Validate | ToolOp::Apply, Some(object)) => {
+                match object.remove("role") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(role)) => Ok(Some(role)),
+                    Some(_) => Err(()),
+                }
+            }
             _ => Ok(None),
         };
         // The server's role: `X-Ont-Role` remotely, else `ONT_ROLE`.
@@ -555,6 +567,7 @@ impl<'a> Server<'a> {
             ToolOp::Read(Op::Log) => crate::usage::Command::Log,
             ToolOp::Read(Op::Fn) => crate::usage::Command::Fn,
             ToolOp::ListActions => crate::usage::Command::ActionList,
+            ToolOp::ActionOptions => crate::usage::Command::ActionOptions,
             ToolOp::Validate => crate::usage::Command::ActionValidate,
             ToolOp::Apply => crate::usage::Command::ActionApply,
         };
@@ -571,6 +584,11 @@ impl<'a> Server<'a> {
                 ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
                     .map_err(Failure::from)
                     .and_then(|req| crate::action::list_actions(&ctx, &req)),
+                ToolOp::ActionOptions => check_role().and_then(|()| {
+                    crate::action::ActionOptionsRequest::parse(request.as_bytes())
+                        .map_err(Failure::from)
+                        .and_then(|req| crate::action::action_options(&ctx, &req))
+                }),
                 ToolOp::Validate => check_request_id(arguments, false)
                     .and_then(|()| check_role())
                     .and_then(|()| {
@@ -660,6 +678,11 @@ impl Server<'_> {
             ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
                 .map_err(Failure::from)
                 .and_then(|req| crate::action::list_actions_sql(ctx, &req, dir)),
+            ToolOp::ActionOptions => check_role().and_then(|()| {
+                crate::action::ActionOptionsRequest::parse(request.as_bytes())
+                    .map_err(Failure::from)
+                    .and_then(|req| crate::action::action_options_sql(ctx, &req, dir))
+            }),
             ToolOp::Validate => check_request_id(arguments, false)
                 .and_then(|()| check_role())
                 .and_then(|()| {

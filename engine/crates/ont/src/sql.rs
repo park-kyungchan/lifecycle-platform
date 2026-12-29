@@ -519,6 +519,34 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
     )
 }
 
+/// Check that `id` is readable under `ont get` rules without loading full
+/// observation history (`specs/ont/action-sql.md` R29), returning the
+/// opened snapshot of the object's domain so action evaluation reuses it.
+pub(crate) fn check_readable_for_options(
+    ctx: &Context,
+    store: &Store,
+    id: &Id,
+    principal: &crate::principal::Principal,
+) -> Result<Option<(String, SqlSnapshot)>, Failure> {
+    let set = store.schema_set();
+    let schema = set.schema_of(&id.object_type);
+    let opened = snapshot(store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: false,
+        window: 1,
+    };
+    let get_req = GetRequest {
+        op: None,
+        id: id.clone(),
+    };
+    crate::get::read_get(ctx, &get_req, &source, principal)?;
+    Ok(opened.map(|(snap, schema)| (schema.domain.clone(), snap)))
+}
+
 /// Shared `get` over an open snapshot, schema set and principal (called by
 /// both `ont get` and `ont read`).
 pub(crate) fn get_in(
@@ -2217,6 +2245,15 @@ impl<'a> SqlActionRead<'a> {
             store,
             snapshots: BTreeMap::new(),
         }
+    }
+    pub(crate) fn new_with_snapshot(
+        store: &'a Store,
+        domain: String,
+        snapshot: SqlSnapshot,
+    ) -> Self {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(domain, snapshot);
+        Self { store, snapshots }
     }
     /// The snapshot of `domain`, opened at the first read and kept.
     fn snapshot(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {

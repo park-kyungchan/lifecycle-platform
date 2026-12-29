@@ -280,18 +280,18 @@ fn initialize_notification_and_ping() {
 }
 
 #[test]
-fn tools_list_is_constant_small_and_has_nine_tools() {
+fn tools_list_is_constant_small_and_has_ten_tools() {
     // spec: specs/ont/mcp.md#R8
     // spec: specs/ont/mcp.md#R15
     let t = Temp::new();
     let mut p = Peer::spawn(&t.store("absent.sqlite"));
     p.send_raw(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#);
     let line = p.recv_line();
-    assert!(line.len() <= 6600, "tools/list wire: {}", line.len());
+    assert!(line.len() <= 7500, "tools/list wire: {}", line.len());
     let r: Value = serde_json::from_str(&line).unwrap();
     let result = r["result"].to_string();
     eprintln!("tools/list result bytes: {}", result.len());
-    assert!(result.len() <= 6600, "{}", result.len());
+    assert!(result.len() <= 7500, "{}", result.len());
     let tools = r["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -302,6 +302,7 @@ fn tools_list_is_constant_small_and_has_nine_tools() {
             "ont_search",
             "ont_index",
             "ont_action_list",
+            "ont_action_options",
             "ont_action_validate",
             "ont_action_apply",
             "ont_log",
@@ -1405,7 +1406,10 @@ fn action_schemas_match_request_and_actor_bounds_and_validate_expected() {
     {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
-        if tool["name"] == "ont_action_list" {
+        if matches!(
+            tool["name"].as_str(),
+            Some("ont_action_list" | "ont_action_options")
+        ) {
             continue;
         }
         assert_eq!(
@@ -1649,4 +1653,16 @@ fn ont_describe_is_never_response_too_large() {
             assert_eq!(seen, 201, "{request}");
         }
     }
+}
+
+#[test]
+fn action_options_tool_matches_cli_and_refuses_missing_object() {
+    // spec: specs/ont/mcp.md#R21
+    // spec: specs/ont/action-sql.md#R29
+    let t = Temp::new();
+    let store = action_fixture::install(&t);
+    let mut server = ont::mcp::Server::new(action_config(&store, "test"), &ont::cli::execute);
+    let missing = json!({"object_type":"task","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"absent"});
+    let ans = action_call(&mut server, "ont_action_options", json!({"id": missing}));
+    assert_eq!(ans["code"], "unavailable", "{ans}");
 }
