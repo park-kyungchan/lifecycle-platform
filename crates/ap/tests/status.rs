@@ -6416,7 +6416,11 @@ fn r63_failed_hold_search_refuses_with_no_brief() {
     f.cwd = Some("/w/one".into());
     f.refuse_search = Some(("hold", json!({"code": "store_failure"})));
     let err = refusal(&mut f, &Call::Open(None));
-    assert_eq!(err.code, "store_failure");
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail["code"].clone()),
+        ("store_refused", "holds", json!("store_failure"))
+    );
+    assert_eq!(ap::store::code(&err), "store_failure");
 
     let mut u = F::empty();
     u.cwd = Some("/w/one".into());
