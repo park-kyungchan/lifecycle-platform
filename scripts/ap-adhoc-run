@@ -1500,12 +1500,9 @@ def _read_head_text(path: Path, limit: int = 4096) -> str:
 # (anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:466, 471). Any other non-empty
 # `stop_reason` fails closed as `claude_stop_<reason>`.
 CLAUDE_OK_STOPS = (None, "end_turn", "stop_sequence")
-# Current target model prefixes for requested Claude tiers; older-generation answers or a missing
-# current target fail the run with `model_downgraded`, while auxiliary tiers (e.g. haiku) are ignored.
-CLAUDE_CURRENT_TIER_PREFIXES: dict[str, tuple[str, str]] = {
-    "opus": ("claude-opus-", "claude-opus-5-6"),
-    "sonnet": ("claude-sonnet-", "claude-sonnet-5-6"),
-}
+# The oldest version that answers for a requested Claude tier; an older one, or none of the tier, fails the
+# run with `model_downgraded`. A newer one passes, and other tiers (e.g. haiku) are ignored.
+CLAUDE_TIER_LEAST: dict[str, tuple[int, int]] = {"opus": (5, 6), "sonnet": (5, 6)}
 # Word for word from anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:480, which keeps it away from coding agents.
 RESEARCH_SYSTEM_PROMPT = (
     "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. "
@@ -1705,15 +1702,11 @@ def _claude_model_downgraded(model: str, served_models: list[str]) -> bool:
     """Return True when Claude answered with a safeguard-downgraded model for the requested tier."""
     if not served_models:
         return False
-    spec = CLAUDE_CURRENT_TIER_PREFIXES.get(model)
-    if spec is not None:
-        tier_prefix, current_prefix = spec
-        tier_models = [m for m in served_models if m.startswith(tier_prefix)]
-        if not any(m.startswith(current_prefix) for m in tier_models):
-            return True
-        if any(not m.startswith(current_prefix) for m in tier_models):
-            return True
-        return False
+    least = CLAUDE_TIER_LEAST.get(model)
+    if least is not None:
+        # "claude-opus-5-6", with or without a date after it; a name that cannot be read counts as older.
+        named = [re.match(rf"claude-{model}-(\d{{1,2}})(?:-(\d{{1,2}}))?(?!\d)", m) for m in served_models if m.startswith(f"claude-{model}-")]
+        return not named or any(v is None or (int(v[1]), int(v[2] or 0)) < least for v in named)
     same_tier = [m for m in served_models if m.startswith(f"claude-{model}-")]
     return len(same_tier) > 1
 

@@ -521,7 +521,8 @@ def parse_adhoc_record(stdout):
             return obj
     return None
 def valid_adhoc_record(rec):
-    return isinstance(rec, dict) and "model_downgraded" in rec and (rec["model_downgraded"] is None or type(rec["model_downgraded"]) is bool)
+    # null says that the model which answered is unknown: no verdict counts from it, as from no record at all.
+    return isinstance(rec, dict) and type(rec.get("model_downgraded")) is bool
 def run_adhoc(tag, src, out):
     r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
     if r.returncode != 0 and r.stderr:
@@ -531,7 +532,7 @@ def run_adhoc(tag, src, out):
                 break
     rec = parse_adhoc_record(r.stdout)
     if not valid_adhoc_record(rec):
-        print(f"adhoc record missing or unreadable for {tag}", file=sys.stderr)
+        print(f"adhoc record missing or unreadable, or the model that answered unknown, for {tag}", file=sys.stderr)
         return r, None
     if r.returncode != 0:
         fr = rec.get("failure_reason")

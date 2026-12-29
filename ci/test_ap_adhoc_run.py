@@ -3285,6 +3285,25 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 )
 
     # spec: specs/ap/adhoc-run.md#R3
+    def test_a_newer_model_of_the_tier_is_no_downgrade(self) -> None:
+        for model, served, want in (
+            ("opus", ["claude-opus-5-6"], False),
+            ("opus", ["claude-opus-5-6-20261101", "claude-haiku-5-5"], False),
+            ("opus", ["claude-opus-5-7"], False),
+            ("opus", ["claude-opus-5-10"], False),
+            ("opus", ["claude-opus-6"], False),
+            ("opus", ["claude-opus-6-20270301"], False),
+            ("opus", ["claude-opus-5-20260101"], True),
+            ("opus", ["claude-opus-5-6", "claude-opus-5-5"], True),
+            ("opus", ["claude-opus-next"], True),
+            ("opus", ["claude-sonnet-5-6"], True),
+            ("sonnet", ["claude-sonnet-5-6"], False),
+            ("sonnet", ["claude-sonnet-4-6"], True),
+        ):
+            with self.subTest(model=model, served=served):
+                self.assertIs(self.mod._claude_model_downgraded(model, served), want)
+
+    # spec: specs/ap/adhoc-run.md#R3
     def test_claude_weekly_limit_after_haiku_helper_keeps_reason_and_not_downgraded(self) -> None:
         self.out.unlink(missing_ok=True)
         r, _ = self._claude_spy_run(

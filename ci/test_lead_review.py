@@ -1666,18 +1666,20 @@ class LeadReviewTest(unittest.TestCase):
     def test_lead_review_unreadable_record_retries_once_and_closes_on_second(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
-        self.cfg["part_stdouts"] = {
-            ".p1.": "not-valid-json",
-            ".p1-again.": json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": False}),
-        }
-        self._save()
-        r = self._run(REVIEW, self._rargs(g), extra=no_pol)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self._calls("prompt")), 2)
-        self.assertIn("record", r.stderr.lower())
-        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
-        self.assertEqual(len(closes), 1, closes)
-        self.assertIn("report", closes[0])
+        good = json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": False})
+        unknown = json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": None})
+        for label, first, second, want_rc in (("unreadable", "not-valid-json", good, 0), ("unknown model", unknown, good, 0), ("unknown twice", unknown, unknown, 2)):
+            with self.subTest(label):
+                self.log.unlink(missing_ok=True)
+                self.cfg["part_stdouts"] = {".p1.": first, ".p1-again.": second}
+                self._save()
+                r = self._run(REVIEW, self._rargs(g), extra=no_pol)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                self.assertEqual(len(self._calls("prompt")), 2)
+                self.assertIn("record", r.stderr.lower())
+                closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+                self.assertEqual(len(closes), 1, closes)
+                self.assertEqual("report" in closes[0], want_rc == 0, closes)
     # spec: specs/ap/adhoc-run.md#R3
     def test_lead_review_part_two_downgraded_once_retries_only_part_two_and_keeps_both(self):
         g = self.task / "g.md"; g.write_text("Goal.")
