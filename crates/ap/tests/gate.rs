@@ -492,6 +492,53 @@ fn a_check_that_never_ends_times_out() {
     assert_eq!(gh.clock, Duration::from_secs(120));
 }
 
+// spec: specs/ap/gate.md#R6
+/// No run of the required workflow ends `check_absent` (exit 11) with a hint three minutes after
+/// the first successful reading, instead of waiting to `check_minutes`.
+#[test]
+fn no_run_ends_check_absent_after_three_minutes() {
+    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![], vec![])]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_absent"), 11), "{v}");
+    assert_eq!(
+        v["hint"],
+        "no run of the required workflow for this head: the repository has no such workflow, or the pull request has a conflict",
+        "{v}"
+    );
+    assert_eq!(gh.clock, Duration::from_secs(180));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run that appears one minute after the first successful reading and passes ends `passed`.
+#[test]
+fn a_run_that_appears_after_one_minute_passes() {
+    let mut gh = Gh::new(vec![
+        view("OPEN", false, H, vec![], vec![]),
+        view("OPEN", false, H, vec![], vec![]),
+        green(vec![bot(H, "completed")]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(60));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run whose job is skipped is not an absent run: it still waits past three minutes to the bound.
+#[test]
+fn a_skipped_run_still_waits_past_three_minutes() {
+    let checks = vec![started("rust", "SKIPPED", "2026-12-10T14:09:38Z")];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 5}));
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_timeout"), 11),
+        "{v}"
+    );
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(300));
+}
+
 /// await-autoreview took the last marker of any author: a marker in a user's comment does not
 /// count, even one that names the head as completed (the review then times out).
 #[test]
