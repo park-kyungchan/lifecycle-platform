@@ -69,6 +69,26 @@ def fresh_stamp(hours_ago: float = 1.0, seconds_ago: float = 0.0) -> str:
     return ts.strftime("%Y%m%dT%H%M%SZ")
 
 
+def make_live_copy_tar(path: Path, members: dict[str, bytes] | None = None) -> Path:
+    import io
+    import tarfile
+
+    if members is None:
+        members = {
+            "RESTORE.txt": b"restore instructions\n",
+            "archive-state/log.jsonl": b"{}\n",
+            "host-state/etc/gitconfig": b"[core]\n",
+            "work/ws-secret/LEAK_PATH.txt": b"LEAK_BODY_SENTINEL\n",
+        }
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in members.items():
+            ti = tarfile.TarInfo(name=name)
+            ti.size = len(data)
+            ti.mode = 0o600
+            tf.addfile(ti, io.BytesIO(data))
+    return path
+
+
 def clean_gpg_env() -> dict[str, str]:
     env = dict(os.environ)
     for var in ("GNUPGHOME", "GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
@@ -142,6 +162,8 @@ class TestRestoreDrill(unittest.TestCase):
         self.fake_bin.mkdir()
         self.remote_dir = self.tmp / "remote" / "r" / "enc"
         self.remote_dir.mkdir(parents=True)
+        self.live_dir = self.tmp / "remote" / "r" / "vps-live-copy-enc"
+        self.live_dir.mkdir(parents=True)
         self.store_dir = self.tmp / "store"
         self.store_dir.mkdir()
         self.calls_log = self.tmp / "calls.log"
@@ -164,7 +186,23 @@ dir() { printf '%s/remote/%s' "$TEST_TMP" "${1/:/\\/}"; }
 case "$verb" in
   lsf)
     [ -z "${FAKE_RCLONE_FAIL_LSF:-}" ] || { echo "DECOY_RCLONE_SECRET" >&2; exit 1; }
-    ls -1 "$(dir "$2")"
+    target=$(dir "$2")
+    if [[ "$*" == *"--format hsp"* ]]; then
+      python3 -I - "$target" <<'PY'
+import hashlib, os, sys
+d = sys.argv[1]
+if not os.path.isdir(d):
+    sys.exit(1)
+for n in sorted(os.listdir(d)):
+    p = os.path.join(d, n)
+    if os.path.isfile(p):
+        with open(p, "rb") as f:
+            h = hashlib.file_digest(f, "md5").hexdigest()
+        print(f"{h};{os.path.getsize(p)};{n}")
+PY
+    else
+      ls -1 "$target"
+    fi
     ;;
   copyto)
     echo "DECOY_RCLONE_SECRET"
@@ -172,6 +210,9 @@ case "$verb" in
     [ -z "${FAKE_RCLONE_FAIL_COPY:-}" ] || exit 1
     src=$(dir "${2%/*}")/${2##*/}
     cp "$src" "$3"
+    if [ -n "${FAKE_RCLONE_CUT_LIVE:-}" ] && [[ "$2" == *"vps-live-copy-enc"* ]]; then
+      truncate -s 10 "$3"
+    fi
     ;;
   *)
     exit 9
@@ -212,6 +253,64 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
     def tearDown(self) -> None:
         shutil.rmtree(self.shm_base, ignore_errors=True)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make_live_copy(
+        self,
+        hours_ago: float = 1.0,
+        seconds_ago: float = 0.0,
+        members: dict[str, bytes] | None = None,
+        sha_override: str | None = None,
+        raw_plain: bytes | None = None,
+    ) -> str:
+        plain = self.tmp / "live-copy.tar.gz"
+        if raw_plain is None:
+            make_live_copy_tar(plain, members)
+        else:
+            plain.write_bytes(raw_plain)
+        sha = sha_override if sha_override is not None else sha256_file(plain)[:12]
+        name = f"live-copy-{fresh_stamp(hours_ago=hours_ago, seconds_ago=seconds_ago)}-{sha}.tar.gz.gpg"
+        self.live_dir.mkdir(parents=True, exist_ok=True)
+        enc_home = self.tmp / "enc-gnupg"
+        enc_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(enc_home, 0o700)
+        env = clean_gpg_env()
+        env["GNUPGHOME"] = str(enc_home)
+        proc = subprocess.run(
+            [
+                self.gpg_bin, "--batch", "--no-tty", "--no-autostart", "--quiet",
+                "--ignore-time-conflict", "--ignore-valid-from",
+                "--encrypt", "--recipient-file", str(self.pub_asc),
+                "--output", str(self.live_dir / name), "--", str(plain),
+            ],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        return name
+
+    def assert_no_live_copy_leaks(self, text: str) -> None:
+        for secret in ("LEAK_PATH", "LEAK_BODY_SENTINEL", "ws-secret", "RESTORE.txt", "archive-state/log.jsonl", "host-state/"):
+            self.assertNotIn(secret, text)
+
+    def assert_live_copy_failed(self, proc: subprocess.CompletedProcess, code: str, reason: str | None = None) -> dict:
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        self.assert_no_live_copy_leaks(proc.stdout + proc.stderr)
+        self.assertEqual(self.shm_drill_dirs(), set())
+        self.assertFalse(self.ont_body_log.exists())
+        calls = self.calls_log.read_text(encoding="utf-8") if self.calls_log.exists() else ""
+        self.assertNotIn("r:enc", calls)
+        self.assertNotIn("ont ", calls)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["suite"], "live-copy-drill")
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], code)
+        self.assertNotIn("remote_file", summary)
+        self.assertNotIn("eval_run_recorded", summary)
+        lc = summary["live_copy"]
+        self.assertFalse(lc["ok"])
+        self.assertEqual(lc["code"], code)
+        if reason is not None:
+            self.assertEqual(lc["reason"], reason)
+        return lc
 
     def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
         dst = self.remote_dir / remote_name
@@ -312,6 +411,8 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertTrue(summary["local_sha_match"])
         self.assertEqual(summary["local_counts"], {"heads": 3, "history": 5, "action_log": 4})
         self.assertTrue(summary["eval_run_recorded"])
+        self.assertNotIn("live_copy", summary)
+        self.assertNotIn("vps-live-copy-enc", self.calls_log.read_text(encoding="utf-8"))
 
         ont_body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
         self.assertEqual(ont_body["action_type"], "record_eval_run")
@@ -799,6 +900,120 @@ exit 0
         self.assertIsNone(summary["code"])
         self.assertEqual(self.shm_drill_dirs(long_shm), set())
 
+    def test_live_copy_good_archive_and_no_leaks(self) -> None:
+        self.make_live_copy(hours_ago=2.5)
+        proc = self.run_drill({"AP_DRILL_ONLY": "live-copy"})
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        self.assert_no_live_copy_leaks(proc.stdout + proc.stderr)
+        self.assertFalse(self.ont_body_log.exists())
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertIn("vps-live-copy-enc", calls)
+        self.assertNotIn("r:enc", calls)
+        self.assertNotIn("ont ", calls)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["suite"], "live-copy-drill")
+        self.assertEqual(summary["status"], "ok")
+        self.assertIsNone(summary["code"])
+        self.assertNotIn("remote_file", summary)
+        self.assertNotIn("eval_run_recorded", summary)
+        lc = summary["live_copy"]
+        self.assertTrue(lc["ok"])
+        self.assertEqual(lc["files"], 4)
+        self.assertGreater(lc["bytes"], 0)
+        self.assertAlmostEqual(lc["age_hours"], 2.5, delta=0.2)
+        self.assertEqual(self.shm_drill_dirs(), set())
+
+    def test_live_copy_cut_archives_fail(self) -> None:
+        full_tar = make_live_copy_tar(self.tmp / "full-lc.tar.gz")
+        full_bytes = full_tar.read_bytes()
+        cut_bytes = full_bytes[: len(full_bytes) // 2]
+        full_sha = sha256_file(full_tar)[:12]
+        cut_sha = hashlib.sha256(cut_bytes).hexdigest()[:12]
+        mode = {"AP_DRILL_ONLY": "live-copy"}
+
+        with self.subTest(case="short_transfer_size_mismatch"):
+            self.make_live_copy(raw_plain=full_bytes)
+            self.assert_live_copy_failed(self.run_drill({**mode, "FAKE_RCLONE_CUT_LIVE": "1"}), "live_copy_unreadable", "size_mismatch")
+
+        with self.subTest(case="truncated_gpg_matching_record"):
+            for p in self.live_dir.iterdir():
+                p.unlink()
+            name = self.make_live_copy(raw_plain=full_bytes)
+            enc = self.live_dir / name
+            enc.write_bytes(enc.read_bytes()[: len(enc.read_bytes()) // 2])
+            self.assert_live_copy_failed(self.run_drill(mode), "live_copy_unreadable", "decrypt_failed")
+
+        with self.subTest(case="cut_tar_with_original_sha"):
+            for p in self.live_dir.iterdir():
+                p.unlink()
+            self.make_live_copy(raw_plain=cut_bytes, sha_override=full_sha)
+            self.assert_live_copy_failed(self.run_drill(mode), "live_copy_unreadable", "sha_mismatch")
+
+        with self.subTest(case="cut_tar_with_cut_sha"):
+            for p in self.live_dir.iterdir():
+                p.unlink()
+            self.make_live_copy(raw_plain=cut_bytes, sha_override=cut_sha)
+            self.assert_live_copy_failed(self.run_drill(mode), "live_copy_unreadable", "bad_archive")
+
+    def test_live_copy_large_damaged_archive_drains_pipe(self) -> None:
+        import random
+
+        raw = b"NOT_GZIP" + random.Random(0).randbytes(3 * 1024 * 1024)
+        real_sha = hashlib.sha256(raw).hexdigest()[:12]
+        wrong_sha = ("0" if real_sha[0] != "0" else "1") + real_sha[1:]
+        mode = {"AP_DRILL_ONLY": "live-copy"}
+        with self.subTest(case="bad_archive_not_decrypt_failed"):
+            self.make_live_copy(raw_plain=raw, sha_override=real_sha)
+            self.assert_live_copy_failed(self.run_drill(mode), "live_copy_unreadable", "bad_archive")
+        with self.subTest(case="sha_mismatch_not_decrypt_failed"):
+            for p in self.live_dir.iterdir():
+                p.unlink()
+            self.make_live_copy(raw_plain=raw, sha_override=wrong_sha)
+            self.assert_live_copy_failed(self.run_drill(mode), "live_copy_unreadable", "sha_mismatch")
+
+    def test_live_copy_mode_refuses_bad_values_and_wrong_domain(self) -> None:
+        for bad in ("", "db", "live_copy", "all", " live-copy"):
+            with self.subTest(value=bad):
+                proc = self.run_drill({"AP_DRILL_ONLY": bad, "AP_BACKUP_CONFIG": str(self.tmp / "nonexistent.json")})
+                self.assertEqual(proc.returncode, 2)
+                self.assertFalse(self.calls_log.exists())
+        proc = self.run_drill({"AP_DRILL_ONLY": "live-copy", "AP_DRILL_DOMAIN": "academy_memory"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(self.calls_log.exists())
+
+    def test_live_copy_missing_required_members(self) -> None:
+        base = {
+            "RESTORE.txt": b"restore\n",
+            "archive-state/log.jsonl": b"{}\n",
+            "host-state/etc/gitconfig": b"[core]\n",
+            "work/ws-secret/LEAK_PATH.txt": b"LEAK_BODY_SENTINEL\n",
+        }
+        cases = (
+            ("no_host_state", {k: v for k, v in base.items() if not k.startswith("host-state/")}),
+            ("only_absent_txt", {**{k: v for k, v in base.items() if not k.startswith("host-state/")}, "host-state/ABSENT.txt": b"host-state unreadable\n"}),
+            ("no_restore_txt", {k: v for k, v in base.items() if k != "RESTORE.txt"}),
+            ("no_archive_log", {k: v for k, v in base.items() if k != "archive-state/log.jsonl"}),
+        )
+        for label, members in cases:
+            with self.subTest(case=label):
+                for p in self.live_dir.iterdir():
+                    p.unlink()
+                self.make_live_copy(members=members)
+                self.assert_live_copy_failed(self.run_drill({"AP_DRILL_ONLY": "live-copy"}), "live_copy_unreadable", "missing_required")
+
+    def test_live_copy_old_archive_fails_with_live_copy_old(self) -> None:
+        self.make_live_copy(hours_ago=26.5)
+        lc = self.assert_live_copy_failed(self.run_drill({"AP_DRILL_ONLY": "live-copy"}), "live_copy_old", "too_old")
+        self.assertGreater(lc["age_hours"], 26.0)
+        self.assertNotIn("vps-live-copy-enc/", self.calls_log.read_text(encoding="utf-8"))
+
+    def test_live_copy_none_fails_with_live_copy_unreadable(self) -> None:
+        with self.subTest(case="empty_dir"):
+            self.assert_live_copy_failed(self.run_drill({"AP_DRILL_ONLY": "live-copy"}), "live_copy_unreadable", "no_live_copy")
+        with self.subTest(case="absent_dir"):
+            shutil.rmtree(self.live_dir)
+            self.assert_live_copy_failed(self.run_drill({"AP_DRILL_ONLY": "live-copy"}), "live_copy_unreadable", "list_failed")
+
 
 class TestDiskSeries(unittest.TestCase):
     def setUp(self) -> None:
@@ -1175,12 +1390,25 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
         self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
+        self.assertIn("TimeoutStartSec=900", svc)
         self.assertIn("UMask=0077", svc)
         self.assertNotIn("SuccessExitStatus=", svc)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("RandomizedDelaySec=10m", tmr)
         self.assertIn("OnCalendar=*-*-01 20:00:00 UTC", tmr)
         self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
+
+    def test_live_copy_read_back_unit_contract(self) -> None:
+        self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.service").exists())
+        self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.timer").exists())
+        lines = (DEPLOY_DIR / "ap-live-copy.service").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([l for l in lines if l.startswith("ExecStart=")], [
+            "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs",
+            "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh",
+        ])
+        for line in ("Type=oneshot", "ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", "TemporaryFileSystem=/dev/shm:size=4G,mode=0700", "Environment=AP_DRILL_ONLY=live-copy", "TimeoutStartSec=10800"):
+            self.assertIn(line, lines)
+        self.assertFalse([l for l in lines if l.startswith(("Environment=ONT_ROLE=", "SuccessExitStatus="))])
 
     def test_each_drill_has_a_unit_of_its_own_so_that_neither_hides_the_other(self) -> None:
         run = "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh"
@@ -1202,6 +1430,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
             "UMask=0077",
         ):
             self.assertIn(line, own)
+        self.assertIn("TimeoutStartSec=900", "\n".join(own))
         # The drill of the work sweeps /dev/shm/ap-restore-drill.* of the host, at its start and at its end.
         self.assertTrue([l for l in own if l.startswith("TemporaryFileSystem=/dev/shm:")])
         self.assertFalse([l for l in own if l.startswith("ExecStopPost=")])
