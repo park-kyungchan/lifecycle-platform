@@ -11026,8 +11026,6 @@ case $1 in
         run | tee "$st/out.$n" ;;
       # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
       # answers that file as the patch.
-      *ap-stage-drop*)
-        run ;;
       *ap-stage-patch*)
         [ ! -e "$st/patch-fail" ] || exit 1
         if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
@@ -11462,7 +11460,6 @@ impl Fake {
             !a.contains("ap-stage-probe")
                 && !a.contains("ap-stage-fetch")
                 && !a.contains("ap-stage-patch")
-                && !a.contains("ap-stage-drop")
                 && a.starts_with("ssh")
         };
         self.ts_calls()
@@ -17750,7 +17747,7 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
         let sha = patch["sha256"].as_str().unwrap();
         assert!(sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
         // Nothing of the patch is in the key's repository on the PC: no ref but the placement's, no
-        // lock, not the new file's object; and no patch file is left there.
+        // lock, not the new file's object; and the patch file stays in egress for the 30-day sweep.
         let blob = git_in(&f.p("cwd"), &["hash-object", "c.bin"]);
         let (refs, locks, has) = f.pc_repo(&blob);
         let mut refs: Vec<&str> = refs.lines().collect();
@@ -17768,7 +17765,12 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
             .map(|e| e.file_name())
             .filter(|n| n.to_string_lossy().contains("patch"))
             .collect();
-        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(
+            patch["pc_copy"],
+            json!(f.t.join("pcwork/egress").join(&left[0]).to_string_lossy()),
+            "{role} {v}"
+        );
         // The record on disk holds the same patch.
         assert_eq!(f.record("x.md")["patch"], *patch);
     }
@@ -19272,9 +19274,10 @@ fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
     look2["cwd"] = json!(cwd2);
     let _ = f.run(&look2).unwrap();
     assert!(
-        !pc_patch.exists(),
-        "PC patch should be removed once written to disk on this host"
+        pc_patch.exists(),
+        "PC patch stays for the 30-day sweep even after written to disk on this host"
     );
+    assert!(f.owed().is_empty());
 }
 
 // spec: specs/ap/run.md#R88
@@ -19504,7 +19507,7 @@ fn pc_r88_empty_patch_file_remade_after_restart_and_same_boot_settled() {
     f.kept(&v, "failed");
     assert!(f.owed().is_empty());
     assert!(!tree_lock.exists());
-    assert!(!patch_file.exists());
+    assert!(patch_file.exists());
 
     // Same boot id + 0-byte existing patch + unchanged tree: settled as today and <key>.tree removed.
     let mut f = Fake::owing("nores");
@@ -19525,7 +19528,7 @@ fn pc_r88_empty_patch_file_remade_after_restart_and_same_boot_settled() {
     assert!(v.get("patch_after_restart").is_none(), "{v}");
     assert!(f.owed().is_empty());
     assert!(!tree_lock.exists(), "<key>.tree must be removed on settle");
-    assert!(!patch_file.exists());
+    assert!(patch_file.exists());
 }
 
 // spec: specs/ap/run.md#R88
@@ -19583,7 +19586,7 @@ fn pc_r88_nonempty_patch_never_remade_after_restart_even_if_maker_fails() {
             "{fail_maker}: make_patch must not be called for a non-empty patch"
         );
         assert!(f.owed().is_empty(), "{fail_maker}");
-        assert!(!patch_file.exists(), "{fail_maker}");
+        assert!(patch_file.exists(), "{fail_maker}");
         assert!(
             !f.t.join("pcwork/kept")
                 .join(format!("{key}.{nonce}"))
@@ -19739,8 +19742,8 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     assert_eq!(f.owed(), std::slice::from_ref(&blocked[1]));
     assert_eq!(std::fs::read(&blocked[1]).unwrap(), bytes);
     assert!(
-        !pc_patch.exists(),
-        "PC patch should be dropped once accepted"
+        pc_patch.exists(),
+        "PC patch stays for the 30-day sweep after accepted"
     );
 
     // Unreadable debt file without a key blocks nothing; one naming target_key blocks only it.

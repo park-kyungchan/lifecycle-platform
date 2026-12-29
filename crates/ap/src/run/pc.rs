@@ -222,9 +222,10 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// `<work>/kept/<key>.<nonce>` already stands as a real directory (not a symbolic link), the fetch
 /// answers `kept <path>` again, also when `<key>.tree` is gone (finishing the move and cleanup
 /// first if `<key>.tree` still names this launch and the tree is gone). Otherwise it prints
-/// `patch <bytes>[ after_restart]` and the patch (leaving the file until `PATCH_DROP` removes it
-/// after this host has written it whole), `too_large <bytes>` without it when over the bound and no
-/// tree names this launch, or `none` where neither a patch, a kept directory nor the tree is there.
+/// `patch <bytes>[ after_restart]` and the patch (removing `<key>.tree` when it names this launch
+/// and leaving the patch and its `.restarted` mark for the 30-day sweep), `too_large <bytes>`
+/// without it when over the bound and no tree names this launch, or `none` where neither a patch,
+/// a kept directory nor the tree is there.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -365,6 +366,7 @@ if [ -f "$f" ] && [ ! -L "$f" ]; then
     restarted=
     [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ] && restarted=" after_restart"
     printf 'patch %s%s\n' "$n" "$restarted" && cat -- "$f" || exit 1
+    if [ "$tree_ours" -eq 1 ]; then rm -f -- "$t"; fi
   fi
 elif [ -d "$kept" ] && [ ! -L "$kept" ]; then
   printf 'kept %s\n' "$kept"
@@ -374,31 +376,9 @@ else
   echo none
 fi
 exit 0"#;
-/// Removes the patch file, its marks, and `<key>.tree` (when it names this launch) on the PC after
-/// this host has written the patch whole to its disk (R88 (g)).
-const PATCH_DROP: &str = r#"work=$1 key=$2 nonce=$3
-case $key in ????????????????) ;; *) exit 2 ;; esac
-case $key in *[!0-9a-f]*) exit 2 ;; esac
-case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
-case $work in /*) ;; *) exit 2 ;; esac
-mkdir -p -- "$work/locks" || exit 1
-exec 9>"$work/locks/$key" || exit 1
-flock -w 25 9 || exit 1
-f=$work/egress/$nonce.patch
-if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f"; fi
-if [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ]; then rm -f -- "$f.restarted"; fi
-slow=$work/egress/$nonce.slow
-if [ -f "$slow" ] && [ ! -L "$slow" ]; then rm -f -- "$slow"; fi
-t=$work/locks/$key.tree of=
-if [ -f "$t" ] && [ ! -L "$t" ] && read -r of _ < "$t" && [ "$of" = "$nonce" ]; then
-  rm -f -- "$t"
-fi
-exit 0"#;
 /// Bound for `PATCH_FETCH`: above 11 s (CLI TERM wait) + 25 s (`flock -w 25`) + 35 s (`make_patch`
 /// `timeout -k 5 30`).
 const PATCH_FETCH_MS: u64 = 90_000;
-/// Bound for `PATCH_DROP`: above 25 s (`flock -w 25`).
-const PATCH_DROP_MS: u64 = 35_000;
 /// Maximum number of 0-byte file paths recorded after a PC restart.
 const EMPTY_FILES_MAX: usize = 20;
 /// The bound of an author's patch (R84): 8 MiB.
@@ -1483,19 +1463,15 @@ pub(super) fn take_patch(s: &mut impl System, stages: &Stages, key: &str, nonce:
         PATCH_MAX + 96,
     ) {
         Ok(reply) if reply.success => answer(&reply.stdout),
+        Ok(reply) => match reply.exit {
+            Some(code) if code != 0 && code != 255 => {
+                eprintln!("ap run: patch fetch for {key} exited {code}");
+                Fetched::Busy
+            }
+            _ => Fetched::Silent,
+        },
         _ => Fetched::Silent,
     }
-}
-/// Removes a fetched patch on the PC after this host has written it whole to its disk.
-pub(super) fn drop_patch(s: &mut impl System, stages: &Stages, key: &str, nonce: &str) -> bool {
-    let text = format!(
-        "bash -c {} ap-stage-drop {} {} {}",
-        quote(PATCH_DROP),
-        quote(&stages.work),
-        quote(key),
-        quote(nonce),
-    );
-    call(s, &["ssh", &stages.ssh, &text], PATCH_DROP_MS).is_some()
 }
 /// The answer of `PATCH_FETCH`.
 fn answer(out: &[u8]) -> Fetched {
@@ -1994,11 +1970,7 @@ fn collect_for_with(
                 owed_for_key |= key == target_key;
             }
             fetched => {
-                let disp = super::late_patch(s, out, unit, nonce, fetched);
-                if disp.drop_pc {
-                    drop_patch(s, stages, key, nonce);
-                }
-                if disp.settle {
+                if super::late_patch(s, out, unit, nonce, fetched) {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
                         match settle.take() {
@@ -2109,32 +2081,6 @@ impl PatchErr {
     }
 }
 const PATCH_DETAIL_MAX: usize = 300;
-fn mask_control(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
-}
-fn prefix_within(text: &str, max: usize) -> &str {
-    let mut end = 0;
-    for (i, ch) in text.char_indices() {
-        let next = i + ch.len_utf8();
-        if next > max {
-            break;
-        }
-        end = next;
-    }
-    &text[..end]
-}
-fn tail_within(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let start = text
-        .char_indices()
-        .find(|(i, _)| text.len() - *i <= max)
-        .map_or(text.len(), |(i, _)| i);
-    &text[start..]
-}
 /// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
 pub(super) fn sanitize_detail(path: &str) -> String {
     let mut out = String::new();
@@ -2146,34 +2092,6 @@ pub(super) fn sanitize_detail(path: &str) -> String {
         out.push(c);
     }
     out
-}
-/// Formats `patch_detail` for a held copy of an applied patch whose sync failed (R63, R88 (g)):
-/// masks control characters with `?`, keeps the bound of `PATCH_DETAIL_MAX` bytes, and preserves
-/// the end of `held` so the held file name stays whole.
-pub(super) fn sanitize_held_detail(err: &str, held: &str) -> String {
-    const HEAD: &str = "applied patch could not be synced: ";
-    const SEP: &str = "; patch held at ";
-    const SHORT_HEAD: &str = "patch held at ";
-    const SHORT_HEAD_ELLIPSIS: &str = "patch held at ...";
-    let err_clean = mask_control(err);
-    let held_clean = mask_control(held);
-    let full = format!("{HEAD}{err_clean}{SEP}{held_clean}");
-    if full.len() <= PATCH_DETAIL_MAX {
-        return full;
-    }
-    let fixed = HEAD.len() + 3 + SEP.len() + held_clean.len();
-    if fixed <= PATCH_DETAIL_MAX {
-        let err_room = PATCH_DETAIL_MAX - fixed;
-        return format!(
-            "{HEAD}{}...{SEP}{held_clean}",
-            prefix_within(&err_clean, err_room)
-        );
-    }
-    if SHORT_HEAD.len() + held_clean.len() <= PATCH_DETAIL_MAX {
-        return format!("{SHORT_HEAD}{held_clean}");
-    }
-    let room = PATCH_DETAIL_MAX - SHORT_HEAD_ELLIPSIS.len();
-    format!("{SHORT_HEAD_ELLIPSIS}{}", tail_within(&held_clean, room))
 }
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84). Returns `None` when
@@ -2209,28 +2127,12 @@ fn bad_mode_section(bytes: &[u8]) -> Option<Option<usize>> {
     }
     None
 }
-/// What one section of a screened patch did to its path (R88 (g)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PatchKind {
-    Modified,
-    Created,
-    Deleted,
-    Renamed,
-}
-/// One screened patch path and its change kind, used to sync applied files and directories
-/// without reading the tree anew (R88 (g)).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PatchPath {
-    pub(super) path: String,
-    pub(super) kind: PatchKind,
-}
 /// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
 /// is sealed memory: what Git screened there is what it applies, whatever another process does.
 pub(super) struct Screened<'a> {
     bytes: &'a [u8],
     file: File,
-    pub(super) top: PathBuf,
-    pub(super) entries: Vec<PatchPath>,
+    pub(super) paths: Vec<String>,
 }
 impl Screened<'_> {
     /// The sealed file, by a path that Git, a child of this process, opens.
@@ -2273,127 +2175,6 @@ fn sections(bytes: &[u8]) -> usize {
         .filter(|l| l.starts_with(b"diff --git "))
         .count()
 }
-/// Classifies each `diff --git` section of a patch from its header lines alone.
-pub(super) fn patch_kinds(bytes: &[u8]) -> Vec<PatchKind> {
-    let mut kinds = Vec::new();
-    let mut in_section = false;
-    let mut in_header = false;
-    let mut is_new = false;
-    let mut is_deleted = false;
-    let mut is_renamed = false;
-    let kind_of = |is_new: bool, is_deleted: bool, is_renamed: bool| {
-        if is_renamed {
-            PatchKind::Renamed
-        } else if is_new {
-            PatchKind::Created
-        } else if is_deleted {
-            PatchKind::Deleted
-        } else {
-            PatchKind::Modified
-        }
-    };
-    for line in bytes.split(|b| *b == b'\n') {
-        if line.starts_with(b"diff --git ") {
-            if in_section {
-                kinds.push(kind_of(is_new, is_deleted, is_renamed));
-            }
-            in_section = true;
-            in_header = true;
-            is_new = false;
-            is_deleted = false;
-            is_renamed = false;
-        } else if in_header {
-            if line.starts_with(b"@@ ") || line.starts_with(b"GIT binary patch") {
-                in_header = false;
-            } else if line.starts_with(b"new file mode ") || line == b"--- /dev/null" {
-                is_new = true;
-            } else if line.starts_with(b"deleted file mode ") || line == b"+++ /dev/null" {
-                is_deleted = true;
-            } else if line.starts_with(b"rename from ") || line.starts_with(b"rename to ") {
-                is_renamed = true;
-            }
-        }
-    }
-    if in_section {
-        kinds.push(kind_of(is_new, is_deleted, is_renamed));
-    }
-    kinds
-}
-/// Syncs every file an applied patch wrote or created and the directory of every modified,
-/// created, renamed or deleted path (walking up through all parent directories to `top`,
-/// inclusive, skipping `NotFound` only on pruned parents of deleted paths), using the paths
-/// already screened rather than reading the tree anew (R88 (g)). Files are synced before their
-/// directories.
-pub(super) fn sync_applied(
-    top: &Path,
-    entries: &[PatchPath],
-    mut sync_file: impl FnMut(&Path, &File) -> std::io::Result<()>,
-    mut sync_dir: impl FnMut(&Path, &File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    use rustix::fs::{Mode, OFlags, open};
-    use std::collections::BTreeSet;
-    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    for entry in entries {
-        if entry.kind == PatchKind::Deleted {
-            continue;
-        }
-        let full = top.join(&entry.path);
-        let fd = open(&full, file_flags, Mode::empty()).map_err(std::io::Error::from)?;
-        let file = File::from(fd);
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other(format!(
-                "{}: not a regular file",
-                full.display()
-            )));
-        }
-        sync_file(&full, &file)?;
-    }
-    let mut synced_dirs = BTreeSet::new();
-    // Strict dirs (modified/created/renamed) first so a missing dir required by a write or create
-    // is never skipped when another entry deleted a sibling under the same parent.
-    for strict in [true, false] {
-        for entry in entries {
-            let matches = if strict {
-                matches!(
-                    entry.kind,
-                    PatchKind::Modified | PatchKind::Created | PatchKind::Renamed
-                )
-            } else {
-                entry.kind == PatchKind::Deleted
-            };
-            if !matches {
-                continue;
-            }
-            let full = top.join(&entry.path);
-            let mut cur = full.parent().unwrap_or(top);
-            while cur.starts_with(top) {
-                if synced_dirs.insert(cur.to_path_buf()) {
-                    match open(cur, dir_flags, Mode::empty()) {
-                        Ok(fd) => {
-                            let dir = File::from(fd);
-                            sync_dir(cur, &dir)?;
-                        }
-                        Err(e) if !strict && e == rustix::io::Errno::NOENT && cur != top => {
-                            // `git apply` removes empty parent directories after deleting their
-                            // last file; keep walking up to sync the surviving ancestor.
-                            synced_dirs.remove(cur);
-                        }
-                        Err(e) => return Err(std::io::Error::from(e)),
-                    }
-                }
-                if cur == top {
-                    break;
-                }
-                match cur.parent() {
-                    Some(p) => cur = p,
-                    None => break,
-                }
-            }
-        }
-    }
-    Ok(())
-}
 /// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
 /// touches `cwd` and before the record names it. An empty patch has nothing to screen.
 pub(super) fn screened<'a>(
@@ -2409,14 +2190,11 @@ pub(super) fn screened<'a>(
     let mut patch = Screened {
         bytes,
         file,
-        top: PathBuf::new(),
-        entries: Vec::new(),
+        paths: Vec::new(),
     };
     if !bytes.is_empty() {
         let clean = super::base_env(s, &[]);
-        let (top, entries) = screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
-        patch.top = top;
-        patch.entries = entries;
+        patch.paths = screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
     }
     Ok(patch)
 }
@@ -2432,7 +2210,7 @@ fn screen(
     file: &str,
     bytes: &[u8],
     instruction_files: &[String],
-) -> Result<(PathBuf, Vec<PatchPath>), PatchErr> {
+) -> Result<Vec<String>, PatchErr> {
     const REFUSED: &str = "pc_patch_refused";
     const UNSAFE: &str = "pc_patch_unsafe";
     let bad_mode = bad_mode_section(bytes);
@@ -2592,16 +2370,7 @@ fn screen(
             }
         }
     }
-    let kinds = patch_kinds(bytes);
-    if kinds.len() != raw_paths.len() {
-        return Err(PatchErr::of(UNSAFE));
-    }
-    let entries = raw_paths
-        .into_iter()
-        .zip(kinds)
-        .map(|(path, kind)| PatchPath { path, kind })
-        .collect();
-    Ok((PathBuf::from(top), entries))
+    Ok(raw_paths)
 }
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
 /// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole
@@ -2845,33 +2614,67 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // spec: specs/ap/run.md#R63
     // spec: specs/ap/run.md#R88
     #[test]
-    fn pc_r63_sanitize_held_detail_keeps_name_masked_and_bounded() {
-        let short = sanitize_held_detail("EIO", "/tmp/x.patch");
-        assert_eq!(
-            short,
-            "applied patch could not be synced: EIO; patch held at /tmp/x.patch"
+    fn pc_r88_patch_fetch_twice_returns_same_bytes_and_removes_tree_mark() {
+        let work = std::env::temp_dir().join(format!(
+            "ap-patch-stays-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
+        let egress = work.join("egress");
+        let locks = work.join("locks");
+        fs::create_dir_all(&egress).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let key = "0123456789abcdef";
+        let nonce = "11111111-2222-3333-4444-555555555555";
+        let patch = b"diff --git a/a.txt b/a.txt\n";
+        let patch_file = egress.join(format!("{nonce}.patch"));
+        let restarted = egress.join(format!("{nonce}.patch.restarted"));
+        let tree_mark = locks.join(format!("{key}.tree"));
+        fs::write(&patch_file, patch).unwrap();
+        fs::write(&restarted, b"1\n").unwrap();
+        fs::write(
+            &tree_mark,
+            format!("{nonce} 0000000000000000000000000000000000000000 boot-1\n"),
+        )
+        .unwrap();
+        let script = format!("{MAKE_PATCH}{PATCH_FETCH}");
+        let max = PATCH_MAX.to_string();
+        let run_once = || {
+            std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &script,
+                    "ap-stage-patch",
+                    work.to_str().unwrap(),
+                    key,
+                    nonce,
+                    &max,
+                ])
+                .output()
+                .unwrap()
+        };
+        let first = run_once();
+        assert!(
+            first.status.success(),
+            "first fetch failed: {}",
+            String::from_utf8_lossy(&first.stderr)
         );
-        let long_err = "e".repeat(200);
-        let mid_held = format!("/{}/x.md.nonce.patch", "d".repeat(120));
-        let d_err = sanitize_held_detail(&long_err, &mid_held);
-        assert!(d_err.len() <= PATCH_DETAIL_MAX);
-        assert!(d_err.ends_with(&mid_held));
-        assert!(d_err.contains("...; patch held at "));
-
-        let long_260 = format!("/{}/x.md.nonce.patch", "d".repeat(242));
-        let d_260 = sanitize_held_detail("EIO", &long_260);
-        assert!(d_260.len() <= PATCH_DETAIL_MAX);
-        assert_eq!(d_260, format!("patch held at {long_260}"));
-
-        let very_long = format!("/{}/éé/out\t.md.nonce.patch", "d".repeat(320));
-        let d_long = sanitize_held_detail("E\nIO", &very_long);
-        assert!(d_long.len() <= PATCH_DETAIL_MAX);
-        assert!(!d_long.chars().any(char::is_control));
-        assert!(d_long.ends_with("/éé/out?.md.nonce.patch"));
-        assert!(d_long.starts_with("patch held at ..."));
+        assert!(!tree_mark.exists(), "<key>.tree must be removed");
+        assert!(patch_file.exists(), "patch must stay for 30-day sweep");
+        assert!(restarted.exists(), ".restarted must stay for 30-day sweep");
+        let second = run_once();
+        assert!(
+            second.status.success(),
+            "second fetch failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert_eq!(first.stdout, second.stdout);
+        let mut want = format!("patch {} after_restart\n", patch.len()).into_bytes();
+        want.extend_from_slice(patch);
+        assert_eq!(first.stdout, want);
+        assert!(!tree_mark.exists(), "<key>.tree must remain gone");
+        let _ = fs::remove_dir_all(&work);
     }
 
     // spec: specs/ap/run.md#R88
