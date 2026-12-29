@@ -20,7 +20,7 @@ const LEAD_REVIEW: &str = "lead-review";
 const MARKER: &str = "codex-review-state:v1";
 const POLL: Duration = Duration::from_secs(30);
 const ABSENT: Duration = Duration::from_secs(180);
-const ABSENT_HINT: &str = "no run of the required workflow for this head: the repository has no such workflow, or the pull request has a conflict";
+const ABSENT_HINT: &str = "no run of the required workflow stood for this head for three minutes. Usual causes: the repository has no such workflow, the pull request has a conflict or comes from a fork. If you just pushed, ask again";
 const MEMBERS: [&str; 6] = [
     "repository",
     "pull_request",
@@ -606,7 +606,7 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
             "commit": null, "has_unresolved_findings": null, "toggled": false, "threads_on_head": null}});
     let mut deadline = s.now() + q.check;
     // The head GitHub reported at the first reading; a caller's `head` is only compared with it.
-    let (mut head, mut first_read, mut reviewing, mut judging) =
+    let (mut head, mut absent_since, mut reviewing, mut judging) =
         (None::<String>, None::<Instant>, false, false);
     let end = loop {
         let v = match view(s, &policy, &q) {
@@ -638,12 +638,12 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
                 break "github_unreadable";
             }
             Err(_) => {
+                absent_since = None;
                 s.pause(POLL);
                 continue;
             }
         };
         let h = head.get_or_insert_with(|| v.head.clone());
-        let seen = *first_read.get_or_insert_with(|| s.now());
         a["head"] = json!(h);
         match v.state.as_str() {
             "MERGED" => break "merged",
@@ -685,11 +685,20 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
             }
             break "check_failed";
         }
-        if v.checks.is_empty() && s.now() >= seen + ABSENT {
-            a["hint"] = json!(ABSENT_HINT);
-            break "check_absent";
+        if v.checks.is_empty() {
+            if s.now() >= deadline {
+                break "check_timeout";
+            }
+            let since = *absent_since.get_or_insert_with(|| s.now());
+            if s.now() >= since + ABSENT {
+                a["hint"] = json!(ABSENT_HINT);
+                break "check_absent";
+            }
+            s.pause(POLL);
+            continue;
         }
-        if v.checks.is_empty() || v.checks.iter().any(waits) {
+        absent_since = None;
+        if v.checks.iter().any(waits) {
             if s.now() >= deadline {
                 break "check_timeout";
             }

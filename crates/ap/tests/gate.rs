@@ -493,8 +493,8 @@ fn a_check_that_never_ends_times_out() {
 }
 
 // spec: specs/ap/gate.md#R6
-/// No run of the required workflow ends `check_absent` (exit 11) with a hint three minutes after
-/// the first successful reading, instead of waiting to `check_minutes`.
+/// No run of the required workflow at any reading for three minutes ends `check_absent` (exit 11)
+/// with a hint, instead of waiting to `check_minutes`.
 #[test]
 fn no_run_ends_check_absent_after_three_minutes() {
     let mut gh = Gh::new(vec![view("OPEN", false, H, vec![], vec![])]);
@@ -502,10 +502,48 @@ fn no_run_ends_check_absent_after_three_minutes() {
     assert_eq!((v["end"].as_str(), code), (Some("check_absent"), 11), "{v}");
     assert_eq!(
         v["hint"],
-        "no run of the required workflow for this head: the repository has no such workflow, or the pull request has a conflict",
+        "no run of the required workflow stood for this head for three minutes. Usual causes: the repository has no such workflow, the pull request has a conflict or comes from a fork. If you just pushed, ask again",
         "{v}"
     );
     assert_eq!(gh.clock, Duration::from_secs(180));
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run that waits past 180 s, followed by one empty reading and then a pass, ends `passed`:
+/// the three-minute absent timer starts at the empty reading, not at the first reading.
+#[test]
+fn an_empty_reading_after_a_waiting_run_passes() {
+    let pending = view(
+        "OPEN",
+        false,
+        H,
+        vec![check("rust", "IN_PROGRESS", None, true)],
+        vec![],
+    );
+    let mut views = vec![pending; 7];
+    views.push(view("OPEN", false, H, vec![], vec![]));
+    views.push(green(vec![bot(H, "completed")]));
+    let mut gh = Gh::new(views);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(240));
+}
+
+// spec: specs/ap/gate.md#R6
+/// An empty reading followed by failed readings for more than three minutes and another empty
+/// reading stays waiting (a failed reading resets `absent_since`), then passes.
+#[test]
+fn failed_readings_reset_the_absent_timer() {
+    let mut views = vec![view("OPEN", false, H, vec![], vec![])];
+    views.extend(std::iter::repeat_n(Value::Null, 7));
+    views.push(view("OPEN", false, H, vec![], vec![]));
+    views.push(green(vec![bot(H, "completed")]));
+    let mut gh = Gh::new(views);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 10}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(v.get("hint").is_none(), "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(270));
 }
 
 // spec: specs/ap/gate.md#R6
