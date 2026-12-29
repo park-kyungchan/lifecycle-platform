@@ -3892,10 +3892,19 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     assert!(ap::request::is_hook(&pre));
     assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
 
-    // On a fresh store without `words_from`: PreInvocation records verified, then deduplicates.
+    // On a fresh store without `words_from`: PreInvocation records verified before a MODEL line
+    // follows (R30), then deduplicates even after the MODEL line is written.
+    let transcript_unanswered = concat!(
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-16T03:04:00Z","content":"sys"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-16T03:04:05Z","content":"ship stage 2b cleanly"}"#,
+        "\n"
+    );
     let mut fp = F::new();
-    fp.files
-        .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+    fp.files.insert(
+        agy_record.clone(),
+        transcript_unanswered.as_bytes().to_vec(),
+    );
     push_agy_history(
         &mut fp,
         &agy_record,
@@ -3911,7 +3920,10 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     assert!(msg1.contains("(verified, unrouted) by the hook"), "{msg1}");
     assert!(msg1.contains(&agy_record), "{msg1}");
 
-    // Second invocation in the same turn (invocationNum: 2, same conversationId + lastUserInput) deduplicates to `{}` with zero extra apply writes!
+    // Second invocation in the same turn (invocationNum: 2, same conversationId + lastUserInput,
+    // now with a MODEL line following) deduplicates to `{}` with zero extra apply writes!
+    fp.files
+        .insert(agy_record.clone(), transcript.as_bytes().to_vec());
     let writes_before_v2 = fp.writes();
     let mut pre2 = pre.clone();
     pre2["invocationNum"] = json!(2);
@@ -8230,4 +8242,205 @@ fn r30_antigravity_line_identity_session_match_freshness_and_malformed_line() {
     let out_cut = hook(&mut f_cut, None, &pre_a).unwrap();
     assert!(out_cut.contains("(unverified, unrouted)"), "{out_cut}");
     assert_eq!(verified_count(&f_cut), 0);
+}
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_pre_invocation_does_not_verify_answered_line() {
+    let words = "continue";
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let uline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at,
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        })
+    };
+    let mline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "MODEL", "type": "GENERIC", "created_at": at
+        })
+    };
+    let hline = |at: &str| agy_history_entry("conv-1", words, at, true);
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"
+    });
+    let stop = json!({
+        "hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record
+    });
+    let verified_count = |f: &F| {
+        f.requests()
+            .into_iter()
+            .filter(|(_, o)| o["status"] == "current" && o["words_verified"] == true)
+            .count()
+    };
+
+    // Exact sequence from the review:
+    // 1. 09:00 owner types "continue" before L0 is written -> unverified; Stop raises through L0.
+    let mut f = F::new();
+    f.wall = wall_at("2026-11-16T09:00:00Z");
+    let out1 = hook(&mut f, None, &pre).unwrap();
+    assert!(out1.contains("(unverified, unrouted)"), "{out1}");
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T09:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T09:00:00Z")]));
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 1);
+    assert_eq!(current(&f)["said_at"], "2026-11-16T09:00:00Z");
+
+    // 2. 10:00 owner types "continue" again before L1 is written. Last line is still L0 (used,
+    // same words): hook answers `{}`, nothing recorded. Then L1 and MODEL answer M1 are written;
+    // Stop finds no current unverified request, so L1 stays unused.
+    f.wall = wall_at("2026-11-16T10:00:00Z");
+    assert_eq!(hook(&mut f, None, &pre).unwrap(), "{}");
+    f.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T09:00:00Z"),
+            uline(1, "2026-11-16T10:00:00Z"),
+            mline(2, "2026-11-16T10:00:05Z"),
+        ]),
+    );
+    f.files.insert(
+        history.clone(),
+        lines(&[hline("2026-11-16T09:00:00Z"), hline("2026-11-16T10:00:00Z")]),
+    );
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 1);
+
+    // 3. 10:05 an agent hands "continue" before its line is written. L1 is unused, 5 minutes old,
+    // typed, and followed by M1: PreInvocation must never make a new verified request from it.
+    f.wall = wall_at("2026-11-16T10:05:00Z");
+    let out3 = hook(&mut f, None, &pre).unwrap();
+    assert!(!out3.contains("(verified, unrouted)"), "{out3}");
+    assert_eq!(verified_count(&f), 1);
+
+    // Variant where no prior unverified request exists in the action log: Step 3 records
+    // unverified (not verified, not dropped).
+    let mut f_unv = F::new();
+    f_unv.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T10:00:00Z"),
+            mline(1, "2026-11-16T10:00:05Z"),
+        ]),
+    );
+    f_unv
+        .files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f_unv.wall = wall_at("2026-11-16T10:05:00Z");
+    let out_unv = hook(&mut f_unv, None, &pre).unwrap();
+    assert!(out_unv.contains("(unverified, unrouted)"), "{out_unv}");
+    assert_eq!(verified_count(&f_unv), 0);
+
+    // Later firing within the same turn after a MODEL line, when the line IS already used:
+    // the line-use check runs first, so PreInvocation still answers `{}`.
+    let mut f_used = F::new();
+    f_used
+        .files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f_used
+        .files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f_used.wall = wall_at("2026-11-16T10:00:02Z");
+    assert!(
+        hook(&mut f_used, None, &pre)
+            .unwrap()
+            .contains("(verified, unrouted)")
+    );
+    f_used.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T10:00:00Z"),
+            mline(1, "2026-11-16T10:00:05Z"),
+        ]),
+    );
+    f_used.wall = wall_at("2026-11-16T10:00:10Z");
+    assert_eq!(hook(&mut f_used, None, &pre).unwrap(), "{}");
+    assert_eq!(verified_count(&f_used), 1);
+
+    // SYSTEM, SYSTEM_SDK, and sidechain MODEL lines are not answers, so a fresh unused line
+    // still verifies in PreInvocation.
+    for other in [
+        json!({"step_index": 1, "source": "SYSTEM", "type": "GENERIC", "created_at": "2026-11-16T10:00:05Z"}),
+        json!({"step_index": 1, "source": "SYSTEM_SDK", "type": "GENERIC", "created_at": "2026-11-16T10:00:05Z"}),
+        json!({"step_index": 1, "source": "MODEL", "type": "GENERIC", "isSidechain": true, "created_at": "2026-11-16T10:00:05Z"}),
+    ] {
+        let mut f_ok = F::new();
+        f_ok.files.insert(
+            record.clone(),
+            lines(&[uline(0, "2026-11-16T10:00:00Z"), other.clone()]),
+        );
+        f_ok.files
+            .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+        f_ok.wall = wall_at("2026-11-16T10:09:00Z");
+        let msg = hook(&mut f_ok, None, &pre).unwrap();
+        assert!(msg.contains("(verified, unrouted)"), "{other}: {msg}");
+    }
+}
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_stop_accepts_line_slightly_after_hook_clock() {
+    let words = "continue";
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let uline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at,
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        })
+    };
+    let hline = |at: &str| agy_history_entry("conv-1", words, at, true);
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"
+    });
+    let stop = json!({
+        "hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record
+    });
+    let verified_count = |f: &F| {
+        f.requests()
+            .into_iter()
+            .filter(|(_, o)| o["status"] == "current" && o["words_verified"] == true)
+            .count()
+    };
+
+    // Second route: hook clock is 1 second behind the line's created_at. Stop must still claim
+    // the line so it is not left unused for the next copy.
+    let mut f = F::new();
+    f.wall = wall_at("2026-11-16T10:00:00Z");
+    let out1 = hook(&mut f, None, &pre).unwrap();
+    assert!(out1.contains("(unverified, unrouted)"), "{out1}");
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:01Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:01Z")]));
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 1);
+    assert_eq!(current(&f)["said_at"], "2026-11-16T10:00:01Z");
+    assert_eq!(current(&f)["record"], record);
+    // Next copy at 10:05 finds the line already used and returns `{}` (even with no MODEL line).
+    f.wall = wall_at("2026-11-16T10:05:00Z");
+    assert_eq!(hook(&mut f, None, &pre).unwrap(), "{}");
+    assert_eq!(verified_count(&f), 1);
+
+    // A line more than 60 seconds after the request's said_at is still refused at Stop.
+    let mut f_far = F::new();
+    f_far.wall = wall_at("2026-11-16T10:00:00Z");
+    let out_far = hook(&mut f_far, None, &pre).unwrap();
+    assert!(out_far.contains("(unverified, unrouted)"), "{out_far}");
+    f_far
+        .files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:01:01Z")]));
+    f_far
+        .files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:01:01Z")]));
+    hook(&mut f_far, None, &stop).unwrap();
+    assert_eq!(verified_count(&f_far), 0);
+    assert_eq!(current(&f_far)["words_verified"], false);
 }

@@ -199,8 +199,8 @@ fn lead_message(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
-/// Allowed skew when `history.jsonl` sits slightly after a line's `created_at`: only for clocks
-/// that differ, not a delivery window (R7 (d)).
+/// Allowed skew when `history.jsonl` sits slightly after a line's `created_at` (R7 (d)), or when
+/// an Antigravity hook request's `said_at` trails `created_at` at `Stop` (R30).
 const AGY_HISTORY_CLOCK_SKEW_SECS: u64 = 60;
 /// Maximum age of an Antigravity `USER_INPUT` line when `PreInvocation` creates a new verified
 /// request from it (R30). Already-recorded verified requests still deduplicate regardless of age.
@@ -1524,9 +1524,9 @@ fn agy_prompt_recorded(
         let bytes = s.read(p).ok()?;
         let read = |q: &str| s.read(q);
         let agy = AgySidecars::new(target, p, &read);
-        let at = agy_prompt_line(&bytes, prompt, Some(&agy))?;
+        let (at, answered) = agy_prompt_line(&bytes, prompt, Some(&agy))?;
         let checked = from_record(&bytes, &at, Some(&agy));
-        Some((at, checked))
+        Some((at, answered, checked))
     });
     let now_secs = s
         .wall()
@@ -1547,7 +1547,7 @@ fn agy_prompt_recorded(
         (false, at, rid, None)
     };
     let (verified, at, rid, record) = match (path, line) {
-        (Some(p), Some((at, Ok(w)))) if w == prompt => {
+        (Some(p), Some((at, answered, Ok(w)))) if w == prompt => {
             let said_at = format!("{at}Z");
             match agy_line_use(s, store, p, &said_at, (&text, truncated)) {
                 Ok(LineUse::Used {
@@ -1558,10 +1558,12 @@ fn agy_prompt_recorded(
                 })
                 | Err(()) => unverified(),
                 Ok(LineUse::Unused) => {
-                    // A verified line vouches for a new request only while it is fresh (R30).
-                    let fresh = crate::watch::epoch(&said_at)
-                        .and_then(|secs| now_secs.checked_sub(secs))
-                        .is_some_and(|age| age <= AGY_HOOK_FRESH_SECS);
+                    // A verified line vouches for a new request only while it is fresh and no
+                    // non-sidechain `MODEL` line follows it (R30).
+                    let fresh = !answered
+                        && crate::watch::epoch(&said_at)
+                            .and_then(|secs| now_secs.checked_sub(secs))
+                            .is_some_and(|age| age <= AGY_HOOK_FRESH_SECS);
                     if fresh {
                         let vrid = agy_verified_rid(session, &at, prompt);
                         (true, at, vrid, Some(p.to_owned()))
@@ -1621,11 +1623,17 @@ fn agy_prompt_recorded(
     Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
-/// `transcript.jsonl` when that line is verified and its unwrapped `content` equals `prompt`
-/// (R7 (d), R30). Any non-blank malformed line returns `None` rather than vouching through an
-/// earlier line or miscounting earlier `USER_INPUT` lines.
-fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) -> Option<String> {
+/// `transcript.jsonl` when that line is verified and its unwrapped `content` equals `prompt`,
+/// together with whether any non-sidechain `MODEL` line follows it (R7 (d), R30). Any non-blank
+/// malformed line returns `None` rather than vouching through an earlier line or miscounting
+/// earlier `USER_INPUT` lines.
+fn agy_prompt_line(
+    bytes: &[u8],
+    prompt: &str,
+    agy: Option<&AgySidecars<'_>>,
+) -> Option<(String, bool)> {
     let mut found = None;
+    let mut answered = false;
     let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -1634,15 +1642,17 @@ fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) ->
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return None;
         };
-        if v["type"] != "USER_INPUT" {
-            continue;
+        if v["type"] == "USER_INPUT" {
+            answered = false;
+            found = agy_verified_line(agy, &v, &mut agy_seen, None)
+                .filter(|(_, words)| *words == prompt)
+                .map(|(time, _)| time.to_owned());
+        } else if v["source"] == "MODEL" && v["isSidechain"] != true {
+            answered = true;
         }
-        found = agy_verified_line(agy, &v, &mut agy_seen, None)
-            .filter(|(_, words)| *words == prompt)
-            .map(|(time, _)| time.to_owned());
     }
     let time = found?;
-    Some(at_second(&time)?.to_owned())
+    Some((at_second(&time)?.to_owned(), answered))
 }
 /// The topic of an Antigravity hook request: `cwd`, else first entry of `workspacePaths`, else `hook`.
 fn agy_hook_topic(s: &impl System, r: &Value) -> String {
@@ -2250,7 +2260,8 @@ enum AgyLine {
     Unknown,
 }
 /// Finds and claims the first eligible Antigravity `USER_INPUT` line matching `(words, truncated)`
-/// that is not more than `AGY_HOOK_FRESH_SECS` older than `said_at`, has no verified request yet
+/// that is not more than `AGY_HOOK_FRESH_SECS` older than `said_at` (allowing up to
+/// `AGY_HISTORY_CLOCK_SKEW_SECS` when `said_at` trails `created_at`), has no verified request yet
 /// in the store (`agy_line_use`, current or superseded, any caller), and has not been used in this
 /// call. Stops on an unanswered store check or missing `at` (R30). Returns `(text, cut, line_at)`.
 fn claim_agy_line(
@@ -2280,9 +2291,10 @@ fn claim_agy_line(
         };
         let said_at_z = format!("{at}Z");
         let fresh = match (crate::watch::epoch(&said_at_z), req_secs) {
-            (Some(line_secs), Some(req_secs)) => req_secs
-                .checked_sub(line_secs)
-                .is_some_and(|age| age <= AGY_HOOK_FRESH_SECS),
+            (Some(line_secs), Some(req_secs)) => match req_secs.checked_sub(line_secs) {
+                Some(age) => age <= AGY_HOOK_FRESH_SECS,
+                None => line_secs.saturating_sub(req_secs) <= AGY_HISTORY_CLOCK_SKEW_SECS,
+            },
             _ => false,
         };
         if !fresh {
@@ -2325,8 +2337,9 @@ struct Settle<'a> {
 }
 /// Re-reads the admitted session record (unless `preloaded`) and supersedes each current
 /// unverified hook record of `session` (except `skip`, if given) whose user line is now present
-/// in the record with a verified one (the words that line settles, same `said_at`, carrying over
-/// any existing route). When `limit` is set, begins no further request once that duration has
+/// in the record with a verified one (the words that line settles, same `said_at` for Claude Code
+/// or the line's `<at>Z` for Antigravity, carrying over any existing route). When `limit` is set,
+/// begins no further request once that duration has
 /// passed since settling began by `s.now()`; any request already begun is finished.
 /// Returns `Err(())` only when the store search fails.
 fn upgrade_unverified_hook_records(
@@ -2654,8 +2667,8 @@ mod agy_tests {
             words
         );
         assert_eq!(
-            agy_prompt_line(&rec, words, Some(&agy)).as_deref(),
-            Some("2026-11-16T10:20:00")
+            agy_prompt_line(&rec, words, Some(&agy)),
+            Some(("2026-11-16T10:20:00".to_owned(), false))
         );
         assert_eq!(parsed_record_lines(&rec, false, Some(&agy)).owner.len(), 1);
 
@@ -2699,8 +2712,8 @@ mod agy_tests {
             words
         );
         assert_eq!(
-            agy_prompt_line(&two, words, Some(&agy2)).as_deref(),
-            Some("2026-11-16T10:20:00")
+            agy_prompt_line(&two, words, Some(&agy2)),
+            Some(("2026-11-16T10:20:00".to_owned(), false))
         );
         assert_eq!(parsed_record_lines(&two, false, Some(&agy2)).owner.len(), 2);
 
@@ -2790,8 +2803,25 @@ mod agy_tests {
         let mut with_blank = rec.clone();
         with_blank.extend_from_slice(b"\n   \n");
         assert_eq!(
-            agy_prompt_line(&with_blank, words, Some(&agy)).as_deref(),
-            Some("2026-11-16T10:20:00")
+            agy_prompt_line(&with_blank, words, Some(&agy)),
+            Some(("2026-11-16T10:20:00".to_owned(), false))
+        );
+        let with_model = to_bytes(&[
+            uline(0, "USER_EXPLICIT", "2026-11-16T10:20:00Z", words),
+            json!({"step_index": 1, "source": "MODEL", "type": "GENERIC"}),
+        ]);
+        assert_eq!(
+            agy_prompt_line(&with_model, words, Some(&agy)),
+            Some(("2026-11-16T10:20:00".to_owned(), true))
+        );
+        let model_then_user = to_bytes(&[
+            uline(0, "USER_EXPLICIT", "2026-11-16T10:00:00Z", words),
+            json!({"step_index": 1, "source": "MODEL", "type": "GENERIC", "created_at": "2026-11-16T10:00:05Z"}),
+            uline(2, "USER_EXPLICIT", "2026-11-16T10:20:00Z", words),
+        ]);
+        assert_eq!(
+            agy_prompt_line(&model_then_user, words, Some(&agy2)),
+            Some(("2026-11-16T10:20:00".to_owned(), false))
         );
         let mut with_cut = rec;
         with_cut.extend_from_slice(br#"{"type":"USER_INPUT","content":"<USER_REQUEST>\ncut"#);
