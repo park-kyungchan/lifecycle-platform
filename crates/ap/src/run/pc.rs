@@ -434,21 +434,6 @@ impl Placed {
     pub(super) fn release_hold(&self) {
         drop(self.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
-    #[cfg(test)]
-    pub(super) fn test_placed(stages: Stages, key: String, head: Option<String>) -> Placed {
-        Placed {
-            account: "pc-u".to_owned(),
-            config: format!("{}:/pc/.claude", stages.ssh),
-            stages,
-            head,
-            key,
-            max_slots: 1,
-            cargo_jobs: 1,
-            min_available_mb: 0,
-            slot_wait_seconds: 1,
-            hold: Mutex::new(None),
-        }
-    }
 }
 /// One place given on the PC, held by an exclusive `flock` beside `pc-place.lock` (R58).
 /// It is removed when dropped and released by the kernel if the calling process is killed.
