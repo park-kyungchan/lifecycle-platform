@@ -298,7 +298,7 @@
         "max_requests": 200
       },
       "merge-review": {
-        "cap_usd": 20,
+        "cap_usd": 60,
         "models": [
           "claude-opus-5-6"
         ],

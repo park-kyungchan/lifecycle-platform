@@ -22,7 +22,7 @@ Amounts are whole USD, as JSON integers.
 | `jobs.drift.models` | See `api.jobs.drift.models` in `host/etc/agent-platform/policy.json` | The Claude API models the job may use |
 | `jobs.drift.max_tokens` | 8000 | The output cap of one request |
 | `jobs.drift.max_requests` | 200 | The most requests of one batch |
-| `jobs.merge-review.cap_usd` | 20 | The month's spend of job `merge-review` |
+| `jobs.merge-review.cap_usd` | 60 | The month's spend of job `merge-review` (bounded together with the other jobs by the month's stop of 210; raised from 20 under approved request `act-rq-ac0302c9221c44b27c20b261c6f6ec2c`) |
 | `jobs.merge-review.models` | See `api.jobs.merge-review.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.merge-review.max_tokens` | 8000 | The output cap of one request |
 | `jobs.merge-review.max_requests` | 100 | The most requests of one batch |
