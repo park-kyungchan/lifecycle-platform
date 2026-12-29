@@ -352,6 +352,10 @@ fn wakes_wait(f: &Value, key: &str, named: impl Fn(&str) -> bool) -> bool {
     let host = subject_of(f).is_some_and(|(t, _)| t == "host");
     f["severity"] == "urgent" || (f["severity"] == "act" && (host || belongs(f, key, named)))
 }
+/// Whether the finding `f` is open with a severity of `act` or `urgent` (R46).
+fn severe(f: &Value) -> bool {
+    f["state"] == "open" && (f["severity"] == "act" || f["severity"] == "urgent")
+}
 /// Whether an intent key names lessons, academy or phone work: holds `academy`, `lesson` or
 /// `phone`, or an ASCII alphanumeric word starting with `edu`.
 fn private_intent(key: &str) -> bool {
@@ -1091,11 +1095,11 @@ const NO_NEXT_STEP: &str = "none recorded; write it with ap intent, op note";
 const MORE_LINE: &str = "more: ap status <key> | ap status --all | ap explain <word>";
 
 /// One line of `raw` with control characters replaced by spaces, cut to at most `max` bytes
-/// (ending with `...` when cut and `max > 3`).
+/// (ending with `...` when cut and `max >= 3`).
 fn clip_line(raw: &str, max: usize) -> String {
     let clean = one(raw);
     let (head, was_cut) = cut(&clean, max);
-    if was_cut && max > 3 {
+    if was_cut && max >= 3 {
         format!("{}...", cut(&clean, max - 3).0)
     } else {
         head.to_owned()
@@ -1113,26 +1117,34 @@ fn inside_len(dir: &str, of: &Value) -> Option<usize> {
         .then_some(d.len())
 }
 
-/// The next step from an intent's `notes`: the line beginning with `next`, else the first non-empty
-/// line; `NO_NEXT_STEP` when absent or empty; cut to `NEXT_BYTES`.
+/// Whether `line` is a bare `next:` header with nothing after the colon.
+fn bare_next_header(line: &str) -> bool {
+    line.split_once(':')
+        .is_some_and(|(w, t)| w.trim().eq_ignore_ascii_case("next") && t.trim().is_empty())
+}
+
+/// The next step from an intent's `notes`: the `next:` line (or the next non-empty line after a
+/// bare `next:`), else the first non-empty line that is not a bare `next:`; `NO_NEXT_STEP` when
+/// absent or empty; cut to `NEXT_BYTES`.
 fn next_step(notes: &str) -> String {
-    let line = notes
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && l.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("next")))
-        .or_else(|| notes.lines().map(str::trim).find(|l| !l.is_empty()));
-    let raw = match line {
-        None => return NO_NEXT_STEP.to_owned(),
-        Some(l) => l
-            .split_once(':')
-            .filter(|(w, _)| w.trim().eq_ignore_ascii_case("next"))
-            .map_or(l, |(_, t)| t.trim()),
-    };
-    if raw.is_empty() {
-        NO_NEXT_STEP.to_owned()
-    } else {
-        clip_line(raw, NEXT_BYTES)
+    let lines: Vec<&str> = notes.lines().map(str::trim).collect();
+    for (i, l) in lines.iter().enumerate() {
+        if let Some((label, rest)) = l.split_once(':')
+            && label.trim().eq_ignore_ascii_case("next")
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return clip_line(rest, NEXT_BYTES);
+            }
+            if let Some(after) = lines[i + 1..].iter().find(|n| !n.is_empty()) {
+                return clip_line(after, NEXT_BYTES);
+            }
+        }
     }
+    lines
+        .into_iter()
+        .find(|l| !l.is_empty() && !bare_next_header(l))
+        .map_or_else(|| NO_NEXT_STEP.to_owned(), |l| clip_line(l, NEXT_BYTES))
 }
 
 fn format_hold_line(key: &str, h: &Value) -> String {
@@ -1174,11 +1186,11 @@ fn format_unit_line(key: &str, u: &Value) -> String {
 }
 
 fn prefixed_clip(prefix: &str, body: &str, max: usize) -> String {
-    let room = max.saturating_sub(prefix.len());
-    if room == 0 {
-        clip_line(prefix, max)
+    let clean = one(body);
+    if prefix.len() + clean.len() <= max {
+        format!("{prefix}{clean}")
     } else {
-        format!("{prefix}{}", clip_line(body, room))
+        clip_line(&format!("{prefix}{clean}"), max)
     }
 }
 
@@ -1188,6 +1200,8 @@ fn lines_bytes(lines: &[String]) -> usize {
 
 struct FrontBody<'a> {
     own: &'a [(&'a str, &'a str, String)],
+    hidden_own: usize,
+    hidden_own_units: usize,
     newest_open: &'a [String],
     units: &'a [(&'a str, String)],
     questions: &'a [String],
@@ -1200,80 +1214,136 @@ struct FrontBody<'a> {
 
 /// Format everything after first rules and active holds, keeping total bytes at most `FRONT_BYTES` (R64).
 fn format_front_body(b: &FrontBody<'_>) -> Vec<String> {
+    let mut kept_own = b.own.len();
+    let mut kept_newest = b.newest_open.len();
     let mut kept_units = b.units.len().min(MAX_UNITS);
     let mut kept_qs = b.questions.len();
     let mut kept_urgent = b.urgent.len();
     let mut next_max = NEXT_BYTES;
+    let mut short_more_unit = false;
 
-    let build =
-        |kept_units: usize, kept_qs: usize, kept_urgent: usize, next_max: usize| -> Vec<String> {
-            let mut out = Vec::new();
-            if b.own.is_empty() {
-                let line = if b.newest_open.is_empty() {
-                    "this directory: no intent names it. Newest open: none".to_owned()
+    let build = |kept_own: usize,
+                 kept_newest: usize,
+                 kept_units: usize,
+                 kept_qs: usize,
+                 kept_urgent: usize,
+                 next_max: usize,
+                 short_more_unit: bool|
+     -> Vec<String> {
+        let mut out = Vec::new();
+        if b.own.is_empty() {
+            let line = if b.newest_open.is_empty() {
+                "this directory: no intent names it. Newest open: none".to_owned()
+            } else {
+                let shown = &b.newest_open[..kept_newest];
+                let hidden = b.newest_open.len() - kept_newest;
+                if hidden > 0 {
+                    format!(
+                        "this directory: no intent names it. Newest open: {} (+{hidden} more)",
+                        shown.join(", ")
+                    )
                 } else {
                     format!(
                         "this directory: no intent names it. Newest open: {}",
-                        b.newest_open.join(", ")
+                        shown.join(", ")
                     )
-                };
-                out.push(line);
-            } else {
-                let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
-                for (ik, _) in &b.units[kept_units..] {
+                }
+            };
+            out.push(line);
+        } else {
+            let shown_own = &b.own[..kept_own];
+            let mut dropped: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut dropped_own_units = 0usize;
+            for (i, (ik, _)) in b.units.iter().enumerate() {
+                let in_shown_own = shown_own.iter().any(|(ok, _, _)| ok == ik);
+                if !in_shown_own {
+                    dropped_own_units += 1;
+                } else if i >= kept_units {
                     *dropped.entry(*ik).or_insert(0) += 1;
                 }
-                for &(ik, status, ref next) in b.own {
-                    out.push(format!("this directory: {} ({})", one(ik), one(status)));
-                    let next_text = if next.len() > next_max {
-                        clip_line(next, next_max)
-                    } else {
-                        next.clone()
-                    };
-                    out.push(format!("next: {next_text}"));
-                    for (uk, line) in &b.units[..kept_units] {
-                        if *uk == ik {
-                            out.push(line.clone());
-                        }
+            }
+            for &(ik, status, ref next) in shown_own {
+                out.push(format!("this directory: {} ({})", one(ik), one(status)));
+                let next_text = if next.len() > next_max {
+                    clip_line(next, next_max)
+                } else {
+                    next.clone()
+                };
+                out.push(format!("next: {next_text}"));
+                for (uk, line) in &b.units[..kept_units] {
+                    if *uk == ik {
+                        out.push(line.clone());
                     }
-                    if let Some(&n) = dropped.get(ik)
-                        && n > 0
-                    {
+                }
+                if let Some(&n) = dropped.get(ik)
+                    && n > 0
+                {
+                    if short_more_unit {
+                        out.push(format!("(+{n} more: ap status --all)"));
+                    } else {
                         out.push(format!("(+{n} more: ap status {})", one(ik)));
                     }
                 }
             }
-            for q in &b.questions[..kept_qs] {
-                out.push(q.clone());
-            }
-            let hidden_here_q = b.extra_q + (b.questions.len() - kept_qs);
-            if hidden_here_q > 0 {
-                out.push(format!("(+{hidden_here_q} more questions here)"));
-            }
-            if b.elsewhere_q > 0 {
-                out.push(format!(
-                    "waits for the owner elsewhere: {} (ont fn sql_open_questions to=user)",
-                    b.elsewhere_q
-                ));
-            }
-            if b.urgent.is_empty() {
-                out.push("urgent: none".to_owned());
-            } else {
-                for u in &b.urgent[..kept_urgent] {
-                    out.push(u.clone());
-                }
-                let hidden_u = b.extra_urgent + (b.urgent.len() - kept_urgent);
-                if hidden_u > 0 {
-                    out.push(format!("urgent (+{hidden_u} more: ap status --all)"));
+            let extra_intents = b.hidden_own + (b.own.len() - kept_own);
+            let extra_units = b.hidden_own_units + dropped_own_units;
+            if extra_intents > 0 {
+                let i_word = if extra_intents == 1 {
+                    "intent"
+                } else {
+                    "intents"
+                };
+                if extra_units > 0 {
+                    let u_word = if extra_units == 1 { "unit" } else { "units" };
+                    out.push(format!(
+                        "(+{extra_intents} more {i_word} here, {extra_units} stopped/accepted {u_word}: ap status --all)"
+                    ));
+                } else {
+                    out.push(format!(
+                        "(+{extra_intents} more {i_word} here: ap status --all)"
+                    ));
                 }
             }
-            out.push(b.installed.to_owned());
-            out.push(MORE_LINE.to_owned());
-            out
-        };
+        }
+        for q in &b.questions[..kept_qs] {
+            out.push(q.clone());
+        }
+        let hidden_here_q = b.extra_q + (b.questions.len() - kept_qs);
+        if hidden_here_q > 0 {
+            out.push(format!("(+{hidden_here_q} more questions here)"));
+        }
+        if b.elsewhere_q > 0 {
+            out.push(format!(
+                "waits for the owner elsewhere: {} (ont fn sql_open_questions to=user)",
+                b.elsewhere_q
+            ));
+        }
+        if b.urgent.is_empty() {
+            out.push("urgent: none".to_owned());
+        } else {
+            for u in &b.urgent[..kept_urgent] {
+                out.push(u.clone());
+            }
+            let hidden_u = b.extra_urgent + (b.urgent.len() - kept_urgent);
+            if hidden_u > 0 {
+                out.push(format!("urgent (+{hidden_u} more: ap status --all)"));
+            }
+        }
+        out.push(b.installed.to_owned());
+        out.push(MORE_LINE.to_owned());
+        out
+    };
 
-    loop {
-        let out = build(kept_units, kept_qs, kept_urgent, next_max);
+    let mut out = loop {
+        let out = build(
+            kept_own,
+            kept_newest,
+            kept_units,
+            kept_qs,
+            kept_urgent,
+            next_max,
+            short_more_unit,
+        );
         if lines_bytes(&out) <= FRONT_BYTES {
             return out;
         }
@@ -1289,14 +1359,212 @@ fn format_front_body(b: &FrontBody<'_>) -> Vec<String> {
             kept_qs -= 1;
             continue;
         }
-        let longest_next = b.own.iter().map(|(_, _, n)| n.len()).max().unwrap_or(0);
-        if next_max > 0 && longest_next > 0 {
+        let longest_next = b.own[..kept_own]
+            .iter()
+            .map(|(_, _, n)| n.len())
+            .max()
+            .unwrap_or(0);
+        if next_max > 3 && longest_next > 3 {
             let over = lines_bytes(&out).saturating_sub(FRONT_BYTES);
             let base = next_max.min(longest_next);
-            next_max = base.saturating_sub(over.max(1));
+            next_max = base.saturating_sub(over.max(1)).max(3);
             continue;
         }
-        return out;
+        if !short_more_unit
+            && b.units
+                .iter()
+                .any(|(uk, _)| b.own[..kept_own].iter().any(|(ok, _, _)| ok == uk))
+        {
+            short_more_unit = true;
+            continue;
+        }
+        if b.own.is_empty() && kept_newest > 1 {
+            kept_newest -= 1;
+            continue;
+        }
+        if kept_own > 1 {
+            kept_own -= 1;
+            next_max = NEXT_BYTES;
+            continue;
+        }
+        break out;
+    };
+
+    // Final hard bound: clip the longest variable line with `...` (never `MORE_LINE` unless needed).
+    while lines_bytes(&out) > FRONT_BYTES {
+        let over = lines_bytes(&out).saturating_sub(FRONT_BYTES);
+        let target_idx = out
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.as_str() != MORE_LINE && l.len() > 3)
+            .max_by_key(|(_, l)| l.len())
+            .or_else(|| {
+                out.iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.len() > 3)
+                    .max_by_key(|(_, l)| l.len())
+            })
+            .map(|(i, _)| i);
+        let Some(idx) = target_idx else {
+            break;
+        };
+        let target = out[idx].len().saturating_sub(over).max(3);
+        let clipped = clip_line(&out[idx], target);
+        if clipped.len() >= out[idx].len() {
+            break;
+        }
+        out[idx] = clipped;
+    }
+    out
+}
+
+struct FrontData {
+    rules: Vec<String>,
+    holds: Vec<Found>,
+    intents: Vec<Found>,
+    units: Vec<Found>,
+    questions: Vec<Found>,
+    findings: Vec<Found>,
+}
+
+fn front_search(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    name: &str,
+    filter: Vec<Value>,
+    select: &[&str],
+) -> Result<Vec<Found>, Failure> {
+    at(
+        store::search_selected(s, store, kind, filter, select, store::BULK_PAGE),
+        name,
+    )
+}
+
+fn front_holds(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "hold",
+        "holds",
+        vec![eq("status", "active")],
+        &["effect", "until", "set_at"],
+    )
+}
+
+fn front_intents(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "intent",
+        "intents",
+        vec![any("status", &["draft", "assumed", "confirmed"])],
+        &["status", "directory", "amended_at", "notes"],
+    )
+}
+
+fn front_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "unit",
+        "units",
+        vec![any("state", &["stopped", "accepted"])],
+        &[
+            "intent",
+            "state",
+            "stop_cause",
+            "class",
+            "head",
+            "approved_head",
+        ],
+    )
+}
+
+fn front_questions(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "question",
+        "questions",
+        vec![eq("state", "open"), eq("to", "user")],
+        &["intent", "text", "asked_at"],
+    )
+}
+
+fn front_urgent_findings(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    front_search(
+        s,
+        store,
+        "finding",
+        "findings",
+        vec![eq("state", "open"), eq("severity", "urgent")],
+        &["severity", "summary", "last_seen_at"],
+    )
+}
+
+fn read_front_data<S: System, F: Fn() -> S + Sync>(
+    s: &mut impl System,
+    parallel: bool,
+    make_sys: F,
+    store: Option<&str>,
+) -> Result<FrontData, Failure> {
+    if parallel {
+        std::thread::scope(|scope| {
+            let h_holds = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_holds(&mut sys, store)
+            });
+            let h_intents = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_intents(&mut sys, store)
+            });
+            let h_units = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_units(&mut sys, store)
+            });
+            let h_questions = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_questions(&mut sys, store)
+            });
+            let h_findings = scope.spawn(|| {
+                let mut sys = make_sys();
+                front_urgent_findings(&mut sys, store)
+            });
+            let rules = rules_lines(s, store);
+            let holds = h_holds
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "holds")));
+            let intents = h_intents
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "intents")));
+            let units = h_units
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "units")));
+            let questions = h_questions
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "questions")));
+            let findings = h_findings
+                .join()
+                .unwrap_or_else(|_| Err(error("process_failed", "findings")));
+            Ok(FrontData {
+                rules: rules?,
+                holds: holds?,
+                intents: intents?,
+                units: units?,
+                questions: questions?,
+                findings: findings?,
+            })
+        })
+    } else {
+        Ok(FrontData {
+            rules: rules_lines(s, store)?,
+            holds: front_holds(s, store)?,
+            intents: front_intents(s, store)?,
+            units: front_units(s, store)?,
+            questions: front_questions(s, store)?,
+            findings: front_urgent_findings(s, store)?,
+        })
     }
 }
 
@@ -1316,45 +1584,16 @@ fn front_door(
             cwd.to_str().ok_or_else(io)?.to_owned()
         }
     };
-    let mut brief = rules_lines(s, store)?;
-    let mut holds = active_holds(s, store)?;
+    let parallel = s.parallel_quota_probes();
+    let FrontData {
+        rules: mut brief,
+        mut holds,
+        intents,
+        units,
+        mut questions,
+        mut findings,
+    } = read_front_data(s, parallel, || Host, store)?;
     sort_holds(&mut holds);
-    let intents = list(
-        s,
-        store,
-        "intent",
-        "intents",
-        vec![any("status", &["draft", "assumed", "confirmed"])],
-    )?;
-    let units = list(
-        s,
-        store,
-        "unit",
-        "units",
-        vec![any("state", &["stopped", "accepted"])],
-    )?;
-    let mut questions = at(
-        store::search_selected(
-            s,
-            store,
-            "question",
-            vec![eq("state", "open"), eq("to", "user")],
-            &["intent", "text", "asked_at"],
-            store::BULK_PAGE,
-        ),
-        "questions",
-    )?;
-    let mut findings = at(
-        store::search_selected(
-            s,
-            store,
-            "finding",
-            vec![eq("state", "open")],
-            &["severity", "summary", "last_seen_at"],
-            store::BULK_PAGE,
-        ),
-        "findings",
-    )?;
 
     if holds.is_empty() {
         brief.push("holds, do not do these: none".to_owned());
@@ -1382,6 +1621,7 @@ fn front_door(
         .take(MAX_OWN_INTENTS)
         .map(|(_, (k, i))| (k.as_str(), text(&i["status"]), next_step(text(&i["notes"]))))
         .collect();
+    let hidden_own = matching.len().saturating_sub(own.len());
 
     let newest_open: Vec<String> = if own.is_empty() {
         let mut all_open: Vec<&Found> = intents.iter().collect();
@@ -1391,13 +1631,20 @@ fn front_door(
         vec![]
     };
 
+    let mut hidden_own_units = 0usize;
     let mut own_units: Vec<(bool, usize, &str, &str, String)> = units
         .iter()
         .filter_map(|(uk, u)| {
             let ik = u["intent"]["native_key"].as_str()?;
-            let idx = own.iter().position(|(ok, _, _)| *ok == ik)?;
-            let is_accepted = u["state"] != "stopped";
-            Some((is_accepted, idx, uk.as_str(), ik, format_unit_line(uk, u)))
+            if let Some(idx) = own.iter().position(|(ok, _, _)| *ok == ik) {
+                let is_accepted = u["state"] != "stopped";
+                Some((is_accepted, idx, uk.as_str(), ik, format_unit_line(uk, u)))
+            } else {
+                if own_all_keys.contains(ik) {
+                    hidden_own_units += 1;
+                }
+                None
+            }
         })
         .collect();
     own_units.sort_by_key(|(is_accepted, idx, uk, _, _)| (*is_accepted, *idx, *uk));
@@ -1450,6 +1697,8 @@ fn front_door(
 
     brief.extend(format_front_body(&FrontBody {
         own: &own,
+        hidden_own,
+        hidden_own_units,
         newest_open: &newest_open,
         units: &own_unit_lines,
         questions: &here_qs,

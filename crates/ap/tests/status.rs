@@ -6072,6 +6072,253 @@ fn r63_task_directory_shows_only_its_own_intents_deepest_first() {
         assert!(!joined.contains(&format!("other-{i:02}")), "{joined}");
     }
     assert!(!joined.contains("third-own"), "{joined}");
+    assert!(
+        lines.contains(&"(+1 more intent here: ap status --all)".to_owned()),
+        "{lines:#?}"
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_short_brief_selects_and_filters_urgent_findings_and_counts_hidden_intent_units() {
+    let mut f = F::empty();
+    for (k, at) in [
+        ("i-one", "2026-11-17T11:00:00Z"),
+        ("i-two", "2026-11-17T10:00:00Z"),
+        ("i-three", "2026-11-17T09:00:00Z"),
+    ] {
+        intent(
+            &mut f,
+            k,
+            "confirmed",
+            json!({"directory": "/w/many", "amended_at": at, "notes": format!("next: step {k}")}),
+        );
+    }
+    unit(
+        &mut f,
+        "u-hidden",
+        "stopped",
+        json!({"intent": oid("intent", "i-three"), "stop_cause": "check_failed"}),
+    );
+    question(
+        &mut f,
+        "q-hidden",
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Hidden intent question?",
+        json!({"intent": oid("intent", "i-three")}),
+    );
+    finding(
+        &mut f,
+        "f-info",
+        "info",
+        "open",
+        "2026-11-17T10:00:00Z",
+        json!({"summary": "ignore info"}),
+    );
+    finding(
+        &mut f,
+        "f-urgent",
+        "urgent",
+        "open",
+        "2026-11-17T10:01:00Z",
+        json!({"summary": "fix now"}),
+    );
+    f.cwd = Some("/w/many".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        lines.contains(
+            &"(+1 more intent here, 1 stopped/accepted unit: ap status --all)".to_owned()
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&"question q-hidden: Hidden intent question?".to_owned()),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&"urgent f-urgent: fix now".to_owned()),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("f-info")), "{lines:#?}");
+
+    // Every front-door search uses `select` with `BULK_PAGE` (1000), and findings filter severity.
+    for kind in ["principle", "hold", "intent", "unit", "question", "finding"] {
+        let (_, body) = f
+            .calls
+            .iter()
+            .find(|(a, b)| {
+                a.first().map(String::as_str) == Some("search") && b["object_type"] == kind
+            })
+            .unwrap_or_else(|| panic!("missing search for {kind}: {:?}", f.calls));
+        assert_eq!(body["limit"], 1000, "{kind}: {body}");
+        assert!(body["select"].is_array(), "{kind}: {body}");
+        if kind == "finding" {
+            let filters = body["where"]["all"].as_array().unwrap();
+            assert!(
+                filters.contains(&json!({"eq": ["severity", "urgent"]})),
+                "finding filter missing severity=urgent: {body}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_next_step_requires_next_colon_and_reads_line_after_bare_next() {
+    let mut f = F::empty();
+    intent(
+        &mut f,
+        "prose-then-next",
+        "confirmed",
+        json!({
+            "directory": "/w/a",
+            "amended_at": "2026-11-17T10:00:00Z",
+            "notes": "Next steps need cleanup.\nnext: Build unit foo.",
+        }),
+    );
+    f.cwd = Some("/w/a".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        lines.contains(&"next: Build unit foo.".to_owned()),
+        "{lines:#?}"
+    );
+
+    let mut g = F::empty();
+    intent(
+        &mut g,
+        "bare-next",
+        "confirmed",
+        json!({
+            "directory": "/w/b",
+            "amended_at": "2026-11-17T10:00:00Z",
+            "notes": "next:\nBuild unit bar.",
+        }),
+    );
+    g.cwd = Some("/w/b".into());
+    let glines = brief_of(&mut g, &Call::Open(None));
+    assert!(
+        glines.contains(&"next: Build unit bar.".to_owned()),
+        "{glines:#?}"
+    );
+}
+
+// spec: specs/ap/status.md#R64
+#[test]
+fn r64_long_keys_and_prefixes_keep_body_within_1024_with_truncation_markers() {
+    // Question whose prefix leaves room <= 3 bytes for body must still mark truncation with `...`.
+    let mut qf = F::empty();
+    intent(
+        &mut qf,
+        "short-i",
+        "confirmed",
+        json!({"directory": "/w/q", "amended_at": "2026-11-17T10:00:00Z", "notes": "next: check."}),
+    );
+    let qkey = "q".repeat(189);
+    question(
+        &mut qf,
+        &qkey,
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Long body text",
+        json!({"intent": oid("intent", "short-i")}),
+    );
+    qf.cwd = Some("/w/q".into());
+    let qlines = brief_of(&mut qf, &Call::Open(None));
+    let qbody = split_body(&qlines);
+    assert!(bytes_of(qbody) <= 1024, "{qbody:#?}");
+    let ql = qbody
+        .iter()
+        .find(|l| l.starts_with("question "))
+        .expect("question line must be present");
+    assert!(
+        ql.ends_with("..."),
+        "missing ellipsis on clipped question: {ql}"
+    );
+    assert!(
+        ql.len() <= 200,
+        "question line exceeded 200 bytes: {}",
+        ql.len()
+    );
+
+    // Two matching intents with 480-byte keys exceed 1024 unless secondary intent is dropped.
+    let mut f = F::empty();
+    for (prefix, at) in [("a", "2026-11-17T11:00:00Z"), ("b", "2026-11-17T10:00:00Z")] {
+        let key = format!("{prefix}-{}", "k".repeat(480));
+        intent(
+            &mut f,
+            &key,
+            "confirmed",
+            json!({"directory": "/w/long", "amended_at": at, "notes": "next: Build unit foo."}),
+        );
+    }
+    f.cwd = Some("/w/long".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let body = split_body(&lines);
+    assert!(
+        bytes_of(body) <= 1024,
+        "body exceeded 1024 ({}): {body:#?}",
+        bytes_of(body)
+    );
+    assert!(
+        body.iter().any(|l| l.starts_with("(+1 more intent here")),
+        "{body:#?}"
+    );
+    assert!(
+        !body.iter().any(|l| l == "next: "),
+        "silent empty next: {body:#?}"
+    );
+
+    // Unmatched directory whose newest open intents have long keys stays within 1024 bytes.
+    let mut u = F::empty();
+    for (prefix, at) in [
+        ("x", "2026-11-17T11:00:00Z"),
+        ("y", "2026-11-17T10:00:00Z"),
+        ("z", "2026-11-17T09:00:00Z"),
+    ] {
+        intent(
+            &mut u,
+            &format!("{prefix}-{}", "m".repeat(450)),
+            "confirmed",
+            json!({"directory": "/w/elsewhere", "amended_at": at}),
+        );
+    }
+    u.cwd = Some("/w/unmatched".into());
+    let ulines = brief_of(&mut u, &Call::Open(None));
+    let ubody = split_body(&ulines);
+    assert!(
+        bytes_of(ubody) <= 1024,
+        "unmatched body exceeded 1024 ({}): {ubody:#?}",
+        bytes_of(ubody)
+    );
+    assert!(
+        ubody[0].contains("(+") || ubody[0].ends_with("..."),
+        "truncation not marked: {}",
+        ubody[0]
+    );
+
+    // One matching intent with a 900-byte key still stays within 1024 bytes and marks clipping.
+    let mut s = F::empty();
+    intent(
+        &mut s,
+        &format!("s-{}", "n".repeat(900)),
+        "confirmed",
+        json!({"directory": "/w/huge", "notes": format!("next: {}", "p".repeat(300))}),
+    );
+    s.cwd = Some("/w/huge".into());
+    let slines = brief_of(&mut s, &Call::Open(None));
+    let sbody = split_body(&slines);
+    assert!(
+        bytes_of(sbody) <= 1024,
+        "single huge key body exceeded 1024 ({}): {sbody:#?}",
+        bytes_of(sbody)
+    );
+    assert!(
+        sbody.iter().any(|l| l.ends_with("...")),
+        "expected ellipsis when clipping huge key/next: {sbody:#?}"
+    );
 }
 
 // spec: specs/ap/status.md#R63
