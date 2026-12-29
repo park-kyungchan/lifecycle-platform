@@ -11024,10 +11024,10 @@ case $1 in
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
-      # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
-      # answers that file as the patch.
+      # The fetch of an author's patch (R84): with `patch-fail` it gives no answer (exit 255),
+      # with `patch-text` it answers that file as the patch.
       *ap-stage-patch*)
-        [ ! -e "$st/patch-fail" ] || exit 1
+        [ ! -e "$st/patch-fail" ] || exit 255
         if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
         run | tee "$st/out.$n" ;;
       *)
@@ -18614,15 +18614,32 @@ impl Fake {
             })
             .collect()
     }
+    /// Checks that `v["patch"]["pc_copy"]` names a single patch file under `pcwork/egress/` and
+    /// returns it.
+    fn pc_copy_of(&self, v: &Value) -> String {
+        let copy = v["patch"]["pc_copy"].as_str().unwrap_or("");
+        let prefix = format!("{}/egress/", self.p("pcwork"));
+        assert!(
+            copy.starts_with(&prefix) && copy.ends_with(".patch"),
+            "pc_copy={copy:?} prefix={prefix:?} v={v}"
+        );
+        let name = &copy[prefix.len()..];
+        assert!(
+            !name.contains('/') && name.len() > ".patch".len(),
+            "{copy:?}"
+        );
+        copy.to_owned()
+    }
     /// The kept patch of `x.md` holds the author's edits, is named with `state`, and is not applied.
     fn kept(&self, v: &Value, state: &str) {
         let path = self.p("x.md.patch");
         let bytes = std::fs::read(&path).unwrap();
+        let pc_copy = self.pc_copy_of(v);
         assert_eq!(
             v["patch"],
             json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
                 "bytes": bytes.len(), "applied": false, "state": state,
-                "screened_head": self.screened_head(v)}),
+                "screened_head": self.screened_head(v), "pc_copy": pc_copy}),
             "{v}"
         );
         assert_eq!(std::fs::read(self.p("cwd/a.txt")).unwrap(), b"one\n");
@@ -18801,6 +18818,7 @@ impl Fake {
     /// `x.md`'s patch was refused by the screen: named so, kept as evidence alone, owed no more.
     fn unsafe_kept(&self, v: &Value, state: &str, patch: &str) {
         let path = self.p("x.md.patch");
+        let pc_copy = self.pc_copy_of(v);
         assert_eq!(
             (&v["patch_reason"], &v["attempts"][0]["patch_reason"]),
             (&json!("pc_patch_unsafe"), &json!("pc_patch_unsafe")),
@@ -18810,7 +18828,7 @@ impl Fake {
             v["patch"],
             json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(patch)),
                 "bytes": patch.len(), "applied": false, "state": state,
-                "screened_head": self.screened_head(v)}),
+                "screened_head": self.screened_head(v), "pc_copy": pc_copy}),
             "{v}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), patch);
@@ -19175,7 +19193,7 @@ fn pc_r88_busy_key_lock_does_not_stop_collect_of_later_owed_patch() {
 
 // spec: specs/ap/run.md#R88
 #[test]
-fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
+fn pc_r88_take_patch_bound_and_patch_kept_on_pc_after_disk_write() {
     // Part (a): call_limit timeout for ap-stage-patch must exceed the sum of waits inside PATCH_FETCH.
     struct Spy {
         inner: Fake,
@@ -19237,7 +19255,7 @@ fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
         spy.patch_ms[0]
     );
 
-    // Part (b): patch on the PC is NOT removed when this host cannot write it to disk.
+    // Part (b): debt stays until written, and the PC patch stays even after this host writes it.
     let mut f = Fake::owing("author-fail");
     let owed = f.owed().remove(0);
     let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();

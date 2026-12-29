@@ -1447,6 +1447,7 @@ rm -f -- "$tmp/cli"
 touch -- "$work/used/$key"
 
 # An author's work comes back as one patch (specs/ap/run.md R84), whatever ended the CLI (R88), as
-# <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads and removes under the key's lock.
+# <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads under the key's lock and
+# leaves for the 30-day sweep.
 save_patch
 exit "$rc"

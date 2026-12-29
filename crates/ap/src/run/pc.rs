@@ -434,6 +434,21 @@ impl Placed {
     pub(super) fn release_hold(&self) {
         drop(self.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
+    #[cfg(test)]
+    pub(super) fn test_placed(stages: Stages, key: String, head: Option<String>) -> Placed {
+        Placed {
+            account: "pc-u".to_owned(),
+            config: format!("{}:/pc/.claude", stages.ssh),
+            stages,
+            head,
+            key,
+            max_slots: 1,
+            cargo_jobs: 1,
+            min_available_mb: 0,
+            slot_wait_seconds: 1,
+            hold: Mutex::new(None),
+        }
+    }
 }
 /// One place given on the PC, held by an exclusive `flock` beside `pc-place.lock` (R58).
 /// It is removed when dropped and released by the kernel if the calling process is killed.
@@ -1955,7 +1970,7 @@ fn collect_for_with(
                 owed_for_key |= key == target_key;
             }
             fetched => {
-                if super::late_patch(s, out, unit, nonce, fetched) {
+                if super::late_patch(s, out, unit, nonce, &stages.work, fetched) {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
                         match settle.take() {
@@ -2773,5 +2788,130 @@ mod tests {
             .try_lock()
             .expect("lock must be released after settle");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn pc_r88_collect_exit_rule_stops_on_255_and_skips_on_1() {
+        struct ExitStub {
+            egress_log: String,
+            first_exit: i32,
+            fetched: Vec<String>,
+        }
+        impl System for ExitStub {
+            fn call(
+                &mut self,
+                program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "systemctl");
+                assert_eq!(args.first().map(String::as_str), Some("is-active"));
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"inactive\n".to_vec(),
+                    stdout: b"inactive\n".to_vec(),
+                })
+            }
+            fn call_limit(
+                &mut self,
+                _program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+                _out_limit: u64,
+            ) -> crate::host::Answer {
+                let text = args.join(" ");
+                let key = if text.contains("0123456789abcdef") {
+                    "0123456789abcdef"
+                } else {
+                    "fedcba9876543210"
+                };
+                self.fetched.push(key.to_owned());
+                if key == "0123456789abcdef" {
+                    Ok(crate::host::Reply {
+                        success: false,
+                        exit: Some(self.first_exit),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    })
+                } else {
+                    Ok(crate::host::Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: b"none\n".to_vec(),
+                        stdout: b"none\n".to_vec(),
+                    })
+                }
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                _cwd: &str,
+                _files: [File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                unreachable!()
+            }
+            fn units(&self) -> bool {
+                true
+            }
+            fn policy_file(&self) -> Option<PathBuf> {
+                None
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                vec![("AP_EGRESS_LOG".into(), self.egress_log.clone())]
+            }
+        }
+        let stages = Stages {
+            ssh: "u@h".into(),
+            work: "/w".into(),
+        };
+        let key1 = "0123456789abcdef";
+        let key2 = "fedcba9876543210";
+        for (first_exit, expect_fetched, expect_debt2_exists) in [
+            (1, vec![key1.to_owned(), key2.to_owned()], false),
+            (255, vec![key1.to_owned()], true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "ap-exit-rule-{first_exit}-{}",
+                new_session_id(&crate::host::Host).unwrap()
+            ));
+            let patches = dir.join("pc-patches");
+            fs::create_dir_all(&patches).unwrap();
+            let debt1 = patches.join("0001.json");
+            let debt2 = patches.join("0002.json");
+            for (debt, nonce, key, out_name, unit) in [
+                (&debt1, "0001", key1, "out1.md", "u1.scope"),
+                (&debt2, "0002", key2, "out2.md", "u2.scope"),
+            ] {
+                let text = json!({
+                    "out": dir.join(out_name),
+                    "unit": unit,
+                    "nonce": nonce,
+                    "key": key,
+                    "ssh": stages.ssh,
+                    "work": stages.work,
+                });
+                fs::write(debt, text.to_string()).unwrap();
+            }
+            let mut stub = ExitStub {
+                egress_log: dir.join("egress.jsonl").display().to_string(),
+                first_exit,
+                fetched: Vec::new(),
+            };
+            let collected = collect_for(&mut stub, &stages, key1);
+            assert!(collected.owed, "exit {first_exit}: key1 must stay owed");
+            assert!(debt1.exists(), "exit {first_exit}: debt1 must stay");
+            assert_eq!(stub.fetched, expect_fetched, "exit {first_exit}");
+            assert_eq!(
+                debt2.exists(),
+                expect_debt2_exists,
+                "exit {first_exit}: debt2"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
