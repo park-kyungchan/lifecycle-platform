@@ -97,6 +97,277 @@ class Check(Case):
         path = self.round(lambda r: (r.update(stage="plan"), [q.update(show="he prints from the screen") for q in r["questions"]]))
         self.assertEqual(run("check", path)[0], 0)
 
+    def test_check_enforces_intent_key_and_utf8_byte_caps_across_all_stages(self):
+        # 601 bytes: 200 * 3-byte Korean chars (600) + 'a' (1)
+        korean_601 = "가" * 200 + "a"
+        # Synthesized check: "Pass: " (6) + "가"*130 (390) + " | Fail: " (9) + "나"*132 (396) = 801 bytes
+        long_pass = "가" * 130
+        long_fail = "나" * 132
+        self.assertEqual(len(korean_601.encode("utf-8")), 601)
+        self.assertEqual(len(f"Pass: {long_pass} | Fail: {long_fail}".encode("utf-8")), 801)
+
+        def base_design(r):
+            r["stage"] = "design"
+            for q in r["questions"]:
+                q["show"] = "he sees the change"
+
+        cases = {
+            "bytes_too_long@criteria/C1: text exceeds 600 UTF-8 bytes": lambda r: (
+                base_design(r),
+                r["criteria"][0].update(text=korean_601),
+            ),
+            "bytes_too_long@criteria/C1: check exceeds 800 UTF-8 bytes": lambda r: (
+                base_design(r),
+                r["criteria"][0].update(**{"pass": long_pass, "fail": long_fail}),
+            ),
+            "bytes_too_long@criteria/C1: baseline exceeds 300 UTF-8 bytes": lambda r: (
+                base_design(r),
+                r["criteria"][0].update(baseline="다" * 100 + "a"),
+            ),
+            "id_not_intent_key@round": lambda r: (
+                base_design(r),
+                r.update(id="Bad_Key"),
+            ),
+            "questions_too_many@round": lambda r: (
+                base_design(r),
+                r.update(questions=[{**r["questions"][0], "id": f"q{i}", "show": "shown"} for i in range(26)]),
+            ),
+            "criteria_too_many@round": lambda r: (
+                base_design(r),
+                r.update(criteria=[{**r["criteria"][0], "id": f"C{i}"} for i in range(51)]),
+            ),
+            "focus_unknown@questions/1-1": lambda r: (
+                base_design(r),
+                r["questions"][0].update(focus="not_a_focus"),
+            ),
+            "entry_mode_unknown@round": lambda r: (
+                base_design(r),
+                r.update(entry_mode="freestyle"),
+            ),
+            "bytes_too_long@questions/1-1: ask exceeds 600 UTF-8 bytes": lambda r: (
+                base_design(r),
+                r["questions"][0].update(ask="가" * 200),
+            ),
+        }
+        for code, change in cases.items():
+            with self.subTest(code):
+                status, _, err = run("check", self.round(change))
+                self.assertEqual(status, 1)
+                self.assertIn(code, err)
+
+        # Cumulative >12 criteria (up to 50) and optional outcome/first_user pass in design stage
+        many_ok = self.round(lambda r: (
+            base_design(r),
+            r.update(criteria=[{**r["criteria"][0], "id": f"C{i}"} for i in range(15)]),
+        ))
+        self.assertEqual(run("check", many_ok)[0], 0)
+
+
+class ReadApIntent(Case):
+    def round_with(self, change=None):
+        round_ = copy.deepcopy(self.form)
+        if change:
+            change(round_)
+        (self.dir / "r1.claude.md").write_text("an answer", encoding="utf-8")
+        path = self.dir / "r1.json"
+        path.write_text(json.dumps(round_, ensure_ascii=False), encoding="utf-8")
+        return path, round_
+
+    def answer_for(self, round_, *lines, count=0):
+        path = self.dir / "answer.txt"
+        head = f"[인터뷰 답] {round_['id']} 라운드 {round_['round']} 판 {MODULE.digest_of(round_)}"
+        path.write_text("\n".join([head, f"전체 {len(round_['questions'])+len(round_['proposals'])+len(round_['criteria'])}개 중 고르거나 덧붙인 것 {count}개. 나머지는 추천대로 두었습니다.", *lines, "[답 끝]"]), encoding="utf-8")
+        return path
+
+    def test_read_ap_intent_envelope_and_cli_flags(self):
+        rpath, round_ = self.round_with(lambda r: (
+            r["questions"][0].update(focus="ontology_fit"),
+            r["criteria"][0].update(baseline="0/10 today"),
+        ))
+        apath = self.answer_for(
+            round_,
+            "#1-1 a question with options?",
+            "  → (2) other",
+            "#1-4 a question that decides the design?",
+            "  → (1) this",
+            "  덧붙임: choose this",
+            count=2,
+        )
+        status, out, err = run(
+            "read", "--format", "ap-intent",
+            "--request-id", "req-sync-1",
+            "--agent", "build-a",
+            "--session", "sess-1",
+            "--origin", "req-orig-1",
+            "--by", "req-by-1",
+            "--outcome", "one line outcome",
+            "--first-user", "operator",
+            "--directory", "/root/workspace/work/demo",
+            "--entry-mode", "design_first",
+            rpath, apath,
+        )
+        self.assertEqual(status, 0, err)
+        data = json.loads(out)
+        self.assertEqual(set(data.keys()), {"sync", "diagnostics"})
+        sync = data["sync"]
+        self.assertEqual(sync["op"], "sync")
+        self.assertEqual(sync["intent"], "the-key-of-the-intent")
+        self.assertEqual(sync["round"], 1)
+        self.assertEqual(sync["request_id"], "req-sync-1")
+        self.assertEqual(sync["agent"], "build-a")
+        self.assertEqual(sync["session"], "sess-1")
+        self.assertEqual(sync["origin"], "req-orig-1")
+        self.assertEqual(sync["by"], "req-by-1")
+        self.assertEqual(sync["outcome"], "one line outcome")
+        self.assertEqual(sync["first_user"], "operator")
+        self.assertEqual(sync["directory"], "/root/workspace/work/demo")
+        self.assertEqual(sync["entry_mode"], "design_first")
+        self.assertEqual(sync["questions"][0]["focus"], "ontology_fit")
+        self.assertTrue(sync["questions"][0]["question"].startswith("[r1/1-1] "))
+        self.assertEqual(sync["questions"][0]["answer"], "")
+        self.assertEqual(sync["questions"][1]["answer"], "[default_taken]")
+        self.assertEqual(sync["questions"][2]["answer"], "[default_taken]")
+        self.assertEqual(sync["questions"][3]["answer"], "")
+        self.assertEqual(sync["answers"], [
+            {"question": 1, "answer": "[owner:req-by-1] other"},
+            {"question": 4, "answer": "[owner:req-by-1] this — note: choose this"},
+        ])
+        self.assertEqual(sync["criteria"], [{
+            "statement": "one claim that can be checked",
+            "check": "Pass: a case that passes | Fail: a case that fails",
+            "baseline": "0/10 today",
+        }])
+        self.assertTrue(data["diagnostics"]["ready_to_assume"])
+
+        # Without --by, sync omits answers/by and records owner_picks_pending_by
+        status2, out2, err2 = run("read", "--format", "ap-intent", rpath, apath)
+        self.assertEqual(status2, 0, err2)
+        d2 = json.loads(out2)
+        self.assertNotIn("by", d2["sync"])
+        self.assertNotIn("answers", d2["sync"])
+        self.assertEqual(len(d2["diagnostics"]["owner_picks_pending_by"]), 2)
+        self.assertEqual(d2["sync"]["questions"][0]["answer"], "[owner] other")
+
+        # Unknown flag / invalid format exit 2
+        self.assertEqual(run("read", "--format", "bogus", rpath, apath)[0], 2)
+        self.assertEqual(run("read", "--unknown-flag", "x", rpath, apath)[0], 2)
+
+    def test_read_ap_intent_unseen_blocks_ready_to_assume_and_excludes_unseen_criteria(self):
+        rpath, round_ = self.round_with(lambda r: r["criteria"].append(
+            {"id": "C2", "group": "g", "text": "seen criterion", "pass": "ok", "fail": "bad"}
+        ))
+        apath = self.answer_for(
+            round_,
+            "#1-4 a question that decides the design?",
+            "  → (1) this",
+            "[화면에서 보지 않음] C1 1-2",
+            count=1,
+        )
+        status, out, err = run("read", "--format", "ap-intent", "--by", "req-by-1", rpath, apath)
+        self.assertEqual(status, 0, err)
+        data = json.loads(out)
+        self.assertFalse(data["diagnostics"]["ready_to_assume"])
+        self.assertEqual(data["diagnostics"]["unseen_criteria"], ["C1"])
+        self.assertEqual(data["diagnostics"]["unseen_questions"], ["1-2"])
+        self.assertEqual([c["statement"] for c in data["sync"]["criteria"]], ["seen criterion"])
+        self.assertEqual(data["sync"]["questions"][1]["answer"], "")
+
+    def test_read_ap_intent_preserves_accepted_and_rejected_proposals(self):
+        rpath, round_ = self.round_with(lambda r: r["proposals"].extend([
+            {"id": "P2", "name": "keep me", "text": "accepted by default"},
+            {"id": "P3", "name": "unseen prop", "text": "never displayed"},
+        ]))
+        apath = self.answer_for(
+            round_,
+            "#P1 a function he did not ask for",
+            "  → 빼기",
+            "  덧붙임: not needed",
+            "#P2 keep me",
+            "  → 넣기",
+            "  덧붙임: keep with tweak",
+            "[화면에서 보지 않음] P3",
+            count=2,
+        )
+        status, out, err = run("read", "--format", "ap-intent", rpath, apath)
+        self.assertEqual(status, 0, err)
+        diag = json.loads(out)["diagnostics"]
+        self.assertEqual([p["id"] for p in diag["rejected_proposals"]], ["P1"])
+        self.assertEqual(diag["rejected_proposals"][0]["note"], "not needed")
+        self.assertEqual([p["id"] for p in diag["accepted_proposals"]], ["P2"])
+        self.assertEqual(diag["accepted_proposals"][0]["note"], "keep with tweak")
+        self.assertEqual(diag["unseen_proposals"], ["P3"])
+        self.assertEqual({(n["kind"], n["id"]) for n in diag["notes_orders"]}, {("proposals", "P1"), ("proposals", "P2")})
+
+    def test_read_ap_intent_default_plus_note_never_quotes_default_as_owner_words(self):
+        rpath, round_ = self.round_with()
+        apath = self.answer_for(
+            round_,
+            "#1-1 a question with options?",
+            "  → (1) one",
+            "  덧붙임: keep default but verify timing",
+            count=1,
+        )
+        status, out, err = run("read", "--format", "ap-intent", "--by", "req-by-1", rpath, apath)
+        self.assertEqual(status, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["sync"]["questions"][0]["answer"], "[default_taken]")
+        self.assertNotIn("answers", data["sync"])
+        self.assertNotIn("by", data["sync"])
+        self.assertEqual(data["diagnostics"]["owner_picks_pending_by"], [])
+        self.assertEqual(data["diagnostics"]["notes_orders"], [
+            {"id": "1-1", "kind": "questions", "note": "keep default but verify timing"},
+        ])
+
+    def test_read_ap_intent_unanswered_first_with_note_stays_open_and_unanswered(self):
+        rpath, round_ = self.round_with()
+        apath = self.answer_for(
+            round_,
+            "#1-4 a question that decides the design?",
+            "  → 아직 안 정함",
+            "  덧붙임: decide after trial",
+            count=1,
+        )
+        status, out, err = run("read", "--format", "ap-intent", "--by", "req-by-1", rpath, apath)
+        self.assertEqual(status, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["sync"]["questions"][3]["answer"], "")
+        self.assertNotIn("answers", data["sync"])
+        self.assertEqual(data["diagnostics"]["open_first"], ["1-4"])
+        self.assertFalse(data["diagnostics"]["ready_to_assume"])
+        self.assertEqual(data["diagnostics"]["notes_orders"], [
+            {"id": "1-4", "kind": "questions", "note": "decide after trial"},
+        ])
+
+    def test_read_ap_intent_clamps_long_korean_owner_answer_to_600_utf8_bytes(self):
+        rpath, round_ = self.round_with()
+        long_note = "한글테스트문장" * 60  # 1260 bytes
+        apath = self.answer_for(
+            round_,
+            "#1-1 a question with options?",
+            "  → (2) other",
+            f"  덧붙임: {long_note}",
+            count=1,
+        )
+        status, out, err = run("read", "--format", "ap-intent", "--by", "req-by-1", rpath, apath)
+        self.assertEqual(status, 0, err)
+        data = json.loads(out)
+        ans = data["sync"]["answers"][0]["answer"]
+        encoded = ans.encode("utf-8")
+        self.assertLessEqual(len(encoded), 600)
+        self.assertTrue(ans.endswith("..."))
+        self.assertEqual(encoded.decode("utf-8"), ans)
+
+    def test_read_ap_intent_legacy_id_refuses_without_intent_override_and_passes_with_override(self):
+        rpath, round_ = self.round_with(lambda r: r.update(id="Legacy_Bad_ID"))
+        apath = self.answer_for(round_, "#1-4 x", "  → (1) this", count=1)
+        status, out, err = run("read", "--format", "ap-intent", rpath, apath)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("id_not_intent_key@round: Legacy_Bad_ID", err)
+
+        status2, out2, err2 = run("read", "--format", "ap-intent", "--intent", "fixed-intent-key", rpath, apath)
+        self.assertEqual(status2, 0, err2)
+        self.assertEqual(json.loads(out2)["sync"]["intent"], "fixed-intent-key")
+
 
 class Page(Case):
     def design(self, text):

@@ -4,7 +4,8 @@
   interview form                        prints an example of r<N>.json with every field
   interview check r<N>.json             refuses a round that he could not answer by leaving it alone, or without its basis and counsels
   interview page r<N>.json design.html  prints the design with the questions and assets/answers.js at its marker
-  interview read r<N>.json answer.txt   prints every decision of the round as Markdown, from the text he pasted
+  interview read [flags] r<N>.json answer.txt
+                                        prints every decision of the round as Markdown (default) or JSON (--format ap-intent)
 
 A refusal prints `<code>@<place>: <detail>` lines and exits 1.
 """
@@ -34,8 +35,34 @@ FORM = {
 
 
 FIRST_AT_MOST = 5
+MAX_QUESTIONS = 25
+MAX_CRITERIA = 50
 STAGES = ("intent", "design", "plan")
 FAMILIES = ("claude", "agy")
+INTENT_KEY_RE = re.compile(r"[a-z][a-z0-9-]{0,59}")
+FOCUS_VALUES = ("niche_problem", "host_lifecycle", "edge_failure", "ontology_fit", "criteria_lock", "other")
+ENTRY_MODES = ("requirements_first", "design_first")
+META_CAPS = (
+    ("outcome", 1200),
+    ("first_user", 600),
+    ("why", 800),
+    ("not_included", 800),
+    ("constraints", 800),
+    ("directory", 300),
+)
+READ_FLAGS = {
+    "--format": "format",
+    "--request-id": "request_id",
+    "--agent": "agent",
+    "--session": "session",
+    "--intent": "intent",
+    "--origin": "origin",
+    "--by": "by",
+    "--outcome": "outcome",
+    "--first-user": "first_user",
+    "--directory": "directory",
+    "--entry-mode": "entry_mode",
+}
 
 
 class Refused(Exception):
@@ -44,6 +71,36 @@ class Refused(Exception):
 
 def one(text):
     return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def utf8_len(text):
+    return len(text.encode("utf-8"))
+
+
+def clamp_utf8(text, max_bytes):
+    if utf8_len(text) <= max_bytes:
+        return text
+    if max_bytes < 3:
+        raw = text.encode("utf-8")[: max(0, max_bytes)]
+        while raw:
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raw = raw[:-1]
+        return ""
+    raw = text.encode("utf-8")[: max_bytes - 3]
+    while raw:
+        try:
+            return raw.decode("utf-8") + "..."
+        except UnicodeDecodeError:
+            raw = raw[:-1]
+    return "..."
+
+
+def synth_check(criterion):
+    if isinstance(criterion.get("check"), str) and criterion["check"].strip():
+        return one(criterion["check"])
+    return f"Pass: {one(criterion.get('pass', ''))} | Fail: {one(criterion.get('fail', ''))}"
 
 
 def faults_of(round_):
@@ -109,6 +166,44 @@ def proof_faults(round_, folder):
     if round_.get("stage") in STAGES[1:]:
         faults += [f"show_missing@questions/{item.get('id')}: what he does or sees differently" for item in round_.get("questions") or []
                    if not (isinstance(item.get("show"), str) and item["show"].strip())]
+    if isinstance(round_.get("id"), str) and round_["id"].strip() and not INTENT_KEY_RE.fullmatch(round_["id"]):
+        faults.append("id_not_intent_key@round: 1..60 lower-case ASCII letters, digits and '-', a letter first")
+    questions = round_.get("questions") or []
+    criteria = round_.get("criteria") or []
+    if len(questions) > MAX_QUESTIONS:
+        faults.append(f"questions_too_many@round: at most {MAX_QUESTIONS} questions in one round")
+    if len(criteria) > MAX_CRITERIA:
+        faults.append(f"criteria_too_many@round: at most {MAX_CRITERIA} criteria in one round")
+    for index, item in enumerate(criteria):
+        place = f"criteria/{item.get('id') or index}"
+        if isinstance(item.get("text"), str) and utf8_len(one(item["text"])) > 600:
+            faults.append(f"bytes_too_long@{place}: text exceeds 600 UTF-8 bytes")
+        if utf8_len(synth_check(item)) > 800:
+            faults.append(f"bytes_too_long@{place}: check exceeds 800 UTF-8 bytes")
+        if item.get("baseline") is not None:
+            if not (isinstance(item.get("baseline"), str) and item["baseline"].strip()):
+                faults.append(f"field_malformed@{place}: baseline")
+            elif utf8_len(one(item["baseline"])) > 300:
+                faults.append(f"bytes_too_long@{place}: baseline exceeds 300 UTF-8 bytes")
+    for index, item in enumerate(questions):
+        place = f"questions/{item.get('id') or index}"
+        if isinstance(item.get("ask"), str) and item["ask"].strip():
+            q_tag = f"[r{round_.get('round')}/{item.get('id')}]"
+            ask_one = one(item["ask"])
+            q_full = ask_one if ask_one.startswith(q_tag) else f"{q_tag} {ask_one}"
+            if utf8_len(q_full) > 600:
+                faults.append(f"bytes_too_long@{place}: ask exceeds 600 UTF-8 bytes")
+        if item.get("focus") is not None and item.get("focus") not in FOCUS_VALUES:
+            faults.append(f"focus_unknown@{place}: {', '.join(FOCUS_VALUES)}")
+    if round_.get("entry_mode") is not None and round_.get("entry_mode") not in ENTRY_MODES:
+        faults.append(f"entry_mode_unknown@round: {', '.join(ENTRY_MODES)}")
+    for field, limit in META_CAPS:
+        val = round_.get(field)
+        if val is not None:
+            if not (isinstance(val, str) and val.strip()):
+                faults.append(f"field_malformed@round: {field}")
+            elif utf8_len(one(val)) > limit:
+                faults.append(f"bytes_too_long@round: {field} exceeds {limit} UTF-8 bytes")
     return faults
 
 
@@ -259,6 +354,183 @@ def read(round_, text):
     return "\n".join(out)
 
 
+def read_ap_intent(round_, text, opts):
+    _, changed, unseen = parse(round_, text)
+    intent_key = opts.get("intent") or round_["id"]
+    if not (isinstance(intent_key, str) and INTENT_KEY_RE.fullmatch(intent_key)):
+        raise Refused(f"id_not_intent_key@round: {intent_key} (pass --intent <valid-key>)")
+    entry_mode = opts.get("entry_mode") if opts.get("entry_mode") is not None else round_.get("entry_mode")
+    if entry_mode is not None and entry_mode not in ENTRY_MODES:
+        raise Refused(f"entry_mode_unknown@round: {', '.join(ENTRY_MODES)}")
+    cli_by = opts.get("by")
+    unseen_set = set(unseen)
+
+    sync_questions = []
+    sync_answers = []
+    open_first = []
+    unseen_questions = []
+    owner_picks_pending_by = []
+    notes_orders = []
+    for idx, q in enumerate(round_.get("questions") or [], 1):
+        qid = q["id"]
+        q_tag = f"[r{round_['round']}/{qid}]"
+        ask_one = one(q["ask"])
+        q_text = clamp_utf8(ask_one if ask_one.startswith(q_tag) else f"{q_tag} {ask_one}", 600)
+        q_def = clamp_utf8(shown("questions", q, q["default"]), 600)
+        is_changed = qid in changed
+        val, note = changed.get(qid, [None, ""])
+        note = one(note)
+        if qid in unseen_set:
+            stored_ans = ""
+            unseen_questions.append(qid)
+        elif q.get("first") and val is None:
+            stored_ans = ""
+            open_first.append(qid)
+            if note:
+                notes_orders.append({"id": qid, "kind": "questions", "note": note})
+        elif is_changed and (val is not None) and (bool(q.get("first")) or val != q["default"]):
+            choice_str = shown("questions", q, val) + (f" — note: {note}" if note else "")
+            prefix = f"[owner:{cli_by}] " if cli_by else "[owner] "
+            ans_text = clamp_utf8(prefix + choice_str, 600)
+            if cli_by:
+                stored_ans = ""
+                sync_answers.append({"question": idx, "answer": ans_text})
+            else:
+                stored_ans = ans_text
+                owner_picks_pending_by.append({"question": idx, "answer": ans_text})
+            if note:
+                notes_orders.append({"id": qid, "kind": "questions", "note": note})
+        elif is_changed and not q.get("first") and val == q["default"]:
+            stored_ans = "[default_taken]"
+            if note:
+                notes_orders.append({"id": qid, "kind": "questions", "note": note})
+        else:
+            stored_ans = "[default_taken]"
+            if note:
+                notes_orders.append({"id": qid, "kind": "questions", "note": note})
+        q_entry = {"question": q_text, "default": q_def, "answer": stored_ans, "round": round_["round"]}
+        if q.get("focus"):
+            q_entry["focus"] = q["focus"]
+        sync_questions.append(q_entry)
+
+    accepted_proposals = []
+    rejected_proposals = []
+    unseen_proposals = []
+    for p in round_.get("proposals") or []:
+        pid = p["id"]
+        pval, pnote = changed.get(pid, [True, ""])
+        pnote = one(pnote)
+        if pid in unseen_set:
+            unseen_proposals.append(pid)
+        elif pval is False:
+            rejected_proposals.append({"id": pid, "name": one(p["name"]), "text": one(p["text"]), "note": pnote})
+        else:
+            accepted_proposals.append({"id": pid, "name": one(p["name"]), "text": one(p["text"]), "note": pnote})
+        if pnote:
+            notes_orders.append({"id": pid, "kind": "proposals", "note": pnote})
+
+    sync_criteria = []
+    flagged_criteria = []
+    unseen_criteria = []
+    for index, c in enumerate(round_.get("criteria") or []):
+        cid = c["id"]
+        place = f"criteria/{cid or index}"
+        cval, cnote = changed.get(cid, [False, ""])
+        cnote = one(cnote)
+        if cid in unseen_set:
+            unseen_criteria.append(cid)
+        elif cval is True:
+            flagged_criteria.append({"id": cid, "text": one(c["text"]), "note": cnote})
+        else:
+            ctext = one(c["text"])
+            chk = synth_check(c)
+            if utf8_len(ctext) > 600:
+                raise Refused(f"bytes_too_long@{place}: text exceeds 600 UTF-8 bytes")
+            if utf8_len(chk) > 800:
+                raise Refused(f"bytes_too_long@{place}: check exceeds 800 UTF-8 bytes")
+            c_entry = {"statement": ctext, "check": chk}
+            if c.get("baseline"):
+                baseline = one(c["baseline"])
+                if utf8_len(baseline) > 300:
+                    raise Refused(f"bytes_too_long@{place}: baseline exceeds 300 UTF-8 bytes")
+                c_entry["baseline"] = baseline
+            sync_criteria.append(c_entry)
+        if cnote:
+            notes_orders.append({"id": cid, "kind": "criteria", "note": cnote})
+
+    if "all" in changed and one(changed["all"][1]):
+        notes_orders.append({"id": "all", "kind": "all", "note": one(changed["all"][1])})
+
+    sync_obj = {"op": "sync", "intent": intent_key, "round": round_["round"]}
+    for field in ("request_id", "agent", "session", "origin"):
+        if opts.get(field) is not None:
+            sync_obj[field] = opts[field]
+    if cli_by and sync_answers:
+        sync_obj["by"] = cli_by
+        sync_obj["answers"] = sync_answers
+    for field, value in (
+        ("outcome", opts.get("outcome") if opts.get("outcome") is not None else round_.get("outcome")),
+        ("first_user", opts.get("first_user") if opts.get("first_user") is not None else round_.get("first_user")),
+        ("why", round_.get("why")),
+        ("not_included", round_.get("not_included")),
+        ("constraints", round_.get("constraints")),
+        ("directory", opts.get("directory") if opts.get("directory") is not None else round_.get("directory")),
+        ("entry_mode", entry_mode),
+    ):
+        if value is not None:
+            sync_obj[field] = value
+    if sync_questions:
+        sync_obj["questions"] = sync_questions
+    if sync_criteria:
+        sync_obj["criteria"] = sync_criteria
+
+    diag_obj = {
+        "round": round_["round"],
+        "digest": digest_of(round_),
+        "ready_to_assume": len(open_first) == 0 and len(flagged_criteria) == 0 and len(unseen) == 0,
+        "open_first": open_first,
+        "unseen": unseen,
+        "unseen_questions": unseen_questions,
+        "unseen_proposals": unseen_proposals,
+        "unseen_criteria": unseen_criteria,
+        "flagged_criteria": flagged_criteria,
+        "accepted_proposals": accepted_proposals,
+        "rejected_proposals": rejected_proposals,
+        "owner_picks_pending_by": owner_picks_pending_by,
+        "notes_orders": notes_orders,
+    }
+    return json.dumps({"sync": sync_obj, "diagnostics": diag_obj}, ensure_ascii=False, indent=1)
+
+
+def parse_read_args(argv):
+    opts = {"format": "markdown"}
+    pos = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            pos.extend(argv[i + 1:])
+            break
+        if arg.startswith("--"):
+            if "=" in arg:
+                flag, val = arg.split("=", 1)
+            else:
+                flag = arg
+                if i + 1 >= len(argv):
+                    return None, None
+                i += 1
+                val = argv[i]
+            if flag not in READ_FLAGS:
+                return None, None
+            opts[READ_FLAGS[flag]] = val
+        else:
+            pos.append(arg)
+        i += 1
+    if opts["format"] not in ("markdown", "ap-intent") or len(pos) != 2:
+        return None, None
+    return opts, pos
+
+
 def main(argv):
     try:
         if argv == ["form"]:
@@ -268,8 +540,14 @@ def main(argv):
             print("ok: " + ", ".join(f"{len(round_.get(kind) or [])} {kind}" for kind in KINDS))
         elif len(argv) == 3 and argv[0] == "page":
             print(page(load(argv[1], proof=True), Path(argv[2]).read_text(encoding="utf-8")))
-        elif len(argv) == 3 and argv[0] == "read":
-            print(read(load(argv[1]), Path(argv[2]).read_text(encoding="utf-8")))
+        elif argv and argv[0] == "read":
+            opts, pos = parse_read_args(argv[1:])
+            if opts is None:
+                print(__doc__.strip(), file=sys.stderr)
+                return 2
+            round_ = load(pos[0])
+            text = Path(pos[1]).read_text(encoding="utf-8")
+            print(read_ap_intent(round_, text, opts) if opts["format"] == "ap-intent" else read(round_, text))
         else:
             print(__doc__.strip(), file=sys.stderr)
             return 2
