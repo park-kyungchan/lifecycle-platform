@@ -6603,6 +6603,34 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
     assert_eq!(f.request("rq3")["route"], "unrouted");
 }
 
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_answered_owner_line_still_keeps_timer_from_setting_request_aside() {
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same words")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:40.000Z", "same words"),
+            answer("2026-11-17T11:59:45.000Z"),
+            scheduled("2026-11-17T11:59:59.000Z", "same words"),
+        ]),
+    );
+    let writes_before = f.writes();
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+}
+
 // spec: specs/ap/request.md#R7
 // spec: specs/ap/request.md#R28
 #[test]

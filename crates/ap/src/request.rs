@@ -2002,20 +2002,20 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
 }
 /// What `Stop` stores for the unverified prompt `(words, truncated)` when the parsed session
 /// record lines hold its line (R28): the words and whether they are cut, and the name when a line
-/// is marked as that command, which goes before any other line. An owner line whose first
-/// main-thread answer is earlier than `said_at` (or any answered line when `said_at` cannot be
-/// read) is skipped.
+/// is marked as that command, which goes before any other line. When `said_at` is `Some`, an owner
+/// line whose first main-thread answer is earlier than `said_at` (or any answered line when
+/// `said_at` cannot be read) is skipped; when `None`, answered lines count too.
 fn settled(
     lines: &[OwnerLine],
     words: &str,
     truncated: bool,
-    said_at: &str,
+    said_at: Option<&str>,
 ) -> Option<(String, bool, Option<String>)> {
-    let req_secs = crate::watch::epoch(said_at);
+    let req_secs = said_at.map(crate::watch::epoch);
     let eligible = |line: &OwnerLine| match (line.first_answer, req_secs) {
-        (None, _) => true,
-        (Some(ans), Some(req)) => ans >= req,
-        (Some(_), None) => false,
+        (None, _) | (_, None) => true,
+        (Some(ans), Some(Some(req))) => ans >= req,
+        (Some(_), Some(None)) => false,
     };
     let mut whole: Option<(String, bool, &str)> = None;
     for line in lines {
@@ -2139,9 +2139,14 @@ fn upgrade_unverified_hook_records(
             "hook-v-{}",
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
         );
-        let Some((text, truncated, command)) = settled(&parsed.owner, words, truncated, said_at)
+        let Some((text, truncated, command)) =
+            settled(&parsed.owner, words, truncated, Some(said_at))
         else {
-            if claude && route.is_none() && is_timer(&parsed.timers, words, truncated, said_at) {
+            if claude
+                && route.is_none()
+                && settled(&parsed.owner, words, truncated, None).is_none()
+                && is_timer(&parsed.timers, words, truncated, said_at)
+            {
                 let _ = store::set_request_aside(
                     s,
                     store,
