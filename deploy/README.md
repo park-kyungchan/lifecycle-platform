@@ -395,7 +395,7 @@ The script, `/etc/agent-platform/backup.json`, the public key file, the state di
 
 ### Academy store backup (`ont-backup-academy`) and stale `ont/v2` retirement
 
-`ont-backup-academy.timer` and `ont-backup-academy.service` back up the isolated Academy store (`/var/lib/ontology-platform/academy`: its SQLite files, or, once it is moved, `ap-pg dump-private`) hourly (`TimeoutStartSec=1800`) using `/usr/local/lib/agent-platform/backup-store.sh` with `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json` (sourced from `host/etc/agent-platform/backup-academy.json`, public key path only, no secrets; `scripts/ap-academy-backup` is the manual wrapper; `ont-backup-academy.service` is guarded by `ConditionPathExists=/etc/agent-platform/backup-academy.json` and `backup-store.sh` refuses any missing non-default `AP_BACKUP_CONFIG` with exit 2 so it never falls back to `ont/v2`). For `academy*` SQLite backups, `ont backup` (local retention) gates pruning on real OS `SystemTime::now() >= 1797836220` (`2026-12-21T06:57:00Z`), `backup-store.sh` never deletes remote files, verifies Tier-1 integrity (`ONT_ROLE=academy ont --sql-store <dir> describe == ok`), and closes the same-digest skip whenever `--verify-restore` is passed. Stale `academy_{memory,read}.sqlite*` retirement under `/var/lib/ontology-platform/ont/v2` runs post-gate through `ont backup retire-stale-v2 --v2-dir /var/lib/ontology-platform/ont/v2 --academy-dir /var/lib/ontology-platform/academy --shim /usr/local/bin/edu-academy-memory --tier2-dir <DIR>`.
+`ont-backup-academy.timer` and `ont-backup-academy.service` back up the isolated Academy store (`/var/lib/ontology-platform/academy`: its SQLite files, or, once it is moved, `ap-pg dump-private`) hourly (`TimeoutStartSec=1800`) using `/usr/local/lib/agent-platform/backup-store.sh` with `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json` (sourced from `host/etc/agent-platform/backup-academy.json`, public key path only, no secrets; `ont-backup-academy.service` is guarded by `ConditionPathExists=/etc/agent-platform/backup-academy.json` and `backup-store.sh` refuses any missing non-default `AP_BACKUP_CONFIG` with exit 2 so it never falls back to `ont/v2`). For `academy*` SQLite backups, `ont backup` (local retention) gates pruning on real OS `SystemTime::now() >= 1797836220` (`2026-12-21T06:57:00Z`), `backup-store.sh` never deletes remote files, verifies Tier-1 integrity (`ONT_ROLE=academy ont --sql-store <dir> describe == ok`), and closes the same-digest skip whenever `--verify-restore` is passed. Stale `academy_{memory,read}.sqlite*` retirement under `/var/lib/ontology-platform/ont/v2` runs post-gate through `ont backup retire-stale-v2 --v2-dir /var/lib/ontology-platform/ont/v2 --academy-dir /var/lib/ontology-platform/academy --shim /usr/local/bin/edu-academy-memory --tier2-dir <DIR>`.
 
 ## Monthly restore drill
 
@@ -454,35 +454,6 @@ ss -ltn | grep ':5432 '                    # 127.0.0.1:5432 alone
 ```
 
 Undo: `scripts/ap-pg undo` stops and disables all 5 units (`ap-pg.service`, `ap-pg-dump.service`, `ap-pg-dump.timer`, `ap-pg-dump-hot.service`, `ap-pg-dump-hot.timer`) and removes the container; `/var/lib/agent-platform/pg` (data, dumps, secrets) stays unless `--remove-data --confirm`. The unit files stay; the next delivery finds them `same` and enables nothing. Undo of the socket's login alone, with the server running: copy the kept `pg_hba.conf.before-<stamp>` over `pg_hba.conf` and run `SELECT pg_reload_conf()` (`docker exec --user postgres ap-pg psql -U postgres -c 'SELECT pg_reload_conf()'`); it holds until the next start of `ap-pg.service`, whose `roles` writes the lines again unless this change's `scripts/ap-pg` is reverted first (runbook section "The engine's socket").
-
-## The work store's rehearsal
-
-`scripts/ap-store-rehearse [--backup <file>] [--runs 5] [--keep]` (Python 3, standard library; test
-`ci/test_ap_store_rehearse.py`) rehearses the cutover of the work domain to `ap-pg` on scratch copies and measures it;
-no timer or unit runs it, and it touches no live store. Its source is the newest hourly backup
-`/var/lib/ontology-platform/ont/v2/backup/work-<UTC>.sqlite` (or `--backup`), read only by a copy into a `mktemp -d`
-scratch directory (then `chmod 0400`); a path under `/var/lib/ontology-platform/ont/v2` that is not under `backup/` is
-refused with exit 2 before any read. It creates `rehearse_<UTC stamp>` with `scripts/ap-pg scratch-create`, and every
-`ont-pg-corpus` call connects on `/run/ap-pg/socket` as `ont_engine` (peer, no password) with `--io-timeout-ms 600000`.
-Steps, each one JSON line with its `ms`: `source`; `create`; `install` (`ont-pg-corpus install-ddl`, the work schema's
-DDL into the empty schema `work_install`); `copy` and `verify` (`ont-pg-corpus sync-and-bench --domain work --runs 1`:
-the six tables, then rows, count and SHA-256 of each type's heads, highest keys and the history's SHA-256 equal);
-`export` (`ont-pg-corpus export`: back to a new SQLite file at one REPEATABLE READ snapshot, verified equal); `dump` and
-`restore` (`pg_dump -Fc`, `pg_restore` into `rehearse_<stamp>_restore`, then an export of it verified equal); then, per
-command, `--runs` runs on a SQLite scratch copy and as many on a scratch directory whose `backend.json` names the
-scratch database: `ap status --sql-brief`, one `ont action apply` of `record_check_run` and one `ont search` of
-units. `cleanup` drops both databases and removes the scratch directory (`--keep` keeps the directory), also on
-failure. The last line is `{"ok","steps","gate":[{"command","sqlite_ms","pg_ms","limit_ms","pass"}],"load_1m"}`, each
-time a median, the limit `max(1.5 x SQLite median, SQLite median + 15 ms)`; exit 0 when every step and gate holds, 1
-when a gate fails, 2 on usage or a failed step.
-
-Run once as root, with the merged `ap`, `ont` and `ont-pg-corpus` installed and nothing else in flight:
-
-```sh
-cat /proc/loadavg                                   # the first field at most 3
-nice -n 10 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-store-rehearse --runs 5 | tee "$(mktemp)"
-docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse%'"   # none
-```
 
 ## The Academy store's rehearsal
 
