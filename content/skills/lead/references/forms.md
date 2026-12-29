@@ -68,4 +68,4 @@ It answers from facts read today: what is true now and where that is shown; who 
 
 ## A specification rule
 
-Write each changed line of a specification over 300 characters broken after every sentence (`. ` or a quote ending in `.`) and, if a sentence is still over 300 characters, after every `; `, keeping the indent and never breaking inside code spans, links, tables, headings, quotes or fences. Check and rewrite only the lines this change brings with `python3 ci/check-spec-trace.py --wrap` (pass files only to wrap whole files). After wrapping, `not_wrapped` is silent.
+Before the commit run `python3 ci/check-spec-trace.py --wrap`: it breaks the long lines that this change brings after their sentences, and no other line. A rule then shows only its changed sentences in the next diff, and two branches on one rule seldom conflict.
