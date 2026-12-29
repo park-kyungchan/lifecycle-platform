@@ -903,18 +903,17 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertAlmostEqual(spend["month_total_usd"], round(self.estimate, 4), places=4)
         self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
 
-        # A refused POST (SystemExit) and an error each release their reservation and re-raise.
-        def refused_post(method, url, key, body=None, timeout=60):
-            seen.append(self.ledger_rows())
-            mod.fail("api_http_error", "HTTP 500", exit_code=3)
-
-        with mock.patch.object(mod, "api_request", side_effect=refused_post):
+        # A 4xx POST and a key-read refusal release their reservation; 5xx and errors keep it.
+        with mock.patch.object(mod, "api_request", return_value=(400, b"bad")):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "api_http_error"))
-        self.assertEqual(len(seen[-1]), 3)
+        with mock.patch.object(mod, "api_request", return_value=(500, b"boom")):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("resolve", out["detail"])
         with mock.patch.object(mod, "api_request", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                self.run_in_process(mod, dry_run=False)
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         # A key read refusal after the reservation releases it too; nothing is posted.
         os.chmod(self.key_file, 0o644)
         post = mock.Mock()
@@ -924,15 +923,15 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         post.assert_not_called()
 
         rows = self.ledger_rows()
-        self.assertEqual(len(rows), 2 + 3 * 2)
-        for rsv_row, release in zip(rows[2::2], rows[3::2]):
-            self.assertNotIn("batch_id", rsv_row)
-            self.assertEqual(set(release), {"reservation_id", "released_at"})
-            self.assertEqual(release["reservation_id"], rsv_row["reservation_id"])
-        self.assertEqual(len({r["reservation_id"] for r in rows}), 4)
-        # Released reservations count nowhere; the stops and the grant see only the posted batch.
-        self.assertEqual(mod.summarize_spend(rows, "2026-12", "2026-12-08"), spend)
-        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
+        self.assertEqual(len(rows), 2 + 4 * 2 - 2)
+        released_rids = {r["reservation_id"] for r in rows if r.get("released_at")}
+        self.assertEqual(released_rids, {rows[2]["reservation_id"], rows[6]["reservation_id"]})
+        self.assertEqual(len({r["reservation_id"] for r in rows}), 5)
+        # Posted batch + 2 kept ambiguous reservations count; released 400 and key-read count nowhere.
+        kept = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+        self.assertAlmostEqual(kept["month_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(kept["day_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), 3 * rsv["reserved_usd"])
 
     # spec: specs/ap/batch-runners.md#R12
     def test_refusal_posts_nothing(self) -> None:
@@ -1038,6 +1037,108 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((code, out.get("code")), (2, "budget_floor"), out)
         self.assertEqual((key_reads, posts), ([], []))
         self.assertEqual([r["reservation_id"] for r in self.ledger_rows()], ["rsv-other"])
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_lost_answer_keeps_reservation_concurrent_cap_and_old_ledger(self) -> None:
+        import http.server
+        import threading
+
+        mod = load_claude()
+        mode: dict = {"kind": "drop", "created": []}
+        self.set_row(self.row(left="60.00"))
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(json.dumps({"data": mode["created"]}).encode("utf-8"))
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                k = mode["kind"]
+                if k == "drop":
+                    mode["created"].append({"id": "msgbatch_lost"}); self.connection.close()
+                    return
+                status, body = (k, b'{"error":"e"}') if k in (400, 500) else (
+                    (200, b"not-json") if k == "badjson" else (200, json.dumps({"id": f"msgbatch_{len(mode['created']) + 1}"}).encode("utf-8"))
+                )
+                if k == "ok": mode["created"].append({"id": f"msgbatch_{len(mode['created']) + 1}"})
+                self.send_response(status); self.end_headers(); self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+                for kind, want_code, kept in (
+                    ("drop", "batch_submit_unknown", True), (500, "batch_submit_unknown", True),
+                    ("badjson", "batch_submit_unknown", True), (400, "api_http_error", False),
+                ):
+                    mode["kind"] = kind
+                    code, out = self.run_in_process(mod, dry_run=False)
+                    self.assertEqual((code, out["code"]), (3, want_code), kind)
+                    if kept:
+                        self.assertIn("list", out["detail"]); self.assertIn("resolve", out["detail"])
+                rows = self.ledger_rows()
+                spend = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+                self.assertAlmostEqual(spend["month_reserved_usd"], round(3 * self.estimate, 4), places=4)
+                self.assertAlmostEqual(spend["day_total_usd"], round(3 * self.estimate, 4), places=4)
+
+                # list + resolve attach (with prior collect) and release reconcile without double-counting.
+                def call(fn, ns):
+                    buf = io.StringIO()
+                    with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                        fn(ns)
+                    return ctx.exception.code, json.loads(buf.getvalue())
+
+                self.assertEqual(call(mod.cmd_list, argparse.Namespace(limit=10)), (0, {"status": "ok", "batches": [{"id": "msgbatch_lost"}]}))
+                _, open_rsv = mod.reconcile_ledger(rows)
+                r_drop, r_500, _ = sorted(open_rsv, key=lambda k: [r.get("reservation_id") for r in rows].index(k))
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost", release=False))[1]["action"], "attached")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True))[1]["action"], "released")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x", release=False))[1]["code"], "reservation_not_open")
+                after = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertAlmostEqual(after["month_settled_usd"], 0.0001, places=4)
+                self.assertAlmostEqual(after["month_reserved_usd"], round(self.estimate, 4), places=4)
+
+                # Two concurrent submits with day_cap allowing only one: one succeeds, one is refused.
+                self.ledger.unlink()
+                pol = json.loads(self.policy.read_text(encoding="utf-8"))
+                pol["api"]["day_cap_usd"] = round(self.estimate * 1.5, 6)
+                self.policy.write_text(json.dumps(pol), encoding="utf-8")
+                mode["kind"], mode["created"] = "ok", []
+                barrier, orig_lock, results, seen_t = threading.Barrier(2), mod.locked_ledger, [], set()
+
+                @contextlib.contextmanager
+                def synced_lock(path):
+                    tid = threading.get_ident()
+                    if tid not in seen_t:
+                        seen_t.add(tid); barrier.wait(timeout=5)
+                    with orig_lock(path) as led: yield led
+
+                def worker():
+                    with self.assertRaises(SystemExit): mod.cmd_submit(self.args(False))
+
+                with mock.patch.dict(os.environ, self.env()), mock.patch.object(mod, "emit", side_effect=lambda o, c=0: (results.append((c, o)), sys.exit(c))), mock.patch.object(mod, "locked_ledger", synced_lock):
+                    ts = [threading.Thread(target=worker) for _ in range(2)]
+                    for th in ts: th.start()
+                    for th in ts: th.join()
+                self.assertEqual(sorted(c for c, _ in results), [0, 2])
+                self.assertEqual({o["code"] for c, o in results if c == 2}, {"day_cap_exceeded"})
+                self.assertEqual(len(mode["created"]), 1)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+        # Old ledger rows (with/without batch_id, no reservation_id) keep their sums; open reservations add in.
+        old = [
+            {"batch_id": "b1", "job": "drift", "started_at": "2026-12-01T00:00:00Z", "reserved_usd": 4.0},
+            {"batch_id": "b1", "settled_usd": 1.25, "settled_at": "2026-12-01T01:00:00Z"},
+            {"batch_id": "b2", "job": "evals", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 2.5},
+            {"job": "legacy-no-id", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 99.0},
+        ]
+        s_old = mod.summarize_spend(old, "2026-12", "2026-12-08")
+        self.assertEqual((s_old["month_settled_usd"], s_old["month_reserved_usd"], s_old["day_total_usd"]), (1.25, 2.5, 2.5))
+        s_open = mod.summarize_spend(old + [{"reservation_id": "rsv-o", "job": "evals", "started_at": "2026-12-08T02:00:00Z", "reserved_usd": 0.5}], "2026-12", "2026-12-08")
+        self.assertEqual((s_open["month_settled_usd"], s_open["month_reserved_usd"], s_open["day_total_usd"]), (1.25, 3.0, 3.0))
 
 
 class TestVertexBatchRunner(unittest.TestCase):
