@@ -1211,9 +1211,11 @@ impl PgConn {
         match self.simple_query_inner("COMMIT") {
             Ok(sets) => match sets.last().map(|r| r.command.as_str()) {
                 Some("COMMIT") if self.status == b'I' => Ok(()),
-                Some("COMMIT") => Err(PgError::client(
-                    "connection did not return to idle at commit",
-                )),
+                Some("COMMIT") => Err(PgError {
+                    code: "store_commit_unknown",
+                    sqlstate: None,
+                    message: cut("connection did not return to idle at commit"),
+                }),
                 _ => Err(PgError::client("transaction was rolled back at commit")),
             },
             Err(mut e) => {
@@ -1277,7 +1279,7 @@ impl PgConn {
             if tag == b'Z' {
                 let Some(&status) = body.first() else {
                     self.mark_broken();
-                    return Err(short());
+                    return Err(error.unwrap_or_else(short));
                 };
                 self.status = status;
                 // Re-queue any Close frames the server skipped (e.g. an error
@@ -1291,7 +1293,7 @@ impl PgConn {
             }
             if let Err(e) = self.handle_message(tag, &body, &mut sets, &mut current, &mut error) {
                 self.mark_broken();
-                return Err(e);
+                return Err(error.unwrap_or(e));
             }
         }
     }

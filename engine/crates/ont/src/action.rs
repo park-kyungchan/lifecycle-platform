@@ -3312,20 +3312,6 @@ fn records_refusal(code: &str) -> bool {
         )
 }
 
-fn with_commit_unknown_hint(failure: Failure, has_request_id: bool) -> Failure {
-    match failure {
-        Failure::Refused(r) if r.code == "store_commit_unknown" => {
-            let hint = if has_request_id {
-                "The action may be recorded. Repeat it with the same request_id, or look in ont log."
-            } else {
-                "The action may be recorded. No request_id was given; check ont log before repeating to avoid applying it twice."
-            };
-            r.with("hint", json!(hint)).into()
-        }
-        other => other,
-    }
-}
-
 /// Apply one action on the SQL store directory `ctx.store`.
 pub fn apply_action(ctx: &Context, req: &ApplyActionRequest) -> Result<Answer, Failure> {
     apply_action_sql(ctx, req, &ctx.store)
@@ -3853,10 +3839,7 @@ fn apply_found_sql(
         return Err(f);
     }
     if let Err(e) = write_result {
-        return Err(with_commit_unknown_hint(
-            crate::sql::action_err(e),
-            req.request_id.is_some(),
-        ));
+        return Err(crate::sql::action_err(e));
     }
     let (outcome, action_id, edits) = match outcome {
         Some(ApplyOutcome::Already { action_id, edits }) => ("already_applied", action_id, edits),
@@ -4118,7 +4101,7 @@ fn batch_found_sql(
         return Err(f);
     }
     if let Err(e) = write_result {
-        return Err(with_commit_unknown_hint(crate::sql::action_err(e), true));
+        return Err(crate::sql::action_err(e));
     }
     let replayed = outcomes
         .first()
@@ -5064,33 +5047,5 @@ mod tests {
             .action_log_page(&query, 1)
             .unwrap();
         assert_eq!(logged[0].schema_version, 3);
-    }
-
-    #[test]
-    fn commit_unknown_hint_depends_on_request_id() {
-        match with_commit_unknown_hint(Refusal::new("store_commit_unknown").into(), true) {
-            Failure::Refused(r) => {
-                let hint = r.extra.get("hint").and_then(Value::as_str);
-                assert!(
-                    hint.is_some_and(|h| h.contains("same request_id")),
-                    "{hint:?}"
-                );
-            }
-            Failure::Internal(i) => panic!("{i:?}"),
-        }
-        match with_commit_unknown_hint(Refusal::new("store_commit_unknown").into(), false) {
-            Failure::Refused(r) => {
-                let hint = r.extra.get("hint").and_then(Value::as_str);
-                assert!(
-                    hint.is_some_and(|h| h.contains("No request_id was given")),
-                    "{hint:?}"
-                );
-                assert!(
-                    hint.is_some_and(|h| h.contains("check ont log before repeating")),
-                    "{hint:?}"
-                );
-            }
-            Failure::Internal(i) => panic!("{i:?}"),
-        }
     }
 }

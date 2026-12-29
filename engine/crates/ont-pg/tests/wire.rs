@@ -1250,7 +1250,7 @@ fn commit_checks_command_tag_and_reports_unknown_on_lost_connection() {
     });
     let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     let err = conn.commit().unwrap_err();
-    assert_eq!(err.code, "store_failure", "{err}");
+    assert_eq!(err.code, "store_commit_unknown", "{err}");
     assert_eq!(err.message, "connection did not return to idle at commit");
     assert!(!conn.is_broken());
     drop(conn);

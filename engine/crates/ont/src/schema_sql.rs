@@ -58,14 +58,6 @@ pub(crate) fn refused(bytes: &[u8], e: ont_sql::Refusal) -> Failure {
             "a domain installed from a commit takes schema install --from CHECKOUT --commit SHA --path PATH",
         )
         .into(),
-        "store_commit_unknown" => Refusal::new("store_commit_unknown")
-            .with(
-                "hint",
-                json!(
-                    "The schema install may be recorded. Check the installed version with ont describe or ont schema plan before repeating."
-                ),
-            )
-            .into(),
         _ => crate::sql::sql_err(e),
     }
 }
@@ -372,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refused_gives_schema_install_hint_for_store_commit_unknown() {
+    fn refused_treats_store_commit_unknown_as_internal() {
         let failure = refused(
             &[],
             ont_sql::Refusal {
@@ -381,14 +373,10 @@ mod tests {
             },
         );
         match failure {
-            Failure::Refused(r) => {
-                assert_eq!(r.code, "store_commit_unknown");
-                let hint = r.extra.get("hint").and_then(Value::as_str);
-                assert!(hint.is_some_and(|h| h.contains("ont describe")), "{hint:?}");
-                assert!(hint.is_some_and(|h| !h.contains("request_id")), "{hint:?}");
-                assert!(hint.is_some_and(|h| !h.contains("ont log")), "{hint:?}");
+            Failure::Internal(i) => {
+                assert_eq!(i.code, "store_commit_unknown");
             }
-            Failure::Internal(i) => panic!("{i:?}"),
+            Failure::Refused(r) => panic!("{r:?}"),
         }
     }
 }

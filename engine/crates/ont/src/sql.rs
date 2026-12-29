@@ -173,15 +173,16 @@ fn check_select_form(select: Option<&[String]>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A refusal of `ont-sql` as an answer: `store_failure` is internal and
-/// located at the caller, `schema_violation` carries its violations.
+/// A refusal of `ont-sql` as an answer: `store_failure` and
+/// `store_commit_unknown` are internal and located at the caller,
+/// `schema_violation` carries its violations.
 #[track_caller]
 pub(crate) fn sql_err(e: ont_sql::Refusal) -> Failure {
     match e.code {
-        "store_failure" => {
+        code @ ("store_failure" | "store_commit_unknown") => {
             let at = std::panic::Location::caller();
             Failure::Internal(Internal {
-                code: "store_failure",
+                code,
                 file: at.file(),
                 line: at.line(),
             })

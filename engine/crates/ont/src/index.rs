@@ -734,18 +734,7 @@ fn source_write_err(e: ont_sql::Refusal, p: &Prepared) -> SourceRun {
         e.code,
         "store_busy" | "store_failure" | "store_commit_unknown"
     ) {
-        let failure = crate::sql::sql_err(e);
-        Err(match failure {
-            Failure::Refused(r) if r.code == "store_commit_unknown" => r
-                .with(
-                    "hint",
-                    json!(
-                        "The source write may be recorded. Check the store before repeating ont index."
-                    ),
-                )
-                .into(),
-            other => other,
-        })
+        Err(crate::sql::sql_err(e))
     } else {
         Ok(Err(p.refused(e.code, e.violations.first())))
     }
@@ -1125,14 +1114,10 @@ mod tests {
             Ok(_) => panic!("store_commit_unknown must abort index"),
         };
         match err {
-            Failure::Refused(r) => {
-                assert_eq!(r.code, "store_commit_unknown");
-                let hint = r.extra.get("hint").and_then(Value::as_str);
-                assert!(hint.is_some_and(|h| h.contains("ont index")), "{hint:?}");
-                assert!(hint.is_some_and(|h| !h.contains("request_id")), "{hint:?}");
-                assert!(hint.is_some_and(|h| !h.contains("ont log")), "{hint:?}");
+            Failure::Internal(i) => {
+                assert_eq!(i.code, "store_commit_unknown");
             }
-            Failure::Internal(i) => panic!("{i:?}"),
+            Failure::Refused(r) => panic!("{r:?}"),
         }
         assert!(matches!(
             source_write_err(
