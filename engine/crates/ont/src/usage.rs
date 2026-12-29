@@ -245,7 +245,7 @@ const SPECS: &[Spec] = &[
         form: "action validate",
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: validate_action|null; action_type; parameters: object (action list); agent?,session?,request_id?,expected?: as apply",
+        fields: "op?: validate_action|null; action_type: string; parameters: object (action list); agent?,session?,request_id?,expected?: as apply",
         example: "echo '{\"action_type\":\"t\",\"parameters\":{}}' | ont action validate",
     },
     Spec {
@@ -255,7 +255,7 @@ const SPECS: &[Spec] = &[
         form: "action apply",
         options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: apply_action|null; action_type; parameters: object (action list); agent?,session?: 1-64 of [A-Za-z0-9._:-]; request_id?: 1-64 of [A-Za-z0-9._-] (reuse on retry); expected?: [{id,revision}] from validate basis; id as get",
+        fields: "op?: apply_action|null; action_type: string; parameters: object (action list); agent?,session?: 1-64 of [A-Za-z0-9._:-]; request_id?: 1-64 of [A-Za-z0-9._-] (reuse on retry); expected?: [{id,revision}] from validate basis; id as get",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action apply",
     },
     Spec {
