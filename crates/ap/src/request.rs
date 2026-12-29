@@ -336,6 +336,9 @@ fn lead_message(text: &str) -> bool {
 /// Allowed skew when `history.jsonl` sits slightly after a line's `created_at`: only for clocks
 /// that differ, not a delivery window (R7 (d)).
 const AGY_HISTORY_CLOCK_SKEW_SECS: u64 = 60;
+/// Maximum age of an Antigravity `USER_INPUT` line when `PreInvocation` creates a new verified
+/// request from it (R30). Already-recorded verified requests still deduplicate regardless of age.
+const AGY_HOOK_FRESH_SECS: u64 = 600;
 const AGY_TRAILING_ENVELOPES: [(&str, &str); 2] = [
     ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
     ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
@@ -384,7 +387,6 @@ struct AgyHistoryEntry {
     conversation_id: String,
     display: String,
     timestamp_secs: u64,
-    is_slash_command: bool,
 }
 fn parse_agy_history(bytes: &[u8]) -> Vec<AgyHistoryEntry> {
     let mut entries = Vec::new();
@@ -407,7 +409,6 @@ fn parse_agy_history(bytes: &[u8]) -> Vec<AgyHistoryEntry> {
             conversation_id: conversation_id.to_owned(),
             display: display.to_owned(),
             timestamp_secs: ms / 1000,
-            is_slash_command: v["type"] == "slash_command",
         });
     }
     entries
@@ -416,25 +417,15 @@ fn agy_history_matches(
     entries: &[AgyHistoryEntry],
     conv: &str,
     words: &str,
-    bounded: Option<(&str, bool)>,
     line_secs: u64,
     nth: usize,
 ) -> bool {
     entries
         .iter()
         .filter(|e| {
-            if e.conversation_id != conv
-                || e.timestamp_secs > line_secs.saturating_add(AGY_HISTORY_CLOCK_SKEW_SECS)
-            {
-                return false;
-            }
-            match bounded {
-                Some((text, cut)) if !e.is_slash_command => {
-                    let (ed, ecut) = bound(e.display.clone());
-                    ed == text && ecut == cut
-                }
-                _ => e.display == words,
-            }
+            e.conversation_id == conv
+                && e.timestamp_secs <= line_secs.saturating_add(AGY_HISTORY_CLOCK_SKEW_SECS)
+                && e.display == words
         })
         .count()
         >= nth
@@ -504,13 +495,7 @@ impl<'a> AgySidecars<'a> {
             .as_ref()?;
         map.get(&step)
     }
-    fn verified(
-        &self,
-        words: &str,
-        bounded: Option<(&str, bool)>,
-        time: &Value,
-        nth: usize,
-    ) -> bool {
+    fn verified(&self, words: &str, time: &Value, nth: usize) -> bool {
         let Some(line_secs) = record_epoch(time) else {
             return false;
         };
@@ -524,29 +509,12 @@ impl<'a> AgySidecars<'a> {
         else {
             return false;
         };
-        agy_history_matches(
-            entries,
-            self.conversation_id,
-            words,
-            bounded,
-            line_secs,
-            nth,
-        )
+        agy_history_matches(entries, self.conversation_id, words, line_secs, nth)
     }
 }
-type AgySeen = std::collections::HashMap<(bool, String, bool), usize>;
-/// Comparison key matching `agy_history_matches`: exact whole text for a slash command, else the
-/// bounded (masked, possibly cut) pair (R7 (d), R11, R32).
-fn agy_words_key(words: &str) -> (bool, String, bool) {
-    if slash_command(words).is_some() {
-        (true, words.to_owned(), false)
-    } else {
-        let (text, cut) = bound(words.to_owned());
-        (false, text, cut)
-    }
-}
+type AgySeen = std::collections::HashMap<String, usize>;
 /// Resolves an Antigravity `USER_INPUT` line (reading `transcript_full.jsonl` when `content` is
-/// truncated), counts it in `seen` for its words regardless of `source`, validates its fields,
+/// truncated), counts it in `seen` for its raw words regardless of `source`, validates its fields,
 /// unwraps its `<USER_REQUEST>` envelope, rejects peer messages, and requires at least `k` matching
 /// terminal marks in `history.jsonl` at most `AGY_HISTORY_CLOCK_SKEW_SECS` after `created_at`
 /// (R7 (d)). When `at` is `Some(prefix)`, only a line whose `created_at` begins with `prefix` is
@@ -568,27 +536,25 @@ fn agy_verified_line<'b>(
     }
     let content = v["content"].as_str()?;
     let (_, words) = user_said(content, true, true)?;
-    let key = agy_words_key(words);
     let is_owner = v["source"].is_null() || v["source"] == "USER_EXPLICIT";
     let time = v["created_at"].as_str();
     let want = is_owner && time.is_some_and(|t| at.is_none_or(|p| t.starts_with(p)));
     if !want {
-        *seen.entry(key).or_insert(0) += 1;
+        *seen.entry(words.to_owned()).or_insert(0) += 1;
         return None;
     }
     let time = time?;
-    let nth = match seen.get_mut(&key) {
+    let nth = match seen.get_mut(words) {
         Some(n) => {
             *n += 1;
             *n
         }
         None => {
-            seen.insert(key.clone(), 1);
+            seen.insert(words.to_owned(), 1);
             1
         }
     };
-    let bounded = (!key.0).then_some((key.1.as_str(), key.2));
-    if !agy.verified(words, bounded, &v["created_at"], nth) {
+    if !agy.verified(words, &v["created_at"], nth) {
         return None;
     }
     Some((time, words))
@@ -678,7 +644,7 @@ fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<
             continue;
         }
         let (time, name, w, by_user, human_origin) = match v["type"].as_str() {
-            Some("user") => {
+            Some("user") if agy.is_none() => {
                 let origin_human = v["origin"]["kind"] == "human";
                 let human = v["origin"].is_null() || origin_human;
                 let row = v["rowSource"].as_str();
@@ -696,7 +662,7 @@ fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<
                 };
                 (time, name, w, true, origin_human && !headless(&v))
             }
-            Some("queue-operation") if v["operation"] == "enqueue" => {
+            Some("queue-operation") if agy.is_none() && v["operation"] == "enqueue" => {
                 let Some(time) = v["timestamp"].as_str() else {
                     continue;
                 };
@@ -709,7 +675,8 @@ fn from_record(bytes: &[u8], at: &str, agy: Option<&AgySidecars<'_>>) -> Result<
                 (time, name, w, false, false)
             }
             Some("attachment")
-                if v["attachment"]["type"] == "queued_command"
+                if agy.is_none()
+                    && v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
                 let Some(time) = v["timestamp"].as_str() else {
@@ -1635,6 +1602,26 @@ fn agy_prompt_recorded(
         let checked = from_record(&bytes, &at, Some(&agy));
         Some((at, checked))
     });
+    let now_secs = s
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let actor = Actor {
+        agent: "hook",
+        session,
+        role: "lead",
+    };
+    // Scope seen-cache keys by store path digest so `--store` overrides never cross-contaminate.
+    let store_scope = &digest(store.unwrap_or("default").as_bytes())[..12];
+    let cache_path = seen_cache_path(s);
+    let unverified = || {
+        let at = crate::watch::utc(now_secs)[..19].to_owned();
+        let rid = format!(
+            "hook-{}",
+            &digest(format!("agy\n{session}\n{prompt}").as_bytes())[..40]
+        );
+        (false, at, rid)
+    };
     let (verified, at, rid) = match line {
         Some((at, checked)) => {
             match checked {
@@ -1642,24 +1629,38 @@ fn agy_prompt_recorded(
                 Ok(_) => return Err("words_not_found".to_owned()),
                 Err(f) => return Err(f.code.to_owned()),
             }
-            let rid = format!(
+            let vrid = format!(
                 "hook-{}",
                 &digest(format!("agy\n{session}\n{at}\n{prompt}").as_bytes())[..40]
             );
-            (true, at, rid)
+            let v_apply_rid = format!("{vrid}-record");
+            let v_cache_key = format!("{store_scope}:{v_apply_rid}");
+            // W16 16.3 (M9): PreInvocation-only verified `rid` fast-path BEFORE `store::action_applied`
+            // (avoids PG17 seq scan on repeated fires). Unverified `rid`s are NEVER cached.
+            if let Some(ref cp) = cache_path
+                && seen_cache_contains(cp, &v_cache_key)
+            {
+                return Ok(None);
+            }
+            if matches!(
+                store::action_applied(s, store, "ap", actor.agent, &v_apply_rid, "record_request"),
+                Ok(true)
+            ) {
+                if let Some(ref cp) = cache_path {
+                    seen_cache_record(cp, &v_cache_key, &format!("{at}Z"));
+                }
+                return Ok(None);
+            }
+            // A verified line vouches for a new request only while it is fresh (R30).
+            let fresh = crate::watch::epoch(&format!("{at}Z"))
+                .is_some_and(|secs| now_secs.saturating_sub(secs) <= AGY_HOOK_FRESH_SECS);
+            if fresh {
+                (true, at, vrid)
+            } else {
+                unverified()
+            }
         }
-        None => {
-            let secs = s
-                .wall()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let at = crate::watch::utc(secs)[..19].to_owned();
-            let rid = format!(
-                "hook-{}",
-                &digest(format!("agy\n{session}\n{prompt}").as_bytes())[..40]
-            );
-            (false, at, rid)
-        }
+        None => unverified(),
     };
     let (text, truncated) = bound(prompt.to_owned());
     let w = Words {
@@ -1671,36 +1672,20 @@ fn agy_prompt_recorded(
     };
     let topic = agy_hook_topic(s, r);
     let p = params(&w, (HOOK_READING, "order", &topic), session, Some("agy"));
-    let actor = Actor {
-        agent: "hook",
-        session,
-        role: "lead",
-    };
     let apply_rid = format!("{rid}-record");
-    // Scope seen-cache keys by store path digest so `--store` overrides never cross-contaminate.
-    let store_scope = &digest(store.unwrap_or("default").as_bytes())[..12];
     let cache_key = format!("{store_scope}:{apply_rid}");
-    let cache_path = seen_cache_path(s);
-    // W16 16.3 (M9): PreInvocation-only verified `rid` fast-path BEFORE `store::action_applied`
-    // (avoids PG17 seq scan on repeated fires). Unverified `rid`s are NEVER cached.
-    if verified
-        && let Some(ref cp) = cache_path
-        && seen_cache_contains(cp, &cache_key)
+    // Check action_log for unverified repeats so repeated PreInvocation fires for the same
+    // (conversationId, lastUserInput) do not emit request_id_reused refusals when said_at advances.
+    // Verified requests were already checked above.
+    if !verified
+        && matches!(
+            store::action_applied(s, store, "ap", actor.agent, &apply_rid, "record_request"),
+            Ok(true)
+        )
     {
         return Ok(None);
     }
-    // Check action_log before calling record_request so repeated PreInvocation fires for the same
-    // (conversationId, lastUserInput) do not emit request_id_reused refusals when said_at advances.
-    if matches!(
-        store::action_applied(s, store, "ap", actor.agent, &apply_rid, "record_request"),
-        Ok(true)
-    ) {
-        if verified && let Some(ref cp) = cache_path {
-            seen_cache_record(cp, &cache_key, &w.said_at);
-        }
-        return Ok(None);
-    }
-    let applied = match store::record_request(s, store, &actor, apply_rid.clone(), p) {
+    let applied = match store::record_request(s, store, &actor, apply_rid, p) {
         Ok(a) => a,
         Err(f) => {
             let code = store::code(&f);
@@ -1735,8 +1720,9 @@ fn agy_prompt_recorded(
     }
     Ok(Some((key, verified.then_some(at))))
 }
-/// The second (`YYYY-MM-DDTHH:MM:SS`) of the last verified `USER_INPUT` line in an Antigravity
-/// `transcript.jsonl` whose unwrapped `content` equals `prompt` (R7 (d), R30).
+/// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
+/// `transcript.jsonl` when that line is verified and its unwrapped `content` equals `prompt`
+/// (R7 (d), R30).
 fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) -> Option<String> {
     let mut found = None;
     let mut agy_seen = AgySeen::new();
@@ -1747,12 +1733,9 @@ fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) ->
         if v["type"] != "USER_INPUT" {
             continue;
         }
-        let Some((time, words)) = agy_verified_line(agy, &v, &mut agy_seen, None) else {
-            continue;
-        };
-        if words == prompt {
-            found = Some(time.to_owned());
-        }
+        found = agy_verified_line(agy, &v, &mut agy_seen, None)
+            .filter(|(_, words)| *words == prompt)
+            .map(|(time, _)| time.to_owned());
     }
     let time = found?;
     let at = time.as_bytes().get(..19)?;
@@ -2933,10 +2916,7 @@ mod w16_seen_cache_tests {
                 .code,
             "words_not_found"
         );
-        assert_eq!(
-            agy_prompt_line(&two, words, Some(&agy)).as_deref(),
-            Some("2026-11-16T10:00:00")
-        );
+        assert_eq!(agy_prompt_line(&two, words, Some(&agy)), None);
         assert_eq!(parsed_record_lines(&two, false, Some(&agy)).owner.len(), 1);
 
         // 3. Typed twice: both lines verified in all three readers.
@@ -3002,6 +2982,49 @@ mod w16_seen_cache_tests {
         assert_eq!(
             parsed_record_lines(&mixed, false, Some(&agy3)).owner.len(),
             0
+        );
+
+        // 5. Two long messages sharing their first 4,000 bytes are not the same words in history.
+        let prefix = "a".repeat(25_000);
+        let long_a = format!("{prefix}-A");
+        let long_b = format!("{prefix}-B");
+        let long_rec = to_bytes(&[uline(0, "USER_EXPLICIT", "2026-11-16T10:00:00Z", &long_b)]);
+        let long_files = std::collections::HashMap::from([(
+            "/h/.gemini/antigravity-cli/history.jsonl".to_owned(),
+            to_bytes(&[hline(&long_a, "2026-11-16T10:00:00Z")]),
+        )]);
+        let long_read = |p: &str| {
+            long_files
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let agy_long = AgySidecars::new(
+            (
+                "/h/.gemini/antigravity-cli/history.jsonl".to_owned(),
+                "conv-1",
+            ),
+            record,
+            &long_read,
+        );
+        assert_eq!(
+            from_record(&long_rec, "2026-11-16T10:00:00", Some(&agy_long))
+                .unwrap_err()
+                .code,
+            "words_not_found"
+        );
+        assert_eq!(agy_prompt_line(&long_rec, &long_b, Some(&agy_long)), None);
+
+        // 6. On an Antigravity path, Claude-form `user` lines do not count even with `origin.kind` `human`.
+        let claude_line = to_bytes(&[json!({
+            "type": "user", "timestamp": "2026-11-16T10:00:00Z",
+            "origin": {"kind": "human"}, "message": {"content": words}
+        })]);
+        assert_eq!(
+            from_record(&claude_line, "2026-11-16T10:00:00", Some(&agy))
+                .unwrap_err()
+                .code,
+            "words_not_found"
         );
     }
 

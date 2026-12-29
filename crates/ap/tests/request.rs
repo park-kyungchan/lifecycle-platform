@@ -2589,6 +2589,10 @@ fn hook_reading(command: Option<&str>) -> String {
     let base = "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
     command.map_or(base.to_owned(), |c| format!("{base} Command: {c}."))
 }
+/// A fixed UTC wall time for the fake host port.
+fn wall_at(at: &str) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(ap::watch::epoch(at).unwrap())
+}
 /// The message of an Antigravity `PreInvocation` answer.
 fn injected(f: &mut F, record: &str, said: &str) -> String {
     let pre = json!({"hookEventName": "PreInvocation", "conversationId": "conv-1",
@@ -2855,6 +2859,7 @@ fn r33_antigravity_records_the_whole_line() {
             };
             let held = lines(&[line(&content)]);
             let mut f = F::new();
+            f.wall = wall_at("2026-11-16T05:00:00Z");
             f.files.insert(agy_record(), held.clone());
             push_agy_history(&mut f, &agy_record(), said, "2026-11-16T05:00:00Z");
             let message = injected(&mut f, &agy_record(), said);
@@ -3852,6 +3857,7 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     }
 
     // 2. R30(a): PreInvocation verified recording + deduplication across repeated tool-loop invocations.
+    f.wall = wall_at("2026-11-16T03:04:05Z");
     let pre = json!({
         "hookEventName": "PreInvocation",
         "conversationId": "conv-1",
@@ -3882,6 +3888,8 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     );
     assert_eq!(f.refused_reused, 0);
 
+    // Restore default wall clock for conv-2 below.
+    f.wall = wall_at(NOW);
     // Unverified PreInvocation (no matching line in transcript): records once, deduplicates on second invocation even in later second.
     let pre_unv = json!({
         "hookEventName": "PreInvocation",
@@ -4585,6 +4593,7 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
 
     // (a) PreInvocation matches `<USER_REQUEST>\n...\n</USER_REQUEST>` and records verified
     // with the exact unwrapped inner words (R10: no trimming/normalization).
+    f.wall = wall_at("2026-11-16T03:04:05Z");
     let pre = json!({
         "hookEventName": "PreInvocation",
         "conversationId": "conv-env-1",
@@ -4608,6 +4617,8 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
     assert_eq!(rec.1["record"], agy_record);
     assert_eq!(rec.1["said_at"], "2026-11-16T03:04:05Z");
 
+    // Restore default wall clock for conv-env-2 below.
+    f.wall = wall_at(NOW);
     // (b) Stop upgrades an unverified AGY hook request whose transcript.jsonl USER_INPUT line
     // is wrapped in `<USER_REQUEST>\n...\n</USER_REQUEST>` to `words_verified: true`.
     let agy_record_2 = format!(
@@ -7204,6 +7215,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         .enumerate()
     {
         let mut f = F::new();
+        f.wall = wall_at("2026-11-16T05:00:00Z");
         f.files.insert(
             record.clone(),
             lines(&[line(idx as u64, content, "2026-11-16T05:00:00Z")]),
@@ -7316,6 +7328,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         "truncated_fields": ["content"]
     });
     let mut f = F::new();
+    f.wall = wall_at("2026-11-16T05:00:00Z");
     f.files
         .insert(record.clone(), lines(std::slice::from_ref(&trunc)));
     f.files.insert(
@@ -7412,6 +7425,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     // 5. Late delivery: typed at 10:00:00 and delivered at 10:20:00 is verified.
     let mut f = F::new();
     f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.wall = wall_at("2026-11-16T10:20:00Z");
     f.files.insert(
         record.clone(),
         lines(&[line(0, &wrapped, "2026-11-16T10:20:00Z")]),
@@ -7430,14 +7444,16 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     let msg = injected(&mut f, &record, words);
     assert!(msg.contains("(verified, unrouted)"), "{msg}");
 
-    // 6. Typed once, two lines with the same words: first verified, second not;
-    // typed twice, both verified.
+    // 6. Typed once, two lines with the same words: first verified, second not; the hook
+    // records an unverified request and never vouches through the older line.
+    // Typed twice, both verified.
     let two_lines = lines(&[
         line(0, &wrapped, "2026-11-16T10:00:00Z"),
         line(1, &wrapped, "2026-11-16T10:20:00Z"),
     ]);
     let mut f = F::new();
     f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.wall = wall_at("2026-11-16T10:20:00Z");
     f.files.insert(record.clone(), two_lines.clone());
     f.files.insert(
         history.clone(),
@@ -7455,11 +7471,14 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         "words_not_found"
     );
     let msg = injected(&mut f, &record, words);
-    assert!(msg.contains("(verified, unrouted)"), "{msg}");
-    assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:00:00Z");
+    assert!(msg.contains("(unverified, unrouted)"), "{msg}");
+    assert_eq!(f.request("rq4")["words_verified"], false);
+    assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:20:00Z");
+    assert!(f.request("rq4").get("record").is_none());
 
     let mut f = F::new();
     f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.wall = wall_at("2026-11-16T10:20:00Z");
     f.files.insert(record.clone(), two_lines);
     f.files.insert(
         history.clone(),
@@ -7557,4 +7576,126 @@ fn r28_r30_antigravity_stop_ignores_owner_line_answered_before_said_at() {
         assert_eq!(stored(&now), whole(words, true), "{src}: 10:20:00");
         assert_eq!(now["said_at"], "2026-11-16T10:20:00Z", "{src}: 10:20:00");
     }
+}
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_hook_freshness_dedup_and_unmarked_repeat() {
+    let words = "continue";
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let uline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at,
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        })
+    };
+    let hline = |at: &str| agy_history_entry("conv-1", words, at, true);
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"
+    });
+    let new_f = || {
+        let mut f = F::new();
+        f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+        f
+    };
+
+    // 1. An unrecorded line of 11 minutes ago gives an unverified request.
+    let mut f = new_f();
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:11:00Z");
+    let msg = hook(&mut f, None, &pre).unwrap();
+    assert!(msg.contains("(unverified, unrouted)"), "{msg}");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["said_at"], "2026-11-16T10:11:00Z");
+    assert!(f.request("rq3").get("record").is_none());
+
+    // 2. An unrecorded line of 9 minutes ago gives a verified request.
+    let mut f = new_f();
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:09:00Z");
+    let msg = hook(&mut f, None, &pre).unwrap();
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+    assert_eq!(f.request("rq3")["words_verified"], true);
+    assert_eq!(f.request("rq3")["said_at"], "2026-11-16T10:00:00Z");
+    assert_eq!(f.request("rq3")["record"], record);
+
+    // 3. Three calls in one turn give one request, the last of them an hour later.
+    let mut f = new_f();
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    let out1 = hook(&mut f, None, &pre).unwrap();
+    assert!(out1.contains("(verified, unrouted)"), "{out1}");
+    f.wall = wall_at("2026-11-16T10:02:00Z");
+    assert_eq!(hook(&mut f, None, &pre).unwrap(), "{}");
+    f.wall = wall_at("2026-11-16T11:00:05Z");
+    assert_eq!(hook(&mut f, None, &pre).unwrap(), "{}");
+    assert_eq!(f.requests().len(), 1);
+    assert_eq!(f.request("rq3")["words_verified"], true);
+
+    // 4. The same words typed twice by the owner give two verified requests.
+    let mut f = new_f();
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    let out1 = hook(&mut f, None, &pre).unwrap();
+    assert!(out1.contains("(verified, unrouted)"), "{out1}");
+    f.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T10:00:00Z"),
+            uline(1, "2026-11-16T10:20:00Z"),
+        ]),
+    );
+    f.files.insert(
+        history.clone(),
+        lines(&[hline("2026-11-16T10:00:00Z"), hline("2026-11-16T10:15:00Z")]),
+    );
+    f.wall = wall_at("2026-11-16T10:20:05Z");
+    let out2 = hook(&mut f, None, &pre).unwrap();
+    assert!(out2.contains("(verified, unrouted)"), "{out2}");
+    assert_eq!(f.requests().len(), 2);
+    assert_eq!(f.request("rq3")["words_verified"], true);
+    assert_eq!(f.request("rq3")["said_at"], "2026-11-16T10:00:00Z");
+    assert_eq!(f.request("rq4")["words_verified"], true);
+    assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:20:00Z");
+
+    // 5. A message without a mark that repeats typed words is recorded unverified and not dropped.
+    let mut f = new_f();
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    let out1 = hook(&mut f, None, &pre).unwrap();
+    assert!(out1.contains("(verified, unrouted)"), "{out1}");
+    f.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T10:00:00Z"),
+            uline(1, "2026-11-16T10:20:00Z"),
+        ]),
+    );
+    f.wall = wall_at("2026-11-16T10:20:05Z");
+    let out2 = hook(&mut f, None, &pre).unwrap();
+    assert!(out2.contains("(unverified, unrouted)"), "{out2}");
+    assert_eq!(f.requests().len(), 2);
+    assert_eq!(f.request("rq3")["words_verified"], true);
+    assert_eq!(f.request("rq4")["words_verified"], false);
+    assert_eq!(f.request("rq4")["words"], words);
+    assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:20:05Z");
+    assert!(f.request("rq4").get("record").is_none());
 }
