@@ -5,7 +5,7 @@ description: "The form of messages to the user: Korean prose keeping English ter
 
 # Report
 
-He reads in a terminal, does not program, and wants to know three things: how it stands, what he must decide, and what you are not sure of. A form he asks for comes first. A short question gets a short answer without any of the parts below.
+He reads in a terminal, does not program, and wants to know three things: how it stands, what he must decide, and what you are not sure of. A form he asks for comes first. A short question gets a short answer without the four parts below.
 
 1. **The first sentence** is the result, the state or your recommendation. Do not repeat the question or announce a report.
 2. **Board** (`상황판`, reading: "status board") when there are several items: one row each, with `✔` done, `▶` running, `?` waits for him, `✖` failed, `◐` partly done, `·` not started.
@@ -20,6 +20,6 @@ Each fact stands in one place only, and a part that would be empty or only repea
 - Put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables. [board-sample.md](references/board-sample.md) shows the form.
 - Never show a credential or private data.
 
-A report that finishes a work or settles an intent, a design, a plan or a deployment shows how it was decided: `근거` (reading: "basis"), the `path:line` that decided it; `자문` (reading: "counsel"), what the fresh Opus changed, or why none was needed; `반론` (reading: "objection"), the strongest one and what you did to test it; `미확인` (reading: "not verified"). Any other report ends with what comes next.
+Say what comes next, and then end every final answer with the four lines of the standing rules, each as short as what it has to say: `근거` (reading: "basis"), the `path:line`, the command or the reading that decided it; `자문` (reading: "counsel"), what the fresh Opus over the whole work changed, or why none was needed; `반론` (reading: "objection"), the strongest one and what you did to test it; `미확인` (reading: "not verified"). He cannot see that a rule was followed unless you show it.
 
 Make a standalone HTML page only when he asks for one ([standalone-html.md](references/standalone-html.md)) or for an [interview](../interview/SKILL.md).

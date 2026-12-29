@@ -38,11 +38,11 @@ You see your work from inside, and a long session defends what it concluded. So 
 
 ## What only the user can give
 
-These are never yours: a login, a payment, a change of the goal, a schema version, a guarded change that Opus wrote, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, and comes as a message that he types, never through a question dialog. A rule for later sessions is put to him in one sentence before it is written down.
+These are never yours: a login, a payment, a change of the goal, a schema version, a guarded change that Opus wrote, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that he types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him in one sentence before it is written down.
 
 Ask him at most twice in one work:
 
-1. **Before the build**, only when his words and the sources leave the design open: one message of up to five questions, each with the default you go on with; or, for work that is H or new to him, a page (skill [interview](../interview/SKILL.md)) that holds the design and the plan together. More rounds are for what his answers opened, or when he wants them.
+1. **Before the build**, only when his words and the sources leave the design open: one message of up to five questions, each with the default you go on with; or, for work that is H or new to him, a page (skill [interview](../interview/SKILL.md)) that holds the design and the plan together. The typed confirmation of the intent belongs to this stop. More rounds are for what his answers opened, or when he wants them.
 2. **Before what only he can give**: collect it and ask once. Name each act and target, what it does and how it is undone.
 
 A step that ended as planned is no reason to ask. While you wait, park the act in the store (`ask_question`) and go on with what can be undone.
@@ -75,8 +75,8 @@ What a worker, a reviewer, a counsel or another Lead says is a claim. Test it, d
 ## Look at results
 
 - **Every pull request gets one look**: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>`. It takes the effort from the size and the paths; `--effort` wins. Say in the goal what would hurt and when to stop. Read the diff yourself where it guards something or is hard to undo.
-- **Before that look**, only for H or a guarded file and never on a front end, [second-pass](scripts/second-pass): mend what blocks, note the rest. Its answer is advice.
-- **A finding that blocks** is never put off: mend it, or take that part out. First ask whether the code or the rule is wrong, and which case the design does not know. After a repair only the repair is read again (`--since` the head that got the verdict); a new finding then blocks when the repair brought it in, or for loss or exposure of data, an effect that cannot be undone and has no guard, a new right, a way around a limit, or a weakened check. Every other finding goes on a list `later:`.
+- **Before that look**, only for H or a guarded file and never on a front end, [second-pass](scripts/second-pass): mend what blocks, note the rest. Its answer is advice; an empty or cut one means not looked at.
+- **A finding that blocks** is never put off: mend it, or take that part out. First ask whether the code or the rule is wrong, and which case the design does not know. After a repair only the repair is read again (`--since` the head that got the verdict "repair"); what still blocks then is taken out, or the change is closed. A new finding then blocks when the repair brought it in, or for loss or exposure of data, an effect that cannot be undone and has no guard, a new right, a way around a limit, or a weakened check. Every other finding goes on a list `later:`.
 - **What cannot be undone**: an act on data is tried on a copy first; a real message to a parent you read yourself. Both then wait for his word.
 - **Landing** follows [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md). Done means that a named person or program used it once and the reading is recorded.
 
