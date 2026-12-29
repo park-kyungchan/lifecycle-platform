@@ -307,9 +307,9 @@ fail() {
   printf '%s\n' '{"error":{"code":"not_on_pc","field":"args","detail":"no door on the PC: ap fn and every other verb are not served here; read the worktree instead"}}' >&2
   exit 2
 }
-[ "${1-}" = check ] && [ "${2-}" = "$cwd" ] || fail
+[ "${1-}" = check ] && { [ "${2-}" = "$cwd" ] || { [ "${2-}" = . ] && [ "$(pwd -P)" = "$cwd" ]; }; } || fail
 shift 2
-timeout=2700
+timeout=2580
 if [ "${1-}" = --timeout ]; then
   case ${2-} in '' | *[!0-9]* | 0*) fail ;; esac
   [ "$2" -le 14400 ] || fail
@@ -1447,6 +1447,7 @@ rm -f -- "$tmp/cli"
 touch -- "$work/used/$key"
 
 # An author's work comes back as one patch (specs/ap/run.md R84), whatever ended the CLI (R88), as
-# <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads and removes under the key's lock.
+# <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads under the key's lock and
+# leaves for the 30-day sweep.
 save_patch
 exit "$rc"
