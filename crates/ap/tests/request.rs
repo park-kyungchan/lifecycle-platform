@@ -7316,7 +7316,8 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         "truncated_fields": ["content"]
     });
     let mut f = F::new();
-    f.files.insert(record.clone(), lines(&[trunc.clone()]));
+    f.files
+        .insert(record.clone(), lines(std::slice::from_ref(&trunc)));
     f.files.insert(
         full.clone(),
         lines(&[line(7, &wrapped, "2026-11-16T05:00:00Z")]),
@@ -7341,7 +7342,8 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         ),
     ] {
         let mut f = F::new();
-        f.files.insert(record.clone(), lines(&[trunc.clone()]));
+        f.files
+            .insert(record.clone(), lines(std::slice::from_ref(&trunc)));
         if let Some(fb) = full_bytes {
             f.files.insert(full.clone(), fb);
         }
