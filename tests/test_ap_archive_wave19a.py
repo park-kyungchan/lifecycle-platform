@@ -499,6 +499,44 @@ class Wave19AArchiveTests(unittest.TestCase):
         upload_calls = [l for l in calls_file.read_text(encoding="utf-8").splitlines() if l.startswith("upload ")]
         self.assertEqual(upload_calls, ["upload pg-dumps-old", "upload session-records", "upload evals-gt7d"])
 
+    def _run_eight_open_verified(self, cls, age, path_prefix):
+        state_dir = self.tmp / f"{cls}-cap-state"
+        state_dir.mkdir(mode=0o700)
+        cfg = self.tmp / f"{cls}-backup.json"
+        cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:enc", "recipient": str(self.tmp / "r.asc")}))
+        seed_lines = []
+        base = dt.datetime(2026, 12, 13, 2, 7, 10, tzinfo=dt.timezone.utc)
+        for i in range(8):
+            stamp = (base + dt.timedelta(days=i)).strftime("%Y%m%dT%H%M%SZ")
+            m = (json.dumps({"path": f"{path_prefix}/seed-{i}.dat"}) + "\n").encode()
+            sha = hashlib.sha256(m).hexdigest()
+            rid = f"{cls}-older-{age}-{stamp}-{sha[:8]}"
+            (state_dir / f"{rid}.manifest.gz").write_bytes(gzip.compress(m))
+            seed_lines.append(json.dumps({"id": rid, "class": cls, "state": "verified", "sha256": sha}))
+        (state_dir / "log.jsonl").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+        fake_arch = self.tmp / f"fake-arch-{cls}"
+        fake_arch.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'class': sys.argv[2], 'bytes': 0}))\n")
+        os.chmod(fake_arch, 0o755)
+        now = dt.datetime(2026, 12, 22, 2, 4, 10, tzinfo=dt.timezone.utc)
+        argv = ["--config", str(cfg), "--state", str(state_dir), "--ap-archive", str(fake_arch), "--free-bytes", str(50 * (1 << 30))]
+        with mock.patch.object(self.hook.time, "time", return_value=now.timestamp()):
+            self.assertEqual(self.hook.main(argv), 0)
+        return json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+
+    # spec: specs/ap/archive.md#R43
+    def test_r43_upload_only_classes_not_capped_at_eight(self):
+        """Unpruned upload-only classes must not set skipped_cap or degraded at 8 open verified records."""
+        h = self._run_eight_open_verified("evals-gt7d", "7d", "evals")
+        self.assertNotIn("evals-gt7d", h["skipped_cap"])
+        self.assertNotEqual(h["status"], "degraded")
+
+    # spec: specs/ap/archive.md#R43
+    def test_r43_agy_sessions_still_capped_at_eight(self):
+        """agy-sessions is pruned under policy (R64), so 8 open verified records must still emit skipped_cap and degraded."""
+        h = self._run_eight_open_verified("agy-sessions", "1d", "agy")
+        self.assertIn("agy-sessions", h["skipped_cap"])
+        self.assertEqual(h["status"], "degraded")
+
 
 if __name__ == "__main__":
     unittest.main()
