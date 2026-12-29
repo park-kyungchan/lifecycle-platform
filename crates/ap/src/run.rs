@@ -4912,9 +4912,10 @@ fn attempt(
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
+    const RECORD_WRITE_FAILED: &str = "record_write_failed";
     let not_launched = |mut record: Value, code: &'static str, at: &'static str| {
         record["state"] = json!("failed");
-        record["unmet"] = json!(if code == "record_write_failed" {
+        record["unmet"] = json!(if code == RECORD_WRITE_FAILED {
             "write"
         } else {
             "launch"
@@ -5057,7 +5058,7 @@ fn attempt(
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
-        return not_launched(record, "record_write_failed", "launch");
+        return not_launched(record, RECORD_WRITE_FAILED, "launch");
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
         && make_home(account, home).is_err()
@@ -9290,7 +9291,173 @@ mod tests {
     // spec: specs/ap/run.md#R93
     #[test]
     fn r93_cause_literals_match_spec() {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn is_ident_byte(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_'
+        }
+
+        fn find_ident_call(src: &str, needle: &str, start: usize) -> Option<usize> {
+            let mut from = start;
+            while let Some(rel) = src[from..].find(needle) {
+                let pos = from + rel;
+                if pos == 0 || !is_ident_byte(src.as_bytes()[pos - 1]) {
+                    return Some(pos);
+                }
+                from = pos + needle.len();
+            }
+            None
+        }
+
+        fn preview(s: &str) -> String {
+            s.chars().take(60).collect()
+        }
+
+        fn parse_str_lit(s: &str) -> (&str, &str) {
+            let rest = s
+                .trim_start()
+                .strip_prefix('"')
+                .unwrap_or_else(|| panic!("expected string literal, got: {:?}", preview(s)));
+            let end = rest
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated string literal: {:?}", preview(rest)));
+            (&rest[..end], &rest[end + 1..])
+        }
+
+        fn parse_until_close(s: &str, open: char, close: char) -> (&str, &str) {
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            for (i, ch) in s.char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = true;
+                } else if ch == open {
+                    depth += 1;
+                } else if ch == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (&s[..i], &s[i + close.len_utf8()..]);
+                    }
+                }
+            }
+            panic!("unclosed '{open}' in: {:?}", preview(s));
+        }
+
+        fn split_top_level_commas(s: &str) -> Vec<&str> {
+            let mut parts = Vec::new();
+            let mut start = 0usize;
+            let mut paren = 0usize;
+            let mut brace = 0usize;
+            let mut bracket = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            for (i, ch) in s.char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' => paren += 1,
+                    ')' => paren = paren.saturating_sub(1),
+                    '{' => brace += 1,
+                    '}' => brace = brace.saturating_sub(1),
+                    '[' => bracket += 1,
+                    ']' => bracket = bracket.saturating_sub(1),
+                    ',' if paren == 0 && brace == 0 && bracket == 0 => {
+                        parts.push(&s[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!in_str, "unterminated string in: {s:?}");
+            parts.push(&s[start..]);
+            if parts.len() > 1 && parts.last().is_some_and(|p| p.trim().is_empty()) {
+                parts.pop();
+            }
+            parts
+        }
+
+        fn parse_const_strs(src: &str) -> BTreeMap<&str, &str> {
+            let mut map = BTreeMap::new();
+            for part in src.split("const ").skip(1) {
+                let Some((name, after_name)) = part.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim();
+                if name.is_empty() || !name.bytes().all(is_ident_byte) {
+                    continue;
+                }
+                let Some(rhs) = after_name.trim_start().strip_prefix("&str") else {
+                    continue;
+                };
+                let Some(rhs) = rhs.trim_start().strip_prefix('=') else {
+                    continue;
+                };
+                let rhs = rhs.trim_start();
+                if rhs.starts_with('"') {
+                    let (val, rest) = parse_str_lit(rhs);
+                    assert!(
+                        rest.trim_start().starts_with(';'),
+                        "unexpected trailing tokens in const {name}: {rhs:?}"
+                    );
+                    if let Some(prev) = map.insert(name, val) {
+                        assert_eq!(prev, val, "conflicting const {name}: {prev:?} vs {val:?}");
+                    }
+                }
+            }
+            map
+        }
+
+        fn resolve_str_expr<'a>(expr: &'a str, consts: &BTreeMap<&str, &'a str>) -> &'a str {
+            let expr = expr.trim();
+            if expr.starts_with('"') {
+                let (val, rest) = parse_str_lit(expr);
+                assert!(
+                    rest.trim().is_empty(),
+                    "unexpected trailing tokens after string literal: {expr:?}"
+                );
+                val
+            } else {
+                *consts
+                    .get(expr)
+                    .unwrap_or_else(|| panic!("unresolved cause expression: {expr:?}"))
+            }
+        }
+
+        fn parse_match_rhs<'a>(arms: &'a str, consts: &BTreeMap<&str, &'a str>) -> Vec<&'a str> {
+            let mut out = Vec::new();
+            for raw in split_top_level_commas(arms) {
+                let arm = raw.trim();
+                if arm.is_empty() {
+                    continue;
+                }
+                let (_, rhs) = arm
+                    .split_once("=>")
+                    .unwrap_or_else(|| panic!("expected match arm with '=>', got: {arm:?}"));
+                out.push(resolve_str_expr(rhs, consts));
+            }
+            assert!(!out.is_empty(), "empty match arms: {arms:?}");
+            out
+        }
+
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let spec = std::fs::read_to_string(root.join("specs/ap/run.md")).unwrap();
         let r93 = spec.lines().find(|l| l.starts_with("- R93:")).unwrap();
@@ -9308,61 +9475,291 @@ mod tests {
                 seg = &after[b + 1..];
             }
         }
+
         let run_src = std::fs::read_to_string(root.join("crates/ap/src/run.rs")).unwrap();
         let run_src = run_src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let run_flat: String = run_src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let run_consts = parse_const_strs(run_src);
+
         let pc_src = std::fs::read_to_string(root.join("crates/ap/src/run/pc.rs")).unwrap();
         let stage_start = pc_src.find("pub(super) fn stage(").unwrap();
         let stage_end = pc_src[stage_start..].find("\n}\n").unwrap() + stage_start;
         let stage_src = &pc_src[stage_start..stage_end];
+        let stage_flat: String = stage_src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let stage_consts = parse_const_strs(stage_src);
+
         let mut in_code = BTreeSet::new();
-        let take_pair = |s: &str, out: &mut BTreeSet<(String, String)>| {
-            let Some(code_end) = s.find('"') else {
-                return;
-            };
-            let code = &s[..code_end];
-            let rest = s[code_end + 1..].trim_start();
-            let Some(rest) = rest.strip_prefix(',') else {
-                return;
-            };
-            let Some(rest) = rest.trim_start().strip_prefix('"') else {
-                return;
-            };
-            let Some(at_end) = rest.find('"') else {
-                return;
-            };
-            out.insert((code.to_owned(), rest[..at_end].to_owned()));
-        };
-        for needle in ["not_launched(record, \"", "cause(\"", "Some((\""] {
-            for part in run_flat.split(needle).skip(1) {
-                take_pair(part, &mut in_code);
+
+        // 1. Inspect every `not_launched(` call and verify the `unmet: "write"` branch.
+        let nl_def_start = run_flat.find("let not_launched = |").unwrap();
+        let nl_def_rest = run_flat[nl_def_start..]
+            .strip_prefix("let not_launched = |")
+            .unwrap();
+        let (_, nl_after_params) = nl_def_rest.split_once('|').unwrap();
+        let nl_brace = nl_after_params.find('{').unwrap();
+        let (nl_body, _) = parse_until_close(&nl_after_params[nl_brace + 1..], '{', '}');
+        let unmet_cmp = nl_body
+            .split("if code == ")
+            .nth(1)
+            .and_then(|s| s.split('{').next())
+            .unwrap_or_else(|| panic!("missing `if code ==` check in not_launched: {nl_body:?}"));
+        assert_eq!(
+            resolve_str_expr(unmet_cmp, &run_consts),
+            "record_write_failed",
+            "not_launched unmet=write check must match record_write_failed"
+        );
+
+        let mut stage_level: Option<String> = None;
+        let mut ready_level: Option<String> = None;
+        let mut pos = 0usize;
+        while let Some(at) = find_ident_call(&run_flat, "not_launched(", pos) {
+            let before = run_flat[..at].trim_end();
+            let (args, _) = parse_until_close(&run_flat[at + "not_launched(".len()..], '(', ')');
+            let parts = split_top_level_commas(args);
+            assert_eq!(
+                parts.len(),
+                3,
+                "unexpected not_launched() arity in: not_launched({args})"
+            );
+            assert_eq!(
+                parts[0].trim(),
+                "record",
+                "unexpected not_launched() first arg: not_launched({args})"
+            );
+            let code_expr = parts[1].trim();
+            let level = resolve_str_expr(parts[2], &run_consts);
+            if code_expr == "code" {
+                if before.ends_with("Err(code) => return") {
+                    assert!(
+                        stage_level.replace(level.to_owned()).is_none(),
+                        "multiple stage not_launched forwarding calls"
+                    );
+                } else if before.ends_with("if let Some(code) = ready { return") {
+                    assert!(
+                        ready_level.replace(level.to_owned()).is_none(),
+                        "multiple ready not_launched forwarding calls"
+                    );
+                } else {
+                    panic!("unexpected forwarding not_launched call after: {before:?}");
+                }
+            } else {
+                let code = resolve_str_expr(code_expr, &run_consts);
+                in_code.insert((code.to_owned(), level.to_owned()));
+            }
+            pos = at + "not_launched(".len();
+        }
+        let stage_level = stage_level.expect("missing Err(code) => return not_launched(...)");
+        let ready_level =
+            ready_level.expect("missing if let Some(code) = ready { return not_launched(...) }");
+
+        // 2. Inspect every `cause(` call (no silent skips).
+        let mut fn_cause_seen = false;
+        let mut nl_cause_seen = false;
+        let mut ended_cause_seen = false;
+        let mut pos = 0usize;
+        while let Some(at) = find_ident_call(&run_flat, "cause(", pos) {
+            let before = run_flat[..at].trim_end();
+            let (args, _) = parse_until_close(&run_flat[at + "cause(".len()..], '(', ')');
+            let args_trim = args.trim();
+            if args_trim == "code: &'static str, at: &'static str" && before.ends_with("fn") {
+                assert!(!fn_cause_seen, "duplicate fn cause definition");
+                fn_cause_seen = true;
+            } else if args_trim == "code, at" && before.ends_with("record[\"cause\"] =") {
+                assert!(!nl_cause_seen, "duplicate not_launched cause forwarding");
+                nl_cause_seen = true;
+            } else if args_trim == "code, at" && before.ends_with("|(code, at)|") {
+                assert!(!ended_cause_seen, "duplicate ended_cause forwarding");
+                ended_cause_seen = true;
+            } else {
+                let parts = split_top_level_commas(args);
+                assert_eq!(parts.len(), 2, "unexpected cause() arity: cause({args})");
+                let code_expr = parts[0].trim();
+                let level = resolve_str_expr(parts[1], &run_consts);
+                if code_expr.starts_with('"') || run_consts.contains_key(code_expr) {
+                    let code = resolve_str_expr(code_expr, &run_consts);
+                    in_code.insert((code.to_owned(), level.to_owned()));
+                } else if code_expr.contains("PLACE_CAUSES") {
+                    for code in super::PLACE_CAUSES {
+                        in_code.insert((code.to_owned(), level.to_owned()));
+                    }
+                    let uw = code_expr
+                        .find(".unwrap_or(")
+                        .unwrap_or_else(|| panic!("expected .unwrap_or() in: {code_expr:?}"));
+                    let (fallback, _) =
+                        parse_until_close(&code_expr[uw + ".unwrap_or(".len()..], '(', ')');
+                    let code = resolve_str_expr(fallback, &run_consts);
+                    in_code.insert((code.to_owned(), level.to_owned()));
+                } else {
+                    panic!("unrecognized cause() call: cause({args})");
+                }
+            }
+            pos = at + "cause(".len();
+        }
+        assert!(
+            fn_cause_seen && nl_cause_seen && ended_cause_seen,
+            "missing expected cause() definition or forwarding sites"
+        );
+
+        // 3. Parse every `Some((` inside `ended_cause`.
+        let ended_start = run_flat.find("let ended_cause = ").unwrap();
+        let ended_end = run_flat[ended_start..]
+            .find("record[\"cause\"] = ended_cause.map_or")
+            .unwrap()
+            + ended_start;
+        let ended_src = &run_flat[ended_start..ended_end];
+        let mut patch_seen = false;
+        let mut ended_count = 0usize;
+        let mut pos = 0usize;
+        while let Some(rel) = ended_src[pos..].find("Some((") {
+            let at = pos + rel;
+            let (inner, _) = parse_until_close(&ended_src[at + "Some((".len()..], '(', ')');
+            let parts = split_top_level_commas(inner);
+            assert_eq!(
+                parts.len(),
+                2,
+                "unexpected Some((...)) arity in ended_cause: Some(({inner}))"
+            );
+            let code_expr = parts[0].trim();
+            let level = resolve_str_expr(parts[1], &run_consts);
+            if code_expr == "c" {
+                assert!(
+                    !patch_seen,
+                    "duplicate PATCH_CAUSES forwarding in ended_cause"
+                );
+                patch_seen = true;
+                for code in super::PATCH_CAUSES {
+                    in_code.insert((code.to_owned(), level.to_owned()));
+                }
+            } else if let Some(after_match) = code_expr.strip_prefix("match ") {
+                let brace = after_match
+                    .find('{')
+                    .unwrap_or_else(|| panic!("expected match block in: {code_expr:?}"));
+                let (arms, _) = parse_until_close(&after_match[brace + 1..], '{', '}');
+                for code in parse_match_rhs(arms, &run_consts) {
+                    in_code.insert((code.to_owned(), level.to_owned()));
+                }
+            } else {
+                let code = resolve_str_expr(code_expr, &run_consts);
+                in_code.insert((code.to_owned(), level.to_owned()));
+            }
+            ended_count += 1;
+            pos = at + "Some((".len();
+        }
+        assert!(
+            patch_seen && ended_count >= 1,
+            "ended_cause missing expected entries"
+        );
+
+        // 4. Parse every `ready` error code in `make_here` with `ready_level`.
+        let mh_start = run_src.find("fn make_here").unwrap();
+        let mh_end = run_src[mh_start..].find("\n}\n").unwrap() + mh_start;
+        let mh_flat: String = run_src[mh_start..mh_end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut ready_count = 0usize;
+        for needle in [".then_some(", "ready = Some("] {
+            let mut pos = 0usize;
+            while let Some(rel) = mh_flat[pos..].find(needle) {
+                let at = pos + rel;
+                let (arg, _) = parse_until_close(&mh_flat[at + needle.len()..], '(', ')');
+                let code = resolve_str_expr(arg, &run_consts);
+                in_code.insert((code.to_owned(), ready_level.clone()));
+                ready_count += 1;
+                pos = at + needle.len();
             }
         }
-        for (level, items) in [
-            ("place", super::PLACE_CAUSES.as_slice()),
-            ("patch", super::PATCH_CAUSES.as_slice()),
-            (
-                "launch",
-                &["scratch_failed", "door_failed", "egress_failed"][..],
-            ),
-            (
-                "model",
-                &["first_line_mismatch", "no_tool_call", "empty_answer"][..],
-            ),
-        ] {
-            for code in items {
-                in_code.insert(((*code).to_owned(), level.to_owned()));
-            }
+        assert!(ready_count >= 1, "no ready error codes found in make_here");
+        for part in mh_flat.split("ready = ").skip(1) {
+            assert!(
+                part.starts_with("Some(") || part.starts_with("(!ok).then_some("),
+                "unexpected ready assignment in make_here: {:?}",
+                preview(part)
+            );
         }
-        in_code.insert(("pc_lost".to_owned(), "place".to_owned()));
-        in_code.insert(("payload_io_failed".to_owned(), "stage".to_owned()));
-        in_code.insert(("prompt_io_failed".to_owned(), "stage".to_owned()));
-        for part in stage_src.split('"').skip(1).step_by(2) {
-            if part.ends_with("_failed") || part == "origin_not_github" || part == "not_a_worktree"
-            {
-                in_code.insert((part.to_owned(), "stage".to_owned()));
-            }
+
+        // 5. Parse every error code in the `let prompt = match pc` block with `stage_level`.
+        let prompt_start = run_flat.find("let prompt = match pc {").unwrap();
+        let prompt_end = run_flat[prompt_start..]
+            .find("let prompt = match prompt {")
+            .unwrap()
+            + prompt_start;
+        let prompt_src = &run_flat[prompt_start..prompt_end];
+        let mut pos = 0usize;
+        while let Some(rel) = prompt_src[pos..].find(".map_err(") {
+            let at = pos + rel;
+            let (arg, _) = parse_until_close(&prompt_src[at + ".map_err(".len()..], '(', ')');
+            let body = arg
+                .trim()
+                .strip_prefix("|_|")
+                .unwrap_or_else(|| panic!("unexpected map_err in prompt block: {arg:?}"));
+            let code = resolve_str_expr(body, &run_consts);
+            in_code.insert((code.to_owned(), stage_level.clone()));
+            pos = at + ".map_err(".len();
         }
+        let mut pos = 0usize;
+        while let Some(at) = find_ident_call(prompt_src, "Err(", pos) {
+            let (arg, after) = parse_until_close(&prompt_src[at + "Err(".len()..], '(', ')');
+            let arg_trim = arg.trim();
+            if arg_trim == "_" && after.trim_start().starts_with("=>") {
+                // Match pattern `Err(_) =>`
+            } else if arg_trim == "code" {
+                // Forwarding `Err(code) => Err(code)` from `pc::stage`.
+            } else {
+                let code = resolve_str_expr(arg_trim, &run_consts);
+                in_code.insert((code.to_owned(), stage_level.clone()));
+            }
+            pos = at + "Err(".len();
+        }
+
+        // 6. Parse every error return site in `pc::stage` with `stage_level` (no name filtering).
+        assert!(
+            !stage_flat.contains(".ok_or_else("),
+            "unexpected ok_or_else in pc::stage"
+        );
+        let mut pos = 0usize;
+        while let Some(rel) = stage_flat[pos..].find(".map_err(") {
+            let at = pos + rel;
+            let (arg, _) = parse_until_close(&stage_flat[at + ".map_err(".len()..], '(', ')');
+            let arg_trim = arg.trim();
+            if let Some(body) = arg_trim.strip_prefix("|_|") {
+                let code = resolve_str_expr(body, &stage_consts);
+                in_code.insert((code.to_owned(), stage_level.clone()));
+            } else if let Some(after_pipe) = arg_trim.strip_prefix('|') {
+                let (_, body) = after_pipe
+                    .split_once('|')
+                    .unwrap_or_else(|| panic!("unexpected map_err closure in pc::stage: {arg:?}"));
+                let after_match = body.trim().strip_prefix("match ").unwrap_or_else(|| {
+                    panic!("expected match in pc::stage map_err closure: {body:?}")
+                });
+                let brace = after_match
+                    .find('{')
+                    .unwrap_or_else(|| panic!("expected match block in pc::stage: {body:?}"));
+                let (arms, _) = parse_until_close(&after_match[brace + 1..], '{', '}');
+                for code in parse_match_rhs(arms, &stage_consts) {
+                    in_code.insert((code.to_owned(), stage_level.clone()));
+                }
+            } else {
+                panic!("unexpected map_err in pc::stage: {arg:?}");
+            }
+            pos = at + ".map_err(".len();
+        }
+        let mut pos = 0usize;
+        while let Some(rel) = stage_flat[pos..].find(".ok_or(") {
+            let at = pos + rel;
+            let (arg, _) = parse_until_close(&stage_flat[at + ".ok_or(".len()..], '(', ')');
+            let code = resolve_str_expr(arg, &stage_consts);
+            in_code.insert((code.to_owned(), stage_level.clone()));
+            pos = at + ".ok_or(".len();
+        }
+        let mut pos = 0usize;
+        while let Some(at) = find_ident_call(&stage_flat, "Err(", pos) {
+            let (arg, _) = parse_until_close(&stage_flat[at + "Err(".len()..], '(', ')');
+            let code = resolve_str_expr(arg, &stage_consts);
+            in_code.insert((code.to_owned(), stage_level.clone()));
+            pos = at + "Err(".len();
+        }
+
         assert_eq!(in_code, in_spec);
     }
 
