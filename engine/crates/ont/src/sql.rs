@@ -246,9 +246,10 @@ fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
 /// `busy.jsonl.lock`, the complete lines of its first 1,048,576 bytes, one
 /// transaction a domain in name order; a line that does not decode, or whose
 /// domain the store lacks, is dropped, a domain whose write is refused keeps
-/// its lines. The file is then rewritten in one write: the kept lines, then
-/// every byte after the last complete line read. Nothing here changes the
-/// call's answer; no file is created when there is none.
+/// its lines. The file is then rewritten by writing the kept lines and every
+/// byte after the last complete line read to `busy.jsonl.new`, syncing it, and
+/// renaming it over `busy.jsonl`. Nothing here changes the call's answer; no
+/// file is created when there is none.
 pub(crate) fn import_busy(store: &mut Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
@@ -284,8 +285,8 @@ fn import_busy_with(
     domains: &[String],
     mut write_rows: impl FnMut(&str, &[(usize, ont_sql::ActionRow)]) -> Result<(), ont_sql::Refusal>,
 ) {
-    use std::io::Read;
-    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let path = dir.join(crate::log::BUSY_FILE);
     if std::fs::symlink_metadata(&path).is_err() {
         return;
@@ -352,8 +353,37 @@ fn import_busy_with(
         }
     }
     out.extend_from_slice(&rest);
-    if file.set_len(0).is_ok() {
-        let _ = file.write_all_at(&out, 0);
+    drop(file);
+    let tmp_path = dir.join(crate::log::BUSY_NEW);
+    let Ok(mut tmp) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(&tmp_path)
+    else {
+        return;
+    };
+    let Ok(tmp_meta) = tmp.metadata() else {
+        return;
+    };
+    if !tmp_meta.is_file()
+        || tmp_meta.permissions().mode() & 0o777 != 0o600
+        || tmp_meta.uid() != caller_uid
+    {
+        return;
+    }
+    if tmp.set_len(0).is_err() || tmp.write_all(&out).is_err() || tmp.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    drop(tmp);
+    if std::fs::rename(&tmp_path, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
     }
 }
 

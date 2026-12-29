@@ -1186,11 +1186,29 @@ impl PgConn {
 
     #[cfg(feature = "test-wire")]
     pub fn commit(&mut self) -> Result<(), PgError> {
-        self.batch_execute_inner("COMMIT")
+        self.commit_inner()
     }
     #[cfg(not(feature = "test-wire"))]
     pub(crate) fn commit(&mut self) -> Result<(), PgError> {
-        self.batch_execute_inner("COMMIT")
+        self.commit_inner()
+    }
+
+    fn commit_inner(&mut self) -> Result<(), PgError> {
+        if self.broken {
+            return Err(PgError::client("connection is broken"));
+        }
+        match self.simple_query_inner("COMMIT") {
+            Ok(sets) => match sets.last().map(|r| r.command.as_str()) {
+                Some("COMMIT") => Ok(()),
+                _ => Err(PgError::client("transaction was rolled back at commit")),
+            },
+            Err(mut e) => {
+                if self.broken {
+                    e.code = "store_commit_unknown";
+                }
+                Err(e)
+            }
+        }
     }
 
     #[cfg(feature = "test-wire")]

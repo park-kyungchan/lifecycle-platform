@@ -303,6 +303,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
             "Reduce the number of objects or linked records touched by the action."
         }
         "store_busy" => "Another writer holds the SQLite lock; retry shortly.",
+        "store_commit_unknown" => {
+            "The action may be recorded. Repeat it with the same request_id, or look in ont log."
+        }
         "store_frozen" => {
             "Store writes are frozen by freeze.json during cutover; reads remain available until the operator removes freeze.json."
         }
@@ -430,6 +433,19 @@ mod tests {
     fn store_busy_is_a_refusal_and_store_failure_is_internal() {
         match store_err(StoreRefusal::busy()) {
             Failure::Refused(r) => assert_eq!(r.code, "store_busy"),
+            Failure::Internal(i) => panic!("{i:?}"),
+        }
+        match store_err(StoreRefusal::new("store_commit_unknown")) {
+            Failure::Refused(r) => {
+                let r = ensure_hint(r);
+                assert_eq!(r.code, "store_commit_unknown");
+                assert_eq!(
+                    r.extra.get("hint").and_then(Value::as_str),
+                    Some(
+                        "The action may be recorded. Repeat it with the same request_id, or look in ont log."
+                    )
+                );
+            }
             Failure::Internal(i) => panic!("{i:?}"),
         }
         match store_err(StoreRefusal::new("store_failure")) {

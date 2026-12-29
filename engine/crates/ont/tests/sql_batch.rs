@@ -1035,3 +1035,74 @@ fn batch_applied_rows_record_elapsed_ms() {
         assert!(ms.is_some_and(|v| v >= 0), "missing elapsed_ms: {ms:?}");
     }
 }
+
+#[test]
+fn busy_jsonl_rewrite_keeps_locked_lines_and_uses_temp_file() {
+    // spec: specs/ont/action-sql.md#R19
+    let t = setup();
+    let line = json!({
+        "action_type": "create_tag",
+        "actor": cli_actor(),
+        "basis": [],
+        "code": "store_busy",
+        "domain": "work",
+        "parameters": {"label": "kept"},
+        "request_id": "kept-1",
+        "submitted_at": NOW
+    });
+    let initial = format!("not json\n{line}\n{{\"partial\"");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(t.busy())
+        .unwrap();
+    file.write_all(initial.as_bytes()).unwrap();
+    drop(file);
+    std::fs::set_permissions(t.busy(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Hold BEGIN IMMEDIATE so the import write for `work` is refused `store_busy`.
+    let holder = Connection::open(t.dir().join("work.sqlite")).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (code, ans) = t.validate(json!({"action_type":"create_tag","parameters":{"label":"v"}}));
+    assert_eq!(code, 0, "{ans}");
+
+    let expected_kept = format!("{line}\n{{\"partial\"");
+    assert_eq!(std::fs::read_to_string(t.busy()).unwrap(), expected_kept);
+    assert_eq!(
+        std::fs::metadata(t.busy()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let tmp = t.dir().join("busy.jsonl.new");
+    assert!(!tmp.exists(), "busy.jsonl.new left behind");
+
+    // A symlink at busy.jsonl.new is refused without modifying busy.jsonl or the target.
+    let target = t.root.join("outside.txt");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, &tmp).unwrap();
+    let (code, ans) = t.validate(json!({"action_type":"create_tag","parameters":{"label":"v"}}));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(std::fs::read_to_string(t.busy()).unwrap(), expected_kept);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    std::fs::remove_file(&tmp).unwrap();
+
+    // A wrong-mode busy.jsonl.new is refused without modifying busy.jsonl.
+    std::fs::write(&tmp, b"stale").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, ans) = t.validate(json!({"action_type":"create_tag","parameters":{"label":"v"}}));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(std::fs::read_to_string(t.busy()).unwrap(), expected_kept);
+    assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "stale");
+    std::fs::remove_file(&tmp).unwrap();
+
+    // Once the lock clears, the kept line imports and busy.jsonl is replaced cleanly.
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+    let (code, ans) = t.apply(json!({"action_type":"create_tag","parameters":{"label":"after"}}));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(std::fs::read(t.busy()).unwrap(), b"");
+    assert!(!tmp.exists(), "busy.jsonl.new left behind");
+    let refused = t.rows_of("work", "refused");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["request_id"], "kept-1");
+}
