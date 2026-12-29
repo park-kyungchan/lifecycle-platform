@@ -18,11 +18,61 @@ JSON line ({"ok":true,"store":"sqlite"|"postgresql","pupils":<n>} or
 2 config error, 3 copy error, 4 partial copy (uploaded, some file, directory or repository
 unreadable).
 """
-import argparse, datetime, errno, fcntl, fnmatch, hashlib, importlib.machinery, importlib.util, io, json, os, re, resource, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, datetime, errno, fcntl, fnmatch, hashlib, importlib.machinery, importlib.util, io, json, math, os, re, resource, shlex, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 DEFAULT_ROSTER_DIR = "/var/lib/agent-platform/private/pupil-terms"
 DEFAULT_ARCHIVE_STATE = "/var/lib/agent-platform/archive"
+DEFAULT_HOST_ROOT = "/"
+HOST_STATE_MAX_BYTES = 64 * 1024
+HOST_STATE_FIXED_FILES: tuple[tuple[str, str], ...] = (
+    ("etc/agent-platform/backup.json", "text"),
+    ("etc/agent-platform/backup-academy.json", "text"),
+    ("etc/agent-platform/backup-recipient.asc", "pgp_public_key"),
+    ("etc/agent-platform/deliver.json", "text"),
+    ("etc/agent-platform/cloud-cost.json", "text"),
+    ("etc/agent-platform/credit-feed.json", "text"),
+    ("etc/agent-platform/observatory-allow.json", "text"),
+    ("etc/agent-platform/protected-worktrees.json", "text"),
+    ("etc/agent-platform/edu-ops-pdf.env", "text"),
+    ("etc/agent-platform/edu-ops-print.env", "text"),
+    ("var/lib/ontology-platform/ont/v2/backend.json", "text"),
+    ("var/lib/ontology-platform/academy/backend.json", "text"),
+    ("var/lib/agent-platform/archive/held-paths.json", "text"),
+    ("etc/gitconfig", "text"),
+)
+HOST_STATE_FIREWALL_DIR = "etc/host-firewall.d"
+HOST_STATE_SYSTEMD_DIR = "etc/systemd/system"
+HOST_STATE_RCLONE_CONF = "root/.config/rclone/rclone.conf"
+HOST_STATE_UNIT_PREFIXES = ("ap-", "ont-")
+RCLONE_ALLOWED_KEYS = frozenset({"type", "root_folder_id"})
+REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+RCLONE_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+RCLONE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+HOST_SECRET_PREFIX_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
+    r"|(?:^|[^A-Za-z0-9_-])(?:gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"
+    r"|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35,}|ya29\.[A-Za-z0-9._-]{20,}"
+    r"|1//[A-Za-z0-9._-]{20,}|tskey-[A-Za-z0-9-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+    r"|(?:^|[^A-Za-z0-9+/])4/0[A-Za-z0-9_-]{20,}"
+    r"|(?i:bearer)\s+[A-Za-z0-9._~+/-]{16,}"
+    r"|://[^/\s:@]+:[^/\s:@]+@"
+)
+HOST_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:token|secret|password|passwd|apikey|api[-_]?key|private[-_]?key"
+    r"|access[-_]?key|credential|bearer|(?:^|[^a-z0-9])keys?(?:[^a-z0-9]|$))"
+)
+HOST_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HOST_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+HOST_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+HOST_KV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z0-9_.-]+)\s*(?::=|=|:)\s*(.*)$")
+HOST_PGP_HEADER_RE = re.compile(r"^(?:Version|Comment|Charset|MessageID|Hash):\s*[^\r\n]*$")
+HOST_PGP_CRC_RE = re.compile(r"^=[A-Za-z0-9+/]{4}$")
+HOST_PGP_B64_RE = re.compile(r"^[A-Za-z0-9+/=]{1,76}$")
+HOST_SAFE_ABSENT_RE = re.compile(r"^[A-Za-z0-9_./@-]+$")
+HOST_TOKEN_SPLIT_RE = re.compile(r"""[\s"',;{}\[\]()<>:\\|]+""")
 
 
 def _load_pupil_store():
@@ -58,12 +108,22 @@ PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "
 BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
 
-Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>"); archive-state/ (log.jsonl and <name>.manifest.gz of ap-archive).
+Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>"); archive-state/ (log.jsonl and <name>.manifest.gz of ap-archive); host-state/ (non-secret host settings, firewall rules, store backend markers, held-paths.json, platform unit drop-ins, system gitconfig, remote-storage summary, and ABSENT.txt).
 Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
 Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, git, chmod, and mkdir.
 To restore an ap-archive backup, copy archive-state/ to a directory with mode 0700,
 name it in AP_ARCHIVE_STATE, and run:
 ap-archive restore <id> --into <empty directory> --key-file <path>
+To restore host-state/ (review each file and host-state/ABSENT.txt first; no credentials are copied):
+- host-state/etc/agent-platform/* -> /etc/agent-platform/ (mode 0600 for observatory-allow.json and .env files; 0644 for the other JSON files and backup-recipient.asc)
+- host-state/etc/host-firewall.d/* -> /etc/host-firewall.d/ (mode 0600, root:root)
+- host-state/var/lib/ontology-platform/ont/v2/backend.json -> /var/lib/ontology-platform/ont/v2/backend.json (mode 0644)
+- host-state/var/lib/ontology-platform/academy/backend.json -> /var/lib/ontology-platform/academy/backend.json (mode 0644)
+- host-state/var/lib/agent-platform/archive/held-paths.json -> /var/lib/agent-platform/archive/held-paths.json (mode 0600)
+- host-state/etc/systemd/system/<unit>.service.d/*.conf -> /etc/systemd/system/<unit>.service.d/ (mode 0644, then systemctl daemon-reload)
+- host-state/etc/gitconfig -> /etc/gitconfig (mode 0644)
+- The remote-storage summary file in host-state/ holds only each remote name, type, and root_folder_id; recreate the remote-storage configuration and sign in by hand before restoring backups.
+- host-state/ABSENT.txt names each omitted path and its reason (absent, symlink, not_regular, too_large, unreadable, holds_a_credential); recreate those files by hand.
 
 1. Unpack into an empty mode-0700 directory <extract>:
    tar -xzf <archive> -C <extract>
@@ -555,7 +615,428 @@ def add_archive_state(tar: tarfile.TarFile, archive_state: Path, spool: Path) ->
         os.close(dir_fd)
     return files, unread
 
-def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None, archive_state: Path | None = None) -> tuple[str, int, int, int, int, int, int]:
+def _host_filename_is_credential(name: str) -> bool:
+    low = name.lower()
+    return low in CRED_NAMES or low.startswith(".env.") or low.endswith(CRED_EXTS) or bool(CRED_RE.search(low))
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(text)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _is_long_random_token(tok: str) -> bool:
+    if len(tok) < 32 or HOST_UUID_RE.fullmatch(tok):
+        return False
+    if tok.startswith("/") and tok.count("/") >= 2 and "=" not in tok and "+" not in tok:
+        return False
+    if not HOST_TOKEN_CHARS_RE.fullmatch(tok):
+        return False
+    has_digit = any("0" <= c <= "9" for c in tok)
+    has_upper = any("A" <= c <= "Z" for c in tok)
+    has_lower = any("a" <= c <= "z" for c in tok)
+    if not (has_digit and (has_upper or has_lower)):
+        return False
+    ent = _shannon_entropy(tok)
+    if HOST_HEX_RE.fullmatch(tok):
+        return ent >= 3.3
+    if has_upper and has_lower:
+        return ent >= 3.8
+    return ent >= 4.2
+
+
+def _strip_quotes(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1].strip()
+    return s
+
+
+def _text_value_holds_secret(val: str) -> bool:
+    if HOST_SECRET_PREFIX_RE.search(val):
+        return True
+    cleaned = _strip_quotes(val)
+    if _is_long_random_token(cleaned):
+        return True
+    return any(_is_long_random_token(tok) for tok in HOST_TOKEN_SPLIT_RE.split(cleaned))
+
+
+def _json_holds_credential(obj: object) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and HOST_SECRET_KEY_RE.search(k):
+                if isinstance(v, str) and v.strip():
+                    return True
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return True
+                if isinstance(v, (list, dict)) and v:
+                    return True
+            if _json_holds_credential(v):
+                return True
+        return False
+    if isinstance(obj, list):
+        return any(_json_holds_credential(item) for item in obj)
+    if isinstance(obj, str):
+        return _text_value_holds_secret(obj)
+    return False
+
+
+def _env_assignment_holds_credential(expr: str) -> bool:
+    m = HOST_KV_LINE_RE.match(expr.strip())
+    if not m:
+        return _text_value_holds_secret(expr)
+    k, v = m.group(1), m.group(2)
+    if k.lower() == "environment":
+        try:
+            parts = shlex.split(v)
+        except ValueError:
+            parts = v.split()
+        for part in parts:
+            if _env_assignment_holds_credential(part):
+                return True
+        return False
+    val = _strip_quotes(v)
+    if HOST_SECRET_KEY_RE.search(k) and val:
+        return True
+    return _text_value_holds_secret(v)
+
+
+def _text_holds_credential(data: bytes, rel_path: str) -> bool:
+    if b"\x00" in data:
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    if HOST_SECRET_PREFIX_RE.search(text):
+        return True
+    if rel_path.endswith(".json"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        else:
+            return _json_holds_credential(parsed)
+    for line in text.splitlines():
+        if _env_assignment_holds_credential(line):
+            return True
+    return False
+
+
+def _pgp_public_key_holds_credential(data: bytes) -> bool:
+    if b"\x00" in data:
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    if "PRIVATE KEY" in text.upper() or HOST_SECRET_PREFIX_RE.search(text):
+        return True
+    state = "outside"
+    blocks = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if state == "outside":
+            if not line:
+                continue
+            if line == "-----BEGIN PGP PUBLIC KEY BLOCK-----":
+                state = "headers"
+                continue
+            return True
+        if state == "headers":
+            if not line:
+                state = "body"
+                continue
+            if HOST_PGP_HEADER_RE.fullmatch(line) and not _text_value_holds_secret(line.split(":", 1)[1]):
+                continue
+            return True
+        if line == "-----END PGP PUBLIC KEY BLOCK-----":
+            state = "outside"
+            blocks += 1
+            continue
+        if HOST_PGP_CRC_RE.fullmatch(line) or HOST_PGP_B64_RE.fullmatch(line):
+            continue
+        return True
+    return state != "outside" or blocks == 0
+
+
+def _extract_rclone_allowlist(data: bytes) -> tuple[bytes | None, str | None]:
+    """Return (rclone.txt bytes, None) using an allowlist of remote name, type, and root_folder_id."""
+    if b"\x00" in data:
+        return None, "holds_a_credential"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "unreadable"
+    sections: dict[str, dict[str, str]] = {}
+    disallowed_vals: set[str] = set()
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            if not REMOTE_NAME_RE.fullmatch(sec) or sec.upper() == "DEFAULT":
+                return None, "holds_a_credential"
+            if sec in sections:
+                return None, "unreadable"
+            sections[sec] = {}
+            current = sec
+            continue
+        if "=" in line and current is not None:
+            k, v = line.split("=", 1)
+            key, val = k.strip().lower(), v.strip()
+            if key in RCLONE_ALLOWED_KEYS:
+                if key in sections[current]:
+                    return None, "unreadable"
+                pat = RCLONE_TYPE_RE if key == "type" else RCLONE_FOLDER_ID_RE
+                if not pat.fullmatch(val) or HOST_SECRET_PREFIX_RE.search(val):
+                    return None, "holds_a_credential"
+                sections[current][key] = val
+            else:
+                if len(val) >= 16:
+                    disallowed_vals.add(val)
+                stripped = _strip_quotes(val)
+                if len(stripped) >= 16:
+                    disallowed_vals.add(stripped)
+                for m in re.findall(r'"([^"\r\n]{16,})"', val):
+                    disallowed_vals.add(m)
+    out_lines: list[str] = []
+    emitted_vals: list[str] = []
+    for sec in sorted(sections):
+        out_lines.append(f"[{sec}]")
+        for key in ("type", "root_folder_id"):
+            if key in sections[sec]:
+                val = sections[sec][key]
+                out_lines.append(f"{key} = {val}")
+                emitted_vals.append(val)
+    for bad in disallowed_vals:
+        if any(bad in ev for ev in emitted_vals):
+            return None, "holds_a_credential"
+    out = ("\n".join(out_lines) + "\n") if out_lines else ""
+    return out.encode("utf-8"), None
+
+
+def _open_dir_reason(parent_fd: int | None, name: str | os.PathLike[str]) -> str:
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except OSError as exc:
+        return "absent" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    return "not_regular" if not stat.S_ISDIR(st.st_mode) else "unreadable"
+
+
+def _open_dir_nofollow(parent_fd: int | None, name: str | os.PathLike[str]) -> tuple[int | None, str | None]:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(name, flags, dir_fd=parent_fd), None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        if exc.errno == errno.ENOENT:
+            return None, "absent"
+        if exc.errno == errno.ENOTDIR:
+            return None, _open_dir_reason(parent_fd, name)
+        return None, "unreadable"
+
+
+def _open_sub_dir(root_fd: int, parts: tuple[str, ...]) -> tuple[int | None, str | None]:
+    cur_fd = root_fd
+    owned = False
+    for part in parts:
+        nxt_fd, err = _open_dir_nofollow(cur_fd, part)
+        if owned:
+            os.close(cur_fd)
+        if err is not None:
+            return None, err
+        cur_fd = nxt_fd  # type: ignore[assignment]
+        owned = True
+    return cur_fd, None
+
+
+def _read_regular_at(parent_fd: int, name: str, max_bytes: int = HOST_STATE_MAX_BYTES) -> tuple[bytes | None, str | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, "absent"
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return None, "not_regular"
+        return None, "unreadable"
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None, "unreadable"
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not_regular"
+        if st.st_size > max_bytes:
+            return None, "too_large"
+        buf = bytearray()
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while len(buf) <= max_bytes:
+                try:
+                    chunk = fh.read(min(16384, max_bytes + 1 - len(buf)))
+                except OSError:
+                    return None, "unreadable"
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None, "too_large"
+        return bytes(buf), None
+    finally:
+        os.close(fd)
+
+
+def _format_absent_line(arcname: str, reason: str) -> str:
+    shown = arcname if HOST_SAFE_ABSENT_RE.fullmatch(arcname) else json.dumps(arcname)
+    return f"{shown} {reason}"
+
+
+def _collect_host_state(host_root: Path) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """Collect allowed host-state files without following symlinks or leaking credentials."""
+    items: list[tuple[str, bytes]] = []
+    absent: list[str] = []
+
+    def add_checked_file(parent_fd: int, name: str, rel: str, kind: str, check_name: bool = False) -> None:
+        arcname = f"host-state/{rel}"
+        if check_name and _host_filename_is_credential(name):
+            absent.append(_format_absent_line(arcname, "holds_a_credential"))
+            return
+        data, err = _read_regular_at(parent_fd, name)
+        if err is not None or data is None:
+            absent.append(_format_absent_line(arcname, err or "unreadable"))
+            return
+        is_bad = _pgp_public_key_holds_credential(data) if kind == "pgp_public_key" else _text_holds_credential(data, rel)
+        if is_bad:
+            absent.append(_format_absent_line(arcname, "holds_a_credential"))
+            return
+        items.append((arcname, data))
+
+    root_fd, root_err = _open_dir_nofollow(None, host_root)
+    if root_err is not None or root_fd is None:
+        reason = root_err or "unreadable"
+        for rel, _ in HOST_STATE_FIXED_FILES:
+            absent.append(_format_absent_line(f"host-state/{rel}", reason))
+        absent.append(_format_absent_line(f"host-state/{HOST_STATE_FIREWALL_DIR}", reason))
+        absent.append(_format_absent_line("host-state/rclone.txt", reason))
+        return items, absent
+
+    try:
+        for rel, kind in HOST_STATE_FIXED_FILES:
+            parts = tuple(rel.split("/"))
+            dir_fd, err = _open_sub_dir(root_fd, parts[:-1])
+            if err is not None or dir_fd is None:
+                absent.append(_format_absent_line(f"host-state/{rel}", err or "unreadable"))
+                continue
+            try:
+                add_checked_file(dir_fd, parts[-1], rel, kind)
+            finally:
+                os.close(dir_fd)
+
+        fw_fd, fw_err = _open_sub_dir(root_fd, tuple(HOST_STATE_FIREWALL_DIR.split("/")))
+        if fw_err is not None or fw_fd is None:
+            absent.append(_format_absent_line(f"host-state/{HOST_STATE_FIREWALL_DIR}", fw_err or "unreadable"))
+        else:
+            try:
+                try:
+                    fw_names = sorted(os.listdir(fw_fd))
+                except OSError:
+                    absent.append(_format_absent_line(f"host-state/{HOST_STATE_FIREWALL_DIR}", "unreadable"))
+                else:
+                    for name in fw_names:
+                        if "/" in name or "\x00" in name:
+                            continue
+                        add_checked_file(fw_fd, name, f"{HOST_STATE_FIREWALL_DIR}/{name}", "text", check_name=True)
+            finally:
+                os.close(fw_fd)
+
+        sd_fd, sd_err = _open_sub_dir(root_fd, tuple(HOST_STATE_SYSTEMD_DIR.split("/")))
+        if sd_err is None and sd_fd is not None:
+            try:
+                try:
+                    sd_names = sorted(os.listdir(sd_fd))
+                except OSError:
+                    absent.append(_format_absent_line(f"host-state/{HOST_STATE_SYSTEMD_DIR}", "unreadable"))
+                else:
+                    for dname in sd_names:
+                        if "/" in dname or "\x00" in dname:
+                            continue
+                        if not (dname.endswith(".service.d") and dname.startswith(HOST_STATE_UNIT_PREFIXES)):
+                            continue
+                        drop_fd, drop_err = _open_dir_nofollow(sd_fd, dname)
+                        if drop_err is not None or drop_fd is None:
+                            absent.append(_format_absent_line(f"host-state/{HOST_STATE_SYSTEMD_DIR}/{dname}", drop_err or "unreadable"))
+                            continue
+                        try:
+                            try:
+                                conf_names = sorted(os.listdir(drop_fd))
+                            except OSError:
+                                absent.append(_format_absent_line(f"host-state/{HOST_STATE_SYSTEMD_DIR}/{dname}", "unreadable"))
+                                continue
+                            for cname in conf_names:
+                                if "/" in cname or "\x00" in cname:
+                                    continue
+                                if _host_filename_is_credential(cname):
+                                    absent.append(_format_absent_line(f"host-state/{HOST_STATE_SYSTEMD_DIR}/{dname}/{cname}", "holds_a_credential"))
+                                    continue
+                                if not cname.endswith(".conf"):
+                                    continue
+                                add_checked_file(drop_fd, cname, f"{HOST_STATE_SYSTEMD_DIR}/{dname}/{cname}", "text")
+                        finally:
+                            os.close(drop_fd)
+            finally:
+                os.close(sd_fd)
+        elif sd_err not in ("absent", None):
+            absent.append(_format_absent_line(f"host-state/{HOST_STATE_SYSTEMD_DIR}", sd_err))
+
+        rc_parts = tuple(HOST_STATE_RCLONE_CONF.split("/"))
+        rc_dir_fd, rc_dir_err = _open_sub_dir(root_fd, rc_parts[:-1])
+        if rc_dir_err is not None or rc_dir_fd is None:
+            absent.append(_format_absent_line("host-state/rclone.txt", rc_dir_err or "unreadable"))
+        else:
+            try:
+                raw_rc, rc_err = _read_regular_at(rc_dir_fd, rc_parts[-1])
+                if rc_err is not None or raw_rc is None:
+                    absent.append(_format_absent_line("host-state/rclone.txt", rc_err or "unreadable"))
+                else:
+                    filtered, filt_err = _extract_rclone_allowlist(raw_rc)
+                    if filt_err is not None or filtered is None:
+                        absent.append(_format_absent_line("host-state/rclone.txt", filt_err or "unreadable"))
+                    else:
+                        items.append(("host-state/rclone.txt", filtered))
+            finally:
+                os.close(rc_dir_fd)
+    finally:
+        os.close(root_fd)
+    return items, absent
+
+
+def add_host_state(tar: tarfile.TarFile, host_root: Path) -> int:
+    """Add host-state/ members and ABSENT.txt without letting any read or scan failure stop the copy."""
+    try:
+        items, absent = _collect_host_state(host_root)
+    except Exception:
+        items, absent = [], [_format_absent_line("host-state", "unreadable")]
+    for arcname, data in items:
+        add_bytes(tar, arcname, data, mode=0o600)
+    if absent:
+        add_bytes(tar, "host-state/ABSENT.txt", ("\n".join(absent) + "\n").encode("utf-8"), mode=0o600)
+    return len(items)
+
+
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None, archive_state: Path | None = None, host_root: Path | None = None) -> tuple[str, int, int, int, int, int, int]:
     """Archive allowlisted task dirs and unpushed commit bundles; return (sha256, files, links, changed, skipped, named, unread)."""
     spool, equal_path = tmp / ".spool", tmp / ".equal.txt"
     seen: Seen = {}; changed_paths: list[str] = []; dir_stats: list[tuple[str, int, int, int, float]] = []
@@ -610,6 +1091,8 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
         if archive_state is not None:
             a_files, a_unread = add_archive_state(tar, archive_state, spool)
             files += a_files; unread += a_unread
+        if host_root is not None:
+            files += add_host_state(tar, host_root)
         if equal > 0:
             equal_fh.flush()
             with equal_path.open("rb") as efh:
@@ -624,7 +1107,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
-    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--archive-state", DEFAULT_ARCHIVE_STATE), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--archive-state", DEFAULT_ARCHIVE_STATE), ("--host-root", DEFAULT_HOST_ROOT), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--extra-repo", action="append", default=[])
     ap.add_argument("--keep", type=int, default=7)
@@ -648,7 +1131,7 @@ def main() -> None:
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
             stats: dict[str, object] = {}
-            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats, archive_state=Path(args.archive_state))
+            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats, archive_state=Path(args.archive_state), host_root=Path(args.host_root))
             except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
