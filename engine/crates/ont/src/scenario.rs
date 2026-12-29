@@ -473,3 +473,125 @@ fn call_step(
     out.insert("answer".into(), answer);
     Ok(out)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_own_domain_replay_skips_other_domain_snapshot() {
+        // spec: specs/ont/action-sql.md#R5
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ont-scenario-replay-order-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desk = |version: u64, with_note: bool| {
+            let mut props = Map::new();
+            props.insert("text".into(), json!({"type": "string", "required": true}));
+            if with_note {
+                props.insert("note".into(), json!({"type": "string", "required": false}));
+            }
+            serde_json::to_vec(&json!({
+                "format": "ontology-schema/v1",
+                "domain": "desk",
+                "version": version,
+                "namespace": {"instance": "vps://palantirkc", "account": "desk"},
+                "scope_keys": [],
+                "object_types": {
+                    "memo": {
+                        "description": "A memo.",
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "title": "text",
+                        "properties": props
+                    }
+                },
+                "action_types": {
+                    "write_memo": {
+                        "description": "Write a memo.",
+                        "parameters": {"text": {"type": "string", "required": true}},
+                        "submission_criteria": [],
+                        "rules": [{"create_object": "memo", "set": {"text": "$text"}}]
+                    }
+                },
+                "grants": [{
+                    "principal": "agent",
+                    "scope": {},
+                    "read": ["memo"],
+                    "derive": ["memo"],
+                    "actions": ["write_memo"]
+                }]
+            }))
+            .unwrap()
+        };
+        let work_bytes = include_bytes!("../tests/fixtures/action-work.json");
+        {
+            let mut s = ont_sql::Store::open(&dir).unwrap();
+            s.install_schema(
+                work_bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+            s.install_schema(
+                &desk(1, false),
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        }
+        let ctx = Context::new(dir.join("no-store").join("store.sqlite"), 1000);
+        let identity = ctx.identity().unwrap();
+        let apply_req = ApplyActionRequest {
+            op: None,
+            action_type: "create_tag".into(),
+            domain: None,
+            parameters: json!({"label": "a"}),
+            agent: None,
+            session: None,
+            expected: None,
+            request_id: Some("scen-own-1".into()),
+        };
+        crate::action::apply_action_sql(&ctx, &apply_req, &dir).unwrap();
+        // Open store pinning desk v1, then advance desk to v2 so store.snapshot("desk") is store_busy.
+        let mut stale = crate::sql::open(&dir).unwrap();
+        ont_sql::Store::open(&dir)
+            .unwrap()
+            .install_schema(
+                &desk(2, true),
+                &ont_sql::Install {
+                    installed_at: 2,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let req = ScenarioRequest {
+            domain: "work".into(),
+            schema: None,
+            agent: None,
+            session: None,
+            steps: vec![Step::Action(ActionStep {
+                action_type: "create_tag".into(),
+                parameters: json!({"label": "a"}),
+                expected: None,
+                request_id: Some("scen-own-1".into()),
+            })],
+        };
+        let ans = run_steps(&ctx, &identity, &req, &dir, &mut stale, false).unwrap();
+        match ans {
+            Answer::Plain(v) => assert_eq!(v["steps"][0]["outcome"], "already_applied", "{v}"),
+            other => panic!("expected plain scenario answer, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
