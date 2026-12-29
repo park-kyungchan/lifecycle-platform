@@ -1086,3 +1086,173 @@ fn query_raw_formats_reads_binary_bytea_and_text_columns() {
     assert_eq!(ont_pg::wire::bytea_bytes("\\xzz"), None);
     assert_eq!(ont_pg::wire::bytea_bytes("00"), None);
 }
+
+// spec: specs/ont/store-pg.md#R6
+// spec: specs/ont/store-pg.md#R7
+#[test]
+fn commit_checks_command_tag_and_reports_unknown_on_lost_connection() {
+    // 1. Server closes the socket right after receiving COMMIT.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        drop(s);
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_commit_unknown", "{err}");
+    assert!(conn.is_broken());
+    // A second call on the already-broken connection never claims commit_unknown.
+    let again = conn.commit().unwrap_err();
+    assert_eq!(again.code, "store_failure", "{again}");
+    assert!(again.message.contains("broken"), "{again}");
+    server.join().unwrap();
+
+    // 2. Server answers COMMIT with the tag ROLLBACK (aborted transaction).
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'C', b"ROLLBACK\0");
+        ready(&mut s, b'I');
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_failure", "{err}");
+    assert_eq!(err.message, "transaction was rolled back at commit");
+    assert!(!conn.is_broken());
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+
+    // 3. Server answers COMMIT with EmptyQueryResponse (no COMMIT tag).
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'I', &[]);
+        ready(&mut s, b'I');
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_failure", "{err}");
+    assert_eq!(err.message, "transaction was rolled back at commit");
+    assert!(!conn.is_broken());
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+
+    // 4. Server answers COMMIT with ErrorResponse + ReadyForQuery (not broken).
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'E', &error_body("40001", "could not serialize"));
+        ready(&mut s, b'I');
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_busy", "{err}");
+    assert!(!conn.is_broken());
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+
+    // 5. Server answers COMMIT with the tag COMMIT.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'C', b"COMMIT\0");
+        ready(&mut s, b'I');
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    conn.commit().unwrap();
+    assert!(!conn.is_broken());
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+
+    // 6. Server answers COMMIT with non-fatal ERROR (40001) and drops socket before ReadyForQuery.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'E', &error_body("40001", "could not serialize"));
+        drop(s);
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_busy", "{err}");
+    assert_eq!(err.sqlstate.as_deref(), Some("40001"), "{err}");
+    assert!(conn.is_broken());
+    server.join().unwrap();
+
+    // 7. Server answers COMMIT with FATAL (57P01) and drops socket before ReadyForQuery.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'E', b"VFATAL\0C57P01\0Mterminating connection\0\0");
+        drop(s);
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_commit_unknown", "{err}");
+    assert_eq!(err.sqlstate.as_deref(), Some("57P01"), "{err}");
+    assert!(conn.is_broken());
+    server.join().unwrap();
+
+    // 8. Non-localized V=FATAL overrides localized S=ERROR when socket drops before ReadyForQuery.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(
+            &mut s,
+            b'E',
+            b"VFATAL\0SERROR\0C40001\0Mcould not serialize\0\0",
+        );
+        drop(s);
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_commit_unknown", "{err}");
+    assert!(conn.is_broken());
+    server.join().unwrap();
+
+    // 9. Server answers COMMIT with tag COMMIT but ReadyForQuery status is not idle ('T').
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let (tag, body) = read_msg(&mut s).unwrap();
+        assert_eq!(tag, b'Q');
+        assert_eq!(body, b"COMMIT\0");
+        send(&mut s, b'C', b"COMMIT\0");
+        ready(&mut s, b'T');
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
+    let err = conn.commit().unwrap_err();
+    assert_eq!(err.code, "store_commit_unknown", "{err}");
+    assert_eq!(err.message, "connection did not return to idle at commit");
+    assert!(!conn.is_broken());
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+}

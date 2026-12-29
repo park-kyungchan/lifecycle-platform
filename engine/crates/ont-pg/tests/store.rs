@@ -233,7 +233,10 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                 let reply = if text == "SET search_path = ''" {
                     Reply::Done("SET")
                 } else {
-                    rule(&text, &[])
+                    match rule(&text, &[]) {
+                        Reply::Done("OK") if text == "COMMIT" => Reply::Done("COMMIT"),
+                        other => other,
+                    }
                 };
                 answer(&mut s, &reply, 0);
                 send(&mut s, b'Z', b"I");
