@@ -1036,6 +1036,32 @@ class LeadReviewTest(unittest.TestCase):
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
+    # spec: specs/ap/review.md#R24
+    def test_63_owner_word_paths_alone_decide_who_needs_the_word(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy-owp.json"
+        args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
+        def go(path, gate, **member):
+            pol.write_text(json.dumps({"reviews": {"rank": [["opus"]], **member}, "routing": {"cross_family": False}, "units": {"approval": {"contract": "verifier", "guarded": ["guarded.py"], "sample": 5}}}))
+            self.cfg.update({"diff": f"diff --git a/{path} b/{path}\n+ok\n", "gate_files": [path] if gate else [], "adhoc_out": f"Verdict: accept\n{HEAD}\n\n" + (f"Gate: {path}: no\n" if gate else "ok\n")}); self._save()
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, args, extra={"AP_POLICY_FILE": str(pol)})
+            starts = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]]
+            return r, starts
+        only = {"owner_word_paths": ["rights/**", "keys.py"]}
+        for path, gate, member, admitted in (
+            ("guarded.py", False, {}, False), ("gate.py", True, {}, False), ("keys.py", False, {}, True),
+            ("guarded.py", False, only, True), ("gate.py", True, only, True),
+            ("keys.py", False, only, False), ("rights/a.py", True, only, False)):
+            r, starts = go(path, gate, **member)
+            self.assertEqual((r.returncode, len(starts)), (0, 1) if admitted else (2, 0), (path, member, r.stderr))
+            if not admitted: self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+            # The effort keeps its own lists.
+            elif path != "keys.py": self.assertEqual(starts[0]["effort"], "high", path)
+        for bad in ([], None, "a", ["a/*"], ["/a"], ["a", 1], [""], ["a"] * 101):
+            r, starts = go("x.py", False, owner_word_paths=bad)
+            self.assertEqual((r.returncode, starts, self._calls("gh")), (2, [], []), bad)
+            self.assertTrue(r.stderr.startswith("policy_invalid: "), r.stderr)
     # spec: specs/ap/review.md#R6
     def test_47_host_policy_opus_reviews_all_and_neon_and_fable_review_nothing(self):
         g = self.task / "g.md"; g.write_text("Goal.")

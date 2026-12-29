@@ -299,6 +299,19 @@ pub(crate) struct Approval {
     pub guarded: Vec<String>,
     pub sample: u64,
 }
+/// The list `v` of 1 to 100 patterns of the write set (`specs/ap/review.md` R13), the form of
+/// `units.approval.guarded` and `reviews.owner_word_paths`.
+fn write_patterns(member: &str, v: Option<&Value>) -> Result<Vec<String>, Failure> {
+    v.and_then(Value::as_array)
+        .filter(|l| (1..=100).contains(&l.len()))
+        .and_then(|l| {
+            l.iter()
+                .map(|p| p.as_str().filter(|t| review::write_set_pattern(t).grammar))
+                .map(|p| p.map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| invalid_member(member, "is not 1 to 100 patterns of the write set"))
+}
 /// `units.approval` read by its form: exactly `contract`, `guarded` and `sample`.
 fn approval_member(v: &Value) -> Result<Approval, Failure> {
     let m = v
@@ -320,18 +333,7 @@ fn approval_member(v: &Value) -> Result<Approval, Failure> {
             ));
         }
     };
-    let list = m.get("guarded").and_then(Value::as_array);
-    let list = list.filter(|l| (1..=100).contains(&l.len()));
-    let patterns: Option<Vec<String>> = list.and_then(|l| {
-        l.iter()
-            .map(|p| p.as_str().filter(|t| review::write_set_pattern(t).grammar))
-            .map(|p| p.map(str::to_owned))
-            .collect()
-    });
-    let Some(guarded) = patterns else {
-        let why = "is not 1 to 100 patterns of the write set";
-        return Err(invalid_member("units.approval.guarded", why));
-    };
+    let guarded = write_patterns("units.approval.guarded", m.get("guarded"))?;
     let sample = m.get("sample").and_then(Value::as_u64);
     let Some(sample) = sample.filter(|n| (2..=100).contains(n)) else {
         let why = "is not an integer of 2 to 100";
@@ -614,6 +616,14 @@ pub(crate) fn same_family_pairs(policy: &Value) -> Result<Option<Vec<(String, St
     let rank = review_rank(policy)?;
     parse_same_family_pairs(v, rank.as_deref(), policy.get("models")).map(Some)
 }
+/// The optional `reviews.owner_word_paths` of a policy JSON object (`specs/ap/policy.md` R32): the only
+/// paths for which a same-family review needs the owner's word; none when absent.
+pub(crate) fn owner_word_paths(policy: &Value) -> Result<Option<Vec<String>>, Failure> {
+    match policy.pointer("/reviews/owner_word_paths") {
+        None => Ok(None),
+        v => write_patterns("reviews.owner_word_paths", v).map(Some),
+    }
+}
 /// The 0-based group index of `model` in `groups` (0 is highest), or `None` if unranked.
 pub(crate) fn rank_of(groups: &[Vec<String>], model: &str) -> Option<usize> {
     groups
@@ -676,6 +686,10 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
             "same_family_pairs" => {
                 let rank = reviews.get("rank").map(parse_review_rank).transpose()?;
                 parse_same_family_pairs(v, rank.as_deref(), policy_obj.get("models"))?;
+                true
+            }
+            "owner_word_paths" => {
+                write_patterns("reviews.owner_word_paths", Some(v))?;
                 true
             }
             "directory" => word.is_some_and(|d| {
@@ -1511,7 +1525,7 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 8] = [
+const OWNER_LISTS: [&str; 9] = [
     "models.allowed",
     "models.never",
     "routing.map",
@@ -1519,6 +1533,7 @@ const OWNER_LISTS: [&str; 8] = [
     "reviews.models",
     "reviews.rank",
     "reviews.same_family_pairs",
+    "reviews.owner_word_paths",
     "front_end",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).

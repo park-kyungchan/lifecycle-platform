@@ -755,7 +755,8 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 }
 /// Checks whether a pull request (or landed packet) touches a path matching `units.approval.guarded`
 /// or the R15 union of `ci/gate-files.json`, failing closed if unreadable or unrefreshed
-/// (`specs/ap/review.md` R6, R14, R15). Returns `None` when no guarded or gate path matched, or
+/// (`specs/ap/review.md` R6, R14, R15), or only one matching `reviews.owner_word_paths` when the policy
+/// has that member (R24). Returns `None` when no guarded or gate path matched, or
 /// `Some(detail)` describing the `review_same_family` refusal.
 fn guarded_path_refusal(
     s: &mut impl System,
@@ -766,12 +767,15 @@ fn guarded_path_refusal(
 ) -> Option<Value> {
     let check = match (
         crate::policy::approval(policy),
+        crate::policy::owner_word_paths(policy),
         r.get("repository").and_then(Value::as_str),
         r.get("base").and_then(Value::as_str),
         r.get("head").and_then(Value::as_str),
     ) {
-        (Ok(Some(approval)), Some(repository), Some(base), Some(head)) => {
-            gate::matched_guarded_paths(s, repository, base, head, &approval.guarded)
+        (_, Err(_), ..) => Err("owner_word_paths_invalid".to_owned()),
+        (Ok(Some(approval)), Ok(only), Some(repository), Some(base), Some(head)) => {
+            let only = only.as_deref();
+            gate::matched_guarded_paths(s, repository, base, head, &approval.guarded, only)
         }
         _ => Err("missing_inputs_or_approval".to_owned()),
     };

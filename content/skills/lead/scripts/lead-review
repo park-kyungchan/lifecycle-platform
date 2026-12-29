@@ -171,6 +171,12 @@ def parse_same_family_pairs(reviews_cfg, rank_groups, models_cfg):
             fail("policy_invalid", "reviews.same_family_pairs is invalid")
         out.append((item[0], item[1]))
     return out
+def write_pattern_ok(t):
+    if not isinstance(t, str) or not (1 <= len(t.encode("utf-8", "replace")) <= 200) or any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f for c in t): return False
+    return all(c not in ("", ".", "..") and not set(c) & set("*?[") for c in t.removesuffix("/**").split("/"))
+owner_word_paths = reviews_cfg.get("owner_word_paths")
+if "owner_word_paths" in reviews_cfg and not (isinstance(owner_word_paths, list) and 1 <= len(owner_word_paths) <= 100 and all(write_pattern_ok(x) for x in owner_word_paths)):
+    fail("policy_invalid", "reviews.owner_word_paths is invalid")
 groups = reviews_cfg["rank"] if "rank" in reviews_cfg else None
 if groups is not None:
     if not isinstance(groups, list) or not (1 <= len(groups) <= 16) or any(not isinstance(g, list) or not (1 <= len(g) <= 16) or any(not isinstance(x, str) or not valid_model_name(x, True) for x in g) for g in groups):
@@ -342,7 +348,7 @@ def count_changed_lines(diff_text):
 approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
 guarded = approval.get("guarded") if isinstance(approval, dict) else None
 if not cross_family and a.author_model == model and isinstance(guarded, list) and not a.owner_word:
-    if matches_guarded(guarded, get_all_changed_paths()) or gate_files:
+    if matches_guarded(guarded if owner_word_paths is None else owner_word_paths, get_all_changed_paths()) or (owner_word_paths is None and gate_files):
         fail(
             "review_same_family",
             f"{a.author_model} wrote a guarded change on {repo}#{a.pr}; pass --owner-word <key> "

@@ -510,13 +510,15 @@ fn raw_diff(s: &mut impl System, clone: &str, base: &str, head: &str) -> Result<
 /// `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and `review::outside`), or a short error
 /// reason so standing same-family admission fails closed whenever `origin/main` cannot be
 /// refreshed, `base` differs from the merge base, or paths cannot be read (`specs/ap/review.md`
-/// R6, R14, R15).
+/// R6, R14, R15). With `only` (`reviews.owner_word_paths`, R24) the same reading matches that list
+/// alone.
 pub(super) fn matched_guarded_paths(
     s: &mut impl System,
     repository: &str,
     base: &str,
     head: &str,
     guarded: &[String],
+    only: Option<&[String]>,
 ) -> Result<Vec<String>, String> {
     if !hex40(base) || !hex40(head) || base == head {
         return Err("base_or_head_invalid".to_owned());
@@ -532,9 +534,11 @@ pub(super) fn matched_guarded_paths(
     }
     let (gate_patterns, _) = gate_patterns_at(s, &clone, &merge_base, &origin_main)
         .map_err(|_| "gate_files_unread".to_owned())?;
-    let mut patterns: BTreeSet<String> = guarded.iter().cloned().collect();
-    patterns.insert(GATE_LIST_PATH.to_owned());
-    patterns.extend(gate_patterns);
+    let mut patterns: BTreeSet<String> = only.unwrap_or(guarded).iter().cloned().collect();
+    if only.is_none() {
+        patterns.insert(GATE_LIST_PATH.to_owned());
+        patterns.extend(gate_patterns);
+    }
     let raw = raw_diff(s, &clone, &merge_base, head).map_err(|_| "diff_failed".to_owned())?;
     let entries = parse_raw_diff(&raw).map_err(|_| "diff_unreadable".to_owned())?;
     let pattern_vec: Vec<String> = patterns.into_iter().collect();

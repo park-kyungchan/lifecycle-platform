@@ -77,6 +77,7 @@ class Files(unittest.TestCase):
             ("reviews.models", {"reviews": {"models": ["opus"]}}),
             ("reviews.rank", {"reviews": {"rank": [["opus"]]}}),
             ("reviews.same_family_pairs", {"reviews": {"same_family_pairs": [["opus", "opus"]]}}),
+            ("reviews.owner_word_paths", {"reviews": {"owner_word_paths": ["host/**"]}}),
             ("front_end", {"front_end": {"writers": ["opus"], "paths": ["**/*.css"]}}),
         ]
         for member, change in cases:

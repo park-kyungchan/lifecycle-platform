@@ -2161,6 +2161,7 @@ fn r26_a_guarded_list_changes_only_with_its_citations() {
             "reviews.same_family_pairs",
             ["reviews", "same_family_pairs"],
         ),
+        ("reviews.owner_word_paths", ["reviews", "owner_word_paths"]),
     ] {
         let mut head = base.clone();
         head[path[0]][path[1]] = json!(["changed"]);
@@ -3419,6 +3420,44 @@ fn reviews_same_family_pairs_validation() {
             (reader, failure.code),
             (Some("reviews"), "policy_invalid"),
             "{bad:?}"
+        );
+    }
+}
+
+// spec: specs/ap/policy.md#R32
+#[test]
+fn r32_owner_word_paths_is_a_list_of_write_set_patterns() {
+    let list = |n: usize| -> Vec<String> { (0..n).map(|i| format!("p{i}")).collect() };
+    let with = |v: Value| {
+        let mut p = host();
+        p["reviews"] = json!({"owner_word_paths": v});
+        p
+    };
+    for good in [json!(["host/**", "check"]), json!(list(100))] {
+        assert_eq!(
+            check(&Fake::json(&with(good)), None).unwrap()["status"],
+            "ok"
+        );
+    }
+    for bad in [
+        json!([]),
+        json!(null),
+        json!("host/**"),
+        json!(["host/**", 1]),
+        json!(["host/*"]),
+        json!(["/etc/x"]),
+        json!([""]),
+        json!(list(101)),
+    ] {
+        let e = check(&Fake::json(&with(bad.clone())), None).unwrap_err();
+        assert_eq!(
+            (e.reader, e.failure.code, e.failure.detail),
+            (
+                Some("reviews"),
+                "policy_invalid",
+                json!("reviews.owner_word_paths is not 1 to 100 patterns of the write set")
+            ),
+            "{bad}"
         );
     }
 }

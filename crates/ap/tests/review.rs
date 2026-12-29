@@ -6319,6 +6319,39 @@ fn r6_r14_same_family_pairs_admission() {
         "model",
     );
     h.finish();
+
+    // 12. With `reviews.owner_word_paths` (R24) a standing pair needs the owner's word for that list alone,
+    // and a base that is not the merge base still refuses.
+    set_policy(&mut h, Some(json!([["opus", "opus"]])), true, true, true);
+    let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    p["reviews"]["owner_word_paths"] = json!(["safe.txt"]);
+    std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        missing_derived_review_for_prompt(&guarded_head, &hash(b"Review prompt\n")),
+        start_step(
+            &guarded_head,
+            Some(&base_sha),
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    let pair =
+        |base: &str, head: &str| req_with(Some("opus"), "opus", None, Some(base), head, true);
+    let req = pair(&base_sha, &guarded_head);
+    assert_eq!(execute(&mut h, "start", &req).unwrap().1, 0);
+    h.finish();
+    for (base, head, reason) in [
+        (&base_sha, &safe_head, "guarded_path"),
+        (&corrupt_base, &corrupt_head, "paths_unreadable"),
+    ] {
+        let req = pair(base, head);
+        let detail = gate_refusal(&mut h, "start", &req, "review_same_family", "model");
+        assert_eq!(detail["reason"], reason);
+        h.finish();
+    }
 }
 
 // spec: specs/ap/review.md#R6
@@ -6601,11 +6634,21 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
         assert_eq!(detail["reason"], "paths_unreadable");
         assert_eq!(detail["cause"], "gate_files_unread");
         h.finish();
+
+        // The same with `reviews.owner_word_paths` (R24): the list is still read, and refuses.
+        let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+        p["reviews"]["owner_word_paths"] = json!(["elsewhere/**"]);
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+        let req = pair_req(&prompt_path, &base_sha, &pr_head);
+        let detail = gate_refusal(&mut h, "start", &req, "review_same_family", "model");
+        assert_eq!(detail["cause"], "gate_files_unread");
+        h.finish();
     }
 }
 
 // spec: specs/ap/review.md#R6
 // spec: specs/ap/review.md#R14
+// spec: specs/ap/review.md#R24
 #[test]
 fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     let mut h = GateHarness::new("cf-false-same-model");
@@ -6947,6 +6990,55 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         0
     );
     h.finish();
+
+    // 10. `reviews.owner_word_paths` (R24): that list alone decides who needs the owner's word.
+    let set_owner_word_paths = |h: &mut GateHarness, list: Value| {
+        set_policy(h, true);
+        let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+        p["reviews"]["owner_word_paths"] = list;
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+    };
+    // A guarded path and a gate file outside the list: admitted without a word.
+    set_owner_word_paths(&mut h, json!(["safe.txt", "rights/**"]));
+    for head in [&guarded_head, &gate_head] {
+        h.steps = VecDeque::from(vec![
+            search_reviews(vec![]),
+            pr(head, "OPEN", "main"),
+            missing_derived_review_for_prompt(head, &hash(b"Review prompt\n")),
+            start_step(
+                head,
+                Some(&base_sha),
+                json!({"author_family": "anthropic", "same_family_admitted": true}),
+            ),
+        ]);
+        let req = req_with("opus", Some(&base_sha), head, true, None);
+        assert_eq!(execute(&mut h, "start", &req).unwrap().1, 0);
+        h.finish();
+    }
+    // A path of the list, though neither guarded nor a gate file: refused.
+    let req = req_with("opus", Some(&base_sha), &safe_head, true, None);
+    let detail = gate_refusal(&mut h, "start", &req, "review_same_family", "model");
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["safe.txt"]));
+    h.finish();
+    // Unreadable paths and a base that is not the merge base: refused, though nothing would match.
+    for (base, cause) in [(None, None), (Some(&safe_head), Some("base_differs"))] {
+        let req = req_with("opus", base.map(String::as_str), &gate_head, true, None);
+        let detail = gate_refusal(&mut h, "start", &req, "review_same_family", "model");
+        assert_eq!(detail["reason"], "paths_unreadable");
+        if let Some(cause) = cause {
+            assert_eq!(detail["cause"], cause);
+        }
+        h.finish();
+    }
+    // A list that is not of its form admits nothing.
+    for bad in [json!([]), json!(null), json!(["a/*"])] {
+        set_owner_word_paths(&mut h, bad);
+        let req = req_with("opus", Some(&base_sha), &safe_head, true, None);
+        let detail = gate_refusal(&mut h, "start", &req, "review_same_family", "model");
+        assert_eq!(detail["cause"], "owner_word_paths_invalid");
+        h.finish();
+    }
 }
 
 // spec: specs/ap/review.md#R22
