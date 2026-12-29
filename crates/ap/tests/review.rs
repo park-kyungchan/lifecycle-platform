@@ -2594,17 +2594,13 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
             json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
         )
     }
+    // Plain values: `get_of` wraps each one as the store does.
     fn unit_fields(state: &str, repo: &str, intent: Option<&str>) -> Value {
-        let mut fields = serde_json::Map::new();
-        fields.insert("state".into(), json!({"kind": "value", "value": state}));
-        fields.insert("repository".into(), json!({"kind": "value", "value": repo}));
+        let mut fields = json!({"state": state, "repository": repo});
         if let Some(ik) = intent {
-            fields.insert(
-                "intent".into(),
-                json!({"kind": "value", "value": obj_id("intent", ik)}),
-            );
+            fields["intent"] = obj_id("intent", ik);
         }
-        Value::Object(fields)
+        fields
     }
     fn obj_id(kind: &str, key: &str) -> Value {
         json!({
