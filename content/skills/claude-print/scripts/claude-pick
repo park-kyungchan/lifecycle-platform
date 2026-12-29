@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """claude-pick: select Claude (model, effort, subscription account) for a headless run.
 
-Usage: claude-pick --task <review|lookup|check|design|author> [--model opus|sonnet|haiku] [--effort low|medium|high] [--floor <frac>] [--account <label|home>]
+Usage: claude-pick --task <review|lookup|check|design|author> [--model opus|sonnet|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--account <label|home>]
 The policy file decides which models may author and review; a review is of any other run's work.
 Routes: lookup=(haiku,low), design=(opus,high), every other task=(opus,medium). Review, design and author take opus or sonnet
 (haiku -> model_not_allowed_for_task).
@@ -23,7 +23,7 @@ TASK_ROUTES = {
 }
 NO_HAIKU_TASKS = {"review", "design", "author"}
 MODELS = ("opus", "sonnet", "haiku")
-EFFORTS = ("low", "medium", "high")
+EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 def out(obj, code=0):
@@ -51,7 +51,7 @@ def parse_min_weekly(override=None):
 
 
 def parse_args(argv):
-    USAGE = "claude-pick --task <review|lookup|check|design|author> [--model opus|sonnet|haiku] [--effort low|medium|high] [--floor <frac>] [--account <label|home>]"
+    USAGE = "claude-pick --task <review|lookup|check|design|author> [--model opus|sonnet|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--account <label|home>]"
     if len(argv) < 2 or argv[0] != "--task" or argv[1] not in TASK_ROUTES:
         refuse("usage", USAGE)
     task = argv[1]

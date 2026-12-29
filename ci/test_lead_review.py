@@ -18,6 +18,8 @@ if cmd == 'gh':
         print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
     if a[:2] == ['review', 'start']:
+        if S.get('start_says'): print(S['start_says'], file=sys.stderr)
+        if S.get('start_refuses'): print(json.dumps({'error': {'code': S['start_refuses']}}), file=sys.stderr); sys.exit(3)
         if S.get('start_rc'):
             print(json.dumps({'error': {'code': S.get('start_error', 'start_refused'), 'field': S.get('start_error_field', 'pull_request')}})); sys.exit(S['start_rc'])
         print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
@@ -110,6 +112,13 @@ elif cmd == 'ap-adhoc-run':
     text = S['part_outs'][key] if key is not None else ('Ready for the next part.' if silent else S['adhoc_out'])
     err_key = next((k for k in S.get('part_errs', {}) if k in out), None)
     if err_key is not None: print(S['part_errs'][err_key], file=sys.stderr)
+    stdout_key = next((k for k in S.get('part_stdouts', {}) if k in out), None)
+    if stdout_key is not None: print(S['part_stdouts'][stdout_key])
+    elif 'adhoc_stdout' in S and S['adhoc_stdout'] is not None: print(S['adhoc_stdout'])
+    else:
+        _rc_k = next((k for k in S.get('part_rcs', {}) if k in out), None)
+        _rc = S['part_rcs'][_rc_k] if _rc_k is not None else S['adhoc_rc']
+        print(json.dumps({'exit_code': _rc, 'model': 'opus', 'model_downgraded': False}))
     rc_key = next((k for k in S.get('part_rcs', {}) if k in out), None)
     if rc_key is not None: open(out, 'w').write(text); sys.exit(S['part_rcs'][rc_key])
     open(out, 'w').write(text); sys.exit(S['adhoc_rc'])
@@ -1036,7 +1045,7 @@ class LeadReviewTest(unittest.TestCase):
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
-    # spec: specs/ap/review.md#R24
+    # spec: specs/ap/review.md#R25
     def test_63_owner_word_paths_alone_decide_who_needs_the_word(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         pol = self.root / "policy-owp.json"
@@ -1437,6 +1446,7 @@ class LeadReviewTest(unittest.TestCase):
             "data = {'rds': rds, 'mode': os.stat(d).st_mode & 0o777, 'a_py': open(os.path.join(d, 'a.py')).read() if os.path.isfile(os.path.join(d, 'a.py')) else None, 'agents': os.path.isfile(os.path.join(d, 'AGENTS.md')), 'prompt': open(a[a.index('--prompt-file') + 1]).read()}\n"
             f"open({str(seen)!r}, 'w').write(json.dumps(data))\n"
             f"open(a[a.index('--out') + 1], 'w').write('Verdict: accept\\n{head}\\n\\nok\\n')\n"
+            "print(json.dumps({'exit_code': 0, 'model': 'opus', 'model_downgraded': False}))\n"
         )
         r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1461,6 +1471,7 @@ class LeadReviewTest(unittest.TestCase):
             "present = {n: os.path.lexists(os.path.join(d, n)) for n in ('out_link', 'in_link', 'CLAUDE.md', 'sub/claude.md', '.claude/x', 'hidden.txt', 'a.py')}\n"
             f"open({str(seen)!r}, 'w').write(json.dumps({{'dir': d, 'present': present, 'prompt': open(a[a.index('--prompt-file') + 1]).read()}}))\n"
             f"open(a[a.index('--out') + 1], 'w').write('Verdict: accept\\n{head}\\n\\nok\\n')\n"
+            "print(json.dumps({'exit_code': 0, 'model': 'opus', 'model_downgraded': False}))\n"
         )
         r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1497,6 +1508,7 @@ class LeadReviewTest(unittest.TestCase):
                 "    print(json.dumps({'series': 'pr10', 'runs': 0, 'limit': 20, 'output_tokens': 0, 'cost_usd': None, 'costed': 0})); sys.exit(0)\n"
                 f"open({str(rec)!r}, 'w').write(a[a.index('--read-dir') + 1])\n"
                 f"open(a[a.index('--out') + 1], 'w').write({body!r})\n"
+                "print(json.dumps({'exit_code': 0, 'model': 'opus', 'model_downgraded': False}))\n"
             )
             r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
             self.assertEqual(r.returncode, want_rc, (label, r.stderr))
@@ -1540,6 +1552,7 @@ class LeadReviewTest(unittest.TestCase):
             "open(m, 'w').write(a[a.index('--read-dir') + 1])\n"
             f"while not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
             f"open(a[a.index('--out') + 1], 'w').write('Verdict: accept\\n{head}\\n\\nok\\n')\n"
+            "print(json.dumps({'exit_code': 0, 'model': 'opus', 'model_downgraded': False}))\n"
         )
         base_env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl")}
         p1 = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo), "--round", "1")], cwd=self.task, env={**base_env, "MARKER": str(m1)}, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1643,4 +1656,122 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         self.assertNotIn("author_session", start)
+    def test_what_start_says_reaches_the_caller(self):
+        g = self.task / "g.md"; g.write_text("Goal."); line = "ap review: repaired, green and not looked at for 33h: o/r#2 T"
+        self.cfg["start_says"] = line; self._save(); r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn(line + "\n", r.stderr); self.assertNotIn(line, r.stdout)
+        # A refusal after the line keeps its code.
+        self.cfg["start_refuses"] = "review_head_differs"; self._save(); r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2); self.assertTrue(r.stderr.startswith(line + "\nreview_head_differs: "), r.stderr)
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_lead_review_refuses_accept_verdict_on_model_downgraded(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
+        for verdict in ("accept", "repair"):
+            with self.subTest(verdict=verdict):
+                self.log.unlink(missing_ok=True)
+                self.cfg["adhoc_out"] = f"Verdict: {verdict}\n{HEAD}\n\nReviewed.\n"
+                self.cfg["adhoc_stdout"] = json.dumps({
+                    "exit_code": 0,
+                    "model": "opus",
+                    "served_models": ["claude-opus-5-5"],
+                    "model_downgraded": True,
+                })
+                self._save()
+                r = self._run(REVIEW, self._rargs(g), extra=no_pol)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertTrue(r.stderr.startswith("model_downgraded: "), r.stderr)
+                closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+                self.assertEqual(len(closes), 1, closes)
+                self.assertEqual(closes[0].get("verdict"), "abandoned")
+                self.assertNotIn("report", closes[0])
+        # Auxiliary haiku beside opus-5-6 (model_downgraded: false) is admitted normally.
+        self.log.unlink(missing_ok=True)
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nFine.\n"
+        self.cfg["adhoc_stdout"] = json.dumps({
+            "exit_code": 0,
+            "model": "opus",
+            "served_models": ["claude-haiku-5-5", "claude-opus-5-6"],
+            "model_downgraded": False,
+        })
+        self._save()
+        r_ok = self._run(REVIEW, self._rargs(g), extra=no_pol)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_lead_review_unreadable_record_retries_once_and_closes_on_second(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
+        good = json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": False})
+        unknown = json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": None})
+        for label, first, second, want_rc in (("unreadable", "not-valid-json", good, 0), ("unknown model", unknown, good, 0), ("unknown twice", unknown, unknown, 2)):
+            with self.subTest(label):
+                self.log.unlink(missing_ok=True)
+                self.cfg["part_stdouts"] = {".p1.": first, ".p1-again.": second}
+                self._save()
+                r = self._run(REVIEW, self._rargs(g), extra=no_pol)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                self.assertEqual(len(self._calls("prompt")), 2)
+                self.assertIn("record", r.stderr.lower())
+                closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+                self.assertEqual(len(closes), 1, closes)
+                self.assertEqual("report" in closes[0], want_rc == 0, closes)
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_lead_review_part_two_downgraded_once_retries_only_part_two_and_keeps_both(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
+        self.cfg["diff"] = (
+            "diff --git a/f0.py b/f0.py\n+line_0_" + "x" * 120 + "\n"
+            "diff --git a/f1.py b/f1.py\n+line_1_" + "x" * 120 + "\n"
+        )
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\npart one ok\n",
+            ".p2.": "",
+            ".p2-again.": f"Verdict: repair\n{HEAD}\n\npart two finding\n",
+        }
+        self.cfg["part_stdouts"] = {
+            ".p1.": json.dumps({"exit_code": 0, "model": "opus", "served_models": ["claude-opus-5-6"], "model_downgraded": False}),
+            ".p2.": json.dumps({"exit_code": 1, "model": "opus", "served_models": ["claude-opus-5-5"], "model_downgraded": True, "failure_reason": "model_downgraded"}),
+            ".p2-again.": json.dumps({"exit_code": 0, "model": "opus", "served_models": ["claude-opus-5-6"], "model_downgraded": False}),
+        }
+        self.cfg["part_rcs"] = {".p2.": 1}
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra=no_pol)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        prompts = self._calls("prompt")
+        self.assertEqual(len(prompts), 3, len(prompts))
+        self.assertIn("part one ok", r.stdout)
+        self.assertIn("part two finding", r.stdout)
+        self.assertIn("failure_reason=model_downgraded", r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 1, closes)
+        self.assertIn("report", closes[0])
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_lead_review_part_downgraded_twice_abandons(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
+        self.cfg["diff"] = (
+            "diff --git a/f0.py b/f0.py\n+line_0_" + "x" * 120 + "\n"
+            "diff --git a/f1.py b/f1.py\n+line_1_" + "x" * 120 + "\n"
+        )
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\npart one ok\n",
+            ".p2.": "",
+            ".p2-again.": "",
+        }
+        self.cfg["part_stdouts"] = {
+            ".p1.": json.dumps({"exit_code": 0, "model": "opus", "served_models": ["claude-opus-5-6"], "model_downgraded": False}),
+            ".p2.": json.dumps({"exit_code": 1, "model": "opus", "served_models": ["claude-opus-5-5"], "model_downgraded": True, "failure_reason": "model_downgraded"}),
+            ".p2-again.": json.dumps({"exit_code": 1, "model": "opus", "served_models": ["claude-opus-5-5"], "model_downgraded": True, "failure_reason": "model_downgraded"}),
+        }
+        self.cfg["part_rcs"] = {".p2.": 1, ".p2-again.": 1}
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra=no_pol)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("failure_reason=model_downgraded", r.stderr)
+        self.assertTrue(r.stderr.rstrip().splitlines()[-1].startswith("model_downgraded: "), r.stderr)
+        self.assertEqual(len(self._calls("prompt")), 3)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 1, closes)
+        self.assertEqual(closes[0].get("verdict"), "abandoned")
+        self.assertNotIn("report", closes[0])
 if __name__ == "__main__": unittest.main()

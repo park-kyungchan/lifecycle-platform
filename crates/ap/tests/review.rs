@@ -5,7 +5,7 @@
 )]
 use ap::{
     host::{Answer, Reply, System},
-    review::{DIFF_OPTIONS, KEPT_REPORTS, execute, keep_report_in, report_matches},
+    review::{DIFF_OPTIONS, KEPT_REPORTS, execute, execute_saying, keep_report_in, report_matches},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -6320,7 +6320,7 @@ fn r6_r14_same_family_pairs_admission() {
     );
     h.finish();
 
-    // 12. With `reviews.owner_word_paths` (R24) a standing pair needs the owner's word for that list alone,
+    // 12. With `reviews.owner_word_paths` (R25) a standing pair needs the owner's word for that list alone,
     // and a base that is not the merge base still refuses.
     set_policy(&mut h, Some(json!([["opus", "opus"]])), true, true, true);
     let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
@@ -6635,7 +6635,7 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
         assert_eq!(detail["cause"], "gate_files_unread");
         h.finish();
 
-        // The same with `reviews.owner_word_paths` (R24): the list is still read, and refuses.
+        // The same with `reviews.owner_word_paths` (R25): the list is still read, and refuses.
         let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
         p["reviews"]["owner_word_paths"] = json!(["elsewhere/**"]);
         std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
@@ -6648,7 +6648,7 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
 
 // spec: specs/ap/review.md#R6
 // spec: specs/ap/review.md#R14
-// spec: specs/ap/review.md#R24
+// spec: specs/ap/review.md#R25
 #[test]
 fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     let mut h = GateHarness::new("cf-false-same-model");
@@ -6991,7 +6991,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 10. `reviews.owner_word_paths` (R24): that list alone decides who needs the owner's word.
+    // 10. `reviews.owner_word_paths` (R25): that list alone decides who needs the owner's word.
     let set_owner_word_paths = |h: &mut GateHarness, list: Value| {
         set_policy(h, true);
         let mut p: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
@@ -8487,5 +8487,130 @@ fn author_session_records_and_reuses_run_on_miss() {
         let (v, c) = execute(&mut s, "start", &r).unwrap();
         assert_eq!((c, &v["author_run_search"]), (0, &want));
         s.finish();
+    }
+}
+/// A `Script` whose two reads of R24 answer from fixed values: GitHub's list and the store's reviews.
+struct Waits {
+    inner: Script,
+    github: Option<Value>,
+    reviews: Vec<Value>,
+}
+impl System for Waits {
+    fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+        let answer = if program == "gh" && argv[1] == "graphql" {
+            assert!(ms <= 5_000, "the read of GitHub is bounded: {ms}");
+            self.github.clone()
+        } else if program == "ont" && !body["where"]["all"][0]["in"].is_null() {
+            Some(
+                json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": self.reviews, "continuation": null}}),
+            )
+        } else {
+            return self.inner.call(program, argv, body, ms);
+        };
+        let bytes = answer
+            .as_ref()
+            .map_or(b"HTTP 502".to_vec(), |v| serde_json::to_vec(v).unwrap());
+        Ok(Reply {
+            success: answer.is_some(),
+            exit: None,
+            stdout: bytes.clone(),
+            bytes,
+        })
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.inner.policy_file()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.inner.wall()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.inner.environment()
+    }
+}
+/// Starts a review with these two answers; it has to start, and gives what was said before.
+fn said_at_start(github: Option<Value>, reviews: Vec<Value>) -> String {
+    let steps = vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        missing_derived_review(),
+        start_apply(),
+    ];
+    let mut s = Waits {
+        inner: Script::new(steps).with_policy(&json!({"repositories": {"owner/repo": {}}})),
+        github,
+        reviews,
+    };
+    let mut err = vec![];
+    let (v, code) = execute_saying(&mut s, "start", &start_request(), &mut err).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.inner.finish();
+    String::from_utf8(err).unwrap()
+}
+/// An open pull request whose head is `head` and whose required check ended so at `at`.
+fn open_pr(number: u64, head: &str, conclusion: &str, at: &str) -> Value {
+    json!({"number": number, "title": format!("title {number}"), "headRefOid": head, "commits": {"nodes": [{"commit":
+        {"statusCheckRollup": {"contexts": {"nodes": [
+            {},
+            {"name": "rust", "conclusion": "SKIPPED", "startedAt": "2026-11-14T09:00:00Z", "completedAt": "2026-11-14T09:00:00Z"},
+            {"name": "rust", "conclusion": conclusion, "startedAt": at, "completedAt": at}]}}}}]}})
+}
+fn look(number: u64, head: &str, status: &str, verdict: &str, at: &str) -> Value {
+    let v = |v: Value| json!({"kind": "value", "value": v});
+    json!({"id": id("review"), "head": {"fields": {"repository": v(json!("owner/repo")), "pull_request": v(json!(number)),
+        "head": v(json!(head)), "status": v(json!(status)), "verdict": v(json!(verdict)), "started_at": v(json!(at))}}})
+}
+// spec: specs/ap/review.md#R24
+#[test]
+fn r24_start_names_the_repaired_green_heads_nobody_looked_at_oldest_first() {
+    let (early, late) = ("2026-11-13T00:30:00Z", "2026-11-14T09:00:00Z");
+    let open = |prs: Vec<Value>| Some(json!({"data": {"r0": {"pullRequests": {"nodes": prs}}}}));
+    let github = open(vec![
+        open_pr(1, "new", "SUCCESS", late),
+        open_pr(2, "new", "SUCCESS", early),
+        open_pr(3, "new", "SUCCESS", early),
+        open_pr(4, "new", "FAILURE", early),
+        open_pr(5, "new", "SUCCESS", early),
+        open_pr(6, "new", "SUCCESS", early),
+        open_pr(7, "new", "SUCCESS", early),
+        open_pr(12, "new", "SUCCESS", early),
+    ]);
+    let mut reviews: Vec<Value> = [1, 2, 3, 4, 5, 6, 12]
+        .map(|n| look(n, "old", "closed", "repair", "2026-11-12T00:00:00Z"))
+        .into();
+    reviews.extend([
+        // 2: a look that broke off is none. 3: looked at. 5: accepted after the repair. 6: a look runs. 7: never judged.
+        look(2, "new", "closed", "abandoned", early),
+        look(3, "new", "closed", "repair", early),
+        look(5, "mid", "closed", "accept", early),
+        look(6, "new", "running", "", late),
+    ]);
+    assert_eq!(
+        said_at_start(github, reviews.clone()),
+        "ap review: repaired, green and not looked at for 33h: owner/repo#2 title 2\n\
+         ap review: repaired, green and not looked at for 30m: owner/repo#1 title 1\n"
+    );
+    // None waits: not a word.
+    let github = open(vec![open_pr(3, "new", "SUCCESS", early)]);
+    assert_eq!(said_at_start(github, reviews), "");
+    // More than five: the rest are counted.
+    let github = open(
+        (20..27)
+            .map(|n| open_pr(n, "new", "SUCCESS", early))
+            .collect(),
+    );
+    let reviews = (20..27).map(|n| look(n, "old", "closed", "repair", early));
+    let said = said_at_start(github, reviews.collect());
+    assert_eq!(said.lines().count(), 6);
+    assert!(said.ends_with("ap review: and 2 more\n"), "{said}");
+}
+// spec: specs/ap/review.md#R24
+#[test]
+fn r24_an_unreadable_github_gives_one_line_and_the_review_starts() {
+    let line = "ap review: repaired heads that wait for a look were not read (github_unreadable)\n";
+    for github in [None, Some(json!({"data": {"r0": null}}))] {
+        assert_eq!(said_at_start(github, vec![]), line);
     }
 }

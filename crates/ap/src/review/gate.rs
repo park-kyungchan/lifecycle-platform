@@ -510,7 +510,7 @@ fn raw_diff(s: &mut impl System, clone: &str, base: &str, head: &str) -> Result<
 /// `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and `review::outside`), or a short error
 /// reason so standing same-family admission fails closed whenever `origin/main` cannot be
 /// refreshed, `base` differs from the merge base, or paths cannot be read (`specs/ap/review.md`
-/// R6, R14, R15). With `only` (`reviews.owner_word_paths`, R24) the same reading matches that list
+/// R6, R14, R15). With `only` (`reviews.owner_word_paths`, R25) the same reading matches that list
 /// alone.
 pub(super) fn matched_guarded_paths(
     s: &mut impl System,

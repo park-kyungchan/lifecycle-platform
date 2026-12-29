@@ -1827,12 +1827,23 @@ impl Policy {
         runtime: Runtime,
         role: &str,
         model: &str,
+        effort: &str,
         accounts: &[String],
     ) -> Result<(), Failure> {
         let named = self.allowed.iter().any(|a| a == model);
-        let barred = self.never.iter().any(|p| glob(p, model));
-        require!(named && !barred => "model_not_allowed", "model");
         let word = runtime.word();
+        let composite = (!effort.is_empty()).then(|| format!("{model}-{effort}"));
+        let scoped_model = format!("{word}/{model}");
+        let scoped_composite = composite.as_deref().map(|c| format!("{word}/{c}"));
+        let barred = self.never.iter().any(|p| {
+            let p_l = p.to_ascii_lowercase();
+            let hit = |cand: &str| glob(p, cand) || glob(&p_l, &cand.to_ascii_lowercase());
+            hit(model)
+                || composite.as_deref().is_some_and(hit)
+                || hit(&scoped_model)
+                || scoped_composite.as_deref().is_some_and(hit)
+        });
+        require!(named && !barred => "model_not_allowed", "model");
         let keys = [
             format!("{word}/{role}"),
             format!("{word}/{model}"),
@@ -2313,7 +2324,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // account is one of `accounts` (`resume_account_differs`).
     let policy = policy_for(s, host)?;
     if let Some(p) = &policy {
-        p.admit(runtime, role, &model, &accounts)?;
+        p.admit(runtime, role, &model, &effort, &accounts)?;
     }
     let has_writable = if host {
         pc::author(role)
