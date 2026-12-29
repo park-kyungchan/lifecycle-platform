@@ -4,7 +4,8 @@
 # Takes the newest <domain>-*.sqlite.gpg (AP_DRILL_DOMAIN, default work) from the rclone remote named in AP_BACKUP_CONFIG
 # (default /etc/agent-platform/backup.json); for a store whose marker names PostgreSQL the newest pg-hot-*.dump.gpg, or
 # pg-<database>-*.dump.gpg when the marker's database is not `corpus`, failing remote_backup_old when the newest remote
-# copy is older than 26 hours (remote_stamp_invalid when its stamp cannot be parsed). On PostgreSQL the dump is restored
+# copy is older than 26 hours, remote_backup_future when its stamp lies more than 1 hour in the future, or
+# remote_stamp_invalid when its stamp cannot be parsed. On PostgreSQL the dump is restored
 # by `ap-pg restore` into a scratch database (owned by ont_engine for `corpus`, by postgres and closed to ont_engine for
 # a private database). It sweeps any stale ap-restore-drill.* directories
 # under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
@@ -314,7 +315,7 @@ if [ -z "$fail_code" ]; then
   fi
 fi
 
-# 1b. Fail if the newest remote backup's UTC stamp is older than 26 hours (or unparseable).
+# 1b. Fail if the newest remote backup's UTC stamp is older than 26 hours, more than 1 hour in the future, or unparseable.
 if [ -z "$fail_code" ]; then
   age_rc=0
   python3 -I - "$remote_file" "$at" <<'PY' || age_rc=$?
@@ -329,12 +330,16 @@ try:
     now = dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
 except ValueError:
     sys.exit(11)
-if (now - stamp).total_seconds() > 26 * 3600:
+age = (now - stamp).total_seconds()
+if age > 26 * 3600:
     sys.exit(10)
+if age < -3600:
+    sys.exit(12)
 PY
   case "$age_rc" in
     0) ;;
     10) fail_code=remote_backup_old ;;
+    12) fail_code=remote_backup_future ;;
     *) fail_code=remote_stamp_invalid ;;
   esac
 fi

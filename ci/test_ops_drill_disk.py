@@ -718,6 +718,37 @@ exec "{self.gpg_bin}" "$@"
         self.assertEqual(bad_summary["code"], "remote_stamp_invalid")
         self.assertNotIn("rclone copyto", self.calls_log.read_text(encoding="utf-8"))
 
+    def test_remote_backup_in_future_more_than_1_hour_fails(self) -> None:
+        db = self.tmp / "future.sqlite"
+        make_work_db(db, heads=2, history=2, action_log=2)
+        sha = sha256_file(db)
+        old_name = f"work-{fresh_stamp(hours_ago=1)}-{sha[:12]}.sqlite.gpg"
+        future_name = f"work-{fresh_stamp(hours_ago=-1, seconds_ago=-120)}-{sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(db, old_name)
+        self.encrypt_to_remote(db, future_name)
+
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "remote_backup_future")
+        self.assertEqual(summary["remote_file"], future_name)
+        self.assertTrue(summary["eval_run_recorded"])
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertNotIn("rclone copyto", calls)
+        self.assertNotIn("gcloud ", calls)
+
+        for p in self.remote_dir.iterdir():
+            p.unlink()
+        self.calls_log.unlink()
+        near_future = f"work-{fresh_stamp(hours_ago=-0.5)}-{sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(db, near_future)
+        proc_ok = self.run_drill()
+        self.assertEqual(proc_ok.returncode, 0, msg=f"out={proc_ok.stdout} err={proc_ok.stderr}")
+        ok_summary = json.loads(proc_ok.stdout.strip())
+        self.assertEqual(ok_summary["status"], "ok")
+        self.assertEqual(ok_summary["remote_file"], near_future)
+
     def test_invalid_shm_base_refuses_exit_2(self) -> None:
         for bad_base in ("", "/", "///", "relative/shm", str(self.tmp / "does-not-exist")):
             proc = self.run_drill({"AP_DRILL_SHM_BASE": bad_base})
@@ -1827,6 +1858,20 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         summary = json.loads(proc.stdout.strip())
         self.assertEqual(summary["code"], "remote_backup_old")
         self.assertEqual(summary["remote_file"], old_name)
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertNotIn("ap-pg restore", calls)
+        self.assertNotIn("rclone copyto", calls)
+
+    def test_pg_remote_backup_in_future_more_than_1_hour_fails_without_restore(self) -> None:
+        tar_path = self.make_pg_tar()
+        sha = sha256_file(tar_path)
+        future_name = f"pg-hot-{fresh_stamp(hours_ago=-2)}-{sha[:12]}.dump.gpg"
+        self.encrypt_to_remote(tar_path, future_name)
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["code"], "remote_backup_future")
+        self.assertEqual(summary["remote_file"], future_name)
         calls = self.calls_log.read_text(encoding="utf-8")
         self.assertNotIn("ap-pg restore", calls)
         self.assertNotIn("rclone copyto", calls)
