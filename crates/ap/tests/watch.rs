@@ -2785,7 +2785,7 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-record-triage", 3_600),
         ("ap-pupil-terms", 86_400),
         ("ap-pupil-texts", 3_600),
-        ("ap-observatory-record", 3_600),
+        ("ap-observatory-record", 300),
     ];
     // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
     let mut f = F::quiet();
@@ -2836,21 +2836,21 @@ fn r11_ap_observatory_record_is_late_only_when_idle_past_three_intervals() {
     let mut f = F::quiet();
     assert_eq!(f.pass()["opened"], json!([]));
 
-    // Installed, last fired 181 min ago, service running now: not late.
+    // Installed, last fired 16 min ago, service running now: not late.
     let mut f = F::quiet();
     f.show(
         "ap-observatory-record.timer",
         &[("LoadState", "loaded"), ("ActiveState", "active")],
     );
     f.trigger_age
-        .insert("ap-observatory-record.timer".into(), 181 * 60);
+        .insert("ap-observatory-record.timer".into(), 16 * 60);
     f.show(
         "ap-observatory-record.service",
         &[("ActiveState", "activating")],
     );
     assert_eq!(f.pass()["opened"], json!([]));
 
-    // Last fired 181 min ago and service rests: late.
+    // Last fired 16 min ago and service rests: late.
     f.show(
         "ap-observatory-record.service",
         &[("ActiveState", "inactive")],
@@ -2858,9 +2858,9 @@ fn r11_ap_observatory_record_is_late_only_when_idle_past_three_intervals() {
     f.at(5);
     assert_eq!(f.pass()["opened"], json!([kt]));
 
-    // Last fired 179 min ago and service rests: not late.
+    // Last fired 14 min ago and service rests: not late.
     f.trigger_age
-        .insert("ap-observatory-record.timer".into(), 179 * 60);
+        .insert("ap-observatory-record.timer".into(), 14 * 60);
     f.at(10);
     assert_eq!(f.pass_close2()["closed"], json!([kt]));
 }

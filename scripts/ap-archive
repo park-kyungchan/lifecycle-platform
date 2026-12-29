@@ -3192,42 +3192,9 @@ def walk_parent(path):
     return fd, parts[-1]
 
 
-def _lease_free(dir_fd, name, st):
-    """Ask via F_SETLEASE(F_WRLCK) on an O_RDONLY|O_NOFOLLOW fd matching `st` whether any other process
-    holds `name` open; unlocks and closes before returning. Returns "free", "absent", "changed",
-    "open" (EAGAIN), or "proc_unreadable" (any other error)."""
-    try:
-        lfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return "absent"
-    except OSError as e:
-        return "changed" if e.errno == errno.ELOOP else "proc_unreadable"
-    leased = False
-    try:
-        lst = os.fstat(lfd)
-        if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino, lst.st_size, lst.st_mtime_ns, lst.st_nlink) != (
-            st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink
-        ):
-            return "changed"
-        fcntl.fcntl(lfd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-        leased = True
-        fcntl.fcntl(lfd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-        leased = False
-        return "free"
-    except OSError as e:
-        return "open" if (not leased and e.errno == errno.EAGAIN) else "proc_unreadable"
-    finally:
-        if leased:
-            try:
-                fcntl.fcntl(lfd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-            except OSError:
-                pass
-        os.close(lfd)
-
-
 def probe(row, held, delete=False, require_single_link=False, require_identity=False):
-    """The state of one manifest file now: "absent", "changed", "open", "proc_unreadable" or "same"; with `delete`,
-    a file found "same" is lease-checked and deleted through the same descriptor of its directory ("deleted")."""
+    """The state of one manifest file now: "absent", "changed", "open" or "same"; with `delete`, a file found "same"
+    is deleted through the same descriptor of its directory, and "deleted" is answered."""
     got = walk_parent(row["path"])
     if isinstance(got, str):
         return got
@@ -3248,9 +3215,6 @@ def probe(row, held, delete=False, require_single_link=False, require_identity=F
             return "open"
         if not delete:
             return "same"
-        lres = _lease_free(fd, name, st)
-        if lres != "free":
-            return lres
         try:
             os.unlink(name, dir_fd=fd)
         except FileNotFoundError:
@@ -3313,6 +3277,10 @@ def remove_dirs(key, rows):
     return removed
 
 
+PRUNE_SESSION_PROC_BATCH = 500
+PRUNE_SESSION_PROC_INTERVAL_S = 1.0
+
+
 def _jsonl_stamps_ok(stamps, skip=()):
     """True when every judged `.jsonl` (not yet deleted) keeps its dev, ino, size and mtime_ns."""
     for rpath, want in stamps.items():
@@ -3336,7 +3304,7 @@ def _jsonl_stamps_ok(stamps, skip=()):
 def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=()):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
-    the delete loop and before the first file, and lease-checking each file before unlink;
+    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
     a failed test stops the session. Directly before the first unlink, the session's `.jsonl` files are listed
     again (`_session_disk_jsonls`), its directory is checked for a repository, `on_before_unlink` runs, and then
     open files and `.jsonl` stamps are checked last before the unlink; if any check fails before the first unlink,
@@ -3366,6 +3334,8 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, o
         for r in todo:
             counts["already_absent" if file_absent(r) else "kept_protected"] += 1
         return 0
+    last_scan = time.monotonic()
+    per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     deleted_paths = set()
     started_marked = False
     for n, r in enumerate(todo):
@@ -3382,8 +3352,14 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, o
             if on_before_unlink is not None:
                 on_before_unlink()
             started_marked = True
-        if n == 0:
+        now_m = time.monotonic()
+        if n == 0 or (
+            per_file
+            or n % PRUNE_SESSION_PROC_BATCH == 0
+            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+        ):
             held = open_inodes()
+            last_scan = now_m
         if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps, deleted_paths):
             if not deleted_paths and on_undo_mark is not None:
                 on_undo_mark()
@@ -4084,7 +4060,6 @@ def do_close(rid, opts):
 
 
 POLICY_RECHECK_INTERVAL_S = 5.0
-PRUNE_SESSION_PROC_INTERVAL_S = 1.0
 _UTC_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:[Zz]|\+00:00)")
 def _parse_utc_time(raw):
     m = _UTC_RE.fullmatch(raw) if isinstance(raw, str) else None
@@ -4256,13 +4231,6 @@ def do_prune_policy(rid, opts):
         try: act = _active_agy_session_ids()
         except Stop: act = None
         return "proc_unreadable" if (act is None or open_inos is None) else ("active" if sid.lower() in act else ("held" if _agy_conv_check(key, db_rel) != "ok" else None))
-    def _db_block(key, db_rel):
-        if not db_rel or isinstance(got := walk_parent(db_rel), str): return "held"
-        fd, name = got
-        try: st = os.stat(name, dir_fd=fd, follow_symlinks=False); lres = _lease_free(fd, name, st) if stat.S_ISREG(st.st_mode) else "changed"
-        except OSError: return "held"
-        finally: os.close(fd)
-        return {"open": "active", "proc_unreadable": "proc_unreadable"}.get(lres, "held") if lres != "free" else ("held" if _agy_conv_check(key, db_rel) != "ok" else None)
     orig_rec, marked = rec, False
     try:
         for key, sid, db_rel, brain_dir, rs in units:
@@ -4294,21 +4262,19 @@ def do_prune_policy(rid, opts):
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
             if not rec.get("prune_begun"): m = dict(rec, prune_begun=policy_key); state.append(m); rec, marked = m, True
-            last_scan, open_inos = time.monotonic(), open_inodes()
+            open_inos = open_inodes()
             if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
             if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
-            stopped = False
+            stopped, last_scan, per_file = False, time.monotonic(), len(todo) <= PRUNE_SESSION_PROC_BATCH
             for n, r in enumerate(todo):
-                now_m, is_db, blk = time.monotonic(), r["path"] == db_rel, None
-                if is_db or (n > 0 and now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S):
-                    last_scan, open_inos = now_m, open_inodes()
-                    blk = "proc_unreadable" if open_inos is None else _live_block(key, sid, db_rel, open_inos)
-                if (blk := blk or (None if is_db else _db_block(key, db_rel))): _keep_reason(blk, todo[n:]); stopped = True; break
+                is_db, now_m = r["path"] == db_rel, time.monotonic()
+                if is_db or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
+                    open_inos, last_scan = open_inodes(), now_m
+                    if (blk := "proc_unreadable" if open_inos is None else _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo[n:]); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1
                 elif s == "deleted": counts["deleted"] += 1; counts["bytes_freed"] += r["size"]
-                elif s == "proc_unreadable": _keep_reason(s, todo[n:]); stopped = True; break
                 else:
                     counts["kept_changed" if s == "changed" else "kept_open"] += 1
                     counts["kept_with_session"] += len(todo) - n - 1; stopped = True; break

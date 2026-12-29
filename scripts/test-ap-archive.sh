@@ -645,37 +645,33 @@ test_a_session_changed_during_its_deletes_stops_and_counts() {
   mkduring() { mk "$P/s.jsonl" '{"s":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1,"cwd":"'"$plain_cwd"'"}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
   record during mkduring
   word w-during granted deletion "ap-archive:session-records:$rid"
-  # R26 scans /proc before the first file only and lease-checks each file directly before unlink,
-  # so a racing watcher no longer wins the gap between a.txt and b.txt. Append to s/b.txt right
-  # after s/a.txt is unlinked inside the same process (still executing the real ap-archive CLI).
-  cat > "$t/during-wrap.py" <<'PY'
-import os, runpy, sys
-tool, a_dir, a_name, b_path = sys.argv[1:5]
-sys.argv = [tool] + sys.argv[5:]
-a_st = os.stat(a_dir)
-a_id = (a_st.st_dev, a_st.st_ino)
-orig_unlink = os.unlink
-fired = [False]
-def spy_unlink(path, *args, **kwargs):
-    res = orig_unlink(path, *args, **kwargs)
-    dfd = kwargs.get("dir_fd")
-    if not fired[0] and path == a_name and dfd is not None:
-        st = os.fstat(dfd)
-        if (st.st_dev, st.st_ino) == a_id:
-            fired[0] = True
-            with open(b_path, "ab") as f:
-                f.write(b"written during the deletes\n")
-    return res
-os.unlink = spy_unlink
-runpy.run_path(tool, run_name="__main__")
-PY
+  # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
+  # between the delete of a.txt and the test of b.txt.
+  python3 -I -c '
+import os, sys
+base, target = sys.argv[1], sys.argv[2]
+for pid in range(1000, 1300):
+    d = os.path.join(base, str(pid), "fd"); os.makedirs(d)
+    for n in range(100):
+        os.symlink(target, os.path.join(d, str(n)))' "$t/proc-big" "$t/recipient.pub"
+  rm -f "$t/watch.ready" "$t/watch.done"
+  python3 -I -c '
+import os, sys, time
+a, b, ready, done = sys.argv[1:5]
+open(ready, "w").close()
+end = time.time() + 100
+while os.path.lexists(a):
+    if time.time() > end:
+        sys.exit(1)
+    time.sleep(0.0002)
+with open(b, "ab") as f:
+    f.write(b"written during the deletes\n")
+open(done, "w").close()' "$P/s/a.txt" "$P/s/b.txt" "$t/watch.ready" "$t/watch.done" &
+  local watcher=$!
+  while [ ! -e "$t/watch.ready" ]; do sleep 0.05; done
   freed=$(( $(stat -c %s "$P/s/a.txt") + $(stat -c %s "$P/t.jsonl") + $(stat -c %s "$P/t/c.txt") ))
-  reset
-  timeout 120 python3 -I -B "$t/during-wrap.py" "$tool" "$P/s" "a.txt" "$P/s/b.txt" \
-    prune "$rid" --owner-word w-during --client lead-cli --agent lead-agent --session sess-1 > "$t/out" 2> "$t/err"
-  rc=$?; cat "$t/out" "$t/err" >> "$t/all-output"
-  line=$(out)
-  { [ "$rc" -eq 0 ] && grep -q "written during the deletes" "$P/s/b.txt" && [ "$(counts "$line")" = "3 1 0 1 0 $freed" ] && [ ! -e "$P/s/a.txt" ] && [ -f "$P/s/b.txt" ] && [ -f "$P/s.jsonl" ] \
+  reset; AP_ARCHIVE_PROC=$t/proc-big pr w-during; line=$(out); wait "$watcher"
+  { [ "$rc" -eq 0 ] && [ -e "$t/watch.done" ] && [ "$(counts "$line")" = "3 1 0 1 0 $freed" ] && [ ! -e "$P/s/a.txt" ] && [ -f "$P/s/b.txt" ] && [ -f "$P/s.jsonl" ] \
     && [ ! -e "$P/t.jsonl" ] && [ ! -e "$P/t" ] && [ -d "$P/s" ]; } \
     && ok "a file changed during its session's deletes: the session stops (a.txt deleted stays gone, b.txt kept_changed, s.jsonl kept_with_session); the next session t is deleted" || bad "during rc=$rc $line $(ls -A "$P" "$P/s" 2> /dev/null | tr '\n' ' ')"
 }

@@ -2,14 +2,10 @@
 """Attack tests for session-record and rule-P protections in scripts/ap-archive.
 Each test guards against one distinct break in scripts/ap-archive.
 No network, no real roots, scratch dirs only."""
-import errno
-import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -779,50 +775,6 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(rec["kept_held"], 2, rec)
         self.assertTrue(os.path.exists(j), "deleted session .jsonl despite held-paths.json")
         self.assertTrue(os.path.exists(b_txt), "deleted remaining session file despite held-paths.json")
-
-    def _run_prune(self, ap, rid, *extra):
-        wid = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "w-lease"}
-        states, orig_cls = [], ap.State
-        try:
-            with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
-                 mock.patch.object(ap, "State", side_effect=lambda: (s := orig_cls(), states.append(s), s)[0]), \
-                 mock.patch.object(ap, "find_word", return_value=(wid, {"status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}"}, 55)), \
-                 mock.patch.object(ap, "ont_read", return_value={"valid": True}), \
-                 mock.patch.object(ap, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
-                for c in extra: c.__enter__()
-                try: return ap.do_prune(rid, {"--owner-word": "w-lease", "--client": "c", "--agent": "a", "--session": "s"})
-                finally:
-                    for c in reversed(extra): c.__exit__(None, None, None)
-        finally:
-            for s in states: s.unlock()
-
-    def test_prune_session_lease_blocks_late_open_and_error_and_bounds_scans(self):
-        ap, cwd = _load_mod("ap_archive_mod", TOOL), self.neutral_cwd()
-        self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}], extra_files={f"f{i:03d}.txt": "x\n" for i in range(299)})
-        rid, scans, orig_open = self.e.upload_and_verify("session-records"), [0], ap.open_inodes
-        rec = self._run_prune(ap, rid, mock.patch.object(ap, "open_inodes", side_effect=lambda: (scans.__setitem__(0, scans[0] + 1) or orig_open())))
-        self.assertEqual((rec["deleted"], scans[0]), (300, 3), rec)
-        for mode in ("reader", "mmap", "error"):
-            with self.subTest(mode=mode):
-                self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}], extra_files={"a.txt": "aaaa\n", "b.txt": "bbbb\n"})
-                rid, bpath = self.e.upload_and_verify("session-records"), os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1", "b.txt")
-                holder, unlinks, orig_probe, orig_fcntl = [], [0], ap.probe, fcntl.fcntl
-                def spy_probe(row, held, delete=False):
-                    res = orig_probe(row, held, delete=delete)
-                    if delete and res == "deleted":
-                        unlinks[0] += 1
-                        if mode != "error" and unlinks[0] == 1:
-                            p = subprocess.Popen([sys.executable, "-c", "import mmap,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); " + ("m=mmap.mmap(fd,0,access=mmap.ACCESS_READ); os.close(fd); " if mode == "mmap" else "") + "print('r',flush=True); sys.stdin.readline()", bpath], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-                            assert p.stdout.readline().strip() == "r"; holder.append(p)
-                    return res
-                def spy_fcntl(fd, cmd, arg=0):
-                    if mode == "error" and cmd == fcntl.F_SETLEASE: raise OSError(errno.EOPNOTSUPP, "no lease")
-                    return orig_fcntl(fd, cmd, arg)
-                try: rec = self._run_prune(ap, rid, mock.patch.object(ap, "probe", side_effect=spy_probe), mock.patch.object(ap.fcntl, "fcntl", side_effect=spy_fcntl))
-                finally:
-                    for p in holder: p.stdin.close(); p.stdout.close(); p.wait(timeout=5)
-                self.assertTrue(os.path.exists(bpath), rec)
-                self.assertEqual((rec["deleted"], rec["kept_open"], rec["kept_with_session"]), (0, 1, 2) if mode == "error" else (1, 1, 1), rec)
 
 
 if __name__ == "__main__":
