@@ -906,7 +906,7 @@ pub fn search_every(
     kind: &str,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, None, None, (page, true), None)
+    every_page(s, store, kind, None, None, (page, true))
 }
 /// Every head of `kind` matching `filter` (none: all), with optional `select` projection,
 /// paging from `BULK_PAGE` and halving on `output_too_large` or `timeout` as `search_every` does.
@@ -917,28 +917,7 @@ pub fn search_every_filtered(
     filter: Option<Value>,
     select: Option<&[&str]>,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, select, (BULK_PAGE, true), None)
-}
-/// Like `search_every_filtered`, keeping every page call (and any `store_busy` retry) within
-/// `deadline` (at most 5 s per call; stops when less than 1,000 ms remain, matching
-/// `door::service::CLIENT_MIN_MS`).
-pub fn search_every_filtered_within(
-    s: &mut impl System,
-    store: Option<&str>,
-    kind: &str,
-    filter: Option<Value>,
-    select: Option<&[&str]>,
-    deadline: std::time::Instant,
-) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(
-        s,
-        store,
-        kind,
-        filter,
-        select,
-        (BULK_PAGE, true),
-        Some(deadline),
-    )
+    every_page(s, store, kind, filter, select, (BULK_PAGE, true))
 }
 /// Every head of `kind` the filter `filter` matches (none: every head), page by page (`page` objects a page, never
 /// halved), read and counted as `search_every` reads them (`specs/ap/clause.md` R9).
@@ -949,7 +928,7 @@ pub fn search_every_where(
     filter: Option<Value>,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, None, (page, false), None)
+    every_page(s, store, kind, filter, None, (page, false))
 }
 /// Every page of `kind` from `page` objects a page; with `halving`, a page that fails as `halves` names it is asked
 /// again with half the limit.
@@ -960,7 +939,6 @@ fn every_page(
     filter: Option<Value>,
     select: Option<&[&str]>,
     (page, halving): (u64, bool),
-    deadline: Option<std::time::Instant>,
 ) -> Result<(Vec<Found>, bool), Failure> {
     let mut limit = page;
     let mut q = json!({"object_type": kind, "limit": limit});
@@ -972,40 +950,15 @@ fn every_page(
     }
     let mut found = vec![];
     let mut qualified = true;
-    let mut retried = false;
     loop {
         q["limit"] = json!(limit);
-        let answer = match deadline {
-            None => call_in(s, store, &["search"], &q, (1, 5_000)),
-            Some(d) => {
-                let left = d.saturating_duration_since(s.now()).as_millis();
-                if left < 1_000 {
-                    return Err(error("timeout", kind));
-                }
-                let ms = u64::try_from(left.min(5_000)).unwrap_or(5_000);
-                call_in(s, store, &["search"], &q, (0, ms))
-            }
-        };
-        let v = match answer {
-            Err(f)
-                if !retried
-                    && deadline.is_some_and(|d| {
-                        d.saturating_duration_since(s.now() + WAIT).as_millis() >= 1_000
-                    })
-                    && f.code == REFUSED
-                    && f.detail["code"] == "store_busy" =>
-            {
-                retried = true;
-                s.pause(WAIT);
-                continue;
-            }
+        let v = match call_in(s, store, &["search"], &q, (1, 5_000)) {
             Err(f) if halving && halves(&f, true) && limit > 1 => {
                 limit = (limit / 2).max(1);
                 continue;
             }
             other => other?,
         };
-        retried = false;
         let r = &v["result"];
         qualified &= r["basis"]["qualified"] == true;
         for o in r["objects"]

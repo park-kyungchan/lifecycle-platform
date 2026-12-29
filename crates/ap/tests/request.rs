@@ -286,11 +286,6 @@ impl F {
             json!({
                 "action_id": action_id,
                 "action_type": action,
-                "actor": {
-                    "agent": agent,
-                    "session": body["session"],
-                    "role": body["role"],
-                },
                 "outcome": "applied",
                 "edits": edits,
             }),
@@ -2119,8 +2114,8 @@ fn r27_a_typed_prompt_is_recorded_verified_and_unrouted() {
         [
             "apply record_request",
             "search request",
-            "search intent",
-            "search request"
+            "search request",
+            "search intent"
         ]
     );
     let action = &f.calls[0].1;
@@ -2367,8 +2362,8 @@ fn r27_pre_flush_human_prompt_records_at_wall_and_non_human_inputs_skip() {
             [
                 "apply record_request",
                 "search request",
-                "search intent",
-                "search request"
+                "search request",
+                "search intent"
             ],
             "{name}"
         );
@@ -3215,7 +3210,7 @@ fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_o
     let mut wrapped = FailSearch {
         inner: f,
         searches: 0,
-        fail_on: 3,
+        fail_on: 2,
     };
     assert_eq!(
         hook(&mut wrapped, None, &submitted("second queued msg")),
@@ -6275,12 +6270,12 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         [
             "apply record_request",
             "search request",
-            "search intent",
-            "search request"
+            "search request",
+            "search intent"
         ]
     );
-    assert_eq!(f.calls[3].1["limit"], 1000);
-    let prompt_unverified = f.calls[3].1["where"]["all"].clone();
+    assert_eq!(f.calls[2].1["limit"], 1000);
+    let prompt_unverified = f.calls[2].1["where"]["all"].clone();
     assert_eq!(
         prompt_unverified,
         json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
@@ -6478,7 +6473,7 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     let mut failing_prompt = FailSearch {
         inner: failing_agy.inner,
         searches: 0,
-        fail_on: 3,
+        fail_on: 2,
     };
     assert_eq!(
         hook(&mut failing_prompt, None, &submitted("fresh msg")),
@@ -8472,645 +8467,285 @@ fn r30_antigravity_stop_accepts_line_slightly_after_hook_clock() {
 // spec: specs/ap/request.md#R28
 // spec: specs/ap/request.md#R30
 #[test]
-fn route_by_lead_routes_single_open_intent_and_skips_unsafe_cases() {
+fn route_by_lead_routes_new_prompt_for_single_open_intent_only() {
     let lead = |f: &mut F, key: &str, status: &str, session: &str| {
         f.objects.insert(
             key.into(),
             json!({"object_type": "intent", "status": status, "lead_session": session}),
         );
     };
-    let routed_msg = "routed to i1; route it again only if it belongs elsewhere";
-
-    // 1. One open intent (draft, assumed, confirmed) routes Claude hook prompt and ignores closed/retired.
+    let routed_msg = |key: &str, intent: &str, at: Option<&str>| match at {
+        Some(at) => format!(
+            "ap request: recorded {key} (verified, routed to {intent}; route it again only if it belongs elsewhere) by the hook. Do not record this message again: supersede it with your kind and reading and \"words_from\":{{\"record\":{:?},\"at\":\"{at}\"}}.",
+            hooked()
+        ),
+        None => format!(
+            "ap request: recorded {key} (unverified, routed to {intent}; route it again only if it belongs elsewhere) by the hook. Do not record this message again: supersede it with your kind and reading."
+        ),
+    };
+    // One open intent (draft/assumed/confirmed) beside closed ones routes; closed alone does not.
     for status in ["draft", "assumed", "confirmed"] {
         let mut f = holding(&[typed(T, "hello")]);
         lead(&mut f, "i1", status, "sess-1");
         lead(&mut f, "i-met", "met", "sess-1");
         lead(&mut f, "i-ret", "retired", "sess-1");
-        let line = hook(&mut f, None, &submitted("hello")).unwrap();
-        assert!(line.contains(routed_msg), "{status}: {line}");
-        assert!(!line.contains("op route, request rq3"), "{status}: {line}");
+        assert_eq!(
+            hook(&mut f, None, &submitted("hello")),
+            Some(routed_msg("rq3", "i1", Some(AT))),
+            "{status}"
+        );
         let r = f.request("rq3");
         assert_eq!(
             (&r["route"], &r["subject"]),
             (&json!("subject"), &oid("intent", "i1"))
         );
-        assert_eq!(r["words_verified"], true);
-        let apply = f
-            .calls
-            .iter()
-            .find(|(_, b)| b["action_type"] == "route_request")
-            .unwrap();
-        assert_eq!(
-            apply.1["request_id"],
-            "hook-r-cf5184dac80235d4f1db99f7e806f2ea"
-        );
     }
-
-    // 2. Closed/retired only, none, or two open intents leave the request unrouted.
-    for intents in [
-        vec![("i-met", "met"), ("i-ret", "retired")],
-        vec![],
-        vec![("i1", "draft"), ("i2", "confirmed")],
-    ] {
-        let mut f = holding(&[typed(T, "hello")]);
-        for (k, st) in &intents {
-            lead(&mut f, k, st, "sess-1");
-        }
-        let line = hook(&mut f, None, &submitted("hello")).unwrap();
-        assert_eq!(line, recorded("rq3", AT), "{intents:?}");
-        assert_eq!(f.request("rq3")["route"], "unrouted", "{intents:?}");
-    }
-
-    // 3. Antigravity PreInvocation routes to the single open intent and prints the notice.
-    let mut f = F::new();
-    f.wall = wall_at("2026-11-16T05:00:00Z");
-    lead(&mut f, "i1", "confirmed", "conv-1");
-    let msg = injected(&mut f, &agy_record(), "hello agy");
-    assert!(msg.contains(routed_msg), "{msg}");
-    assert_eq!(f.request("rq3")["subject"], oid("intent", "i1"));
-
-    // 4. Failed or unqualified intent search leaves the recorded request unrouted quietly.
-    struct MockIntent {
-        inner: F,
-        busy: bool,
-        unqualified: bool,
-    }
-    impl System for MockIntent {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("search") && b["object_type"] == "intent" {
-                assert!(
-                    ms <= 5_000,
-                    "route_by_lead search timeout not bounded: {ms}"
-                );
-                if self.busy {
-                    return refused("store_busy");
-                }
-                if self.unqualified {
-                    self.inner.unqualified = true;
-                    let r = self.inner.call(p, a, b, ms);
-                    self.inner.unqualified = false;
-                    return r;
-                }
-            }
-            self.inner.call(p, a, b, ms)
-        }
-        fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
-            self.inner.read(p)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
-        }
-        fn home(&self) -> Option<std::path::PathBuf> {
-            self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
-        }
-        fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
-        }
-        fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-    for (busy, unqualified) in [(false, true), (true, false)] {
-        let mut w = MockIntent {
-            inner: holding(&[typed(T, "hello")]),
-            busy,
-            unqualified,
-        };
-        lead(&mut w.inner, "i1", "draft", "sess-1");
-        assert_eq!(
-            hook(&mut w, None, &submitted("hello")),
-            Some(recorded("rq3", AT))
-        );
-        assert_eq!(w.inner.request("rq3")["route"], "unrouted");
-        assert_eq!(w.inner.pauses, 0, "route_by_lead must not retry");
-    }
-
-    // 5. Stop routes unrouted hook requests, skips already-routed and non-hook (words_from/agent)
-    //    requests, and advises only on requests still unrouted; second firing writes nothing more.
-    let log_creator = |f: &mut F, key: &str, action_type: &str, agent: &str| {
-        f.applied_log.insert(
-            key.to_owned(),
-            json!({
-                "action_id": key,
-                "action_type": action_type,
-                "actor": {"agent": agent, "session": "sess-1", "role": "lead"},
-                "outcome": "applied",
-                "edits": [],
-            }),
-        );
-    };
-    let mut f = F::new();
-    let hook_r = f.create(&json!({"words": "w1", "words_verified": false, "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's.", "kind": "order", "topic": "t", "said_at": "2026-11-16T01:00:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &hook_r, "record_request", "hook");
-    let done_r = f.create(&json!({"words": "w2", "words_verified": true, "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's.", "kind": "order", "topic": "t", "said_at": "2026-11-16T01:01:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &done_r, "record_request", "hook");
-    run(
-        &mut f,
-        &json!({"op": "route", "request_id": "m0", "agent": "lead", "session": "sess-1", "request": done_r, "aside": "manual"}),
-    );
-    let agent_r = said(&mut f, "ag", "sess-1", "2026-11-16T01:02:00Z");
-    log_creator(&mut f, &agent_r, "record_request", "lead");
-    lead(&mut f, "i1", "confirmed", "sess-1");
+    // None open -> unrouted, byte-for-byte origin/main notice.
+    let mut f = holding(&[typed(T, "hello")]);
+    lead(&mut f, "i-met", "met", "sess-1");
     assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &[&agent_r]))
+        hook(&mut f, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
     );
-    assert_eq!(f.request(&hook_r)["subject"], oid("intent", "i1"));
-    assert_eq!(f.request(&done_r)["route"], "aside");
-    assert_eq!(f.request(&agent_r)["route"], "unrouted");
-    let writes = f.writes();
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    // Two open intents -> unrouted.
+    let mut f = holding(&[typed(T, "hello")]);
+    lead(&mut f, "i1", "draft", "sess-1");
+    lead(&mut f, "i2", "confirmed", "sess-1");
     assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &[&agent_r]))
+        hook(&mut f, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
     );
-    assert_eq!(f.writes(), writes);
-
-    // 6. Antigravity Stop returns `{}` when the only unrouted hook request was routed by lead.
-    let mut f = F::new();
-    let agy_r = f.create(&json!({"words": "a1", "words_verified": false, "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's.", "kind": "order", "topic": "t", "said_at": "2026-11-16T01:00:00Z", "session": "conv-1"}));
-    log_creator(&mut f, &agy_r, "record_request", "hook");
-    lead(&mut f, "i1", "confirmed", "conv-1");
-    let stop = json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": agy_record()});
-    assert_eq!(hook(&mut f, None, &stop), Some("{}".to_owned()));
-    assert_eq!(f.request(&agy_r)["subject"], oid("intent", "i1"));
-}
-
-// spec: specs/ap/request.md#R27
-// spec: specs/ap/request.md#R28
-#[test]
-fn route_by_lead_checks_creator_log_and_continuation_and_command_reading() {
-    let hook_reading = "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
-    let lead = |f: &mut F, key: &str, status: &str, session: &str| {
-        f.objects.insert(
-            key.into(),
-            json!({"object_type": "intent", "status": status, "lead_session": session}),
-        );
-    };
-    let log_creator = |f: &mut F, key: &str, action_type: &str, agent: &str| {
-        f.applied_log.insert(
-            key.to_owned(),
-            json!({
-                "action_id": key,
-                "action_type": action_type,
-                "actor": {"agent": agent, "session": "sess-1", "role": "lead"},
-                "outcome": "applied",
-                "edits": [],
-            }),
-        );
-    };
-
-    // 1. Agent-recorded and agent-superseded requests keeping HOOK_READING stay unrouted on Stop;
-    //    missing log row also fails closed; hook-created command prompt routes on Stop.
-    let mut f = F::new();
-    let rec_agent = f.create(&json!({"words": "a", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:00:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &rec_agent, "record_request", "lead");
-    let sup_agent = f.create(&json!({"words": "b", "words_verified": true, "reading": hook_reading, "kind": "decision", "topic": "t", "said_at": "2026-11-16T01:01:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &sup_agent, "supersede_request", "lead");
-    let no_log = f.create(&json!({"words": "c", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:02:00Z", "session": "sess-1"}));
-    let cmd_hook = f.create(&json!({"words": "d", "words_verified": true, "reading": format!("{hook_reading} Command: /plan."), "kind": "order", "topic": "t", "said_at": "2026-11-16T01:03:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &cmd_hook, "supersede_request", "hook");
-    lead(&mut f, "i1", "confirmed", "sess-1");
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    // Continuation (more than one page of intents for session) -> unrouted.
+    let mut f = holding(&[typed(T, "hello")]);
+    lead(&mut f, "i1", "draft", "sess-1");
+    for n in 0..16 {
+        lead(&mut f, &format!("c{n}"), "met", "sess-1");
+    }
     assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(3, &[&rec_agent, &sup_agent, &no_log]))
+        hook(&mut f, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
     );
-    assert_eq!(f.request(&rec_agent)["route"], "unrouted");
-    assert_eq!(f.request(&sup_agent)["route"], "unrouted");
-    assert_eq!(f.request(&no_log)["route"], "unrouted");
-    assert_eq!(f.request(&cmd_hook)["subject"], oid("intent", "i1"));
-
-    // 2. Failed ont log fails closed (nothing routed).
-    let mut f = F::new();
-    f.fail_log = true;
-    let hook_r = f.create(&json!({"words": "x", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:00:00Z", "session": "sess-1"}));
-    log_creator(&mut f, &hook_r, "record_request", "hook");
-    lead(&mut f, "i1", "confirmed", "sess-1");
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &[&hook_r]))
-    );
-    assert_eq!(f.request(&hook_r)["route"], "unrouted");
-
-    // 3. Multi-page intent search: two open across pages, closed on page 2, missing continuation, looping continuation.
-    struct PagedIntent {
-        inner: F,
-        pages: Vec<Value>,
-        page: usize,
-    }
-    impl System for PagedIntent {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("search") && b["object_type"] == "intent" {
-                let res = self.pages[self.page].clone();
-                self.page += 1;
-                return ok(res);
-            }
-            self.inner.call(p, a, b, ms)
-        }
-        fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
-            self.inner.read(p)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
-        }
-        fn home(&self) -> Option<std::path::PathBuf> {
-            self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
-        }
-        fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
-        }
-        fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-    let intent_obj = |k: &str, status: &str| {
-        json!({"id": oid("intent", k), "head": {"fields": {
-            "status": {"kind": "value", "value": status},
-            "lead_session": {"kind": "value", "value": "sess-1"}
-        }}})
-    };
-    let two_pages_two_open = vec![
-        json!({"basis": {"qualified": true}, "objects": [intent_obj("i1", "draft")], "continuation": "p2"}),
-        json!({"basis": {"qualified": true}, "objects": [intent_obj("i2", "confirmed")], "continuation": null}),
-    ];
-    let two_pages_one_open = vec![
-        json!({"basis": {"qualified": true}, "objects": [intent_obj("i1", "draft")], "continuation": "p2"}),
-        json!({"basis": {"qualified": true}, "objects": [intent_obj("i2", "met")], "continuation": null}),
-    ];
-    let missing_cont =
-        vec![json!({"basis": {"qualified": true}, "objects": [intent_obj("i1", "draft")]})];
-    let looping_cont = vec![
-        json!({"basis": {"qualified": true}, "objects": [intent_obj("i1", "draft")], "continuation": "loop"}),
-        json!({"basis": {"qualified": true}, "objects": [], "continuation": "loop"}),
-    ];
-    for (pages, expected_route, expected_pages) in [
-        (two_pages_two_open, "unrouted", 2),
-        (two_pages_one_open, "subject", 2),
-        (missing_cont, "unrouted", 1),
-        (looping_cont, "unrouted", 2),
-    ] {
-        let mut w = PagedIntent {
-            inner: holding(&[typed(T, "hello")]),
-            pages,
-            page: 0,
-        };
-        lead(&mut w.inner, "i1", "draft", "sess-1");
-        let line = hook(&mut w, None, &submitted("hello")).unwrap();
-        assert_eq!(w.page, expected_pages);
-        assert_eq!(w.inner.request("rq3")["route"], expected_route);
-        if expected_route == "subject" {
-            assert!(line.contains("routed to i1"), "{line}");
-        } else {
-            assert_eq!(line, recorded("rq3", AT));
-        }
-    }
-
-    // 4. Stop with partial failure across multiple requests: error stays advised, already_applied and applied drop.
-    struct PartialRoute {
-        inner: F,
-        fail_key: String,
-        already_key: String,
-    }
-    impl System for PartialRoute {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("action")
-                && b["action_type"] == "route_request"
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    // Unqualified intent search answer -> unrouted.
+    let mut f = holding(&[typed(T, "hello")]);
+    lead(&mut f, "i1", "draft", "sess-1");
+    struct UnqIntent(F);
+    impl System for UnqIntent {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            let mut ans = self.0.call(p, a, i, ms);
+            if a.iter().any(|x| x == "search")
+                && i["object_type"] == "intent"
+                && let Ok(reply) = &mut ans
+                && let Ok(mut v) = serde_json::from_slice::<Value>(&reply.stdout)
             {
-                let key = b["parameters"]["request"]["native_key"]
-                    .as_str()
-                    .unwrap_or_default();
-                if key == self.fail_key {
-                    return refused("store_busy");
-                }
-                if key == self.already_key {
-                    return ok(json!({"outcome": "already_applied", "edits": []}));
-                }
+                v["result"]["basis"]["qualified"] = json!(false);
+                reply.stdout = v.to_string().into_bytes();
+                reply.bytes = reply.stdout.clone();
             }
-            self.inner.call(p, a, b, ms)
+            ans
         }
         fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
-            self.inner.read(p)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
+            self.0.read(p)
         }
         fn home(&self) -> Option<std::path::PathBuf> {
-            self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
-        }
-        fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
+            self.0.home()
         }
         fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-    let mut f = F::new();
-    let r_ok = f.create(&json!({"words": "ok", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:00:00Z", "session": "sess-1"}));
-    let r_already = f.create(&json!({"words": "al", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:01:00Z", "session": "sess-1"}));
-    let r_fail = f.create(&json!({"words": "fl", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": "2026-11-16T01:02:00Z", "session": "sess-1"}));
-    for k in [&r_ok, &r_already, &r_fail] {
-        log_creator(&mut f, k, "record_request", "hook");
-    }
-    lead(&mut f, "i1", "confirmed", "sess-1");
-    let mut w = PartialRoute {
-        inner: f,
-        fail_key: r_fail.clone(),
-        already_key: r_already.clone(),
-    };
-    assert_eq!(
-        hook(&mut w, None, &stopped("sess-1")),
-        Some(advisory(1, &[&r_fail]))
-    );
-    assert_eq!(w.inner.request(&r_ok)["subject"], oid("intent", "i1"));
-    assert_eq!(w.inner.request(&r_fail)["route"], "unrouted");
-
-    // 5. Stop skips a route_lost request produced by settling during the same Stop call (even when
-    //    its action log confirms `actor.agent == "hook"`).
-    struct FailCarryRoute {
-        inner: F,
-        routed_to_i1: usize,
-    }
-    impl System for FailCarryRoute {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("action")
-                && b["action_type"] == "route_request"
-            {
-                if b["parameters"]["subject"] == oid("intent", "old-i") {
-                    return refused("unknown_subject");
-                }
-                if b["parameters"]["subject"] == oid("intent", "i1") {
-                    self.routed_to_i1 += 1;
-                }
-            }
-            let out = self.inner.call(p, a, b, ms);
-            if a.first().map(String::as_str) == Some("action")
-                && b["action_type"] == "supersede_request"
-                && let Ok(ref reply) = out
-                && let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes)
-                && let Some(new_key) = v["result"]["edits"]
-                    .as_array()
-                    .and_then(|es| es.iter().find(|e| e["change"] == "initial"))
-                    .and_then(|e| e["id"]["native_key"].as_str())
-            {
-                self.inner.applied_log.insert(
-                    new_key.to_owned(),
-                    json!({
-                        "action_id": new_key,
-                        "action_type": "supersede_request",
-                        "actor": {"agent": "hook", "session": "sess-1", "role": "lead"},
-                        "outcome": "applied",
-                        "edits": [],
-                    }),
-                );
-            }
-            out
-        }
-        fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
-            self.inner.read(p)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
-        }
-        fn home(&self) -> Option<std::path::PathBuf> {
-            self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
+            self.0.environment()
         }
         fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
-        }
-        fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-    let mut f = holding(&[typed(T, "carry me")]);
-    let old_r = f.create(&json!({"words": "carry me", "words_verified": false, "reading": hook_reading, "kind": "order", "topic": "t", "said_at": format!("{AT}Z"), "session": "sess-1"}));
-    f.objects.get_mut(&old_r).unwrap()["route"] = json!("subject");
-    f.objects.get_mut(&old_r).unwrap()["subject"] = oid("intent", "old-i");
-    lead(&mut f, "i1", "confirmed", "sess-1");
-    let mut w = FailCarryRoute {
-        inner: f,
-        routed_to_i1: 0,
-    };
-    let msg = hook(&mut w, None, &stopped("sess-1")).unwrap();
-    let new_r = w
-        .inner
-        .requests()
-        .into_iter()
-        .find(|(_, o)| o["status"] == "current")
-        .unwrap()
-        .0;
-    assert_eq!(msg, advisory(1, &[new_r]));
-    assert_eq!(w.inner.request(new_r)["route"], "unrouted");
-    assert_eq!(w.routed_to_i1, 0);
-}
-
-// spec: specs/ap/request.md#R27
-// spec: specs/ap/request.md#R28
-#[test]
-fn route_by_lead_and_settle_respect_hook_budget_and_door_min_ms() {
-    struct ClockHook {
-        inner: F,
-        clock: std::time::Instant,
-        advance_after_readback: std::time::Duration,
-        advance_after_intent: std::time::Duration,
-        intent_ms: Vec<u64>,
-        settle_search_ms: Vec<u64>,
-        route_calls: usize,
-        readback_done: bool,
-    }
-    impl System for ClockHook {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            let cmd = a.first().map(String::as_str);
-            if cmd == Some("search") && b["object_type"] == "intent" {
-                self.intent_ms.push(ms);
-                let out = self.inner.call(p, a, b, ms);
-                self.clock += self.advance_after_intent;
-                return out;
-            }
-            if cmd == Some("search") && b["object_type"] == "request" {
-                let is_unverified = b["where"]["all"]
-                    .as_array()
-                    .is_some_and(|xs| xs.iter().any(|c| c["eq"][0] == "words_verified"));
-                if is_unverified {
-                    self.settle_search_ms.push(ms);
-                } else {
-                    self.readback_done = true;
-                }
-                let out = self.inner.call(p, a, b, ms);
-                if self.readback_done && !is_unverified {
-                    self.clock += self.advance_after_readback;
-                }
-                return out;
-            }
-            if cmd == Some("action") && b["action_type"] == "route_request" {
-                self.route_calls += 1;
-            }
-            self.inner.call(p, a, b, ms)
+            self.0.wall()
         }
         fn now(&self) -> std::time::Instant {
-            self.clock
+            self.0.now()
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+    }
+    let mut u = UnqIntent(f);
+    assert_eq!(
+        hook(&mut u, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
+    );
+    assert_eq!(u.0.request("rq3")["route"], "unrouted");
+    // Antigravity PreInvocation routes when one open intent matches conversationId; Stop is unchanged.
+    let agy_pre = |sid: &str, text: &str| {
+        json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": sid,
+            "lastUserInput": text,
+            "workspacePaths": ["/root/workspace/work/ws-a"],
+        })
+    };
+    let mut f = F::new();
+    lead(&mut f, "i1", "assumed", "agy-1");
+    let out: Value =
+        serde_json::from_str(&hook(&mut f, None, &agy_pre("agy-1", "hi")).unwrap()).unwrap();
+    let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.contains(
+            "recorded rq3 (unverified, routed to i1; route it again only if it belongs elsewhere)"
+        ),
+        "{msg}"
+    );
+    assert_eq!(f.request("rq3")["subject"], oid("intent", "i1"));
+    // Older unrouted request is NOT routed by Claude Code Stop or Antigravity Stop.
+    let mut f = F::new();
+    lead(&mut f, "i1", "draft", "sess-1");
+    f.objects.insert(
+        "old".into(),
+        json!({"object_type": "request", "session": "sess-1", "status": "current", "route": "unrouted", "said_at": "2026-11-16T10:00:00Z", "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's."}),
+    );
+    assert_eq!(
+        hook(
+            &mut f,
+            None,
+            &json!({"hook_event_name": "Stop", "session_id": "sess-1"})
+        ),
+        Some(r#"{"systemMessage":"ap request: 1 unrouted request(s) of this session: old. Route each (op route) or set it aside."}"#.to_owned())
+    );
+    assert_eq!(f.request("old")["route"], "unrouted");
+    let mut f = F::new();
+    lead(&mut f, "i1", "draft", "agy-1");
+    f.objects.insert(
+        "old".into(),
+        json!({"object_type": "request", "session": "agy-1", "status": "current", "route": "unrouted", "said_at": "2026-11-16T10:00:00Z", "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's."}),
+    );
+    let stop: Value = serde_json::from_str(
+        &hook(
+            &mut f,
+            None,
+            &json!({"hookEventName": "Stop", "conversationId": "agy-1"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stop["decision"], "allow");
+    assert_eq!(f.request("old")["route"], "unrouted");
+}
+
+// spec: specs/ap/request.md#R27
+#[test]
+fn route_by_lead_handles_failures_timeout_and_elapsed_budget() {
+    struct Wrap {
+        inner: F,
+        elapsed: std::time::Duration,
+        fail_intent_search: bool,
+        fail_route: bool,
+        intent_ms: Vec<u64>,
+        route_ms: Vec<u64>,
+    }
+    impl System for Wrap {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            let is_intent = a.iter().any(|x| x == "search") && i["object_type"] == "intent";
+            let is_route = i["action_type"] == "route_request";
+            if is_intent {
+                self.intent_ms.push(ms);
+                if self.fail_intent_search {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+            }
+            if is_route {
+                self.route_ms.push(ms);
+                if self.fail_route {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+            }
+            self.inner.call(p, a, i, ms)
         }
         fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
             self.inner.read(p)
         }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
-        }
         fn home(&self) -> Option<std::path::PathBuf> {
             self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
-        }
-        fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
         }
         fn environment(&self) -> Vec<(String, String)> {
             self.inner.environment()
         }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn now(&self) -> std::time::Instant {
+            let now = self.inner.now();
+            if self.elapsed > std::time::Duration::ZERO
+                && self.inner.names().iter().any(|n| n == "search request")
+            {
+                now + self.elapsed
+            } else {
+                now
+            }
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
     }
-
-    // 1. Less than 1,000 ms left after read-back skips route_by_lead (door CLIENT_MIN_MS floor) and settling.
-    let mut f = holding(&[typed(T, "hello")]);
-    f.objects.insert(
-        "i1".into(),
-        json!({"object_type": "intent", "status": "confirmed", "lead_session": "sess-1"}),
-    );
-    let mut w = ClockHook {
-        inner: f,
-        clock: std::time::Instant::now(),
-        advance_after_readback: std::time::Duration::from_millis(24_500),
-        advance_after_intent: std::time::Duration::ZERO,
+    let seed = || {
+        let mut f = holding(&[typed(T, "hello")]);
+        f.objects.insert(
+            "i1".into(),
+            json!({"object_type": "intent", "status": "draft", "lead_session": "sess-1"}),
+        );
+        f
+    };
+    // Search fails: one attempt <= 2000 ms, notice byte-for-byte origin/main.
+    let mut w = Wrap {
+        inner: seed(),
+        elapsed: std::time::Duration::ZERO,
+        fail_intent_search: true,
+        fail_route: false,
         intent_ms: vec![],
-        settle_search_ms: vec![],
-        route_calls: 0,
-        readback_done: false,
+        route_ms: vec![],
     };
     assert_eq!(
         hook(&mut w, None, &submitted("hello")),
         Some(recorded("rq3", AT))
     );
-    assert!(
-        w.intent_ms.is_empty(),
-        "must skip search below 1,000 ms: {:?}",
-        w.intent_ms
-    );
-    assert_eq!(w.route_calls, 0);
-    assert!(
-        w.settle_search_ms.is_empty(),
-        "must skip settling when budget spent"
-    );
-
-    // 2. route_by_lead leaving only 3 s (< PROMPT_SETTLE_BUDGET) skips settling and still prints recorded.
-    let mut f = holding(&[typed(T, "hello")]);
-    f.objects.insert(
-        "i1".into(),
-        json!({"object_type": "intent", "status": "confirmed", "lead_session": "sess-1"}),
-    );
-    let mut w = ClockHook {
-        inner: f,
-        clock: std::time::Instant::now(),
-        advance_after_readback: std::time::Duration::from_secs(2),
-        advance_after_intent: std::time::Duration::from_secs(20),
+    assert_eq!(w.intent_ms, [2_000]);
+    assert!(w.route_ms.is_empty());
+    assert_eq!(w.inner.request("rq3")["route"], "unrouted");
+    // Route fails: one attempt <= 2000 ms, notice byte-for-byte origin/main.
+    let mut w = Wrap {
+        inner: seed(),
+        elapsed: std::time::Duration::ZERO,
+        fail_intent_search: false,
+        fail_route: true,
         intent_ms: vec![],
-        settle_search_ms: vec![],
-        route_calls: 0,
-        readback_done: false,
+        route_ms: vec![],
     };
-    let line = hook(&mut w, None, &submitted("hello")).unwrap();
-    assert!(line.contains("routed to i1"), "{line}");
-    assert_eq!(w.intent_ms, vec![5_000]);
-    assert_eq!(w.route_calls, 1);
-    assert!(
-        w.settle_search_ms.is_empty(),
-        "must skip settling with < 5 s left: {:?}",
-        w.settle_search_ms
+    assert_eq!(
+        hook(&mut w, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
     );
-
-    // 3. Stop caps settling's hook_search timeout and the follow-up unrouted search to the
-    //    remaining hook budget, and skips the follow-up search below 1,000 ms.
-    let f = holding(&[typed(T, "hello")]);
-    let mut w = ClockHook {
-        inner: f,
-        clock: std::time::Instant::now(),
-        advance_after_readback: std::time::Duration::ZERO,
-        advance_after_intent: std::time::Duration::ZERO,
+    assert_eq!(w.intent_ms, [2_000]);
+    assert_eq!(w.route_ms, [2_000]);
+    assert_eq!(w.inner.request("rq3")["route"], "unrouted");
+    // 20 s already elapsed before the search: zero intent search or route calls.
+    let mut w = Wrap {
+        inner: seed(),
+        elapsed: std::time::Duration::from_secs(20),
+        fail_intent_search: false,
+        fail_route: false,
         intent_ms: vec![],
-        settle_search_ms: vec![],
-        route_calls: 0,
-        readback_done: false,
+        route_ms: vec![],
     };
-    assert_eq!(hook(&mut w, None, &stopped("sess-1")), None);
-    assert_eq!(w.settle_search_ms, vec![5_000]);
-
-    struct StopBudgetHook {
-        inner: F,
-        clock: std::time::Instant,
-        advance_after_settle_search: std::time::Duration,
-        search_ms: Vec<u64>,
-    }
-    impl System for StopBudgetHook {
-        fn call(&mut self, p: &str, a: &[String], b: &Value, ms: u64) -> Answer {
-            if a.first().map(String::as_str) == Some("search") && b["object_type"] == "request" {
-                self.search_ms.push(ms);
-                let out = self.inner.call(p, a, b, ms);
-                if self.search_ms.len() == 1 {
-                    self.clock += self.advance_after_settle_search;
-                }
-                return out;
-            }
-            self.inner.call(p, a, b, ms)
-        }
-        fn now(&self) -> std::time::Instant {
-            self.clock
-        }
-        fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
-            self.inner.read(p)
-        }
-        fn pause(&mut self, d: std::time::Duration) {
-            self.inner.pause(d)
-        }
-        fn home(&self) -> Option<std::path::PathBuf> {
-            self.inner.home()
-        }
-        fn work_root(&self) -> std::path::PathBuf {
-            self.inner.work_root()
-        }
-        fn wall(&self) -> std::time::SystemTime {
-            self.inner.wall()
-        }
-        fn environment(&self) -> Vec<(String, String)> {
-            self.inner.environment()
-        }
-    }
-    let f = holding(&[typed(T, "hello")]);
-    let mut w = StopBudgetHook {
-        inner: f,
-        clock: std::time::Instant::now(),
-        advance_after_settle_search: std::time::Duration::from_secs(23),
-        search_ms: vec![],
-    };
-    assert_eq!(hook(&mut w, None, &stopped("sess-1")), None);
-    assert_eq!(w.search_ms, vec![5_000, 2_000]);
-
-    let f = holding(&[typed(T, "hello")]);
-    let mut w = StopBudgetHook {
-        inner: f,
-        clock: std::time::Instant::now(),
-        advance_after_settle_search: std::time::Duration::from_millis(24_500),
-        search_ms: vec![],
-    };
-    assert_eq!(hook(&mut w, None, &stopped("sess-1")), None);
-    assert_eq!(w.search_ms, vec![5_000]);
+    assert_eq!(
+        hook(&mut w, None, &submitted("hello")),
+        Some(recorded("rq3", AT))
+    );
+    assert!(w.intent_ms.is_empty());
+    assert!(w.route_ms.is_empty());
+    assert_eq!(w.inner.request("rq3")["route"], "unrouted");
 }
