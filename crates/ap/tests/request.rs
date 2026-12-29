@@ -2630,7 +2630,11 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let queued = json!({"type": "queue-operation", "operation": "enqueue", "timestamp": T, "content": prompt});
     let new = at_stop(
         &mut f,
-        &[queued, commanded(T, "/claude-print", Some(said)), answer(T)],
+        &[
+            queued,
+            commanded(T, "/claude-print", Some(said)),
+            answer(NOW),
+        ],
     );
     assert_eq!(f.request("rq3")["status"], "superseded");
     assert_eq!(
@@ -2712,7 +2716,7 @@ fn r33_a_line_not_marked_as_a_command_keeps_its_first_word() {
             Some(unverified("rq3"))
         );
         assert_eq!(stored(f.request("rq3")), whole(said, false));
-        let new = at_stop(&mut f, &[typed(T, said), answer(T)]);
+        let new = at_stop(&mut f, &[typed(T, said), answer(NOW)]);
         assert_eq!(stored(&new), whole(said, true));
         assert_eq!(from_record_words(&lines(&[typed(T, said)]), AT), said);
     }
@@ -3594,7 +3598,7 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
         }),
     );
     f3.files
-        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(T)]));
+        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(NOW)]));
     assert_eq!(hook(&mut f3, None, &stopped("sess-1")), None);
     assert_eq!(f3.request("rq3")["status"], "superseded");
     let upgraded_long = f3
@@ -6873,5 +6877,114 @@ fn r7_words_need_a_line_of_human_origin() {
         stored(&row),
         whole("queued with attachment", true),
         "stop with human attachment"
+    );
+}
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_an_owner_line_answered_before_said_at_does_not_settle_a_later_request() {
+    // The test clock (`F::wall`) is `NOW` (`2026-11-17T12:00:00Z`), so each unverified request
+    // recorded below gets `said_at = 2026-11-17T12:00:00Z`.
+    let old_owner = typed("2026-11-17T11:59:50.000Z", "approved");
+    // Strictly before `said_at`: settles neither (a) nor the old owner line in (b).
+    let old_answer = answer("2026-11-17T11:59:55.000Z");
+    // At the same second as `said_at` (not strictly earlier) and strictly after `said_at`.
+    let same_second_answer = answer("2026-11-17T12:00:00.500Z");
+    let later_answer = answer("2026-11-17T12:00:01.000Z");
+
+    // (a) Owner line "approved", an earlier answer, then the prompt rerun (unverified at NOW)
+    // with a `user` line without `origin` for it: after Stop it stays current and unverified.
+    let rerun_no_origin = without(typed("2026-11-17T12:00:00.100Z", "approved"), "origin");
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("approved")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[old_owner.clone(), old_answer.clone(), rerun_no_origin],
+    );
+    assert_eq!(row["status"], "current", "(a) stays current");
+    assert_eq!(
+        stored(&row),
+        whole("approved", false),
+        "(a) stays unverified"
+    );
+
+    // (b) Same, but with a new line of human origin "approved" after the answer: superseded and verified.
+    let new_owner = typed("2026-11-17T12:00:00.100Z", "approved");
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("approved")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(&mut f, &[old_owner.clone(), old_answer.clone(), new_owner]);
+    assert_eq!(f.request("rq3")["status"], "superseded", "(b) superseded");
+    assert_eq!(stored(&row), whole("approved", true), "(b) verified");
+    assert_eq!(row["supersedes"]["native_key"], "rq3");
+
+    // (c) An owner line whose first answer is at or after `said_at` still settles it:
+    // ordinary first prompt answered at the same second and after, plus a mid-turn human
+    // `queued_command` attachment standing after an older answer.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same second prompt")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[
+            typed("2026-11-17T12:00:00.100Z", "same second prompt"),
+            same_second_answer,
+        ],
+    );
+    assert_eq!(f.request("rq3")["status"], "superseded", "(c) same second");
+    assert_eq!(
+        stored(&row),
+        whole("same second prompt", true),
+        "(c) same second verified"
+    );
+
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("later answer prompt")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(
+        &mut f,
+        &[
+            typed("2026-11-17T12:00:00.100Z", "later answer prompt"),
+            later_answer.clone(),
+        ],
+    );
+    assert_eq!(f.request("rq3")["status"], "superseded", "(c) later answer");
+    assert_eq!(
+        stored(&row),
+        whole("later answer prompt", true),
+        "(c) later answer verified"
+    );
+
+    let queued_human = json!({"type": "attachment", "timestamp": "2026-11-17T12:00:00.100Z",
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+            "prompt": "mid-turn msg"}});
+    let mut f = holding(&[old_owner.clone(), old_answer.clone()]);
+    assert_eq!(
+        hook(&mut f, None, &submitted("mid-turn msg")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["said_at"], NOW);
+    let row = at_stop(&mut f, &[old_owner, old_answer, queued_human, later_answer]);
+    assert_eq!(
+        f.request("rq3")["status"],
+        "superseded",
+        "(c) mid-turn queued"
+    );
+    assert_eq!(
+        stored(&row),
+        whole("mid-turn msg", true),
+        "(c) mid-turn queued verified"
     );
 }
