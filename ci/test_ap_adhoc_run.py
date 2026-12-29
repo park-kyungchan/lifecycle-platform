@@ -2767,15 +2767,18 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual((r.returncode, self.out.exists()), (0, True) if want is None else (1, False))
 
     def test_claude_record_names_the_models_that_answered(self) -> None:
-        for tid, usage, want, warned in (
-            ("served-one", {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}, ["claude-haiku-5-5", "claude-opus-5-6"], False),
-            ("served-two", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}, ["claude-opus-5-5", "claude-opus-5-6"], True),
-            ("served-none", None, None, False),
+        for tid, usage, want, warned, want_rc, want_reason in (
+            ("served-one", {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}, ["claude-haiku-5-5", "claude-opus-5-6"], False, 0, None),
+            ("served-two", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}, ["claude-opus-5-5", "claude-opus-5-6"], True, 1, "model_downgraded"),
+            ("served-none", None, None, False, 0, None),
         ):
             with self.subTest(tid=tid):
+                self.out.unlink(missing_ok=True)
                 r, _ = self._claude_spy_run(tid, "design", {"modelUsage": usage})
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(json.loads(r.stdout).get("served_models"), want)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(side.get("served_models"), want)
+                self.assertEqual(side["failure_reason"], want_reason)
                 self.assertEqual("answered by more than one opus" in r.stderr, warned, r.stderr)
 
     def test_research_system_prompt_goes_to_lookup_and_counsel_only(self) -> None:
@@ -3266,14 +3269,54 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             ("sg-only-haiku", {"claude-haiku-5-5": {}}),
         ):
             with self.subTest(tid=tid):
+                self.out.unlink(missing_ok=True)
                 r, _ = self._claude_spy_run(tid, "design", {"modelUsage": usage})
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 1, r.stderr)
                 side = json.loads(r.stdout)
-                self.assertTrue(side["model_downgraded"], side)
+                self.assertEqual(side["failure_reason"], "model_downgraded", side)
+                self.assertIs(side["model_downgraded"], True, side)
+                self.assertFalse(self.out.exists())
+                log_text = Path(side["log_path"]).read_text(encoding="utf-8")
+                self.assertIn("reason=model_downgraded", log_text)
+                self.assertIn("ok", log_text)
                 self.assertTrue(
                     "model downgraded for opus" in r.stderr or "answered by more than one opus" in r.stderr,
                     r.stderr,
                 )
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_claude_weekly_limit_after_haiku_helper_keeps_reason_and_not_downgraded(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run(
+            "sg-weekly-after-haiku",
+            "design",
+            {
+                "is_error": True,
+                "stop_reason": "stop_sequence",
+                "result": "You've hit your weekly limit · resets 3pm (UTC)",
+                "modelUsage": {"claude-haiku-5-5": {}},
+            },
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "claude_weekly_limit", side)
+        self.assertIs(side["model_downgraded"], False, side)
+        self.assertFalse(self.out.exists())
+        self.assertNotIn("model downgraded", r.stderr)
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_claude_success_without_model_usage_records_null_and_warns_once(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run("sg-no-model-usage", "design", {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertIsNone(side["failure_reason"], side)
+        self.assertIsNone(side["model_downgraded"], side)
+        self.assertNotIn("served_models", side)
+        self.assertTrue(self.out.exists())
+        err_lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
+        self.assertEqual(len(err_lines), 1, r.stderr)
+        self.assertIn("unknown", err_lines[0].lower())
 
     # spec: specs/ap/adhoc-run.md#R3
     def test_auxiliary_haiku_beside_opus_5_6_not_flagged_downgraded(self) -> None:
@@ -3298,7 +3341,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         ok_high, _ = self.mod.check_model_policy("opus", host_policy, effort="high", runtime="claude")
         self.assertTrue(ok_high)
 
-        # 2) Unit-test policy fixture with *-max refuses opus --effort max and xhigh via model_never_allowed (not usage/rc2).
+        # 2) Unit-test policy fixture with *-max: xhigh refused by policy, max refused as usage under every policy.
         pol_max = self.t / "policy-max.json"
         pol_max.write_text(
             json.dumps({
@@ -3311,7 +3354,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        # 2a) Stub picker returning ok -> ap-adhoc-run's own check_model_policy refuses with model_never_allowed.
+        # 2a) Stub picker returning ok -> ap-adhoc-run refuses xhigh via policy, max via usage.
         stub_pick = self.t / "stub-pick-effort"
         stub_pick.write_text(
             "#!/usr/bin/env python3\n"
@@ -3321,20 +3364,31 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             encoding="utf-8",
         )
         stub_pick.chmod(0o755)
-        for eff in ("xhigh", "max"):
-            with self.subTest(via="stub_picker", effort=eff):
-                r = self._call(
-                    f"eff-stub-{eff}",
+        r_xhigh = self._call(
+            "eff-stub-xhigh",
+            "claude",
+            "design",
+            "--effort", "xhigh",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(stub_pick)),
+        )
+        self.assertEqual(r_xhigh.returncode, 2, r_xhigh.stderr)
+        self.assertEqual(json.loads(r_xhigh.stderr)["code"], "model_never_allowed")
+        for label, pol_file in (("live", host_policy), ("fixture", pol_max)):
+            with self.subTest(via="stub_picker_max", policy=label):
+                r_max = self._call(
+                    f"eff-stub-max-{label}",
                     "claude",
                     "design",
-                    "--effort", eff,
-                    "--policy", str(pol_max),
+                    "--effort", "max",
+                    "--policy", str(pol_file),
                     "--dry-run",
                     env=self._env(AP_ADHOC_CLAUDE_PICK=str(stub_pick)),
                 )
-                self.assertEqual(r.returncode, 2, r.stderr)
-                self.assertEqual(json.loads(r.stderr)["code"], "model_never_allowed")
-        # 2b) Real claude-pick refuses opus --effort xhigh (live policy) and --effort max (fixture) with model_never_allowed.
+                self.assertEqual(r_max.returncode, 2, r_max.stderr)
+                self.assertIn("invalid choice: 'max'", r_max.stderr)
+        # 2b) Real claude-pick refuses opus --effort xhigh (live policy) with model_never_allowed, and max as usage.
         real_pick = ROOT / "content" / "skills" / "claude-print" / "scripts" / "claude-pick"
         quota_json = json.dumps({
             "accounts": [{
@@ -3346,23 +3400,36 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 ],
             }],
         })
-        for eff, pol_file in (("xhigh", host_policy), ("max", pol_max)):
-            with self.subTest(via="real_claude_pick", effort=eff):
-                r = self._call(
-                    f"eff-real-{eff}",
-                    "claude",
-                    "design",
-                    "--effort", eff,
-                    "--policy", str(pol_max),
-                    "--dry-run",
-                    env=self._env(
-                        AP_ADHOC_CLAUDE_PICK=str(real_pick),
-                        CLAUDE_PICK_POLICY=str(pol_file),
-                        CLAUDE_PICK_QUOTA=quota_json,
-                    ),
-                )
-                self.assertEqual(r.returncode, 2, r.stderr)
-                self.assertEqual(json.loads(r.stderr)["code"], "model_never_allowed")
+        r = self._call(
+            "eff-real-xhigh",
+            "claude",
+            "design",
+            "--effort", "xhigh",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(
+                AP_ADHOC_CLAUDE_PICK=str(real_pick),
+                CLAUDE_PICK_POLICY=str(host_policy),
+                CLAUDE_PICK_QUOTA=quota_json,
+            ),
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(json.loads(r.stderr)["code"], "model_never_allowed")
+        r_max_real = self._call(
+            "eff-real-max",
+            "claude",
+            "design",
+            "--effort", "max",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(
+                AP_ADHOC_CLAUDE_PICK=str(real_pick),
+                CLAUDE_PICK_POLICY=str(host_policy),
+                CLAUDE_PICK_QUOTA=quota_json,
+            ),
+        )
+        self.assertEqual(r_max_real.returncode, 2, r_max_real.stderr)
+        self.assertIn("invalid choice: 'max'", r_max_real.stderr)
         # low/medium/high pass against fixture.
         dummy_claude = self.t / "dummy-claude-eff"
         dummy_claude.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")

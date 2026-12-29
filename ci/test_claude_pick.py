@@ -78,6 +78,15 @@ class ClaudePickTest(unittest.TestCase):
             self.assertEqual((code, out["code"]), (2, "model_not_allowed_for_task"), locked)
         code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "bogus")
         self.assertEqual((code, out["code"]), (2, "usage"))
+        host_policy = ROOT / "host" / "etc" / "agent-platform" / "policy.json"
+        env_live = dict(os.environ, CLAUDE_PICK_POLICY=str(host_policy), CLAUDE_PICK_QUOTA=json.dumps(self.quota(9.0)))
+        r_xhigh = subprocess.run(
+            [sys.executable, str(PICK), "--task", "review", "--effort", "xhigh"],
+            env=env_live,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((r_xhigh.returncode, json.loads(r_xhigh.stdout)["code"]), (2, "model_never_allowed"))
 
     def test_default_floor_is_zero_and_explicit_floor_enforced(self):
         code, out = self.run_pick(self.quota(0.0), "--task", "review")
@@ -160,7 +169,7 @@ class ClaudePickTest(unittest.TestCase):
 
     # spec: specs/ap/adhoc-run.md#R4
     def test_claude_pick_refuses_opus_xhigh_and_fixture_max_via_composite_models_never(self):
-        # 1) Live host/etc/agent-platform/policy.json refuses opus --effort xhigh via composite models.never.
+        # 1) Live host/etc/agent-platform/policy.json refuses xhigh via model_never_allowed and max as usage.
         host_policy = ROOT / "host" / "etc" / "agent-platform" / "policy.json"
         env_live = dict(os.environ, CLAUDE_PICK_POLICY=str(host_policy), CLAUDE_PICK_QUOTA=json.dumps(self.quota(20.0)))
         r_live = subprocess.run(
@@ -170,17 +179,25 @@ class ClaudePickTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual((r_live.returncode, json.loads(r_live.stdout)["code"]), (2, "model_never_allowed"))
+        r_live_max = subprocess.run(
+            [sys.executable, str(PICK), "--task", "design", "--model", "opus", "--effort", "max"],
+            env=env_live,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((r_live_max.returncode, json.loads(r_live_max.stdout)["code"]), (2, "usage"))
 
-        # 2) Unit-test policy fixture with *-max refuses opus --effort max and xhigh via model_never_allowed (not usage).
+        # 2) Unit-test policy fixture with *-max refuses xhigh via policy and max as usage under every policy.
         pol = {
             "models": {"allowed": ["opus", "sonnet", "haiku"], "never": ["*-contributor", "*-xhigh", "*-max"]},
             "accounts": {"claude/opus": ["/root/.claude"], "claude/sonnet": ["/root/.claude"], "claude/haiku": ["/root/.claude"]},
             "api_key_accounts": [],
         }
         (self.t / "policy.json").write_text(json.dumps(pol))
-        for eff in ("xhigh", "max"):
-            code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", eff)
-            self.assertEqual((code, out["code"]), (2, "model_never_allowed"), eff)
+        code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", "max")
+        self.assertEqual((code, out["code"]), (2, "usage"))
         for eff in ("low", "medium", "high"):
             code, out = self.run_pick(self.quota(20.0), "--task", "design", "--model", "opus", "--effort", eff)
             self.assertEqual((code, out["status"], out["effort"]), (0, "ok", eff), eff)
