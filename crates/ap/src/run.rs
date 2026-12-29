@@ -9293,6 +9293,457 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // spec: specs/ap/run.md#R88
+    // Restores case (a) of origin/main's `pc_r88_applied_patch_syncs_before_drop_and_falls_back_to_hold`
+    // without drop assertions, plus the surviving rule of case (b) (applied file sync failure
+    // keeps the debt and the applied change without holding or undoing the patch).
+    #[test]
+    fn pc_r88_applied_patch_syncs_files_and_parents_and_skips_pruned_dirs() {
+        use super::{
+            APPLY_SYNC_HOOK, Launch, Limits, Object, Renewed, Request, Runtime, Tally, attempt, pc,
+        };
+        use crate::check::Stages;
+        use crate::host::{Answer, Host, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            egress_log: PathBuf,
+            owed_dir: PathBuf,
+            home: PathBuf,
+            patch: Vec<u8>,
+            nonce: Rc<RefCell<Option<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+                if program == "systemctl" {
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: b"inactive\n".to_vec(),
+                    });
+                }
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-fetch")) {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                Host.call(program, args, input, ms)
+            }
+            fn call_limit(
+                &mut self,
+                program: &str,
+                args: &[String],
+                input: &Value,
+                ms: u64,
+                limit: u64,
+            ) -> Answer {
+                if program == "/usr/bin/env" && args.iter().any(|a| a.contains("ap-stage-patch")) {
+                    if let Ok(entries) = std::fs::read_dir(&self.owed_dir) {
+                        let found = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                        *self.nonce.borrow_mut() = found;
+                    }
+                    let mut out = format!("patch {}\n", self.patch.len()).into_bytes();
+                    out.extend_from_slice(&self.patch);
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: out,
+                    });
+                }
+                Host.call_limit(program, args, input, ms, limit)
+            }
+            fn launch(
+                &mut self,
+                _argv: &[String],
+                _env: &[(String, String)],
+                cwd: &str,
+                files: [std::fs::File; 3],
+            ) -> std::io::Result<std::process::Child> {
+                let [stdin, stdout, stderr] = files;
+                let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .current_dir(cwd)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+            }
+            fn environment(&self) -> Vec<(String, String)> {
+                let mut env = vec![(
+                    "AP_EGRESS_LOG".to_owned(),
+                    self.egress_log.to_string_lossy().into_owned(),
+                )];
+                if let Ok(path) = std::env::var("PATH") {
+                    env.push(("PATH".to_owned(), path));
+                }
+                env.push(("HOME".to_owned(), self.home.to_string_lossy().into_owned()));
+                env.push(("USER".to_owned(), "u".to_owned()));
+                env.push(("LOGNAME".to_owned(), "u".to_owned()));
+                env
+            }
+            fn home(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+        }
+
+        let git_in = |cwd: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let make_repo = |dir: &Path| {
+            let top = dir.join("cwd");
+            std::fs::create_dir_all(top.join("moddir")).unwrap();
+            std::fs::create_dir_all(top.join("gone")).unwrap();
+            std::fs::write(top.join("moddir/m.txt"), b"old\n").unwrap();
+            std::fs::write(top.join("gone/old.txt"), b"bye\n").unwrap();
+            git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
+            git_in(&top, &["config", "user.email", "t@example.invalid"]);
+            git_in(&top, &["config", "user.name", "Test"]);
+            git_in(&top, &["add", "."]);
+            git_in(&top, &["commit", "-q", "-m", "init"]);
+            let head = String::from_utf8(git_in(&top, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            (top, head)
+        };
+        let base = std::env::temp_dir().join(format!(
+            "ap-apply-sync-{}",
+            super::new_session_id(&Host).unwrap()
+        ));
+        let (patch_top, _) = make_repo(&base.join("patch-src"));
+        std::fs::write(patch_top.join("moddir/m.txt"), b"changed\n").unwrap();
+        std::fs::create_dir_all(patch_top.join("sub/nested")).unwrap();
+        std::fs::write(patch_top.join("sub/nested/new.txt"), b"created\n").unwrap();
+        std::fs::remove_file(patch_top.join("gone/old.txt")).unwrap();
+        git_in(&patch_top, &["add", "-A"]);
+        let patch = git_in(
+            &patch_top,
+            &[
+                "diff",
+                "--cached",
+                "--binary",
+                "--full-index",
+                "--no-renames",
+            ],
+        );
+        assert_eq!(
+            pc::patch_kinds(&patch),
+            vec![
+                pc::PatchKind::Deleted,
+                pc::PatchKind::Modified,
+                pc::PatchKind::Created,
+            ]
+        );
+        assert_eq!(
+            pc::patch_kinds(b"diff --git a/x b/y\nrename from x\nrename to y\n"),
+            vec![pc::PatchKind::Renamed]
+        );
+
+        let set_hooks = |events: Rc<RefCell<Vec<String>>>, fail_apply: Option<&'static str>| {
+            let e = Rc::clone(&events);
+            APPLY_SYNC_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |kind: &str, p: &Path| {
+                    e.borrow_mut().push(format!("{kind}:{}", p.display()));
+                    if fail_apply == Some(kind) {
+                        Err(std::io::Error::other(format!("injected {kind} failure")))
+                    } else {
+                        Ok(())
+                    }
+                }));
+            });
+            HookGuard
+        };
+        let run_case = |name: &str, fail_apply: Option<&'static str>| {
+            let dir = base.join(name);
+            let (top, head) = make_repo(&dir);
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let prompt = dir.join("prompt.md");
+            std::fs::write(&prompt, b"do it\n").unwrap();
+            let out = dir.join("x.md");
+            let out_str = out.to_string_lossy().into_owned();
+            let owed_dir = dir.join("pc-patches");
+            let stages = Stages {
+                ssh: "u@pc".to_owned(),
+                work: "/pc/work".to_owned(),
+            };
+            let placed = pc::Placed::test_placed(stages, "0123456789abcdef".to_owned(), Some(head));
+            let q = Request {
+                role: "implementer".to_owned(),
+                accounts: vec![],
+                model: "sonnet".to_owned(),
+                effort: "low".to_owned(),
+                cwd: top.to_string_lossy().into_owned(),
+                prompt: prompt.to_string_lossy().into_owned(),
+                prompt_sha256: "0".repeat(64),
+                out: out_str.clone(),
+                timeout: 30,
+                expect_line: None,
+                must_read: false,
+                resume: None,
+                moved: None,
+                base_env: vec![],
+                runtime: Runtime::Claude,
+                spent: None,
+                token_ceiling: None,
+                token_before: 0,
+                argument: String::new(),
+                home: None,
+                policy: None,
+                key_accounts: vec![],
+                batch_key_file: None,
+                intent: None,
+                store: None,
+                limits: Limits {
+                    scratch: scratch.to_string_lossy().into_owned(),
+                    home: dir.to_string_lossy().into_owned(),
+                    write: vec![],
+                    over: vec![],
+                    read_only: vec![],
+                    show: false,
+                    given: serde_json::Map::new(),
+                },
+                host: true,
+                host_vps: false,
+                instruction_files: vec![],
+                pc: None,
+                pc_env: vec![],
+                place_wait_seconds: 0,
+                initial_head: None,
+                front_end_note: None,
+                front_end_writers: Vec::new(),
+                front_end_list: None,
+                front_end_trees: Vec::new(),
+            };
+            let tally = Tally::default();
+            let launch = Launch {
+                earlier: &[],
+                lead: None,
+                resume: None,
+                ask: false,
+                ready: None,
+                proxy: None,
+                hooks: None,
+                tally: &tally,
+                bound: Duration::from_secs(30),
+                pc: Some(&placed),
+                reason: None,
+                agy_resume: None,
+                reading: None,
+                host_bound: None,
+                host_wait_seconds: 0,
+                pc_windows_available_mb: None,
+                pc_windows_unknown: None,
+            };
+            let open_rw = |p: &Path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(p)
+                    .unwrap()
+            };
+            let files = (
+                open_rw(&dir.join("x.md.stream.jsonl")),
+                open_rw(&dir.join("x.md.err")),
+            );
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let nonce = Rc::new(RefCell::new(None));
+            let _g = set_hooks(Rc::clone(&events), fail_apply);
+            let mut sys = FakeSys {
+                egress_log: dir.join("egress.log"),
+                owed_dir: owed_dir.clone(),
+                home: dir.clone(),
+                patch: patch.clone(),
+                nonce: Rc::clone(&nonce),
+            };
+            let mut renewed = Renewed::default();
+            let (record, _, _) = attempt(
+                &mut sys,
+                &q,
+                "pc-u",
+                &files,
+                &launch,
+                &Object::default(),
+                &mut renewed,
+            );
+            let nonce = nonce.borrow().clone().expect("debt nonce captured");
+            let debt = owed_dir.join(format!("{nonce}.json"));
+            let ev = events.borrow().clone();
+            drop(_g);
+            (record, top, out_str, nonce, debt, ev)
+        };
+
+        // (a) `ok` author: sync modified and created files, modified dir, parents of created
+        // nested dirs up to top, skipping pruned `gone/`, then settle debt.
+        let (rec_a, top_a, _, _, debt_a, ev_a) = run_case("a", None);
+        assert_eq!(rec_a["state"], "ok");
+        assert_eq!(rec_a["patch"]["files"], 3);
+        assert!(rec_a["patch_detail"].is_null());
+        assert!(!debt_a.exists());
+        assert!(
+            !top_a.join("gone").exists(),
+            "git apply must prune empty gone/ directory"
+        );
+        let file_m = format!("apply_sync_file:{}", top_a.join("moddir/m.txt").display());
+        let file_new = format!(
+            "apply_sync_file:{}",
+            top_a.join("sub/nested/new.txt").display()
+        );
+        let file_gone = format!("apply_sync_file:{}", top_a.join("gone/old.txt").display());
+        let dir_mod = format!("apply_sync_dir:{}", top_a.join("moddir").display());
+        let dir_nested = format!("apply_sync_dir:{}", top_a.join("sub/nested").display());
+        let dir_sub = format!("apply_sync_dir:{}", top_a.join("sub").display());
+        let dir_top = format!("apply_sync_dir:{}", top_a.display());
+        let dir_gone = format!("apply_sync_dir:{}", top_a.join("gone").display());
+        assert!(
+            !ev_a.iter().any(|e| e == &file_gone || e == &dir_gone),
+            "pruned deleted path must be skipped: {ev_a:?}"
+        );
+        for want in [
+            &file_m,
+            &file_new,
+            &dir_mod,
+            &dir_nested,
+            &dir_sub,
+            &dir_top,
+        ] {
+            assert!(ev_a.iter().any(|e| e == want), "missing {want} in {ev_a:?}");
+        }
+        assert!(
+            ev_a.iter().position(|e| e == &file_m).unwrap()
+                < ev_a.iter().position(|e| e == &dir_mod).unwrap()
+        );
+        assert!(
+            ev_a.iter().position(|e| e == &file_new).unwrap()
+                < ev_a.iter().position(|e| e == &dir_nested).unwrap()
+        );
+        assert!(
+            ev_a.iter().position(|e| e == &dir_nested).unwrap()
+                < ev_a.iter().position(|e| e == &dir_sub).unwrap()
+        );
+        assert_eq!(ev_a.iter().filter(|e| *e == &dir_top).count(), 1);
+
+        // Direct `sync_applied` checks isolate parent walking for a created file and for a
+        // deleted file whose parent directory was pruned.
+        let mut direct_new = Vec::new();
+        pc::sync_applied(
+            &top_a,
+            &[pc::PatchPath {
+                path: "sub/nested/new.txt".to_owned(),
+                kind: pc::PatchKind::Created,
+            }],
+            |p, _| {
+                direct_new.push(format!("apply_sync_file:{}", p.display()));
+                Ok(())
+            },
+            |p, _| {
+                direct_new.push(format!("apply_sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            direct_new,
+            vec![
+                file_new.clone(),
+                dir_nested.clone(),
+                dir_sub.clone(),
+                dir_top.clone(),
+            ]
+        );
+        let mut direct_del = Vec::new();
+        pc::sync_applied(
+            &top_a,
+            &[pc::PatchPath {
+                path: "gone/old.txt".to_owned(),
+                kind: pc::PatchKind::Deleted,
+            }],
+            |p, _| {
+                direct_del.push(format!("apply_sync_file:{}", p.display()));
+                Ok(())
+            },
+            |p, _| {
+                direct_del.push(format!("apply_sync_dir:{}", p.display()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(direct_del, vec![dir_top.clone()]);
+
+        // (b) Applied file sync fails -> debt stays, patch is kept applied in `cwd` and is not
+        // held to disk (`pc_r88_attempt_unwritable_record_kept_and_applied` case (c) covers dir
+        // sync failure).
+        let (rec_b, top_b, out_b, nonce_b, debt_b, ev_b) = run_case("b", Some("apply_sync_file"));
+        assert_eq!(rec_b["state"], "ok");
+        assert_eq!(rec_b["patch"]["files"], 3);
+        assert!(rec_b["patch"]["applied"].is_null());
+        assert!(rec_b["patch_detail"].is_null());
+        assert!(debt_b.exists(), "debt must stay on apply_sync_file failure");
+        assert!(!PathBuf::from(format!("{out_b}.{nonce_b}.patch")).exists());
+        assert!(!PathBuf::from(format!("{out_b}.patch")).exists());
+        assert_eq!(
+            std::fs::read(top_b.join("moddir/m.txt")).unwrap(),
+            b"changed\n"
+        );
+        assert_eq!(
+            std::fs::read(top_b.join("sub/nested/new.txt")).unwrap(),
+            b"created\n"
+        );
+        assert!(
+            ev_b.iter().any(|e| e.starts_with("apply_sync_file:")),
+            "apply_sync_file hook must fire: {ev_b:?}"
+        );
+        assert!(
+            !ev_b.iter().any(|e| e.starts_with("apply_sync_dir:")),
+            "apply_sync_dir must not run after apply_sync_file fails: {ev_b:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn git_error_first_line_prefers_fatal_or_error() {
         let reply = |bytes: &[u8]| crate::host::Reply {
