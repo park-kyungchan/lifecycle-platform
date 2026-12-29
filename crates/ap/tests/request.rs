@@ -6662,7 +6662,7 @@ fn r7_headless_prompts_and_absent_origin_do_not_count() {
     // (i) A user line without `origin` (or with null `origin`) gives `words_not_found`.
     let no_origin = without(typed(T, "headless prompt"), "origin");
     let null_origin = with(typed(T, "headless prompt"), "origin", Value::Null);
-    assert_not_found(&[no_origin.clone()], AT, "(i) absent origin");
+    assert_not_found(std::slice::from_ref(&no_origin), AT, "(i) absent origin");
     assert_not_found(&[null_origin], AT, "(i) null origin");
 
     // (ii) An enqueue line followed later by a line with `entrypoint` `sdk-cli` (even a skipped
