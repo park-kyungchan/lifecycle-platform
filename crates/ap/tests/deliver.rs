@@ -37,7 +37,8 @@ fn marked(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", ": > \"$1\"; shift; exec \"$@\"", "sh"])
         .arg(mark)
-        .arg(program);
+        .arg(program)
+        .env("AP_CALLS_LOG", "");
     c
 }
 /// `spawn_marked` starts a command made by `marked` and returns once its marker exists, that is once the

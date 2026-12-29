@@ -26,6 +26,7 @@ fn skipped(var: &str, id: &str) {
 fn ap(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(args)
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()
@@ -236,6 +237,7 @@ fn r1_ap_help_and_ap_request_help_match_dash_dash_help() {
     let status_help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["status", "help"])
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -278,6 +280,7 @@ fn verbs_r5_an_answer_that_cannot_be_written_exits_4() {
     ] {
         let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::null())
             .stdout(full.try_clone().unwrap())
             .output()

@@ -602,6 +602,7 @@ impl Bed {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("HOME", &self.dir)
+            .env("AP_CALLS_LOG", "")
             .env("AP_POLICY_FILE", self.dir.join("no-policy.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
