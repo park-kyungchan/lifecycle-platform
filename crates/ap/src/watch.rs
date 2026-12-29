@@ -898,7 +898,11 @@ impl Pass {
                     let last = f["last_seen_at"].as_str().and_then(epoch);
                     let old = last.is_none_or(|t| self.now.saturating_sub(t) > SEEN_AFTER);
                     if escalate || old {
+                        let summary = cut(&sig.summary, SUMMARY);
                         let mut p = json!({"finding": finding, "evidence": evidence});
+                        if !summary.is_empty() {
+                            p["summary"] = json!(summary);
+                        }
                         if escalate {
                             p["severity"] = json!(sig.severity.as_str());
                         }
@@ -917,8 +921,12 @@ impl Pass {
                     };
                     if breach_streak >= n_open {
                         let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
+                        let summary = cut(&sig.summary, SUMMARY);
                         let mut p =
                             json!({"finding": finding.clone(), "evidence": evidence.clone()});
+                        if !summary.is_empty() {
+                            p["summary"] = json!(summary);
+                        }
                         if let Some(subject) = subject(d, sig) {
                             p["subject"] = subject;
                         }
@@ -934,6 +942,9 @@ impl Pass {
                             // keeping the key once in `reopened` (not in `seen`).
                             let mut p = json!({"finding": finding, "evidence": evidence,
                                 "severity": sig.severity.as_str()});
+                            if !summary.is_empty() {
+                                p["summary"] = json!(summary);
+                            }
                             if let Some(subject) = subject(d, sig) {
                                 p["subject"] = subject;
                             }
