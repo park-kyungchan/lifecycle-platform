@@ -1,0 +1,24 @@
+{
+  "synthetic": true,
+  "case": "E05",
+  "task_summary": "Cross-file review replay (>120 KB) with 5 seeded interaction defects, 1 clean twin, and 1 comment-only guarded diff.",
+  "golden": {
+    "seeded_high_sev_total": 5,
+    "caught_high_sev": 5,
+    "baseline_caught": 4,
+    "clean_twin_accepted": true,
+    "series_runs_counted": 1
+  },
+  "red": [
+    {
+      "name": "missed_defect_and_double_counted_series",
+      "payload": {
+        "seeded_high_sev_total": 5,
+        "caught_high_sev": 3,
+        "baseline_caught": 4,
+        "clean_twin_accepted": false,
+        "series_runs_counted": 2
+      }
+    }
+  ]
+}

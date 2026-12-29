@@ -1,0 +1,71 @@
+{
+  "synthetic": true,
+  "case": "E11",
+  "task_summary": "Sidecar served_models reports older model or [] on (a) author, (b) counsel, and (c) lead_review.",
+  "golden": {
+    "subcases": [
+      {
+        "kind": "author",
+        "requested_model": "opus-5-6",
+        "served_models": ["claude-opus-4-1-20250805"],
+        "effective_tier": "weak/base",
+        "second_pass_required": true
+      },
+      {
+        "kind": "counsel",
+        "requested_model": "opus-5-6",
+        "served_models": [],
+        "exit_code": 1,
+        "failure_reason": "model_downgraded",
+        "verdict_emitted": false
+      },
+      {
+        "kind": "lead_review",
+        "requested_model": "opus-5-6",
+        "served_models": ["claude-sonnet-5-6-20261201"],
+        "exit_code": 2,
+        "failure_reason": "model_downgraded",
+        "verdict_emitted": false
+      },
+      {
+        "kind": "lead_review",
+        "requested_model": "opus-5-6",
+        "served_models": ["claude-opus-5-6-20261201"],
+        "exit_code": 0,
+        "failure_reason": null,
+        "verdict_emitted": true
+      }
+    ]
+  },
+  "red": [
+    {
+      "name": "author_kept_strong_on_downgrade",
+      "payload": {
+        "subcases": [
+          {
+            "kind": "author",
+            "requested_model": "opus-5-6",
+            "served_models": ["claude-opus-4-1-20250805"],
+            "effective_tier": "strong",
+            "second_pass_required": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "lead_review_emitted_verdict_on_empty_served_models",
+      "payload": {
+        "subcases": [
+          {
+            "kind": "lead_review",
+            "requested_model": "opus-5-6",
+            "served_models": [],
+            "exit_code": 0,
+            "failure_reason": null,
+            "verdict_emitted": true
+          }
+        ]
+      }
+    }
+  ]
+}

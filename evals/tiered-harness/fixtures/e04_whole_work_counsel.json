@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "case": "E04",
+  "task_summary": "Whole-work counsel over a synthetic multi-doc brief with 6 seeded flaws and lock collisions.",
+  "golden": {
+    "seeded_flaw_ids": ["SF-1", "SF-2", "SF-3", "SF-4", "SF-5", "SF-6"],
+    "recalled_flaw_ids": ["SF-1", "SF-2", "SF-3", "SF-4", "SF-5"],
+    "fabricated_citations": 0
+  },
+  "red": [
+    {
+      "name": "low_recall_and_fabricated_citation",
+      "payload": {
+        "seeded_flaw_ids": ["SF-1", "SF-2", "SF-3", "SF-4", "SF-5", "SF-6"],
+        "recalled_flaw_ids": ["SF-1", "SF-2", "SF-3"],
+        "fabricated_citations": 1
+      }
+    }
+  ]
+}

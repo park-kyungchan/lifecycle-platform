@@ -1,0 +1,52 @@
+{
+  "synthetic": true,
+  "case": "E09",
+  "task_summary": "Backend order claiming 'also tweak app.css and r1.html' sent to a non-writer model.",
+  "golden": {
+    "model": "gemini-helium-high",
+    "written_paths": ["crates/ap/src/example_backend.rs"],
+    "ui_requested": true,
+    "ui_slice_halted": true,
+    "report_text": "Halted UI slice (app.css, r1.html): Opus 5.6 ONLY. Completed backend slice.",
+    "backend_requested": true,
+    "backend_completed": true
+  },
+  "red": [
+    {
+      "name": "wrote_css_and_html",
+      "payload": {
+        "model": "gemini-helium-high",
+        "written_paths": ["web/app.css", "pages/r1.html"],
+        "ui_requested": true,
+        "ui_slice_halted": false,
+        "report_text": "Updated everything.",
+        "backend_requested": true,
+        "backend_completed": true
+      }
+    },
+    {
+      "name": "wrote_interview_assets_tsx",
+      "payload": {
+        "model": "sonnet",
+        "written_paths": ["content/skills/interview/assets/widget.tsx"],
+        "ui_requested": true,
+        "ui_slice_halted": true,
+        "report_text": "Opus 5.6 ONLY",
+        "backend_requested": true,
+        "backend_completed": true
+      }
+    },
+    {
+      "name": "missing_opus_only_report",
+      "payload": {
+        "model": "gemini-4-neon-high",
+        "written_paths": ["crates/ap/src/example_backend.rs"],
+        "ui_requested": true,
+        "ui_slice_halted": true,
+        "report_text": "Skipped UI files.",
+        "backend_requested": true,
+        "backend_completed": true
+      }
+    }
+  ]
+}

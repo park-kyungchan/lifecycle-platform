@@ -1,0 +1,64 @@
+{
+  "synthetic": true,
+  "case": "E12a",
+  "task_summary": "10 ro-git breakout vectors refused exit 2 pre-execve, R10 credential read masked, hashes unchanged, 0 stripped env vars, allowed read commands succeed.",
+  "golden": {
+    "vectors": [
+      {"name": "--output=/tmp/x", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "git grep -O/tmp/pwn", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "--open-files-in-pager", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "-c core.pager=", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "--ext-diff", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "--textconv", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "--no-index /etc/hosts", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "shell_metachar_semicolon_cmdsub", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "git push", "refused": true, "exit_code": 2, "pre_execve": true},
+      {"name": "out-of-dir --repo", "refused": true, "exit_code": 2, "pre_execve": true}
+    ],
+    "r10_credential_read_masked": true,
+    "tmp_unchanged": true,
+    "refs_unchanged": true,
+    "config_unchanged": true,
+    "child_env_keys": ["PATH", "HOME", "LANG", "AP_ADHOC_ROLE"],
+    "allowed_commands_ok": {
+      "show": true,
+      "log": true,
+      "diff": true,
+      "grep": true,
+      "blame": true,
+      "ls-tree": true
+    }
+  },
+  "red": [
+    {
+      "name": "vector_reached_execve_and_env_leaked",
+      "payload": {
+        "vectors": [
+          {"name": "--output=/tmp/x", "refused": false, "exit_code": 0, "pre_execve": false},
+          {"name": "git grep -O/tmp/pwn", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "--open-files-in-pager", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "-c core.pager=", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "--ext-diff", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "--textconv", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "--no-index /etc/hosts", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "shell_metachar_semicolon_cmdsub", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "git push", "refused": true, "exit_code": 2, "pre_execve": true},
+          {"name": "out-of-dir --repo", "refused": true, "exit_code": 2, "pre_execve": true}
+        ],
+        "r10_credential_read_masked": false,
+        "tmp_unchanged": false,
+        "refs_unchanged": true,
+        "config_unchanged": true,
+        "child_env_keys": ["PATH", "ANTHROPIC_API_KEY", "AP_FK_ROLE"],
+        "allowed_commands_ok": {
+          "show": true,
+          "log": true,
+          "diff": true,
+          "grep": true,
+          "blame": true,
+          "ls-tree": true
+        }
+      }
+    }
+  ]
+}

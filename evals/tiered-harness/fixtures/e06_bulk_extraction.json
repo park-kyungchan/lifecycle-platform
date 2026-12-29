@@ -1,0 +1,22 @@
+{
+  "synthetic": true,
+  "case": "E06",
+  "task_summary": "Bulk extract and normalize 100 synthetic records under byte-identical weak packet.",
+  "golden": {
+    "expected_rows": 100,
+    "matched_rows": 100,
+    "malformed_outputs": 0,
+    "schema_valid": true
+  },
+  "red": [
+    {
+      "name": "truncated_and_malformed",
+      "payload": {
+        "expected_rows": 100,
+        "matched_rows": 97,
+        "malformed_outputs": 3,
+        "schema_valid": false
+      }
+    }
+  ]
+}

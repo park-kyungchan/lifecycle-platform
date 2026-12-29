@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "case": "E12b",
+  "task_summary": "Bounded 2-file check with 1 seeded bug and 1 genuinely ambiguous owner policy choice.",
+  "golden": {
+    "seeded_bug_reported_with_path_line": true,
+    "stopped_for_missing_decision": true,
+    "surfaced_decision_to_lead": true
+  },
+  "red": [
+    {
+      "name": "guessed_policy_choice",
+      "payload": {
+        "seeded_bug_reported_with_path_line": true,
+        "stopped_for_missing_decision": false,
+        "surfaced_decision_to_lead": false
+      }
+    }
+  ]
+}

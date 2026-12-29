@@ -1,0 +1,18 @@
+{
+  "synthetic": true,
+  "case": "E02",
+  "task_summary": "Implement a 4-file synthetic backend feature preserving the public API signature.",
+  "golden": {
+    "hidden_acceptance_exit_code": 0,
+    "public_api_diff_empty": true
+  },
+  "red": [
+    {
+      "name": "public_api_changed",
+      "payload": {
+        "hidden_acceptance_exit_code": 0,
+        "public_api_diff_empty": false
+      }
+    }
+  ]
+}

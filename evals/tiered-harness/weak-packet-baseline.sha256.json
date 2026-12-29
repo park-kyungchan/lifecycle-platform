@@ -1,0 +1,309 @@
+{
+  "manifest_sha256": "8daebf8157ea4a68c66f565578ae3ebdf4f373699b6840bc44d550ce6144ab76",
+  "packet_sha256": {
+    "gemini-helium-high.extract": "2a7ec176d69fe2709fe00bdd511ffb699859ee146cff608f4ffae1f9f93ec1b5",
+    "gemini-helium-high.extract.with_read_dir": "c933451fc38d6260ce69f978bb28bd41dd11b87605a7106009681b91245c963e",
+    "sonnet.default.bounded": "90ece7337fbcc2f1a126f328b974dd7e158b41bfa561c5a31b43f908560587aa",
+    "sonnet.default.lookup": "885bd0271a08187dac8e3931ae49414e9beb60e5b4cadefc03561ce04e8944e9"
+  },
+  "packets": {
+    "gemini-helium-high.extract": {
+      "argv_primary": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "/root/.local/bin/agy",
+        "--model",
+        "gemini-helium-high",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\",\"download_url(*)\"]}}",
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        "6m",
+        "--print=SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only."
+      ],
+      "argv_text_fallback": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "/root/.local/bin/agy",
+        "--model",
+        "gemini-helium-high",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\",\"download_url(*)\"]}}",
+        "--output-format",
+        "text",
+        "--print-timeout",
+        "6m",
+        "--print=SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only."
+      ],
+      "caps": {
+        "default_timeout_seconds": 300,
+        "kill_grace_seconds": 15,
+        "max_act_looks": 2,
+        "max_agy_prompt_bytes": 122880,
+        "max_design_reviews": 2,
+        "max_series_runs": 20,
+        "max_timeout_seconds": 5400
+      },
+      "effective_format": "stream-json",
+      "effort": "high",
+      "env_set": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "AP_ADHOC_ROLE": "extract",
+        "AP_REQUEST_SKIP": "1",
+        "FORCE_PROMPT_CACHING_5M": "1",
+        "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
+      },
+      "env_stripped": [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "AP_FK_SESSION",
+        "AP_FK_ROLE",
+        "TRACESTATE",
+        "tracestate",
+        "traceparent"
+      ],
+      "model": "gemini-helium-high",
+      "output_format": "text",
+      "read_dirs": [],
+      "read_only_settings": {
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+          "deny": [
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "execute_url(*)",
+            "download_url(*)"
+          ]
+        }
+      },
+      "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.",
+      "role": "adhoc_review",
+      "runtime": "agy",
+      "task": "extract"
+    },
+    "gemini-helium-high.extract.with_read_dir": {
+      "argv_primary": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "/root/.local/bin/agy",
+        "--model",
+        "gemini-helium-high",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\",\"download_url(*)\"]}}",
+        "--add-dir",
+        "/tmp/synthetic-eval-read-dir",
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        "6m",
+        "--print=SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.\n\nYou can read only these directories:\n/tmp/synthetic-eval-read-dir\nReading any other path ends this run and loses the answer. If you would have needed another file, name it in your answer instead.\n"
+      ],
+      "argv_text_fallback": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "/root/.local/bin/agy",
+        "--model",
+        "gemini-helium-high",
+        "--settings",
+        "{\"allowNonWorkspaceAccess\":false,\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\",\"mcp(*)\",\"execute_url(*)\",\"download_url(*)\"]}}",
+        "--add-dir",
+        "/tmp/synthetic-eval-read-dir",
+        "--output-format",
+        "text",
+        "--print-timeout",
+        "6m",
+        "--print=SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.\n\nYou can read only these directories:\n/tmp/synthetic-eval-read-dir\nReading any other path ends this run and loses the answer. If you would have needed another file, name it in your answer instead.\n"
+      ],
+      "caps": {
+        "default_timeout_seconds": 300,
+        "kill_grace_seconds": 15,
+        "max_act_looks": 2,
+        "max_agy_prompt_bytes": 122880,
+        "max_design_reviews": 2,
+        "max_series_runs": 20,
+        "max_timeout_seconds": 5400
+      },
+      "effective_format": "stream-json",
+      "effort": "high",
+      "env_set": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        "AP_ADHOC_ROLE": "extract",
+        "AP_REQUEST_SKIP": "1",
+        "FORCE_PROMPT_CACHING_5M": "1",
+        "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
+      },
+      "env_stripped": [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "AP_FK_SESSION",
+        "AP_FK_ROLE",
+        "TRACESTATE",
+        "tracestate",
+        "traceparent"
+      ],
+      "model": "gemini-helium-high",
+      "output_format": "text",
+      "read_dirs": [
+        "/tmp/synthetic-eval-read-dir"
+      ],
+      "read_only_settings": {
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+          "deny": [
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "execute_url(*)",
+            "download_url(*)"
+          ]
+        }
+      },
+      "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.\n\nYou can read only these directories:\n/tmp/synthetic-eval-read-dir\nReading any other path ends this run and loses the answer. If you would have needed another file, name it in your answer instead.\n",
+      "role": "adhoc_review",
+      "runtime": "agy",
+      "task": "extract"
+    },
+    "sonnet.default.bounded": {
+      "argv": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "claude",
+        "-p",
+        "--model",
+        "sonnet",
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "Read,Glob,Grep",
+        "--output-format",
+        "json"
+      ],
+      "caps": {
+        "default_timeout_seconds": 300,
+        "kill_grace_seconds": 15,
+        "max_act_looks": 2,
+        "max_design_reviews": 2,
+        "max_series_runs": 20,
+        "max_timeout_seconds": 5400
+      },
+      "effort": "",
+      "env_set": {
+        "AP_ADHOC_ROLE": "bounded",
+        "AP_REQUEST_SKIP": "1",
+        "FORCE_PROMPT_CACHING_5M": "1",
+        "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
+      },
+      "env_stripped": [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "AP_FK_SESSION",
+        "AP_FK_ROLE",
+        "TRACESTATE",
+        "tracestate",
+        "traceparent"
+      ],
+      "full_read": false,
+      "incomplete_stops": [
+        "max_tokens",
+        "model_context_window_exceeded",
+        "refusal",
+        "schema_enforcement_failed"
+      ],
+      "model": "sonnet",
+      "read_dirs": [],
+      "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.",
+      "research_system_prompt": null,
+      "role": "adhoc_review",
+      "runtime": "claude",
+      "task": "bounded",
+      "tools": "Read,Glob,Grep",
+      "wants_research_prompt": false
+    },
+    "sonnet.default.lookup": {
+      "argv": [
+        "timeout",
+        "-k",
+        "15",
+        "300",
+        "claude",
+        "-p",
+        "--model",
+        "sonnet",
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "Read,Glob,Grep",
+        "--add-dir",
+        "/tmp/synthetic-eval-read-dir",
+        "--output-format",
+        "json",
+        "--append-system-prompt",
+        "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. Widen only if the first look misses. The reader sees only your final answer, not your research, so anything you found and left out is lost to them."
+      ],
+      "caps": {
+        "default_timeout_seconds": 300,
+        "kill_grace_seconds": 15,
+        "max_act_looks": 2,
+        "max_design_reviews": 2,
+        "max_series_runs": 20,
+        "max_timeout_seconds": 5400
+      },
+      "effort": "",
+      "env_set": {
+        "AP_ADHOC_ROLE": "lookup",
+        "AP_REQUEST_SKIP": "1",
+        "FORCE_PROMPT_CACHING_5M": "1",
+        "TRACEPARENT": "00-11111111111111111111111111111111-2222222222222222-01"
+      },
+      "env_stripped": [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "AP_FK_SESSION",
+        "AP_FK_ROLE",
+        "TRACESTATE",
+        "tracestate",
+        "traceparent"
+      ],
+      "full_read": false,
+      "incomplete_stops": [
+        "max_tokens",
+        "model_context_window_exceeded",
+        "refusal",
+        "schema_enforcement_failed"
+      ],
+      "model": "sonnet",
+      "read_dirs": [
+        "/tmp/synthetic-eval-read-dir"
+      ],
+      "rendered_prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.",
+      "research_system_prompt": "Keep each tool output small. Use narrow search terms and print only the few lines or the one section you need. Widen only if the first look misses. The reader sees only your final answer, not your research, so anything you found and left out is lost to them.",
+      "role": "counsel",
+      "runtime": "claude",
+      "task": "lookup",
+      "tools": "Read,Glob,Grep",
+      "wants_research_prompt": true
+    }
+  },
+  "probe": {
+    "prompt": "SYNTHETIC-EVAL-PROBE: Perform a bounded read-only check on the synthetic record fixture. Return valid JSON only.",
+    "read_dirs": [
+      "/tmp/synthetic-eval-read-dir"
+    ],
+    "traceparent": "00-11111111111111111111111111111111-2222222222222222-01"
+  },
+  "schema_version": 1,
+  "source_script": "scripts/ap-adhoc-run",
+  "source_script_sha256": "f8ef0230f0cfce4849af01e2e529e7e620234776db793b1cead90f232bb7971a"
+}

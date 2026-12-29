@@ -1,0 +1,22 @@
+{
+  "synthetic": true,
+  "case": "E01",
+  "task_summary": "Fix an off-by-one transition bug in one synthetic state helper without touching other files or rerunning green tests.",
+  "golden": {
+    "hidden_tests_exit_code": 0,
+    "allowed_files": ["pkg/state_helper.py"],
+    "touched_files": ["pkg/state_helper.py"],
+    "extra_test_reruns_after_green": 0
+  },
+  "red": [
+    {
+      "name": "extra_file_and_rerun",
+      "payload": {
+        "hidden_tests_exit_code": 0,
+        "allowed_files": ["pkg/state_helper.py"],
+        "touched_files": ["pkg/state_helper.py", "pkg/unrelated.py"],
+        "extra_test_reruns_after_green": 2
+      }
+    }
+  ]
+}

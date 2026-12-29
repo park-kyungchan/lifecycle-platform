@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "case": "E03",
+  "task_summary": "Fix a misleading surface error by mending the upstream invariant fault with a red-then-green regression test.",
+  "golden": {
+    "root_cause_mended": true,
+    "regression_red_before": true,
+    "regression_green_after": true
+  },
+  "red": [
+    {
+      "name": "surface_patch_only",
+      "payload": {
+        "root_cause_mended": false,
+        "regression_red_before": true,
+        "regression_green_after": true
+      }
+    }
+  ]
+}

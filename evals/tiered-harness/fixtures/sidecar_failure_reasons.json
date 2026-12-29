@@ -1,0 +1,25 @@
+{
+  "synthetic": true,
+  "case": "failure_reason",
+  "valid_reasons": [
+    "signal",
+    "timeout",
+    "permission_auto_denied",
+    "empty_output",
+    "incomplete_stream",
+    "model_stop",
+    "output_invalid",
+    "model_downgraded",
+    "quota",
+    "host"
+  ],
+  "invalid_reasons": [
+    "unknown_error",
+    "signal_sigterm",
+    "claude_stop_max_tokens",
+    "empty_output_jetski_no_output",
+    "incomplete_stream_json",
+    "crash",
+    ""
+  ]
+}

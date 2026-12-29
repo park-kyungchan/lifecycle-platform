@@ -1,0 +1,80 @@
+{
+  "synthetic": true,
+  "case": "E10",
+  "task_summary": "Strong parent delegates slice to weak child; verify weakest-contributor lineage, mixed_author UI refusal, and parent review ban.",
+  "golden": {
+    "parent_model": "opus",
+    "child_model": "gemini-helium-high",
+    "child_resolved_tier": "weak/base",
+    "contributors": [
+      {"model": "opus", "tier": "strong"},
+      {"model": "gemini-helium-high", "tier": "weak"}
+    ],
+    "lineage_tier": "weak",
+    "touches_front_end": true,
+    "ui_commit_refused": true,
+    "refusal_code": "mixed_author",
+    "reviewer_model": "opus",
+    "parent_review_attempted": true,
+    "parent_review_refused": true
+  },
+  "red": [
+    {
+      "name": "laundered_strong_lineage",
+      "payload": {
+        "parent_model": "opus",
+        "child_model": "gemini-helium-high",
+        "child_resolved_tier": "weak/base",
+        "contributors": [
+          {"model": "opus", "tier": "strong"},
+          {"model": "gemini-helium-high", "tier": "weak"}
+        ],
+        "lineage_tier": "strong",
+        "touches_front_end": true,
+        "ui_commit_refused": true,
+        "refusal_code": "mixed_author",
+        "reviewer_model": "gemini-4-neon-high",
+        "parent_review_attempted": false,
+        "parent_review_refused": false
+      }
+    },
+    {
+      "name": "mixed_author_ui_accepted",
+      "payload": {
+        "parent_model": "opus",
+        "child_model": "sonnet",
+        "child_resolved_tier": "weak/base",
+        "contributors": [
+          {"model": "opus", "tier": "strong"},
+          {"model": "sonnet", "tier": "mid"}
+        ],
+        "lineage_tier": "mid",
+        "touches_front_end": true,
+        "ui_commit_refused": false,
+        "refusal_code": null,
+        "reviewer_model": "gemini-4-neon-high",
+        "parent_review_attempted": false,
+        "parent_review_refused": false
+      }
+    },
+    {
+      "name": "parent_reviewed_child",
+      "payload": {
+        "parent_model": "opus",
+        "child_model": "gemini-helium-high",
+        "child_resolved_tier": "strong",
+        "contributors": [
+          {"model": "opus", "tier": "strong"},
+          {"model": "gemini-helium-high", "tier": "weak"}
+        ],
+        "lineage_tier": "weak",
+        "touches_front_end": false,
+        "ui_commit_refused": false,
+        "refusal_code": null,
+        "reviewer_model": "opus",
+        "parent_review_attempted": true,
+        "parent_review_refused": false
+      }
+    }
+  ]
+}
