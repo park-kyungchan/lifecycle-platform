@@ -14,6 +14,7 @@ use std::{
 };
 
 const PROMPT_SETTLE_BUDGET: Duration = Duration::from_secs(5);
+const HOOK_BUDGET: Duration = Duration::from_secs(25);
 const STANDING_RULES_DEFAULT: &str = "/root/.agents/STANDING-RULES.md";
 const STANDING_RULES_ENV: &str = "AP_STANDING_RULES_FILE";
 const STANDING_RULES_MAX_BYTES: usize = 16 * 1024;
@@ -1414,6 +1415,123 @@ pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Strin
 fn agy_inject_notice(message: &str) -> String {
     json!({"injectSteps": [{"systemMessage": {"systemMessage": message}}]}).to_string()
 }
+/// Hook `recorded` notice shared by Claude Code and Antigravity (R27, R30).
+fn recorded_line(key: &str, ver: Option<(&str, &str)>, routed: Option<&str>, stop: &str) -> String {
+    let kind = if ver.is_some() {
+        "verified"
+    } else {
+        "unverified"
+    };
+    let (state, hint) = match routed {
+        Some(i) => (
+            format!("routed to {i}; route it again only if it belongs elsewhere"),
+            String::new(),
+        ),
+        None => (
+            "unrouted".to_owned(),
+            format!("route it (op route, request {key}), or "),
+        ),
+    };
+    let wf = ver.map_or(String::new(), |(p, at)| {
+        let p = serde_json::to_string(p).unwrap_or_default();
+        format!(" and \"words_from\":{{\"record\":{p},\"at\":\"{at}\"}}")
+    });
+    format!(
+        "ap request: recorded {key} ({kind}, {state}) by the hook. Do not record this message again: {hint}supersede it with your kind and reading{wf}.{stop}"
+    )
+}
+/// Files current unrouted hook requests `keys` under the single open intent (`draft`, `assumed`,
+/// `confirmed`) naming `session` in `lead_session`, within `deadline` (no retries; quiet on any
+/// miss, ambiguity, unqualified answer, error or timeout).
+fn route_by_lead(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    keys: &[&str],
+    deadline: std::time::Instant,
+) -> Option<(String, Vec<String>)> {
+    if keys.is_empty() {
+        return None;
+    }
+    let left_ms = |now: std::time::Instant| {
+        let ms = deadline.saturating_duration_since(now).as_millis();
+        (ms >= 100).then(|| u64::try_from(ms.min(5_000)).unwrap_or(5_000))
+    };
+    let mut q = json!({"object_type": "intent", "where": {"all": [{"eq": ["lead_session", session]}]},
+        "select": ["status", "lead_session"], "limit": store::STATUS_PAGE});
+    let mut open = vec![];
+    loop {
+        let v = store::call_in(s, store, &["search"], &q, (0, left_ms(s.now())?)).ok()?;
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            return None;
+        }
+        for o in r["objects"].as_array()? {
+            let f = store::values(o["head"]["fields"].as_object()?);
+            if f["lead_session"].as_str() == Some(session)
+                && matches!(
+                    f["status"].as_str(),
+                    Some("draft" | "assumed" | "confirmed")
+                )
+            {
+                open.push(o["id"]["native_key"].as_str()?.to_owned());
+                if open.len() > 1 {
+                    return None;
+                }
+            }
+        }
+        match &r["continuation"] {
+            Value::Null => break,
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
+    let [intent] = open.as_slice() else {
+        return None;
+    };
+    let (actor, subject, mut routed) = (hook_actor(session), id("intent", intent), vec![]);
+    for &key in keys {
+        let Some(ms) = left_ms(s.now()) else { break };
+        let rid = format!("hook-r-{}", &digest(key.as_bytes())[..32]);
+        let params = json!({"request": id("request", key), "subject": subject});
+        let body = store::body(&actor, "route_request", rid, params);
+        let cmd = &["action", "apply", "--client", "ap"];
+        if let Ok(v) = store::call_in(s, store, cmd, &body, (0, ms))
+            && matches!(
+                v["result"]["outcome"].as_str(),
+                Some("applied" | "already_applied")
+            )
+        {
+            routed.push(key.to_owned());
+        }
+    }
+    (!routed.is_empty()).then(|| (intent.clone(), routed))
+}
+/// Routes unrouted hook requests in `found` (skipping `route_lost` ones from settling) and drops routed ones.
+fn drop_routed_by_lead(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    found: &mut Vec<Found>,
+    settled: &[Settled],
+    deadline: std::time::Instant,
+) {
+    let to_route: Vec<&str> = found
+        .iter()
+        .filter(|(k, f)| {
+            f["status"] == "current"
+                && f["route"] == "unrouted"
+                && f["reading"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with(HOOK_READING))
+                && !settled.iter().any(|x| x.route_lost && x.new == *k)
+        })
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if let Some((_, routed)) = route_by_lead(s, store, session, &to_route, deadline) {
+        found.retain(|(k, _)| !routed.contains(k));
+    }
+}
 /// Antigravity `PreInvocation` (R30): records `lastUserInput` once per `(conversationId, lastUserInput)`
 /// (or per verified `(conversationId, at, lastUserInput)`), returning `{}` on skip or deduplication.
 fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
@@ -1421,18 +1539,10 @@ fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Strin
     let stop = stop_hint(r["lastUserInput"].as_str().unwrap_or_default());
     match agy_prompt_recorded(s, store, r, path) {
         Ok(None) => "{}".to_owned(),
-        Ok(Some((key, Some(at)))) => {
-            let path_json = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            agy_inject_notice(&format!(
-                "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
-                 route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path_json},\"at\":\"{at}\"}}.{stop}"
-            ))
+        Ok(Some((key, at, routed))) => {
+            let verified = at.as_deref().map(|at| (path.unwrap_or_default(), at));
+            agy_inject_notice(&recorded_line(&key, verified, routed.as_deref(), stop))
         }
-        Ok(Some((key, None))) => agy_inject_notice(&format!(
-            "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-             route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
-        )),
         Err(code) => {
             let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
             agy_inject_notice(&format!(
@@ -1500,13 +1610,18 @@ fn agy_line_use(
     })
 }
 /// Records an Antigravity `PreInvocation` user input: `Ok(None)` when skipped or deduplicated,
-/// `Ok(Some((key, verified_at)))` when newly recorded, `Err(code)` on failure.
+/// `Ok(Some((key, verified_at, routed_intent)))` when newly recorded, `Err(code)` on failure.
+#[allow(
+    clippy::type_complexity,
+    reason = "internal return carries (key, optional verified timestamp, optional routed intent)"
+)]
 fn agy_prompt_recorded(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     path: Option<&str>,
-) -> Result<Option<(String, Option<String>)>, String> {
+) -> Result<Option<(String, Option<String>, Option<String>)>, String> {
+    let deadline = s.now() + HOOK_BUDGET;
     let Some(prompt) = r["lastUserInput"].as_str().filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
@@ -1620,7 +1735,8 @@ fn agy_prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
-    Ok(Some((key, verified.then_some(at))))
+    let routed = route_by_lead(s, store, session, &[key.as_str()], deadline).map(|(i, _)| i);
+    Ok(Some((key, verified.then_some(at), routed)))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
 /// `transcript.jsonl` when that line is verified and its unwrapped `content` equals `prompt`,
@@ -1691,10 +1807,11 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     if r["continuationActive"] == true {
         return "{}".to_owned();
     }
+    let deadline = s.now() + HOOK_BUDGET;
     let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
         return "{}".to_owned();
     };
-    if upgrade_unverified_hook_records(
+    let Ok(settled) = upgrade_unverified_hook_records(
         s,
         store,
         Settle {
@@ -1705,11 +1822,9 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
             limit: None,
             preloaded: None,
         },
-    )
-    .is_err()
-    {
+    ) else {
         return "{}".to_owned();
-    }
+    };
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![
         eq("session", session),
@@ -1720,6 +1835,10 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
         return "{}".to_owned();
     };
     found.retain(|(_, f)| f["session"] == session);
+    if found.is_empty() {
+        return "{}".to_owned();
+    }
+    drop_routed_by_lead(s, store, session, &mut found, &settled, deadline);
     if found.is_empty() {
         return "{}".to_owned();
     }
@@ -1750,21 +1869,9 @@ fn prompt_hook(
     let stop = stop_hint(prompt);
     match prompt_recorded(s, store, r, path) {
         Ok(None) => (None, None),
-        Ok(Some((key, at, settled))) => {
-            let mut line = match at {
-                Some(at) => {
-                    let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-                    format!(
-                        "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
-                         route it (op route, request {key}), or supersede it with your kind and reading and \
-                         \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}.{stop}"
-                    )
-                }
-                None => format!(
-                    "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-                     route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
-                ),
-            };
+        Ok(Some((key, at, routed, settled))) => {
+            let verified = at.as_deref().map(|at| (path.unwrap_or_default(), at));
+            let mut line = recorded_line(&key, verified, routed.as_deref(), stop);
             if !settled.is_empty() {
                 let pairs: Vec<String> = settled
                     .into_iter()
@@ -1812,18 +1919,19 @@ fn slash_command(prompt: &str) -> Option<(&str, &str)> {
             .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(b)))
     .then(|| (name, words.trim()))
 }
-/// `Ok(None)` for a silent envelope skip, `Ok(Some((key, verified_at, settled)))` when recorded (None:
-/// unverified at the port's wall second), or `Err(code)` for `not recorded`.
+/// `Ok(None)` for a silent envelope skip, `Ok(Some((key, verified_at, routed_intent, settled)))`
+/// when recorded (None: unverified at the port's wall second), or `Err(code)` for `not recorded`.
 #[allow(
     clippy::type_complexity,
-    reason = "internal return carries (key, optional verified timestamp, settled replacements)"
+    reason = "internal return carries (key, optional verified timestamp, optional routed intent, settled replacements)"
 )]
 fn prompt_recorded(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     path: Option<&str>,
-) -> Result<Option<(String, Option<String>, Vec<Settled>)>, String> {
+) -> Result<Option<(String, Option<String>, Option<String>, Vec<Settled>)>, String> {
+    let deadline = s.now() + HOOK_BUDGET;
     let invalid = || "invalid_input".to_owned();
     let session = shaped(r, "session_id", 64, "._:-").map_err(|_| invalid())?;
     let path = path.ok_or_else(invalid)?;
@@ -1903,6 +2011,7 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
+    let routed = route_by_lead(s, store, session, &[key.as_str()], deadline).map(|(i, _)| i);
     let settled = upgrade_unverified_hook_records(
         s,
         store,
@@ -1916,7 +2025,7 @@ fn prompt_recorded(
         },
     )
     .unwrap_or_default();
-    Ok(Some((key, verified.then_some(at), settled)))
+    Ok(Some((key, verified.then_some(at), routed, settled)))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
 /// `human`) that is `prompt` whole or is marked as a command with its name and words (R33; then `true`),
@@ -2505,8 +2614,9 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
     if r["stop_hook_active"] == true {
         return None;
     }
+    let deadline = s.now() + HOOK_BUDGET;
     let session = r["session_id"].as_str()?;
-    upgrade_unverified_hook_records(
+    let settled = upgrade_unverified_hook_records(
         s,
         store,
         Settle {
@@ -2527,6 +2637,10 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
     ];
     let mut found: Vec<Found> = hook_search(s, store, all).ok()?;
     found.retain(|(_, f)| f["session"] == session);
+    if found.is_empty() {
+        return None;
+    }
+    drop_routed_by_lead(s, store, session, &mut found, &settled, deadline);
     if found.is_empty() {
         return None;
     }
