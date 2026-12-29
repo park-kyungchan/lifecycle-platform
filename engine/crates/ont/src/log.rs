@@ -30,6 +30,7 @@ pub(crate) fn append_busy(dir: &Path, line: &str) -> bool {
 /// The file of `store_busy` refusals in the second core's directory and its lock.
 pub(crate) const BUSY_FILE: &str = "busy.jsonl";
 pub(crate) const BUSY_LOCK: &str = "busy.jsonl.lock";
+pub(crate) const BUSY_NEW: &str = "busy.jsonl.new";
 
 /// `append_line` at `path` under the lock file `lock_path`.
 fn append_at(path: &Path, lock_path: &Path, line: &str) -> bool {

@@ -5721,6 +5721,7 @@ fn policy_the_built_binary_reads_the_file_the_variable_names() {
                 .arg("run")
                 .env_clear()
                 .env("PATH", f.t.join("empty"))
+                .env("AP_CALLS_LOG", "")
                 .env("AP_POLICY_FILE", file)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -6713,6 +6714,7 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
         .env("HOME", f.p("measure-home"))
         .env("AP_DOOR_LOG", f.p("measure-door.jsonl"))
         .env("AP_CHECKS_LOG", f.p("measure-checks.jsonl"))
+        .env("AP_CALLS_LOG", "")
         .output()
         .unwrap();
     let line: Value = serde_json::from_slice(&out.stdout)
@@ -7816,6 +7818,7 @@ fn run_object_r14_refusals_of_the_form_and_failures_of_the_store() {
             .arg("run")
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -7847,6 +7850,7 @@ fn run_r1_the_form_of_the_call_is_refused_before_any_effect() {
                 .args(args)
                 .env_clear()
                 .env("PATH", f.t.join("empty"))
+                .env("AP_CALLS_LOG", "")
                 .env("AP_POLICY_FILE", f.t.join("no-policy.json"))
                 .stdin(stdin)
                 .output()
@@ -14498,7 +14502,6 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
 // spec: specs/ap/run-limits.md#R5
 // spec: specs/ap/run-limits.md#R6
 // spec: specs/ap/run-limits.md#R10
-// spec: specs/ap/run-limits.md#R12
 // spec: specs/ap/run-limits.md#R16
 // spec: specs/ap/run.md#R47
 // spec: specs/ap/run.md#R50
@@ -14702,8 +14705,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         ])
         .status();
     if probe.is_ok_and(|s| s.success()) {
-        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI)
-        // AND for an R12 allow-list check view!
+        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI).
         let sep = c_after.iter().position(|w| w == "--").unwrap();
         let mut live_args = c_after[1..=sep].to_vec();
         // Recreate scratch and door mountpoint targets so the recorded argv mounts cleanly.
@@ -24545,6 +24547,7 @@ fn host_r94_cli_exits_2_with_host_unnamed_json() {
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .arg("run")
+        .env("AP_CALLS_LOG", "")
         .env("AP_BUN_CACHE", f.p("absent-bun-cache"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

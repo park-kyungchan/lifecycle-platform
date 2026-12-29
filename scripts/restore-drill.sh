@@ -3,8 +3,11 @@
 #
 # Takes the newest <domain>-*.sqlite.gpg (AP_DRILL_DOMAIN, default work) from the rclone remote named in AP_BACKUP_CONFIG
 # (default /etc/agent-platform/backup.json); for a store whose marker names PostgreSQL the newest pg-hot-*.dump.gpg, or
-# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, which is restored by `ap-pg restore` into a
-# scratch database that belongs to postgres, closed to the role of the work. It sweeps any stale ap-restore-drill.* directories
+# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, failing remote_backup_old when the newest remote
+# copy is older than 26 hours, remote_backup_future when its stamp lies more than 1 hour in the future, or
+# remote_stamp_invalid when its stamp cannot be parsed. On PostgreSQL the dump is restored
+# by `ap-pg restore` into a scratch database (owned by ont_engine for `corpus`, by postgres and closed to ont_engine for
+# a private database). It sweeps any stale ap-restore-drill.* directories
 # under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
 # from Google Secret Manager (default secret vps-store-backup-key-2026-12 in project
 # project-7a7ef156-6ea9-43dd-a46) into an ephemeral 0700 directory under AP_DRILL_SHM_BASE (removed
@@ -18,7 +21,12 @@
 #      restored_counts_differ, dump_counts_missing or dump_counts_invalid) and fills local_counts from it,
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
-#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
+#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed),
+#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only; second ExecStart= of ap-live-copy.service), runs only checks,
+#      /dev/shm directory, ephemeral key import, stream verification of the newest live-copy-*.tar.gz.gpg from
+#      <remote>:vps-live-copy-enc (remote size/MD5, filename SHA-256 prefix, RESTORE.txt, archive-state/log.jsonl
+#      and host-state/ without unpacking to disk), cleanup, and one JSON line (no eval_run; failing live_copy_old
+#      when >26 hours old or live_copy_unreadable). Without AP_DRILL_ONLY, skips the live copy; any other value is refused.
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
 # through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure) in the store of the settings,
 # or in the one that AP_DRILL_RECORD_STORE names: the store of the Academy has no such action.
@@ -34,6 +42,14 @@
 # AP_DRILL_LOCK_WAIT seconds for it (default 300), then fails with drill_running; lock_unavailable when it cannot be opened.
 set -euo pipefail
 umask 077
+
+only=""
+if [ -n "${AP_DRILL_ONLY+x}" ]; then
+  case "$AP_DRILL_ONLY" in
+    live-copy) only=live-copy ;;
+    *) echo "refuse: AP_DRILL_ONLY is invalid" >&2; exit 2 ;;
+  esac
+fi
 
 cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
 secret=${AP_DRILL_SECRET:-vps-store-backup-key-2026-12}
@@ -59,6 +75,10 @@ fi
 [ -n "$shm_base" ] && [[ "$shm_base" = /* ]] && [ -d "$shm_base" ] || { echo "refuse: AP_DRILL_SHM_BASE is invalid" >&2; exit 2; }
 
 [[ "$domain" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || { echo "refuse: AP_DRILL_DOMAIN is invalid" >&2; exit 2; }
+if [ "$only" = live-copy ] && [ "$domain" != work ]; then
+  echo "refuse: AP_DRILL_ONLY=live-copy requires AP_DRILL_DOMAIN=work" >&2
+  exit 2
+fi
 
 # Validate backup.json (same contract as scripts/backup-store.sh); remote is required for a drill.
 mapfile -t cfgv < <(python3 -I -c '
@@ -186,7 +206,11 @@ pg_kind=hot; pg_dumps=$pg_dir/dumps; drill_db=rehearse_drill_
 if [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
   pg_kind=$pg_database; pg_dumps=$pg_dir/dumps-$pg_database; drill_db=rehearse_drill_${pg_database}_
 fi
-if [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
+if [ "$only" = live-copy ] && [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
+  echo "refuse: AP_DRILL_ONLY=live-copy requires database corpus" >&2
+  exit 2
+fi
+if [ -z "$only" ] && [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
   echo "refuse: ap-pg script not found" >&2
   exit 2
 fi
@@ -232,7 +256,9 @@ done
 # tells whose they are: the other drill may be running on the same server. A private store that went back to SQLite may
 # have left one too, a full copy of its data, and no marker names its database any more: the file of ap-pg does.
 sweep=""
-if [ "$store_backend" = postgresql ]; then
+if [ -n "$only" ]; then
+  :
+elif [ "$store_backend" = postgresql ]; then
   sweep=$drill_db
 elif [ "${#ap_pg_cmd[@]}" -gt 0 ]; then
   sweep=$(python3 -I -c 'import json, sys
@@ -282,6 +308,158 @@ warm_gpg_agent() {
     GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
 }
 
+# Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
+import_key() {
+  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
+    || [ ! -s "$work_dir/key.asc" ]; then
+    rm -f -- "$work_dir/key.asc"
+    fail_code=key_import_failed
+    return 1
+  fi
+  local imported=0 attempt
+  for attempt in 1 2 3; do
+    warm_gpg_agent "$work_dir/gnupg"
+    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+      --ignore-time-conflict --ignore-valid-from \
+      --import < "$work_dir/key.asc" > /dev/null 2>&1; then
+      imported=1
+      break
+    fi
+    env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+    sleep 0.2
+  done
+  rm -f -- "$work_dir/key.asc"
+  if [ "$imported" -ne 1 ]; then
+    fail_code=key_import_failed
+    return 1
+  fi
+}
+
+if [ "$only" = live-copy ]; then
+  live_copy_json=""
+  if [ -z "$fail_code" ]; then
+    import_key || true
+  fi
+  if [ -z "$fail_code" ]; then
+    warm_gpg_agent "$work_dir/gnupg"
+    live_copy_json=$(python3 -I - "${remote%%:*}:vps-live-copy-enc" "$at" "$work_dir" <<'PY'
+import datetime as dt, gzip, hashlib, json, os, re, subprocess, sys, tarfile
+
+live_remote, now_raw, work_dir = sys.argv[1:4]
+NAME_RE = re.compile(r"^live-copy-([0-9]{8}T[0-9]{6}Z)-([0-9a-f]{12})\.tar\.gz\.gpg$")
+enc_path = os.path.join(work_dir, "live-copy.tar.gz.gpg")
+
+def emit(ok, code=None, reason=None, age_hours=None, size=None, files=None):
+    obj = {"ok": ok, **({} if code is None else {"code": code}), **({} if reason is None else {"reason": reason}),
+           **({} if age_hours is None else {"age_hours": round(age_hours, 1)}),
+           **({} if size is None else {"bytes": size}), **({} if files is None else {"files": files})}
+    print(json.dumps(obj, separators=(",", ":")))
+    sys.exit(0)
+
+class HashingReader:
+    def __init__(self, stream): self.stream, self.h, self.n = stream, hashlib.sha256(), 0
+    def read(self, size=-1):
+        chunk = self.stream.read(size)
+        if chunk: self.h.update(chunk); self.n += len(chunk)
+        return chunk
+
+try:
+    ls = subprocess.run(["rclone", "lsf", live_remote, "--include", "live-copy-*.tar.gz.gpg", "--format", "hsp", "--hash", "MD5"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    if ls.returncode != 0: emit(False, "live_copy_unreadable", "list_failed")
+    records = {}
+    for line in ls.stdout.splitlines():
+        parts = line.split(";", 2)
+        if len(parts) != 3:
+            if NAME_RE.fullmatch(line.strip()): emit(False, "live_copy_unreadable", "bad_record")
+            continue
+        if NAME_RE.fullmatch(parts[2]): records.setdefault(parts[2], []).append((parts[1].strip(), parts[0].strip().lower()))
+    if not records: emit(False, "live_copy_unreadable", "no_live_copy")
+    name = sorted(records)[-1]
+    m = NAME_RE.fullmatch(name)
+    try:
+        age_s = (dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ") - dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ")).total_seconds()
+    except ValueError: emit(False, "live_copy_unreadable", "bad_stamp")
+    age_h = age_s / 3600.0
+    if age_s > 26 * 3600: emit(False, "live_copy_old", "too_old", age_h)  # minutes old nightly; matters for manual runs
+    if age_s < -3600: emit(False, "live_copy_unreadable", "future_stamp", age_h)
+    rows = records[name]
+    try:
+        rec_size, rec_md5 = int(rows[0][0]), rows[0][1]
+        if rec_size <= 0 or len(rec_md5) != 32 or any(int(s) != rec_size or h != rec_md5 for s, h in rows):
+            emit(False, "live_copy_unreadable", "bad_record", age_h)
+    except ValueError: emit(False, "live_copy_unreadable", "bad_record", age_h)
+    cp = subprocess.run(["rclone", "copyto", f"{live_remote}/{name}", enc_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, check=False)
+    if cp.returncode != 0 or not os.path.isfile(enc_path) or os.path.getsize(enc_path) == 0:
+        emit(False, "live_copy_unreadable", "copy_failed", age_h)
+    if os.path.getsize(enc_path) != rec_size: emit(False, "live_copy_unreadable", "size_mismatch", age_h)
+    with open(enc_path, "rb") as ef:
+        if hashlib.file_digest(ef, "md5").hexdigest() != rec_md5: emit(False, "live_copy_unreadable", "md5_mismatch", age_h)
+    gpg_env = {k: v for k, v in os.environ.items() if k not in ("GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    gpg_env["GNUPGHOME"] = os.path.join(work_dir, "gnupg")
+    proc = subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--ignore-time-conflict", "--ignore-valid-from", "--decrypt", enc_path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gpg_env)
+    files, seen, tar_err, hr = 0, set(), False, HashingReader(proc.stdout)
+    try:
+        with gzip.GzipFile(fileobj=hr, mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if member.isfile():
+                        files += 1
+                        if member.name == "RESTORE.txt": seen.add("restore")
+                        elif member.name == "archive-state/log.jsonl": seen.add("archive")
+                        elif member.name.startswith("host-state/") and member.name != "host-state/ABSENT.txt": seen.add("host")
+            while gz.read(65536): pass
+    except Exception:
+        tar_err = True
+    try:
+        while hr.read(65536): pass
+    except Exception:
+        tar_err = True
+    finally:
+        if proc.stdout is not None: proc.stdout.close()
+        try: rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired: proc.kill(); rc = proc.wait(timeout=5)
+    if rc != 0 or hr.n == 0: emit(False, "live_copy_unreadable", "decrypt_failed", age_h)
+    if hr.h.hexdigest()[:12] != m.group(2): emit(False, "live_copy_unreadable", "sha_mismatch", age_h)
+    if tar_err: emit(False, "live_copy_unreadable", "bad_archive", age_h)
+    if len(seen) != 3: emit(False, "live_copy_unreadable", "missing_required", age_h, hr.n, files)
+    emit(True, age_hours=age_h, size=hr.n, files=files)
+except Exception: emit(False, "live_copy_unreadable", "internal_error")
+finally:
+    try:
+        if os.path.exists(enc_path): os.unlink(enc_path)
+    except OSError: pass
+PY
+    ) || live_copy_json='{"ok":false,"code":"live_copy_unreadable","reason":"internal_error"}'
+    live_copy_code=$(python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); print("" if d.get("ok") is True else (d.get("code") or "live_copy_unreadable"))' "$live_copy_json" 2> /dev/null) || live_copy_code=live_copy_unreadable
+    [ -z "$live_copy_code" ] || fail_code=$live_copy_code
+  fi
+  cleanup
+  work_dir=""
+  python3 -I - "$at" "$fail_code" "$live_copy_json" <<'PY'
+import json, sys
+
+at, fail_code, live_copy_raw = sys.argv[1:4]
+try:
+    lc = json.loads(live_copy_raw) if live_copy_raw else None
+except ValueError:
+    lc = None
+print(json.dumps({
+    "at": at,
+    "suite": "live-copy-drill",
+    "status": "ok" if not fail_code else "failed",
+    "code": fail_code or None,
+    "live_copy": lc,
+}, separators=(",", ":")))
+PY
+  [ -z "$fail_code" ] || exit 1
+  exit 0
+fi
+
 base=$remote
 case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
@@ -312,6 +490,35 @@ if [ -z "$fail_code" ]; then
   fi
 fi
 
+# 1b. Fail if the newest remote backup's UTC stamp is older than 26 hours, more than 1 hour in the future, or unparseable.
+if [ -z "$fail_code" ]; then
+  age_rc=0
+  python3 -I - "$remote_file" "$at" <<'PY' || age_rc=$?
+import datetime as dt, re, sys
+
+name, now_raw = sys.argv[1:3]
+m = re.search(r"-(\d{8}T\d{6}Z)-[0-9a-f]{12}\.(?:dump|sqlite)\.gpg$", name)
+if not m:
+    sys.exit(11)
+try:
+    stamp = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+    now = dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+except ValueError:
+    sys.exit(11)
+age = (now - stamp).total_seconds()
+if age > 26 * 3600:
+    sys.exit(10)
+if age < -3600:
+    sys.exit(12)
+PY
+  case "$age_rc" in
+    0) ;;
+    10) fail_code=remote_backup_old ;;
+    12) fail_code=remote_backup_future ;;
+    *) fail_code=remote_stamp_invalid ;;
+  esac
+fi
+
 # 2. Download encrypted backup into /dev/shm work directory.
 if [ -z "$fail_code" ]; then
   if ! rclone copyto "${base}${remote_file}" "$enc_local" > /dev/null 2>&1 \
@@ -322,30 +529,7 @@ fi
 
 # 3. Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
 if [ -z "$fail_code" ]; then
-  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
-    || [ ! -s "$work_dir/key.asc" ]; then
-    rm -f -- "$work_dir/key.asc"
-    fail_code=key_import_failed
-  else
-    imported=0
-    for attempt in 1 2 3; do
-      warm_gpg_agent "$work_dir/gnupg"
-      if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-        GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
-        --ignore-time-conflict --ignore-valid-from \
-        --import < "$work_dir/key.asc" > /dev/null 2>&1; then
-        imported=1
-        break
-      fi
-      env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-        GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
-      sleep 0.2
-    done
-    rm -f -- "$work_dir/key.asc"
-    if [ "$imported" -ne 1 ]; then
-      fail_code=key_import_failed
-    fi
-  fi
+  import_key || true
 fi
 
 # 4. Decrypt backup inside /dev/shm.
@@ -385,9 +569,6 @@ fi
 # 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
 if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
   extract_out=""
-  if [ "$pg_kind" = hot ]; then
-    extract_out="$work_dir/restore.dump"
-  fi
   extract_rc=0
   python3 -I - "$plain_local" "$pg_database" "$extract_out" "$work_dir/dumped.counts.json" <<'PY' || extract_rc=$?
 import json, os, sys, tarfile
@@ -463,36 +644,21 @@ PY
     12) fail_code=dump_counts_invalid ;;
     *) fail_code=pg_dump_inspect_failed ;;
   esac
-  if [ "$pg_kind" = hot ] || [ -n "$fail_code" ]; then
-    # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump/counts are extracted.
+  if [ -n "$fail_code" ]; then
+    # Free the tar archive in /dev/shm now that its SHA-256 is verified and counts check failed.
     rm -f -- "$plain_local"
   fi
 fi
-if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
-  # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  # One restore path for both corpus (hot) and private databases: `ap-pg restore` runs
+  # pg_restore --exit-on-error --single-transaction and keeps private copies closed to ont_engine.
   # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
   scratch_db="$drill_db${stamp,,}"
   restored=$("${ap_pg_cmd[@]}" restore --file "$plain_local" --database "$pg_database" --into "$scratch_db" 2> /dev/null) || restored=""
-  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2]' "$restored" "$scratch_db" 2> /dev/null; then
+  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2] and d.get("database") == sys.argv[3]' "$restored" "$scratch_db" "$pg_database" 2> /dev/null; then
     fail_code=pg_restore_failed
   fi
   rm -f -- "$plain_local"
-elif [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
-  if [ -z "$fail_code" ]; then
-    pg_stamp=${stamp,,}
-    candidate_db="$drill_db$pg_stamp"
-    # Set scratch_db before scratch-create so cleanup() drops it even if output parsing fails.
-    scratch_db=$candidate_db
-    create_out=$("${ap_pg_cmd[@]}" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
-    if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
-      fail_code=scratch_create_failed
-    fi
-  fi
-  if [ -z "$fail_code" ]; then
-    if ! docker exec --user postgres -i "$pg_container" pg_restore -U postgres -d "$scratch_db" --no-owner < "$work_dir/restore.dump" > /dev/null 2> "$work_dir/pg-restore.err"; then
-      fail_code=pg_restore_failed
-    fi
-  fi
 fi
 if [ "$store_backend" = postgresql ]; then
   if [ -z "$fail_code" ]; then

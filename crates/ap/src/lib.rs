@@ -2,6 +2,8 @@
 
 pub mod host;
 
+pub mod calls;
+
 pub mod review;
 
 pub mod run;

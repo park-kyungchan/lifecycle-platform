@@ -173,15 +173,16 @@ fn check_select_form(select: Option<&[String]>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A refusal of `ont-sql` as an answer: `store_failure` is internal and
-/// located at the caller, `schema_violation` carries its violations.
+/// A refusal of `ont-sql` as an answer: `store_failure` and
+/// `store_commit_unknown` are internal and located at the caller,
+/// `schema_violation` carries its violations.
 #[track_caller]
 pub(crate) fn sql_err(e: ont_sql::Refusal) -> Failure {
     match e.code {
-        "store_failure" => {
+        code @ ("store_failure" | "store_commit_unknown") => {
             let at = std::panic::Location::caller();
             Failure::Internal(Internal {
-                code: "store_failure",
+                code,
                 file: at.file(),
                 line: at.line(),
             })
@@ -246,13 +247,14 @@ fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
 /// `busy.jsonl.lock`, the complete lines of its first 1,048,576 bytes, one
 /// transaction a domain in name order; a line that does not decode, or whose
 /// domain the store lacks, is dropped, a domain whose write is refused keeps
-/// its lines. The file is then rewritten in one write: the kept lines, then
-/// every byte after the last complete line read. Nothing here changes the
-/// call's answer; no file is created when there is none.
+/// its lines. The file is then rewritten by writing the kept lines and every
+/// byte after the last complete line read to `busy.jsonl.new`, syncing it, and
+/// renaming it over `busy.jsonl`. Nothing here changes the call's answer; no
+/// file is created when there is none.
 pub(crate) fn import_busy(store: &mut Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
-    import_busy_with(&dir, &domains, |domain, rows| {
+    import_busy_with(&dir, &domains, false, |domain, rows| {
         store.write(domain, |w| {
             for (_, row) in rows {
                 w.log_action(row)?;
@@ -264,12 +266,13 @@ pub(crate) fn import_busy(store: &mut Store) {
 
 /// Import `busy.jsonl` for a read-only opened store (`action validate`,
 /// `specs/ont/action-sql.md` R19, R28): opens each affected domain file
-/// read-write only when `busy.jsonl` exists and holds rows for it; on a
-/// read-only directory the lock/file open fails silently.
+/// read-write only when `busy.jsonl` exists and holds rows for it, and takes
+/// `busy.jsonl.lock` without blocking so a read leaves the import to the
+/// holder; on a read-only directory the lock/file open fails silently.
 pub(crate) fn import_busy_read_only(store: &Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
-    import_busy_with(&dir, &domains, |domain, rows| {
+    import_busy_with(&dir, &domains, true, |domain, rows| {
         store.write_domain(domain, |w| {
             for (_, row) in rows {
                 w.log_action(row)?;
@@ -282,10 +285,11 @@ pub(crate) fn import_busy_read_only(store: &Store) {
 fn import_busy_with(
     dir: &Path,
     domains: &[String],
+    nonblocking: bool,
     mut write_rows: impl FnMut(&str, &[(usize, ont_sql::ActionRow)]) -> Result<(), ont_sql::Refusal>,
 ) {
-    use std::io::Read;
-    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let path = dir.join(crate::log::BUSY_FILE);
     if std::fs::symlink_metadata(&path).is_err() {
         return;
@@ -298,7 +302,12 @@ fn import_busy_with(
         .custom_flags(flags)
         .open(dir.join(crate::log::BUSY_LOCK));
     let Ok(lock) = lock else { return };
-    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
+    let op = if nonblocking {
+        rustix::fs::FlockOperation::NonBlockingLockExclusive
+    } else {
+        rustix::fs::FlockOperation::LockExclusive
+    };
+    if rustix::fs::flock(&lock, op).is_err() {
         return;
     }
     let opened = std::fs::OpenOptions::new()
@@ -352,8 +361,38 @@ fn import_busy_with(
         }
     }
     out.extend_from_slice(&rest);
-    if file.set_len(0).is_ok() {
-        let _ = file.write_all_at(&out, 0);
+    drop(file);
+    let tmp_path = dir.join(crate::log::BUSY_NEW);
+    let Ok(mut tmp) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(&tmp_path)
+    else {
+        return;
+    };
+    let Ok(tmp_meta) = tmp.metadata() else {
+        return;
+    };
+    if !tmp_meta.is_file()
+        || tmp_meta.nlink() != 1
+        || tmp_meta.permissions().mode() & 0o777 != 0o600
+        || tmp_meta.uid() != caller_uid
+    {
+        return;
+    }
+    if tmp.set_len(0).is_err() || tmp.write_all(&out).is_err() || tmp.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    drop(tmp);
+    if std::fs::rename(&tmp_path, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
     }
 }
 
@@ -517,6 +556,34 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         opened.as_ref().map(|(s, sc)| (s, *sc)),
         &principal,
     )
+}
+
+/// Check that `id` is readable under `ont get` rules without loading full
+/// observation history (`specs/ont/action-sql.md` R29), returning the
+/// opened snapshot of the object's domain so action evaluation reuses it.
+pub(crate) fn check_readable_for_options(
+    ctx: &Context,
+    store: &Store,
+    id: &Id,
+    principal: &crate::principal::Principal,
+) -> Result<Option<(String, SqlSnapshot)>, Failure> {
+    let set = store.schema_set();
+    let schema = set.schema_of(&id.object_type);
+    let opened = snapshot(store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: false,
+        window: 1,
+    };
+    let get_req = GetRequest {
+        op: None,
+        id: id.clone(),
+    };
+    crate::get::read_get(ctx, &get_req, &source, principal)?;
+    Ok(opened.map(|(snap, schema)| (schema.domain.clone(), snap)))
 }
 
 /// Shared `get` over an open snapshot, schema set and principal (called by
@@ -2217,6 +2284,15 @@ impl<'a> SqlActionRead<'a> {
             store,
             snapshots: BTreeMap::new(),
         }
+    }
+    pub(crate) fn new_with_snapshot(
+        store: &'a Store,
+        domain: String,
+        snapshot: SqlSnapshot,
+    ) -> Self {
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(domain, snapshot);
+        Self { store, snapshots }
     }
     /// The snapshot of `domain`, opened at the first read and kept.
     fn snapshot(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {

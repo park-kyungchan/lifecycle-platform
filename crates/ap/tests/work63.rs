@@ -229,7 +229,7 @@ print(json.dumps([dict(zip(cols, r)) for r in cur.fetchall()]))
         .clone()
 }
 
-// spec: specs/ap/status.md#R63
+// ontology/README.md "Version 63: builder outcomes"
 #[test]
 fn work63_builder_outcomes_counts_only_packet_reviews() {
     let rows = run_builder_outcomes(
@@ -261,7 +261,7 @@ db.execute("INSERT INTO object_review VALUES (?,?,?,?,?,?,?,?,?,?)",
     );
 }
 
-// spec: specs/ap/status.md#R63
+// ontology/README.md "Version 63: builder outcomes"
 #[test]
 fn work63_builder_outcomes_derives_effort_from_model_suffix() {
     let rows = run_builder_outcomes(
@@ -293,7 +293,7 @@ for i, (rk, v) in enumerate([
     );
 }
 
-// spec: specs/ap/status.md#R63
+// ontology/README.md "Version 63: builder outcomes"
 #[test]
 fn work63_builder_outcomes_partitions_by_pr_when_present() {
     let rows = run_builder_outcomes(

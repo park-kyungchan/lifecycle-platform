@@ -300,6 +300,7 @@ impl World {
             .env("PATH", path)
             .env("AP_POLICY_FILE", self.p("policy.json"))
             .env("AP_CHECKS_LOG", self.p("checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
             .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))

@@ -1,7 +1,8 @@
 //! The command line: argument parsing, stdin, and the only place where the
 //! answer line, the exit code and the error text are built.
 use crate::action::{
-    ApplyActionRequest, ApplyBatchRequest, ListActionsRequest, ValidateActionRequest,
+    ActionOptionsRequest, ApplyActionRequest, ApplyBatchRequest, ListActionsRequest,
+    ValidateActionRequest,
 };
 use crate::index::IndexRequest;
 use crate::schema::{CommitInstallRequest, InstallRequest};
@@ -452,8 +453,8 @@ pub(crate) fn now_seconds() -> u64 {
 fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
     use crate::usage::Command::*;
     match command {
-        Describe | Get | Search | Around | Aggregate | Log | Read | ActionValidate
-        | ActionApply | ActionBatch | Scenario => true,
+        Describe | Get | Search | Around | Aggregate | Log | Read | ActionOptions
+        | ActionValidate | ActionApply | ActionBatch | Scenario => true,
         ActionList | Fn => cli.command.len() < 3,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
         SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | BackupRetireStaleV2
@@ -807,6 +808,14 @@ fn dispatch_command(
             let answer = crate::action::list_actions_sql(ctx, &req, dir)?;
             return narrow_actions(answer, name, cli.full);
         }
+        ActionOptions => {
+            let (request, ctx) = action_request(stdin, ctx)?;
+            return crate::action::action_options_sql(
+                &ctx,
+                &ActionOptionsRequest::parse(&request)?,
+                dir,
+            );
+        }
         ActionValidate => {
             let (request, ctx) = action_request(stdin, ctx)?;
             return crate::action::validate_action_sql(
@@ -985,7 +994,13 @@ pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
         }
         Err(Failure::Internal(i)) => Outcome {
             stdout: String::new(),
-            stderr: format!("{}@{}:{}\n", i.code, i.file, i.line),
+            stderr: match i.code {
+                "store_commit_unknown" => format!(
+                    "{}@{}:{}: the commit may be recorded; repeat with the same request_id, or look in ont log\n",
+                    i.code, i.file, i.line
+                ),
+                _ => format!("{}@{}:{}\n", i.code, i.file, i.line),
+            },
             code: 1,
         },
     }
@@ -1145,6 +1160,7 @@ pub fn run_from_ready(
         matches!(
             c,
             crate::usage::Command::ActionList
+                | crate::usage::Command::ActionOptions
                 | crate::usage::Command::ActionValidate
                 | crate::usage::Command::ActionApply
                 | crate::usage::Command::ActionBatch
@@ -1489,5 +1505,36 @@ mod tests {
                 .command,
             args
         );
+    }
+    #[test]
+    fn render_formats_store_commit_unknown_as_internal_beside_store_failure() {
+        use crate::store_types::StoreRefusal;
+        let fail = render(
+            Err(crate::refusal::store_err(StoreRefusal::new(
+                "store_failure",
+            ))),
+            0,
+        );
+        let unk = render(
+            Err(crate::refusal::store_err(StoreRefusal::new(
+                "store_commit_unknown",
+            ))),
+            0,
+        );
+        assert_eq!((fail.code, fail.stdout.is_empty()), (1, true));
+        assert!(fail.stderr.starts_with("store_failure@"), "{}", fail.stderr);
+        assert_eq!((unk.code, unk.stdout.is_empty()), (1, true));
+        assert!(
+            unk.stderr.starts_with("store_commit_unknown@"),
+            "{}",
+            unk.stderr
+        );
+        assert!(
+            unk.stderr.contains("same request_id") && unk.stderr.contains("ont log"),
+            "{}",
+            unk.stderr
+        );
+        assert_eq!(unk.stderr.matches('\n').count(), 1);
+        assert!(serde_json::from_str::<Value>(&unk.stderr).is_err());
     }
 }

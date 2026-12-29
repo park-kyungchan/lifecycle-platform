@@ -846,7 +846,7 @@ fn scenario_on_pg_requires_scratch_marker() {
     );
     assert!(
         sqls.iter()
-            .any(|s| s == "LOCK TABLE \"work_pg\".schema_installs IN EXCLUSIVE MODE"),
+            .any(|s| s == "LOCK TABLE \"work_pg\".schema_installs IN SHARE ROW EXCLUSIVE MODE"),
         "{sqls:#?}"
     );
     assert!(sqls.iter().any(|s| s == "SAVEPOINT ont_step"), "{sqls:#?}");
