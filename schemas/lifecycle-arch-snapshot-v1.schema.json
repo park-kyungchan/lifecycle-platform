@@ -194,10 +194,10 @@
           "required": ["heads", "history", "action_log", "action_edits", "fn_calls", "schema_installs"],
           "properties": {
             "heads": { "type": "integer", "minimum": 0 },
-            "history": { "type": "integer", "minimum": 0 },
-            "action_log": { "type": "integer", "minimum": 0 },
-            "action_edits": { "type": "integer", "minimum": 0 },
-            "fn_calls": { "type": "integer", "minimum": 0 },
+            "history": { "type": "integer", "minimum": 0, "description": "Approximate pg_stat_user_tables.n_live_tup estimate (not exact COUNT(*))." },
+            "action_log": { "type": "integer", "minimum": 0, "description": "Approximate pg_stat_user_tables.n_live_tup estimate (not exact COUNT(*))." },
+            "action_edits": { "type": "integer", "minimum": 0, "description": "Approximate pg_stat_user_tables.n_live_tup estimate (not exact COUNT(*))." },
+            "fn_calls": { "type": "integer", "minimum": 0, "description": "Approximate pg_stat_user_tables.n_live_tup estimate (not exact COUNT(*))." },
             "schema_installs": { "type": "integer", "minimum": 0 }
           }
         },

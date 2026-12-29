@@ -16,24 +16,18 @@ pub(crate) const SECOND_COPY_STALE: &str = "backup copy stale academy";
 const COPY_LIMIT: u64 = 125 * 60;
 /// The directory whose file system `disk floor` reads.
 pub const DISK: &str = "/var/lib/agent-platform";
-pub const MEMORY_EVENTS: &str = "/sys/fs/cgroup/agents.slice/memory.events";
-/// The kernel's CPU counters `cpu over` reads (R12).
-pub const PROC_STAT: &str = "/proc/stat";
-/// The root of the control groups whose top-level groups `cpu over` names (R12).
-pub const CGROUP: &str = "/sys/fs/cgroup";
-/// `quota.busy_limit` when the policy's `quota` names none: the default of `quota_config`
-/// (`crates/ap/src/policy.rs`).
-const BUSY_LIMIT: i64 = 85;
-pub const APT: &str = "/var/log/apt/history.log";
-/// The checks log (`specs/ap/check.md` R15) and the door's record (`specs/ap/door.md` R6) `pc down`
-/// reads (R30), at these default paths only.
+/// The checks log (`specs/ap/check.md` R15) `check fallback` reads (R58), at this default path only.
 pub const CHECKS_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
-pub const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
-const LOAD_SERIES: &str = "/var/lib/agent-platform/measure/load.jsonl";
-/// How far back a reading of the PC counts (R30), in seconds.
-const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
-const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
+const COVERED: [&str; 4] = [
+    "ap-deliver.service",
+    "ont-backup.service",
+    "ap-pg-dump.service",
+    "ap-pg-dump-hot.service",
+];
+/// The dump units `services` delegates to `records`, falling back to `failed <unit>` whenever
+/// `records` cannot read its sources or yields no signal for that unit in this pass.
+const DUMP_COVERED: [&str; 2] = ["ap-pg-dump.service", "ap-pg-dump-hot.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
 /// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
@@ -63,8 +57,6 @@ pub const TIMERS: [(&str, u64); 24] = [
     ("ap-pupil-texts", 3_600),
     ("ap-observatory-record", 300),
 ];
-/// The command names of the agent CLIs `old cli` lists.
-const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
 /// Delivery's refusals that signal only after 30 minutes of the same end and code.
 const PASSING: [&str; 4] = [
     "build_busy",
@@ -133,6 +125,14 @@ fn record(s: &impl System, path: &str) -> Result<Value, String> {
         .ok()
         .filter(Value::is_object)
         .ok_or_else(|| format!("{path} is not one JSON object"))
+}
+/// The interval of `service` from [`TIMERS`], in seconds.
+fn timer_interval(service: &str) -> u64 {
+    let name = service.strip_suffix(".service").unwrap_or(service);
+    TIMERS.iter().find(|(n, _)| *n == name).map_or_else(
+        || unreachable!("service {service} missing from TIMERS"),
+        |(_, secs)| *secs,
+    )
 }
 fn word(v: &Value) -> String {
     v.as_str().map_or_else(|| "-".to_owned(), str::to_owned)
@@ -276,7 +276,7 @@ pub(crate) fn delivery(
                 "same" | "installed" => {}
                 "unreachable" => {
                     // Intermittent spoke offline: preserve prior blocked state and findings without
-                    // falsely closing them; reachability is covered by `pc down` (R30).
+                    // falsely closing them; `pc down` (R30) is retired.
                     r.unknown.push("pc".into());
                     pc_blocked = prior_pc_blocked;
                 }
@@ -336,20 +336,20 @@ pub(crate) fn delivery(
     {
         end_codes.push(k.as_str());
     }
-    let observed = ingest_pass(
+    let ingested = ingest_pass(
         s,
         now,
         prior,
         "ap-deliver.service",
         "deliver",
         "",
-        600,
+        timer_interval("ap-deliver.service"),
         &end_codes,
         &mut r,
         &mut state,
         pass_failed,
     );
-    if !observed {
+    if !ingested.observed {
         mark_pass_unknown(&mut r);
     }
     r.state = Some(state);
@@ -391,7 +391,18 @@ fn timestamp(t: &str) -> Result<Option<u64>, String> {
     }
 }
 /// `services` (R11): the failed units and the timers that did not fire.
-pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
+/// Returns the reading alongside fallback `failed <unit>` signals for `DUMP_COVERED` units so
+/// `pass` can emit them when `records` fails or yields no signal for that unit in this pass.
+pub(crate) fn services(s: &mut impl System, now: u64) -> (Reading, Vec<(String, Signal)>) {
+    let mut dump_fallback = Vec::new();
+    let reading = services_read(s, now, &mut dump_fallback);
+    (reading, dump_fallback)
+}
+fn services_read(
+    s: &mut impl System,
+    now: u64,
+    dump_fallback: &mut Vec<(String, Signal)>,
+) -> Reading {
     let mut r = Read::default();
     let failed = output(
         s,
@@ -399,7 +410,8 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         &["--failed", "--plain", "--no-legend", "--no-pager"],
     )?;
     for unit in failed.lines().filter_map(|l| l.split_whitespace().next()) {
-        if COVERED.contains(&unit) {
+        let is_dump = DUMP_COVERED.contains(&unit);
+        if COVERED.contains(&unit) && !is_dump {
             continue;
         }
         let props = [
@@ -416,12 +428,12 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             .collect::<Vec<_>>()
             .join("; ");
         let what = format!("the unit {unit} is failed");
-        r.signals.push(Signal::new(
-            format!("failed {unit}"),
-            Severity::Act,
-            &what,
-            evidence,
-        ));
+        let sig = Signal::new(format!("failed {unit}"), Severity::Act, &what, evidence);
+        if is_dump {
+            dump_fallback.push((unit.to_owned(), sig));
+        } else {
+            r.signals.push(sig);
+        }
     }
     let uptime = text(s, "/proc/uptime")?.ok_or("/proc/uptime is absent")?;
     let uptime: f64 = uptime
@@ -517,31 +529,13 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
     Ok(r)
 }
 
-/// `host` (R12): the disk floor, the slice's `memory.events`, the apt history, old agent CLIs, the
-/// host's CPU against `quota.busy_limit` and the PC (R30). Beside the reading, the busy share of
-/// `cpu over` in per cent (R17): None on a first pass, a fallen counter, without `/proc/stat`, and
-/// whenever the reading is the cause it could not be read.
+/// `host` (R12): the disk floor and checks without a worker (R58).
 pub(crate) fn host(
     s: &mut impl System,
     now: u64,
-    prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
-    runs_cache: &mut super::accounts::RunsCache,
-) -> (Reading, Option<i64>) {
-    match host_read(s, now, prior, policy, runs_cache) {
-        Ok((r, busy)) => (Ok(r), busy),
-        Err(e) => (Err(e), None),
-    }
-}
-fn host_read(
-    s: &mut impl System,
-    now: u64,
-    prior: Option<&Value>,
-    policy: &Result<Option<Value>, String>,
-    runs_cache: &mut super::accounts::RunsCache,
-) -> Result<(Read, Option<i64>), String> {
+) -> Reading {
     let mut r = Read::default();
-    let mut state = prior.cloned().unwrap_or_else(|| json!({}));
     let df = output(s, "df", &["-BM", "--output=avail", DISK])?;
     let free: u64 = df
         .lines()
@@ -558,393 +552,8 @@ fn host_read(
             format!("df {DISK}: {free} MiB available"),
         ));
     }
-    match text(s, MEMORY_EVENTS)? {
-        None => r.unknown.push("slice memory high".into()),
-        Some(events) => {
-            let high: u64 = events
-                .lines()
-                .find_map(|l| l.strip_prefix("high "))
-                .and_then(|n| n.trim().parse().ok())
-                .ok_or("memory.events: no high")?;
-            let before = prior.and_then(|p| p["memory_high"].as_u64());
-            if before.is_none() {
-                r.unknown.push("slice memory high".into());
-            }
-            let mut rose = prior
-                .and_then(|p| p["memory_rose_at"].as_str())
-                .and_then(epoch);
-            if before.is_some_and(|b| high > b) {
-                rose = Some(now);
-            }
-            if let Some(t) = rose.filter(|t| now.saturating_sub(*t) < 3_600) {
-                let what = "agents.slice reached MemoryHigh within the last 60 minutes";
-                let evidence = format!(
-                    "{MEMORY_EVENTS}: high {high}, before {}, last rose at {}",
-                    before.map_or("-".into(), |b| b.to_string()),
-                    utc(t)
-                );
-                r.signals.push(Signal::new(
-                    "slice memory high".into(),
-                    Severity::Info,
-                    what,
-                    evidence,
-                ));
-            }
-            (state["memory_high"], state["memory_rose_at"]) = (json!(high), json!(rose.map(utc)));
-        }
-    }
-    match text(s, APT)? {
-        None => r.unknown.push("apt".into()),
-        Some(log) => {
-            let starts: Vec<String> = log
-                .lines()
-                .filter_map(|l| l.strip_prefix("Start-Date:"))
-                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
-                .collect();
-            let before = prior
-                .and_then(|p| p.get("apt_start"))
-                .map(|v| v.as_str().unwrap_or_default().to_owned());
-            if before.is_none() {
-                r.unknown.push("apt".into());
-            }
-            if let Some(before) = &before {
-                for start in starts.iter().filter(|st| st.as_str() > before.as_str()) {
-                    let what = "a package change in the apt history";
-                    let evidence = format!(
-                        "Start-Date {start} in {APT}; the newest of the pass before: {}",
-                        if before.is_empty() { "-" } else { before }
-                    );
-                    r.signals.push(
-                        Signal::new(format!("apt {start}"), Severity::Info, what, evidence)
-                            .edge_triggered(),
-                    );
-                }
-            }
-            let newest = starts.into_iter().chain(before).max().unwrap_or_default();
-            state["apt_start"] = json!(newest);
-        }
-    }
-    let ps = output(s, "ps", &["-eo", "pid=,etimes=,lstart=,comm="])?;
-    for line in ps.lines().filter(|l| !l.trim().is_empty()) {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        let (Some(pid), Some(elapsed), Some(start)) = (
-            w.first(),
-            w.get(1).and_then(|e| e.parse::<u64>().ok()),
-            w.get(2..7),
-        ) else {
-            return Err("ps: a line cannot be read".into());
-        };
-        let command = w[7..].join(" ");
-        if CLIS.contains(&command.as_str()) && elapsed > 7 * 86_400 {
-            let start = start.join(" ");
-            let what = format!(
-                "the agent CLI {command} (pid {pid}) is older than seven days; listed, not signalled"
-            );
-            let evidence =
-                format!("pid {pid}, command {command}, started {start}, elapsed {elapsed} seconds");
-            r.signals.push(Signal::new(
-                format!("old cli {pid} {start}"),
-                Severity::Info,
-                &what,
-                evidence,
-            ));
-        }
-    }
-    let busy = cpu_over(s, now, prior, policy, &mut r, &mut state)?;
-    pc_down(s, now, policy, &mut r)?;
     check_fallback(s, now, policy, &mut r)?;
-    pc_flow(s, now, prior, policy, runs_cache, &mut r, &mut state)?;
-    r.state = Some(state);
-    Ok((r, busy))
-}
-
-/// The limit of `cpu over` from the pass's one policy reading (R12, R30): `quota.busy_limit`, an
-/// integer from 10 to 100, or the default when `quota` names none; None makes the family unknown.
-fn busy_limit(policy: &Result<Option<Value>, String>) -> Option<i64> {
-    let Ok(Some(p)) = policy else {
-        return None;
-    };
-    let quota = p.get("quota").and_then(Value::as_object)?;
-    match quota.get("busy_limit") {
-        None => Some(BUSY_LIMIT),
-        Some(v) => v.as_i64().filter(|l| (10..=100).contains(l)),
-    }
-}
-/// Rounds `part * scale / whole` half away from zero.
-fn share(part: u64, whole: u64, scale: u64) -> i64 {
-    (part as f64 * scale as f64 / whole as f64).round() as i64
-}
-/// `cpu over` (R12): the share of the host's CPU time since the pass before that was not idle,
-/// iowait or steal, against `quota.busy_limit`; `state["cpu"]` keeps this pass's counters. Returns
-/// the share, or None when there is nothing to compare.
-fn cpu_over(
-    s: &mut impl System,
-    now: u64,
-    prior: Option<&Value>,
-    policy: &Result<Option<Value>, String>,
-    r: &mut Read,
-    state: &mut Value,
-) -> Result<Option<i64>, String> {
-    const FAMILY: &str = "cpu over";
-    let Some(stat) = text(s, PROC_STAT)? else {
-        r.unknown.push(FAMILY.into());
-        return Ok(None);
-    };
-    let no_line = || format!("{PROC_STAT}: no cpu line");
-    let line = stat
-        .lines()
-        .find(|l| l.starts_with("cpu "))
-        .ok_or_else(no_line)?;
-    let numbers: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .map(|n| n.parse().ok())
-        .collect::<Option<Vec<u64>>>()
-        .filter(|n| n.len() == 8)
-        .ok_or_else(no_line)?;
-    let cpus = stat
-        .lines()
-        .filter(|l| {
-            l.strip_prefix("cpu")
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        })
-        .count();
-    if cpus == 0 {
-        return Err(no_line());
-    }
-    let total = numbers.iter().try_fold(0_u64, |a, n| a.checked_add(*n));
-    let total = total.ok_or_else(no_line)?;
-    let not_busy = numbers[3] + numbers[4] + numbers[7];
-    let listed = output(
-        s,
-        "find",
-        &[
-            CGROUP,
-            "-mindepth",
-            "1",
-            "-maxdepth",
-            "1",
-            "-printf",
-            "%f\\t%y\\t%l\\n",
-        ],
-    )?;
-    let mut groups = serde_json::Map::new();
-    for entry in listed.lines() {
-        let [name, y, _] = entry.split('\t').collect::<Vec<_>>()[..] else {
-            return Err(format!("find {CGROUP}: an entry cannot be read"));
-        };
-        if y != "d" {
-            continue;
-        }
-        let usage = text(s, &format!("{CGROUP}/{name}/cpu.stat"))?.and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("usage_usec "))
-                .and_then(|n| n.trim().parse::<u64>().ok())
-        });
-        if let Some(u) = usage {
-            groups.insert(name.to_owned(), json!(u));
-        }
-    }
-    let before = prior.and_then(|p| p.get("cpu")).and_then(|c| {
-        let at = c.get("at").and_then(Value::as_str).and_then(epoch)?;
-        let total = c.get("total").and_then(Value::as_u64)?;
-        let not_busy = c.get("not_busy").and_then(Value::as_u64)?;
-        let groups = c.get("groups").and_then(Value::as_object)?;
-        Some((at, total, not_busy, groups.clone()))
-    });
-    state["cpu"] = json!({"at": utc(now), "total": total, "not_busy": not_busy,
-        "groups": Value::Object(groups.clone())});
-    let limit = busy_limit(policy);
-    // A first pass, a fallen counter (a reboot) or a clock step compares nothing.
-    let compared = before.filter(|(at, t0, nb0, _)| total > *t0 && not_busy >= *nb0 && now > *at);
-    let Some((at, t0, nb0, groups0)) = compared else {
-        r.unknown.push(FAMILY.into());
-        return Ok(None);
-    };
-    let (dt, dtot, dnb) = (now - at, total - t0, not_busy - nb0);
-    let busy = share(dtot - dnb.min(dtot), dtot, 100);
-    let Some(limit) = limit else {
-        r.unknown.push(FAMILY.into());
-        return Ok(Some(busy));
-    };
-    if busy > limit {
-        let mut shares: Vec<(String, Option<i64>)> = groups
-            .iter()
-            .map(|(name, u)| {
-                let u = u.as_u64().unwrap_or_default();
-                let p = groups0
-                    .get(name)
-                    .and_then(Value::as_u64)
-                    .filter(|u0| *u0 <= u)
-                    .map(|u0| share(u - u0, dt.saturating_mul(1_000_000), 100));
-                (name.clone(), p)
-            })
-            .collect();
-        shares.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let listed: Vec<String> = shares
-            .iter()
-            .map(|(n, p)| format!("{n} {}", p.map_or_else(|| "-".into(), |p| p.to_string())))
-            .collect();
-        let what = format!(
-            "the host's CPU was {busy}% busy over the {dt} seconds since the pass before \
-             (quota.busy_limit {limit}%; idle, iowait and steal are not busy)"
-        );
-        let evidence = format!(
-            "busy {busy}% of {cpus} CPUs over {dt} s (limit {limit}%); per cent of one core: {}",
-            listed.join(", ")
-        );
-        r.signals.push(Signal::new(
-            format!("cpu over {limit}%"),
-            Severity::Act,
-            &what,
-            evidence.trim_end().to_owned(),
-        ));
-    }
-    Ok(Some(busy))
-}
-
-/// One reading of the PC (R30): when it was made, and whether the PC took the call.
-struct PcReading {
-    at: u64,
-    reached: bool,
-    file: &'static str,
-    /// The checks-log line's `host` (`pc` or `local`, else `-`) and the reason, a fixed word.
-    host: &'static str,
-    reason: &'static str,
-}
-/// The reasons of a call the probe of the PC answered (`specs/ap/check.md` R4, R9, R19) and those of a
-/// call it did not take. `cloud_queue_timeout` is intentionally excluded because `cloud_*` reasons
-/// never prove the PC was reached (R30).
-const ANSWERED: [&str; 4] = [
-    "pc_busy",
-    "pc_memory_low",
-    "pc_engine_differs",
-    "pc_queue_timeout",
-];
-const DOWN: [&str; 2] = ["pc_unreachable", "pc_lost"];
-fn fixed(set: &[&'static str], v: &Value) -> Option<&'static str> {
-    set.iter().copied().find(|w| v.as_str() == Some(*w))
-}
-/// The reading one line of a record holds, or None (R30).
-fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
-    let v: Value = serde_json::from_str(line).ok().filter(Value::is_object)?;
-    let door = file == "door.jsonl";
-    let (at, reached) = if door {
-        if v["verb"] != "check" {
-            return None;
-        }
-        let start = epoch(v["at"].as_str()?)?;
-        let at = start.saturating_add(v["ms"].as_u64()? / 1_000);
-        // A door check that ran on `cloud` never proves the PC was reached (R30).
-        let on_cloud = v["host"].as_str() == Some("cloud");
-        (at, !on_cloud && (v["exit"].is_i64() || v["exit"].is_u64()))
-    } else {
-        // A row the door appended from a stage's report is the call its door line already reads:
-        // one call, one reading.
-        if v.get("reported_by").is_some_and(|r| !r.is_null()) {
-            return None;
-        }
-        (epoch(v["end"].as_str()?)?, v["host"] == "pc")
-    };
-    let answered = fixed(&ANSWERED, &v["reason"]);
-    let down = fixed(&DOWN, &v["reason"]);
-    let reached = reached || answered.is_some();
-    if !reached && down.is_none() {
-        return None;
-    }
-    let host = match v["host"].as_str() {
-        Some("pc") if !door => "pc",
-        Some("local") if !door => "local",
-        Some("cloud") if !door => "cloud",
-        Some("not_run") if !door => "not_run",
-        _ => "-",
-    };
-    Some(PcReading {
-        at,
-        reached,
-        file,
-        host,
-        reason: answered.or(down).unwrap_or("-"),
-    })
-}
-/// The part of `hosts.pc.ssh` after its `@`, when it is a host name.
-fn pc_host(pc: &Value) -> String {
-    let name = |h: &&str| {
-        !h.is_empty()
-            && h.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    };
-    pc["ssh"]
-        .as_str()
-        .and_then(|s| s.split_once('@'))
-        .map(|(_, h)| h)
-        .filter(name)
-        .map_or_else(|| "<host of hosts.pc.ssh>".to_owned(), str::to_owned)
-}
-/// `pc down` (R30): the newest reading of the PC of the last 60 minutes in the checks log and the
-/// door's record, when the policy names `hosts.pc`. Nothing of it is kept in `state.json`.
-fn pc_down(
-    s: &mut impl System,
-    now: u64,
-    policy: &Result<Option<Value>, String>,
-    r: &mut Read,
-) -> Result<(), String> {
-    let Ok(Some(policy)) = policy else {
-        r.unknown.push("pc down".into());
-        return Ok(());
-    };
-    let pc = &policy["hosts"]["pc"];
-    if !pc.is_object() {
-        return Ok(());
-    }
-    if crate::store::host_active_holds(s, None, "pc").is_ok_and(|n| n > 0) {
-        r.unknown.push("pc down".into());
-        return Ok(());
-    }
-    let mut newest: Option<PcReading> = None;
-    for (path, file) in [(CHECKS_LOG, "checks.jsonl"), (DOOR_LOG, "door.jsonl")] {
-        let Some(log) = text(s, path)? else {
-            continue;
-        };
-        for reading in log.lines().filter_map(|l| pc_line(file, l)) {
-            let counts = reading.at.saturating_add(PC_WINDOW) >= now;
-            let better = newest
-                .as_ref()
-                .is_none_or(|n| (reading.at, reading.reached) > (n.at, n.reached));
-            if counts && better {
-                newest = Some(reading);
-            }
-        }
-    }
-    match newest {
-        None => r.unknown.push("pc down".into()),
-        Some(n) if n.reached => {}
-        Some(n) => {
-            let host = pc_host(pc);
-            let what = format!(
-                "the local PC took no check; ask the user to run `Start-ScheduledTask -TaskName \
-                 ap-checks-keepalive` in PowerShell on the PC, then read `tailscale ping {host}` \
-                 on this host"
-            );
-            let evidence = match n.file {
-                "checks.jsonl" => format!(
-                    "checks.jsonl at {}: host {}, reason {}",
-                    utc(n.at),
-                    n.host,
-                    n.reason
-                ),
-                file => format!("{file} at {}: reason {}", utc(n.at), n.reason),
-            };
-            r.signals.push(Signal::new(
-                "pc down".into(),
-                Severity::Act,
-                &what,
-                evidence,
-            ));
-        }
-    }
-    Ok(())
+    Ok(r)
 }
 
 /// `check fallback` (R58): more than two checks of the last 24 hours were taken by no worker, by the
@@ -956,7 +565,11 @@ fn check_fallback(
     policy: &Result<Option<Value>, String>,
     r: &mut Read,
 ) -> Result<(), String> {
-    if !matches!(policy, Ok(Some(p)) if p["hosts"]["pc"].is_object()) {
+    let Ok(Some(p)) = policy else {
+        r.unknown.push("check fallback".into());
+        return Ok(());
+    };
+    if !p["hosts"]["pc"].is_object() {
         return Ok(());
     }
     let log = text(s, CHECKS_LOG)?.unwrap_or_default();
@@ -1005,192 +618,13 @@ fn check_fallback(
     Ok(())
 }
 
-/// `pc flow port` and `pc flow idle` (R53): tailnet flow from PC nodes in `load.jsonl`.
-fn pc_flow(
-    s: &mut impl System,
-    now: u64,
-    prior: Option<&Value>,
-    policy: &Result<Option<Value>, String>,
-    runs_cache: &mut super::accounts::RunsCache,
-    r: &mut Read,
-    state: &mut Value,
-) -> Result<(), String> {
-    let Ok(Some(policy)) = policy else {
-        r.unknown.push("pc flow port".into());
-        r.unknown.push("pc flow idle".into());
-        return Ok(());
-    };
-    let pc = &policy["hosts"]["pc"];
-    let mut pc_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for ssh in [pc["ssh"].as_str(), pc["stages"]["ssh"].as_str()]
-        .into_iter()
-        .flatten()
-    {
-        if let Some((_, host)) = ssh.split_once('@')
-            && !host.is_empty()
-        {
-            pc_nodes.insert(host.to_owned());
-        }
-    }
-    if !pc.is_object() || pc_nodes.is_empty() {
-        r.unknown.push("pc flow port".into());
-        r.unknown.push("pc flow idle".into());
-        return Ok(());
-    }
-    let Some(content) = text(s, LOAD_SERIES)? else {
-        r.unknown.push("pc flow port".into());
-        r.unknown.push("pc flow idle".into());
-        return Ok(());
-    };
-    let prev_at = prior
-        .and_then(|p| p["flow_at"].as_u64())
-        .unwrap_or_else(|| now.saturating_sub(3600));
-    let mut max_at = prev_at;
-    let mut saw_line = false;
-    let mut port_signals: std::collections::BTreeMap<u64, (String, String, u64, u64)> =
-        std::collections::BTreeMap::new();
-    let mut idle_signal: Option<(String, u64, String, u64, u64, u64)> = None;
-    // A failed `run` search makes only `pc flow idle` unknown; the rest is judged from the lines.
-    let mut runs_failed = false;
-
-    for v in flow_lines(&content, prev_at, |l| serde_json::from_str::<Value>(l).ok()) {
-        let Some(at_str) = v["at"].as_str() else {
-            continue;
-        };
-        let Some(line_at) = epoch(at_str) else {
-            continue;
-        };
-        if line_at <= prev_at {
-            continue;
-        }
-        if line_at > max_at {
-            max_at = line_at;
-        }
-        saw_line = true;
-        let Some(tailnet) = v["tailnet"].as_array() else {
-            continue;
-        };
-        for entry in tailnet {
-            let Some(peer) = entry["peer"].as_str() else {
-                continue;
-            };
-            if !pc_nodes.contains(peer) {
-                continue;
-            }
-            let sockets = entry["sockets"].as_u64().unwrap_or(0);
-            if sockets == 0 {
-                continue;
-            }
-            let Some(port) = entry["port"].as_u64() else {
-                continue;
-            };
-            let opened_by = entry["opened_by"].as_str().unwrap_or("");
-            let bytes_in = entry["bytes_in"].as_u64().unwrap_or(0);
-            let bytes_out = entry["bytes_out"].as_u64().unwrap_or(0);
-            if opened_by == "peer" && port != 7432 {
-                port_signals.insert(
-                    port,
-                    (peer.to_owned(), at_str.to_owned(), bytes_in, bytes_out),
-                );
-            }
-            if runs_failed {
-                continue;
-            }
-            if runs_cache.is_none() {
-                *runs_cache = Some(super::accounts::recent_runs(s, now));
-            }
-            let Some(Ok(runs)) = runs_cache.as_ref() else {
-                runs_failed = true;
-                continue;
-            };
-            let pc_run_open = runs.iter().any(|(_, fields, started)| {
-                fields["host"]["native_key"].as_str() == Some("pc")
-                    && *started <= line_at
-                    && fields["ended_at"]
-                        .as_str()
-                        .and_then(epoch)
-                        .is_none_or(|ended| line_at < ended)
-            });
-            if !pc_run_open {
-                idle_signal = Some((
-                    peer.to_owned(),
-                    port,
-                    at_str.to_owned(),
-                    sockets,
-                    bytes_in,
-                    bytes_out,
-                ));
-            }
-        }
-    }
-    if !saw_line {
-        r.unknown.push("pc flow port".into());
-        r.unknown.push("pc flow idle".into());
-        return Ok(());
-    }
-    state["flow_at"] = json!(max_at);
-    for (port, (peer, at_str, bytes_in, bytes_out)) in port_signals {
-        let sig = format!("pc flow port {port}");
-        let what = format!(
-            "{sig}: {peer} opened port {port} ({bytes_in} B in, {bytes_out} B out at {at_str})"
-        );
-        let evidence = format!(
-            "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
-        );
-        r.signals
-            .push(Signal::new(sig, Severity::Act, &what, evidence));
-    }
-    if runs_failed {
-        r.unknown.push("pc flow idle".into());
-    } else if let Some((peer, port, at_str, sockets, bytes_in, bytes_out)) = idle_signal {
-        let what = format!(
-            "pc flow idle: {peer} had {sockets} socket(s) on port {port} with no pc run at {at_str}"
-        );
-        let evidence = format!(
-            "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
-        );
-        r.signals.push(Signal::new(
-            "pc flow idle".into(),
-            Severity::Info,
-            &what,
-            evidence,
-        ));
-    }
-    Ok(())
-}
-
-/// The lines of `load.jsonl` that `pc_flow` judges (R53), each parsed by `parse`: a line whose leading
-/// `{"at":"YYYY-MM-DDTHH:MM:SSZ"` text is dated at or before `after` is skipped without a parse; a
-/// line without that leading text is parsed (and judged by its `at`) as any other.
-fn flow_lines<'a>(
-    content: &'a str,
-    after: u64,
-    parse: impl FnMut(&str) -> Option<Value> + 'a,
-) -> impl Iterator<Item = Value> + 'a {
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(move |l| leading_at(l).is_none_or(|t| t > after))
-        .filter_map(parse)
-}
-
-/// The time of a line's leading `{"at":"YYYY-MM-DDTHH:MM:SSZ"` text, as `scripts/ap-load-series`
-/// writes it; None for a line that does not start so.
-fn leading_at(line: &str) -> Option<u64> {
-    let rest = line.strip_prefix("{\"at\":\"")?;
-    let stamp = rest.get(..20)?;
-    if rest.as_bytes().get(20) != Some(&b'"') {
-        return None;
-    }
-    epoch(stamp)
-}
-
 /// `records` (R13): the store's newest backup, the copy off the host, and backup/dump service passes.
 pub(crate) fn records(
     s: &mut impl System,
     now: u64,
     prior: Option<&Value>,
     pass_failed: &mut Vec<Value>,
+    dump_signaled: &mut Vec<&'static str>,
 ) -> Reading {
     let mut r = Read::default();
     let last = record(s, BACKUP)?;
@@ -1287,29 +721,28 @@ pub(crate) fn records(
         ));
     }
     let mut observed = false;
-    for (service, short, prefix, interval) in [
-        ("ont-backup.service", "backup", "", 3_600),
-        (
-            "ap-pg-dump-hot.service",
-            "pg-dump-hot",
-            "pg_dump_hot_",
-            3_600,
-        ),
-        ("ap-pg-dump.service", "pg-dump", "pg_dump_", 86_400),
+    for (service, short, prefix) in [
+        ("ont-backup.service", "backup", ""),
+        ("ap-pg-dump-hot.service", "pg-dump-hot", "pg_dump_hot_"),
+        ("ap-pg-dump.service", "pg-dump", "pg_dump_"),
     ] {
-        observed |= ingest_pass(
+        let ingested = ingest_pass(
             s,
             now,
             prior,
             service,
             short,
             prefix,
-            interval,
+            timer_interval(service),
             &[],
             &mut r,
             &mut state,
             pass_failed,
         );
+        observed |= ingested.observed;
+        if ingested.signaled && DUMP_COVERED.contains(&service) {
+            dump_signaled.push(service);
+        }
     }
     if !observed {
         mark_pass_unknown(&mut r);
@@ -1613,7 +1046,11 @@ fn update_pass_active(
         let raw_reason = m.get("reason_code").and_then(Value::as_str).unwrap_or("");
         let reason = clean_token(raw_reason, 128, "failed");
         let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
-        let prefix = format!("pass {name} ");
+        let prefix = if name == "unit" {
+            "pass unit ".to_owned()
+        } else {
+            format!("pass {name} ")
+        };
         if pass_member_always_covered(service, name) {
             if res == "ok" && name == "spoke:pc" {
                 active.retain(|k, _| !k.starts_with(&prefix));
@@ -1639,7 +1076,11 @@ fn update_pass_active(
                     continue;
                 }
                 active.retain(|k, _| !k.starts_with(&prefix));
-                let sig = format!("pass {name} {reason}");
+                let sig = if name == "unit" {
+                    format!("pass unit {service} {reason}")
+                } else {
+                    format!("pass {name} {reason}")
+                };
                 let extra = if detail.is_empty() {
                     String::new()
                 } else {
@@ -1722,16 +1163,29 @@ fn mark_pass_unknown(r: &mut Read) {
     }
 }
 
-fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) {
+fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) -> bool {
+    let mut emitted = false;
     for (sig, ev) in active {
-        if r.signals.iter().any(|s| s.signature == *sig) {
+        emitted = true;
+        let evidence = ev.as_str().unwrap_or_default().to_owned();
+        if let Some(existing) = r.signals.iter_mut().find(|s| s.signature == *sig) {
+            if !evidence.is_empty() && !existing.evidence.contains(&evidence) {
+                existing.evidence = if existing.evidence.is_empty() {
+                    super::cut(&evidence, super::EVIDENCE)
+                } else {
+                    super::cut(
+                        &format!("{}; {evidence}", existing.evidence),
+                        super::EVIDENCE,
+                    )
+                };
+            }
             continue;
         }
-        let evidence = ev.as_str().unwrap_or_default().to_owned();
         let what = format!("{service} pass member failure");
         r.signals
             .push(Signal::new(sig.clone(), Severity::Act, &what, evidence));
     }
+    emitted
 }
 
 fn write_pass_state(
@@ -1752,9 +1206,13 @@ fn write_pass_state(
     }
 }
 
+struct PassIngest {
+    observed: bool,
+    signaled: bool,
+}
+
 /// Ingest journald invocations for `service` by cursor into `record_service_pass` and emit
-/// `pass <member> <reason_code>` / `pass unit <result>` signals under the owning detector.
-/// Returns `true` when this service has at least one seen invocation or active finding.
+/// `pass <member> <reason_code>` / `pass unit <service> <result>` signals under the owning detector.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared ingestion helper for delivery and records detectors"
@@ -1771,7 +1229,7 @@ fn ingest_pass(
     r: &mut Read,
     state: &mut Value,
     pass_failed: &mut Vec<Value>,
-) -> bool {
+) -> PassIngest {
     let cursor_key = format!("{state_prefix}pass_cursor");
     let seen_key = format!("{state_prefix}pass_seen");
     let active_key = format!("{state_prefix}pass_active");
@@ -1816,7 +1274,8 @@ fn ingest_pass(
             ],
         ),
         None => {
-            since_arg = format!("@{}", now.saturating_sub(PASS_BOOTSTRAP_SECS));
+            let bootstrap_secs = PASS_BOOTSTRAP_SECS.max(interval_secs.saturating_add(3_600));
+            since_arg = format!("@{}", now.saturating_sub(bootstrap_secs));
             output(
                 s,
                 "journalctl",
@@ -1839,10 +1298,10 @@ fn ingest_pass(
     };
     let Ok(journal) = out else {
         mark_pass_unknown(r);
-        emit_pass_active(service, &active, r);
+        let signaled = emit_pass_active(service, &active, r);
         let observed = !seen.is_empty() || !active.is_empty();
         write_pass_state(state, state_prefix, cursor, seen, active);
-        return observed;
+        return PassIngest { observed, signaled };
     };
     let mut invocations = parse_journal_invocations(service, &journal);
     // The delivery unit runs its command twice (`specs/ap/deliver.md` R84): a run that has not
@@ -1943,46 +1402,14 @@ fn ingest_pass(
         mark_pass_unknown(r);
     }
     let observed = !seen.is_empty() || !active.is_empty();
-    emit_pass_active(service, &active, r);
+    let signaled = emit_pass_active(service, &active, r);
     write_pass_state(state, state_prefix, cursor, seen, active);
-    observed
+    PassIngest { observed, signaled }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-
-    // spec: specs/ap/watch.md#R53
-    #[test]
-    fn flow_lines_parses_only_the_lines_dated_after_flow_at() {
-        let flow_at = epoch("2026-11-18T23:55:00Z").unwrap();
-        let content = [
-            r#"{"at":"2026-11-18T23:54:00Z","load1":0.1,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
-            r#"{"at":"2026-11-18T23:55:00Z","load1":0.2,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
-            // Dated before flow_at and not JSON after its leading text: skipped, never parsed.
-            r#"{"at":"2026-11-18T23:50:00Z", not json"#,
-            "",
-            r#"{"at":"2026-11-18T23:56:00Z","load1":0.3,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
-            // No leading `at` text: parsed as before.
-            r#"{"agents_slice":null,"at":"2026-11-18T23:40:00Z","cpus":2,"load1":0.4,"tailnet":[]}"#,
-            "not json",
-            r#"{"at":"2026-11-18 23:57:00","load1":0.5}"#,
-        ]
-        .join("\n");
-        let parses = Cell::new(0);
-        let kept: Vec<Value> = flow_lines(&content, flow_at, |l| {
-            parses.set(parses.get() + 1);
-            serde_json::from_str(l).ok()
-        })
-        .collect();
-        assert_eq!(parses.get(), 4);
-        let loads: Vec<f64> = kept.iter().filter_map(|v| v["load1"].as_f64()).collect();
-        assert_eq!(loads, vec![0.3, 0.4, 0.5]);
-        assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z""#), Some(flow_at));
-        assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z"#), None);
-        assert_eq!(leading_at(r#" {"at":"2026-11-18T23:55:00Z","#), None);
-    }
 
     // spec: specs/ap/watch.md#R52
     #[test]
