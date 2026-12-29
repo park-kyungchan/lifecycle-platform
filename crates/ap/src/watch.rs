@@ -9,7 +9,6 @@
 //! credential values (R54, `record_scan::triage`).
 pub mod accounts;
 pub mod checks;
-pub mod ci;
 pub mod compliance;
 pub mod detect;
 pub mod drift;
@@ -18,7 +17,6 @@ pub mod login;
 pub mod quota_feed;
 pub mod record_scan;
 pub mod runtimes;
-pub mod sessions;
 pub mod storage;
 
 use crate::host::{Failure, Host, LIMIT, System, digest, fail, id, new_session_id};
@@ -45,8 +43,8 @@ pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
 ];
 /// The detectors in the order of a pass (R4): those of `DETECTORS`, then `storage` (R52), then
-/// `transcripts` (R50), then `compliance`, then `sessions`, then `holds` (R60), then `ci` (R61).
-pub const PASS_ORDER: [&str; 15] = [
+/// `transcripts` (R50), then `compliance`, then `holds` (R60).
+pub const PASS_ORDER: [&str; 13] = [
     DETECTORS[0],
     DETECTORS[1],
     DETECTORS[2],
@@ -59,10 +57,10 @@ pub const PASS_ORDER: [&str; 15] = [
     "storage",
     "transcripts",
     "compliance",
-    "sessions",
     "holds",
-    "ci",
 ];
+/// Detectors removed from `PASS_ORDER` whose open findings close by themselves (R6).
+const RETIRED: [&str; 2] = ["ci", "sessions"];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
     pub name: &'static str,
@@ -177,6 +175,9 @@ pub(crate) struct StreakState {
     pub(crate) clear_streak: u64,
     #[serde(default)]
     pub(crate) severity: Severity,
+    /// True when the store holds this finding in a state other than open/planned/closed (R57).
+    #[serde(default)]
+    pub(crate) dismissed: bool,
 }
 
 /// One signal of a detector: its signature (unique within the detector), severity, summary (which
@@ -187,9 +188,6 @@ pub(crate) struct Signal {
     pub(crate) severity: Severity,
     pub(crate) summary: String,
     pub(crate) evidence: String,
-    /// True for single-pass edge-triggered signals (e.g. `apt <start>`) that must open on pass 1
-    /// rather than wait for `Info`'s `N_open = 2` (R56).
-    pub(crate) edge_triggered: bool,
 }
 impl Signal {
     pub(crate) fn new(signature: String, severity: Severity, what: &str, evidence: String) -> Self {
@@ -198,12 +196,7 @@ impl Signal {
             signature,
             severity,
             evidence,
-            edge_triggered: false,
         }
-    }
-    pub(crate) fn edge_triggered(mut self) -> Self {
-        self.edge_triggered = true;
-        self
     }
 }
 /// What a detector that read its sources yields: its signals, the families its sources did not hold
@@ -224,19 +217,9 @@ pub fn families(detector: &str) -> Vec<String> {
         "delivery" => &["stale", "end", "checkout", "pc", "pass"],
         "login" => &["no baseline"],
         "services" => &["failed", "timer"],
-        "host" => &[
-            "disk floor",
-            "slice memory high",
-            "apt",
-            "old cli",
-            "pc down",
-            "check fallback",
-            "pc flow port",
-            "pc flow idle",
-            "cpu over",
-        ],
+        "host" => &["disk floor", "check fallback"],
         "records" => &["backup stale", "backup copy stale", "pass"],
-        "accounts" => &["sign-in", "sign-in pc", "limit", "unused", "quota low"],
+        "accounts" => &["sign-in", "sign-in pc"],
         "checks" => &[
             "main red",
             "dependabot",
@@ -249,9 +232,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "storage" => &["stage3"],
         "transcripts" => &["secret"],
         "compliance" => &compliance::FAMILIES,
-        "sessions" => &sessions::FAMILIES,
         "holds" => &holds::FAMILIES,
-        "ci" => &ci::FAMILIES,
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -281,14 +262,6 @@ pub fn family(detector: &str, summary: &str) -> Option<String> {
     {
         return Some(format!("settings {repo}"));
     }
-    if detector == "ci"
-        && let Some(repo) = summary
-            .strip_prefix("ci level ")
-            .and_then(|rest| rest.split([' ', ':']).next())
-            .filter(|r| !r.is_empty() && r.contains('/'))
-    {
-        return Some(format!("ci level {repo}"));
-    }
     let all = families(detector).into_iter();
     all.filter(|f| summary.starts_with(f.as_str()))
         .max_by_key(String::len)
@@ -301,7 +274,6 @@ fn family_unknown(detector: &str, unknown: &[String], fam: &str) -> bool {
         u == fam
             || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 "))
             || (detector == "checks" && u == "settings" && fam.starts_with("settings "))
-            || (detector == "ci" && u == "ci level" && fam.starts_with("ci level "))
     })
 }
 /// The native key of a signal's finding: `watch-<detector>-<16 hex of the SHA-256 of the signature>`.
@@ -454,7 +426,7 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
         Mode::Pass => pass(s, dir),
         Mode::Record { totp, replace } => record(s, dir, &totp, replace),
         Mode::ReadSettings => read_settings(s, dir),
-        Mode::FeedQuota => quota_feed::run(s, dir),
+        Mode::FeedQuota => quota_feed::run(s),
         Mode::Triage => unreachable!("the triage is answered before the lock"),
     };
     drop(held);
@@ -702,8 +674,11 @@ fn load_hysteresis(prior: Option<&Value>) -> BTreeMap<String, StreakState> {
     for (k, v) in obj {
         match serde_json::from_value::<StreakState>(v.clone()) {
             Ok(streak) => {
-                // Prune entries belonging to retired/unknown detectors (SF-4).
-                if PASS_ORDER.contains(&streak.detector.as_str()) {
+                // Prune entries belonging to retired/unknown detectors (SF-4), keeping `RETIRED`
+                // so open findings of removed detectors finish closing by themselves.
+                if PASS_ORDER.contains(&streak.detector.as_str())
+                    || RETIRED.contains(&streak.detector.as_str())
+                {
                     out.insert(k.clone(), streak);
                 }
             }
@@ -722,21 +697,13 @@ enum Done {
     Reopened,
     Closed,
 }
-/// The subject a signal's finding names (R32): the host `local` for a signal of the detector `host`, but the host
-/// `pc` for `pc down` (R30); none for another detector.
-fn subject(detector: &str, sig: &Signal) -> Option<Value> {
+/// The subject a signal's finding names (R32): the host `local` for a signal of the detector
+/// `host`; none for another detector.
+fn subject(detector: &str, _sig: &Signal) -> Option<Value> {
     if detector != "host" {
         return None;
     }
-    let host = if sig.signature == "pc down"
-        || sig.signature.starts_with("pc flow port")
-        || sig.signature == "pc flow idle"
-    {
-        "pc"
-    } else {
-        "local"
-    };
-    store::subject_of("host", host).map(|s| s.to_value())
+    store::subject_of("host", "local").map(|s| s.to_value())
 }
 impl Pass {
     fn apply(
@@ -858,6 +825,7 @@ impl Pass {
                     breach_streak: 0,
                     clear_streak: 0,
                     severity: sig.severity,
+                    dismissed: false,
                 });
             streak.detector = d.to_owned();
             streak.family = sig_family;
@@ -867,13 +835,9 @@ impl Pass {
             let breach_streak = streak.breach_streak;
             match f.and_then(|f| f["state"].as_str()) {
                 None => {
+                    streak.dismissed = false;
                     streak.severity = sig.severity;
-                    let n_open = if sig.edge_triggered {
-                        1
-                    } else {
-                        sig.severity.n_open()
-                    };
-                    if breach_streak >= n_open {
+                    if breach_streak >= sig.severity.n_open() {
                         let mut p = json!({"finding": finding, "kind": kind, "detector": detector,
                             "summary": cut(&sig.summary, SUMMARY), "evidence": evidence,
                             "severity": sig.severity.as_str()});
@@ -884,6 +848,7 @@ impl Pass {
                     }
                 }
                 Some("open" | "planned") => {
+                    streak.dismissed = false;
                     // Already-open findings (including pre-upgrade `Info`) are NEVER re-gated by
                     // `N_open` (R56). Escalate on higher severity; keep existing severity on
                     // lower/equal severity (`S2`).
@@ -913,13 +878,9 @@ impl Pass {
                     }
                 }
                 Some("closed") => {
+                    streak.dismissed = false;
                     streak.severity = sig.severity;
-                    let n_open = if sig.edge_triggered {
-                        1
-                    } else {
-                        sig.severity.n_open()
-                    };
-                    if breach_streak >= n_open {
+                    if breach_streak >= sig.severity.n_open() {
                         let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
                         let summary = cut(&sig.summary, SUMMARY);
                         let mut p =
@@ -953,6 +914,7 @@ impl Pass {
                     }
                 }
                 Some(_) => {
+                    streak.dismissed = true;
                     streak.severity = sig.severity;
                 }
             }
@@ -993,12 +955,14 @@ impl Pass {
                         breach_streak: 0,
                         clear_streak: 0,
                         severity: existing,
+                        dismissed: false,
                     });
                 streak.detector = d.to_owned();
                 streak.family = fam;
                 streak.breach_streak = 0;
                 streak.clear_streak = streak.clear_streak.saturating_add(1);
                 streak.severity = existing;
+                streak.dismissed = false;
                 if streak.clear_streak >= existing.m_close() {
                     let reason = format!("not seen by ap watch {d} at {}", self.at);
                     let p = json!({"finding": id("finding", key), "reason": reason});
@@ -1106,8 +1070,6 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     };
     let policy = read_policy(s);
     let mut readings: Vec<(&str, Reading)> = vec![];
-    // The busy share `host` read beside its reading (R12, R17).
-    let mut busy: Option<i64> = None;
     let mut runs_cache: accounts::RunsCache = None;
     let mut pass_failed: Vec<Value> = vec![];
     for d in PASS_ORDER {
@@ -1115,21 +1077,15 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "delivery" => detect::delivery(s, now, member(d), &mut pass_failed),
             "login" => login::detect(s, dir),
             "services" => detect::services(s, now),
-            "host" => {
-                let (reading, share) = detect::host(s, now, member(d), &policy, &mut runs_cache);
-                busy = share;
-                reading
-            }
+            "host" => detect::host(s, now, &policy),
             "records" => detect::records(s, now, member(d), &mut pass_failed),
-            "accounts" => accounts::detect(s, dir, now, &policy, &mut runs_cache),
+            "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
             "drift" => drift::detect(s, &policy),
             "storage" => storage::detect(s, now, &policy),
             "compliance" => compliance::detect(s, now, &policy, &mut runs_cache),
-            "sessions" => sessions::detect(s, now),
             "holds" => holds::detect(s, now),
-            "ci" => ci::detect(s, dir, now, &policy),
             _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));
@@ -1197,6 +1153,9 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             p.act(s, d, reading, count, member(d));
         }
     }
+    for d in RETIRED {
+        p.act(s, d, &Ok(Read::default()), 0, None);
+    }
     let mut next = Map::new();
     let mut unreadable = Map::new();
     let mut detectors = Map::new();
@@ -1211,10 +1170,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         if count > 0 {
             unreadable.insert((*d).to_owned(), json!(count));
         }
-        let entry = match *d {
-            "host" => json!({"state": state, "signals": signals, "busy": busy}),
-            _ => json!({"state": state, "signals": signals}),
-        };
+        let entry = json!({"state": state, "signals": signals});
         if !idle {
             detectors.insert((*d).to_owned(), entry);
         }
@@ -1225,10 +1181,12 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         next.insert("transcripts_judged".to_owned(), json!(judged));
     }
     let bytes = format!("{}\n", Value::Object(next));
-    // The open findings the owner is told of off the host (R57), each class, unit and code once.
+    // The open findings the owner is told of off the host (R57), each class, unit and code once;
+    // a dismissed finding stays silent while its condition holds.
     let open: BTreeSet<[String; 3]> = p
         .hysteresis
         .values()
+        .filter(|streak| !streak.dismissed)
         .filter_map(|streak| alert(&streak.detector, &streak.signature))
         .collect();
     let open: Vec<Value> = open

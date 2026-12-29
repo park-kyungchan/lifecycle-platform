@@ -1,29 +1,18 @@
 //! `ap watch --feed-quota` (`specs/ap/watch.md` R39): read live and observed quota the way
 //! `ap status --quota` does and write `quota-agy`, `quota-codex`, `quota-claude` (plus retirement
 //! of `agy-ultra-5h` when present and not yet retired) in one `ont action batch` claiming `watch`.
-use super::{Severity, Signal, cut, epoch, refusal, replace_file};
+use super::{cut, epoch, refusal};
 use crate::host::{System, id, new_session_id};
 use crate::policy;
 use crate::run::stamp;
 use crate::status::quota::{self, AccountSummary, RoutedWindow};
 use crate::store::{self, work::Action};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::time::{Duration, UNIX_EPOCH};
 
 const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
 const RETIRE_KEY: &str = "agy-ultra-5h";
 const NOTES_MAX: usize = 600;
-/// A weekly window with less than this percentage left is `quota low` (`specs/ap/watch.md` R40).
-const WEEKLY_LOW_PERCENT: f64 = 20.0;
-/// The length of Codex's weekly window, in minutes.
-const WEEK_MINUTES: u64 = 7 * 24 * 60;
-/// The file of the watch directory in which the feed leaves the low weekly windows for the pass (R40).
-const WEEKLY_FILE: &str = "quota-weekly.json";
-/// The age, in seconds, after which that file is no reading: the hourly feed missed two runs.
-const WEEKLY_MAX_AGE: u64 = 3 * 3_600;
 
 fn window_label(w: &RoutedWindow) -> String {
     match (&w.pool, &w.limit_id) {
@@ -301,32 +290,9 @@ pub(crate) fn plan_feed(
     }
 }
 
-/// The window of `windows` that is the account's weekly one: AGY's `weekly`, Claude's `seven_day`, and for
-/// Codex the window of seven days (`duration_minutes`). Among several, the lowest known reading; a window
-/// without a reading is never chosen.
-fn weekly_window<'a>(runtime: &str, windows: &'a [RoutedWindow]) -> Option<&'a RoutedWindow> {
-    windows
-        .iter()
-        .filter(|w| match runtime {
-            "agy" => w.window == "weekly",
-            "claude" => w.window == "seven_day",
-            "codex" => w.duration_minutes == Some(WEEK_MINUTES),
-            _ => false,
-        })
-        .filter(|w| w.remaining_percent.is_some())
-        .min_by(|a, b| {
-            let (pa, pb) = (
-                a.remaining_percent.unwrap_or(0.0),
-                b.remaining_percent.unwrap_or(0.0),
-            );
-            pa.total_cmp(&pb).then_with(|| {
-                (a.resets_at.is_none(), &a.resets_at).cmp(&(b.resets_at.is_none(), &b.resets_at))
-            })
-        })
-}
-
-/// The label of an account path for a finding: its last component without a leading dot and without
-/// a template prefix (`/root/.agy-accounts/b` gives `b`, `/root/.agy-template-c` gives `c`), cut to identifier characters; never a path.
+/// The label of an account path for a finding or note: its last component without a leading dot and
+/// without a template prefix (`/root/.agy-accounts/b` gives `b`, `/root/.agy-template-c` gives
+/// `c`), cut to identifier characters; never a path.
 pub(crate) fn account_label(account: &str) -> String {
     let last = account
         .trim_end_matches('/')
@@ -352,82 +318,8 @@ pub(crate) fn account_label(account: &str) -> String {
     }
 }
 
-/// The routed accounts whose weekly window reads under [`WEEKLY_LOW_PERCENT`] (R40), each as
-/// `{runtime, account, remaining_pct, resets_at}` with the account's label. An account this feed could
-/// not read keeps its entry of `prior` until that entry's reset time.
-fn weekly_low(policy: &Value, snapshot: &Value, prior: &Value, now: u64) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    for runtime in RUNTIMES {
-        for account in quota::policy_runtime_accounts(policy, runtime) {
-            let label = account_label(&account);
-            let is = |e: &&Value| e["runtime"] == runtime && e["account"] == label.as_str();
-            if out.iter().any(|e| is(&e)) {
-                continue;
-            }
-            let readable = account_row(snapshot, runtime, &account)
-                .is_some_and(|r| matches!(r["status"].as_str(), Some("live" | "observed")));
-            if !readable {
-                let kept = prior["low"].as_array().into_iter().flatten().find(is);
-                out.extend(kept.filter(|e| reset(e).is_some_and(|t| t > now)).cloned());
-                continue;
-            }
-            let Some(summary) = quota::account_summary(snapshot, runtime, &account) else {
-                continue;
-            };
-            let Some(window) = weekly_window(runtime, &summary.windows) else {
-                continue;
-            };
-            let Some(pct) = window.remaining_percent.filter(|p| *p < WEEKLY_LOW_PERCENT) else {
-                continue;
-            };
-            out.push(json!({"runtime": runtime, "account": label,
-                "remaining_pct": pct.floor() as i64, "resets_at": window.resets_at}));
-        }
-    }
-    out
-}
-
-/// The reset time of an entry of [`weekly_low`], when it is known.
-fn reset(entry: &Value) -> Option<u64> {
-    entry["resets_at"].as_str().and_then(epoch)
-}
-
-/// The JSON object of [`WEEKLY_FILE`]; null when it is absent or no JSON.
-fn weekly_file(s: &impl System, dir: &Path) -> Value {
-    s.read(&dir.join(WEEKLY_FILE).to_string_lossy())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null)
-}
-
-/// `quota low` (R40), which the detector `accounts` yields from the feed's file: one signal for each
-/// entry whose reset time is unknown or still ahead. None when the file is absent, malformed or old.
-pub(crate) fn low_signals(s: &impl System, dir: &Path, now: u64) -> Option<Vec<Signal>> {
-    let v = weekly_file(s, dir);
-    let read_at = v["read_at"].as_str().and_then(epoch)?;
-    if now.saturating_sub(read_at) > WEEKLY_MAX_AGE {
-        return None;
-    }
-    let mut out = Vec::new();
-    for e in v["low"].as_array()? {
-        let (runtime, account) = (e["runtime"].as_str()?, e["account"].as_str()?);
-        let left = e["remaining_pct"].as_i64()?;
-        if reset(e).is_some_and(|t| t <= now) {
-            continue;
-        }
-        let resets = e["resets_at"].as_str().unwrap_or("unknown");
-        out.push(Signal::new(
-            format!("quota low {runtime} {account}"),
-            Severity::Info,
-            &format!("the weekly window has less than {WEEKLY_LOW_PERCENT} percent left"),
-            format!("{left} percent left, resets at {resets}"),
-        ));
-    }
-    Some(out)
-}
-
 /// Read live and observed quota and apply `upsert_credit_pool` in one `ont action batch` (R39).
-pub(crate) fn run(s: &mut impl System, dir: &Path) -> (Value, u8) {
+pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
     let policy = match policy::policy(s) {
         Ok(Some(p)) => p,
         Ok(None) => return refusal("policy_absent", "policy", Value::Null, 3),
@@ -444,11 +336,6 @@ pub(crate) fn run(s: &mut impl System, dir: &Path) -> (Value, u8) {
         Err(f) => return refusal(f.code, &f.field, f.detail, 1),
     };
     let plan = plan_feed(&policy, &snapshot, existing_legacy.as_ref(), &at);
-    // A file that cannot be written changes nothing of the feed: the pass takes an old one for no reading.
-    let now = epoch(&at).unwrap_or_default();
-    let low = weekly_low(&policy, &snapshot, &weekly_file(s, dir), now);
-    let bytes = format!("{}\n", json!({"read_at": at, "low": low}));
-    let _ = replace_file(dir, WEEKLY_FILE, bytes.as_bytes());
     if plan.actions.is_empty() {
         return (
             json!({
@@ -817,71 +704,8 @@ mod tests {
         assert_eq!(claude["notes"], "unknown: reset_passed; resets_at stale");
     }
 
-    fn weekly_snapshot(windows: Value) -> (Value, Value) {
-        (
-            json!({"accounts": {"agy": ["/root/.agy-template-c"], "codex": ["/root/.codex-template"], "claude": ["/root/.claude"]}}),
-            json!({"accounts": windows}),
-        )
-    }
-
-    // spec: specs/ap/watch.md#R40
     #[test]
-    fn weekly_low_follows_the_bound_and_the_window_names() {
-        let (policy, snapshot) = weekly_snapshot(json!([
-            {"runtime": "agy", "account": "/root/.agy-template-c", "status": "live", "windows": [
-                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 1.0, "resets_at": "2026-11-19T05:00:00Z", "disabled": false},
-                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 19.9, "resets_at": null, "disabled": false}
-            ]},
-            {"runtime": "codex", "account": "/root/.codex-template", "status": "live", "windows": [
-                {"pool": "codex", "limit_id": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 3.0, "resets_at": "2026-11-19T05:00:00Z"},
-                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": 10080, "remaining_percent": 20.0, "resets_at": "2026-11-22T00:00:00Z"}
-            ]},
-            {"runtime": "claude", "account": "/root/.claude", "status": "observed", "windows": [
-                {"window": "five_hour", "remaining_percent": null, "resets_at": "2026-11-19T05:00:00Z"},
-                {"window": "seven_day", "remaining_percent": 7.5, "resets_at": "2026-11-22T00:00:00Z"}
-            ]}
-        ]));
-        // Codex at exactly 20 is not under it; the 5h windows are not read.
-        assert_eq!(
-            weekly_low(&policy, &snapshot, &Value::Null, 0),
-            [
-                json!({"runtime": "agy", "account": "c", "remaining_pct": 19, "resets_at": null}),
-                json!({"runtime": "claude", "account": "claude", "remaining_pct": 7,
-                    "resets_at": "2026-11-22T00:00:00Z"}),
-            ]
-        );
-    }
-
-    // spec: specs/ap/watch.md#R40
-    #[test]
-    fn weekly_low_skips_unknown_and_disabled_windows_and_keeps_an_unread_account_until_its_reset() {
-        let (policy, snapshot) = weekly_snapshot(json!([
-            {"runtime": "agy", "account": "/root/.agy-template-c", "status": "live", "windows": [
-                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": null, "resets_at": "2026-11-22T00:00:00Z", "disabled": true}
-            ]},
-            {"runtime": "codex", "account": "/root/.codex-template", "status": "unavailable", "windows": [
-                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": 10080, "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"}
-            ]},
-            {"runtime": "claude", "account": "/root/.claude", "status": "observed", "windows": [
-                {"window": "seven_day_sonnet", "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"},
-                {"window": "five_hour", "remaining_percent": 1.0, "resets_at": "2026-11-19T05:00:00Z"}
-            ]}
-        ]));
-        assert!(weekly_low(&policy, &snapshot, &Value::Null, 0).is_empty());
-        // Codex cannot be read here: its last entry stays until its reset time.
-        let kept = json!({"runtime": "codex", "account": "codex-template", "remaining_pct": 1,
-            "resets_at": "2026-11-22T00:00:00Z"});
-        let prior = json!({"low": [kept]});
-        let resets = epoch("2026-11-22T00:00:00Z").unwrap();
-        assert_eq!(weekly_low(&policy, &snapshot, &prior, resets - 1), [kept]);
-        assert!(weekly_low(&policy, &snapshot, &prior, resets).is_empty());
-        // Codex without a window of 10080 minutes has no weekly window.
-        let (policy, snapshot) = weekly_snapshot(json!([
-            {"runtime": "codex", "account": "/root/.codex-template", "status": "live", "windows": [
-                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": null, "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"}
-            ]}
-        ]));
-        assert!(weekly_low(&policy, &snapshot, &Value::Null, 0).is_empty());
+    fn account_label_strips_prefix_and_keeps_no_path() {
         assert_eq!(account_label("/root/.agy-template-c/"), "c");
         assert_eq!(account_label("/root/.agy-accounts/b"), "b");
         assert_eq!(account_label("/root/.claude"), "claude");
