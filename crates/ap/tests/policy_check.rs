@@ -1142,6 +1142,20 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         p["reviews"].get("same_family_pairs").is_none(),
         "reviews.same_family_pairs is deleted"
     );
+    // The guard itself, rights, spending, deletion and messages to parents keep the owner's word (R32).
+    let owner_word = p["reviews"]["owner_word_paths"].as_array().unwrap();
+    for path in [
+        "crates/ap/src/review.rs",
+        "crates/ap/src/review/**",
+        "crates/ap/src/policy.rs",
+        "content/skills/lead/scripts/lead-review",
+        "ontology/**",
+        "host/**",
+        "scripts/ap-archive",
+        "modules/academy-workbench/tools/edu-ops/src/alimtalk.ts",
+    ] {
+        assert!(owner_word.contains(&json!(path)), "{path}");
+    }
     // Page looks default to claude/opus (effort high).
     assert_eq!(p["reviews"]["runtime"], json!("claude"));
     assert_eq!(p["reviews"]["model"], json!("opus"));
