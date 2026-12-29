@@ -33,8 +33,11 @@ def pick_agy_account(model):
     """Select an agy account home for R62 fallback, failing open to account `a`."""
     if not os.path.isfile(AGY_PICK):
         return DEFAULT_AGY_ACCOUNT
+    env = None
+    if "AGY_PICK_POLICY" not in os.environ and os.environ.get("AP_POLICY_FILE"):
+        env = dict(os.environ, AGY_PICK_POLICY=os.environ["AP_POLICY_FILE"])
     try:
-        proc = run([sys.executable, str(AGY_PICK), model], timeout=60)
+        proc = run([sys.executable, str(AGY_PICK), model], env=env, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return DEFAULT_AGY_ACCOUNT
     if proc.returncode != 0:
@@ -46,7 +49,12 @@ def pick_agy_account(model):
     if not isinstance(picked, dict) or picked.get("status") not in (None, "ok"):
         return DEFAULT_AGY_ACCOUNT
     home = picked.get("home")
-    if isinstance(home, str) and home.startswith("/"):
+    if (
+        isinstance(home, str)
+        and home.startswith("/")
+        and not any(ch in home for ch in ("\x00", "\n", "\r"))
+        and os.path.isdir(home)
+    ):
         return home
     return DEFAULT_AGY_ACCOUNT
 

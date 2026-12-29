@@ -123,19 +123,15 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         for ((runtime, model, kind), sum) in &sums {
             let key = bar_key(runtime, model, kind);
             let state = found.get(&key).and_then(|f| f["state"].as_str());
-            let (rate_val, status, would_action) = if sum.merged == 0 {
+            let (rate_val, status, would_action) = if sum.merged < r.bar.min_merged {
                 (Value::Null, "insufficient_data", None)
             } else {
                 let rate = sum.stopped_or_repaired as f64 / sum.merged as f64;
                 let rounded = (rate * 1000.0).round() / 1000.0;
-                if sum.merged < r.bar.min_merged {
-                    (json!(rounded), "insufficient_data", None)
-                } else {
-                    let above = rate > r.bar.rate;
-                    let status = if above { "over_bar" } else { "under_bar" };
-                    let action = decide_action(above, state).map(|(a, _)| a);
-                    (json!(rounded), status, action)
-                }
+                let above = rate > r.bar.rate;
+                let status = if above { "over_bar" } else { "under_bar" };
+                let action = decide_action(above, state).map(|(a, _)| a);
+                (json!(rounded), status, action)
             };
             rows.push(json!({
                 "runtime": runtime,
@@ -254,7 +250,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests fail by panicking, matching integration test modules"
+)]
 mod tests {
     use super::*;
     use crate::host::{Answer, Reply};
@@ -556,5 +556,76 @@ mod tests {
     fn r18_dry_run_duplicate_flag_is_usage_error() {
         let e = options(&[OsString::from("--dry-run"), OsString::from("--dry-run")]).unwrap_err();
         assert_eq!((e.code, e.field.as_str()), ("usage", "args"));
+    }
+
+    // spec: specs/ap/routing.md#R18
+    #[test]
+    fn r18_dry_run_below_min_merged_returns_null_rate() {
+        let oid = |k: &str, key: &str| json!({"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": key});
+        let mut objects = BTreeMap::new();
+        objects.insert(
+            ("intent".into(), "i1".into()),
+            json!({"status": "confirmed", "outcome": "o", "first_user": "u"}),
+        );
+        let mut log = vec![];
+        for idx in 0..2 {
+            let key = format!("u{idx}");
+            objects.insert(
+                ("unit".into(), key.clone()),
+                json!({
+                    "state": "merged",
+                    "intent": oid("intent", "i1"),
+                    "class": "plain",
+                    "kind": "rust"
+                }),
+            );
+            objects.insert(
+                ("run".into(), format!("{key}-impl")),
+                json!({
+                    "role": "implementer",
+                    "runtime": "agy",
+                    "model": "gemini-helium-high",
+                    "status": "closed",
+                    "started_at": "2026-12-20T08:00:00Z",
+                    "unit": oid("unit", &key),
+                    "days": [{"day": "2026-12-20", "messages": 3}]
+                }),
+            );
+            log.push(json!({
+                "action_type": "start_unit",
+                "submitted_at": "2026-12-20T08:00:00Z",
+                "parameters": {"unit": oid("unit", &key)}
+            }));
+            log.push(json!({
+                "action_type": "merge_unit",
+                "submitted_at": "2026-12-20T09:00:00Z",
+                "parameters": {"unit": oid("unit", &key)}
+            }));
+            if idx == 0 {
+                log.push(json!({
+                    "action_type": "stop_unit",
+                    "submitted_at": "2026-12-20T08:30:00Z",
+                    "parameters": {"unit": oid("unit", &key), "cause": "ci_failed"}
+                }));
+            }
+        }
+        let mut f = DryRunFake::new(objects, log);
+        let (line, status) = pass(
+            &mut f,
+            &[
+                OsString::from("--dry-run"),
+                OsString::from("--store"),
+                OsString::from("/scratch/s.sqlite"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(f.actions_called, 0);
+        let rows = line["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["merged"], json!(2));
+        assert_eq!(rows[0]["rate"], Value::Null);
+        assert_eq!(rows[0]["status"], json!("insufficient_data"));
+        assert_eq!(rows[0]["would_action"], Value::Null);
     }
 }

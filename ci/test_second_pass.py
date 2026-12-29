@@ -612,20 +612,40 @@ class SecondPassTest(unittest.TestCase):
     def test_agy_pick_uses_home_and_fails_open_to_a(self):
         picker = self.root / "agy-print" / "scripts" / "agy-pick"
         picker.parent.mkdir(parents=True, exist_ok=True)
-        # Returns account "b" with home "/root/.agy-accounts/b": must use home, never "b".
+        home_b = self.root / "agy-accounts" / "b"
+        home_b.mkdir(parents=True)
+        # Returns account "b" with home dir: must use home (never "b") and forward AP_POLICY_FILE.
         picker.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            "import json, os, sys\n"
             "assert sys.argv[1:] == ['gemini-helium-high'], sys.argv[1:]\n"
-            "print(json.dumps({'account': 'b', 'home': '/root/.agy-accounts/b'}))\n",
+            "assert os.environ.get('AGY_PICK_POLICY') == os.environ.get('AP_POLICY_FILE'), os.environ.get('AGY_PICK_POLICY')\n"
+            f"print(json.dumps({{'account': 'b', 'home': {str(home_b)!r}}}))\n",
             encoding="utf-8",
         )
         picker.chmod(0o755)
         p = self._run_pr()
         self.assertEqual(p.returncode, 0, p.stderr)
         req = json.loads([e for e in self._events() if e["cmd"] == "ap"][0]["stdin"])
-        self.assertEqual(req["account"], "/root/.agy-accounts/b")
+        self.assertEqual(req["account"], str(home_b))
         self.assertEqual(req["host"], "pc")
+
+        # Malformed (newline, NUL) or missing directory home fails open to account "a".
+        for bad_home in (f"{home_b}\n", f"{home_b}\x00x", str(self.root / "missing-home")):
+            self.out.unlink()
+            Path(f"{self.out}.prompt.md").unlink()
+            picker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                f"print(json.dumps({{'status': 'ok', 'account': 'b', 'home': {bad_home!r}}}))\n",
+                encoding="utf-8",
+            )
+            picker.chmod(0o755)
+            pb = self._run_pr()
+            self.assertEqual(pb.returncode, 0, pb.stderr)
+            reqb = json.loads([e for e in self._events() if e["cmd"] == "ap"][0]["stdin"])
+            self.assertEqual(reqb["account"], "/root/.agy-accounts/a", repr(bad_home))
+            self.assertEqual(reqb["host"], "pc")
 
         # Exit 3 (exhausted) still fails open to /root/.agy-accounts/a and never blocks host "pc".
         self.out.unlink()
