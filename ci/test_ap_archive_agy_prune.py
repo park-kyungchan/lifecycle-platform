@@ -978,6 +978,7 @@ class AgyPrunePolicyTests(unittest.TestCase):
                 h.rec.update(files=len(h.rows), bytes=sum(row["size"] for row in h.rows), sha256=h.sha)
                 h.write_log([h.rec])
 
+                clock = [100.0]
                 unlinked = []
                 fired = [False]
 
@@ -986,8 +987,10 @@ class AgyPrunePolicyTests(unittest.TestCase):
                     if len(unlinked) == 2 and not fired[0]:
                         fired[0] = True
                         self._apply_recheck_mutation(kind, h, UUID_1)
+                        clock[0] += 1.0
 
-                out = h.run(unlink_spy=spy)
+                with mock.patch.object(self.ap.time, "monotonic", side_effect=lambda: clock[0]):
+                    out = h.run(unlink_spy=spy)
                 all_paths = extra_files + [h.unit_files[UUID_1]["db"]]
                 gone = [p for p in all_paths if not os.path.lexists(p)]
                 kept = [p for p in all_paths if os.path.lexists(p)]
@@ -2094,6 +2097,55 @@ class PrunedFinishOrderB2Tests(unittest.TestCase):
         self.assertEqual(out2["deleted"], 4)
         self.assertEqual(out2["bytes_freed"], total)
         self.assertEqual(out2["already_absent"], 2)
+
+    # spec: specs/ap/archive.md#R64
+    def test_delete_loop_scans_proc_before_first_db_and_after_interval(self):
+        for jump_on_unlink, want_scans in ((None, 3), (2, 4)):
+            with self.subTest(jump_on_unlink=jump_on_unlink):
+                r = os.path.join(self.tmp.name, f"proc-scan-{jump_on_unlink}")
+                nd = os.path.join(r, "work", "plain")
+                os.makedirs(nd, exist_ok=True)
+                h = Harness(self.ap, r, [(UUID_1, [f"file://{nd}"], b"b0")], state="restorable")
+                # Add 3 more brain files so todo has 4 brain files + 1 db file (5 total, <= 500).
+                brain = h.unit_files[UUID_1]["brain"]
+                extra_rows = []
+                for i in range(1, 4):
+                    fp = os.path.join(brain, "sub", f"extra{i}.txt")
+                    _write_ts(fp, f"b{i}".encode())
+                    extra_rows.append(_manifest_row(fp))
+                os.utime(os.path.dirname(h.unit_files[UUID_1]["note"]), (OLD_TS, OLD_TS))
+                os.utime(brain, (OLD_TS, OLD_TS))
+                h.rows.extend(extra_rows)
+                h.rows.sort(key=lambda x: x["path"])
+                man = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in h.rows).encode()
+                h.sha = hashlib.sha256(man).hexdigest()
+                with gzip.open(os.path.join(h.state, f"{h.rid}.manifest.gz"), "wb") as gz:
+                    gz.write(man)
+                h.rec.update(files=len(h.rows), bytes=sum(x["size"] for x in h.rows), sha256=h.sha)
+                h.write_log([h.rec])
+
+                clock, scans, unlinks = [100.0], [0], [0]
+                orig_open = self.ap.open_inodes
+                orig_probe = self.ap.probe
+
+                def spy_open():
+                    scans[0] += 1
+                    return orig_open()
+
+                def spy_probe(row, held, **kw):
+                    res = orig_probe(row, held, **kw)
+                    if kw.get("delete") and res == "deleted":
+                        unlinks[0] += 1
+                        clock[0] += 1.0 if jump_on_unlink == unlinks[0] else 0.1
+                    return res
+
+                with mock.patch.object(self.ap.time, "monotonic", side_effect=lambda: clock[0]), \
+                     mock.patch.object(self.ap, "open_inodes", side_effect=spy_open), \
+                     mock.patch.object(self.ap, "probe", side_effect=spy_probe):
+                    out = h.run()
+                self.assertEqual(out["deleted"], 5, out)
+                # 1 pre-verdict + 1 before first file + 1 before db (+1 after 1s jump).
+                self.assertEqual(scans[0], want_scans, f"expected {want_scans} open_inodes scans, got {scans[0]}")
 
 
 if __name__ == "__main__":

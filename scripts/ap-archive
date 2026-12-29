@@ -3277,7 +3277,6 @@ def remove_dirs(key, rows):
     return removed
 
 
-PRUNE_SESSION_PROC_BATCH = 500
 PRUNE_SESSION_PROC_INTERVAL_S = 1.0
 
 
@@ -3304,7 +3303,8 @@ def _jsonl_stamps_ok(stamps, skip=()):
 def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=()):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
-    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
+    the delete loop, before the first file, and whenever PRUNE_SESSION_PROC_INTERVAL_S seconds have passed since
+    the last scan began (so the open-file snapshot is at most that old);
     a failed test stops the session. Directly before the first unlink, the session's `.jsonl` files are listed
     again (`_session_disk_jsonls`), its directory is checked for a repository, `on_before_unlink` runs, and then
     open files and `.jsonl` stamps are checked last before the unlink; if any check fails before the first unlink,
@@ -3335,7 +3335,6 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, o
             counts["already_absent" if file_absent(r) else "kept_protected"] += 1
         return 0
     last_scan = time.monotonic()
-    per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     deleted_paths = set()
     started_marked = False
     for n, r in enumerate(todo):
@@ -3352,14 +3351,9 @@ def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None, o
             if on_before_unlink is not None:
                 on_before_unlink()
             started_marked = True
-        now_m = time.monotonic()
-        if n == 0 or (
-            per_file
-            or n % PRUNE_SESSION_PROC_BATCH == 0
-            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
-        ):
+        if n == 0 or (time.monotonic() - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S:
+            last_scan = time.monotonic()
             held = open_inodes()
-            last_scan = now_m
         if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps, deleted_paths):
             if not deleted_paths and on_undo_mark is not None:
                 on_undo_mark()
@@ -4262,15 +4256,16 @@ def do_prune_policy(rid, opts):
             if verdict != "go": _keep_reason(verdict, todo); continue
             if dry_run: dry_units += 1; dry_files += len(todo); dry_bytes += sum(r["size"] for r in todo); continue
             if not rec.get("prune_begun"): m = dict(rec, prune_begun=policy_key); state.append(m); rec, marked = m, True
+            last_scan = time.monotonic()
             open_inos = open_inodes()
             if (blk := _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo); continue
             pre = [(r, probe(r, open_inos, require_single_link=True, require_identity=True)) for r in todo]
             if any(s in ("changed", "open") for _, s in pre): _keep_seen(pre); continue
-            stopped, last_scan, per_file = False, time.monotonic(), len(todo) <= PRUNE_SESSION_PROC_BATCH
+            stopped = False
             for n, r in enumerate(todo):
-                is_db, now_m = r["path"] == db_rel, time.monotonic()
-                if is_db or (n > 0 and (per_file or n % PRUNE_SESSION_PROC_BATCH == 0 or now_m - last_scan >= PRUNE_SESSION_PROC_INTERVAL_S)):
-                    open_inos, last_scan = open_inodes(), now_m
+                if r["path"] == db_rel or (time.monotonic() - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S:
+                    last_scan = time.monotonic()
+                    open_inos = open_inodes()
                     if (blk := "proc_unreadable" if open_inos is None else _live_block(key, sid, db_rel, open_inos)): _keep_reason(blk, todo[n:]); stopped = True; break
                 s = probe(r, open_inos, delete=True, require_single_link=True, require_identity=True)
                 if s == "absent": counts["already_absent"] += 1

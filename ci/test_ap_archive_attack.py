@@ -776,6 +776,60 @@ class AttackTest(unittest.TestCase):
         self.assertTrue(os.path.exists(j), "deleted session .jsonl despite held-paths.json")
         self.assertTrue(os.path.exists(b_txt), "deleted remaining session file despite held-paths.json")
 
+    def test_prune_session_scans_proc_before_first_and_after_interval(self):
+        ap = _load_mod("ap_archive_mod", TOOL)
+        cwd = self.neutral_cwd()
+        extras = {f"f{i}.txt": "x\n" for i in range(4)}
+        self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}], extra_files=extras)
+        rid = self.e.upload_and_verify("session-records")
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                   "native_key": "w-scan"}
+        for jump_on_unlink, want_scans in ((None, 3), (2, 4)):
+            with self.subTest(jump_on_unlink=jump_on_unlink):
+                if jump_on_unlink is not None:
+                    self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}], extra_files=extras)
+                    rid = self.e.upload_and_verify("session-records")
+                clock, scans, unlinks = [100.0], [0], [0]
+                orig_open = ap.open_inodes
+                orig_probe = ap.probe
+
+                def spy_open():
+                    scans[0] += 1
+                    return orig_open()
+
+                def spy_probe(row, held, delete=False):
+                    res = orig_probe(row, held, delete=delete)
+                    if delete and res == "deleted":
+                        unlinks[0] += 1
+                        clock[0] += 1.0 if jump_on_unlink == unlinks[0] else 0.1
+                    return res
+
+                states = []
+                orig_state_cls = ap.State
+
+                def spy_state():
+                    st = orig_state_cls()
+                    states.append(st)
+                    return st
+
+                try:
+                    with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+                         mock.patch.object(ap, "State", side_effect=spy_state), \
+                         mock.patch.object(ap.time, "monotonic", side_effect=lambda: clock[0]), \
+                         mock.patch.object(ap, "open_inodes", side_effect=spy_open), \
+                         mock.patch.object(ap, "probe", side_effect=spy_probe), \
+                         mock.patch.object(ap, "find_word", return_value=(word_id, {
+                             "status": "granted", "act_class": "deletion", "target": f"ap-archive:session-records:{rid}",
+                         }, 55)), \
+                         mock.patch.object(ap, "ont_read", return_value={"valid": True}), \
+                         mock.patch.object(ap, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
+                        rec = ap.do_prune(rid, {"--owner-word": "w-scan", "--client": "c", "--agent": "a", "--session": "s"})
+                finally:
+                    for st in states:
+                        st.unlock()
+                self.assertEqual(rec["deleted"], 5, rec)
+                self.assertEqual(scans[0], want_scans, f"expected {want_scans} scans (2 pre-loop + loop), got {scans[0]}")
+
 
 if __name__ == "__main__":
     unittest.main()

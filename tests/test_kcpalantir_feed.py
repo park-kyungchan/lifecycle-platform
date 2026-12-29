@@ -575,6 +575,41 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertEqual(sparse_snap["action_log_1h"]["total"], 1)
         self.assertEqual(sparse_snap["finding_resurrection_14d"], {"resurrected_count": 1, "closed_count": 1, "rate_pct": 100.0})
 
+    def test_core_tables_use_n_live_tup_estimates(self) -> None:
+        _psql(self.db_name, "ANALYZE work.history, work.action_log, work.action_edits, work.fn_calls;")
+        sql = """
+        BEGIN;
+        SELECT jsonb_build_object(
+          'history', COALESCE((SELECT n_live_tup::bigint FROM pg_catalog.pg_stat_user_tables WHERE schemaname = 'work' AND relname = 'history'), 0),
+          'action_log', COALESCE((SELECT n_live_tup::bigint FROM pg_catalog.pg_stat_user_tables WHERE schemaname = 'work' AND relname = 'action_log'), 0),
+          'action_edits', COALESCE((SELECT n_live_tup::bigint FROM pg_catalog.pg_stat_user_tables WHERE schemaname = 'work' AND relname = 'action_edits'), 0),
+          'fn_calls', COALESCE((SELECT n_live_tup::bigint FROM pg_catalog.pg_stat_user_tables WHERE schemaname = 'work' AND relname = 'fn_calls'), 0)
+        )::text;
+        INSERT INTO work.history (
+          type, key, revision, source_revision, observed_at, fresh_until,
+          change, coverage, fields, lineage, ingested_at, schema_version
+        ) VALUES ('hold', 'est-probe', 'r#1', 'src#1', 1, 2, 'initial', 'complete', '{}', '{}', 1, 1);
+        INSERT INTO work.action_edits (action_seq, ordinal, history_sequence)
+          SELECT (SELECT MAX(seq) FROM work.action_log), 0, (SELECT MAX(sequence) FROM work.history);
+        INSERT INTO work.fn_calls (
+          function, kind, schema_version, schema_sha256, text_sha256, actor,
+          called_at, parameters_sha256, outcome, code, answer, answer_sha256, elapsed_ms
+        ) VALUES (
+          'f1', 'sql', 1, repeat('0', 64), repeat('0', 64), '{}',
+          1, repeat('0', 64), 'answered', NULL, '{}', repeat('0', 64), 1
+        );
+        SET LOCAL ROLE kcpalantir_ro;
+        SELECT kcpalantir_feed.read_snapshot()::text;
+        ROLLBACK;
+        """
+        lines = [ln.strip() for ln in _psql(self.db_name, sql, tuples_only=True).stdout.splitlines() if ln.strip().startswith("{")]
+        self.assertEqual(len(lines), 2)
+        est, snap = json.loads(lines[0]), json.loads(lines[1])
+        core = snap["core_tables"]
+        self.assertEqual(set(core.keys()), {"heads", "history", "action_log", "action_edits", "fn_calls", "schema_installs"})
+        for k in ("history", "action_log", "action_edits", "fn_calls"):
+            self.assertEqual(core[k], est[k], f"core_tables.{k} must read n_live_tup estimate, not COUNT(*)")
+
 
 if __name__ == "__main__":
     unittest.main()

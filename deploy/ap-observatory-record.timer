@@ -1,9 +1,9 @@
 [Unit]
-Description=Write the observatory record every five minutes at minute 4
+Description=Write the observatory record every hour at minute 4
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/observatory.md
 
 [Timer]
-OnCalendar=*-*-* *:04/5:00 UTC
+OnCalendar=*-*-* *:04:00 UTC
 RandomizedDelaySec=0s
 AccuracySec=1s
 Persistent=false
