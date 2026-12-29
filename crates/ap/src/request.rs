@@ -2777,6 +2777,7 @@ mod w16_seen_cache_tests {
         transcript: PathBuf,
         history: PathBuf,
         home: PathBuf,
+        wall: std::time::SystemTime,
         store_calls: Vec<Vec<String>>,
     }
 
@@ -2807,6 +2808,9 @@ mod w16_seen_cache_tests {
         }
         fn home(&self) -> Option<PathBuf> {
             Some(self.home.clone())
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.wall
         }
         fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
             if path == self.transcript.to_str().unwrap_or_default() {
@@ -2841,6 +2845,10 @@ mod w16_seen_cache_tests {
             transcript: transcript.clone(),
             history,
             home: home.clone(),
+            wall: std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    crate::watch::epoch("2026-12-20T04:02:00Z").unwrap(),
+                ),
             store_calls: vec![],
         };
         let req = json!({
