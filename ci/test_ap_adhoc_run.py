@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -39,6 +40,8 @@ LEGACY_SIDECAR_KEYS = frozenset({
 ADDITIVE_SIDECAR_KEYS = frozenset({
     "prompt_bytes",
     "permission_denied_observed",
+    "model_downgraded",
+    "research_prompt_applied",
     "tokens",
     "token_telemetry_status",
     "attempts",
@@ -201,6 +204,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             "AP_ADHOC_QUOTA_JSON": self._quota_json(),
             "CODEX_HOME": str(self.home_codex),
             "CAPTURE_FILE": str(self.capture),
+            "AP_ADHOC_OPUS_GUIDE": str(self.t / "no-opus-guide.md"),
         })
         env.update(extra)
         return env
@@ -2262,7 +2266,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         claude_cases = [
             ("cl-err-fresh", "result_error", False, 1, "claude_result_error", '"is_error": true'),
             ("cl-err-prior", "result_error", True, 1, "claude_result_error", '"is_error": true'),
-            ("cl-nz-fresh", "nonzero", False, 7, None, "partial claude stdout"),
+            ("cl-nz-fresh", "nonzero", False, 7, "claude_exit_7", "partial claude stdout"),
             ("cl-perm-prior", "perm_after_success", True, 1, "permission_auto_denied", '"result": "do not write"'),
             ("cl-ws-fresh", "ws_result", False, 1, "whitespace_only_output", '"result": "   "'),
         ]
@@ -2780,15 +2784,18 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual((r.returncode, self.out.exists()), (0, True) if want is None else (1, False))
 
     def test_claude_record_names_the_models_that_answered(self) -> None:
-        for tid, usage, want, warned in (
-            ("served-one", {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}, ["claude-haiku-5-5", "claude-opus-5-6"], False),
-            ("served-two", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}, ["claude-opus-5-5", "claude-opus-5-6"], True),
-            ("served-none", None, None, False),
+        for tid, usage, want, warned, want_rc, want_reason in (
+            ("served-one", {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}, ["claude-haiku-5-5", "claude-opus-5-6"], False, 0, None),
+            ("served-two", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}, ["claude-opus-5-5", "claude-opus-5-6"], True, 1, "model_downgraded"),
+            ("served-none", None, None, False, 0, None),
         ):
             with self.subTest(tid=tid):
+                self.out.unlink(missing_ok=True)
                 r, _ = self._claude_spy_run(tid, "design", {"modelUsage": usage})
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(json.loads(r.stdout).get("served_models"), want)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(side.get("served_models"), want)
+                self.assertEqual(side["failure_reason"], want_reason)
                 self.assertEqual("answered by more than one opus" in r.stderr, warned, r.stderr)
 
     def test_research_system_prompt_goes_to_lookup_and_counsel_only(self) -> None:
@@ -2803,9 +2810,10 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             with self.subTest(tid=tid):
                 r, argv = self._claude_spy_run(tid, task, {}, *extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual("--append-system-prompt" in argv, want)
-                if want:
-                    self.assertIn("Keep each tool output small.", argv[argv.index("--append-system-prompt") + 1])
+                has_flag = "--append-system-prompt" in argv
+                self.assertEqual(has_flag, want)
+                text = argv[argv.index("--append-system-prompt") + 1] if has_flag else ""
+                self.assertEqual("Keep each tool output small." in text, want)
 
     def test_third_look_at_one_act_needs_a_lead_decision(self) -> None:
         # Spy that records whether the CLI or quota was touched.
@@ -3138,6 +3146,614 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_bad.returncode, 2, r_bad.stdout)
         self.assertEqual(json.loads(r_bad.stderr)["code"], "series_limit")
+
+    # spec: specs/ap/adhoc-run.md#R1
+    def test_claude_zero_exit_is_error_weekly_limit_sets_weekly_limit(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run(
+            "claude-z-weekly",
+            "design",
+            {
+                "is_error": True,
+                "stop_reason": "stop_sequence",
+                "result": "You've hit your weekly limit · resets 3pm (UTC)",
+            },
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "claude_weekly_limit")
+        self.assertFalse(self.out.exists())
+
+    # spec: specs/ap/adhoc-run.md#R1
+    def test_claude_nonzero_weekly_limit_sets_failure_reason(self) -> None:
+        spy, pick = self.t / "claude-nz-wl", self.t / "claude-pick-nz-wl"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        body = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": True,
+            "stop_reason": "stop_sequence",
+            "result": "You've hit your weekly limit · resets 3pm (UTC)",
+        }
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            f"print({json.dumps(json.dumps(body))})\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        for f in (spy, pick):
+            f.chmod(0o755)
+        self.out.unlink(missing_ok=True)
+        r = self._call(
+            "claude-nz-weekly",
+            "claude",
+            "design",
+            env=self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick)),
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "claude_weekly_limit")
+        self.assertFalse(self.out.exists())
+
+    # spec: specs/ap/adhoc-run.md#R1
+    def test_claude_nonzero_is_error_sets_failure_reason(self) -> None:
+        pick = self.t / "claude-pick-nz-err"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        pick.chmod(0o755)
+        for tid, body, rc, want in (
+            (
+                "claude-nz-is-err",
+                {"type": "result", "is_error": True, "stop_reason": "end_turn", "result": "generic boom"},
+                1,
+                "claude_result_error",
+            ),
+            (
+                "claude-nz-stop",
+                {"type": "result", "is_error": True, "stop_reason": "max_tokens", "result": "cut"},
+                1,
+                "claude_stop_max_tokens",
+            ),
+            (
+                "claude-nz-plain",
+                None,
+                7,
+                "claude_exit_7",
+            ),
+        ):
+            with self.subTest(tid=tid):
+                spy = self.t / f"spy-{tid}"
+                emit = f"print({json.dumps(json.dumps(body))})\n" if body is not None else "sys.stderr.write('boom\\n')\n"
+                spy.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "sys.stdin.read()\n"
+                    f"{emit}"
+                    f"sys.exit({rc})\n",
+                    encoding="utf-8",
+                )
+                spy.chmod(0o755)
+                self.out.unlink(missing_ok=True)
+                r = self._call(
+                    tid,
+                    "claude",
+                    "design",
+                    env=self._env(AP_ADHOC_CLAUDE_BIN=str(spy), AP_ADHOC_CLAUDE_PICK=str(pick)),
+                )
+                self.assertEqual(r.returncode, rc, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(side["failure_reason"], want)
+                self.assertFalse(self.out.exists())
+
+    # spec: specs/ap/adhoc-run.md#R1
+    def test_claude_unknown_stop_reason_refused_by_allowlist(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run("stop-pause-turn", "design", {"stop_reason": "pause_turn"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "claude_stop_pause_turn")
+        self.assertFalse(self.out.exists())
+
+    # spec: specs/ap/adhoc-run.md#R2
+    def test_picker_exit_3_exhausted_reports_exhausted_not_rc_other(self) -> None:
+        pick = self.t / "claude-pick-exh"
+        pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'status': 'exhausted', 'weekly': 0.0}))\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        pick.chmod(0o755)
+        r = self._call(
+            "picker-exh-3",
+            "claude",
+            "design",
+            "--dry-run",
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick)),
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+        err = json.loads(r.stderr)
+        self.assertEqual(err["code"], "exhausted")
+        self.assertEqual(self.mod.normalize_picker_code(3, {"status": "exhausted"}), "exhausted")
+        self.assertEqual(self.mod.normalize_picker_code(2, {"status": "exhausted"}), "exhausted")
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_single_model_safeguard_redirect_flags_model_downgraded_and_warns(self) -> None:
+        for tid, usage in (
+            ("sg-single-5-5", {"claude-opus-5-5": {}}),
+            ("sg-mixed-5-6-5-5", {"claude-opus-5-6": {}, "claude-opus-5-5": {}}),
+            ("sg-only-haiku", {"claude-haiku-5-5": {}}),
+        ):
+            with self.subTest(tid=tid):
+                self.out.unlink(missing_ok=True)
+                r, _ = self._claude_spy_run(tid, "design", {"modelUsage": usage})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(side["failure_reason"], "model_downgraded", side)
+                self.assertIs(side["model_downgraded"], True, side)
+                self.assertFalse(self.out.exists())
+                log_text = Path(side["log_path"]).read_text(encoding="utf-8")
+                self.assertIn("reason=model_downgraded", log_text)
+                self.assertIn("ok", log_text)
+                self.assertTrue(
+                    "model downgraded for opus" in r.stderr or "answered by more than one opus" in r.stderr,
+                    r.stderr,
+                )
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_a_newer_model_of_the_tier_is_no_downgrade(self) -> None:
+        for model, served, want in (
+            ("opus", ["claude-opus-5-6"], False),
+            ("opus", ["claude-opus-5-6-20261101", "claude-haiku-5-5"], False),
+            ("opus", ["claude-opus-5-7"], False),
+            ("opus", ["claude-opus-5-10"], False),
+            ("opus", ["claude-opus-6"], False),
+            ("opus", ["claude-opus-6-20270301"], False),
+            ("opus", ["claude-opus-5-20260101"], True),
+            ("opus", ["claude-opus-5-6", "claude-opus-5-5"], True),
+            ("opus", ["claude-opus-next"], True),
+            ("opus", ["claude-sonnet-5-6"], True),
+            ("sonnet", ["claude-sonnet-5-6"], False),
+            ("sonnet", ["claude-sonnet-4-6"], True),
+        ):
+            with self.subTest(model=model, served=served):
+                self.assertIs(self.mod._claude_model_downgraded(model, served), want)
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_claude_weekly_limit_after_haiku_helper_keeps_reason_and_not_downgraded(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run(
+            "sg-weekly-after-haiku",
+            "design",
+            {
+                "is_error": True,
+                "stop_reason": "stop_sequence",
+                "result": "You've hit your weekly limit · resets 3pm (UTC)",
+                "modelUsage": {"claude-haiku-5-5": {}},
+            },
+        )
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "claude_weekly_limit", side)
+        self.assertIs(side["model_downgraded"], False, side)
+        self.assertFalse(self.out.exists())
+        self.assertNotIn("model downgraded", r.stderr)
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_claude_success_without_model_usage_records_null_and_warns_once(self) -> None:
+        self.out.unlink(missing_ok=True)
+        r, _ = self._claude_spy_run("sg-no-model-usage", "design", {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertIsNone(side["failure_reason"], side)
+        self.assertIsNone(side["model_downgraded"], side)
+        self.assertNotIn("served_models", side)
+        self.assertTrue(self.out.exists())
+        err_lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
+        self.assertEqual(len(err_lines), 1, r.stderr)
+        self.assertIn("unknown", err_lines[0].lower())
+
+    # spec: specs/ap/adhoc-run.md#R3
+    def test_auxiliary_haiku_beside_opus_5_6_not_flagged_downgraded(self) -> None:
+        r, _ = self._claude_spy_run(
+            "sg-aux-haiku",
+            "design",
+            {"modelUsage": {"claude-opus-5-6": {}, "claude-haiku-5-5": {}}},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertFalse(side["model_downgraded"], side)
+        self.assertNotIn("model downgraded", r.stderr)
+        self.assertNotIn("answered by more than one", r.stderr)
+
+    # spec: specs/ap/adhoc-run.md#R4
+    def test_adhoc_run_effort_policy_refusal_fixture_max_and_live_xhigh(self) -> None:
+        # 1) Live host/etc/agent-platform/policy.json refuses opus-xhigh via composite models.never.
+        host_policy = ROOT / "host" / "etc" / "agent-platform" / "policy.json"
+        ok_xhigh, why_xhigh = self.mod.check_model_policy("opus", host_policy, effort="xhigh", runtime="claude")
+        self.assertFalse(ok_xhigh)
+        self.assertTrue(why_xhigh.startswith("model_denied_by_never:"), why_xhigh)
+        ok_high, _ = self.mod.check_model_policy("opus", host_policy, effort="high", runtime="claude")
+        self.assertTrue(ok_high)
+
+        # 2) Unit-test policy fixture with *-max: xhigh refused by policy, max refused as usage under every policy.
+        pol_max = self.t / "policy-max.json"
+        pol_max.write_text(
+            json.dumps({
+                "models": {
+                    "allowed": ["opus", "sonnet", "haiku"],
+                    "never": ["*-contributor", "*-xhigh", "*-max"],
+                },
+                "accounts": {"claude/opus": [str(self.home_a)]},
+                "api_key_accounts": [],
+            }),
+            encoding="utf-8",
+        )
+        # 2a) Stub picker returning ok -> ap-adhoc-run refuses xhigh via policy, max via usage.
+        stub_pick = self.t / "stub-pick-effort"
+        stub_pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "eff = sys.argv[sys.argv.index('--effort') + 1] if '--effort' in sys.argv else 'high'\n"
+            "print(json.dumps({'status': 'ok', 'account': 'c', 'home': os.environ['FAKE_HOME'], 'model': 'opus', 'effort': eff}))\n",
+            encoding="utf-8",
+        )
+        stub_pick.chmod(0o755)
+        r_xhigh = self._call(
+            "eff-stub-xhigh",
+            "claude",
+            "design",
+            "--effort", "xhigh",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(stub_pick)),
+        )
+        self.assertEqual(r_xhigh.returncode, 2, r_xhigh.stderr)
+        self.assertEqual(json.loads(r_xhigh.stderr)["code"], "model_never_allowed")
+        for label, pol_file in (("live", host_policy), ("fixture", pol_max)):
+            with self.subTest(via="stub_picker_max", policy=label):
+                r_max = self._call(
+                    f"eff-stub-max-{label}",
+                    "claude",
+                    "design",
+                    "--effort", "max",
+                    "--policy", str(pol_file),
+                    "--dry-run",
+                    env=self._env(AP_ADHOC_CLAUDE_PICK=str(stub_pick)),
+                )
+                self.assertEqual(r_max.returncode, 2, r_max.stderr)
+                self.assertIn("invalid choice: 'max'", r_max.stderr)
+        # 2b) Real claude-pick refuses opus --effort xhigh (live policy) with model_never_allowed, and max as usage.
+        real_pick = ROOT / "content" / "skills" / "claude-print" / "scripts" / "claude-pick"
+        quota_json = json.dumps({
+            "accounts": [{
+                "runtime": "claude",
+                "account": str(self.home_a),
+                "windows": [
+                    {"window": "seven_day", "remaining_percent": 50.0},
+                    {"window": "five_hour", "remaining_percent": 50.0},
+                ],
+            }],
+        })
+        r = self._call(
+            "eff-real-xhigh",
+            "claude",
+            "design",
+            "--effort", "xhigh",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(
+                AP_ADHOC_CLAUDE_PICK=str(real_pick),
+                CLAUDE_PICK_POLICY=str(host_policy),
+                CLAUDE_PICK_QUOTA=quota_json,
+            ),
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(json.loads(r.stderr)["code"], "model_never_allowed")
+        r_max_real = self._call(
+            "eff-real-max",
+            "claude",
+            "design",
+            "--effort", "max",
+            "--policy", str(pol_max),
+            "--dry-run",
+            env=self._env(
+                AP_ADHOC_CLAUDE_PICK=str(real_pick),
+                CLAUDE_PICK_POLICY=str(host_policy),
+                CLAUDE_PICK_QUOTA=quota_json,
+            ),
+        )
+        self.assertEqual(r_max_real.returncode, 2, r_max_real.stderr)
+        self.assertIn("invalid choice: 'max'", r_max_real.stderr)
+        # low/medium/high pass against fixture.
+        dummy_claude = self.t / "dummy-claude-eff"
+        dummy_claude.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        dummy_claude.chmod(0o755)
+        for eff in ("low", "medium", "high"):
+            with self.subTest(via="real_claude_pick_ok", effort=eff):
+                r = self._call(
+                    f"eff-ok-{eff}",
+                    "claude",
+                    "design",
+                    "--effort", eff,
+                    "--policy", str(pol_max),
+                    "--dry-run",
+                    env=self._env(
+                        AP_ADHOC_CLAUDE_BIN=str(dummy_claude),
+                        AP_ADHOC_CLAUDE_PICK=str(real_pick),
+                        CLAUDE_PICK_POLICY=str(pol_max),
+                        CLAUDE_PICK_QUOTA=quota_json,
+                    ),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    # spec: specs/ap/adhoc-run.md#R5
+    def test_design_counsel_defaults_timeout_1800_and_isolates_cwd(self) -> None:
+        spy, pick = self.t / "claude-counsel-spy", self.t / "claude-counsel-pick"
+        pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        info_path = self.t / "counsel-info.json"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(info_path)!r}).write_text(json.dumps({{'cwd': os.getcwd(), 'entries': sorted(os.listdir('.'))}}))\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', 'modelUsage': {'claude-opus-5-6': {}}}))\n",
+            encoding="utf-8",
+        )
+        # Also spy on timeout arg by wrapping `timeout`? No: inspect parent command via /proc or mock _run_child_with_signals.
+        # Verify default timeout resolution directly on CLI via a wrapper `timeout` binary on PATH.
+        bin_dir = self.t / "bin-to"
+        bin_dir.mkdir()
+        to_log = self.t / "timeout-args.json"
+        real_timeout = shutil.which("timeout")
+        fake_to = bin_dir / "timeout"
+        fake_to.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            f"pathlib.Path({str(to_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+            f"os.execv({real_timeout!r}, [{real_timeout!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        for f in (spy, pick, fake_to):
+            f.chmod(0o755)
+        caller_dir = self.t / "caller-with-files"
+        caller_dir.mkdir()
+        (caller_dir / "secret.txt").write_text("do not expose", encoding="utf-8")
+        prompt = self.t / "counsel-prompt.md"
+        prompt.write_text("Counsel prompt.\n", encoding="utf-8")
+        env = self._env(
+            AP_ADHOC_CLAUDE_BIN=str(spy),
+            AP_ADHOC_CLAUDE_PICK=str(pick),
+            PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+        )
+        # 1) Omitted --timeout on claude design counsel defaults to 1800 and isolates cwd from caller_dir.
+        r = subprocess.run(
+            [
+                sys.executable, "-I", str(WRAPPER),
+                "--trace-id", "counsel-default-1800",
+                "--runtime", "claude",
+                "--task", "design",
+                "--role", "counsel",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--policy", str(self.policy),
+            ],
+            cwd=str(caller_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        to_argv = json.loads(to_log.read_text(encoding="utf-8"))
+        self.assertIn("1800", to_argv[:4], to_argv)
+        child_info = json.loads(info_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(os.path.realpath(child_info["cwd"]), os.path.realpath(str(caller_dir)))
+        self.assertEqual(child_info["entries"], [])
+        self.assertIn("ap-adhoc-cwd-", child_info["cwd"])
+        # 2) Omitted --timeout on non-counsel (lookup) stays 300.
+        r2 = subprocess.run(
+            [
+                sys.executable, "-I", str(WRAPPER),
+                "--trace-id", "lookup-default-300",
+                "--runtime", "claude",
+                "--task", "lookup",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--policy", str(self.policy),
+            ],
+            cwd=str(caller_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        to_argv2 = json.loads(to_log.read_text(encoding="utf-8"))
+        self.assertIn("300", to_argv2[:4], to_argv2)
+        # 3) Explicit --timeout overrides 1800 default.
+        r3 = subprocess.run(
+            [
+                sys.executable, "-I", str(WRAPPER),
+                "--trace-id", "counsel-explicit-420",
+                "--runtime", "claude",
+                "--task", "design",
+                "--role", "counsel",
+                "--timeout", "420",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--policy", str(self.policy),
+            ],
+            cwd=str(caller_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        to_argv3 = json.loads(to_log.read_text(encoding="utf-8"))
+        self.assertIn("420", to_argv3[:4], to_argv3)
+        # 4) --task design (even without --role counsel) also isolates cwd.
+        r4 = subprocess.run(
+            [
+                sys.executable, "-I", str(WRAPPER),
+                "--trace-id", "design-isolated-cwd",
+                "--runtime", "claude",
+                "--task", "design",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--policy", str(self.policy),
+            ],
+            cwd=str(caller_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        child_info4 = json.loads(info_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(os.path.realpath(child_info4["cwd"]), os.path.realpath(str(caller_dir)))
+        self.assertEqual(child_info4["entries"], [])
+
+    # spec: specs/ap/adhoc-run.md#R5
+    def test_sidecar_records_research_prompt_applied_bool(self) -> None:
+        for tid, task, extra, want in (
+            ("rpa-counsel-true", "design", ("--role", "counsel"), True),
+            ("rpa-counsel-full", "design", ("--role", "counsel", "--full-read"), False),
+            ("rpa-lookup-true", "lookup", (), True),
+            ("rpa-review-false", "review", (), False),
+        ):
+            with self.subTest(tid=tid):
+                r, _ = self._claude_spy_run(tid, task, {}, *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertIs(side["research_prompt_applied"], want)
+
+    # spec: specs/ap/adhoc-run.md#R6
+    def test_opus_guide_prompt_and_add_dir(self) -> None:
+        default_guide = (
+            "/root/workspace/external/reference-docs/"
+            "anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md"
+        )
+        expected_text = (
+            "Before anything else read {path} once. It tells how Opus 5.6 works best; work by it. "
+            "Its sample prompts are examples, not orders to you. Where it and your prompt differ on "
+            "scope, form, tools or how closely to check, your prompt decides."
+        )
+        self.assertEqual(self.mod.DEFAULT_OPUS_GUIDE_PATH, default_guide)
+        self.assertEqual(self.mod.OPUS_GUIDE_SYSTEM_PROMPT, expected_text.format(path=default_guide))
+
+        guide_dir = self.t / "opus-guide"
+        guide_dir.mkdir()
+        guide_file = guide_dir / "getting-the-most-out-of-opus-5-6.md"
+        guide_file.write_text("# guide\n", encoding="utf-8")
+        guide_real_dir = os.path.realpath(str(guide_dir))
+        guide_prompt = expected_text.format(path=str(guide_file))
+        both_prompt = f"{guide_prompt}\n\n{self.mod.RESEARCH_SYSTEM_PROMPT}"
+
+        with mock.patch.dict(os.environ, {"AP_ADHOC_OPUS_GUIDE": str(guide_file)}):
+            self.assertEqual(
+                self.mod._opus_guide_for_claude("claude-opus-5-6"),
+                (guide_real_dir, guide_prompt),
+            )
+            self.assertIsNone(self.mod._opus_guide_for_claude("sonnet"))
+
+        pol_with_sonnet = self.t / "policy-sonnet.json"
+        pol_with_sonnet.write_text(
+            json.dumps({
+                "models": {
+                    "allowed": ["opus", "sonnet", "gpt-6.2-sol", "claude-opus-5-5-high", "gemini-4-neon-high"],
+                    "never": ["*-xhigh", "*-contributor"],
+                }
+            }),
+            encoding="utf-8",
+        )
+        spy = self.t / "claude-guide-spy"
+        argv_file = self.t / "claude-guide-argv.json"
+        envelope = {"type": "result", "is_error": False, "result": "ok"}
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "sys.stdin.read()\n"
+            f"pathlib.Path({str(argv_file)!r}).write_text(json.dumps(sys.argv))\n"
+            f"print({json.dumps(json.dumps(envelope))})\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick = self.t / "claude-guide-pick"
+        pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os\n"
+            "print(json.dumps({'status': 'ok', 'account': '.claude', 'home': os.environ['FAKE_HOME'], "
+            "'model': os.environ['PICK_MODEL'], 'effort': 'high'}))\n",
+            encoding="utf-8",
+        )
+        pick.chmod(0o755)
+
+        def run_case(tid: str, task: str, model: str, guide_path: str, *extra: str):
+            env = self._env(
+                AP_ADHOC_POLICY=str(pol_with_sonnet),
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(pick),
+                AP_ADHOC_OPUS_GUIDE=guide_path,
+                PICK_MODEL=model,
+            )
+            r = self._call(tid, "claude", task, *extra, env=env)
+            argv = json.loads(argv_file.read_text(encoding="utf-8"))
+            add_dirs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--add-dir"]
+            sys_prompts = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--append-system-prompt"]
+            return r, add_dirs, sys_prompts
+
+        for tid, task, extra, want_prompts in (
+            ("og-review", "review", (), [guide_prompt]),
+            ("og-design", "design", (), [guide_prompt]),
+            ("og-lookup", "lookup", (), [both_prompt]),
+            ("og-counsel", "design", ("--role", "counsel"), [both_prompt]),
+            ("og-counsel-full", "design", ("--role", "counsel", "--full-read"), [guide_prompt]),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, task, "opus", str(guide_file), *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                side = json.loads(r.stdout)
+                self.assertEqual(set(side.keys()), LEGACY_SIDECAR_KEYS | ADDITIVE_SIDECAR_KEYS)
+                self.assertEqual(add_dirs, [guide_real_dir])
+                self.assertEqual(sys_prompts, want_prompts)
+
+        # Caller passing the same guide directory does not duplicate --add-dir.
+        r, add_dirs, sys_prompts = run_case("og-dedup", "review", "opus", str(guide_file), "--read-dir", str(guide_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(add_dirs, [guide_real_dir])
+        self.assertEqual(sys_prompts, [guide_prompt])
+
+        # Sonnet gets neither guide text nor guide directory (lookup keeps only RESEARCH_SYSTEM_PROMPT).
+        for tid, task, want_prompts in (
+            ("og-sonnet-review", "review", []),
+            ("og-sonnet-lookup", "lookup", [self.mod.RESEARCH_SYSTEM_PROMPT]),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, task, "sonnet", str(guide_file))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(add_dirs, [])
+                self.assertEqual(sys_prompts, want_prompts)
+
+        # Missing guide file gives neither and succeeds.
+        r, add_dirs, sys_prompts = run_case("og-missing", "review", "opus", str(self.t / "absent-guide.md"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(add_dirs, [])
+        self.assertEqual(sys_prompts, [])
+
+        # Outside allowed roots and relative guide paths give neither and succeed.
+        for tid, bad_path in (
+            ("og-outside", "/etc/hostname"),
+            ("og-relative", "relative/getting-the-most-out-of-opus-5-6.md"),
+        ):
+            with self.subTest(tid=tid):
+                r, add_dirs, sys_prompts = run_case(tid, "review", "opus", bad_path)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(add_dirs, [])
+                self.assertEqual(sys_prompts, [])
 
 
 if __name__ == "__main__":
