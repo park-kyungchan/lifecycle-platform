@@ -20,6 +20,10 @@ const DAY: u64 = 86_400;
 const UNITS: [&str; 8] = [
     "stopped", "accepted", "running", "ready", "draft", "merged", "done", "dropped",
 ];
+/// How many of `UNITS`, from the first, are open; the others are closed.
+const OPEN_UNITS: usize = 5;
+/// The values one `in` filter of the engine may hold.
+const IN_VALUES: usize = 100;
 const MERGE_STATUSES: [&str; 3] = ["queued", "started", "closed"];
 const SEVERITY: [&str; 3] = ["urgent", "act", "info"];
 /// Entries a section of the text form holds, and the oldest requests it names.
@@ -398,6 +402,47 @@ fn active_holds(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, 
 fn all_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     list(s, store, "unit", "units", vec![any("state", &UNITS)])
 }
+fn open_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    let open = vec![any("state", &UNITS[..OPEN_UNITS])];
+    list(s, store, "unit", "units", open)
+}
+/// The number of closed units of each of `intents` by state, counted by the engine (R6): no closed unit is read.
+fn closed_units(
+    s: &mut impl System,
+    store: Option<&str>,
+    intents: &[Found],
+) -> Result<BTreeMap<String, BTreeMap<String, u64>>, Failure> {
+    let mut counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let unreadable = || error("store_answer_unreadable", "units");
+    for some in intents.chunks(IN_VALUES) {
+        let ids: Vec<Value> = some
+            .iter()
+            .map(|(k, _)| crate::host::id("intent", k))
+            .collect();
+        let q = json!({"object_type": "unit", "group_by": ["intent", "state"], "metrics": ["count"],
+            "where": {"all": [any("state", &UNITS[OPEN_UNITS..]), {"in": ["intent", ids]}]}});
+        let v = at(store::call(s, store, &["aggregate"], &q), "units")?;
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            let basis = r["basis"].clone();
+            return Err(fail("store_answer_unqualified", "units", basis));
+        }
+        for g in r["groups"].as_array().ok_or_else(unreadable)? {
+            let intent = g["key"]["intent"]["native_key"].as_str();
+            let (Some(intent), Some(state), Some(n)) =
+                (intent, g["key"]["state"].as_str(), g["count"].as_u64())
+            else {
+                return Err(unreadable());
+            };
+            // The engine also answers a group of 0 for every other state of the enum.
+            if n > 0 {
+                let of_intent = counts.entry(intent.to_owned()).or_default();
+                of_intent.insert(state.to_owned(), n);
+            }
+        }
+    }
+    Ok(counts)
+}
 fn all_merges(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     list(
         s,
@@ -477,8 +522,9 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
         .iter()
         .filter_map(|(k, f)| Some((k.as_str(), f["status"].as_str()?)))
         .collect();
-    let mut every = all_units(s, store)?;
-    sort_units(&mut every);
+    let mut open = open_units(s, store)?;
+    sort_units(&mut open);
+    let closed = closed_units(s, store, &intents)?;
     let all_criteria = if intents.is_empty() {
         vec![]
     } else {
@@ -497,13 +543,12 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
             .filter(|c| c.1["intent"]["native_key"] == key.as_str())
             .collect();
         let count = |state: &str| criteria.iter().filter(|c| c.1["state"] == state).count();
-        let mut units = serde_json::Map::new();
-        for (_, u) in every
+        let mut units: BTreeMap<String, u64> = closed.get(key).cloned().unwrap_or_default();
+        for (_, u) in open
             .iter()
             .filter(|(_, u)| u["intent"]["native_key"] == key.as_str())
         {
-            let n = units.entry(text(&u["state"])).or_insert(json!(0));
-            *n = json!(n.as_u64().unwrap_or(0) + 1);
+            *units.entry(text(&u["state"]).to_owned()).or_default() += 1;
         }
         let (outcome, outcome_cut) = cut(text(&f["outcome"]), 200);
         intent_rows.push(json!({"intent": key, "status": f["status"], "confirmed": store::confirmed(f),
@@ -512,7 +557,7 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
             "units": units}));
     }
     let live = ["ready", "running", "accepted", "stopped"];
-    let live: Vec<&Found> = every
+    let live: Vec<&Found> = open
         .iter()
         .filter(|(_, f)| live.iter().any(|l| f["state"] == *l))
         .collect();

@@ -223,6 +223,9 @@ struct FakePr {
     head_ref: String,
     head_oid: String,
     is_cross_repository: bool,
+    is_draft: bool,
+    /// `gh pr view` fails.
+    view_fails: bool,
     /// Sequence of `.base.sha` values returned by GET `repos/<r>/pulls/<n>`.
     base_shas: VecDeque<String>,
     /// Value written into `base_shas` on PATCH (None = keep current/stale).
@@ -239,6 +242,7 @@ struct FakePr {
     review_threads_unread: usize,
 }
 
+#[derive(Clone)]
 struct FakeStore {
     trunks: BTreeMap<String, Value>,
     merges: BTreeMap<String, Value>,
@@ -260,6 +264,8 @@ struct FakeStore {
     stale_first_after_close: Option<String>,
     /// When true, a `search` for open merges refuses `store_busy` once a merge has closed.
     fail_open_search_after_close: bool,
+    /// When true, a `search` for reviews is refused.
+    refuse_review_search: bool,
     closed_once: bool,
 }
 
@@ -283,6 +289,7 @@ impl FakeStore {
             applied_actions: vec![],
             stale_first_after_close: None,
             fail_open_search_after_close: false,
+            refuse_review_search: false,
             closed_once: false,
         }
     }
@@ -342,6 +349,10 @@ impl FakeStore {
                 .as_array()
                 .is_some_and(|list| list.iter().any(|item| item == v));
         }
+        if let Some(pair) = clause.get("ge").and_then(Value::as_array) {
+            let v = fields.get(pair[0].as_str().unwrap());
+            return v.and_then(Value::as_str) >= pair[1].as_str();
+        }
         true
     }
 
@@ -389,6 +400,9 @@ impl FakeStore {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
+                if kind == "review" && self.refuse_review_search {
+                    return json!({"status": "refused", "code": "store_unavailable"});
+                }
                 let is_open_merge_search = kind == "merge"
                     && clauses.iter().any(|c| {
                         c["in"]
@@ -465,6 +479,24 @@ impl FakeStore {
             Some("action") if argv.get(1).map(String::as_str) == Some("validate") => {
                 let action = input["action_type"].as_str().unwrap();
                 let params = &input["parameters"];
+                if action == "request_merge" {
+                    // The criteria of the apply, judged on a copy: nothing is written.
+                    let role = input["role"].as_str().unwrap_or("");
+                    let said = self.clone().apply_action(action, role, params, &now_str);
+                    let Some(failed) = said["failed"].as_array() else {
+                        return match said["status"] == "refused" {
+                            true => said,
+                            false => {
+                                json!({"status": "ok", "result": {"valid": true, "criteria": []}})
+                            }
+                        };
+                    };
+                    let criteria: Vec<Value> = failed
+                        .iter()
+                        .map(|c| json!({"code": c, "passed": false}))
+                        .collect();
+                    return json!({"status": "ok", "result": {"valid": false, "criteria": criteria}});
+                }
                 if action == "merge_unit" {
                     if let Some(refusal) = &self.force_merge_unit_refusal {
                         return json!({
@@ -1078,6 +1110,8 @@ impl<'a> Bed<'a> {
                 head_ref: branch.to_owned(),
                 head_oid: head.to_owned(),
                 is_cross_repository: false,
+                is_draft: false,
+                view_fails: false,
                 review_threads: vec![],
                 review_threads_fail: false,
                 review_threads_unread: 0,
@@ -1294,12 +1328,21 @@ impl System for Bed<'_> {
             if argv.starts_with(&["pr".into(), "view".into()]) {
                 let num: u64 = argv[2].parse().unwrap();
                 let pr = self.prs.get(&num).expect("pr exists");
+                if pr.view_fails {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        stdout: vec![],
+                        bytes: b"HTTP 502".to_vec(),
+                    });
+                }
                 let v = json!({
                     "state": pr.state,
                     "baseRefName": pr.base_ref,
                     "headRefName": pr.head_ref,
                     "headRefOid": pr.head_oid,
                     "isCrossRepository": pr.is_cross_repository,
+                    "isDraft": pr.is_draft,
                 });
                 let bytes = serde_json::to_vec(&v).unwrap();
                 return Ok(Reply {
@@ -4939,7 +4982,8 @@ fn train_dispatcher_starts_both_trunks_without_waiting_or_merging() {
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(
         out.value,
-        json!({"status": "done", "started": ["o-r-dev", "o-r-main"], "not_started": []})
+        json!({"status": "done", "started": ["o-r-dev", "o-r-main"], "not_started": [],
+            "ready": {"candidates": 0, "queued": [], "skipped": {}}})
     );
     assert_eq!(
         bed.systemctl_calls,
@@ -6293,7 +6337,8 @@ fn r3_dispatcher_starts_open_trunks_without_waiting_and_reports_failures() {
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(
         out.value,
-        json!({"status": "done", "started": ["alpha-main", "beta-main"], "not_started": []})
+        json!({"status": "done", "started": ["alpha-main", "beta-main"], "not_started": [],
+            "ready": {"candidates": 0, "queued": [], "skipped": {}}})
     );
     assert_eq!(
         bed.systemctl_calls,
@@ -6433,4 +6478,190 @@ fn r2_r13_request_and_approve_start_trunk_unit_and_skip_nonplain_key() {
         "{:?}",
         bed2.systemctl_calls
     );
+}
+
+// ---- The dispatcher queues what is ready (R26) -------------------------------------------------
+
+/// A bed whose service role is the train's, with one open pull request a number, each with a head of
+/// its own (no commit is needed: queueing reads no Git) and an accepting review.
+fn ready_bed<'a>(repo: &'a BareRepo, numbers: &[u64]) -> Bed<'a> {
+    let base = repo.tip("main");
+    let mut bed = Bed::new(repo);
+    bed.env_role = Some("train".to_owned());
+    // A plain key, so that the pass can start the trunk's unit.
+    let main = bed.store.trunks.remove(TRUNK_KEY).unwrap();
+    bed.store.trunks.insert("o-r-main".to_owned(), main);
+    for n in numbers {
+        bed.add_pr(*n, &format!("feat/{n}"), &ready_head(*n), &base);
+        bed.add_accept_review(&format!("rev-{n}"), *n, &ready_head(*n));
+    }
+    bed
+}
+fn ready_head(n: u64) -> String {
+    format!("{n:040x}")
+}
+/// One pass that must succeed: its member `ready`.
+fn ready_pass(bed: &mut Bed<'_>) -> Value {
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    out.value["ready"].clone()
+}
+
+// spec: specs/ap/merge.md#R26
+#[test]
+fn r26_a_ready_head_is_queued_once_as_dispatch() {
+    let repo = BareRepo::new("ready-once");
+    let mut bed = ready_bed(&repo, &[10]);
+    let said = ready_pass(&mut bed);
+    let key = bed.store.merges.keys().next().unwrap().clone();
+    assert_eq!(
+        said,
+        json!({"candidates": 1, "queued": [key], "skipped": {}})
+    );
+    let (action, role, p) = &bed.store.applied_actions[0];
+    assert_eq!(
+        (action.as_str(), role.as_str()),
+        ("request_merge", "dispatch")
+    );
+    assert_eq!(p["requested_by"], "ap-merge");
+    let ledger = ledger_lines(&repo);
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0]["outcome"], "queued");
+
+    // The second pass finds the merge in the store and asks GitHub nothing.
+    bed.gh_calls.clear();
+    let again = ready_pass(&mut bed);
+    assert_eq!(again, json!({"candidates": 0, "queued": [], "skipped": {}}));
+    assert!(bed.gh_calls.is_empty(), "{:?}", bed.gh_calls);
+    assert_eq!(bed.store.applied_actions.len(), 1);
+    assert_eq!(ledger_lines(&repo).len(), 1);
+}
+
+// spec: specs/ap/merge.md#R26
+#[test]
+fn r26_a_head_that_is_not_ready_is_counted_and_leaves_no_trace() {
+    type Change = fn(&mut Bed<'_>);
+    let asked: [(&str, Change); 5] = [
+        ("draft", |b| b.prs.get_mut(&10).unwrap().is_draft = true),
+        ("closed", |b| {
+            b.prs.get_mut(&10).unwrap().state = "CLOSED".to_owned();
+        }),
+        ("head_differs", |b| {
+            b.prs.get_mut(&10).unwrap().head_oid = ready_head(11);
+        }),
+        ("check_not_passed", |b| {
+            b.prs.get_mut(&10).unwrap().pr_checks = VecDeque::from([json!([])]);
+        }),
+        ("held", |b| {
+            let subject = FakeStore::obj_id("trunk", "o-r-main");
+            let hold = json!({"status": "active", "subject": subject});
+            b.store.holds.insert("h".to_owned(), hold);
+        }),
+    ];
+    for (code, change) in asked {
+        let repo = BareRepo::new("ready-not");
+        let mut bed = ready_bed(&repo, &[10]);
+        change(&mut bed);
+        let said = ready_pass(&mut bed);
+        assert_eq!(
+            said,
+            json!({"candidates": 1, "queued": [], "skipped": {code: 1}})
+        );
+        // No apply, not even a refused one, no finding and no ledger line.
+        assert!(bed.store.applied_actions.is_empty(), "{code}");
+        assert!(!repo.requests_log.exists(), "{code}");
+    }
+
+    // What the store alone rules out is not asked of GitHub.
+    let merge = |head: String, outcome: &str| {
+        json!({"trunk": FakeStore::obj_id("trunk", "o-r-main"), "repository": REPO,
+            "pull_request": 10, "head": head, "status": "closed", "outcome": outcome})
+    };
+    for case in [
+        "repair",
+        "failed",
+        "withdrawn",
+        "landed",
+        "old",
+        "undeclared",
+    ] {
+        let repo = BareRepo::new("ready-store");
+        let mut bed = ready_bed(&repo, &[10]);
+        let review = bed.store.reviews["rev-10"].clone();
+        match case {
+            "repair" => {
+                let mut newer = review;
+                newer["verdict"] = json!("repair");
+                newer["closed_at"] = json!(format_utc(bed.wall_base_secs + 1));
+                bed.store.reviews.insert("a-newer".to_owned(), newer);
+            }
+            "old" => {
+                let at = format_utc(bed.wall_base_secs - 7 * 86_400 - 1);
+                bed.store.reviews.get_mut("rev-10").unwrap()["closed_at"] = json!(at);
+            }
+            "undeclared" => bed.store.trunks.clear(),
+            // The pull request landed at another head.
+            "landed" => {
+                let m = merge(ready_head(11), case);
+                bed.store.merges.insert("m".to_owned(), m);
+            }
+            outcome => {
+                let m = merge(ready_head(10), outcome);
+                bed.store.merges.insert("m".to_owned(), m);
+            }
+        }
+        let said = ready_pass(&mut bed);
+        assert_eq!(
+            said,
+            json!({"candidates": 0, "queued": [], "skipped": {}}),
+            "{case}"
+        );
+        assert!(bed.gh_calls.is_empty(), "{case}");
+        assert!(bed.store.applied_actions.is_empty(), "{case}");
+    }
+}
+
+// spec: specs/ap/merge.md#R26
+#[test]
+fn r26_a_failure_stops_neither_the_next_head_nor_the_pass() {
+    let repo = BareRepo::new("ready-fail");
+    let mut bed = ready_bed(&repo, &[10, 20]);
+    // Reviews that closed at one time are taken by key, the last first: 20 fails, then 10 is queued.
+    bed.prs.get_mut(&20).unwrap().view_fails = true;
+    let said = ready_pass(&mut bed);
+    assert_eq!(said["candidates"], 2);
+    assert_eq!(said["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(said["skipped"], json!({"process_failed": 1}));
+    let merge = bed.store.merges.values().next().unwrap();
+    assert_eq!(merge["pull_request"], 10);
+
+    // A read of the store that fails is said in the answer, and the pass still exits 0.
+    let mut bed = ready_bed(&repo, &[10]);
+    bed.store.refuse_review_search = true;
+    let said = ready_pass(&mut bed);
+    assert_eq!(said["error"]["code"], "store_refused");
+}
+
+// spec: specs/ap/merge.md#R26
+#[test]
+fn r26_a_pass_asks_about_ten_heads_and_the_minute_turns_the_list() {
+    let repo = BareRepo::new("ready-ten");
+    let numbers: Vec<u64> = (1..=25).collect();
+    let mut bed = ready_bed(&repo, &numbers);
+    for pr in bed.prs.values_mut() {
+        pr.is_draft = true;
+    }
+    let mut asked = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        bed.gh_calls.clear();
+        let said = ready_pass(&mut bed);
+        assert_eq!(
+            said,
+            json!({"candidates": 25, "queued": [], "skipped": {"draft": 10}})
+        );
+        assert_eq!(bed.gh_calls.len(), 10);
+        asked.extend(bed.gh_calls.iter().map(|c| c[2].clone()));
+        bed.clock += Duration::from_secs(60);
+    }
+    assert_eq!(asked.len(), 25, "three passes reach every head");
 }
