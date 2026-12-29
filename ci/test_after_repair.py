@@ -124,6 +124,7 @@ elif cmd == "ap-adhoc-run":
     out = argv[argv.index("--out") + 1]
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(state["adhoc_out"])
+    print(json.dumps({"exit_code": 0, "model": "opus", "model_downgraded": False}))
     sys.exit(0)
 """
 
