@@ -36,7 +36,7 @@ fn refused(v: Value) -> Answer {
     v["status"] = json!("refused");
     reply(false, v)
 }
-const WRITERS: [&str; 17] = [
+const WRITERS: [&str; 18] = [
     "name_design",
     "draft_intent",
     "amend_intent",
@@ -54,6 +54,7 @@ const WRITERS: [&str; 17] = [
     "close_intent",
     "retire_intent",
     "end_delegation",
+    "route_request",
 ];
 #[derive(Clone)]
 enum ReadOverride {
@@ -362,6 +363,16 @@ impl F {
                     "by_not_the_users_word",
                 );
             }
+            "route_request" => {
+                need(
+                    self.the(&p["request"], "request")
+                        .is_some_and(|r| r["status"] == "current"),
+                    "request_not_current",
+                );
+                let subj = &p["subject"];
+                let sk = subj["object_type"].as_str().unwrap_or("");
+                need(self.the(subj, sk).is_some(), "unknown_subject");
+            }
             other => panic!("action {other}"),
         }
         failed
@@ -471,6 +482,11 @@ impl F {
                 self.modify(&k, json!({"status": "superseded"}));
                 vec![change("request", &k, "modification")]
             }
+            "route_request" => {
+                let k = key(p, "request");
+                self.route_subject(&k, p["subject"].clone());
+                vec![change("request", &k, "modification")]
+            }
             _ => {
                 let k = key(p, "intent");
                 let set = match action {
@@ -489,7 +505,7 @@ impl F {
                         s
                     }
                     "answer_questions" => json!({"questions": p["questions"]}),
-                    "note_intent" => json!({"notes": p["notes"]}),
+                    "note_intent" => json!({"notes": p["notes"], "noted_at": now}),
                     "name_design" => json!({"design": p["design"]}),
                     "name_lead" => json!({"lead_session": p["session"], "lead_named_by": p["by"]}),
                     "assume_intent" => json!({"status": "assumed", "assumed_reason": p["reason"]}),
@@ -721,10 +737,29 @@ impl System for F {
             return refused(json!({"code": "store_busy"}));
         }
         match args[0].as_str() {
-            "action" => {
-                assert_eq!(args, ["action", "apply", "--client", "ap"]);
-                self.apply(input)
-            }
+            "action" => match args.get(1).map(String::as_str) {
+                Some("apply") => {
+                    assert_eq!(args, ["action", "apply", "--client", "ap"]);
+                    self.apply(input)
+                }
+                Some("validate") => {
+                    assert_eq!(args, ["action", "validate", "--client", "ap"]);
+                    let action = input["action_type"].as_str().unwrap();
+                    let p = &input["parameters"];
+                    let role = input.get("role").and_then(Value::as_str);
+                    let failed = self.failed(action, p, role);
+                    if failed.is_empty() {
+                        ok(json!({"valid": true, "criteria": []}))
+                    } else {
+                        let criteria: Vec<Value> = failed
+                            .iter()
+                            .map(|c| json!({"code": c, "passed": false, "message": c}))
+                            .collect();
+                        ok(json!({"valid": false, "criteria": criteria}))
+                    }
+                }
+                other => panic!("ont action {other:?}"),
+            },
             "get" => self.get(input),
             "search" => self.search(input),
             "read" => self.read_list(input),
@@ -2386,7 +2421,7 @@ fn r21_store_busy_is_asked_again_five_times_and_nothing_else_is() {
     );
     assert_eq!(
         (e.code.as_str(), f.calls.len(), f.pauses),
-        ("intent_not_confirmed", 1, 0)
+        ("intent_not_confirmed", 2, 0)
     );
 }
 
@@ -2665,7 +2700,12 @@ fn r25_a_design_named_by_its_absolute_path_keeps_the_intent() {
     let v = run(&mut f, &q);
     assert_eq!(
         v,
-        json!({"intent": "widget-report", "outcome": "applied", "status": before["status"]})
+        json!({
+            "intent": "widget-report",
+            "outcome": "applied",
+            "status": before["status"],
+            "warnings": [{"code": "design_null_hypothesis_missing", "field": "design", "detail": Value::Null}],
+        })
     );
     let b = f.applies()[0].clone();
     assert_eq!(
@@ -4127,4 +4167,592 @@ fn r18_read_list_real_engine_matches_old_way() {
         serde_json::to_vec(&old_rd_v).unwrap()
     );
     assert_eq!(new_rd.calls.iter().filter(|c| *c == "read").count(), 1);
+}
+
+// spec: specs/ap/intent.md#R15
+#[test]
+fn r15_amend_metadata_sets_priority_checks_design_and_stamps_notes() {
+    let mut f = led();
+    // Non-integer priority is refused before any store call.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("amend", "pr-bad"),
+            json!({"intent": "widget-report", "priority": "high"}),
+        ),
+    );
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("invalid_input", "priority")
+    );
+    assert!(f.calls.is_empty());
+
+    // Priority alone uses amend_intent_metadata and preserves status.
+    let v = run(
+        &mut f,
+        &with(
+            writer("amend", "pr1"),
+            json!({"intent": "widget-report", "priority": 2}),
+        ),
+    );
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.o("widget-report")["priority"], 2);
+    assert_eq!(f.o("widget-report")["status"], "draft");
+
+    // Supplying design on an objective intent runs ## Ontology check before any apply.
+    let bad_path = "/invented/bad-amend.md";
+    f.files
+        .insert(bad_path.into(), b"# No ontology section\n".to_vec());
+    let calls_before = f.applies().len();
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("amend", "d-bad"),
+            json!({"intent": "widget-report", "design": bad_path}),
+        ),
+    );
+    assert_eq!(e.code, "design_ontology_missing");
+    assert!(e.after.is_none());
+    assert_eq!(f.applies().len(), calls_before);
+
+    // Valid design without null hypothesis succeeds with warning; changed notes routes through note_intent and stamps noted_at.
+    let ok_path = "/invented/ok-amend.md";
+    f.files.insert(ok_path.into(), TABLE.as_bytes().to_vec());
+    let v = run(
+        &mut f,
+        &with(
+            writer("amend", "dn1"),
+            json!({"intent": "widget-report", "design": ok_path, "notes": "Updated note."}),
+        ),
+    );
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.o("widget-report")["design"], ok_path);
+    assert_eq!(f.o("widget-report")["notes"], "Updated note.");
+    assert!(f.o("widget-report")["noted_at"].is_string());
+    assert_eq!(v["warnings"][0]["code"], "design_null_hypothesis_missing");
+    assert!(
+        f.applies()
+            .iter()
+            .any(|a| a["action_type"] == "note_intent")
+    );
+    let meta_apply = f
+        .applies()
+        .into_iter()
+        .find(|a| a["request_id"] == "dn1-amend")
+        .unwrap();
+    assert!(meta_apply["parameters"].get("notes").is_none());
+}
+
+// spec: specs/ap/intent.md#R23
+#[test]
+fn r23_answer_accepts_25_positions_and_refuses_26() {
+    let mut f = F::new();
+    let qs: Vec<Value> = (1..=25)
+        .map(|i| json!({"question": format!("Q{i}?"), "default": "d"}))
+        .collect();
+    run(&mut f, &with(draft(), json!({"questions": qs})));
+    f.route("q-free", "widget-report");
+    let ans25: Vec<Value> = (1..=25)
+        .map(|i| json!({"question": i, "answer": format!("A{i}")}))
+        .collect();
+    let v = run(&mut f, &answer("a25", Value::from(ans25)));
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.o("widget-report")["questions"][24]["answer"], "A25");
+
+    let ans26: Vec<Value> = (1..=26)
+        .map(|i| json!({"question": i, "answer": format!("A{i}")}))
+        .collect();
+    let calls_before = f.calls.len();
+    let e = refusal(&mut f, &answer("a26", Value::from(ans26)));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("invalid_input", "answers")
+    );
+    assert_eq!(f.calls.len(), calls_before);
+}
+
+// spec: specs/ap/intent.md#R25
+// spec: specs/ap/intent.md#R27
+#[test]
+fn r25_r27_design_and_readiness_surface_null_hypothesis_warnings() {
+    let (mut f, q) = designed(TABLE);
+    unit_of(&mut f, "widget-one", "objective");
+    let v = run(&mut f, &q);
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(v["warnings"][0]["code"], "design_null_hypothesis_missing");
+    assert_eq!(v["warnings"][0]["field"], "design");
+
+    let rd = json!({
+        "op": "readiness",
+        "intent": "widget-report",
+        "for": "design",
+        "agent": "agy",
+        "session": "s-lead",
+        "design": "/invented/DESIGN.md",
+    });
+    let rv = run(&mut f, &rd);
+    assert_eq!(rv["ready"], true);
+    let adv = rv["advisories"].as_array().unwrap();
+    assert!(
+        adv.iter()
+            .any(|a| a["code"] == "design_null_hypothesis_missing" && a["field"] == "design"),
+        "expected null_hypothesis advisory: {rv}"
+    );
+
+    // When a valid ## Null Hypothesis section is present, no warning/advisory is emitted.
+    let with_nh = format!(
+        "{TABLE}\n## Null Hypothesis\n\n| Option | Construct | Verdict |\n| --- | --- | --- |\n| Baseline | `NO` | REJECTED |\n"
+    );
+    f.files
+        .insert("/invented/DESIGN.md".into(), with_nh.into_bytes());
+    let v2 = run(&mut f, &with(q, json!({"request_id": "d2"})));
+    assert!(v2.get("warnings").is_none(), "{v2}");
+    let rv2 = run(&mut f, &rd);
+    assert!(
+        !rv2["advisories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("design_null_hypothesis"))),
+        "{rv2}"
+    );
+}
+
+// spec: specs/ap/intent.md#R28
+// spec: specs/ap/intent.md#R29
+#[test]
+fn r28_r29_clarify_focus_and_draft_entry_mode_warnings() {
+    let mut f = F::new();
+    let dv = run(&mut f, &draft());
+    assert_eq!(dv["warnings"][0]["code"], "missing_entry_mode");
+    assert_eq!(dv["warnings"][0]["field"], "entry_mode");
+
+    f.route("q-name", "widget-report");
+    run(
+        &mut f,
+        &with(
+            writer("lead", "l1"),
+            json!({"intent": "widget-report", "lead_session": "s-lead", "by": "q-name"}),
+        ),
+    );
+    let cv = run(
+        &mut f,
+        &with(
+            writer("clarify", "c1"),
+            json!({
+                "intent": "widget-report",
+                "questions": [
+                    {"question": "Q1?", "default": "d1"},
+                    {"question": "Q2?", "default": "d2", "focus": "bogus_axis"},
+                    {"question": "Q3?", "default": "d3", "focus": "niche_problem"}
+                ]
+            }),
+        ),
+    );
+    let ws = cv["warnings"].as_array().unwrap();
+    assert_eq!(ws.len(), 2, "{cv}");
+    assert_eq!(ws[0]["code"], "missing_focus");
+    assert_eq!(ws[1]["code"], "non_canonical_focus");
+}
+
+// spec: specs/ap/intent.md#R33
+#[test]
+fn r33_close_and_readiness_block_open_findings_with_close_hint() {
+    let mut f = led();
+    f.route("q-yes", "widget-report");
+    run(
+        &mut f,
+        &with(
+            writer("confirm", "cf1"),
+            json!({"intent": "widget-report", "by": "q-yes"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "ck1"),
+            json!({"do": "check", "criterion": "cr1", "state": "pass", "evidence": "ok"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "ck2"),
+            json!({"do": "check", "criterion": "cr2", "state": "pass", "evidence": "ok"}),
+        ),
+    );
+    let here = json!({"intent": oid("intent", "widget-report")});
+    finding(&mut f, "fd-close-1", "open", here.clone());
+    finding(&mut f, "fd-close-2", "planned", here);
+
+    // `close` refuses findings_left with close hint and applies nothing.
+    let calls_before = f.applies().len();
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("close", "cl1"),
+            json!({"intent": "widget-report", "reason": "done"}),
+        ),
+    );
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
+        ("findings_left", "intent", None)
+    );
+    assert_eq!(e.detail["count"], 2);
+    assert_eq!(e.detail["findings"], json!(["fd-close-1", "fd-close-2"]));
+    assert!(
+        e.detail["hint"]
+            .as_str()
+            .unwrap()
+            .ends_with("then close the intent."),
+        "{}",
+        e.detail["hint"]
+    );
+    assert_eq!(f.applies().len(), calls_before);
+
+    // `readiness(for: "close")` exits 0 with ready: false and blocker findings_left.
+    let rv = run(
+        &mut f,
+        &json!({
+            "op": "readiness",
+            "intent": "widget-report",
+            "for": "close",
+            "agent": "agy",
+            "session": "s-lead",
+            "reason": "done",
+        }),
+    );
+    assert_eq!(rv["ready"], false, "{rv}");
+    assert_eq!(rv["blockers"][0]["code"], "findings_left", "{rv}");
+    assert!(
+        rv["blockers"][0]["detail"]["hint"]
+            .as_str()
+            .unwrap()
+            .ends_with("then close the intent."),
+        "{rv}"
+    );
+
+    // Once findings are closed/dismissed, close succeeds.
+    f.modify("fd-close-1", json!({"state": "closed"}));
+    f.modify("fd-close-2", json!({"state": "dismissed"}));
+    assert_eq!(
+        run(
+            &mut f,
+            &with(
+                writer("close", "cl2"),
+                json!({"intent": "widget-report", "reason": "done"}),
+            ),
+        )["status"],
+        "met"
+    );
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_accepts_interview_envelope_with_diagnostics_and_auto_routes_by() {
+    let mut f = F::new();
+    let req = json!({
+        "op": "sync",
+        "request_id": "sy1",
+        "agent": "agy",
+        "session": "s-lead",
+        "intent": "sync-demo",
+        "round": 1,
+        "origin": "q-start",
+        "outcome": "Sync works end to end.",
+        "first_user": "the owner",
+        "entry_mode": "requirements_first",
+        "priority": 1,
+        "notes": "Round 1 notes.",
+        "questions": [
+            {"question": "[r1/q1] Which mode?", "default": "auto", "answer": "", "round": 1, "focus": "niche_problem"}
+        ],
+        "by": "q-free",
+        "answers": [{"question": 1, "answer": "[owner:q-free] manual"}],
+        "criteria": [{"statement": "It runs once.", "check": "See log."}],
+        "diagnostics": {"ready_to_assume": true, "open_first": []},
+    });
+    let v = run(&mut f, &req);
+    assert_eq!(v["intent"], "sync-demo");
+    assert_eq!(v["status"], "draft");
+    assert_eq!(v["answered"], 1);
+    assert_eq!(v["criteria"].as_array().unwrap().len(), 2); // given + synthesized First use:
+    assert_eq!(f.o("q-free")["route"], "subject");
+    assert_eq!(f.o("q-free")["subject"], oid("intent", "sync-demo"));
+    assert_eq!(
+        f.o("sync-demo")["questions"][0]["answer"],
+        "[owner:q-free] manual"
+    );
+    assert_eq!(f.o("sync-demo")["priority"], 1);
+    assert_eq!(f.o("sync-demo")["notes"], "Round 1 notes.");
+    assert!(f.o("sync-demo")["noted_at"].is_string());
+    assert!(
+        f.applies()
+            .iter()
+            .any(|a| a["action_type"] == "route_request" && a["request_id"] == "sy1-route-by")
+    );
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_multi_round_merges_tagged_questions_shifts_answers_and_archives_defaults_above_25() {
+    let mut f = F::new();
+    let r1_qs: Vec<Value> = (1..=24)
+        .map(|i| {
+            json!({
+                "question": format!("[r1/q{i}] Question {i}?"),
+                "default": "d",
+                "answer": if i == 24 { "[owner:q-start] keep me" } else { "[default_taken]" },
+                "round": 1,
+                "focus": "niche_problem",
+            })
+        })
+        .collect();
+    run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "mr1",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "multi-round",
+            "round": 1,
+            "origin": "q-start",
+            "outcome": "Multi round.",
+            "first_user": "the owner",
+            "questions": r1_qs,
+            "criteria": [{"statement": "First use: owner tried it.", "check": "Log."}],
+        }),
+    );
+
+    // Round 2 updates q24 (must NOT overwrite owner answer) and adds 3 new questions (total 27 -> archive 2 oldest defaults).
+    let r2 = json!({
+        "op": "sync",
+        "request_id": "mr2",
+        "agent": "agy",
+        "session": "s-lead",
+        "intent": "multi-round",
+        "round": 2,
+        "questions": [
+            {"question": "[r1/q24] Question 24?", "default": "d2", "answer": "[default_taken]", "round": 1, "focus": "niche_problem"},
+            {"question": "[r2/a] New A?", "default": "x", "answer": "", "round": 2, "focus": "edge_failure"},
+            {"question": "[r2/b] New B?", "default": "y", "answer": "", "round": 2, "focus": "edge_failure"},
+            {"question": "[r2/c] New C?", "default": "z", "answer": "", "round": 2, "focus": "criteria_lock"},
+        ],
+        "by": "q-free",
+        "answers": [{"question": 3, "answer": "[owner:q-free] pick B"}],
+    });
+    let v = run(&mut f, &r2);
+    assert_eq!(v["answered"], 1);
+    let ws = v["warnings"].as_array().unwrap();
+    assert!(
+        ws.iter().any(|w| w["code"] == "questions_archived_at_cap"
+            && w["kept"] == 25
+            && w["archived_defaults"] == 2),
+        "{v}"
+    );
+    let stored = f.o("multi-round")["questions"].as_array().unwrap();
+    assert_eq!(stored.len(), 25);
+    assert_eq!(stored[0]["question"], "[r1/q3] Question 3?"); // q1 and q2 archived
+    let q24 = stored
+        .iter()
+        .find(|q| q["question"].as_str().unwrap().starts_with("[r1/q24]"))
+        .unwrap();
+    assert_eq!(q24["answer"], "[owner:q-start] keep me");
+    let qb = stored
+        .iter()
+        .find(|q| q["question"].as_str().unwrap().starts_with("[r2/b]"))
+        .unwrap();
+    assert_eq!(qb["answer"], "[owner:q-free] pick B");
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_content_hashed_criteria_replay_idempotently_after_mid_loop_failure() {
+    let mut f = F::new();
+    f.cut = Some(("add_criterion", 1)); // fail on the 2nd criterion
+    let req = json!({
+        "op": "sync",
+        "request_id": "hc1",
+        "agent": "agy",
+        "session": "s-lead",
+        "intent": "hash-replay",
+        "origin": "q-start",
+        "outcome": "Hash replay.",
+        "first_user": "the owner",
+        "criteria": [
+            {"statement": "Criterion Alpha.", "check": "Check A."},
+            {"statement": "Criterion Beta.", "check": "Check B."},
+            {"statement": "First use: owner used it.", "check": "Check F."},
+        ],
+    });
+    let err = refusal(&mut f, &req);
+    assert_eq!(err.code, "process_failed");
+    assert_eq!(err.criteria.len(), 1);
+    assert!(err.after.as_deref().unwrap().starts_with("c-"));
+
+    // Replay with the same request_id succeeds cleanly and adds only the 2 missing criteria.
+    let v = run(&mut f, &req);
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(v["criteria"].as_array().unwrap().len(), 2);
+    assert_eq!(f.criteria_of("hash-replay").len(), 3);
+
+    // Every add_criterion request_id used content hash `hc1-c-<12 hex>` (<= 59 bytes).
+    for a in f
+        .applies()
+        .into_iter()
+        .filter(|a| a["action_type"] == "add_criterion")
+    {
+        let rid = a["request_id"].as_str().unwrap();
+        assert!(rid.starts_with("hc1-c-") && rid.len() == 18, "{rid}");
+    }
+
+    // Third replay is a complete no-op on criteria.
+    let v3 = run(&mut f, &req);
+    assert_eq!(v3["criteria"], json!([]));
+    assert_eq!(f.criteria_of("hash-replay").len(), 3);
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_unchanged_substance_preserves_assumed_status_and_amended_at_and_dedupes_first_use() {
+    let mut f = F::new();
+    run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "ua1",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "keep-assumed",
+            "origin": "q-start",
+            "outcome": "Keep assumed.",
+            "first_user": "the owner",
+            "why": "Because.",
+        }),
+    );
+    f.route("q-name", "keep-assumed");
+    run(
+        &mut f,
+        &with(
+            writer("lead", "l1"),
+            json!({"intent": "keep-assumed", "lead_session": "s-lead", "by": "q-name"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("assume", "as1"),
+            json!({"intent": "keep-assumed", "reason": "Waiting on reply."}),
+        ),
+    );
+    assert_eq!(f.o("keep-assumed")["status"], "assumed");
+    let before_amended = f.o("keep-assumed")["amended_at"].clone();
+    let crit_before = f.criteria_of("keep-assumed").len();
+    assert_eq!(crit_before, 1); // synthesized First use:
+
+    f.now = "2026-12-29T12:00:00Z".into();
+    let v = run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "ua2",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "keep-assumed",
+            "outcome": "Keep assumed.",
+            "first_user": "the owner",
+            "why": "Because.",
+            "questions": [{"question": "[r2/q1] Follow up?", "default": "yes"}],
+        }),
+    );
+    assert_eq!(v["status"], "assumed");
+    assert_eq!(f.o("keep-assumed")["amended_at"], before_amended);
+    assert_eq!(f.criteria_of("keep-assumed").len(), 1); // First use: NOT duplicated
+    assert!(!f.applies().iter().any(|a| a["request_id"] == "ua2-amend"));
+}
+
+// spec: specs/ap/intent.md#R34
+#[test]
+fn r34_sync_protects_confirmed_substance_and_preserves_passed_and_waived_criteria() {
+    let mut f = F::new();
+    run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "cf1",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "conf-keep",
+            "origin": "q-start",
+            "outcome": "Original outcome.",
+            "first_user": "the owner",
+            "criteria": [
+                {"statement": "Passes later.", "check": "Check P."},
+                {"statement": "Waived later.", "check": "Check W."},
+            ],
+        }),
+    );
+    f.route("q-yes", "conf-keep");
+    run(
+        &mut f,
+        &with(
+            writer("confirm", "c1"),
+            json!({"intent": "conf-keep", "by": "q-yes"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "ck1"),
+            json!({"do": "check", "criterion": "cr1", "state": "pass", "evidence": "ok"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "wv1"),
+            json!({"do": "waive", "criterion": "cr2", "by": "q-yes", "reason": "r"}),
+        ),
+    );
+
+    // Changing substance on confirmed intent without allow_unconfirm is refused before any apply.
+    let applies_before = f.applies().len();
+    let e = refusal(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "cf2",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "conf-keep",
+            "outcome": "Changed outcome.",
+        }),
+    );
+    assert_eq!(e.code, "intent_already_confirmed");
+    assert!(e.after.is_none());
+    assert_eq!(f.applies().len(), applies_before);
+
+    // Syncing unchanged substance with same passed criterion + new criterion preserves confirmed, pass, and waived.
+    let v = run(
+        &mut f,
+        &json!({
+            "op": "sync",
+            "request_id": "cf3",
+            "agent": "agy",
+            "session": "s-lead",
+            "intent": "conf-keep",
+            "outcome": "Original outcome.",
+            "criteria": [
+                {"statement": "Passes later.", "check": "Check P."},
+                {"statement": "Added later.", "check": "Check N."},
+            ],
+        }),
+    );
+    assert_eq!(v["status"], "confirmed");
+    assert_eq!(v["criteria"].as_array().unwrap().len(), 1);
+    assert_eq!(f.o("cr1")["state"], "pass");
+    assert_eq!(f.o("cr2")["state"], "waived");
 }

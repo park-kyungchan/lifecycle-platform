@@ -75,8 +75,11 @@ const FIRST_USE: &str = "First use:";
 const FIRST_USE_CHECK: &str = "The evidence names the day, who used it, and what that use showed, read from a record of it; a test or a trial by its author is no use.";
 /// The findings a refusal `findings_left` names by key (R31).
 const FINDINGS_NAMED: usize = 20;
-/// What to do with each finding left on an intent, by the store's own actions (R31).
-const FINDINGS_HINT: &str = "For each finding: move it to an open intent (ont action plan_finding_as_intent), close it when the change is made (close_finding), or dismiss it with a reason (dismiss_finding); then retire the intent.";
+/// What to do with each finding left on an intent, by the store's own actions (R31, R33).
+const FINDINGS_HINT_RETIRE: &str = "For each finding: move it to an open intent (ont action plan_finding_as_intent), close it when the change is made (close_finding), or dismiss it with a reason (dismiss_finding); then retire the intent.";
+const FINDINGS_HINT_CLOSE: &str = "For each finding: move it to an open intent (ont action plan_finding_as_intent), close it when the change is made (close_finding), or dismiss it with a reason (dismiss_finding); then close the intent.";
+/// Maximum criteria accepted in a single `op: sync` call (R34).
+const MAX_SYNC_CRITERIA: usize = 50;
 /// What a refusal of `confirm` on the first use alone says, and how to get past it (R32).
 const FIRST_USE_ALONE: &str =
     "Only the first use stands: the intent has no other success criterion that is not waived.";
@@ -350,9 +353,13 @@ fn objective(s: &mut impl System, store: Option<&str>, key: &str) -> Result<bool
     }
     Ok(units.is_empty())
 }
-/// The design file at `path` read through the port, then its section `## Ontology` (R25): a path that is not
-/// a host path, or a file that cannot be read, is `design_unreadable`.
-fn design_checked(s: &impl System, path: &str) -> Result<(&'static str, usize), Failure> {
+/// The design file at `path` read through the port, then its section `## Ontology` (R25) and
+/// non-blocking `null_hypothesis` check (R26): a path that is not a host path, or a file that
+/// cannot be read, is `design_unreadable`.
+fn design_checked_with_warnings(
+    s: &impl System,
+    path: &str,
+) -> Result<((&'static str, usize), Vec<Value>), Failure> {
     if !path.starts_with('/') {
         return Err(fail(
             "design_unreadable",
@@ -363,7 +370,12 @@ fn design_checked(s: &impl System, path: &str) -> Result<(&'static str, usize), 
     let bytes = s.read(path);
     let bytes =
         bytes.map_err(|e| fail("design_unreadable", "design", json!(e.kind().to_string())))?;
-    ontology(&bytes)
+    let ont = ontology(&bytes)?;
+    let warnings = match null_hypothesis(&bytes) {
+        Ok(_) => vec![],
+        Err(f) => vec![json!({"code": f.code, "field": f.field, "detail": f.detail})],
+    };
+    Ok((ont, warnings))
 }
 /// The file at `path`, a regular file of at most 1 MiB (`design_unreadable` otherwise), read with the file
 /// system alone.
@@ -739,13 +751,15 @@ fn first_use(r: &Value, key: &str, given: &[Value]) -> Option<Value> {
     };
     Some(json!({"intent": id("intent", key), "statement": statement, "check": FIRST_USE_CHECK}))
 }
-/// `findings_left` when a finding `open` or `planned` has the intent `key` as its `intent` (R31). An intent
-/// that has ended already is the store's to answer.
-fn findings_settled(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(), Failure> {
-    // `intent` is optional on a finding, so a filter on it is not qualified: the rows are kept here.
-    let live = vec![json!({"in": ["state", ["open", "planned"]]})];
-    let live = store::search_selected(s, store, "finding", live, &["intent"], store::BULK_PAGE);
-    let mut left: Vec<String> = at(live, "findings")?
+/// Validate pre-fetched `finding` rows (`state` in `open|planned`) against intent `key` (R31, R33).
+fn findings_settled_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    verb: &str,
+    rows: Vec<store::Found>,
+) -> Result<(), Failure> {
+    let mut left: Vec<String> = rows
         .into_iter()
         .filter(|(_, f)| f["intent"]["native_key"] == key)
         .map(|(k, _)| k)
@@ -761,10 +775,95 @@ fn findings_settled(s: &mut impl System, store: Option<&str>, key: &str) -> Resu
     let count = left.len();
     left.sort();
     left.truncate(FINDINGS_NAMED);
+    let hint = if verb == "close" {
+        FINDINGS_HINT_CLOSE
+    } else {
+        FINDINGS_HINT_RETIRE
+    };
     Err(fail(
         "findings_left",
         "intent",
-        json!({"count": count, "findings": left, "hint": FINDINGS_HINT}),
+        json!({"count": count, "findings": left, "hint": hint}),
+    ))
+}
+/// `findings_left` when a finding `open` or `planned` has the intent `key` as its `intent` (R31, R33). An intent
+/// that has ended already is the store's to answer.
+fn findings_settled(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    verb: &str,
+) -> Result<(), Failure> {
+    // `intent` is optional on a finding, so a filter on it is not qualified: the rows are kept here.
+    let live = vec![json!({"in": ["state", ["open", "planned"]]})];
+    let live = store::search_selected(s, store, "finding", live, &["intent"], store::BULK_PAGE);
+    let rows = at(live, "findings")?;
+    findings_settled_rows(s, store, key, verb, rows)
+}
+type CloseParts = (
+    Vec<store::Found>,
+    Vec<store::Found>,
+    Vec<store::Found>,
+    Vec<store::Found>,
+);
+/// One `ont read` over domain `work` (0 retries, 10 s bound) for `readiness(for: "close")`:
+/// fetches `criterion`, `request(intent)`, `request(subject)`, and open/planned `finding` rows
+/// together so `readiness` stays at 1 `read` call and 0 `search` calls (R18, R27, R33).
+fn read_close_parts(s: &mut impl System, store: Option<&str>, key: &str) -> Option<CloseParts> {
+    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
+    let intent_id = id("intent", key);
+    let req_s = |field: &str| {
+        json!({
+            "op": "search",
+            "request": {
+                "object_type": "request",
+                "where": {"all": [eq(field, intent_id.clone()), eq("status", json!("current")), eq("route", json!(field))]},
+                "select": [field, "topic", "kind", "said_at", "words_verified"],
+                "limit": store::BULK_PAGE,
+            }
+        })
+    };
+    let reads = vec![
+        json!({"op": "search", "request": {"object_type": "criterion", "where": {"all": [eq("intent", intent_id.clone())]}, "limit": store::STATUS_PAGE}}),
+        req_s("intent"),
+        req_s("subject"),
+        json!({"op": "search", "request": {"object_type": "finding", "where": {"all": [{"in": ["state", ["open", "planned"]]}]}, "select": ["intent"], "limit": store::BULK_PAGE}}),
+    ];
+    let body = json!({"domain": "work", "reads": reads});
+    let v = store::answer_in(s, store, &["read"], &body, (0, 10_000)).ok()?;
+    let answers = v["answers"].as_array().filter(|a| a.len() == reads.len())?;
+    let read_search = |e: &Value, kind: &str| -> Option<Vec<store::Found>> {
+        if e["exit"].as_u64() != Some(0) || e["answer"]["status"] != "ok" {
+            return None;
+        }
+        let r = e["answer"]["result"].as_object()?;
+        if r.get("basis").and_then(|b| b["qualified"].as_bool()) != Some(true)
+            || !r.get("continuation").is_some_and(Value::is_null)
+        {
+            return None;
+        }
+        r.get("objects")?
+            .as_array()?
+            .iter()
+            .map(|o| {
+                let oid = o["id"].as_object()?;
+                let ot = oid.get("object_type").and_then(Value::as_str);
+                let k = oid
+                    .get("native_key")?
+                    .as_str()
+                    .filter(|_| ot == Some(kind))?;
+                Some((
+                    k.to_owned(),
+                    store::values(o["head"]["fields"].as_object()?),
+                ))
+            })
+            .collect()
+    };
+    Some((
+        read_search(&answers[0], "criterion")?,
+        read_search(&answers[1], "request")?,
+        read_search(&answers[2], "request")?,
+        read_search(&answers[3], "finding")?,
     ))
 }
 /// `no_criterion` when the first use is all that stands on the intent `key` (R32). An intent with no
@@ -856,7 +955,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                 ]
                 .iter()
                 .any(|f| r.get(*f).is_some());
-                let has_meta_only = ["directory", "entry_mode", "notes", "design"]
+                let has_meta_only = ["directory", "entry_mode", "notes", "design", "priority"]
                     .iter()
                     .any(|f| r.get(*f).is_some());
                 if !has_substance && has_meta_only {
@@ -872,6 +971,10 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                     if r.get("design").is_some() {
                         p.insert("design".into(), json!(design(r)?));
                     }
+                    if let Some(v) = r.get("priority") {
+                        let pr = v.as_i64().ok_or_else(|| bad("priority"))?;
+                        p.insert("priority".into(), json!(pr));
+                    }
                     return Ok(Plan::on(
                         Act::Plain(store::amend_intent_metadata),
                         "amend_intent_metadata",
@@ -885,6 +988,9 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                 }
                 if r.get("design").is_some() {
                     return Err(bad("design"));
+                }
+                if r.get("priority").is_some() {
+                    return Err(bad("priority"));
                 }
             }
             substance(r, &mut p, op == "draft")?;
@@ -1082,7 +1188,7 @@ fn members(op: &str, r: &Value) -> Result<&'static str, Failure> {
             "intent outcome first_user origin why not_included constraints directory entry_mode questions criteria"
         }
         "amend" => {
-            "intent outcome first_user why not_included constraints directory entry_mode notes design questions"
+            "intent outcome first_user why not_included constraints directory entry_mode notes design priority questions"
         }
         "clarify" => "intent questions append",
         "answer" => "intent by answers",
@@ -1227,17 +1333,64 @@ fn write<S: System>(
         _ => vec![],
     };
     let lead = lead_check(s, store, &plan, &actor)?;
-    if op == "design" && objective(s, store, plan.key.as_deref().unwrap_or_default())? {
-        design_checked(s, plan.p["design"].as_str().unwrap_or_default())?;
+    let mut design_warnings: Vec<Value> = vec![];
+    let check_design_now = op == "design"
+        || (op == "amend"
+            && r.get("design")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.starts_with('/')));
+    if check_design_now && objective(s, store, plan.key.as_deref().unwrap_or_default())? {
+        design_warnings =
+            design_checked_with_warnings(s, plan.p["design"].as_str().unwrap_or_default())?.1;
     }
     if op == "confirm" {
         more_than_first_use(s, store, plan.key.as_deref().unwrap_or_default())?;
     }
+    if op == "close" {
+        findings_settled(s, store, plan.key.as_deref().unwrap_or_default(), "close")?;
+    }
     if op == "retire" {
-        findings_settled(s, store, plan.key.as_deref().unwrap_or_default())?;
+        findings_settled(s, store, plan.key.as_deref().unwrap_or_default(), "retire")?;
     }
     if op == "answer" {
         plan.p["questions"] = answered(s, store, plan.key.as_deref().unwrap_or_default(), &given)?;
+    }
+    let mut pending_note: Option<String> = None;
+    if op == "amend"
+        && plan.action_name == "amend_intent_metadata"
+        && let Some(new_notes) = plan
+            .p
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        let k = plan.key.as_deref().unwrap_or_default();
+        let stored = at(store::get(s, store, "intent", k), "intent")?;
+        let open = stored
+            .as_ref()
+            .is_some_and(|i| !matches!(i["status"].as_str(), Some("met" | "retired")));
+        if open {
+            let stored_notes = stored.as_ref().and_then(|i| i["notes"].as_str());
+            if let Some(obj) = plan.p.as_object_mut() {
+                obj.remove("notes");
+            }
+            if stored_notes != Some(new_notes.as_str()) {
+                pending_note = Some(new_notes);
+            }
+            let only_intent = plan.p.as_object().is_some_and(|m| m.len() == 1);
+            if only_intent && pending_note.is_none() {
+                let status = stored
+                    .as_ref()
+                    .map(|i| i["status"].clone())
+                    .unwrap_or(Value::Null);
+                let mut answer =
+                    json!({"intent": k, "outcome": "already_applied", "status": status});
+                if !design_warnings.is_empty() {
+                    answer["warnings"] = Value::from(design_warnings);
+                }
+                return Ok(answer);
+            }
+        }
     }
     if op == "clarify" && r.get("append").and_then(Value::as_bool) == Some(true) {
         let k = plan.key.as_deref().unwrap_or_default();
@@ -1273,8 +1426,33 @@ fn write<S: System>(
         }
     }
     let name = plan.suffix.to_owned();
-    let applied = step(s, store, &actor, (rid, name), &plan, lead.as_ref(), done);
-    let (key, outcome, back) = match applied {
+    let only_note = op == "amend"
+        && plan.action_name == "amend_intent_metadata"
+        && pending_note.is_some()
+        && plan.p.as_object().is_some_and(|m| m.len() == 1);
+    let applied = if only_note {
+        let k = plan.key.as_deref().unwrap_or_default();
+        let note_text = pending_note.take().unwrap_or_default();
+        let note_plan = Plan::on(
+            Act::Plain(store::note_intent),
+            "note_intent",
+            "note",
+            json!({"intent": id("intent", k), "notes": note_text}),
+            k,
+        );
+        step(
+            s,
+            store,
+            &actor,
+            (rid, "note".to_owned()),
+            &note_plan,
+            None,
+            done,
+        )
+    } else {
+        step(s, store, &actor, (rid, name), &plan, lead.as_ref(), done)
+    };
+    let (key, mut outcome, mut back) = match applied {
         Err(f)
             if op == "draft" && done.after.is_none() && store::code(&f) == "revision_conflict" =>
         {
@@ -1282,6 +1460,26 @@ fn write<S: System>(
         }
         other => other?,
     };
+    if let Some(note_text) = pending_note {
+        let note_plan = Plan::on(
+            Act::Plain(store::note_intent),
+            "note_intent",
+            "note",
+            json!({"intent": id("intent", &key), "notes": note_text}),
+            &key,
+        );
+        let (_, note_outcome, note_back) = step(
+            s,
+            store,
+            &actor,
+            (rid, "note".to_owned()),
+            &note_plan,
+            None,
+            done,
+        )?;
+        outcome = note_outcome;
+        back = note_back;
+    }
     if plan.kind == "criterion" {
         let intent = back["intent"]["native_key"].clone();
         return Ok(
@@ -1313,6 +1511,8 @@ fn write<S: System>(
         if !warnings.is_empty() {
             answer["warnings"] = Value::from(warnings);
         }
+    } else if !design_warnings.is_empty() {
+        answer["warnings"] = Value::from(design_warnings);
     }
     Ok(answer)
 }
@@ -1329,6 +1529,7 @@ fn is_readiness_blocker(f: &Failure) -> bool {
             | "design_ontology_missing"
             | "design_ontology_malformed"
             | "no_criterion"
+            | "findings_left"
     )
 }
 fn ap_blocker(f: Failure) -> Value {
@@ -1402,8 +1603,11 @@ fn readiness_advisories(
     store: Option<&str>,
     k: &str,
     target_op: &str,
+    prefetched: Option<(Vec<store::Found>, Vec<store::Found>, Vec<store::Found>)>,
+    fallback_no_read: bool,
+    extra: Vec<Value>,
 ) -> Result<Vec<Value>, Failure> {
-    let mut advisories = vec![];
+    let mut advisories = extra;
     let intent = match store::get(s, store, "intent", k) {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(advisories),
@@ -1475,10 +1679,22 @@ fn readiness_advisories(
         }
     }
     if target_op == "close" {
-        let shown = match store::intent_shown(s, store, k, intent) {
-            Ok(v) => Some(v),
-            Err(f) if is_readiness_blocker(&f) => None,
-            Err(f) => return Err(f),
+        let shown = if let Some((criteria, requests, routed)) = prefetched {
+            Some(store::assemble_intent_shown(
+                k, intent, criteria, requests, routed,
+            ))
+        } else if fallback_no_read {
+            match store::intent_shown_single(s, store, k, intent) {
+                Ok(v) => Some(v),
+                Err(f) if is_readiness_blocker(&f) => None,
+                Err(f) => return Err(f),
+            }
+        } else {
+            match store::intent_shown(s, store, k, intent) {
+                Ok(v) => Some(v),
+                Err(f) if is_readiness_blocker(&f) => None,
+                Err(f) => return Err(f),
+            }
         };
         if let Some(shown) = shown {
             let mut pass = 0u64;
@@ -1547,13 +1763,20 @@ fn readiness<S: System>(
         }
         Err(f) => return Err(f),
     };
+    let mut extra_advisories: Vec<Value> = vec![];
+    let mut prefetched_close: Option<(Vec<store::Found>, Vec<store::Found>, Vec<store::Found>)> =
+        None;
+    let mut fallback_no_read = false;
     if !stopped && target_op == "design" {
         match objective(s, store, k) {
-            Ok(true) => match design_checked(s, plan.p["design"].as_str().unwrap_or_default()) {
-                Ok(_) => {}
-                Err(f) if is_readiness_blocker(&f) => blockers.push(ap_blocker(f)),
-                Err(f) => return Err(f),
-            },
+            Ok(true) => {
+                match design_checked_with_warnings(s, plan.p["design"].as_str().unwrap_or_default())
+                {
+                    Ok((_, ws)) => extra_advisories.extend(ws),
+                    Err(f) if is_readiness_blocker(&f) => blockers.push(ap_blocker(f)),
+                    Err(f) => return Err(f),
+                }
+            }
             Ok(false) => {}
             Err(f) if is_readiness_blocker(&f) => {
                 blockers.push(ap_blocker(f));
@@ -1564,6 +1787,21 @@ fn readiness<S: System>(
     }
     if !stopped && target_op == "confirm" {
         match more_than_first_use(s, store, k) {
+            Ok(()) => {}
+            Err(f) if is_readiness_blocker(&f) => blockers.push(ap_blocker(f)),
+            Err(f) => return Err(f),
+        }
+    }
+    if !stopped && target_op == "close" {
+        let finding_check =
+            if let Some((criteria, requests, routed, findings)) = read_close_parts(s, store, k) {
+                prefetched_close = Some((criteria, requests, routed));
+                findings_settled_rows(s, store, k, "close", findings)
+            } else {
+                fallback_no_read = true;
+                findings_settled(s, store, k, "close")
+            };
+        match finding_check {
             Ok(()) => {}
             Err(f) if is_readiness_blocker(&f) => blockers.push(ap_blocker(f)),
             Err(f) => return Err(f),
@@ -1580,7 +1818,15 @@ fn readiness<S: System>(
             Err(f) => return Err(f),
         }
     }
-    let advisories = readiness_advisories(s, store, k, target_op)?;
+    let advisories = readiness_advisories(
+        s,
+        store,
+        k,
+        target_op,
+        prefetched_close,
+        fallback_no_read,
+        extra_advisories,
+    )?;
     Ok(json!({
         "intent": k,
         "for": target_op,
@@ -1680,6 +1926,634 @@ pub fn text_of(v: &Value) -> String {
     }
     out
 }
+/// Extract leading `[r<digits>/<id>]` tag from a question string (R34).
+fn question_tag(q: &str) -> Option<&str> {
+    let rest = q.strip_prefix("[r")?;
+    let slash = rest.find('/')?;
+    if slash == 0 || !rest[..slash].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = &rest[slash + 1..];
+    let close = after.find(']')?;
+    if close == 0 {
+        return None;
+    }
+    Some(&q[..2 + slash + 1 + close + 1])
+}
+/// Validate `criteria` for `op: sync` (0 to 50 items, R34).
+fn sync_criteria(r: &Value, key: &str) -> Result<Vec<Value>, Failure> {
+    let Some(list) = r.get("criteria") else {
+        return Ok(vec![]);
+    };
+    let list = list
+        .as_array()
+        .filter(|l| l.len() <= MAX_SYNC_CRITERIA)
+        .ok_or_else(|| bad("criteria"))?;
+    list.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let at = format!("criteria.{i}.");
+            only(c, "statement check baseline", &at)?;
+            criterion(c, &at, key)
+        })
+        .collect()
+}
+fn norm_question(q: &Value) -> Value {
+    let g = |k: &str| q[k].as_str().unwrap_or_default();
+    json!({"question": g("question"), "default": g("default"), "answer": g("answer")})
+}
+/// Cohesive multi-round idempotent synchronizer for an intent and its criteria (R34).
+fn sync<S: System>(
+    s: &mut S,
+    store: Option<&str>,
+    r: &Value,
+    done: &mut Done,
+) -> Result<Value, Failure> {
+    only(
+        r,
+        "op request_id agent session intent round origin outcome first_user why not_included constraints directory entry_mode notes design priority questions criteria by answers allow_unconfirm diagnostics",
+        "",
+    )?;
+    if let Some(d) = r.get("diagnostics")
+        && !d.is_object()
+        && !d.is_null()
+    {
+        return Err(bad("diagnostics"));
+    }
+    if lead_in_environment(s) {
+        return Err(error("role_in_environment", "ONT_ROLE"));
+    }
+    let rid = shaped(r, "request_id", 44, "._-")?;
+    let actor = actor_of(r)?;
+    let intent_key = new_key(r)?;
+    done.intent = Some(intent_key.to_owned());
+    if let Some(v) = r.get("round") {
+        let _ = v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad("round"))?;
+    }
+    let allow_unconfirm = match r.get("allow_unconfirm") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad("allow_unconfirm")),
+    };
+    let origin_key = match r.get("origin") {
+        None => None,
+        Some(_) => Some(key(r, "origin")?),
+    };
+    let mut subst_in: Map<String, Value> = Map::new();
+    for (k, max) in [
+        ("outcome", 1200),
+        ("first_user", 600),
+        ("why", 800),
+        ("not_included", 800),
+        ("constraints", 800),
+    ] {
+        if let Some(t) = text(r.get(k), k, max, false)? {
+            subst_in.insert(k.into(), json!(t));
+        }
+    }
+    let dir_in = text(r.get("directory"), "directory", 300, false)?.map(str::to_owned);
+    let em_in = entry_mode(r, true)?.map(str::to_owned);
+    let notes_in = text(r.get("notes"), "notes", 4000, false)?.map(str::to_owned);
+    let design_in = match r.get("design") {
+        None => None,
+        Some(_) => Some(design(r)?.to_owned()),
+    };
+    let priority_in = match r.get("priority") {
+        None => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| bad("priority"))?),
+    };
+    let in_qs_opt = match r.get("questions") {
+        None => None,
+        Some(q) => Some(questions(q)?),
+    };
+    let in_criteria = sync_criteria(r, intent_key)?;
+    let (by_key, in_answers) = match (r.get("by"), r.get("answers")) {
+        (None, None) => (None, vec![]),
+        (Some(_), None) => return Err(bad("answers")),
+        (None, Some(_)) => return Err(bad("by")),
+        (Some(_), Some(_)) => (Some(key(r, "by")?), answers(r)?),
+    };
+
+    // Read current state once (`read_intent_parts` with fallback to `store::get` + `store::search`).
+    let (stored_intent, existing_criteria) =
+        match store::read_intent_parts(s, store, intent_key, true) {
+            Some(parts) => (parts.intent, parts.criteria),
+            None => {
+                let intent = at(store::get(s, store, "intent", intent_key), "intent")?;
+                let crit = if intent.is_some() {
+                    let mine = vec![json!({"eq": ["intent", id("intent", intent_key)]})];
+                    at(store::search(s, store, "criterion", mine), "criteria")?
+                } else {
+                    vec![]
+                };
+                (intent, crit)
+            }
+        };
+    let existed = stored_intent.is_some();
+    if let Some(ref si) = stored_intent {
+        if matches!(si["status"].as_str(), Some("met" | "retired")) {
+            return Err(error("intent_closed", "intent"));
+        }
+    } else {
+        if origin_key.is_none() {
+            return Err(bad("origin"));
+        }
+        if !subst_in.contains_key("outcome") {
+            return Err(bad("outcome"));
+        }
+        if !subst_in.contains_key("first_user") {
+            return Err(bad("first_user"));
+        }
+    }
+
+    // Check whether non-question substance differs on an existing intent (HIGH-03B).
+    let mut amend_diff: Map<String, Value> = Map::new();
+    if let Some(ref si) = stored_intent {
+        for (k, v) in &subst_in {
+            if si.get(k).and_then(Value::as_str) != v.as_str() {
+                amend_diff.insert(k.clone(), v.clone());
+            }
+        }
+        if !amend_diff.is_empty() && si["status"] == "confirmed" && !allow_unconfirm {
+            return Err(fail(
+                "intent_already_confirmed",
+                "intent",
+                json!({"status": "confirmed"}),
+            ));
+        }
+    }
+
+    // Pre-compute multi-round question merge, 25-cap archiving, and answer slot mapping (BLK-02).
+    let mut warnings: Vec<Value> = vec![];
+    let stored_qs: Vec<Value> = stored_intent
+        .as_ref()
+        .and_then(|i| i["questions"].as_array())
+        .map(|arr| arr.iter().map(norm_question).collect())
+        .unwrap_or_default();
+    let stored_rounds: Vec<Value> = stored_intent
+        .as_ref()
+        .and_then(|i| i["clarify_rounds"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut merged_qs: Vec<Value> = if existed {
+        stored_qs.clone()
+    } else {
+        in_qs_opt
+            .as_ref()
+            .and_then(|(qs, _)| qs.as_array())
+            .map(|arr| arr.iter().map(norm_question).collect())
+            .unwrap_or_default()
+    };
+    let mut merged_rounds: Vec<Value> = if existed {
+        stored_rounds.clone()
+    } else {
+        in_qs_opt
+            .as_ref()
+            .and_then(|(_, cr)| cr.as_ref())
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut pos_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    if existed
+        && let Some((in_qs_val, in_cr_opt)) = &in_qs_opt
+        && let Some(in_list) = in_qs_val.as_array()
+    {
+        let in_rounds_map: std::collections::HashMap<usize, &Value> = in_cr_opt
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["index"].as_u64().map(|idx| (idx as usize, item)))
+            .collect();
+        for (i, raw_q) in in_list.iter().enumerate() {
+            let round_pos = i + 1;
+            let in_q = norm_question(raw_q);
+            let in_text = in_q["question"].as_str().unwrap_or_default();
+            let found_idx = if let Some(tag) = question_tag(in_text) {
+                merged_qs.iter().position(|eq| {
+                    question_tag(eq["question"].as_str().unwrap_or_default()) == Some(tag)
+                })
+            } else {
+                merged_qs.iter().position(|eq| {
+                    eq["question"].as_str().unwrap_or_default().trim() == in_text.trim()
+                })
+            };
+            let m_idx = if let Some(idx) = found_idx {
+                merged_qs[idx]["default"] = in_q["default"].clone();
+                let cur_ans = merged_qs[idx]["answer"].as_str().unwrap_or_default();
+                if cur_ans.is_empty() || cur_ans == "[default_taken]" {
+                    merged_qs[idx]["answer"] = in_q["answer"].clone();
+                }
+                if let Some(meta) = in_rounds_map.get(&round_pos) {
+                    let mut entry = (*meta).clone();
+                    entry["index"] = json!((idx + 1) as i64);
+                    if let Some(rpos) = merged_rounds
+                        .iter()
+                        .position(|m| m["index"].as_u64() == Some((idx + 1) as u64))
+                    {
+                        merged_rounds[rpos] = entry;
+                    } else {
+                        merged_rounds.push(entry);
+                    }
+                }
+                idx
+            } else {
+                let idx = merged_qs.len();
+                merged_qs.push(in_q);
+                if let Some(meta) = in_rounds_map.get(&round_pos) {
+                    let mut entry = (*meta).clone();
+                    entry["index"] = json!((idx + 1) as i64);
+                    merged_rounds.push(entry);
+                }
+                idx
+            };
+            pos_map.insert(round_pos, m_idx);
+        }
+        // Archive oldest `[default_taken]` entries not targeted by incoming answers when > 25.
+        if merged_qs.len() > MAX_QUESTIONS {
+            let protected: std::collections::HashSet<usize> = in_answers
+                .iter()
+                .filter_map(|(rp, _)| pos_map.get(rp).copied())
+                .collect();
+            let candidates: Vec<usize> = merged_qs
+                .iter()
+                .enumerate()
+                .filter(|(idx, q)| {
+                    q["answer"].as_str() == Some("[default_taken]") && !protected.contains(idx)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let need_drop = merged_qs.len() - MAX_QUESTIONS;
+            if candidates.len() < need_drop {
+                return Err(fail(
+                    "too_many_questions",
+                    "questions",
+                    json!(merged_qs.len() - candidates.len()),
+                ));
+            }
+            let drop_set: std::collections::HashSet<usize> =
+                candidates.into_iter().take(need_drop).collect();
+            let mut remap: Vec<Option<usize>> = vec![None; merged_qs.len()];
+            let mut next_qs = Vec::with_capacity(MAX_QUESTIONS);
+            for (old_idx, q) in merged_qs.into_iter().enumerate() {
+                if !drop_set.contains(&old_idx) {
+                    remap[old_idx] = Some(next_qs.len());
+                    next_qs.push(q);
+                }
+            }
+            merged_qs = next_qs;
+            merged_rounds = merged_rounds
+                .into_iter()
+                .filter_map(|mut m| {
+                    let old_idx = usize::try_from(m["index"].as_u64()?.checked_sub(1)?).ok()?;
+                    let new_idx = (*remap.get(old_idx)?)?;
+                    m["index"] = json!((new_idx + 1) as i64);
+                    Some(m)
+                })
+                .collect();
+            pos_map.retain(|_, idx| {
+                if let Some(Some(new_idx)) = remap.get(*idx).copied() {
+                    *idx = new_idx;
+                    true
+                } else {
+                    false
+                }
+            });
+            warnings.push(json!({
+                "code": "questions_archived_at_cap",
+                "kept": MAX_QUESTIONS,
+                "archived_defaults": need_drop,
+            }));
+        }
+    }
+
+    // Resolve answer targets before any store mutation.
+    let mut resolved_answers: Vec<(usize, String)> = Vec::with_capacity(in_answers.len());
+    let mut seen_target: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (round_pos, ans_text) in &in_answers {
+        let final_idx = if existed && in_qs_opt.is_some() {
+            *pos_map
+                .get(round_pos)
+                .ok_or_else(|| fail("invalid_input", "answers", json!({"question": round_pos})))?
+        } else {
+            round_pos - 1
+        };
+        if final_idx >= merged_qs.len() || !seen_target.insert(final_idx) {
+            return Err(fail(
+                "invalid_input",
+                "answers",
+                json!({"question": round_pos}),
+            ));
+        }
+        resolved_answers.push((final_idx + 1, ans_text.clone()));
+    }
+
+    // Pre-check host-path `design` before any store apply when absent or `objective` (BLK-05, R25).
+    if let Some(ref design_path) = design_in
+        && design_path.starts_with('/')
+    {
+        let needs_check = !existed || objective(s, store, intent_key)?;
+        if needs_check {
+            let (_, dw) = design_checked_with_warnings(s, design_path)?;
+            warnings.extend(dw);
+        }
+    }
+
+    let mut last_outcome = "already_applied".to_owned();
+    let mut added_keys: Vec<String> = vec![];
+
+    // Step 1: Substance (`draft_intent` if absent, `amend_intent` only when substance differs).
+    let mut drafted_dir: Option<&str> = None;
+    let mut drafted_em: Option<&str> = None;
+    if !existed {
+        let mut draft_p = Map::from_iter([
+            ("intent".to_owned(), id("intent", intent_key)),
+            (
+                "origin".to_owned(),
+                id("request", origin_key.unwrap_or_default()),
+            ),
+        ]);
+        for (k, v) in &subst_in {
+            draft_p.insert(k.clone(), v.clone());
+        }
+        if let Some(ref d) = dir_in {
+            draft_p.insert("directory".into(), json!(d));
+            drafted_dir = Some(d.as_str());
+        }
+        if let Some(ref m) = em_in {
+            draft_p.insert("entry_mode".into(), json!(m));
+            drafted_em = Some(m.as_str());
+        }
+        if !merged_qs.is_empty() {
+            draft_p.insert("questions".into(), Value::from(merged_qs.clone()));
+        }
+        if !merged_rounds.is_empty() {
+            draft_p.insert("clarify_rounds".into(), Value::from(merged_rounds.clone()));
+        }
+        let draft_plan = Plan::on(
+            Act::Plain(store::draft_intent),
+            "draft_intent",
+            "draft",
+            draft_p.into(),
+            intent_key,
+        );
+        match step(
+            s,
+            store,
+            &actor,
+            (rid, "draft".to_owned()),
+            &draft_plan,
+            None,
+            done,
+        ) {
+            Ok((_, out, _)) => last_outcome = out,
+            Err(f) if done.after.is_none() && store::code(&f) == "revision_conflict" => {
+                return Err(fail("intent_exists", "intent", f.detail));
+            }
+            Err(f) => return Err(f),
+        }
+    } else if !amend_diff.is_empty() {
+        let mut amend_p = Map::from_iter([("intent".to_owned(), id("intent", intent_key))]);
+        for (k, v) in amend_diff {
+            amend_p.insert(k, v);
+        }
+        let amend_plan = Plan::on(
+            Act::Plain(store::amend_intent),
+            "amend_intent",
+            "amend",
+            amend_p.into(),
+            intent_key,
+        );
+        let (_, out, _) = step(
+            s,
+            store,
+            &actor,
+            (rid, "amend".to_owned()),
+            &amend_plan,
+            None,
+            done,
+        )?;
+        last_outcome = out;
+    }
+
+    // Step 2: Metadata diff (`amend_intent_metadata`) and `notes` (`note_intent`).
+    let mut meta_p = Map::new();
+    if let Some(ref d) = dir_in {
+        let matches = if existed {
+            stored_intent.as_ref().and_then(|i| i["directory"].as_str()) == Some(d.as_str())
+        } else {
+            drafted_dir == Some(d.as_str())
+        };
+        if !matches {
+            meta_p.insert("directory".into(), json!(d));
+        }
+    }
+    if let Some(ref m) = em_in {
+        let matches = if existed {
+            stored_intent
+                .as_ref()
+                .and_then(|i| i["entry_mode"].as_str())
+                == Some(m.as_str())
+        } else {
+            drafted_em == Some(m.as_str())
+        };
+        if !matches {
+            meta_p.insert("entry_mode".into(), json!(m));
+        }
+    }
+    if let Some(ref design_path) = design_in {
+        let matches = existed
+            && stored_intent.as_ref().and_then(|i| i["design"].as_str())
+                == Some(design_path.as_str());
+        if !matches {
+            meta_p.insert("design".into(), json!(design_path));
+        }
+    }
+    if let Some(pr) = priority_in {
+        let matches =
+            existed && stored_intent.as_ref().and_then(|i| i["priority"].as_i64()) == Some(pr);
+        if !matches {
+            meta_p.insert("priority".into(), json!(pr));
+        }
+    }
+    if !meta_p.is_empty() {
+        meta_p.insert("intent".into(), id("intent", intent_key));
+        let meta_plan = Plan::on(
+            Act::Plain(store::amend_intent_metadata),
+            "amend_intent_metadata",
+            "meta",
+            meta_p.into(),
+            intent_key,
+        );
+        let (_, out, _) = step(
+            s,
+            store,
+            &actor,
+            (rid, "meta".to_owned()),
+            &meta_plan,
+            None,
+            done,
+        )?;
+        last_outcome = out;
+    }
+    if let Some(ref n) = notes_in {
+        let matches =
+            existed && stored_intent.as_ref().and_then(|i| i["notes"].as_str()) == Some(n.as_str());
+        if !matches {
+            let note_plan = Plan::on(
+                Act::Plain(store::note_intent),
+                "note_intent",
+                "note",
+                json!({"intent": id("intent", intent_key), "notes": n}),
+                intent_key,
+            );
+            let (_, out, _) = step(
+                s,
+                store,
+                &actor,
+                (rid, "note".to_owned()),
+                &note_plan,
+                None,
+                done,
+            )?;
+            last_outcome = out;
+        }
+    }
+
+    // Step 3: Multi-round `clarify_intent` when `questions` or `clarify_rounds` changed on existing intent.
+    if existed && in_qs_opt.is_some() && (merged_qs != stored_qs || merged_rounds != stored_rounds)
+    {
+        let mut clarify_p = json!({"intent": id("intent", intent_key), "questions": merged_qs});
+        if !merged_rounds.is_empty() {
+            clarify_p["clarify_rounds"] = Value::from(merged_rounds.clone());
+        }
+        let clarify_plan = Plan::on(
+            Act::Plain(store::clarify_intent),
+            "clarify_intent",
+            "clarify",
+            clarify_p,
+            intent_key,
+        );
+        let (_, out, _) = step(
+            s,
+            store,
+            &actor,
+            (rid, "clarify".to_owned()),
+            &clarify_plan,
+            None,
+            done,
+        )?;
+        last_outcome = out;
+    }
+
+    // Step 4: Auto-route `by` (only when `current` + `unrouted`) + `answer_questions`.
+    let answers_len = resolved_answers.len();
+    if let Some(by_k) = by_key {
+        if let Some(req) = at(store::get(s, store, "request", by_k), "request")?
+            && req["status"] == "current"
+            && req["route"] == "unrouted"
+        {
+            let subj = store::subject_of("intent", intent_key).ok_or_else(|| bad("intent"))?;
+            at(
+                store::route_request(s, store, &actor, format!("{rid}-route-by"), (by_k, subj)),
+                "route-by",
+            )?;
+            done.after = Some("route-by".into());
+        }
+        for (pos, ans_text) in &resolved_answers {
+            merged_qs[pos - 1]["answer"] = json!(ans_text);
+        }
+        let answer_plan = Plan::on(
+            Act::Plain(store::answer_questions),
+            "answer_questions",
+            "answer",
+            json!({"intent": id("intent", intent_key), "questions": merged_qs, "by": id("request", by_k)}),
+            intent_key,
+        );
+        let (_, out, _) = step(
+            s,
+            store,
+            &actor,
+            (rid, "answer".to_owned()),
+            &answer_plan,
+            None,
+            done,
+        )?;
+        last_outcome = out;
+    }
+
+    // Step 5: Content-hashed idempotent criteria diff without intermediate `ont get` read-backs (HIGH-03A/C).
+    let mut seen: std::collections::HashSet<String> = existing_criteria
+        .iter()
+        .filter(|(_, c)| c["state"] != "waived")
+        .filter_map(|(_, c)| c["statement"].as_str().map(|t| t.trim().to_owned()))
+        .collect();
+    let mut has_first_use = existing_criteria
+        .iter()
+        .any(|(_, c)| c["state"] != "waived" && about_first_use(c));
+    let mut to_add: Vec<Value> = vec![];
+    for c in in_criteria {
+        let stmt = c["statement"].as_str().unwrap_or_default().trim();
+        if seen.insert(stmt.to_owned()) {
+            if about_first_use(&c) {
+                has_first_use = true;
+            }
+            to_add.push(c);
+        }
+    }
+    let effective_first_user = subst_in
+        .get("first_user")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            stored_intent
+                .as_ref()
+                .and_then(|i| i["first_user"].as_str())
+        });
+    if !has_first_use
+        && let Some(fu) = effective_first_user
+        && let Some(fu_c) = first_use(&json!({"first_user": fu}), intent_key, &[])
+    {
+        let stmt = fu_c["statement"].as_str().unwrap_or_default().trim();
+        if seen.insert(stmt.to_owned()) {
+            to_add.push(fu_c);
+        }
+    }
+    for c in to_add {
+        let stmt = c["statement"].as_str().unwrap_or_default().trim();
+        let hash12 = &crate::host::digest(stmt.as_bytes())[..12];
+        let sub_name = format!("c-{hash12}");
+        let sub_rid = format!("{rid}-{sub_name}");
+        let applied = at(
+            store::add_criterion(s, store, &actor, sub_rid, c),
+            &sub_name,
+        )?;
+        let ckey = applied
+            .made("criterion")
+            .and_then(|i| i["native_key"].as_str())
+            .ok_or_else(|| error("store_answer_unreadable", "criterion"))?
+            .to_owned();
+        done.after = Some(sub_name);
+        done.criteria.push(ckey.clone());
+        added_keys.push(ckey);
+        last_outcome = applied.outcome;
+    }
+
+    // One final read-back.
+    let back = at(store::get(s, store, "intent", intent_key), "intent")?
+        .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
+    let mut out = json!({
+        "intent": intent_key,
+        "outcome": last_outcome,
+        "status": back["status"],
+        "criteria": added_keys,
+        "answered": answers_len,
+    });
+    if !warnings.is_empty() {
+        out["warnings"] = Value::from(warnings);
+    }
+    Ok(out)
+}
 fn run<S: System>(
     s: &mut S,
     store: Option<&str>,
@@ -1690,6 +2564,7 @@ fn run<S: System>(
         _ if !r.is_object() => Err(bad("stdin")),
         Some("show") => show(s, store, r),
         Some("readiness") => readiness(s, store, r, done),
+        Some("sync") => sync(s, store, r, done),
         Some(op) => write(s, store, r, op, done),
         None => Err(bad("op")),
     }
