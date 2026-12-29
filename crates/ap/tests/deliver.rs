@@ -8741,7 +8741,7 @@ fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     let old = fake_ont_script(&ec(0));
     let broken_new = fake_ont_script(&ec(1)); // prints ec(1) instead of expected ec(2)
     std::fs::write(w.p("ont-bin/ont"), &broken_new).unwrap();
-    plant_local_ont_installed(&mut w, &ec(1), 2);
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
     std::fs::write(w.p("pc-bin/ont"), &old).unwrap();
     std::fs::set_permissions(w.p("pc-bin/ont"), std::fs::Permissions::from_mode(0o755)).unwrap();

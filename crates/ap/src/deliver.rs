@@ -9662,29 +9662,31 @@ mod pg_ddl_tests {
     fn r62_copy_backoff_table_and_unreadable_file_rules() {
         let a = "a".repeat(64);
         let b = "b".repeat(64);
-        let cases: &[(Option<(&str, u64, u64)>, &str, u64, bool)] = &[
-            (None, &a, 10_000, true),
-            (Some((&a, 0, 10_000)), &a, 10_000, true),
-            (Some((&a, 1, 10_000)), &a, 10_000, true),
-            (Some((&a, 2, 10_000)), &a, 10_000, true),
-            (Some((&a, 3, 10_000)), &a, 10_000, false),
-            (Some((&a, 3, 10_000)), &a, 13_599, false),
-            (Some((&a, 3, 10_000)), &a, 13_600, true),
-            (Some((&a, 5, 10_000)), &a, 13_599, false),
-            (Some((&a, 5, 10_000)), &a, 13_600, true),
-            (Some((&a, 3, 10_000)), &b, 10_000, true),
-            (Some((&a, 3, 10_000)), &a, 9_000, false),
-        ];
-        for (entry, want_sha, now, want) in cases {
-            let e = entry.map(|(s, f, t)| CopyBackoff {
+        let entry = |s: &str, fails: u64, last_at: u64| {
+            Some(CopyBackoff {
                 sha256: s.to_owned(),
-                fails: f,
-                last_at: t,
-            });
+                fails,
+                last_at,
+            })
+        };
+        let cases = [
+            (None, a.as_str(), 10_000, true),
+            (entry(&a, 0, 10_000), a.as_str(), 10_000, true),
+            (entry(&a, 1, 10_000), a.as_str(), 10_000, true),
+            (entry(&a, 2, 10_000), a.as_str(), 10_000, true),
+            (entry(&a, 3, 10_000), a.as_str(), 10_000, false),
+            (entry(&a, 3, 10_000), a.as_str(), 13_599, false),
+            (entry(&a, 3, 10_000), a.as_str(), 13_600, true),
+            (entry(&a, 5, 10_000), a.as_str(), 13_599, false),
+            (entry(&a, 5, 10_000), a.as_str(), 13_600, true),
+            (entry(&a, 3, 10_000), b.as_str(), 10_000, true),
+            (entry(&a, 3, 10_000), a.as_str(), 9_000, false),
+        ];
+        for (e, want_sha, now, want) in cases {
             assert_eq!(
-                copy_backoff_allowed(e.as_ref(), want_sha, *now),
-                *want,
-                "entry={entry:?} sha={want_sha} now={now}"
+                copy_backoff_allowed(e.as_ref(), want_sha, now),
+                want,
+                "entry={e:?} sha={want_sha} now={now}"
             );
         }
 
