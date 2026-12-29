@@ -5,6 +5,7 @@
 - scripts/ap-disk-series (daily disk usage series with bounded du -x and df -B1)
 - deploy/ap-restore-drill{,-academy}.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
 """
+import datetime as dt
 import fcntl
 import gzip
 import hashlib
@@ -61,6 +62,11 @@ def make_work_db(path: Path, heads: int = 3, history: int = 5, action_log: int =
         con.commit()
     finally:
         con.close()
+
+
+def fresh_stamp(hours_ago: float = 1.0, seconds_ago: float = 0.0) -> str:
+    ts = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago, seconds=seconds_ago)
+    return ts.strftime("%Y%m%dT%H%M%SZ")
 
 
 def clean_gpg_env() -> dict[str, str]:
@@ -270,16 +276,18 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         old_db = self.tmp / "old.sqlite"
         make_work_db(old_db, heads=1, history=1, action_log=1)
         old_sha = sha256_file(old_db)
-        self.encrypt_to_remote(old_db, f"work-20261208T010000Z-{old_sha[:12]}.sqlite.gpg")
+        old_stamp = fresh_stamp(hours_ago=25)
+        new_stamp = fresh_stamp(hours_ago=1)
+        self.encrypt_to_remote(old_db, f"work-{old_stamp}-{old_sha[:12]}.sqlite.gpg")
         (self.remote_dir / "notes.txt").write_text("ignore me\n", encoding="utf-8")
 
         new_db = self.tmp / "new.sqlite"
         make_work_db(new_db, heads=3, history=5, action_log=4)
         new_sha = sha256_file(new_db)
-        newest_name = f"work-20261209T020000Z-{new_sha[:12]}.sqlite.gpg"
+        newest_name = f"work-{new_stamp}-{new_sha[:12]}.sqlite.gpg"
         self.encrypt_to_remote(new_db, newest_name)
 
-        local_backup = self.store_dir / "backup" / "work-20261209T020000Z.sqlite"
+        local_backup = self.store_dir / "backup" / f"work-{new_stamp}.sqlite"
         local_backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(new_db, local_backup)
 
@@ -300,7 +308,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(summary["sha256_prefix"], new_sha[:12])
         self.assertEqual(summary["integrity"], "ok")
         self.assertEqual(summary["counts"], {"heads": 3, "history": 5, "action_log": 4})
-        self.assertEqual(summary["local_backup"], "work-20261209T020000Z.sqlite")
+        self.assertEqual(summary["local_backup"], f"work-{new_stamp}.sqlite")
         self.assertTrue(summary["local_sha_match"])
         self.assertEqual(summary["local_counts"], {"heads": 3, "history": 5, "action_log": 4})
         self.assertTrue(summary["eval_run_recorded"])
@@ -325,11 +333,12 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "academy.sqlite"
         make_work_db(db, heads=3, history=5, action_log=4)
         sha = sha256_file(db)
-        name = f"academy_memory-20261209T020000Z-{sha[:12]}.sqlite.gpg"
+        s1, s2, s3 = fresh_stamp(hours_ago=3), fresh_stamp(hours_ago=2), fresh_stamp(hours_ago=1)
+        name = f"academy_memory-{s1}-{sha[:12]}.sqlite.gpg"
         self.encrypt_to_remote(db, name)
-        self.encrypt_to_remote(db, f"academy_read-20261210T020000Z-{sha[:12]}.sqlite.gpg")
-        self.encrypt_to_remote(db, f"work-20261211T020000Z-{sha[:12]}.sqlite.gpg")
-        local = self.store_dir / "backup" / "academy_memory-20261209T020000Z.sqlite"
+        self.encrypt_to_remote(db, f"academy_read-{s2}-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{s3}-{sha[:12]}.sqlite.gpg")
+        local = self.store_dir / "backup" / f"academy_memory-{s1}.sqlite"
         local.parent.mkdir()
         shutil.copy2(db, local)
 
@@ -350,7 +359,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "only-remote.sqlite"
         make_work_db(db, heads=2, history=2, action_log=2)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
@@ -364,7 +373,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
     def test_sha_prefix_mismatch_fails_records_and_cleans_shm(self) -> None:
         db = self.tmp / "bad-prefix.sqlite"
         make_work_db(db)
-        self.encrypt_to_remote(db, "work-20261209T030000Z-000000000000.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-000000000000.sqlite.gpg")
 
         before_shm = self.shm_drill_dirs()
         proc = self.run_drill()
@@ -386,7 +395,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         bad = self.tmp / "corrupt.sqlite"
         bad.write_bytes(b"not a valid sqlite database at all")
         sha = sha256_file(bad)
-        self.encrypt_to_remote(bad, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(bad, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         before_shm = self.shm_drill_dirs()
         proc = self.run_drill()
@@ -403,7 +412,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "ok.sqlite"
         make_work_db(db)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         before_shm = self.shm_drill_dirs()
         proc = self.run_drill({"FAKE_GCLOUD_FAIL": "1"})
@@ -420,7 +429,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "ok.sqlite"
         make_work_db(db)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         proc = self.run_drill({"FAKE_ONT_FAIL": "1"})
         self.assertNotEqual(proc.returncode, 0)
@@ -438,7 +447,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "ok.sqlite"
         make_work_db(db)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         stale_dir = Path(tempfile.mkdtemp(prefix="ap-restore-drill.", dir=str(self.shm_base)))
         os.chmod(stale_dir, 0o700)
@@ -457,7 +466,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "ok.sqlite"
         make_work_db(db)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         ready_file = self.tmp / "decrypt_ready.txt"
         write_exec(
@@ -536,7 +545,7 @@ exec "{self.gpg_bin}" "$@"
         db = self.tmp / "ok.sqlite"
         make_work_db(db)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
 
         # Same path length as setUp's base ("drlshm."): GnuPG 2.4.8 (CI's ubuntu-latest) answers
         # "Bad secret key" for some GNUPGHOME path lengths (40-52 and 55 fail; 30-39, 53, 54 pass).
@@ -628,7 +637,7 @@ exec "{self.gpg_bin}" "$@"
     def with_archive(self) -> None:
         db = self.tmp / "remote-db.sqlite"
         make_work_db(db, heads=1, history=1, action_log=1)
-        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha256_file(db)[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha256_file(db)[:12]}.sqlite.gpg")
         self.archive_dir = self.tmp / "store-archive"
         self.cfg_path.write_text(
             json.dumps({"store": str(self.store_dir), "remote": "r:enc", "archive": str(self.archive_dir)}),
@@ -679,6 +688,36 @@ exec "{self.gpg_bin}" "$@"
         self.archive_dir.mkdir()
         self.assertEqual(self.archive_read()["state"], "no_files")
 
+    def test_remote_backup_older_than_26_hours_fails_and_unparseable_stamp_fails(self) -> None:
+        db = self.tmp / "old.sqlite"
+        make_work_db(db, heads=2, history=2, action_log=2)
+        sha = sha256_file(db)
+        old_name = f"work-{fresh_stamp(hours_ago=26, seconds_ago=60)}-{sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(db, old_name)
+
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "remote_backup_old")
+        self.assertEqual(summary["remote_file"], old_name)
+        self.assertTrue(summary["eval_run_recorded"])
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertNotIn("rclone copyto", calls)
+        self.assertNotIn("gcloud ", calls)
+
+        for p in self.remote_dir.iterdir():
+            p.unlink()
+        self.calls_log.unlink()
+        bad_name = f"work-20261399T999999Z-{sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(db, bad_name)
+        proc_bad = self.run_drill()
+        self.assertEqual(proc_bad.returncode, 1, msg=f"out={proc_bad.stdout} err={proc_bad.stderr}")
+        bad_summary = json.loads(proc_bad.stdout.strip())
+        self.assertEqual(bad_summary["status"], "failed")
+        self.assertEqual(bad_summary["code"], "remote_stamp_invalid")
+        self.assertNotIn("rclone copyto", self.calls_log.read_text(encoding="utf-8"))
+
     def test_invalid_shm_base_refuses_exit_2(self) -> None:
         for bad_base in ("", "/", "///", "relative/shm", str(self.tmp / "does-not-exist")):
             proc = self.run_drill({"AP_DRILL_SHM_BASE": bad_base})
@@ -688,7 +727,7 @@ exec "{self.gpg_bin}" "$@"
         db = self.tmp / "fakegpg.sqlite"
         make_work_db(db, heads=2, history=3, action_log=1)
         sha = sha256_file(db)
-        (self.remote_dir / f"work-20261209T020000Z-{sha[:12]}.sqlite.gpg").write_bytes(
+        (self.remote_dir / f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg").write_bytes(
             b"FAKEPGP\n" + db.read_bytes()
         )
         # Long shm base (>108 bytes so real Unix domain sockets under it would fail sun_path limits).
@@ -1108,8 +1147,8 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("UMask=0077", svc)
         self.assertNotIn("SuccessExitStatus=", svc)
         self.assertIn("Persistent=true", tmr)
-        self.assertRegex(tmr, r"(?m)^RandomizedDelaySec=.+$")
-        self.assertIn("OnCalendar=*-*-01 04:00:00 UTC", tmr)
+        self.assertIn("RandomizedDelaySec=10m", tmr)
+        self.assertIn("OnCalendar=*-*-01 20:00:00 UTC", tmr)
         self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
 
     def test_each_drill_has_a_unit_of_its_own_so_that_neither_hides_the_other(self) -> None:
@@ -1136,9 +1175,16 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertTrue([l for l in own if l.startswith("TemporaryFileSystem=/dev/shm:")])
         self.assertFalse([l for l in own if l.startswith("ExecStopPost=")])
         tmr = (DEPLOY_DIR / "ap-restore-drill-academy.timer").read_text(encoding="utf-8")
-        self.assertIn("OnCalendar=*-*-01 06:00:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-01 21:00:00 UTC", tmr)
+        self.assertIn("RandomizedDelaySec=10m", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_ont_backup_services_have_timeout_and_keep_installed_path(self) -> None:
+        for name in ("ont-backup.service", "ont-backup-academy.service"):
+            svc = (DEPLOY_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("TimeoutStartSec=1800", svc, name)
+            self.assertIn("ExecStart=/usr/local/lib/agent-platform/backup-store.sh", svc, name)
 
     def test_the_readme_names_the_directory_and_the_files_of_each_drill(self) -> None:
         text = DEPLOY_README.read_text(encoding="utf-8")
@@ -1323,8 +1369,12 @@ case "$1" in
     printf '{"ok":true,"verb":"scratch-drop","database":"%s"}\\n' "$2"
     ;;
   restore)
-    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_academy_[a-z0-9]+$ ]] || exit 2
-    if [ -n "${FAKE_RESTORE_FAIL:-}" ]; then
+    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_(academy_)?[a-z0-9]+$ ]] || exit 2
+    if [ -n "${FAKE_RESTORE_BAD_JSON:-}" ]; then
+      echo "not json"
+      exit 0
+    fi
+    if [ -n "${FAKE_RESTORE_FAIL:-}" ] || [ -n "${FAKE_PG_RESTORE_FAIL:-}" ]; then
       echo '{"ok":false,"verb":"restore","error":"pg_restore_failed"}'
       exit 1
     fi
@@ -1508,11 +1558,12 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         )
 
     def test_pg_happy_path_with_matching_local_dump_and_scratch_cleanup(self) -> None:
-        tar_path = self.make_pg_tar()
+        stamp = fresh_stamp(hours_ago=1)
+        tar_path = self.make_pg_tar(name=f"ap-pg-hot-{stamp}.dump")
         sha = sha256_file(tar_path)
-        remote_name = f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg"
+        remote_name = f"pg-hot-{stamp}-{sha[:12]}.dump.gpg"
         self.encrypt_to_remote(tar_path, remote_name)
-        shutil.copy2(tar_path, self.pg_dir / "dumps" / "ap-pg-hot-20261219T010000Z.dump")
+        shutil.copy2(tar_path, self.pg_dir / "dumps" / f"ap-pg-hot-{stamp}.dump")
 
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
@@ -1531,7 +1582,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
                 "academy_memory": {"heads": 2, "history": 1, "action_log": 0},
             },
         )
-        self.assertEqual(summary["local_backup"], "ap-pg-hot-20261219T010000Z.dump")
+        self.assertEqual(summary["local_backup"], f"ap-pg-hot-{stamp}.dump")
         self.assertTrue(summary["local_sha_match"])
         self.assertEqual(
             summary["local_counts"],
@@ -1551,28 +1602,31 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(ont_body["parameters"]["score_bps"], 10000)
 
         calls = self.calls_log.read_text(encoding="utf-8").splitlines()
-        create_calls = [c for c in calls if c.startswith("ap-pg scratch-create ")]
+        self.assertFalse(any("scratch-create" in c for c in calls), "hot restore must go through ap-pg restore")
+        restore_calls = [c for c in calls if c.startswith("ap-pg restore ")]
         drop_calls = [c for c in calls if c.startswith("ap-pg scratch-drop ")]
-        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(len(restore_calls), 1)
         self.assertEqual(len(drop_calls), 1)
-        scratch_db = create_calls[0].split()[-1]
+        scratch_db = restore_calls[0].split()[-1]
         self.assertRegex(scratch_db, r"^rehearse_drill_[0-9]{8}t[0-9]{6}z$")
         self.assertEqual(drop_calls[0].split()[-1], scratch_db)
-        self.assertTrue(any("pg_restore -U postgres -d " + scratch_db in c for c in calls))
+        self.assertIn("--database corpus --into " + scratch_db, restore_calls[0])
 
     def private_remote(self) -> tuple[str, str]:
         """The Academy's marker, its newest dump on the remote and in its own directory, and a hot dump of the work."""
         marker = {**self.valid_marker, "database": "academy", "user": "academy_engine",
                   "domains": [{"name": "academy_memory", "pg_schema": "academy_memory"}]}
         (self.store_dir / "backend.json").write_text(json.dumps(marker), encoding="utf-8")
-        own = self.make_pg_tar(name="ap-pg-academy-20261219T010000Z.dump", member="academy.dump", data=b"PGDMP-OWN")
+        own_stamp = fresh_stamp(hours_ago=2)
+        hot_stamp = fresh_stamp(hours_ago=1)
+        own = self.make_pg_tar(name=f"ap-pg-academy-{own_stamp}.dump", member="academy.dump", data=b"PGDMP-OWN")
         (self.pg_dir / "dumps-academy").mkdir()
         shutil.copy2(own, self.pg_dir / "dumps-academy")
-        name = f"pg-academy-20261219T010000Z-{sha256_file(own)[:12]}.dump.gpg"
+        name = f"pg-academy-{own_stamp}-{sha256_file(own)[:12]}.dump.gpg"
         self.encrypt_to_remote(own, name)
-        hot = self.make_pg_tar(name="ap-pg-hot-20261220T010000Z.dump", data=b"PGDMP-OTHER")
+        hot = self.make_pg_tar(name=f"ap-pg-hot-{hot_stamp}.dump", data=b"PGDMP-OTHER")
         shutil.copy2(hot, self.pg_dir / "dumps")
-        self.encrypt_to_remote(hot, f"pg-hot-20261220T010000Z-{sha256_file(hot)[:12]}.dump.gpg")
+        self.encrypt_to_remote(hot, f"pg-hot-{hot_stamp}-{sha256_file(hot)[:12]}.dump.gpg")
         return name, own.name
 
     def test_a_private_dump_is_restored_into_a_copy_closed_to_the_role_of_the_work(self) -> None:
@@ -1603,7 +1657,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         of_work, of_academy = "rehearse_drill_20261201t000000z", "rehearse_drill_academy_20261201t000000z"
         stale = {"FAKE_STALE_DBS": f"{of_work} {of_academy}"}
         tar_path = self.make_pg_tar()
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         for own, other in ((of_work, of_academy), (of_academy, of_work)):
             with self.subTest(own):
                 self.calls_log.unlink(missing_ok=True)
@@ -1688,7 +1742,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
     def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
         tar_path = self.make_pg_tar()
         sha = sha256_file(tar_path)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha[:12]}.dump.gpg")
 
         proc = self.run_drill({"FAKE_PG_RESTORE_FAIL": "1"})
         self.assertNotEqual(proc.returncode, 0)
@@ -1698,14 +1752,14 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(summary["code"], "pg_restore_failed")
         self.assertTrue(summary["eval_run_recorded"])
         calls = self.calls_log.read_text(encoding="utf-8").splitlines()
-        self.assertTrue(any(c.startswith("ap-pg scratch-create ") for c in calls))
+        self.assertTrue(any(c.startswith("ap-pg restore ") for c in calls))
         self.assertTrue(any(c.startswith("ap-pg scratch-drop ") for c in calls))
 
     def test_pg_corrupt_tar_fails_without_creating_scratch_db(self) -> None:
         bad = self.tmp / "bad.dump"
         bad.write_bytes(b"not a tar archive")
         sha = sha256_file(bad)
-        self.encrypt_to_remote(bad, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+        self.encrypt_to_remote(bad, f"pg-hot-{fresh_stamp()}-{sha[:12]}.dump.gpg")
 
         proc = self.run_drill()
         self.assertNotEqual(proc.returncode, 0)
@@ -1714,21 +1768,23 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(summary["status"], "failed")
         self.assertEqual(summary["code"], "pg_dump_inspect_failed")
         calls = self.calls_log.read_text(encoding="utf-8") if self.calls_log.exists() else ""
-        self.assertNotIn("ap-pg scratch-create", calls)
+        self.assertNotIn("ap-pg restore", calls)
 
     def test_pg_happy_path_matches_older_kept_local_dump_and_handles_none(self) -> None:
-        tar_path = self.make_pg_tar(name="ap-pg-hot-20261219T004500Z.dump", data=b"PGDMP-MATCH")
-        newer_tar = self.make_pg_tar(name="ap-pg-hot-20261219T010000Z.dump", data=b"PGDMP-NEWER")
+        older_stamp = fresh_stamp(hours_ago=2)
+        newer_stamp = fresh_stamp(hours_ago=1)
+        tar_path = self.make_pg_tar(name=f"ap-pg-hot-{older_stamp}.dump", data=b"PGDMP-MATCH")
+        newer_tar = self.make_pg_tar(name=f"ap-pg-hot-{newer_stamp}.dump", data=b"PGDMP-NEWER")
         sha = sha256_file(tar_path)
-        remote_name = f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg"
+        remote_name = f"pg-hot-{newer_stamp}-{sha[:12]}.dump.gpg"
         self.encrypt_to_remote(tar_path, remote_name)
-        shutil.copy2(tar_path, self.pg_dir / "dumps" / "ap-pg-hot-20261219T004500Z.dump")
-        shutil.copy2(newer_tar, self.pg_dir / "dumps" / "ap-pg-hot-20261219T010000Z.dump")
+        shutil.copy2(tar_path, self.pg_dir / "dumps" / f"ap-pg-hot-{older_stamp}.dump")
+        shutil.copy2(newer_tar, self.pg_dir / "dumps" / f"ap-pg-hot-{newer_stamp}.dump")
 
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
         summary = json.loads(proc.stdout.strip())
-        self.assertEqual(summary["local_backup"], "ap-pg-hot-20261219T004500Z.dump")
+        self.assertEqual(summary["local_backup"], f"ap-pg-hot-{older_stamp}.dump")
         self.assertTrue(summary["local_sha_match"])
 
         # With no local dumps kept, local_sha_match is None (not False).
@@ -1740,26 +1796,40 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertIsNone(summary_none["local_backup"])
         self.assertIsNone(summary_none["local_sha_match"])
 
-    def test_pg_sweeps_stale_scratch_dbs_and_drops_on_bad_create_json(self) -> None:
+    def test_pg_sweeps_stale_scratch_dbs_and_drops_on_bad_restore_json(self) -> None:
         tar_path = self.make_pg_tar()
         sha = sha256_file(tar_path)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha[:12]}.dump.gpg")
 
         proc = self.run_drill(
             {
                 "FAKE_STALE_DBS": "rehearse_drill_20261201t000000z",
-                "FAKE_SCRATCH_BAD_JSON": "1",
+                "FAKE_RESTORE_BAD_JSON": "1",
             }
         )
         self.assertNotEqual(proc.returncode, 0)
         summary = json.loads(proc.stdout.strip())
-        self.assertEqual(summary["code"], "scratch_create_failed")
+        self.assertEqual(summary["code"], "pg_restore_failed")
         calls = self.calls_log.read_text(encoding="utf-8").splitlines()
         self.assertIn("ap-pg scratch-drop rehearse_drill_20261201t000000z", calls)
-        create_calls = [c for c in calls if c.startswith("ap-pg scratch-create ")]
-        self.assertEqual(len(create_calls), 1)
-        new_db = create_calls[0].split()[-1]
+        restore_calls = [c for c in calls if c.startswith("ap-pg restore ")]
+        self.assertEqual(len(restore_calls), 1)
+        new_db = restore_calls[0].split()[-1]
         self.assertIn(f"ap-pg scratch-drop {new_db}", calls)
+
+    def test_pg_remote_backup_older_than_26_hours_fails_without_restore(self) -> None:
+        tar_path = self.make_pg_tar()
+        sha = sha256_file(tar_path)
+        old_name = f"pg-hot-{fresh_stamp(hours_ago=27)}-{sha[:12]}.dump.gpg"
+        self.encrypt_to_remote(tar_path, old_name)
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["code"], "remote_backup_old")
+        self.assertEqual(summary["remote_file"], old_name)
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertNotIn("ap-pg restore", calls)
+        self.assertNotIn("rclone copyto", calls)
 
     def test_pg_invalid_backend_marker_refuses_exit_2(self) -> None:
         marker_path = self.store_dir / "backend.json"
@@ -1810,13 +1880,13 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertEqual(ont_body["parameters"]["failed"], 1)
         self.assertEqual(ont_body["parameters"]["score_bps"], 0)
         calls = self.calls_log.read_text(encoding="utf-8").splitlines()
-        create_calls = [c for c in calls if c.startswith("ap-pg scratch-create ")]
+        restore_calls = [c for c in calls if c.startswith("ap-pg restore ")]
         drop_calls = [c for c in calls if c.startswith("ap-pg scratch-drop ")]
         if expect_scratch:
-            self.assertEqual(len(create_calls), 1)
-            self.assertEqual([c.split()[-1] for c in drop_calls], [create_calls[0].split()[-1]])
+            self.assertEqual(len(restore_calls), 1)
+            self.assertEqual([c.split()[-1] for c in drop_calls], [restore_calls[0].split()[-1]])
         else:
-            self.assertEqual(create_calls, [])
+            self.assertEqual(restore_calls, [])
             self.assertEqual(drop_calls, [])
         return summary
 
@@ -1827,7 +1897,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "notes", 9],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1840,7 +1910,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "notes", 11],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1853,7 +1923,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "only_copy", 7],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1869,7 +1939,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "t1", 10], ["work", "t2", 20],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1888,7 +1958,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             dumped[f'"work"."t{i:02d}"'] = i
             restored.append(["work", f"t{i:02d}", i + 1])
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1902,7 +1972,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["My Schema", "Odd Table", 5],
                     ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0]]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         proc = self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)})
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
         summary = json.loads(proc.stdout.strip())
@@ -1921,7 +1991,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             ["academy_memory", "heads", 2], ["academy_memory", "history", 1], ["academy_memory", "action_log", 0],
         ]
         tar_path = self.make_pg_tar(counts=dumped)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         summary = self.assert_red_drill(
             self.run_drill({"FAKE_RESTORED_TABLES_JSON": json.dumps(restored)}), "restored_counts_differ"
         )
@@ -1930,7 +2000,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
 
     def test_pg_dump_counts_missing_fails_cleanly(self) -> None:
         tar_path = self.make_pg_tar(include_counts=False)
-        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
         self.assert_red_drill(self.run_drill(), "dump_counts_missing", expect_scratch=False)
 
     def test_pg_dump_counts_invalid_fails_cleanly(self) -> None:
@@ -1948,7 +2018,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
                 for p in self.remote_dir.iterdir():
                     p.unlink()
                 tar_path = self.make_pg_tar(counts_bytes=raw)
-                self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+                self.encrypt_to_remote(tar_path, f"pg-hot-{fresh_stamp()}-{sha256_file(tar_path)[:12]}.dump.gpg")
                 self.assert_red_drill(self.run_drill(), "dump_counts_invalid", expect_scratch=False)
 
     def test_explicit_sqlite_marker_runs_sqlite_drill_path(self) -> None:
@@ -1956,7 +2026,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         db = self.tmp / "work.sqlite"
         make_work_db(db, heads=1, history=1, action_log=1)
         sha = sha256_file(db)
-        self.encrypt_to_remote(db, f"work-20261219T010000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-{fresh_stamp()}-{sha[:12]}.sqlite.gpg")
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
         summary = json.loads(proc.stdout.strip())

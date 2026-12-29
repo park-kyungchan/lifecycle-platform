@@ -3,8 +3,10 @@
 #
 # Takes the newest <domain>-*.sqlite.gpg (AP_DRILL_DOMAIN, default work) from the rclone remote named in AP_BACKUP_CONFIG
 # (default /etc/agent-platform/backup.json); for a store whose marker names PostgreSQL the newest pg-hot-*.dump.gpg, or
-# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, which is restored by `ap-pg restore` into a
-# scratch database that belongs to postgres, closed to the role of the work. It sweeps any stale ap-restore-drill.* directories
+# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, failing remote_backup_old when the newest remote
+# copy is older than 26 hours (remote_stamp_invalid when its stamp cannot be parsed). On PostgreSQL the dump is restored
+# by `ap-pg restore` into a scratch database (owned by ont_engine for `corpus`, by postgres and closed to ont_engine for
+# a private database). It sweeps any stale ap-restore-drill.* directories
 # under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
 # from Google Secret Manager (default secret vps-store-backup-key-2026-12 in project
 # project-7a7ef156-6ea9-43dd-a46) into an ephemeral 0700 directory under AP_DRILL_SHM_BASE (removed
@@ -312,6 +314,31 @@ if [ -z "$fail_code" ]; then
   fi
 fi
 
+# 1b. Fail if the newest remote backup's UTC stamp is older than 26 hours (or unparseable).
+if [ -z "$fail_code" ]; then
+  age_rc=0
+  python3 -I - "$remote_file" "$at" <<'PY' || age_rc=$?
+import datetime as dt, re, sys
+
+name, now_raw = sys.argv[1:3]
+m = re.search(r"-(\d{8}T\d{6}Z)-[0-9a-f]{12}\.(?:dump|sqlite)\.gpg$", name)
+if not m:
+    sys.exit(11)
+try:
+    stamp = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+    now = dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+except ValueError:
+    sys.exit(11)
+if (now - stamp).total_seconds() > 26 * 3600:
+    sys.exit(10)
+PY
+  case "$age_rc" in
+    0) ;;
+    10) fail_code=remote_backup_old ;;
+    *) fail_code=remote_stamp_invalid ;;
+  esac
+fi
+
 # 2. Download encrypted backup into /dev/shm work directory.
 if [ -z "$fail_code" ]; then
   if ! rclone copyto "${base}${remote_file}" "$enc_local" > /dev/null 2>&1 \
@@ -385,9 +412,6 @@ fi
 # 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
 if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
   extract_out=""
-  if [ "$pg_kind" = hot ]; then
-    extract_out="$work_dir/restore.dump"
-  fi
   extract_rc=0
   python3 -I - "$plain_local" "$pg_database" "$extract_out" "$work_dir/dumped.counts.json" <<'PY' || extract_rc=$?
 import json, os, sys, tarfile
@@ -463,36 +487,21 @@ PY
     12) fail_code=dump_counts_invalid ;;
     *) fail_code=pg_dump_inspect_failed ;;
   esac
-  if [ "$pg_kind" = hot ] || [ -n "$fail_code" ]; then
-    # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump/counts are extracted.
+  if [ -n "$fail_code" ]; then
+    # Free the tar archive in /dev/shm now that its SHA-256 is verified and counts check failed.
     rm -f -- "$plain_local"
   fi
 fi
-if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
-  # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  # One restore path for both corpus (hot) and private databases: `ap-pg restore` runs
+  # pg_restore --exit-on-error --single-transaction and keeps private copies closed to ont_engine.
   # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
   scratch_db="$drill_db${stamp,,}"
   restored=$("${ap_pg_cmd[@]}" restore --file "$plain_local" --database "$pg_database" --into "$scratch_db" 2> /dev/null) || restored=""
-  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2]' "$restored" "$scratch_db" 2> /dev/null; then
+  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2] and d.get("database") == sys.argv[3]' "$restored" "$scratch_db" "$pg_database" 2> /dev/null; then
     fail_code=pg_restore_failed
   fi
   rm -f -- "$plain_local"
-elif [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
-  if [ -z "$fail_code" ]; then
-    pg_stamp=${stamp,,}
-    candidate_db="$drill_db$pg_stamp"
-    # Set scratch_db before scratch-create so cleanup() drops it even if output parsing fails.
-    scratch_db=$candidate_db
-    create_out=$("${ap_pg_cmd[@]}" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
-    if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
-      fail_code=scratch_create_failed
-    fi
-  fi
-  if [ -z "$fail_code" ]; then
-    if ! docker exec --user postgres -i "$pg_container" pg_restore -U postgres -d "$scratch_db" --no-owner < "$work_dir/restore.dump" > /dev/null 2> "$work_dir/pg-restore.err"; then
-      fail_code=pg_restore_failed
-    fi
-  fi
 fi
 if [ "$store_backend" = postgresql ]; then
   if [ -z "$fail_code" ]; then

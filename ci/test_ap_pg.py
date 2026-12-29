@@ -566,6 +566,11 @@ class Roles(Bed):
         self.assertIn("CREATE ROLE ont_engine;", cluster)
         self.assertIn("ALTER ROLE ont_engine WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
                       " PASSWORD NULL;", cluster)
+        self.assertIn("CREATE ROLE kcpalantir_ro;", cluster)
+        self.assertIn("ALTER ROLE kcpalantir_ro WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                      " PASSWORD NULL;", cluster)
+        self.assertNotIn("kcpalantir_ro", database)
+        self.assertFalse(re.search(r"(?m)^(GRANT|REVOKE)\b.*\bkcpalantir_ro\b", cluster))
         self.assertIn("GRANT CONNECT, CREATE ON DATABASE corpus TO ont_engine;", cluster)
         self.assertIn("GRANT USAGE ON SCHEMA corpus TO ont_engine;", database)
         self.assertNotIn("ont_engine", database.replace("TO ont_engine;", ""))
