@@ -3,8 +3,8 @@ Description=Monthly restore drill for the encrypted backups of the Academy's sto
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
-OnCalendar=*-*-01 06:00:00 UTC
-RandomizedDelaySec=1h
+OnCalendar=*-*-01 21:00:00 UTC
+RandomizedDelaySec=10m
 AccuracySec=1s
 Persistent=true
 

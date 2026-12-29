@@ -31,7 +31,7 @@ Purpose: a stage with `limits` cannot reach the local PC (its view hides `/run/t
 
 - Closing the store to a stage: `ont` still reads it in the view, so nothing here makes `ont describe` fail in a stage.
 - Another verb of the door (an action, a search, a read of an object, a file, the network, `gh`), a list of functions of the door's own (the grants of `specs/ap/roles.md` decide), a list read from the policy or the schema.
-- A door for a stage without `limits` or for the view of an acceptance check (`specs/ap/run-limits.md` R12); `ap fn` outside a stage (`no_door`).
+- A door for a stage without `limits`; `ap fn` outside a stage (`no_door`).
 - A command of a worktree run by the door on this host (R9's hook is a program of the host, named by the port), and a row of the checks log for a call placed here: the door's record holds its reason.
 - Another hook than `pre-commit`, or `hook` for another role.
 - A commit made with `--no-verify`, under another `core.hooksPath`, by a command `ap check` runs here (it has no `AP_DOOR`, so the commit is refused `no_door`), or after the stage rewrote its own `<scratch>/hooks/pre-commit` (the scratch directory is writable to it, so it can change what its commits run): the limits guard against a mistake.
