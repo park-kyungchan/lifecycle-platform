@@ -60,6 +60,7 @@ GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"
 - **12 (OWNER):** sign in to `gh`, `claude`, and `agy`; configure rclone remote `gdrive-lifecycle` rooted at `00-system`.
 - **13:** verify `/etc/agent-platform/backup-recipient.asc` (exported in step 10; `deploy/README.md`, "The store's backup"), write `/etc/agent-platform/backup.json` (`{"keep":24,"keep_daily":30,"remote":"gdrive-lifecycle:vps-store-backup-enc","recipient":"/etc/agent-platform/backup-recipient.asc"}`), run `install -d -m 755 /usr/local/lib/agent-platform && install -m 755 scripts/backup-store.sh /usr/local/lib/agent-platform/ && install -m 644 deploy/ont-backup.service /etc/systemd/system/ && systemctl daemon-reload && systemctl start ont-backup.service`, and verify the new `pg-hot-*` file on Drive.
 - **14:** only after step 13, run `deploy/README.md` "Enable"; then restore the Academy store (moved to PostgreSQL: `ap-pg private-create`, then `ap-pg restore --file <the decrypted pg-academy-*.dump> --database academy --into academy`, then the marker in `docs/runbooks/ap-pg.md`, "Move the Academy's store"), `public` corpus vectors, firewall, LINE gateway, and phone access.
+  - Non-secret host settings (firewall rules, drop-ins, `/etc/gitconfig`, `backup*.json`, `rclone.txt` summary) can be taken from `host-state/` in the newest live copy (`vps-live-copy-enc`); follow its `RESTORE.txt` and `ABSENT.txt`.
 
 | Step | Time (measured on 2026-12-22 empty 2-vCPU VM, unless noted) |
 | --- | --- |
