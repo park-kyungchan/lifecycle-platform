@@ -7262,7 +7262,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
         assert_eq!(v["words_verified"], true);
         let key = v["request"].as_str().unwrap().to_owned();
         assert_eq!(f.request(&key)["words"], words);
-        assert_eq!(injected(&mut f, &record, words), "{}");
+        assert_eq!(injected(&mut f, &record, words), "");
 
         let mut fp = F::new();
         fp.wall = wall_at("2026-11-16T05:00:00Z");
@@ -7385,12 +7385,23 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     assert_eq!(v["words_verified"], true);
     let key = v["request"].as_str().unwrap().to_owned();
     assert_eq!(f.request(&key)["words"], words);
-    let msg = injected(&mut f, &record, words);
-    assert!(msg.contains("(verified, unrouted)"), "{msg}");
+    assert_eq!(injected(&mut f, &record, words), "");
     // Exactly 1 transcript + 1 history + 1 full read during PreInvocation (never double-read).
     f.reads.set(0);
     let _ = injected(&mut f, &record, words);
     assert_eq!(f.reads.get(), 3, "sidecars read at most once per call");
+
+    let mut fp = F::new();
+    fp.wall = wall_at("2026-11-16T05:00:00Z");
+    fp.files
+        .insert(record.clone(), lines(std::slice::from_ref(&trunc)));
+    fp.files.insert(
+        full.clone(),
+        lines(&[line(7, &wrapped, "2026-11-16T05:00:00Z")]),
+    );
+    push_agy_history(&mut fp, &record, words, "2026-11-16T05:00:00Z");
+    let msg = injected(&mut fp, &record, words);
+    assert!(msg.contains("(verified, unrouted)"), "{msg}");
 
     for (label, full_bytes) in [
         ("missing transcript_full", None),
@@ -7485,7 +7496,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     );
     let v = run(&mut f, &from_agy(&record, "2026-11-16T10:20:00"));
     assert_eq!(v["words_verified"], true);
-    assert_eq!(injected(&mut f, &record, words), "{}");
+    assert_eq!(injected(&mut f, &record, words), "");
 
     let mut fp = F::new();
     fp.wall = wall_at("2026-11-16T10:20:00Z");
@@ -7552,7 +7563,7 @@ fn r7_r30_antigravity_trailing_envelopes_history_mark_and_truncated_line() {
     second["request_id"] = json!("agy-mark-2");
     let v2 = run(&mut f, &second);
     assert_eq!(v2["words_verified"], true);
-    assert_eq!(injected(&mut f, &record, words), "{}");
+    assert_eq!(injected(&mut f, &record, words), "");
 
     let mut fp = F::new();
     fp.wall = wall_at("2026-11-16T10:20:00Z");
@@ -7876,7 +7887,13 @@ fn r30_antigravity_stop_raises_one_request_per_unrecorded_typed_line() {
     assert_eq!(f.request(&u1)["said_at"], "2026-11-16T10:00:01Z");
     assert_eq!(f.request(&u2)["status"], "current");
     assert_eq!(f.request(&u2)["words_verified"], false);
-    assert_eq!(current(&f)["said_at"], "2026-11-16T10:00:00Z");
+    let raised = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words_verified"] == true)
+        .unwrap()
+        .1;
+    assert_eq!(raised["said_at"], "2026-11-16T10:00:00Z");
 
     // 4. Reviewer's sequence: hook without line, line appears, Stop supersedes to verified with
     // the line's `said_at`, then hook again within ten minutes with no new line returns `{}`.
