@@ -1190,50 +1190,9 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     }
     Ok(bytes)
 }
-/// Why `pc::stage` could not build the payload for a PC launch (`specs/ap/run.md` R93).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StageErr {
-    Nonce,
-    Dir,
-    OriginNotGithub,
-    NotAWorktree,
-    Worktree,
-    PayloadStage,
-    PayloadBundle,
-    PayloadGit,
-    PayloadTar,
-    Payload,
-    ExtraDir,
-    ReadOnlyCopy,
-    ExtraTar,
-    Frame,
-    Prompt,
-    InputClone,
-}
-impl StageErr {
-    #[cfg(test)]
-    pub(super) const ALL: &'static [Self] = &[
-        Self::Nonce,
-        Self::Dir,
-        Self::OriginNotGithub,
-        Self::NotAWorktree,
-        Self::Worktree,
-        Self::PayloadStage,
-        Self::PayloadBundle,
-        Self::PayloadGit,
-        Self::PayloadTar,
-        Self::Payload,
-        Self::ExtraDir,
-        Self::ReadOnlyCopy,
-        Self::ExtraTar,
-        Self::Frame,
-        Self::Prompt,
-        Self::InputClone,
-    ];
-}
-
 /// The launch on the PC (R59): the payload, a fresh nonce, and the words after `systemd-run … --` up
 /// to the CLI's. `cli` are the CLI's words as R11 and R12 build them, `resume` whether it resumes.
+/// On failure returns the stage-level cause code (`specs/ap/run.md` R93).
 pub(super) fn stage(
     s: &mut impl System,
     q: &Request,
@@ -1241,26 +1200,28 @@ pub(super) fn stage(
     (lead, ask): (Option<&str>, bool),
     session: &str,
     cli: &[String],
-) -> Result<Staged, StageErr> {
+) -> Result<Staged, super::Cause> {
+    const EXTRA_DIR: super::Cause = cause!("payload_extra_failed");
+    const FRAME: super::Cause = cause!("payload_frame_failed");
     let ctx = Ctx::own();
     let temp = ctx.temp_dir();
     check::sweep_left_stages(&ctx, &temp);
-    let nonce = new_session_id(s).map_err(|_| StageErr::Nonce)?;
+    let nonce = new_session_id(s).map_err(|_| cause!("stage_nonce_failed"))?;
     let limits = &q.limits;
     let dir = temp.join(format!("ap-stage.{nonce}"));
-    let guard = check::create_locked_stage(dir.clone()).map_err(|_| StageErr::Dir)?;
+    let guard = check::create_locked_stage(dir.clone()).map_err(|_| cause!("stage_dir_failed"))?;
     let tree = check::worktree(&ctx, &q.cwd).map_err(|f| match f.code {
-        "origin_not_github" => StageErr::OriginNotGithub,
-        "not_a_worktree" => StageErr::NotAWorktree,
-        _ => StageErr::Worktree,
+        "origin_not_github" => cause!("origin_not_github"),
+        "not_a_worktree" => cause!("not_a_worktree"),
+        _ => cause!("worktree_failed"),
     })?;
     let first =
         check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|step| match step {
-            "stage" => StageErr::PayloadStage,
-            "bundle" => StageErr::PayloadBundle,
-            "git" => StageErr::PayloadGit,
-            "tar" => StageErr::PayloadTar,
-            _ => StageErr::Payload,
+            "stage" => cause!("payload_stage_failed"),
+            "bundle" => cause!("payload_bundle_failed"),
+            "git" => cause!("payload_git_failed"),
+            "tar" => cause!("payload_tar_failed"),
+            _ => cause!("payload_failed"),
         })?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
@@ -1268,11 +1229,11 @@ pub(super) fn stage(
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&x)
-        .map_err(|_| StageErr::ExtraDir)?;
+        .map_err(|_| EXTRA_DIR)?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
     let mut members = vec!["egress.py", "patch.sh", "build-limits"];
-    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| StageErr::ExtraDir)?;
-    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| StageErr::ExtraDir)?;
+    fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| EXTRA_DIR)?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| EXTRA_DIR)?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -1280,7 +1241,7 @@ pub(super) fn stage(
             p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
         ),
     )
-    .map_err(|_| StageErr::ExtraDir)?;
+    .map_err(|_| EXTRA_DIR)?;
     let main = git(&[
         "--no-optional-locks",
         "rev-parse",
@@ -1291,7 +1252,7 @@ pub(super) fn stage(
     .and_then(check::line)
     .filter(|m| check::is_hex(m));
     if let Some(main) = &main {
-        fs::write(x.join("main"), main).map_err(|_| StageErr::ExtraDir)?;
+        fs::write(x.join("main"), main).map_err(|_| EXTRA_DIR)?;
         members.push("main");
         let known = p
             .head
@@ -1307,7 +1268,7 @@ pub(super) fn stage(
             })
             .map(|h| format!("^{h}"));
         let file = x.join("main.bundle");
-        let file_text = file.to_str().ok_or(StageErr::ExtraDir)?;
+        let file_text = file.to_str().ok_or(EXTRA_DIR)?;
         let mut words = vec![
             "--no-optional-locks",
             "bundle",
@@ -1324,33 +1285,34 @@ pub(super) fn stage(
         }
     }
     if !limits.read_only.is_empty() {
-        fs::create_dir(x.join("ro")).map_err(|_| StageErr::ExtraDir)?;
+        fs::create_dir(x.join("ro")).map_err(|_| EXTRA_DIR)?;
         let mut names = vec![];
         for (i, (path, _)) in limits.read_only.iter().enumerate() {
-            fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| StageErr::ReadOnlyCopy)?;
+            fs::copy(path, x.join("ro").join(i.to_string()))
+                .map_err(|_| cause!("payload_read_only_failed"))?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
         }
-        fs::write(x.join("ro-paths"), names).map_err(|_| StageErr::ExtraDir)?;
+        fs::write(x.join("ro-paths"), names).map_err(|_| EXTRA_DIR)?;
         members.extend(["ro", "ro-paths"]);
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
-        return Err(StageErr::ExtraTar);
+        return Err(cause!("payload_extra_tar_failed"));
     }
     // One payload: `tar <bytes>`, the worktree's tar, `extra <bytes>`, the extra tar, the CLI's input.
     let frame = dir.join("frame");
-    let mut out = File::create(&frame).map_err(|_| StageErr::Frame)?;
+    let mut out = File::create(&frame).map_err(|_| FRAME)?;
     for (name, file) in [("tar", &first), ("extra", &second)] {
-        let mut part = File::open(file).map_err(|_| StageErr::Frame)?;
-        let size = part.metadata().map_err(|_| StageErr::Frame)?.len();
-        writeln!(out, "{name} {size}").map_err(|_| StageErr::Frame)?;
-        std::io::copy(&mut part, &mut out).map_err(|_| StageErr::Frame)?;
+        let mut part = File::open(file).map_err(|_| FRAME)?;
+        let size = part.metadata().map_err(|_| FRAME)?.len();
+        writeln!(out, "{name} {size}").map_err(|_| FRAME)?;
+        std::io::copy(&mut part, &mut out).map_err(|_| FRAME)?;
     }
-    out.write_all(&cli_input(q, lead, ask).map_err(|_| StageErr::Prompt)?)
-        .map_err(|_| StageErr::Frame)?;
+    out.write_all(&cli_input(q, lead, ask).map_err(|_| cause!("payload_prompt_failed"))?)
+        .map_err(|_| FRAME)?;
     drop(out);
-    let input = File::open(&frame).map_err(|_| StageErr::Frame)?;
+    let input = File::open(&frame).map_err(|_| FRAME)?;
     // Nothing reopens these paths after `input` holds `frame`'s inode; unlink now so a killed call
     // drops the payload bytes once the last descriptor closes.
     for path in [&first, &second, &frame, &dir.join("names")] {

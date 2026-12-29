@@ -4405,7 +4405,7 @@ fn apply_found_sql(
         None => return Err(Failure::Internal(internal!("authority_failure"))),
     };
     Ok(Answer::Enveloped {
-        pins: pins_for(&set, &schema.domain),
+        pins: pins_for(store.schema_set(), &schema.domain),
         revision,
         result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":ctx.actor_trust()}),
     })
@@ -4679,7 +4679,7 @@ fn batch_found_sql(
         return Err(Failure::Internal(internal!("authority_failure")));
     }
     Ok(Answer::Enveloped {
-        pins: pins_for(&set, &domain),
+        pins: pins_for(store.schema_set(), &domain),
         revision,
         result: json!({
             "outcome": if replayed { "already_applied" } else { "applied" },
@@ -5986,5 +5986,117 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ont/action-sql.md#R8
+    #[test]
+    fn apply_and_batch_report_schema_version_from_tx_and_skip_store_commit_unknown_refusal() {
+        use ont_sql::{ActionLogQuery, DomainRead, Install, StoreBackend};
+        assert!(!records_refusal("store_commit_unknown"));
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ont-action-pin-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let schema_bytes = |version: u64| {
+            let mut v: Value =
+                serde_json::from_slice(include_bytes!("../tests/fixtures/action-work.json"))
+                    .unwrap();
+            v["version"] = json!(version);
+            serde_json::to_vec(&v).unwrap()
+        };
+        let install = |version: u64| {
+            ont_sql::Store::open(&dir)
+                .unwrap()
+                .install_schema(
+                    &schema_bytes(version),
+                    &Install {
+                        installed_at: version,
+                        ..Install::default()
+                    },
+                )
+                .unwrap();
+        };
+        install(1);
+        let mut store = crate::backend::Store::open(&dir).unwrap();
+        assert_eq!(store.schema_set().pin("work").unwrap().version, 1);
+        // Install v2 between open and store.write.
+        install(2);
+        let ctx = Context::new(dir.clone(), 1000);
+        let identity = crate::principal::engine_identity().unwrap();
+        let req = ApplyActionRequest {
+            op: None,
+            action_type: "create_tag".into(),
+            domain: Some("work".into()),
+            parameters: json!({"label": "v2"}),
+            agent: None,
+            session: None,
+            expected: None,
+            request_id: Some("pin-apply-1".into()),
+        };
+        let mut found = None;
+        let mut calls = FunctionCalls::default();
+        let ans = apply_found_sql(
+            &ctx, &identity, &req, &dir, &mut store, &mut found, &mut calls,
+        )
+        .unwrap();
+        match ans {
+            Answer::Enveloped { pins, .. } => assert_eq!(pins["work"].version, 2),
+            other => panic!("{other:?}"),
+        }
+        let query = ActionLogQuery {
+            before_seq: None,
+            inclusive: false,
+            action_id: None,
+            object: None,
+            action_type: None,
+            outcome: None,
+            param_intent_key: None,
+        };
+        let logged = ont_sql::Store::open(&dir)
+            .unwrap()
+            .snapshot("work")
+            .unwrap()
+            .action_log_page(&query, 1)
+            .unwrap();
+        assert_eq!(logged[0].schema_version, 2);
+
+        // Install v3 between open (now cached at v2) and batch store.write.
+        install(3);
+        let breq = ApplyBatchRequest {
+            op: None,
+            domain: Some("work".into()),
+            request_id: "pin-batch-1".into(),
+            agent: None,
+            session: None,
+            actions: vec![BatchItem {
+                action_type: "create_tag".into(),
+                parameters: json!({"label": "v3"}),
+                expected: None,
+                request_id: "i-1".into(),
+            }],
+        };
+        let mut bfound = BatchFound::default();
+        let bans = batch_found_sql(&ctx, &identity, &breq, &dir, &mut store, &mut bfound).unwrap();
+        match bans {
+            Answer::Enveloped { pins, .. } => assert_eq!(pins["work"].version, 3),
+            other => panic!("{other:?}"),
+        }
+        let logged = ont_sql::Store::open(&dir)
+            .unwrap()
+            .snapshot("work")
+            .unwrap()
+            .action_log_page(&query, 1)
+            .unwrap();
+        assert_eq!(logged[0].schema_version, 3);
     }
 }
