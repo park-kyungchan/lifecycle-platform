@@ -3,7 +3,8 @@
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
 //! applies `request_merge`, and starts `ap-merge@<key>.service` best-effort for a plain trunk key.
 //! `ap merge run` without a flag is the dispatcher: it reads the open merges once and starts
-//! `ap-merge@<key>.service` without waiting for each trunk that has one. `ap merge run --trunk <key>`
+//! `ap-merge@<key>.service` without waiting for each trunk that has one, then queues the accepted
+//! heads that are ready and that nobody queued (R26). `ap merge run --trunk <key>`
 //! serves one merge of that trunk under a lock file of its own (derived from `AP_MERGE_LOCK`,
 //! default `/var/lib/agent-platform/merge.lock`, and the trunk's key) and exits 13 when another
 //! merge waits first after it closed so systemd restarts it. It builds deterministic merge
@@ -24,7 +25,7 @@ use crate::review::{self, GIT_SAFE};
 use crate::store::{
     self, Actor, Found, Seen,
     work::{
-        Id, actions,
+        Action, Id, actions,
         interfaces::SubjectRef,
         objects,
         values::{
@@ -55,6 +56,13 @@ const DEFAULT_HOME: &str = "/nonexistent";
 /// The detector of the finding the train opens when its post of `lead-review` fails (R22).
 const LEAD_REVIEW_POST_FAILED: &str = "lead_review_post_failed";
 const MAX_START_RETRIES: usize = 5;
+/// R26: how old an accepting review may be that queues its head, how many heads one pass of the
+/// dispatcher asks GitHub about, and after how long it begins no further one.
+const READY_WINDOW: u64 = 7 * 86_400;
+const READY_PER_PASS: usize = 10;
+const READY_TIME: Duration = Duration::from_secs(60);
+/// The values one `in` filter of the engine may hold (engine `filter_too_large`).
+const IN_VALUES: usize = 100;
 const UNIT_RETIRED: &str = "units are retired";
 const UNIT_RETIRED_NEW_REVIEW: &str =
     "units are retired; a new review of the head without a unit is needed";
@@ -409,7 +417,7 @@ fn execute_request(
     r: &Value,
 ) -> Result<(Value, u8), Failure> {
     let role = caller_role(s);
-    let mut result = request(s, store, r, &role, None);
+    let mut result = request(s, store, r, &role, false);
     record_request(s, r, &result);
     // The answer names the one call that waits for the pull request (`specs/ap/status.md` R61).
     if let (Ok((v, _)), Some(n), Some(repository)) = (
@@ -499,14 +507,16 @@ fn requests_summary(ledger: Option<&[(String, String)]>, repository: &str) -> Va
     json!({"queued": queued, "refused": refused})
 }
 
-/// Core of `ap merge request` (`specs/ap/merge.md` R2, R15), callable in-process with an explicit
-/// store role and optional request id.
-pub(crate) fn request(
+/// Core of `ap merge request` (`specs/ap/merge.md` R2) and of the dispatcher's queueing (R26), with
+/// an explicit store role. `unattended` is the dispatcher's form: it also refuses a `draft`, and
+/// it validates `request_merge` before it applies it, because the engine records each refused apply
+/// and the dispatcher would repeat a refusal every minute.
+fn request(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     role: &str,
-    rid: Option<String>,
+    unattended: bool,
 ) -> Result<(Value, u8), Failure> {
     let obj = r
         .as_object()
@@ -536,6 +546,9 @@ pub(crate) fn request(
     let pr = github::read_pr(s, &repository, pull_request)?;
     if pr.state != "OPEN" {
         return Err(fail("closed", "pull_request", json!({"state": pr.state})));
+    }
+    if unattended && pr.is_draft {
+        return Err(error("draft", "pull_request"));
     }
     if pr.is_cross_repository {
         return Err(error("cross_repository", "pull_request"));
@@ -632,7 +645,30 @@ pub(crate) fn request(
         approved_by: None,
         approval_reason: None,
     };
-    let rid = rid.unwrap_or_else(|| new_rid(s, "mreq"));
+    let rid = new_rid(s, "mreq");
+    if unattended {
+        let body = store::body(
+            &actor,
+            actions::RequestMerge::NAME,
+            rid.clone(),
+            action.parameters(),
+        );
+        let said = store::validate(s, store, &body).map_err(store_refusal)?;
+        match said["result"]["valid"].as_bool() {
+            Some(true) => {}
+            Some(false) => {
+                let code = said["result"]["criteria"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["passed"] == false)
+                    .and_then(|c| c["code"].as_str())
+                    .ok_or_else(|| error("store_answer_unreadable", "request_merge"))?;
+                return Err(error(leak_or_static_store_code(code), "request_merge"));
+            }
+            None => return Err(error("store_answer_unreadable", "request_merge")),
+        }
+    }
     let applied =
         store::apply_action(s, store, &actor.call(rid), &action).map_err(store_refusal)?;
     let merge_key = applied
@@ -3268,6 +3304,113 @@ fn execute_run_trunk(
     Ok((json!({"status": status, "merges": rows}), exit))
 }
 
+/// A head of a pull request: its repository, its number and the commit.
+type Head = (String, u64, String);
+
+fn head_of_row(f: &Value) -> Option<Head> {
+    Some((
+        f["repository"].as_str()?.to_owned(),
+        f["pull_request"].as_u64()?,
+        f["head"].as_str()?.to_owned(),
+    ))
+}
+
+/// R26, the store's part: the accepted heads of the declared trunks' repositories that have no
+/// merge of any status, newest acceptance first. A pull request that landed at another head is
+/// closed, so its other heads are left out before GitHub is asked.
+fn ready_heads(s: &mut impl System, store: Option<&str>) -> Result<Vec<Head>, Failure> {
+    let since = UNIX_EPOCH + Duration::from_secs(wall_secs(s).saturating_sub(READY_WINDOW));
+    let trunks = store::search_bulk(s, store, "trunk", vec![])?;
+    let repositories: BTreeSet<&str> = trunks
+        .iter()
+        .filter_map(|(_, t)| t["repository"].as_str())
+        .collect();
+    let reviews = store::search_selected(
+        s,
+        store,
+        "review",
+        vec![
+            json!({"eq": ["kind", "packet"]}),
+            json!({"eq": ["status", "closed"]}),
+            json!({"ge": ["closed_at", crate::run::stamp(since)]}),
+        ],
+        &["repository", "pull_request", "head", "verdict", "closed_at"],
+        store::BULK_PAGE,
+    )?;
+    // The newest review of each head by `(closed_at, key)`, as `newest_closed_packet_review` takes it.
+    let mut newest: BTreeMap<Head, (String, String, bool)> = BTreeMap::new();
+    for (key, f) in reviews {
+        let Some(head) = head_of_row(&f).filter(|h| repositories.contains(h.0.as_str())) else {
+            continue;
+        };
+        let closed_at = f["closed_at"].as_str().unwrap_or("").to_owned();
+        let this = (closed_at, key, f["verdict"] == "accept");
+        if newest.get(&head).is_none_or(|n| *n < this) {
+            newest.insert(head, this);
+        }
+    }
+    newest.retain(|_, (_, _, accepted)| *accepted);
+
+    let numbers: BTreeSet<u64> = newest.keys().map(|h| h.1).collect();
+    let numbers: Vec<u64> = numbers.into_iter().collect();
+    for some in numbers.chunks(IN_VALUES) {
+        let merges = store::search_selected(
+            s,
+            store,
+            "merge",
+            vec![json!({"in": ["pull_request", some]})],
+            &["repository", "pull_request", "head", "outcome"],
+            store::BULK_PAGE,
+        )?;
+        for (repository, number, head) in merges.iter().filter_map(|(_, f)| head_of_row(f)) {
+            newest.remove(&(repository, number, head));
+        }
+        for (_, f) in merges.iter().filter(|(_, f)| f["outcome"] == "landed") {
+            newest.retain(|h, _| f["repository"] != h.0.as_str() || f["pull_request"] != h.1);
+        }
+    }
+    let mut ready: Vec<_> = newest.into_iter().collect();
+    ready.sort_by(|(_, a), (_, b)| b.cmp(a));
+    Ok(ready.into_iter().map(|(head, _)| head).collect())
+}
+
+/// R26: queues every accepted head that is ready, through `request`, with the role `dispatch` (the
+/// role `train` holds no `request_merge`). A head that is not ready is only counted, by its code.
+fn queue_ready(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
+    let mut ready = ready_heads(s, store)?;
+    let candidates = ready.len();
+    if candidates > READY_PER_PASS {
+        // The minute turns the list, so heads that stay not ready cannot keep the others out.
+        let minute = usize::try_from(wall_secs(s) / 60).unwrap_or(0);
+        ready.rotate_left((minute % candidates) * READY_PER_PASS % candidates);
+        ready.truncate(READY_PER_PASS);
+    }
+    let end = s.now() + READY_TIME;
+    let mut queued: Vec<Value> = vec![];
+    let mut skipped: BTreeMap<&str, u64> = BTreeMap::new();
+    for (repository, pull_request, head) in ready {
+        if s.now() >= end {
+            break;
+        }
+        let r = json!({
+            "repository": repository,
+            "pull_request": pull_request,
+            "head": head,
+            "agent": "ap-merge",
+            "session": "ap-merge",
+        });
+        let result = request(s, store, &r, "dispatch", true);
+        match &result {
+            Ok((v, _)) => {
+                record_request(s, &r, &result);
+                queued.push(v["merge"].clone());
+            }
+            Err(f) => *skipped.entry(f.code).or_default() += 1,
+        }
+    }
+    Ok(json!({"candidates": candidates, "queued": queued, "skipped": skipped}))
+}
+
 fn execute_dispatch(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8), Failure> {
     let open = store::search_bulk(
         s,
@@ -3318,11 +3461,15 @@ fn execute_dispatch(s: &mut impl System, store: Option<&str>) -> Result<(Value, 
         }
     }
     let exit = if not_started.is_empty() { 0 } else { 12 };
+    // R26, after the starts and without a part in the exit code: what fails here delays no merge.
+    let ready = queue_ready(s, store)
+        .unwrap_or_else(|f| json!({"error": {"code": f.code, "field": f.field}}));
     Ok((
         json!({
             "status": "done",
             "started": started,
             "not_started": not_started,
+            "ready": ready,
         }),
         exit,
     ))

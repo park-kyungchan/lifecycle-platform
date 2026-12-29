@@ -6626,10 +6626,7 @@ fn r28_answered_owner_line_still_keeps_timer_from_setting_request_aside() {
         ]),
     );
     let writes_before = f.writes();
-    assert_eq!(
-        hook(&mut f, None, &stopped("sess-1")),
-        Some(advisory(1, &["rq3"]))
-    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["status"], "current");
     assert_eq!(f.request("rq3")["words_verified"], false);

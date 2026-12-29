@@ -6940,7 +6940,6 @@ fn said_at_start(github: Option<Value>, reviews: Vec<Value>) -> String {
     let steps = vec![
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
-        missing_derived_review(),
         start_apply(),
     ];
     let mut s = Waits {
