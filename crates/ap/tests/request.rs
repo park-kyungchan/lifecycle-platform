@@ -7699,3 +7699,111 @@ fn r30_antigravity_hook_freshness_dedup_and_unmarked_repeat() {
     assert_eq!(f.request("rq4")["said_at"], "2026-11-16T10:20:05Z");
     assert!(f.request("rq4").get("record").is_none());
 }
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_stop_raises_one_request_per_unrecorded_typed_line() {
+    let words = "continue";
+    let record = agy_record();
+    let history = agy_history_path(&record);
+    let uline = |step: u64, at: &str| {
+        json!({
+            "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": at,
+            "content": format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>")
+        })
+    };
+    let hline = |at: &str| agy_history_entry("conv-1", words, at, true);
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "conv-1",
+        "lastUserInput": words, "transcriptPath": record, "cwd": "/w/work/walk-topic"
+    });
+    let stop = json!({
+        "hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": record
+    });
+    let seed_unv = |f: &mut F, id: &str, said_at: &str| {
+        run(
+            f,
+            &json!({
+                "op": "record", "request_id": id, "agent": "hook", "session": "conv-1",
+                "runtime": "agy", "topic": "walk-topic", "kind": "order",
+                "reading": hook_reading(None), "words": words, "said_at": said_at
+            }),
+        )["request"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let verified_count = |f: &F| {
+        f.requests()
+            .into_iter()
+            .filter(|(_, o)| o["status"] == "current" && o["words_verified"] == true)
+            .count()
+    };
+
+    // 1. A typed line with its verified request and an older unverified request of the same words:
+    // after Stop there is still one verified request, and the unverified one stays unverified.
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    let old_unv = seed_unv(&mut f, "unv-old", "2026-11-16T09:59:50Z");
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    let out = hook(&mut f, None, &pre).unwrap();
+    assert!(out.contains("(verified, unrouted)"), "{out}");
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 1);
+    assert_eq!(f.request(&old_unv)["status"], "current");
+    assert_eq!(f.request(&old_unv)["words_verified"], false);
+
+    // 2. When a second typed line has no verified request yet (and the first line still has no MODEL
+    // answer), Stop skips the already-recorded first line and raises the genuine unverified request.
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.wall = wall_at("2026-11-16T10:00:05Z");
+    assert!(
+        hook(&mut f, None, &pre)
+            .unwrap()
+            .contains("(verified, unrouted)")
+    );
+    let unv_2 = seed_unv(&mut f, "unv-line-2", "2026-11-16T10:20:05Z");
+    f.files.insert(
+        record.clone(),
+        lines(&[
+            uline(0, "2026-11-16T10:00:00Z"),
+            uline(1, "2026-11-16T10:20:00Z"),
+        ]),
+    );
+    f.files.insert(
+        history.clone(),
+        lines(&[hline("2026-11-16T10:00:00Z"), hline("2026-11-16T10:15:00Z")]),
+    );
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 2);
+    assert_eq!(f.request(&unv_2)["status"], "superseded");
+
+    // 3. One unrecorded line never raises two unverified requests, and a failed log read raises none.
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SEEN_FILE".into(), String::new()));
+    let u1 = seed_unv(&mut f, "unv-a", "2026-11-16T10:00:01Z");
+    let u2 = seed_unv(&mut f, "unv-b", "2026-11-16T10:00:02Z");
+    f.files
+        .insert(record.clone(), lines(&[uline(0, "2026-11-16T10:00:00Z")]));
+    f.files
+        .insert(history.clone(), lines(&[hline("2026-11-16T10:00:00Z")]));
+    f.fail_log = true;
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 0);
+    f.fail_log = false;
+    hook(&mut f, None, &stop).unwrap();
+    assert_eq!(verified_count(&f), 1);
+    assert_eq!(f.request(&u1)["status"], "superseded");
+    assert_eq!(f.request(&u2)["status"], "current");
+    assert_eq!(f.request(&u2)["words_verified"], false);
+}

@@ -1576,6 +1576,13 @@ fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Strin
         }
     }
 }
+/// Deterministic `request_id` for a verified Antigravity `USER_INPUT` line (R30).
+fn agy_verified_rid(session: &str, at: &str, prompt: &str) -> String {
+    format!(
+        "hook-{}",
+        &digest(format!("agy\n{session}\n{at}\n{prompt}").as_bytes())[..40]
+    )
+}
 /// Records an Antigravity `PreInvocation` user input: `Ok(None)` when skipped or deduplicated,
 /// `Ok(Some((key, verified_at)))` when newly recorded, `Err(code)` on failure.
 fn agy_prompt_recorded(
@@ -1629,10 +1636,7 @@ fn agy_prompt_recorded(
                 Ok(_) => return Err("words_not_found".to_owned()),
                 Err(f) => return Err(f.code.to_owned()),
             }
-            let vrid = format!(
-                "hook-{}",
-                &digest(format!("agy\n{session}\n{at}\n{prompt}").as_bytes())[..40]
-            );
+            let vrid = agy_verified_rid(session, &at, prompt);
             let v_apply_rid = format!("{vrid}-record");
             let v_cache_key = format!("{store_scope}:{v_apply_rid}");
             // W16 16.3 (M9): PreInvocation-only verified `rid` fast-path BEFORE `store::action_applied`
@@ -1738,9 +1742,7 @@ fn agy_prompt_line(bytes: &[u8], prompt: &str, agy: Option<&AgySidecars<'_>>) ->
             .map(|(time, _)| time.to_owned());
     }
     let time = found?;
-    let at = time.as_bytes().get(..19)?;
-    let at = std::str::from_utf8(at).ok().filter(|a| utc(a, false))?;
-    Some(at.to_owned())
+    Some(at_second(&time)?.to_owned())
 }
 /// The topic of an Antigravity hook request: `cwd`, else first entry of `workspacePaths`, else `hook`.
 fn agy_hook_topic(s: &impl System, r: &Value) -> String {
@@ -2142,22 +2144,22 @@ fn is_command(stored: &str, truncated: bool, name: &str, words: &str) -> bool {
 }
 /// Reason written when settling sets an unverified hook request aside as a session timer prompt.
 const TIMER_ASIDE_REASON: &str = "a timer of the session, not the user";
+/// The first 19 bytes of `time` when formatted `YYYY-MM-DDTHH:MM:SS...`.
+fn at_second(time: &str) -> Option<&str> {
+    time.as_bytes()
+        .get(..19)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|a| utc(a, false))
+}
 /// The first 19 bytes of `time` as Unix seconds when formatted `YYYY-MM-DDTHH:MM:SS...`.
 fn record_epoch(time: &Value) -> Option<u64> {
-    let at = time
-        .as_str()?
-        .as_bytes()
-        .get(..19)
-        .and_then(|b| std::str::from_utf8(b).ok())?;
-    if utc(at, false) {
-        crate::watch::epoch(&format!("{at}Z"))
-    } else {
-        None
-    }
+    let at = at_second(time.as_str()?)?;
+    crate::watch::epoch(&format!("{at}Z"))
 }
 struct OwnerLine {
     command: Option<String>,
     words: String,
+    at: Option<String>,
     first_answer: Option<u64>,
 }
 struct ParsedRecord {
@@ -2264,10 +2266,11 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
             if v["type"] != "USER_INPUT" {
                 continue;
             }
-            if let Some((_, w)) = agy_verified_line(agy, &v, &mut agy_seen, None) {
+            if let Some((time, w)) = agy_verified_line(agy, &v, &mut agy_seen, None) {
                 owner.push(OwnerLine {
                     command: None,
                     words: w.to_owned(),
+                    at: at_second(time).map(str::to_owned),
                     first_answer: None,
                 });
             }
@@ -2282,6 +2285,7 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
         owner.push(OwnerLine {
             command: name.map(str::to_owned),
             words: w.to_owned(),
+            at: None,
             first_answer: None,
         });
     }
@@ -2338,6 +2342,68 @@ fn settled(
         }
     }
     whole.map(|(text, cut, _)| (text, cut, None))
+}
+#[derive(Clone, Copy)]
+enum AgyLine {
+    Free,
+    Used,
+    Unknown,
+}
+/// Finds and claims the first eligible Antigravity `USER_INPUT` line matching `(words, truncated)`
+/// that has no verified `PreInvocation` request yet (checking seen cache then `store::action_applied`)
+/// and has not been used in this call. Stops on an unanswered store check or missing `at` (R30).
+fn claim_agy_line(
+    s: &mut impl System,
+    store: Option<&str>,
+    (session, store_scope, cache_path): (&str, &str, Option<&Path>),
+    (lines, states): (&[OwnerLine], &mut [AgyLine]),
+    (words, truncated, said_at): (&str, bool, &str),
+) -> Option<(String, bool, Option<String>)> {
+    let req_secs = crate::watch::epoch(said_at);
+    for (line, state) in lines.iter().zip(states.iter_mut()) {
+        let eligible = match (line.first_answer, req_secs) {
+            (None, _) => true,
+            (Some(ans), Some(req)) => ans >= req,
+            (Some(_), None) => false,
+        };
+        if !eligible {
+            continue;
+        }
+        let (text, cut) = bound(line.words.clone());
+        if text != words || cut != truncated {
+            continue;
+        }
+        match *state {
+            AgyLine::Used => continue,
+            AgyLine::Unknown => return None,
+            AgyLine::Free => {}
+        }
+        let Some(at) = line.at.as_deref() else {
+            *state = AgyLine::Unknown;
+            return None;
+        };
+        let apply_rid = format!("{}-record", agy_verified_rid(session, at, &line.words));
+        let cache_key = format!("{store_scope}:{apply_rid}");
+        if cache_path.is_some_and(|cp| seen_cache_contains(cp, &cache_key)) {
+            *state = AgyLine::Used;
+            continue;
+        }
+        match store::action_applied(s, store, "ap", "hook", &apply_rid, "record_request") {
+            Ok(true) => {
+                *state = AgyLine::Used;
+                continue;
+            }
+            Ok(false) => {
+                *state = AgyLine::Used;
+                return Some((text, cut, None));
+            }
+            Err(_) => {
+                *state = AgyLine::Unknown;
+                return None;
+            }
+        }
+    }
+    None
 }
 struct Settled {
     old: String,
@@ -2413,6 +2479,9 @@ fn upgrade_unverified_hook_records(
         )
     });
     let actor = hook_actor(session);
+    let mut agy_states = vec![AgyLine::Free; if claude { 0 } else { parsed.owner.len() }];
+    let store_scope = &digest(store.unwrap_or("default").as_bytes())[..12];
+    let cache_path = if claude { None } else { seen_cache_path(s) };
     let mut replaced = vec![];
     for (old_key, f) in unverified {
         if let (Some(started), Some(limit)) = (started, limit)
@@ -2436,9 +2505,18 @@ fn upgrade_unverified_hook_records(
             "hook-v-{}",
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
         );
-        let Some((text, truncated, command)) =
+        let matched = if claude {
             settled(&parsed.owner, words, truncated, Some(said_at))
-        else {
+        } else {
+            claim_agy_line(
+                s,
+                store,
+                (session, store_scope, cache_path.as_deref()),
+                (&parsed.owner, &mut agy_states),
+                (words, truncated, said_at),
+            )
+        };
+        let Some((text, truncated, command)) = matched else {
             if claude
                 && route.is_none()
                 && settled(&parsed.owner, words, truncated, None).is_none()
