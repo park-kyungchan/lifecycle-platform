@@ -6814,6 +6814,39 @@ fn r7_words_need_a_line_of_human_origin() {
         "(viii) typed and lone enqueue",
     );
 
+    // (ix) An earlier human line does not vouch for a later enqueue line; a later human line does.
+    let earlier_human = [
+        typed("2026-11-16T04:59:59.000Z", "approved"),
+        enqueue(T, "approved"),
+    ];
+    assert_refused(
+        &earlier_human,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(ix) earlier human typed line",
+    );
+    let earlier_and_later = [
+        typed("2026-11-16T04:59:59.000Z", "approved"),
+        enqueue(T, "approved"),
+        attachment("2026-11-16T05:00:01.000Z", "human", "approved"),
+    ];
+    assert_eq!(
+        from_record_words(&lines(&earlier_and_later), AT),
+        "approved"
+    );
+    let earlier_marked = [
+        commanded("2026-11-16T04:59:59.000Z", "/plan", Some("do it")),
+        enqueue(T, "/plan do it"),
+    ];
+    assert_refused(
+        &earlier_marked,
+        AT,
+        "words_not_found",
+        json!(0),
+        "(ix) earlier marked command",
+    );
+
     // R28 (`Stop`, `parsed_record_lines`): lone enqueue and absent origin stay current and
     // unverified; with a human attachment of the same words it is superseded and verified.
     for (label, prompt, record) in [

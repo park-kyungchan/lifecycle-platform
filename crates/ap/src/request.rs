@@ -407,7 +407,8 @@ fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
 /// command giving no string of its own; the one string counts only when the record also holds, at
-/// any time, a line of human origin with those words or the marked command line of that form.
+/// or after the first entry's line, a line of human origin with those words or the marked command
+/// line of that form (an earlier one is another message).
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
     let mut commands: Vec<(String, String)> = vec![];
     let mut entries: Vec<(bool, String)> = vec![];
@@ -467,7 +468,13 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         let Some((name, w)) = user_said(w, by_user, agy_user) else {
             continue;
         };
-        if human_origin {
+        if time.starts_with(at) {
+            if let Some(n) = name {
+                commands.push((n.to_owned(), w.to_owned()));
+            }
+            entries.push((name.is_none() && !by_user, w.to_owned()));
+        }
+        if human_origin && !entries.is_empty() {
             if let Some(n) = name
                 && !human_commands.iter().any(|(cn, cw)| cn == n && cw == w)
             {
@@ -476,12 +483,6 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
             if !human_words.contains(w) {
                 human_words.insert(w.to_owned());
             }
-        }
-        if time.starts_with(at) {
-            if let Some(n) = name {
-                commands.push((n.to_owned(), w.to_owned()));
-            }
-            entries.push((name.is_none() && !by_user, w.to_owned()));
         }
     }
     let mut found: Vec<String> = vec![];
