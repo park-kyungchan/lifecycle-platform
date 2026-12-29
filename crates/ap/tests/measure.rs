@@ -6467,7 +6467,8 @@ fn r5_r6_running_stage_held_back_until_end_or_max_timeout_bound() {
 }
 
 // Real-engine proof of the waste of a stopped run: the stage record's `end_state` and
-// `duration_seconds` reach `record_session` and are read back through `ont fn sql_waste`.
+// `duration_seconds` reach `record_session` and are stored on `run` (`sql_waste` was retired
+// with schema version 65, `specs/ap/measure.md#R20`).
 // spec: specs/ap/measure.md#R6
 #[test]
 #[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
@@ -6560,18 +6561,19 @@ fn engine_waste_ingest_and_sql_waste() {
     assert_eq!(line["runs"]["recorded"], 1, "{line}");
     assert_eq!(line["failed"], json!({}), "{line}");
 
-    // Read back via `ont fn sql_waste` (role lead, matching the unit's Use).
-    let waste = ont_call(
-        &["fn", "sql_waste"],
-        r#"{"parameters": {"since": "2026-11-10T00:00:00Z", "until": "2026-11-11T00:00:00Z"}}"#,
+    // `sql_waste` was retired with schema version 65 (`specs/ap/measure.md#R20`), so read the
+    // recorded `run` object directly and confirm `end_state` and `duration_seconds` landed.
+    let found = ont_call(
+        &["search"],
+        r#"{"object_type": "run", "where": {"all": [{"eq": ["runtime", "claude"]}]}, "limit": 10}"#,
     );
-    assert_eq!(waste["function"], "sql_waste", "{waste}");
-    let rows = waste["answer"].as_array().unwrap();
-    assert_eq!(
-        rows,
-        &vec![json!({"measure": "run_minutes", "key": "timeout", "count": 1, "seconds": 900})],
-        "{waste}"
-    );
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["result"]["basis"]["qualified"], true, "{found}");
+    let objs = found["result"]["objects"].as_array().unwrap();
+    assert_eq!(objs.len(), 1, "{found}");
+    let fields = &objs[0]["head"]["fields"];
+    assert_eq!(fields["end_state"]["value"], "timeout", "{found}");
+    assert_eq!(fields["duration_seconds"]["value"], 900, "{found}");
 }
 
 // spec: specs/ap/measure.md#R8
