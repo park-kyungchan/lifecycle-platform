@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -238,7 +239,7 @@ def _setup_case(e, ap, reason, cls, moment):
     """Build unit + neutral neighbour, upload+verify, return (rid, ctx, pre_fn, mutate_fn, extra_patches)."""
     neutral_cwd = os.path.join(e.tmp, "neutral-cwd")
     os.makedirs(neutral_cwd, exist_ok=True)
-    ctx = {"extra_env": {}, "patches": [], "scandir_deny": None, "intent_objs": [], "hold_objs": []}
+    ctx = {"extra_env": {}, "patches": [], "scandir_deny": None, "intent_objs": [], "hold_objs": [], "holders": []}
 
     # Build unit & neutral neighbour before upload.
     if cls == "session-records":
@@ -399,9 +400,25 @@ def _setup_case(e, ap, reason, cls, moment):
         elif reason == "held_below":
             _set_held(e, [os.path.join(unit_dir, "empty-sub")])
         elif reason == "open_file":
-            pfd = os.path.join(e.proc, "4242", "fd")
-            os.makedirs(pfd, exist_ok=True)
-            os.symlink(f_last, os.path.join(pfd, "3"))
+            if moment == "m3":
+                # R26 scans /proc before the first file only; later deletes check F_SETLEASE.
+                p = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); print('r',flush=True); sys.stdin.readline()",
+                        f_last,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                ctx["holders"].append(p)
+                assert p.stdout.readline().strip() == "r"
+            else:
+                pfd = os.path.join(e.proc, "4242", "fd")
+                os.makedirs(pfd, exist_ok=True)
+                os.symlink(f_last, os.path.join(pfd, "3"))
         elif reason == "proc_cwd":
             pdir = os.path.join(e.proc, "4242")
             os.makedirs(pdir, exist_ok=True)
@@ -503,6 +520,10 @@ def _run_case(reason, cls, moment, expect, note):
                     os.chdir(ctx["cwd"])
                 rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
         finally:
+            for p in ctx["holders"]:
+                p.stdin.close()
+                p.stdout.close()
+                p.wait(timeout=5)
             ap.DEFAULT_PRIVATE = orig_default_priv
             os.chdir(old_cwd)
 

@@ -98,10 +98,10 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertNotIn('"ap-observatory-record":', timers_py)
 
         detect_rs = (REPO_ROOT / "crates" / "ap" / "src" / "watch" / "detect.rs").read_text(encoding="utf-8")
-        self.assertIn('("ap-observatory-record", 3600)', detect_rs)
+        self.assertIn('("ap-observatory-record", 3_600)', detect_rs)
 
         watch_rs = (REPO_ROOT / "crates" / "ap" / "tests" / "watch.rs").read_text(encoding="utf-8")
-        self.assertIn('("ap-observatory-record", 3600)', watch_rs)
+        self.assertIn('("ap-observatory-record", 3_600)', watch_rs)
 
         obs_md = (REPO_ROOT / "specs" / "ap" / "observatory.md").read_text(encoding="utf-8")
         self.assertIn("minute 4", obs_md)
