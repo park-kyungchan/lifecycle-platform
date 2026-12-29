@@ -1099,6 +1099,21 @@ class ScoreMembers(unittest.TestCase):
         self.assertEqual(set(son), {"n", "passes", "samples", "mean", "majority", "unanswered", "tokens_median",
                                     "fn_samples", "usd"})
 
+    def test_score_counts_legacy_sql_brief_fn_calls(self):
+        w = self.w
+        table = {"c1": [GOOD]}
+        fake_reader(w.out / "claude-sonnet", 1, table,
+                    extra={("c1", 1): {"fn_calls": {"sql_brief": 1, "brief": 0}, "usd": 0.25}})
+        case_files(w, w.out)
+        code, s, r = w.call("score", "--out", w.out, "--cases", w.host)
+        self.assertEqual(code, 0, r.stdout)
+        self.assertEqual(s["readers"]["claude-sonnet"]["fn_samples"], 1.0)
+        m = load_module()
+        self.assertEqual(m.cost_members([{"fn_calls": {"sql_brief": 1, "brief": 0}},
+                                         {"fn_calls": {"sql_brief": 0, "brief": 1}},
+                                         {"fn_calls": {"sql_brief": 0, "brief": 0}},
+                                         {"fn_calls": {"brief": 1}}])["fn_samples"], 0.75)
+
     def test_equal_answers_give_an_equal_score_file(self):
         w = self.w
         fake_reader(w.out / "claude-haiku", 3, {"c1": [GOOD] * 3, "c2": [GOOD] * 3, "h1": ["x"] * 3},
