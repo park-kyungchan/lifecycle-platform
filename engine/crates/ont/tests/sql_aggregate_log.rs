@@ -2113,6 +2113,12 @@ fn log_since_and_until_push_to_sql_without_scan_limit() {
         "since": "1970-01-01T00:16:40Z",
         "until": "1970-01-01T00:33:20Z"
     });
+    let ids = |answer: &Value| -> Vec<String> {
+        rows(answer)
+            .iter()
+            .map(|r| r["action_id"].as_str().unwrap().to_string())
+            .collect()
+    };
     let app = t.same(&dir, &window);
     assert_eq!(ids(&app), ["in-2", "in-1"]);
     assert_eq!(app["result"]["scan_limited"], false, "{app}");

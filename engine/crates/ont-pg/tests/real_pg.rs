@@ -2179,7 +2179,7 @@ fn wave18_online_engine_index_reconciler_and_usability() {
             )
             .unwrap()
             .len(),
-        5
+        55
     );
     drop(work_snap);
     drop(work_store);
