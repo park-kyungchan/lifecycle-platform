@@ -1252,7 +1252,7 @@ fn format_front_body(b: &FrontBody<'_>) -> Vec<String> {
             }
             if b.elsewhere_q > 0 {
                 out.push(format!(
-                    "waits for the owner elsewhere: {} (ap status --all)",
+                    "waits for the owner elsewhere: {} (ont fn sql_open_questions to=user)",
                     b.elsewhere_q
                 ));
             }

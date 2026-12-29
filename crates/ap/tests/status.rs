@@ -5987,7 +5987,7 @@ fn r63_short_brief_sections_units_questions_and_missing_next() {
             "this directory: watch-docs (assumed)",
             "next: none recorded; write it with ap intent, op note",
             "question q-here-1: Keep the old flag?",
-            "waits for the owner elsewhere: 1 (ap status --all)",
+            "waits for the owner elsewhere: 1 (ont fn sql_open_questions to=user)",
             "urgent: none",
             "installed: main 9f31c2ab, delivery ended installed at 2026-11-17T11:30:00Z",
             "more: ap status <key> | ap status --all | ap explain <word>",
@@ -6138,6 +6138,27 @@ fn r64_thirty_holds_are_all_printed_and_never_dropped() {
         bytes_of(split_body(&lines)) <= 1024,
         "body exceeded 1024: {}",
         bytes_of(split_body(&lines))
+    );
+}
+
+// spec: specs/ap/status.md#R43
+// spec: specs/ap/status.md#R63
+#[test]
+fn r43_r63_unreadable_cwd_refuses_and_empty_holds_or_delivery_say_so() {
+    let mut f = F::empty();
+    f.cwd = None;
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
+
+    f.cwd = Some("/w/empty".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        lines.contains(&"holds, do not do these: none".to_owned()),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(&"installed: no record of a delivery can be read here".to_owned()),
+        "{lines:#?}"
     );
 }
 

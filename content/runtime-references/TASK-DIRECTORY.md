@@ -61,5 +61,3 @@ So there is no STATE, HANDOFF, KICKOFF, RESULT, SETTLED or HISTORY file, and no 
 ## A cold start
 
 `ap status --brief` (the hook runs it), then **START.md**, then `ap status <intent> --text`, then the one file that the next step names. Do not read the directory whole.
-
-`ap status --brief` says in one line when a directory with a **START.md** has left this form. It refuses nothing.

@@ -352,13 +352,22 @@ fn merge_r16_gate_help_omits_merge() {
 fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
     let help = String::from_utf8(ap(&["status", "--help"]).stdout).unwrap();
     assert!(
-        help.contains("3,072") && help.contains("2,048") && help.contains("00."),
-        "ap status --help must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{help}"
+        help.contains("3,072") && help.contains("1,024") && help.contains("00."),
+        "ap status --help must describe the 00. first-rules 3,072-byte block and 1,024-byte body:\n{help}"
     );
-    assert!(
-        !help.contains("in at most 2 KB"),
-        "ap status --help must not claim the whole brief fits in at most 2 KB:\n{help}"
-    );
+    for stale in [
+        "in at most 2 KB",
+        "2,048",
+        "5,120",
+        "sql_front_door",
+        "sql_builder_outcomes",
+        "left out",
+    ] {
+        assert!(
+            !help.contains(stale),
+            "ap status --help must not claim stale brief text `{stale}`:\n{help}"
+        );
+    }
     let readme = include_str!("../README.md");
     let section = readme
         .split("## The status\n")
@@ -368,11 +377,20 @@ fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
         .next()
         .unwrap();
     assert!(
-        section.contains("3,072") && section.contains("2,048") && section.contains("00."),
-        "crates/ap/README.md ## The status must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{section}"
+        section.contains("3,072") && section.contains("1,024") && section.contains("00."),
+        "crates/ap/README.md ## The status must describe the 00. first-rules 3,072-byte block and 1,024-byte body:\n{section}"
     );
-    assert!(
-        !section.contains("prints in at most 2 KB"),
-        "crates/ap/README.md ## The status must not claim the whole brief fits in at most 2 KB:\n{section}"
-    );
+    for stale in [
+        "prints in at most 2 KB",
+        "2,048",
+        "5,120",
+        "sql_front_door",
+        "sql_builder_outcomes",
+        "left out:",
+    ] {
+        assert!(
+            !section.contains(stale),
+            "crates/ap/README.md ## The status must not claim stale brief text `{stale}`:\n{section}"
+        );
+    }
 }
