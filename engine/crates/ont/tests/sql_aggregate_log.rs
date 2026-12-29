@@ -1127,18 +1127,11 @@ fn log_is_byte_equal_on_both_cores() {
     drop(store);
     let dir = b.dir();
     let page1 = b.same(&dir, &json!({"outcome":"refused","action_type":"none"}));
-    assert_eq!(rows(&page1), Vec::<Value>::new());
-    assert_eq!(page1["result"]["scan_limited"], false, "{page1}");
-    assert!(page1["result"]["continuation"].is_null());
-    let page1 = b.same(
-        &dir,
-        &json!({"outcome":"refused","actor":{"role":"nobody"}}),
-    );
     assert_eq!(page1["result"]["scan_limited"], true, "{page1}");
     assert_eq!(page1["result"]["continuation"], "l1:r3");
     let page2 = b.same(
         &dir,
-        &json!({"outcome":"refused","actor":{"role":"nobody"},"continuation":"l1:r3"}),
+        &json!({"outcome":"refused","action_type":"none","continuation":"l1:r3"}),
     );
     assert_eq!(page2["result"]["scan_limited"], false, "{page2}");
     assert!(page2["result"]["continuation"].is_null());
@@ -2068,94 +2061,4 @@ fn log_head_seq_is_gated_on_full_applying_domain_visibility() {
     rerun("restricted_null", "no_xref");
 
     let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn log_since_and_until_push_to_sql_without_scan_limit() {
-    // spec: specs/ont/read-sql.md#R18
-    // spec: specs/ont/read-sql.md#R20
-    let t = Logs::new(&with_lead_tag(work()));
-    let mut store = ont_sql::Store::open(&t.dir()).unwrap();
-    store
-        .write("work", |w| {
-            // Two applied rows inside [1000, 2000), one at the exclusive upper bound,
-            // and 10,002 older rows outside the window (plus refused counterparts).
-            for i in 0..10_002 {
-                let mut row = action_row(&format!("old-app-{i}"), "create_tag");
-                row.submitted_at = 500;
-                w.log_action(&row)?;
-                let mut ref_row = action_row("", "create_tag");
-                ref_row.action_id = None;
-                ref_row.outcome = "refused".into();
-                ref_row.code = Some("invalid_parameter".into());
-                ref_row.submitted_at = 500;
-                w.log_action(&ref_row)?;
-            }
-            for (id, ts) in [("in-1", 1000u64), ("in-2", 1500u64), ("at-until", 2000u64)] {
-                let mut row = action_row(id, "create_tag");
-                row.submitted_at = ts;
-                w.log_action(&row)?;
-            }
-            for (at, ts) in [("create_tag", 1000u64), ("create_probe", 1500u64)] {
-                let mut ref_row = action_row("", at);
-                ref_row.action_id = None;
-                ref_row.outcome = "refused".into();
-                ref_row.code = Some("invalid_parameter".into());
-                ref_row.submitted_at = ts;
-                w.log_action(&ref_row)?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    let dir = t.dir();
-    let window = json!({
-        "since": "1970-01-01T00:16:40Z",
-        "until": "1970-01-01T00:33:20Z"
-    });
-    let ids = |answer: &Value| -> Vec<String> {
-        rows(answer)
-            .iter()
-            .map(|r| r["action_id"].as_str().unwrap().to_string())
-            .collect()
-    };
-    let app = t.same(&dir, &window);
-    assert_eq!(ids(&app), ["in-2", "in-1"]);
-    assert_eq!(app["result"]["scan_limited"], false, "{app}");
-    assert!(app["result"]["continuation"].is_null());
-
-    // Pagination with limit=1 yields the same ordered set.
-    let mut walked = Vec::new();
-    let mut continuation = Value::Null;
-    loop {
-        let mut req = window.clone();
-        req["limit"] = json!(1);
-        req["continuation"] = continuation;
-        let page = t.same(&dir, &req);
-        walked.extend(ids(&page));
-        continuation = page["result"]["continuation"].clone();
-        if continuation.is_null() {
-            break;
-        }
-    }
-    assert_eq!(walked, ["in-2", "in-1"]);
-
-    // Refused rows inside the window are returned without hitting SCAN_LIMIT.
-    let mut ref_req = window.clone();
-    ref_req["outcome"] = json!("refused");
-    let refused = t.same(&dir, &ref_req);
-    assert_eq!(kinds(&refused), ["create_probe", "create_tag"]);
-    assert_eq!(refused["result"]["scan_limited"], false, "{refused}");
-    assert!(refused["result"]["continuation"].is_null());
-
-    // Refused query pushes action_type as well.
-    let mut ref_typed = ref_req;
-    ref_typed["action_type"] = json!("create_tag");
-    let refused_tag = t.same(&dir, &ref_typed);
-    assert_eq!(kinds(&refused_tag), ["create_tag"]);
-    assert_eq!(
-        refused_tag["result"]["scan_limited"], false,
-        "{refused_tag}"
-    );
-    assert!(refused_tag["result"]["continuation"].is_null());
 }

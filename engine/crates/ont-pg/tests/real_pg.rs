@@ -2138,49 +2138,6 @@ fn wave18_online_engine_index_reconciler_and_usability() {
             .unwrap();
         assert!(none.is_empty(), "PG17 non-string key {non_str} matched");
     }
-    let refused_window = work_snap
-        .refused_actions_page(
-            &ont_sql::RefusedActionsQuery {
-                action_type: Some("add_criterion".into()),
-                since: Some(601),
-                until: Some(604),
-                ..ont_sql::RefusedActionsQuery::default()
-            },
-            100,
-        )
-        .unwrap();
-    assert_eq!(refused_window.len(), 3, "{refused_window:?}");
-    assert!(
-        refused_window
-            .iter()
-            .all(|r| r.submitted_at >= 601 && r.submitted_at < 604)
-    );
-    assert!(
-        work_snap
-            .refused_actions_page(
-                &ont_sql::RefusedActionsQuery {
-                    since: Some(u64::MAX),
-                    ..ont_sql::RefusedActionsQuery::default()
-                },
-                100,
-            )
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        work_snap
-            .refused_actions_page(
-                &ont_sql::RefusedActionsQuery {
-                    action_type: Some("add_criterion".into()),
-                    until: Some(u64::MAX),
-                    ..ont_sql::RefusedActionsQuery::default()
-                },
-                100,
-            )
-            .unwrap()
-            .len(),
-        55
-    );
     drop(work_snap);
     drop(work_store);
 

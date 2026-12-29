@@ -718,17 +718,11 @@ fn log_stops_at_the_scan_bound() {
         })
         .unwrap();
     drop(store);
-    // `action_type` pushes down to SQL (`specs/ont/read-sql.md#R20`) and selects 0 rows.
-    let pushed_empty = log(&t, json!({"outcome":"refused","action_type":"none"}));
-    assert_eq!(pushed_empty["rows"], json!([]));
-    assert_eq!(pushed_empty["scan_limited"], false, "{pushed_empty}");
-    assert!(pushed_empty["continuation"].is_null(), "{pushed_empty}");
-    // Unpushed `actor` filter hits the scan bound on the SQL-selected rows.
     let mut continuation = Value::Null;
     for call in 0..2 {
         let result = log(
             &t,
-            json!({"outcome":"refused","actor":{"role":"nobody"},"continuation":continuation}),
+            json!({"outcome":"refused","action_type":"none","continuation":continuation}),
         );
         assert_eq!(result["rows"], json!([]));
         assert_eq!(result["scan_limited"], call == 0, "{call}: {result}");

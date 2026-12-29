@@ -2035,19 +2035,6 @@ impl Reader<'_> {
             args.push(PgParam::text(action_type.clone()));
             sql.push_str(&format!(" AND action_type = ${}", args.len()));
         }
-        if let Some(since) = query.since {
-            let Ok(since_i64) = i64::try_from(since) else {
-                return Ok(Vec::new());
-            };
-            args.push(PgParam::int8(since_i64));
-            sql.push_str(&format!(" AND submitted_at >= ${}", args.len()));
-        }
-        if let Some(until) = query.until
-            && let Ok(until_i64) = i64::try_from(until)
-        {
-            args.push(PgParam::int8(until_i64));
-            sql.push_str(&format!(" AND submitted_at < ${}", args.len()));
-        }
         if let Some(intent_key) = &query.param_intent_key {
             args.push(PgParam::text(intent_key.clone()));
             sql.push_str(&format!(
@@ -2112,19 +2099,6 @@ impl Reader<'_> {
         if let Some(action_type) = &query.action_type {
             args.push(PgParam::text(action_type.clone()));
             sql.push_str(&format!(" AND action_type = ${}", args.len()));
-        }
-        if let Some(since) = query.since {
-            let Ok(since_i64) = i64::try_from(since) else {
-                return Ok(Vec::new());
-            };
-            args.push(PgParam::int8(since_i64));
-            sql.push_str(&format!(" AND submitted_at >= ${}", args.len()));
-        }
-        if let Some(until) = query.until
-            && let Ok(until_i64) = i64::try_from(until)
-        {
-            args.push(PgParam::int8(until_i64));
-            sql.push_str(&format!(" AND submitted_at < ${}", args.len()));
         }
         if let Some(intent_key) = &query.param_intent_key {
             args.push(PgParam::text(intent_key.clone()));

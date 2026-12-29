@@ -114,9 +114,8 @@ pub struct InstallProvenance {
 /// Filter for [`DomainRead::action_log_page`]: rows newest first
 /// (`ORDER BY seq DESC`), defaulting to `outcome='applied'` when `outcome` is
 /// `None`, optionally bounded by `before_seq` (`<` unless `inclusive` is true),
-/// `action_id`, `(object_type, key)`, `action_type`, `outcome`,
-/// `param_intent_key` (`parameters->'intent'->>'native_key'`, JSON string only),
-/// `since` (`submitted_at >= since`), and `until` (`submitted_at < until`).
+/// `action_id`, `(object_type, key)`, `action_type`, `outcome`, and
+/// `param_intent_key` (`parameters->'intent'->>'native_key'`, JSON string only).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionLogQuery {
     pub before_seq: Option<i64>,
@@ -126,8 +125,6 @@ pub struct ActionLogQuery {
     pub action_type: Option<String>,
     pub outcome: Option<String>,
     pub param_intent_key: Option<String>,
-    pub since: Option<u64>,
-    pub until: Option<u64>,
 }
 
 /// One applied row of `action_log` returned by [`DomainRead::action_log_page`].
@@ -151,9 +148,8 @@ pub struct AppliedAction {
 /// Filter for [`DomainRead::refused_actions_page`]: refused rows newest first
 /// (`ORDER BY seq DESC`), optionally bounded by `before_seq` (`<` unless
 /// `inclusive` is true), requiring a non-null `request_id`, and filtered by
-/// `action_type`, `param_intent_key` (JSON string equality on
-/// `parameters->'intent'->>'native_key'`), `since` (`submitted_at >= since`),
-/// and `until` (`submitted_at < until`).
+/// `action_type` and `param_intent_key` (JSON string equality on
+/// `parameters->'intent'->>'native_key'`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefusedActionsQuery {
     pub before_seq: Option<i64>,
@@ -161,8 +157,6 @@ pub struct RefusedActionsQuery {
     pub require_request_id: bool,
     pub action_type: Option<String>,
     pub param_intent_key: Option<String>,
-    pub since: Option<u64>,
-    pub until: Option<u64>,
 }
 
 /// One refused row of `action_log` returned by [`DomainRead::refused_actions_page`].
@@ -498,19 +492,6 @@ pub(crate) fn read_action_log_page(
         args.push(SqlValue::Text(action_type.clone()));
         sql.push_str(&format!(" AND action_type = ?{}", args.len()));
     }
-    if let Some(since) = query.since {
-        let Ok(since_i64) = i64::try_from(since) else {
-            return Ok(Vec::new());
-        };
-        args.push(SqlValue::Integer(since_i64));
-        sql.push_str(&format!(" AND submitted_at >= ?{}", args.len()));
-    }
-    if let Some(until) = query.until
-        && let Ok(until_i64) = i64::try_from(until)
-    {
-        args.push(SqlValue::Integer(until_i64));
-        sql.push_str(&format!(" AND submitted_at < ?{}", args.len()));
-    }
     if let Some(intent_key) = &query.param_intent_key {
         args.push(SqlValue::Text(intent_key.clone()));
         sql.push_str(&format!(
@@ -605,19 +586,6 @@ pub(crate) fn read_refused_actions_page(
     if let Some(action_type) = &query.action_type {
         args.push(SqlValue::Text(action_type.clone()));
         sql.push_str(&format!(" AND action_type = ?{}", args.len()));
-    }
-    if let Some(since) = query.since {
-        let Ok(since_i64) = i64::try_from(since) else {
-            return Ok(Vec::new());
-        };
-        args.push(SqlValue::Integer(since_i64));
-        sql.push_str(&format!(" AND submitted_at >= ?{}", args.len()));
-    }
-    if let Some(until) = query.until
-        && let Ok(until_i64) = i64::try_from(until)
-    {
-        args.push(SqlValue::Integer(until_i64));
-        sql.push_str(&format!(" AND submitted_at < ?{}", args.len()));
     }
     if let Some(intent_key) = &query.param_intent_key {
         args.push(SqlValue::Text(intent_key.clone()));

@@ -5148,8 +5148,6 @@ mod tests {
             action_type: None,
             outcome: None,
             param_intent_key: None,
-            since: None,
-            until: None,
         };
         let logged = ont_sql::Store::open(&dir)
             .unwrap()
