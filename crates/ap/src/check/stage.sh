@@ -307,9 +307,9 @@ fail() {
   printf '%s\n' '{"error":{"code":"not_on_pc","field":"args","detail":"no door on the PC: ap fn and every other verb are not served here; read the worktree instead"}}' >&2
   exit 2
 }
-[ "${1-}" = check ] && [ "${2-}" = "$cwd" ] || fail
+[ "${1-}" = check ] && { [ "${2-}" = "$cwd" ] || { [ "${2-}" = . ] && [ "$(pwd -P)" = "$cwd" ]; }; } || fail
 shift 2
-timeout=2700
+timeout=2580
 if [ "${1-}" = --timeout ]; then
   case ${2-} in '' | *[!0-9]* | 0*) fail ;; esac
   [ "$2" -le 14400 ] || fail
