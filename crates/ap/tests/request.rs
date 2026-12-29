@@ -6907,6 +6907,20 @@ fn r7_words_need_a_line_of_human_origin() {
         "real cli prompt"
     );
 
+    // (xi) A `queued_command` attachment carries no `promptSource`, so any `entrypoint` other than
+    // `cli` is refused and `cli` counts.
+    let queued_human = attachment(T, "human", "queued human");
+    let queued_other = with(queued_human.clone(), "entrypoint", json!("foo"));
+    let queued_cli = with(queued_human, "entrypoint", json!("cli"));
+    assert_refused(
+        std::slice::from_ref(&queued_other),
+        AT,
+        "words_not_found",
+        json!(0),
+        "(xi) queued_command human with entrypoint foo",
+    );
+    assert_eq!(from_record_words(&lines(&[queued_cli]), AT), "queued human");
+
     // R28 (`Stop`, `parsed_record_lines`): lone enqueue and absent origin stay current and
     // unverified; with a human attachment of the same words it is superseded and verified.
     for (label, prompt, record) in [

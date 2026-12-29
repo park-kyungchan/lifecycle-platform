@@ -404,14 +404,10 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
 fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
     slash_command(w).is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
 }
-/// Whether a Claude Code session-record line came from a headless run: a caller of a headless run
-/// can set `origin` itself, while `entrypoint` (`sdk-*`) and `promptSource` (`sdk`) stay set by
-/// the CLI.
+/// Whether a Claude Code session-record line came from a headless run: the environment can set
+/// any `entrypoint` other than `cli`; only `cli` cannot be claimed by a headless run.
 fn headless(v: &Value) -> bool {
-    v["entrypoint"]
-        .as_str()
-        .is_some_and(|e| e.starts_with("sdk"))
-        || v["promptSource"] == "sdk"
+    v["entrypoint"].as_str().is_some_and(|e| e != "cli") || v["promptSource"] == "sdk"
 }
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
