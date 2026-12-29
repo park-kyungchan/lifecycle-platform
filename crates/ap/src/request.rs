@@ -15,6 +15,8 @@ use std::{
 
 const PROMPT_SETTLE_BUDGET: Duration = Duration::from_secs(5);
 const HOOK_BUDGET: Duration = Duration::from_secs(25);
+/// Minimum remaining budget before a hook issues a store call (matches `door::service::CLIENT_MIN_MS`).
+const HOOK_MIN_CALL_MS: u128 = 1_000;
 const STANDING_RULES_DEFAULT: &str = "/root/.agents/STANDING-RULES.md";
 const STANDING_RULES_ENV: &str = "AP_STANDING_RULES_FILE";
 const STANDING_RULES_MAX_BYTES: usize = 16 * 1024;
@@ -1440,28 +1442,33 @@ fn recorded_line(key: &str, ver: Option<(&str, &str)>, routed: Option<&str>, sto
         "ap request: recorded {key} ({kind}, {state}) by the hook. Do not record this message again: {hint}supersede it with your kind and reading{wf}.{stop}"
     )
 }
-/// Files current unrouted hook requests `keys` under the single open intent (`draft`, `assumed`,
-/// `confirmed`) naming `session` in `lead_session`, within `deadline` (no retries; quiet on any
-/// miss, ambiguity, unqualified answer, error or timeout).
-fn route_by_lead(
+/// Remaining milliseconds of a hook deadline (capped at 5 s per call), or `None` when less than
+/// `HOOK_MIN_CALL_MS` remains so a door-routed call cannot overrun `deadline`.
+fn hook_left_ms(deadline: std::time::Instant, now: std::time::Instant) -> Option<u64> {
+    let ms = deadline.saturating_duration_since(now).as_millis();
+    (ms >= HOOK_MIN_CALL_MS).then(|| u64::try_from(ms.min(5_000)).unwrap_or(5_000))
+}
+/// Key of the single open intent (`draft`, `assumed`, `confirmed`) naming `session` in
+/// `lead_session`, within `deadline` (no retries; `None` on none, ambiguity, unqualified answer,
+/// missing/malformed/looping continuation, error or timeout).
+fn single_open_intent(
     s: &mut impl System,
     store: Option<&str>,
     session: &str,
-    keys: &[&str],
     deadline: std::time::Instant,
-) -> Option<(String, Vec<String>)> {
-    if keys.is_empty() {
-        return None;
-    }
-    let left_ms = |now: std::time::Instant| {
-        let ms = deadline.saturating_duration_since(now).as_millis();
-        (ms >= 100).then(|| u64::try_from(ms.min(5_000)).unwrap_or(5_000))
-    };
+) -> Option<String> {
     let mut q = json!({"object_type": "intent", "where": {"all": [{"eq": ["lead_session", session]}]},
         "select": ["status", "lead_session"], "limit": store::STATUS_PAGE});
     let mut open = vec![];
     loop {
-        let v = store::call_in(s, store, &["search"], &q, (0, left_ms(s.now())?)).ok()?;
+        let v = store::call_in(
+            s,
+            store,
+            &["search"],
+            &q,
+            (0, hook_left_ms(deadline, s.now())?),
+        )
+        .ok()?;
         let r = &v["result"];
         if r["basis"]["qualified"] != true {
             return None;
@@ -1480,18 +1487,60 @@ fn route_by_lead(
                 }
             }
         }
-        match &r["continuation"] {
-            Value::Null => break,
-            c if c == &q["continuation"] => return None,
-            c => q["continuation"] = c.clone(),
+        match r.get("continuation") {
+            Some(Value::Null) => break,
+            Some(c) if c.is_string() && c != &q["continuation"] => {
+                q["continuation"] = c.clone();
+            }
+            _ => return None,
         }
     }
     let [intent] = open.as_slice() else {
         return None;
     };
+    Some(intent.clone())
+}
+/// True when the action log confirms `key` was created (`record_request` or `supersede_request`)
+/// by `agent` `"hook"`, within `deadline` (no retries; false on miss, error, timeout, or non-hook).
+fn created_by_hook(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    let Some(ms) = hook_left_ms(deadline, s.now()) else {
+        return false;
+    };
+    let q = json!({"action_id": key, "outcome": "applied", "limit": 1});
+    let Ok(v) = store::call_in(s, store, &["log"], &q, (0, ms)) else {
+        return false;
+    };
+    let Some(rows) = v["result"]["rows"].as_array() else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row["outcome"] == "applied"
+            && matches!(
+                row["action_type"].as_str(),
+                Some("record_request" | "supersede_request")
+            )
+            && row["actor"]["agent"] == "hook"
+    })
+}
+/// Files hook requests `keys` under `intent`, within `deadline` (no retries; stops when out of budget).
+fn apply_route_by_lead(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    intent: &str,
+    keys: &[&str],
+    deadline: std::time::Instant,
+) -> Vec<String> {
     let (actor, subject, mut routed) = (hook_actor(session), id("intent", intent), vec![]);
     for &key in keys {
-        let Some(ms) = left_ms(s.now()) else { break };
+        let Some(ms) = hook_left_ms(deadline, s.now()) else {
+            break;
+        };
         let rid = format!("hook-r-{}", &digest(key.as_bytes())[..32]);
         let params = json!({"request": id("request", key), "subject": subject});
         let body = store::body(&actor, "route_request", rid, params);
@@ -1505,9 +1554,27 @@ fn route_by_lead(
             routed.push(key.to_owned());
         }
     }
-    (!routed.is_empty()).then(|| (intent.clone(), routed))
+    routed
 }
-/// Routes unrouted hook requests in `found` (skipping `route_lost` ones from settling) and drops routed ones.
+/// Files current unrouted hook requests `keys` under the single open intent (`draft`, `assumed`,
+/// `confirmed`) naming `session` in `lead_session`, within `deadline` (no retries; quiet on any
+/// miss, ambiguity, unqualified answer, error or timeout).
+fn route_by_lead(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    keys: &[&str],
+    deadline: std::time::Instant,
+) -> Option<(String, Vec<String>)> {
+    if keys.is_empty() {
+        return None;
+    }
+    let intent = single_open_intent(s, store, session, deadline)?;
+    let routed = apply_route_by_lead(s, store, session, &intent, keys, deadline);
+    (!routed.is_empty()).then_some((intent, routed))
+}
+/// Routes unrouted hook requests in `found` (skipping `route_lost` ones from settling and any
+/// request whose action log does not show `actor.agent == "hook"`) and drops routed ones.
 fn drop_routed_by_lead(
     s: &mut impl System,
     store: Option<&str>,
@@ -1516,7 +1583,7 @@ fn drop_routed_by_lead(
     settled: &[Settled],
     deadline: std::time::Instant,
 ) {
-    let to_route: Vec<&str> = found
+    let candidates: Vec<String> = found
         .iter()
         .filter(|(k, f)| {
             f["status"] == "current"
@@ -1526,9 +1593,25 @@ fn drop_routed_by_lead(
                     .is_some_and(|r| r.starts_with(HOOK_READING))
                 && !settled.iter().any(|x| x.route_lost && x.new == *k)
         })
-        .map(|(k, _)| k.as_str())
+        .map(|(k, _)| k.clone())
         .collect();
-    if let Some((_, routed)) = route_by_lead(s, store, session, &to_route, deadline) {
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(intent) = single_open_intent(s, store, session, deadline) else {
+        return;
+    };
+    let mut to_route = vec![];
+    for key in &candidates {
+        if hook_left_ms(deadline, s.now()).is_none() {
+            break;
+        }
+        if created_by_hook(s, store, key, deadline) {
+            to_route.push(key.as_str());
+        }
+    }
+    let routed = apply_route_by_lead(s, store, session, &intent, &to_route, deadline);
+    if !routed.is_empty() {
         found.retain(|(k, _)| !routed.contains(k));
     }
 }
@@ -1795,9 +1878,17 @@ fn hook_search(
     s: &mut impl System,
     store: Option<&str>,
     all: Vec<Value>,
+    deadline: std::time::Instant,
 ) -> Result<Vec<Found>, Failure> {
-    store::search_every_filtered(s, store, "request", Some(json!({"all": all})), None)
-        .map(|(rows, _)| rows)
+    store::search_every_filtered_within(
+        s,
+        store,
+        "request",
+        Some(json!({"all": all})),
+        None,
+        deadline,
+    )
+    .map(|(rows, _)| rows)
 }
 /// Antigravity `Stop` (R30): upgrades current unverified hook records of `conversationId` when
 /// their `USER_INPUT` line is now in `transcriptPath`, then advises with
@@ -1821,6 +1912,7 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
             skip: None,
             limit: None,
             preloaded: None,
+            deadline,
         },
     ) else {
         return "{}".to_owned();
@@ -1831,7 +1923,7 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
         eq("route", "unrouted"),
         eq("status", "current"),
     ];
-    let Ok(mut found) = hook_search(s, store, all) else {
+    let Ok(mut found) = hook_search(s, store, all, deadline) else {
         return "{}".to_owned();
     };
     found.retain(|(_, f)| f["session"] == session);
@@ -2012,19 +2104,24 @@ fn prompt_recorded(
         return Err("readback_differs".to_owned());
     }
     let routed = route_by_lead(s, store, session, &[key.as_str()], deadline).map(|(i, _)| i);
-    let settled = upgrade_unverified_hook_records(
-        s,
-        store,
-        Settle {
-            session,
-            path: Some(path),
-            claude: true,
-            skip: Some(&key),
-            limit: Some(PROMPT_SETTLE_BUDGET),
-            preloaded: bytes.as_deref(),
-        },
-    )
-    .unwrap_or_default();
+    let settled = if deadline.saturating_duration_since(s.now()) >= PROMPT_SETTLE_BUDGET {
+        upgrade_unverified_hook_records(
+            s,
+            store,
+            Settle {
+                session,
+                path: Some(path),
+                claude: true,
+                skip: Some(&key),
+                limit: Some(PROMPT_SETTLE_BUDGET),
+                preloaded: bytes.as_deref(),
+                deadline,
+            },
+        )
+        .unwrap_or_default()
+    } else {
+        vec![]
+    };
     Ok(Some((key, verified.then_some(at), routed, settled)))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
@@ -2443,13 +2540,15 @@ struct Settle<'a> {
     skip: Option<&'a str>,
     limit: Option<Duration>,
     preloaded: Option<&'a [u8]>,
+    deadline: std::time::Instant,
 }
 /// Re-reads the admitted session record (unless `preloaded`) and supersedes each current
 /// unverified hook record of `session` (except `skip`, if given) whose user line is now present
 /// in the record with a verified one (the words that line settles, same `said_at` for Claude Code
 /// or the line's `<at>Z` for Antigravity, carrying over any existing route). When `limit` is set,
 /// begins no further request once that duration has
-/// passed since settling began by `s.now()`; any request already begun is finished.
+/// passed since settling began by `s.now()`; also stops when less than `HOOK_MIN_CALL_MS` remain
+/// before `deadline`. Any request already begun is finished.
 /// Returns `Err(())` only when the store search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
@@ -2463,6 +2562,7 @@ fn upgrade_unverified_hook_records(
         skip,
         limit,
         preloaded,
+        deadline,
     } = cfg;
     let Some(path) = path.filter(|p| admitted(s, p)) else {
         return Ok(vec![]);
@@ -2473,7 +2573,7 @@ fn upgrade_unverified_hook_records(
         json!({"eq": ["status", "current"]}),
         json!({"eq": ["words_verified", false]}),
     ];
-    let mut unverified = hook_search(s, store, all).map_err(|_| ())?;
+    let mut unverified = hook_search(s, store, all, deadline).map_err(|_| ())?;
     unverified.retain(|(k, f)| {
         f["session"] == session && f["reading"] == HOOK_READING && Some(k.as_str()) != skip
     });
@@ -2520,6 +2620,9 @@ fn upgrade_unverified_hook_records(
         if let (Some(started), Some(limit)) = (started, limit)
             && s.now().saturating_duration_since(started) >= limit
         {
+            break;
+        }
+        if hook_left_ms(deadline, s.now()).is_none() {
             break;
         }
         let (Some(words), Some(said_at), Some(topic), Some(kind)) = (
@@ -2626,6 +2729,7 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
             skip: None,
             limit: None,
             preloaded: None,
+            deadline,
         },
     )
     .ok()?;
@@ -2635,7 +2739,7 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
         eq("route", "unrouted"),
         eq("status", "current"),
     ];
-    let mut found: Vec<Found> = hook_search(s, store, all).ok()?;
+    let mut found: Vec<Found> = hook_search(s, store, all, deadline).ok()?;
     found.retain(|(_, f)| f["session"] == session);
     if found.is_empty() {
         return None;
