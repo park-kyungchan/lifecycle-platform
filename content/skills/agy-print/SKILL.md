@@ -18,3 +18,15 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 Three things lose an answer, all measured. A headless run ends without an answer when one read or command is refused: give every source with `--read-dir <directory>`, say in the prompt that it runs no command, and put the output of a command it needs into a file it may read. The default time is 300 seconds; pass a larger `--timeout` for long fact-checks or extractions. A prompt over 120 KiB is refused: split it by files.
 
 A bare `agy -p` leaves no record, so its tokens are lost to every measure; do not use it. A review or a design run is never started with an option that skips permission prompts. The run makes no commit, pull request, message, store action or write to the learning system. Put no credential, token, cookie or student name into the prompt.
+
+## Many pieces at once: a swarm
+
+Use a swarm when work spans many sources or files, splits into independent pieces, and a sample can judge it. For one bounded change, a single run is cheaper.
+
+Fill [swarm-brief.md](assets/swarm-brief.md) as `swarm.brief.md` in a new directory and copy only safe sources into `src/`. A pupil's data, a clone or an old branch of a repository that ever held such data never goes into `src/`.
+
+Start it with `herdr tab create --cwd <dir> --label <name> --no-focus`, then run:
+`herdr pane run <pane> "ag-a --sandbox --model gemini-4-neon-high -i '/swarm Read swarm.brief.md in this directory and do exactly that. every worker you add runs on model gemini-helium-high; only you and one worker named verifier stay on Neon; no narrator'"`
+Send Enter for the trust prompt of the directory you made.
+
+Take the draft only when `refuted` in `draft/verdict.json` is `0` and `sha256sum` of the draft equals `sha256` in that verdict. Then try it once on the real thing yourself.
