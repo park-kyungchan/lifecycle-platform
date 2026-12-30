@@ -6472,27 +6472,111 @@ fn r6_r14_cross_family_false_same_model_guarded_admitted_without_owner_word() {
     );
     h.finish();
 
-    // 2. Opus on Opus with guarded path and no word: admitted (same_family_admitted: true).
-    h.steps = VecDeque::from(vec![
+    // 2a. Opus on Opus with guarded path omitted from gate list: refused review_same_family naming it.
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
+    h.finish();
+
+    // 2b. Opus on Opus with guarded path covered by gate list: admitted (same_family_admitted: true).
+    let mut h_cov = GateHarness::new("cf-false-covered");
+    let wt_cov = h_cov.seed_work("wt");
+    std::fs::write(wt_cov.join("guarded.rs"), b"base\n").unwrap();
+    gate_put_list(&wt_cov, br#"{"paths":["gate-target.sh","guarded.rs"]}"#);
+    GateHarness::run_git(&wt_cov, &["add", "guarded.rs"]);
+    let cov_base = GateHarness::commit_at(&wt_cov, "base with covering list", None);
+    GateHarness::run_git(&wt_cov, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h_cov.clone, &["fetch", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&wt_cov, &["checkout", "--quiet", "-b", "cov-br", &cov_base]);
+    std::fs::write(wt_cov.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt_cov, &["add", "guarded.rs"]);
+    let cov_head = GateHarness::commit_at(&wt_cov, "covered guarded change", None);
+    GateHarness::run_git(
+        &h_cov.clone,
+        &["fetch", "--quiet", wt_cov.to_str().unwrap(), &cov_head],
+    );
+    let cov_prompt = h_cov
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h_cov
+        .files
+        .insert(cov_prompt.clone(), b"Review prompt\n".to_vec());
+    let cov_pol = json!({
+        "models": {"allowed": ["opus", "sonnet", "gemini-helium-high"], "never": ["*-xhigh"]},
+        "accounts": {"claude": ["/scratch/a"], "agy": ["/scratch/g"]},
+        "reviews": {"models": ["opus"], "rank": [["opus"], ["sonnet"], ["gemini-helium-*"]]},
+        "routing": {"cross_family": false},
+        "repositories": {"owner/repo": {"clone": h_cov.clone.to_str().unwrap()}},
+        "units": {"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}},
+    });
+    std::fs::write(&h_cov.policy, serde_json::to_vec(&cov_pol).unwrap()).unwrap();
+    let cov_hash = hash(b"Review prompt\n");
+    let mut cov_req = req_with("opus", Some(&cov_base), &cov_head, true, None);
+    cov_req["prompt"] = json!(cov_prompt);
+    h_cov.steps = VecDeque::from(vec![
         search_reviews(vec![]),
-        pr(&guarded_head, "OPEN", "main"),
-        start_step(
-            &guarded_head,
-            Some(&base_sha),
-            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        pr(&cov_head, "OPEN", "main"),
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{cov_head}\n{cov_hash}").as_bytes())[..40]
+            ),
+            json!({
+                "kind": "packet",
+                "head": cov_head,
+                "base": cov_base,
+                "model": "opus",
+                "effort": "high",
+                "prompt": cov_prompt,
+                "prompt_sha256": cov_hash,
+                "family": "anthropic",
+                "author_family": "anthropic",
+                "same_family_admitted": true,
+                "repository": "owner/repo",
+                "pull_request": 12,
+            }),
         ),
     ]);
-    assert_eq!(
-        execute(
-            &mut h,
-            "start",
-            &req_with("opus", Some(&base_sha), &guarded_head, true, None)
-        )
-        .unwrap()
-        .1,
-        0
+    assert_eq!(execute(&mut h_cov, "start", &cov_req).unwrap().1, 0);
+    h_cov.finish();
+
+    // 2c. More than ten uncovered guarded paths: refusal names at most ten (sorted).
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "many-br", &base_sha]);
+    std::fs::create_dir_all(wt.join("many")).unwrap();
+    for i in 1..=12 {
+        let name = format!("many/g{i:02}.rs");
+        std::fs::write(wt.join(&name), b"new\n").unwrap();
+        GateHarness::run_git(&wt, &["add", &name]);
+    }
+    let many_head = GateHarness::commit_at(&wt, "many uncovered guarded files", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &many_head],
     );
+    let mut many_pol: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    many_pol["units"]["approval"]["guarded"] = json!(["guarded.rs", "many/**"]);
+    std::fs::write(&h.policy, serde_json::to_vec(&many_pol).unwrap()).unwrap();
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &many_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    let expected: Vec<String> = (1..=10).map(|i| format!("many/g{i:02}.rs")).collect();
+    assert_eq!(detail["paths"], json!(expected));
     h.finish();
+    set_policy(&mut h, true);
 
     // 3. Opus on Opus with gate file and no word: admitted (same_family_admitted: true).
     h.steps = VecDeque::from(vec![

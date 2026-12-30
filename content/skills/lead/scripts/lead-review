@@ -381,30 +381,32 @@ if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
     if fe_hits:
         fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-def has_gate_list(gres):
-    if gres.get("unmapped") is True or gres.get("list_not_refreshed") is True:
-        return False
-    if gres.get("files"):
-        return True
-    for commit in (base, "refs/remotes/origin/main"):
-        r = run(git + ["ls-tree", "-z", commit, "--", "ci/gate-files.json"])
-        if r.returncode != 0:
-            return False
-        if r.stdout:
-            return True
-    return False
+def uncovered_guarded_paths(gres):
+    if not isinstance(guarded, list):
+        return []
+    covered = set() if (gres.get("unmapped") is True or gres.get("list_not_refreshed") is True) else set(gres.get("files") or ())
+    return sorted({pt for pt in get_all_changed_paths() if matches_guarded(guarded, [pt]) and pt not in covered})
 def check_same_family_guard(gres):
     if cross_family:
         return
-    needed = (a.author_model == model and isinstance(guarded, list)
-              and not has_gate_list(gres) and matches_guarded(guarded, get_all_changed_paths()))
-    if needed and not a.owner_word:
+    uncovered = uncovered_guarded_paths(gres)
+    if a.author_model == model and uncovered and not a.owner_word:
+        shown = ", ".join(uncovered[:10])
         fail(
             "review_same_family",
-            f"{a.author_model} wrote a guarded change on {repo}#{a.pr}; pass --owner-word <key> "
+            f"{a.author_model} wrote a guarded change on {repo}#{a.pr} not covered by ci/gate-files.json ({shown}); pass --owner-word <key> "
             f"(target {repo}#{a.pr}:same_family_review, class bypass_merge)",
         )
-    if not needed and a.owner_word:
+    certain = (
+        a.author_model != model
+        or (
+            isinstance(guarded, list)
+            and not gres.get("unmapped")
+            and not gres.get("list_not_refreshed")
+            and not uncovered
+        )
+    )
+    if a.owner_word and certain:
         print("owner_word: not needed under cross_family: false", file=sys.stderr)
 def check_store_for_admit(report_sha, prompt_sha, repair_sha, on_fail=None):
     if on_fail is None: on_fail = fail

@@ -1112,7 +1112,7 @@ class LeadReviewTest(unittest.TestCase):
         env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
         base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
         # Opus reviews Sonnet, Helium and Neon (low, medium, high) without --owner-word on both unguarded and guarded paths;
-        # Opus reviewing Opus on a guarded path needs --owner-word when no gate list exists, and none when one exists.
+        # Opus reviewing Opus on a guarded path needs --owner-word unless ci/gate-files.json covers the path.
         for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
             self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
             for author, want_role in (
@@ -1135,7 +1135,24 @@ class LeadReviewTest(unittest.TestCase):
                     self.assertNotIn("owner_word: not needed", r.stderr)
                     start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
                     self.assertEqual(start.get("owner_word"), "w-1")
-                    # With gate list: admitted without --owner-word; passing one prints a stderr line.
+                    # With gate list omitting AGENTS.md: refused without --owner-word naming AGENTS.md,
+                    # admitted with one (and does not claim it is not needed).
+                    old_out = self.cfg["adhoc_out"]
+                    self.cfg.update({"gate_files": ["other.sh"], "adhoc_out": f"Verdict: accept\n{HEAD}\n\nGate: other.sh: no\n"}); self._save()
+                    try:
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                        self.assertEqual(r.returncode, 2, (path, author, r.stderr))
+                        self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+                        self.assertIn("AGENTS.md", r.stderr)
+                        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
+                        self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                        self.assertNotIn("owner_word: not needed", r.stderr)
+                    finally:
+                        self.cfg.update({"gate_files": [], "adhoc_out": old_out}); self._save()
+                    # With gate list covering AGENTS.md: admitted without --owner-word; passing one prints a stderr line.
                     old_out = self.cfg["adhoc_out"]
                     self.cfg.update({"gate_files": ["AGENTS.md"], "adhoc_out": f"Verdict: accept\n{HEAD}\n\nGate: AGENTS.md: no\n"}); self._save()
                     try:
@@ -1161,6 +1178,15 @@ class LeadReviewTest(unittest.TestCase):
                 self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
                 self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
                 self.assertEqual(adhoc[adhoc.index("--effort") + 1], want_effort)
+        # Unrefreshed gate list on an unguarded path: do not claim owner_word is not needed.
+        self.cfg.update({"diff": "diff --git a/x.py b/x.py\n+ok\n", "gate_list_not_refreshed": True}); self._save()
+        try:
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus", "--owner-word", "w-1"], extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("owner_word: not needed", r.stderr)
+        finally:
+            self.cfg.update({"gate_list_not_refreshed": False}); self._save()
         # Neon and Fable are refused as reviewer (--model); as --author-model all Neon tiers are ranked
         # (["gemini-4-neon-*"], act-rq-ed111d8cfa00cd2f16411db4159e20d2), while Fable is refused.
         for bad_rev in ("gemini-4-neon-high", "fable"):

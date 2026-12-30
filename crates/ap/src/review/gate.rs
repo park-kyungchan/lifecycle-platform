@@ -463,25 +463,24 @@ fn parse_raw_diff(raw: &[u8]) -> Result<Vec<DiffEntry<'_>>, Failure> {
 }
 
 /// Reads the union of `ci/gate-files.json` at `base` and `origin_main` (never `head`),
-/// returning `(patterns, has_list)` per `specs/ap/review.md` R15.
+/// returning the patterns (empty when absent at both; including `ci/gate-files.json` itself
+/// whenever present at either) per `specs/ap/review.md` R15.
 fn gate_patterns_at(
     s: &mut impl System,
     clone: &str,
     base: &str,
     origin_main: &str,
-) -> Result<(BTreeSet<String>, bool), Failure> {
+) -> Result<BTreeSet<String>, Failure> {
     let mut patterns = BTreeSet::new();
-    let mut has_list = false;
     for commit in [base, origin_main] {
         if let Some(list) = read_list_at(s, clone, commit)? {
-            has_list = true;
             patterns.extend(list);
         }
     }
-    if has_list {
+    if !patterns.is_empty() {
         patterns.insert(GATE_LIST_PATH.to_owned());
     }
-    Ok((patterns, has_list))
+    Ok(patterns)
 }
 
 fn raw_diff(s: &mut impl System, clone: &str, base: &str, head: &str) -> Result<Vec<u8>, Failure> {
@@ -505,19 +504,28 @@ fn raw_diff(s: &mut impl System, clone: &str, base: &str, head: &str) -> Result<
     )
 }
 
-/// Returns `(matched_paths, has_list)` for changed paths between R15's merge base and `head`
-/// matching `guarded` or the R15 union of `ci/gate-files.json` at that base and fetched
-/// `origin/main` (reusing `fetch_and_base`, `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and
-/// `review::outside`), or a short error reason so standing same-family admission fails closed
-/// whenever `origin/main` cannot be refreshed, `base` differs from the merge base, or paths
-/// cannot be read (`specs/ap/review.md` R6, R14, R15).
+pub(super) struct GuardedMatch {
+    /// Changed paths matching `guarded`, `ci/gate-files.json`, or the R15 gate list union.
+    pub matched: Vec<String>,
+    /// Changed paths in `matched` not covered by the R15 gate list union (empty only when every
+    /// such path is matched by a readable `ci/gate-files.json` at base or fetched `origin/main`).
+    pub uncovered: Vec<String>,
+}
+
+/// Returns changed paths between R15's merge base and `head` matching `guarded`,
+/// `ci/gate-files.json`, or the R15 union of `ci/gate-files.json` at that base and fetched
+/// `origin/main`, together with the subset not covered by that union (reusing `fetch_and_base`,
+/// `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and `review::outside`), or a short error
+/// reason so standing same-family admission fails closed whenever `origin/main` cannot be
+/// refreshed, `base` differs from the merge base, or paths cannot be read (`specs/ap/review.md`
+/// R6, R14, R15).
 pub(super) fn matched_guarded_paths(
     s: &mut impl System,
     repository: &str,
     base: &str,
     head: &str,
     guarded: &[String],
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<GuardedMatch, String> {
     if !hex40(base) || !hex40(head) || base == head {
         return Err("base_or_head_invalid".to_owned());
     }
@@ -530,11 +538,11 @@ pub(super) fn matched_guarded_paths(
     if base != merge_base {
         return Err("base_differs".to_owned());
     }
-    let (gate_patterns, has_list) = gate_patterns_at(s, &clone, &merge_base, &origin_main)
+    let gate_patterns = gate_patterns_at(s, &clone, &merge_base, &origin_main)
         .map_err(|_| "gate_files_unread".to_owned())?;
     let mut patterns: BTreeSet<String> = guarded.iter().cloned().collect();
     patterns.insert(GATE_LIST_PATH.to_owned());
-    patterns.extend(gate_patterns);
+    patterns.extend(gate_patterns.iter().cloned());
     let raw = raw_diff(s, &clone, &merge_base, head).map_err(|_| "diff_failed".to_owned())?;
     let entries = parse_raw_diff(&raw).map_err(|_| "diff_unreadable".to_owned())?;
     let pattern_vec: Vec<String> = patterns.into_iter().collect();
@@ -559,13 +567,20 @@ pub(super) fn matched_guarded_paths(
     let outside_set: BTreeSet<&str> = super::outside(&pattern_vec, &path_refs)
         .into_iter()
         .collect();
-    let mut matched: BTreeSet<String> = BTreeSet::new();
-    for p in &paths {
-        if !outside_set.contains(p.as_str()) {
-            matched.insert(p.clone());
-        }
-    }
-    Ok((matched.into_iter().collect(), has_list))
+    let matched: Vec<String> = paths
+        .iter()
+        .filter(|p| !outside_set.contains(p.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let gate_pattern_vec: Vec<String> = gate_patterns.into_iter().collect();
+    let matched_refs: Vec<&str> = matched.iter().map(String::as_str).collect();
+    let uncovered = super::outside(&gate_pattern_vec, &matched_refs)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Ok(GuardedMatch { matched, uncovered })
 }
 
 fn changed_gate_files(
@@ -580,8 +595,8 @@ fn changed_gate_files(
             list_not_refreshed: true,
         });
     }
-    let (patterns, has_list) = gate_patterns_at(s, clone, &base, &origin_main)?;
-    if !has_list {
+    let patterns = gate_patterns_at(s, clone, &base, &origin_main)?;
+    if patterns.is_empty() {
         return Ok(ChangedGates {
             files: vec![],
             list_not_refreshed: false,

@@ -756,17 +756,17 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 }
 /// Checks whether a pull request (or landed packet) touches a path matching `units.approval.guarded`
 /// or the R15 union of `ci/gate-files.json`, failing closed if unreadable or unrefreshed
-/// (`specs/ap/review.md` R6, R14, R15). When `admit_with_gate_list` is `true`, a readable
-/// `ci/gate-files.json` at the base or fetched `origin/main` admits the change without a word
-/// (still failing closed on unreadable paths or unusable matched paths). Returns `None` when
-/// admitted, or `Some(detail)` describing the `review_same_family` refusal.
+/// (`specs/ap/review.md` R6, R14, R15). When `admit_covered` is `true`, only changed paths not
+/// covered by the R15 union of `ci/gate-files.json` at base and fetched `origin/main` refuse
+/// (at most ten named; absent, unreadable, unrefreshed, or unmapped covers nothing). Returns
+/// `None` when admitted, or `Some(detail)` describing the `review_same_family` refusal.
 fn guarded_path_refusal(
     s: &mut impl System,
     r: &Value,
     policy: &Value,
     model_family: &str,
     author_family: &str,
-    admit_with_gate_list: bool,
+    admit_covered: bool,
 ) -> Option<Value> {
     let check = match (
         crate::policy::approval(policy),
@@ -780,14 +780,26 @@ fn guarded_path_refusal(
         _ => Err("missing_inputs_or_approval".to_owned()),
     };
     match check {
-        Ok((_, true)) if admit_with_gate_list => None,
-        Ok((matched, _)) if matched.is_empty() => None,
-        Ok((matched, _)) => Some(json!({
-            "family": model_family,
-            "author_family": author_family,
-            "reason": "guarded_path",
-            "paths": matched,
-        })),
+        Ok(found) => {
+            let mut paths = if admit_covered {
+                found.uncovered
+            } else {
+                found.matched
+            };
+            if paths.is_empty() {
+                None
+            } else {
+                if admit_covered {
+                    paths.truncate(10);
+                }
+                Some(json!({
+                    "family": model_family,
+                    "author_family": author_family,
+                    "reason": "guarded_path",
+                    "paths": paths,
+                }))
+            }
+        }
         Err(cause) => Some(json!({
             "family": model_family,
             "author_family": author_family,
@@ -832,11 +844,12 @@ fn admit_by_owner_word_or_refuse(
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
 /// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
 /// false a look on the author's family records `same_family_admitted: true`, except that when `author_model` equals
-/// `model` and the policy has `units.approval`, a `pull_request` whose repository has a readable `ci/gate-files.json`
-/// at its base or fetched `origin/main` is admitted without a word; without a list, when the list or paths cannot be
-/// read, for an unmapped repository, or for a `packet` without a `pull_request`, changed paths must match neither
-/// `units.approval.guarded` nor the R15 gate files (else a pull request needs `owner_word` of R14 or refuses
-/// `review_same_family`, and a packet without a pull request is refused).
+/// `model` and the policy has `units.approval`, a `pull_request` is admitted without a word only when every changed
+/// path matching `units.approval.guarded` (or `ci/gate-files.json` when no list exists) is also matched by the R15
+/// union of `ci/gate-files.json` at its base and fetched `origin/main` (absent, unreadable, unrefreshed, or unmapped
+/// covers nothing; else it needs `owner_word` of R14 or refuses `review_same_family`, naming up to ten uncovered
+/// paths); for a `packet` without a `pull_request`, changed paths must match neither `units.approval.guarded` nor the
+/// R15 gate files (else refused `review_same_family`).
 /// An absent policy or member admits nothing. Reads `model`, optional `account`, policy and
 /// snapshot only, before the prompt file and any write. Returns `(same_family_admitted, derived_author_family)`.
 fn start_admission(
