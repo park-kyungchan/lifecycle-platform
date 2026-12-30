@@ -37,28 +37,25 @@ fx = json.load(open(os.environ["FAKE_DIR"] + "/journal.json"))
 args = sys.argv[1:]
 with open(os.environ["FAKE_DIR"] + "/journal_args.jsonl", "a", encoding="utf-8") as af:
     af.write(json.dumps(args) + "\\n")
+if any(f in args for f in ("--cursor", "--after-cursor", "-n")):
+    sys.exit(2)
 if fx.get("exit", 0):
     sys.stderr.write("boom\\n")
     sys.exit(fx["exit"])
-if "raw" in fx:
-    sys.stdout.write(fx["raw"])
+if "--lines=+1" in args:
+    if "oldest_raw" in fx:
+        sys.stdout.buffer.write(fx["oldest_raw"].encode("utf-8"))
+        sys.exit(0)
+    for row in fx.get("oldest", [{"__REALTIME_TIMESTAMP": "1000000000"}]):
+        sys.stdout.buffer.write((json.dumps(row, ensure_ascii=False) + "\\n").encode("utf-8"))
     sys.exit(0)
-if "--cursor" in args:
-    c = args[args.index("--cursor") + 1]
-    res = fx.get("cursor_check", [{"__CURSOR": c, "MESSAGE": "ok"}])
-    for row in res:
-        print(json.dumps(row))
-    sys.exit(0)
-if "--after-cursor" in args:
+if "--since" in args:
+    if "raw" in fx:
+        sys.stdout.buffer.write(fx["raw"].encode("utf-8"))
+        sys.exit(0)
     for row in fx.get("entries", []):
-        print(json.dumps(row))
-    if fx.get("show_cursor"):
-        print("-- cursor: " + fx["show_cursor"])
-    sys.exit(0)
-if "-n" in args and "1" in args:
-    tail = fx.get("tail", [{"__CURSOR": "c-init", "MESSAGE": "init"}])
-    for row in tail:
-        print(json.dumps(row))
+        out = row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)
+        sys.stdout.buffer.write((out + "\\n").encode("utf-8"))
     sys.exit(0)
 sys.exit(2)
 """
@@ -95,6 +92,8 @@ class _FakeMcpState:
         self.calls: list[dict] = []
         self.fail_code: int = 0
         self.use_sse: bool = False
+        self.sse_eol: str = "\n"
+        self.sse_extra: str = ""
         self.session_id: str = "sess-1"
         self.seen_sessions: list[str | None] = []
         self.send_email_wrapped: dict | None = None
@@ -135,13 +134,15 @@ def _start_fake_mcp(state: _FakeMcpState):
                 result = {"content": [{"type": "text", "text": json.dumps(wrapped)}]}
             else:
                 result = {}
-            msg = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result})
+            msg = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}, ensure_ascii=False)
             self.send_response(200)
             self.send_header("Mcp-Session-Id", state.session_id)
             if state.use_sse:
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                sse = f": heartbeat\n\nevent: message\ndata: {msg}\n\n"
+                eol = state.sse_eol
+                extra = f"{state.sse_extra}{eol}{eol}" if state.sse_extra else ""
+                sse = f": heartbeat{eol}{eol}{extra}event: message{eol}data: {msg}{eol}{eol}"
                 self.wfile.write(sse.encode("utf-8"))
             else:
                 self.send_header("Content-Type", "application/json")
@@ -178,7 +179,7 @@ class LoginAlarmTest(unittest.TestCase):
         os.chmod(self.tok_path, 0o600)
         self.cfg_path = self.dir / "config.json"
         self.write_config({"token_file": str(self.tok_path), "known_sources": ["192.0.2.10"]})
-        self.write_journal({"tail": [{"__CURSOR": "c-0", "MESSAGE": "start"}]})
+        self.write_journal({"entries": []})
         self.write_tailscale(
             status={
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
@@ -218,7 +219,7 @@ class LoginAlarmTest(unittest.TestCase):
             if c.get("method") == "tools/call" and c.get("params", {}).get("name") == "send_email"
         ]
 
-    def run_alarm(self, use_subprocess: bool = False) -> tuple[int, str, str]:
+    def run_alarm(self, use_subprocess: bool = False, now: int | None = None) -> tuple[int, str, str]:
         argv = [
             "--config", str(self.cfg_path),
             "--state-dir", str(self.state_dir),
@@ -238,9 +239,19 @@ class LoginAlarmTest(unittest.TestCase):
             return st
 
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, "fstat", side_effect=patched_fstat), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+        cm_time = mock.patch.object(self.mod.time, "time", return_value=now) if now is not None else mock.patch.dict(os.environ, {})
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, "fstat", side_effect=patched_fstat), cm_time, mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
             rc = self.mod.main(argv)
         return rc, out.getvalue(), err.getvalue()
+
+    def assert_no_cursor_flags(self) -> None:
+        log = self.dir / "journal_args.jsonl"
+        if not log.exists():
+            return
+        for line in log.read_text(encoding="utf-8").splitlines():
+            args = json.loads(line)
+            for forbidden in ("--cursor", "--after-cursor", "-n"):
+                self.assertNotIn(forbidden, args)
 
     def assert_no_secrets(self, text: str) -> None:
         for secret in (self.secret_token, self.shadow_sha256, "synthetic-shadow-line-do-not-leak", "owner-box-dest"):
@@ -271,16 +282,22 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
         state_raw = state_path.read_text(encoding="utf-8")
         self.assert_no_secrets(out + err + state_raw + mails[0]["text"])
-        self.assertTrue(json.loads(state_raw)["files"]["/etc/shadow"].startswith("hmac-sha256:"))
+        state_obj = json.loads(state_raw)
+        self.assertIsInstance(state_obj["since"], int)
+        self.assertEqual(state_obj["seen"], {})
+        self.assertNotIn("cursor", state_obj)
+        self.assertTrue(state_obj["files"]["/etc/shadow"].startswith("hmac-sha256:"))
+        self.assert_no_cursor_flags()
 
     # spec: specs/ap/login-alarm.md#R1
-    def test_events_known_vs_unknown_failed_and_cursor_retry(self) -> None:
-        self.assertEqual(self.run_alarm()[0], 0)
+    # spec: specs/ap/login-alarm.md#R2
+    def test_events_known_vs_unknown_failed_and_retry(self) -> None:
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
         self.mcp_state.calls.clear()
         # 2026-12-30T00:57:00Z -> 2026-12-30 09:57:00 KST
         ts = str(int(1798592220 * 1_000_000))
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-0", "MESSAGE": "ok"}],
             "entries": [
                 {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 192.0.2.1 port 50000 ssh2"},
                 {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": "Accepted password for root from 192.0.2.10 port 50001 ssh2"},
@@ -291,13 +308,15 @@ class LoginAlarmTest(unittest.TestCase):
             ],
         })
         self.mcp_state.fail_code = 502
-        rc, out, err = self.run_alarm()
+        rc, out, err = self.run_alarm(now=t0 + 300)
         self.assertEqual(rc, 1)
-        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-0")
+        st = json.loads((self.state_dir / "state.json").read_text())
+        self.assertEqual(st["since"], t0)
+        self.assertEqual(st["seen"], {})
         self.assert_no_secrets(out + err)
 
         self.mcp_state.fail_code = 0
-        rc, out, err = self.run_alarm()
+        rc, out, err = self.run_alarm(now=t0 + 301)
         self.assertEqual(rc, 0, out + err)
         mails = self.sent_mails()
         self.assertEqual(len(mails), 1)
@@ -307,32 +326,166 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertIn("2026-12-30 09:57:00 KST, console, ttyS0", body)
         self.assertIn("2026-12-30 09:57:00 KST, SSH, 192.0.2.10", body)
         self.assertIn("로그인 실패 3회 (출처: 192.0.2.5(2), ttyS0(1))", body)
-        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-6")
+        st = json.loads((self.state_dir / "state.json").read_text())
+        self.assertEqual(st["since"], t0 + 301)
+        self.assertEqual(set(st["seen"]), {f"c-{i}" for i in range(1, 7)})
         self.assert_no_secrets(out + err + body)
 
+        # 600 s overlap re-returns all entries; none are mailed again.
         self.mcp_state.calls.clear()
-        self.write_journal({"cursor_check": [{"__CURSOR": "c-6", "MESSAGE": "ok"}], "entries": []})
-        self.assertEqual(self.run_alarm()[0], 0)
+        self.assertEqual(self.run_alarm(now=t0 + 600)[0], 0)
+        self.assertEqual(self.sent_mails(), [])
+        args_list = [json.loads(l) for l in (self.dir / "journal_args.jsonl").read_text().splitlines()]
+        self.assertIn(f"@{t0 + 301 - 600}", args_list[-1])
+        self.assert_no_cursor_flags()
+
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R2
+    def test_rotation_reports_gap_once_with_surrounding_logins(self) -> None:
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
+        self.mcp_state.calls.clear()
+        ts_before = str((t0 + 90) * 1_000_000)
+        ts_after = str((t0 + 110) * 1_000_000)
+        self.write_journal({
+            "oldest": [{"__REALTIME_TIMESTAMP": str((t0 + 100) * 1_000_000)}],
+            "entries": [
+                {"__CURSOR": "c-b", "__REALTIME_TIMESTAMP": ts_before, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.20 port 50000 ssh2"},
+                {"__CURSOR": "c-a", "__REALTIME_TIMESTAMP": ts_after, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.21 port 50001 ssh2"},
+            ],
+        })
+        rc, out, err = self.run_alarm(now=t0 + 300)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(self.sent_mails()), 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("기록이 비었습니다", body)
+        self.assertIn("198.51.100.20", body)
+        self.assertIn("198.51.100.21", body)
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["since"], t0 + 300)
+
+        # Next run sees oldest <= since and does not emit the gap again.
+        self.mcp_state.calls.clear()
+        self.assertEqual(self.run_alarm(now=t0 + 600)[0], 0)
         self.assertEqual(self.sent_mails(), [])
 
-    def test_rotated_journal_reports_gap(self) -> None:
-        self.assertEqual(self.run_alarm()[0], 0)
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R2
+    def test_raw_u2028_between_logins_and_bad_json_object(self) -> None:
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
+        self.mcp_state.calls.clear()
+        ts = str((t0 + 10) * 1_000_000)
+        self.write_journal({
+            "entries": [
+                {"__CURSOR": "c-u1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.31 port 50000 ssh2"},
+                {"__CURSOR": "c-mid", "__REALTIME_TIMESTAMP": ts, "_UID": "1000", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "note\u2028with\u2029separators"},
+                "[1, 2, 3]",
+                {"__CURSOR": "c-u2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.32 port 50001 ssh2"},
+            ],
+        })
+        rc, out, err = self.run_alarm(now=t0 + 300)
+        self.assertEqual(rc, 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("198.51.100.31", body)
+        self.assertIn("198.51.100.32", body)
+        self.assertIn("다른 계정 기록 1건 (태그: sshd(1))", body)
+        self.assertIn("읽을 수 없는 기록 1건", body)
+        # Overlap re-read does not repeat either login or the bad line.
+        self.mcp_state.calls.clear()
+        rc, out, err = self.run_alarm(now=t0 + 600)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.sent_mails(), [])
+
+        # Corrupt oldest entry (--lines=+1) counts as unreadable and does not silence logins.
         self.mcp_state.calls.clear()
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-other", "MESSAGE": "purged"}],
-            "entries": [],
-            "tail": [{"__CURSOR": "c-tail", "MESSAGE": "tail"}],
+            "oldest_raw": "not-json\n",
+            "entries": [
+                {"__CURSOR": "c-u3", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.33 port 50002 ssh2"},
+            ],
         })
+        rc, out, err = self.run_alarm(now=t0 + 601)
+        self.assertEqual(rc, 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("198.51.100.33", body)
+        self.assertIn("읽을 수 없는 기록 1건", body)
+
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R2
+    def test_login_during_read_two_same_second_and_missing_cursor(self) -> None:
+        t0 = 1798592400
+        # First run seeds pre-start entry, leaves entry at >= t0 for the next run.
+        self.write_journal({
+            "entries": [
+                {"__CURSOR": "c-pre", "__REALTIME_TIMESTAMP": str((t0 - 10) * 1_000_000), "_UID": "0",
+                 "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.1 port 50000 ssh2"},
+                {"__CURSOR": "c-at-start", "__REALTIME_TIMESTAMP": str(t0 * 1_000_000), "_UID": "0",
+                 "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.2 port 50001 ssh2"},
+            ],
+        })
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
+        self.mcp_state.calls.clear()
+        # Next run sees c-at-start (not c-pre); no-cursor entry deduplicates by SHA-256.
+        noc = {"__REALTIME_TIMESTAMP": str((t0 + 5) * 1_000_000), "_UID": "0",
+               "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.3 port 50002 ssh2"}
+        self.write_journal({"entries": [
+            {"__CURSOR": "c-pre", "__REALTIME_TIMESTAMP": str((t0 - 10) * 1_000_000), "_UID": "0",
+             "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.1 port 50000 ssh2"},
+            {"__CURSOR": "c-at-start", "__REALTIME_TIMESTAMP": str(t0 * 1_000_000), "_UID": "0",
+             "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.2 port 50001 ssh2"},
+            noc,
+        ]})
+        self.assertEqual(self.run_alarm(now=t0 + 300)[0], 0)
+        body = self.sent_mails()[0]["text"]
+        self.assertNotIn("198.51.100.1", body)
+        self.assertIn("198.51.100.2", body)
+        self.assertIn("198.51.100.3", body)
+        # Same second second run: old entries skipped, new login written right after read is mailed once.
+        self.mcp_state.calls.clear()
+        self.write_journal({"entries": [
+            noc,
+            {"__CURSOR": "c-same-sec", "__REALTIME_TIMESTAMP": str((t0 + 300) * 1_000_000), "_UID": "0",
+             "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 198.51.100.4 port 50003 ssh2"},
+        ]})
+        self.assertEqual(self.run_alarm(now=t0 + 300)[0], 0)
+        body = self.sent_mails()[0]["text"]
+        self.assertNotIn("198.51.100.3", body)
+        self.assertIn("198.51.100.4", body)
+        # After a >15-min gap, prev_seen still suppresses c-same-sec on that run and then prunes it.
+        self.mcp_state.calls.clear()
+        self.assertEqual(self.run_alarm(now=t0 + 1300)[0], 0)
+        self.assertEqual(self.sent_mails(), [])
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["seen"], {})
+
+    # spec: specs/ap/login-alarm.md#R3
+    def test_sse_reply_with_u2028_and_cr_eol(self) -> None:
+        self.mcp_state.use_sse = True
+        self.mcp_state.sse_eol = "\r"
+        self.mcp_state.sse_extra = 'data: {"jsonrpc":"2.0","method":"log","params":{"m":"a\u2028b"}}'
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(len(self.sent_mails()), 1)
-        self.assertIn("기록이 비었습니다", self.sent_mails()[0]["text"])
-        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-tail")
+
+    # spec: specs/ap/login-alarm.md#R2
+    def test_old_cursor_state_refused_without_migration(self) -> None:
+        self.state_dir.mkdir(mode=0o700, exist_ok=True)
+        sp = self.state_dir / "state.json"
+        sp.write_text(json.dumps({"cursor": "c-0", "files": {}, "nodes": [], "lock": {}}), encoding="utf-8")
+        os.chmod(sp, 0o600)
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertIn("state:bad_state", out)
 
     def test_file_changed_absent_unreadable(self) -> None:
         self.assertEqual(self.run_alarm()[0], 0)
         self.mcp_state.calls.clear()
-        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        self.write_journal({"entries": []})
         (self.files_root / "etc/shadow").write_bytes(b"new-synthetic-shadow\n")
         (self.files_root / "etc/sudoers").unlink()
         rc, out, err = self.run_alarm()
@@ -379,7 +532,6 @@ class LoginAlarmTest(unittest.TestCase):
         self.mcp_state.calls.clear()
         ts = str(int(1798592220 * 1_000_000))
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-0"}],
             "entries": [
                 {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "10", "SYSLOG_IDENTIFIER": "sshd",
                  "MESSAGE": "Accepted keyboard-interactive/pam for root from 192.0.2.10 port 51000 ssh2"},
@@ -437,7 +589,6 @@ class LoginAlarmTest(unittest.TestCase):
         self.mcp_state.calls.clear()
         ts = str(int(1798592220 * 1_000_000))
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-0"}],
             "entries": [
                 {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
                  "MESSAGE": "Accepted publickey for root from 192.0.2.10 from 198.51.100.99 port 52000 ssh2"},
@@ -466,7 +617,6 @@ class LoginAlarmTest(unittest.TestCase):
         self.mcp_state.calls.clear()
         ts = str(int(1798592220 * 1_000_000))
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-0"}],
             "entries": [
                 {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
                  "MESSAGE": "Accepted publickey for root from 198.51.100.1 port 50000 ssh2"},
@@ -492,16 +642,17 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertIn("다른 계정 기록 2건 (태그: login(1), sshd(1))", body)
         self.assertNotIn("ttyS9", body)
         self.assertNotIn("198.51.100.4", body)
-        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-6")
+        self.assertIn("c-6", json.loads((self.state_dir / "state.json").read_text())["seen"])
         invocations = [json.loads(l) for l in (self.dir / "journal_args.jsonl").read_text().splitlines()]
-        self.assertTrue(all("--all" in args for args in invocations))
+        self.assertTrue(any("--all" in args for args in invocations))
+        self.assert_no_cursor_flags()
 
     # spec: specs/ap/login-alarm.md#R3
     def test_mail_status_must_be_int_2xx(self) -> None:
-        self.assertEqual(self.run_alarm()[0], 0)
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
         ts = str(int(1798592220 * 1_000_000))
         self.write_journal({
-            "cursor_check": [{"__CURSOR": "c-0"}],
             "entries": [
                 {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
                  "MESSAGE": "Accepted publickey for root from 198.51.100.5 port 50000 ssh2"},
@@ -510,20 +661,22 @@ class LoginAlarmTest(unittest.TestCase):
         for bad in ({"body": {"ok": True}}, {"status": "200", "body": {}}, {"status": True, "body": {}},
                     {"status": 199, "body": {}}, {"status": 300, "body": {}}):
             self.mcp_state.send_email_wrapped = bad
-            rc, out, err = self.run_alarm()
+            rc, out, err = self.run_alarm(now=t0 + 300)
             self.assertEqual(rc, 1, f"bad={bad} out={out}")
-            self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-0")
+            self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["since"], t0)
         self.mcp_state.send_email_wrapped = {"status": 201, "body": {"ok": True}}
-        rc, out, err = self.run_alarm()
+        rc, out, err = self.run_alarm(now=t0 + 300)
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-1")
+        st = json.loads((self.state_dir / "state.json").read_text())
+        self.assertEqual(st["since"], t0 + 300)
+        self.assertIn("c-1", st["seen"])
 
     # spec: specs/ap/login-alarm.md#R2
     # spec: specs/ap/login-alarm.md#R4
     def test_tailnet_partial_errors_reported_once(self) -> None:
         self.assertEqual(self.run_alarm()[0], 0)
         self.mcp_state.calls.clear()
-        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        self.write_journal({"entries": []})
         # Unnamed node + new valid node + lock change -> all reported once, exit 1.
         self.write_tailscale(
             status={
@@ -575,7 +728,7 @@ class LoginAlarmTest(unittest.TestCase):
     def test_tailnet_node_change_ignores_ingress_and_lock_keys(self) -> None:
         self.assertEqual(self.run_alarm()[0], 0)
         self.mcp_state.calls.clear()
-        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        self.write_journal({"entries": []})
         self.write_tailscale(
             status={
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
@@ -635,7 +788,7 @@ class LoginAlarmTest(unittest.TestCase):
 
     def test_units_spec_and_line_budget(self) -> None:
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 220, f"script has {len(lines)} lines")
+        self.assertLess(len(lines), 220, f"script has {len(lines)} lines")
         svc = (DEPLOY / "ap-login-alarm.service").read_text(encoding="utf-8")
         tmr = (DEPLOY / "ap-login-alarm.timer").read_text(encoding="utf-8")
         self.assertNotIn("Environment=ONT_ROLE=", svc)
