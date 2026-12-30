@@ -72,6 +72,7 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 HELD_PATHS_MAX_BYTES = 65536
 HELD_PATHS_MAX_ENTRIES = 200
+PUPIL_CHUNK_BYTES = 4 << 20
 
 
 # ---- path prefixing & table loading ----
@@ -135,12 +136,22 @@ def _reject_json_constant(token):
     raise ValueError(f"non-JSON constant: {token}")
 
 
-def load_table(path=TABLE_PATH):
+def _parse_table(path=None):
+    if path is None:
+        path = TABLE_PATH
     with open(path, "rb") as f:
         data = json.loads(f.read().decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
                           parse_constant=_reject_json_constant)
-    if not isinstance(data, dict) or set(data.keys()) != {"rows"} or not isinstance(data["rows"], list):
+    if not isinstance(data, dict) or set(data.keys()) != {"rows", "pupil_stores"} or not isinstance(data["rows"], list):
         raise ValueError("invalid table")
+    pupil_raw = data["pupil_stores"]
+    if not isinstance(pupil_raw, list) or not pupil_raw:
+        raise ValueError("missing or empty pupil_stores")
+    pupil_stores = []
+    for entry in pupil_raw:
+        if not isinstance(entry, str) or not entry or "\x00" in entry:
+            raise ValueError("invalid pupil_stores entry")
+        pupil_stores.append(entry)
     rows = []
     seen = set()
     for r in data["rows"]:
@@ -155,7 +166,35 @@ def load_table(path=TABLE_PATH):
             raise ValueError(f"invalid idle_days: {idle_days}")
         seen.add(name)
         rows.append({"name": name, "units": units, "idle_days": idle_days})
+    return rows, pupil_stores
+
+
+def _compile_pupil_patterns(pupil_stores):
+    if not pupil_stores:
+        raise ValueError("missing or empty pupil_stores")
+    raw_patterns = []
+    seen = set()
+    for s in pupil_stores:
+        if not isinstance(s, str) or not s or "\x00" in s:
+            raise ValueError("invalid pupil_stores entry")
+        b = s.encode("utf-8")
+        for cand in (b, b.replace(b"/", rb"\/")):
+            if cand not in seen:
+                seen.add(cand)
+                raw_patterns.append(cand)
+    overlap = max(len(p) for p in raw_patterns)
+    rx = re.compile(b"|".join(re.escape(p) for p in raw_patterns))
+    return rx, overlap
+
+
+def load_table(path=None):
+    rows, _ = _parse_table(path)
     return rows
+
+
+def load_pupil_stores(path=None):
+    _, pupil_stores = _parse_table(path)
+    return pupil_stores
 
 
 # ---- generic fs helpers ----
@@ -1545,6 +1584,72 @@ def is_keyfile(name):
     return low.startswith("credentials")
 
 
+# ---- pupil store text check (gate 9) ----
+
+def _file_has_pupil_store(abs_path, rx, overlap):
+    """Read a regular file in <=4 MiB pieces with `overlap` bytes carried across boundaries.
+    Returns True if any pupil store pattern matches or the file cannot be read."""
+    state, info = _open_regular_nofollow_abs(abs_path)
+    if state != "ok":
+        return True
+    fd, _ = info
+    try:
+        tail = b""
+        while True:
+            chunk = os.read(fd, PUPIL_CHUNK_BYTES)
+            if not chunk:
+                break
+            buf = tail + chunk
+            if rx.search(buf) is not None:
+                return True
+            tail = buf[-overlap:] if overlap > 0 else b""
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _unit_has_pupil_store(unit, pupil_matcher):
+    """Check every regular file in a helium/claude unit for pupil store strings.
+    Returns True when any match is found or any file/directory cannot be read."""
+    rx, overlap = pupil_matcher
+    for part in unit["paths"]:
+        try:
+            pst = os.lstat(part)
+        except OSError:
+            return True
+        if stat.S_ISLNK(pst.st_mode):
+            continue
+        if stat.S_ISREG(pst.st_mode):
+            if _file_has_pupil_store(part, rx, overlap):
+                return True
+            continue
+        if not stat.S_ISDIR(pst.st_mode):
+            return True
+        stack = [part]
+        while stack:
+            cur = stack.pop()
+            entries = lsdir(cur)
+            if entries is None:
+                return True
+            for e in entries:
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    return True
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                elif stat.S_ISREG(est.st_mode):
+                    if _file_has_pupil_store(e.path, rx, overlap):
+                        return True
+                else:
+                    return True
+    return False
+
+
 # ---- lock helpers (scripts/ap-archive:4709-4726, 4786-4817) ----
 
 # From scripts/ap-archive:4709-4726
@@ -1917,6 +2022,8 @@ def _inspect_unit(unit, open_inos):
             info["path_bad"] = True
             continue
         if stat.S_ISREG(pst.st_mode):
+            if pst.st_nlink != 1:
+                info["path_bad"] = True
             info["files"] += 1
             info["bytes"] += pst.st_size
             if is_keyfile(os.path.basename(part)):
@@ -1954,6 +2061,8 @@ def _inspect_unit(unit, open_inos):
                 if stat.S_ISDIR(est.st_mode):
                     stack.append((e.path, in_git or e.name == ".git"))
                 elif stat.S_ISREG(est.st_mode):
+                    if est.st_nlink != 1:
+                        info["path_bad"] = True
                     info["files"] += 1
                     info["bytes"] += est.st_size
                     if is_keyfile(e.name):
@@ -2054,12 +2163,18 @@ def evaluate_unit(row, unit, ctx, now_ns):
     # 8. keyfile
     if info["has_keyfile"]:
         return verdict("keyfile")
+    # 9. pupil (last, because it reads file contents)
+    if unit["kind"] in ("helium", "claude") and _unit_has_pupil_store(unit, ctx["pupil_matcher"]):
+        return verdict("pupil")
     return verdict("ok")
 
 
-def run_plan(rows, row_filter=None, now_ns=None):
+def run_plan(rows, row_filter=None, now_ns=None, pupil_stores=None):
     if now_ns is None:
         now_ns = time.time_ns()
+    if pupil_stores is None:
+        pupil_stores = load_pupil_stores()
+    pupil_matcher = _compile_pupil_patterns(pupil_stores)
     if row_filter is not None:
         selected = [r for r in rows if r["name"] == row_filter]
         if not selected:
@@ -2077,6 +2192,7 @@ def run_plan(rows, row_filter=None, now_ns=None):
         "wt_ok": wt_ok,
         "store": load_store_state(),
         "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+        "pupil_matcher": pupil_matcher,
     }
     results = []
     for row in selected:
@@ -2137,8 +2253,8 @@ def main(argv=None):
         return 2
     row_filter, as_json = parsed
     try:
-        rows = load_table()
-        selected_rows, results = run_plan(rows, row_filter=row_filter)
+        rows, pupil_stores = _parse_table()
+        selected_rows, results = run_plan(rows, row_filter=row_filter, pupil_stores=pupil_stores)
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"ap-shelf: {exc}\n")
         return 2

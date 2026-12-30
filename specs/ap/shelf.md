@@ -5,18 +5,19 @@ This first part implements only `plan`; it never writes, moves, hashes, uploads,
 
 ## Table
 
-`scripts/ap-shelf.json` holds `rows`, each with `name`, `units` (`helium`, `claude`, `runs`, `work`, `dumps`), and `idle_days`.
+`scripts/ap-shelf.json` holds `rows`, each with `name`, `units` (`helium`, `claude`, `runs`, `work`, `dumps`), and `idle_days`, plus a non-empty list `pupil_stores` of plain byte strings identifying stores of pupils' data.
 Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path for isolated tests.
 
 ## Requirements
 
-- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` only (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2).
+- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` only (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2), and a non-empty `pupil_stores` list of plain non-empty strings without NUL;
+  if `pupil_stores` is missing or empty, `ap-shelf` exits 2 before emitting any answer.
 - R2: `plan` discovers whole units for each row kind: `helium` conversations under `/root/.agy-accounts` and `/root/.gemini/antigravity-cli`;
   `claude` sessions under `/root/.claude/projects` and `/root/.codex/sessions` (never under a directory named `homes`);
   `runs` entries under `evals/intake`, closed `units` (never `_base`), `reviews` (never `reviews/kept`), and superseded `corpus-releases` (never `current`/`previous`), skipping `evals/*/cases`, `host-cases.json`, and `gate-mol*`;
   `work` directories under `/root/workspace/work` and `/root/workspace/archive`;
   and `dumps` matching `ap-pg-YYYYMMDDTHHMMSSZ.dump` excluding the newest three and those from the last day.
-- R3: Gate rule 1 (`path`) rejects any unit part that is a symlink, lies outside or equals its row root, crosses to another filesystem, cannot be stat'd, or is not a regular file/directory (or has an invalid `conversations/<sid>` symlink).
+- R3: Gate rule 1 (`path`) rejects any unit part that is a symlink, lies outside or equals its row root, crosses to another filesystem, cannot be stat'd, is not a regular file/directory, has a regular file with more than one hard link (`st_nlink != 1`), or has an invalid `conversations/<sid>` symlink.
 - R4: Gate rule 2 (`used`) rejects any unit whose newest `mtime` or `ctime` across all entries (directories and symlinks included) is younger than `idle_days`.
 - R5: Gate rule 3 (`open`, or `proc` when `/proc` is unreadable) rejects any unit with a file held open or memory-mapped by a process, a process working directory inside it, an active Antigravity session ID, a busy corpus/dump lock, or an unfinished non-empty `-wal` log.
 - R6: Gate rule 4 (`named`) rejects any unit whose path (or path prefix) is named in a systemd unit or timer, cron file, `/root/.claude/settings.json`, or a symlink in `/usr/local/bin` or `/root/.local/bin`, or when any existing source cannot be read.
@@ -27,3 +28,5 @@ Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path
 - R9: Gate rule 7 (`git`) rejects any unit containing a repository that is not clean, has a detached `HEAD`, has a stash, has a commit reachable from no remote, is a linked worktree, or has linked worktrees.
 - R10: Gate rule 8 (`keyfile`) rejects any unit containing a non-directory entry named `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.secret`, `id_rsa`, `id_ed25519`, `credentials*`, `token.json`, or `rclone.conf`.
 - R11: `ap-shelf plan [--row NAME] [--json]` writes nothing to disk, hashes no file content, and emits either per-row summary plus top 10 go and stay units, or one JSON object per line with `row`, `paths`, `bytes`, `files`, `newest` (UTC), `go`, and `reason`.
+- R12: Gate rule 9 (`pupil`) runs last, only on `helium` and `claude` units that pass every other rule: it reads every regular file in the unit in pieces of at most 4 MiB with an overlap at least as long as the longest string, searching for any `pupil_stores` string in plain bytes and JSON-escaped form (`/` as `\/`).
+  Any match or unreadable file rejects the unit with reason `pupil` and prints no matched text.

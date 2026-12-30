@@ -251,6 +251,7 @@ class TestApShelfPlan(unittest.TestCase):
                 self.st_mode = st.st_mode
                 self.st_dev = st.st_dev
                 self.st_ino = st.st_ino
+                self.st_nlink = st.st_nlink
                 self.st_size = st.st_size
                 self.st_mtime_ns = st.st_mtime_ns
                 self.st_ctime_ns = ctime_ns
@@ -491,6 +492,100 @@ class TestApShelfPlan(unittest.TestCase):
         self.assertIn("stay (top 1):", p_txt.stdout)
         after = _snapshot_tree(self.root)
         self.assertEqual(before, after)
+
+    # spec: specs/ap/shelf.md#R3
+    def test_gate1_hardlink_stays_path(self):
+        d, f = self._make_work("hardlink-unit")
+        other = self.tmp / "external-hardlink.txt"
+        os.link(str(f), str(other))
+        res = self._plan(row="work")
+        item = self._by_name(res, "hardlink-unit")
+        self.assertFalse(item["go"])
+        self.assertEqual(item["reason"], "path")
+        other.unlink()
+        res2 = self._plan(row="work")
+        item2 = self._by_name(res2, "hardlink-unit")
+        self.assertTrue(item2["go"])
+        self.assertEqual(item2["reason"], "ok")
+
+    # spec: specs/ap/shelf.md#R1
+    def test_missing_or_empty_pupil_stores_exits_2(self):
+        orig_table = json.loads(TABLE.read_text(encoding="utf-8"))
+        for bad in ({"rows": orig_table["rows"]}, {"rows": orig_table["rows"], "pupil_stores": []}):
+            bad_path = self.tmp / "bad-table.json"
+            bad_path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.shelf.load_table(str(bad_path))
+            # CLI exit 2 before any answer
+            code = (
+                "import importlib.machinery, importlib.util, sys; "
+                f"l = importlib.machinery.SourceFileLoader('s', {str(SCRIPT)!r}); "
+                "sp = importlib.util.spec_from_loader('s', l); m = importlib.util.module_from_spec(sp); l.exec_module(m); "
+                f"m.TABLE_PATH = {str(bad_path)!r}; sys.exit(m.main(['plan', '--json']))"
+            )
+            env = dict(os.environ)
+            env["AP_SHELF_ROOT"] = str(self.root)
+            env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, "")
+
+    # spec: specs/ap/shelf.md#R12
+    def test_gate9_pupil_plain_json_boundary_brain_and_clean(self):
+        # 1. Plain string in claude session
+        proj = self.root / "root/.claude/projects/-root-workspace-work-safe-proj"
+        proj.mkdir(parents=True)
+        (proj / "plain.jsonl").write_text(
+            json.dumps({"cwd": "/root/workspace/work/safe-proj", "text": "read /var/lib/academy/x"}) + "\n",
+            encoding="utf-8",
+        )
+        # 2. JSON-escaped form (\/)
+        (proj / "escaped.jsonl").write_text(
+            '{"cwd":"/root/workspace/work/safe-proj","text":"see edu-lessons\\/days\\/a"}\n',
+            encoding="utf-8",
+        )
+        # 3. Split across 4 MiB piece border
+        marker = b"/var/lib/ontology-platform/academy"
+        chunk = 4 << 20
+        prefix = b'{"cwd":"/root/workspace/work/safe-proj"}\n'
+        pad = b"a" * (chunk - len(prefix) - 10)
+        (proj / "border.jsonl").write_bytes(prefix + pad + marker + b"\n")
+        # 4. Same unit shape without any pupil store string goes
+        (proj / "clean.jsonl").write_text(
+            json.dumps({"cwd": "/root/workspace/work/safe-proj", "text": "nothing sensitive"}) + "\n",
+            encoding="utf-8",
+        )
+        cres = self._plan(row="claude")
+        for name in ("plain.jsonl", "escaped.jsonl", "border.jsonl"):
+            item = self._by_name(cres, name)
+            self.assertFalse(item["go"], name)
+            self.assertEqual(item["reason"], "pupil", name)
+        clean_item = self._by_name(cres, "clean.jsonl")
+        self.assertTrue(clean_item["go"])
+        self.assertEqual(clean_item["reason"], "ok")
+
+        # 5. Match in a file below brain/<sid> (helium)
+        sid_hit = "33333333-3333-3333-3333-333333333333"
+        sid_clean = "44444444-4444-4444-4444-444444444444"
+        cli_root = self.root / "root/.agy-accounts/acct-a/.gemini/antigravity-cli"
+        _make_agy_db(cli_root / "conversations" / f"{sid_hit}.db", "file:///root/workspace/work/safe-proj")
+        (cli_root / "brain" / sid_hit / "sub").mkdir(parents=True)
+        (cli_root / "brain" / sid_hit / "sub" / "note.txt").write_text("from /root/workspace/private/k", encoding="utf-8")
+        _make_agy_db(cli_root / "conversations" / f"{sid_clean}.db", "file:///root/workspace/work/safe-proj")
+        (cli_root / "brain" / sid_clean / "sub").mkdir(parents=True)
+        (cli_root / "brain" / sid_clean / "sub" / "note.txt").write_text("just notes", encoding="utf-8")
+        hres = self._plan(row="helium")
+        hit_item = self._by_name(hres, sid_hit)
+        self.assertFalse(hit_item["go"])
+        self.assertEqual(hit_item["reason"], "pupil")
+        self.assertTrue(self._by_name(hres, sid_clean)["go"])
+
+        # Output must print only the reason word "pupil", never matched text
+        rendered = "\n".join(json.dumps(x, separators=(",", ":")) for x in cres)
+        self.assertNotIn("/var/lib/academy", rendered)
+        self.assertNotIn("edu-lessons", rendered)
+        self.assertNotIn("ontology-platform", rendered)
+        self.assertIn('"reason":"pupil"', rendered)
 
 
 if __name__ == "__main__":
