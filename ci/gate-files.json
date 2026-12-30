@@ -58,6 +58,7 @@
     "specs/ap/check.md",
     "specs/ap/deliver.md",
     "specs/ap/door.md",
+    "specs/ap/effect-trace.md",
     "specs/ap/expect.md",
     "specs/ap/gate.md",
     "specs/ap/merge.md",
