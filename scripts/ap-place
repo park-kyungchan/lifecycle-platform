@@ -32,7 +32,7 @@ S = load("ap-shelf")  # its guards: held paths, protected worktrees, named paths
 SPACE = S._prefixed("/root/workspace")
 WORK = SPACE + "/work"
 STATE = S._prefixed("/var/lib/agent-platform/place")
-PROGRAMS = (S._prefixed("/etc/agent-platform/programs.json"), os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/host/programs.json")
+PROGRAMS = S._prefixed(os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/host/programs.json")  # of this checkout
 MAIN = "refs/remotes/origin/main"
 DAY = 86400
 SEEN_BEFORE = 20 * 3600  # the pass of the day before, whatever minute it ran
@@ -64,20 +64,43 @@ def below(path, top):
 
 
 def unpublished(at, linked=True):
-    """(files that no commit holds, targets of its links). In a worktree ignored files count too, since they go with it."""
-    files, links = [], []
+    """Files that no commit holds. In a worktree ignored files count too, since they go with it."""
+    files = []
     said = git(at, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", *(["--ignored=matching"] if linked else [])).stdout
     for entry in filter(None, said.split("\0")):
-        path = os.path.join(at, entry[3:].rstrip("/"))
-        if os.path.islink(path):
-            links.append(os.path.realpath(path))
-        made_again = os.path.basename(path) == "node_modules" or (os.path.basename(path) == "__pycache__" and entry.endswith("/"))
+        name = os.path.basename(entry[3:].rstrip("/"))
+        made_again = name == "node_modules" or (name == "__pycache__" and entry.endswith("/"))
         if not (entry[:2] == "!!" and made_again):
             files.append(entry[3:])
     for entry in filter(None, git(at, "ls-files", "-v", "-z").stdout.split("\0")):  # "status" is silent about these
         if entry[0].islower() or (entry[0] == "S" and os.path.lexists(os.path.join(at, entry[2:]))):
             files.append(entry[2:])
-    return files, links
+    return files
+
+
+def links_in(at):
+    """Where the links below a directory point, as written and at their end. Read without Git, which names neither a committed link nor one in an ignored directory."""
+    found, todo = [], [at]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as entries:
+                for e in entries:
+                    if e.is_symlink():
+                        found += [os.path.normpath(os.path.join(os.path.dirname(e.path), os.readlink(e.path))), os.path.realpath(e.path)]
+                    elif e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+        except FileNotFoundError:  # it went while it was looked at
+            pass
+    return found
+
+
+def covers(effect, path):
+    """True when a path in the text of a hold is this path or a directory above it, or a pattern that takes it in. A path ends at the first letter that is not ASCII: a Korean particle follows it without a space."""
+    for p, pattern in re.findall(r"(?=(/[A-Za-z0-9_./-]*)([*?\[{<]?))", effect.replace("~/", "/root/")):  # from each slash on, as in file:///root
+        p = p if pattern else p.rstrip("/.")
+        if p.count("/") > bool(pattern) and any(v.startswith(p) if pattern else below(v, p) for v in S._path_variants(path)):
+            return True
+    return False
 
 
 def landed(at, head, line):
@@ -143,7 +166,7 @@ def tree_keeps(at, now):
         return "used in the last day"
     proc = S.scan_proc()
     if not proc["ok"]:
-        return "the processes could not be read"
+        raise Unread("processes")
     if inodes & proc["open_inos"] or any(below(p, at) for p in proc["cwds"] | proc["map_paths"]):
         return "a process is in it"
     return None
@@ -152,7 +175,7 @@ def tree_keeps(at, now):
 class Guards:
     """What forbids a removal from outside the worktree. Whatever cannot be read forbids all of them."""
 
-    def __init__(self):
+    def __init__(self, unread=()):
         self.held, held_ok = S.load_held_paths()
         self.protected, protected_ok = S.load_protected_worktrees()
         self.named = S.scan_named()
@@ -163,7 +186,8 @@ class Guards:
                 effect, subject = S.head_field(h, "effect"), S.head_field(h, "subject")
                 self.effects.append(effect or "")
                 bare = bare or not (effect or "").strip() or (subject is not None and subject.get("object_type") != "host")
-        self.unread = [n for n, ok in (("held-paths", held_ok), ("protected-worktrees", protected_ok), ("named", self.named["ok"]), ("store", holds_ok)) if not ok]
+        self.unread = [*unread, *(n for n, ok in (("held-paths", held_ok), ("protected-worktrees", protected_ok), ("named", self.named["ok"]), ("store", holds_ok),
+                                                  ("processes", S.scan_proc()["ok"])) if not ok)]
         self.all = "could not be read: " + ", ".join(self.unread) if self.unread else "a hold names no path" if bare else None
 
     def keeps(self, at, repo):
@@ -173,13 +197,8 @@ class Guards:
             return "a held path"
         if S.is_named([at], self.named):
             return "a unit, a cron file or an installed link names it"
-        up, tops = at, []
-        while up != SPACE:
-            up = os.path.dirname(up)
-            tops += S._path_variants(up)
-        above = re.compile("(?:" + "|".join(map(re.escape, tops)) + r")(?!/?[\w-]|/?\.\w)")  # a directory above it itself, not another path in there
-        if any(S.effect_matches(os.path.basename(p), p, self.effects) for p in (at, repo)) or any(above.search(e) for e in self.effects):
-            return "a hold names it, its repository or a directory above it"
+        if any(S.effect_matches(os.path.basename(p), p, self.effects) or any(covers(e, p) for e in self.effects) for p in (at, repo)):
+            return "a hold names it, its repository or a directory above one of them"
         return None
 
 
@@ -194,8 +213,8 @@ def repositories():
 
 
 def look(repo):
-    """Every linked worktree of a repository as a row, with the targets of its links; and what the repository alone holds."""
-    rows, links = [], []
+    """Every linked worktree of a repository as a row, and what the repository alone holds."""
+    rows = []
     entries = [dict((x.split(" ", 1) + [""])[:2] for x in e.split("\0") if x) for e in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0") if e.strip("\0")]
     line = set(out(repo, "rev-list", "--first-parent", MAIN, ok=(0, 128)).split())  # none without an origin/main
     for w in entries[1:]:
@@ -208,8 +227,7 @@ def look(repo):
             elif not os.path.isdir(at):
                 row["why"] = "its directory is not there"
             else:
-                files, to = unpublished(at)
-                links += [(at, t) for t in to]
+                files = unpublished(at)
                 state = landed(at, head, line) if line else None
                 here = out(at, "rev-list", "--count", head, "--not", "--remotes")
                 why = [f"{len(files)} files in no commit"] * bool(files) + [f"{here} commits only here"] * (here != "0" and not state)
@@ -219,7 +237,7 @@ def look(repo):
         except (Unread, OSError, subprocess.SubprocessError) as e:
             row.update(kind="half", why=f"could not be read: {e}")
     try:
-        files, _ = unpublished(repo, linked=False)
+        files = unpublished(repo, linked=False)
         if files:
             rows.append({"kind": "half", "path": repo, "why": f"{len(files)} files in no commit"})
         alone = set(out(repo, "rev-list", "--branches", "--not", "--remotes").split())
@@ -230,12 +248,13 @@ def look(repo):
             rows.append({"kind": "no_copy", "path": repo, "why": ", ".join(why)})
     except (Unread, OSError, subprocess.SubprocessError) as e:
         rows.append({"kind": "half", "path": repo, "why": f"could not be read: {e}"})
-    return rows, links
+    return rows
 
 
 def strangers():
     """Names in work/ that the table of programs does not know."""
-    table = json.load(open(next(p for p in PROGRAMS if os.path.exists(p)), encoding="utf-8"))
+    with open(PROGRAMS, encoding="utf-8") as f:
+        table = json.load(f)
     known = set(BESIDE)
     for p in table:
         for d in (p["directory"], *p.get("also", ())):
@@ -246,13 +265,15 @@ def strangers():
 
 
 def without_copy():
-    """The gaps that the last nightly run of ap-private-copy named itself."""
+    """The gaps that the last nightly run of ap-private-copy named itself. Unread unless that run went well but for its gaps."""
     said = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "cat", "-u", "ap-private-copy.service", "--since", "-26h"],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True).stdout
-    if "private-copy: " not in said and " files equal" not in said:
-        raise Unread("no nightly copy in the last 26 hours")
-    named = re.findall(r"^private-copy: gap \d+ uncovered: (.+)$", said, re.M)
-    return [{"kind": "no_copy", "path": g, "why": "in no nightly copy"} for g in (named[-1].split(", ") if named else ())]
+    run = re.split(r"^Starting ap-private-copy\.service", said, flags=re.M)[-1]
+    told = re.findall(r"^private-copy: (?:gap \d+ uncovered: (.+)|.*)$", run, re.M)  # an empty one is a failure
+    for g in (g for gaps in told if gaps for g in gaps.split(", ")):
+        yield {"kind": "no_copy", "path": g, "why": "in no nightly copy"}
+    if not (all(told) if told else re.search(r"^Finished ap-private-copy\.service", run, re.M)):
+        raise Unread("no whole nightly copy in the last 26 hours")
 
 
 def survey(before, now, may_remove):
@@ -260,28 +281,32 @@ def survey(before, now, may_remove):
     rows, links, unread, failed = [], [], [], False
     for repo in repositories():
         try:
-            r, l = look(repo)
-            rows, links = rows + r, links + l
+            mine = look(repo)
+            rows += mine
+            links += [(at, to) for at in sorted({repo, *(r["path"] for r in mine)}) for to in links_in(at)]
         except (Unread, OSError, subprocess.SubprocessError):
             unread.append(repo)
+    guards = Guards(unread)  # a link into any worktree may stand in a repository that could not be read
+    unread = guards.unread
     for name, read in (("programs", strangers), ("copies", without_copy)):
         try:
-            rows += read()
+            for r in read():
+                rows.append(r)
         except Exception:  # the list says what it does not know; it never stops the rest
             unread.append(name)
-    guards = Guards()
     since = {(r["path"], r["head"]): r["since"] for r in before.get("rows", ()) if r.get("since")}
-    refused = {(r["path"], r["head"]) for r in before.get("rows", ()) if r["why"] == REFUSED}
+    refused = {(r["path"], r["head"]) for r in before.get("rows", ()) if r.get("refused")}
     for r in rows:
         if r["kind"] == "landed":
             r["since"] = since.get((r["path"], r["head"]), now)
             try:
-                r["why"] = r["why"] or stays(r, guards, links, now) or (REFUSED if (r["path"], r["head"]) in refused else "")
+                r["refused"] = (r["path"], r["head"]) in refused  # also when another reason comes first today
+                r["why"] = r["why"] or stays(r, guards, links, now) or (REFUSED if r["refused"] else "")
                 if may_remove and not r["why"] and not failed:  # at once: what was just looked at is seconds old
                     failed = not remove(r, now)
             except (Unread, OSError, subprocess.SubprocessError) as e:
                 r["why"] = f"could not be read: {e}"
-    return rows, unread + guards.unread, failed
+    return rows, unread, failed
 
 
 def stays(r, guards, links, now):
@@ -305,7 +330,10 @@ def note(line):
 def remove(r, now):
     """Looks once more, writes the way back down, removes. False when Git did not do it."""
     at, repo = r["path"], r["repository"]
-    if out(at, "rev-parse", "HEAD") != r["head"] or unpublished(at)[0]:
+    r["why"] = Guards().keeps(at, repo)  # a hold may have been set since the pass began
+    if r["why"]:
+        return True
+    if out(at, "rev-parse", "HEAD") != r["head"] or unpublished(at):
         r["why"] = "changed while it was looked at"
         return True
     line = {"at": stamp(now), "act": "going", "path": at, "head": r["head"], "branch": r["branch"],
@@ -314,7 +342,7 @@ def remove(r, now):
     ran = subprocess.run(["git", "-C", repo, "worktree", "remove", at], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", env=S._git_env())
     done = ran.returncode == 0 and not os.path.lexists(at)
     note({**line, "act": "gone"} if done else {**line, "act": "failed", "said": ran.stderr.strip()[:500]})
-    r["why"] = "gone" if done else REFUSED
+    r["why"], r["refused"] = "gone" if done else REFUSED, not done
     return done
 
 

@@ -15,6 +15,7 @@ TimeoutStartSec=3600
 UMask=0077
 Environment=TZ=UTC
 Environment=HOME=/root
+Environment=ONT_ROLE=verifier
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 StateDirectory=agent-platform/place
 StateDirectoryMode=0700

@@ -501,6 +501,7 @@ fn every_service_names_its_role() {
         ("ap-storage-check", "verifier"),
         ("ap-observatory-record", "verifier"),
         ("ap-morning", "verifier"),
+        ("ap-place", "verifier"),
         ("ap-observatory-page", "none"),
         ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
@@ -547,7 +548,6 @@ fn every_service_names_its_role() {
                 | "ap-door"
                 | "ap-dashboard-feed"
                 | "ap-login-alarm"
-                | "ap-place"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;

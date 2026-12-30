@@ -15,7 +15,10 @@ from test_ap_shelf import _make_fake_ont, _obj  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "ap-place"
 HOST = {"object_type": "host", "native_key": "local"}
+PROGRAMS = f"{REPO}/host/programs.json".lstrip("/")
 PAST, NEVER = "2026-01-01", "2999-01-01"
+START, FINISHED = "Starting ap-private-copy.service - Nightly copy...", "Finished ap-private-copy.service - Nightly copy."
+EQUAL = "small: sent x, 9 bytes; fetched, decrypted, 1 of 1 files equal"
 
 
 class Place(unittest.TestCase):
@@ -30,11 +33,12 @@ class Place(unittest.TestCase):
             (self.root / d).mkdir(parents=True)
         self.bin.mkdir()
         (self.root / "proc/self/mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")
-        self.json("etc/agent-platform/programs.json", [{"name": "host", "directory": "/root/workspace/work/host", "also": []}])
+        (self.root / PROGRAMS).parent.mkdir(parents=True)
+        self.json(PROGRAMS, [{"name": "host", "directory": "/root/workspace/work/host", "also": []}])
         self.held()
         self.json("etc/agent-platform/protected-worktrees.json", {"paths": []})
         _make_fake_ont(self.bin)
-        self.nightly("small: sent x, 9 bytes; fetched, decrypted, 1 of 1 files equal")
+        self.nightly(START, EQUAL, FINISHED)
         self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.tmp), "AP_SHELF_ROOT": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
                     **{f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "T"), ("EMAIL", "t@example.invalid"))}}
         self.main = self.space / "platforms/lp"
@@ -51,6 +55,7 @@ class Place(unittest.TestCase):
         p.chmod(0o644)
 
     def nightly(self, *lines):
+        """What journalctl says; a run that ended 0 has a line "Finished" of systemd's."""
         (self.bin / "journalctl").write_text("#!/bin/sh\ncat <<'E'\n" + "\n".join(lines) + "\nE\n")
         (self.bin / "journalctl").chmod(0o755)
 
@@ -200,8 +205,12 @@ class Place(unittest.TestCase):
     # spec: specs/ap/place.md#R3
     def test_a_hold_keeps_what_it_names_and_a_bare_one_keeps_all(self):
         at = self.tree("one")
-        names = "a hold names it, its repository or a directory above it"
+        names = "a hold names it, its repository or a directory above one of them"
         for effect, subject, why in (("nothing moves in /root/workspace/work/host", HOST, names), ("Freeze: /root/workspace/work.", HOST, names),
+                                     ("/root/workspace/work는 건드리지 않는다", HOST, names),  # "do not touch work": the particle stands at the path
+                                     ("/root/workspace/work/host/wt에서 멈춘다", HOST, names), ("nothing is deleted below /root", HOST, names),
+                                     ("keep ~/workspace/work/", HOST, names), ("see file:///root/workspace/work", HOST, names), ("no change of /root/workspace/work/host/wt/on*", HOST, names),
+                                     ("freeze /root/workspace/platforms", HOST, names),  # its repository lies there
                                      ("the worktree one", HOST, names), ("lp AGENTS.md and README.md", None, names), ("", HOST, "a hold names no path"),
                                      ("stop", {"object_type": "finding", "native_key": "f"}, "a hold names no path")):
             with self.subTest(effect):
@@ -209,7 +218,7 @@ class Place(unittest.TestCase):
                 self.two_days()
                 self.assertEqual((at.exists(), self.rows()["one"]["why"]), (True, why))
         _make_fake_ont(self.bin, holds=[_obj("hold", "h", {"status": "released", "effect": "", "subject": HOST}),
-                                        _obj("hold", "i", {"status": "active", "effect": "no change of /root/workspace/work/host/wt/other", "subject": HOST})])
+                                        _obj("hold", "i", {"status": "active", "effect": "no change of /root/workspace/work/host/wt/other, /root/workspace/tools/* and specs/*; /root/workspace/work/host/wt/on은 둔다", "subject": HOST})])
         self.two_days()
         self.assertFalse(at.exists())
 
@@ -223,6 +232,50 @@ class Place(unittest.TestCase):
         (self.root / "var/lib/agent-platform/archive/held-paths.json").unlink()
         r = self.two_days()
         self.assertEqual((r.returncode, at.exists(), self.rows()["one"]["why"]), (1, True, "could not be read: held-paths"))
+        self.held()
+        (self.root / "proc/43").mkdir()
+        (self.root / "proc/43/fd").write_text("")
+        r = self.two_days()
+        self.assertEqual((r.returncode, at.exists(), self.rows()["one"]["why"]), (1, True, "could not be read: processes"))
+        (self.root / "proc/43/fd").unlink()
+        broken = self.space / "platforms/broken"
+        (broken / ".git").mkdir(parents=True)
+        r = self.two_days()
+        self.assertEqual((r.returncode, at.exists(), self.rows()["one"]["why"]), (1, True, f"could not be read: {broken}"))
+
+    # spec: specs/ap/place.md#R3
+    def test_a_link_into_a_worktree_keeps_it_wherever_the_link_stands(self):
+        at = {n: self.tree(n) for n in "control unread within committed chained trunk".split()}
+        for n in at:
+            (at[n] / "node_modules").mkdir()
+        holder = {n: self.tree(f"h-{n}", land=None) for n in ("unread", "within", "committed", "chained")}
+        (holder["unread"] / "node_modules").symlink_to(at["unread"] / "node_modules")
+        (self.own(holder["unread"]) / "index").write_text("damaged")
+        (holder["within"] / "out/deep").mkdir(parents=True)
+        (holder["within"] / "out/deep/x").symlink_to(at["within"] / "node_modules")
+        (holder["committed"] / "ln").symlink_to("../committed/node_modules")
+        self.commit(holder["committed"], "a link")
+        (at["chained"] / "node_modules/x").symlink_to(self.tmp)
+        (holder["chained"] / "node_modules").symlink_to(at["chained"] / "node_modules/x")
+        (self.main / "node_modules").symlink_to(at["trunk"] / "node_modules")
+        r = self.two_days()
+        self.assertEqual({n for n in at if not at[n].exists()}, {"control"}, r.stderr)
+        for n in holder:
+            self.assertEqual(self.rows()[n]["why"], "a link of another worktree points into it")
+        self.assertTrue(self.rows()["h-unread"]["why"].startswith("could not be read"))
+
+    # spec: specs/ap/place.md#R5
+    def test_a_hold_set_while_a_pass_runs_stops_the_removals_that_are_left(self):
+        trees = [self.tree(n) for n in ("one", "two")]
+        real = shutil.which("git")
+        _make_fake_ont(self.bin, holds=[_obj("hold", "h", {"status": "active", "effect": "freeze /root/workspace/work", "subject": HOST})])
+        (self.bin / "ont-data.json").rename(self.bin / "frozen.json")
+        _make_fake_ont(self.bin)
+        (self.bin / "git").write_text(f'#!/bin/sh\ncase "$*" in *"worktree remove"*) cp {self.bin}/frozen.json {self.bin}/ont-data.json;; esac\nexec {real} "$@"\n')
+        (self.bin / "git").chmod(0o755)
+        r = self.two_days()
+        self.assertEqual([t.exists() for t in trees], [False, True], r.stderr)
+        self.assertEqual(self.rows()["two"]["why"], "a hold names it, its repository or a directory above one of them")
 
     # spec: specs/ap/place.md#R4
     def test_nothing_goes_before_the_day_nor_on_the_first_sight(self):
@@ -256,6 +309,10 @@ class Place(unittest.TestCase):
         self.assertEqual([self.rows()[n]["why"] for n in ("one", "two")], ["git worktree remove failed", ""])
         self.assertEqual(json.loads((self.state / "gone.jsonl").read_text().splitlines()[-1])["said"], "refused")
         (self.bin / "git").unlink()  # the cause may have gone, but nobody has looked at it
+        _make_fake_ont(self.bin, fail=True)  # a pass that keeps it for another reason does not forget it
+        self.run_it("pass", "--from", PAST)
+        self.assertEqual(self.rows()["one"]["why"], "could not be read: store")
+        _make_fake_ont(self.bin)
         self.assertEqual((self.run_it("pass", "--from", PAST).returncode, [t.exists() for t in trees]), (0, [True, False]))
         self.assertEqual(self.rows()["one"]["why"], "git worktree remove failed")
 
@@ -265,7 +322,7 @@ class Place(unittest.TestCase):
         self.git(self.main, "worktree", "add", "-q", "--detach", str(self.tmp / "away"), "origin/main")
         (self.work / "zz-odd").mkdir()
         odd = f"{self.work}/zz-odd"
-        self.nightly("small: sent x, 9 bytes; fetched, decrypted, 1 of 1 files equal", f"private-copy: gap 2 uncovered: <academy directory>, {odd}")
+        self.nightly(START, "private-copy: gap 1 uncovered: /of/the/run/before", START, f"private-copy: gap 2 uncovered: <academy directory>, {odd}", EQUAL)
         self.tree("apart", land=None)
         (self.main / "b.txt").write_text("b\n")
         self.commit(self.main, "main goes on")
@@ -282,6 +339,7 @@ class Place(unittest.TestCase):
         self.assertEqual(rows[("foreign", space + "work/zz-odd")], "no program owns it")
         self.assertEqual(rows[("no_copy", space + "work/zz-odd")], "in no nightly copy")
         self.assertEqual(rows[("no_copy", "<academy directory>")], "in no nightly copy")
+        self.assertNotIn(("no_copy", "/of/the/run/before"), rows)
         self.assertEqual(rows[("foreign", "away")], "a worktree outside work/")
         self.assertEqual(rows[("half", space + "platforms/lp")], "1 files in no commit")
         self.assertEqual(rows[("no_copy", space + "platforms/lp")], "1 branches with commits only here")
@@ -290,16 +348,26 @@ class Place(unittest.TestCase):
 
     # spec: specs/ap/place.md#R6
     def test_the_list_says_what_it_could_not_read(self):
-        (self.root / "etc/agent-platform/programs.json").write_text("{")
+        (self.root / PROGRAMS).write_text("{")
         self.nightly()
         r = self.run_it("pass", "--from", NEVER)
         self.assertEqual((r.returncode, json.loads(r.stdout)["unread"]), (1, ["programs", "copies"]))
+
+    # spec: specs/ap/place.md#R6
+    def test_a_nightly_copy_that_failed_is_not_read_as_one_without_gaps(self):
+        gap = "private-copy: gap 1 uncovered: /a/gap"
+        for lines, gaps in ((("private-copy: gap_root_unreadable: /x", EQUAL), []), (("private-copy: busy",), []), ((EQUAL,), []), ((), []),
+                            (("private-copy: small: send_failed", gap), ["/a/gap"])):
+            with self.subTest(lines):
+                self.nightly(START, EQUAL, FINISHED, START, *lines)
+                found = json.loads(self.run_it("--json").stdout)
+                self.assertEqual((found["unread"], [r["path"] for r in found["rows"] if r["why"] == "in no nightly copy"]), (["copies"], gaps))
 
     # spec: specs/ap/place.md#R7
     def test_the_units(self):
         svc, tmr = ((REPO / "deploy" / f"ap-place.{x}").read_text().splitlines() for x in ("service", "timer"))
         self.assertRegex("\n".join(svc), r"(?m)^ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 20\d\d-\d\d-\d\d$")
-        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "PrivateTmp=yes", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
+        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "PrivateTmp=yes", "Environment=ONT_ROLE=verifier", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
             self.assertEqual(svc.count(line), 1, line)
         self.assertEqual([x for x in tmr if x.startswith("OnCalendar=")], ["OnCalendar=*-*-* 21:15:00 UTC"])
 
