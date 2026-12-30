@@ -24,7 +24,7 @@ class R93CausesTest(unittest.TestCase):
     # spec: specs/ap/run.md#R93
     def test_r93_causes_table_matches_spec(self):
         spec = (REPO / "specs" / "ap" / "run.md").read_text(encoding="utf-8")
-        r93 = next(line for line in spec.splitlines() if line.startswith("- R93:"))
+        r93 = " ".join(re.search(r"^- R93:.*(?:\n  .*)*", spec, re.M).group(0).split())
         spec_pairs = []
         for level in ("place", "stage", "launch", "model", "patch", "ours"):
             rest = r93.split(f"`{level}` \u2014 ", 1)[1]

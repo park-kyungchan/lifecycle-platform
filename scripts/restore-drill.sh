@@ -22,7 +22,7 @@
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
 #      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed),
-#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only; second ExecStart= of ap-live-copy.service), runs only checks,
+#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only; ExecStartPost= of ap-live-copy.service), runs only checks,
 #      /dev/shm directory, ephemeral key import, stream verification of the newest live-copy-*.tar.gz.gpg from
 #      <remote>:vps-live-copy-enc (remote size/MD5, filename SHA-256 prefix, RESTORE.txt, archive-state/log.jsonl
 #      and host-state/ without unpacking to disk), cleanup, and one JSON line (no eval_run; failing live_copy_old

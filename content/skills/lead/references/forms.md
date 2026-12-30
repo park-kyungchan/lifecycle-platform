@@ -65,3 +65,7 @@ It answers from facts read today: what is true now and where that is shown; who 
 - `라우팅` (reading: "routing"): which file a reader is sent to, or which model a task goes to.
 - `컷오버` (reading: "cutover"): moving live consumers to the new thing, after checking each consumer and the way back.
 - `지표` or KPI (reading: "indicator"): write it as a criterion.
+
+## A specification rule
+
+Before the commit run `python3 ci/check-spec-trace.py --wrap`: it breaks the long lines that this change brings after their sentences, and no other line. A rule then shows only its changed sentences in the next diff, and two branches on one rule seldom conflict.
