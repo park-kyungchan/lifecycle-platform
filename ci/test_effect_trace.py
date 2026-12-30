@@ -196,15 +196,22 @@ class EffectTraceTest(unittest.TestCase):
         self.assertIsNone(by_id[edu_id]["session"])
         self.assertEqual(by_id[edu_id]["channel"], "alimtalk")
         self.assertEqual(by_id[edu_id]["end"], "sent")
+        self.assertRegex(by_id[sms_id]["to_hmac"], r"^[0-9a-f]{64}$")
         self.assertTrue(any("PC" in line for line in data["cannot_see"]))
         self.assertTrue(any("root" in line for line in data["cannot_see"]))
+        self.assertTrue(any("line-ctl send" in line and "phone-approve" in line for line in data["cannot_see"]))
 
-        # Default text output: <= 4 lines per effect and no PII.
+        # Default text output: <= 4 lines per effect, 12-hex digest, reason label, and no PII.
         txt_res = self._run()
         self.assertEqual(txt_res.returncode, 0, txt_res.stderr)
         for leaked in (INVENTED_PHONE, INVENTED_PHONE_DIGITS, INVENTED_NAME, INVENTED_LINE_ID, INVENTED_TEXT, INVENTED_PUPIL, "FakeOwner"):
             self.assertNotIn(leaked, txt_res.stdout)
         self.assertIn("no session found", txt_res.stdout)
+        self.assertIn("receiver named by the owner (number or address): yes", txt_res.stdout)
+        self.assertIn("receiver named by the owner (number or address): no", txt_res.stdout)
+        self.assertNotIn("receiver named by the owner:", txt_res.stdout)
+        self.assertRegex(txt_res.stdout, r"to=hmac-sha256:[0-9a-f]{12}(?:\s|$)")
+        self.assertNotRegex(txt_res.stdout, r"to=hmac-sha256:[0-9a-f]{13}")
         effect_lines = [ln for ln in txt_res.stdout.splitlines() if ln.startswith(("who wanted:", "who did:", "what:", "end:"))]
         self.assertEqual(len(effect_lines), 12)  # 3 effects * 4 lines
 
@@ -287,23 +294,180 @@ class EffectTraceTest(unittest.TestCase):
 
     # spec: specs/ap/effect-trace.md#R1
     # spec: specs/ap/effect-trace.md#R2
-    def test_absent_ledgers_and_nonempty_wal_warning(self):
+    def test_line_live_wal_shm_no_wal_and_wal_without_shm(self):
         self.phone_journal.unlink(missing_ok=True)
         self.edu_attempts.unlink(missing_ok=True)
         conn = self._make_line_db([("44444444-5555-6666-7777-888888888888", INVENTED_LINE_ID, "push", INVENTED_TEXT, 1798449500000, "sent")], keep_wal=True)
         try:
+            # 1) Live -wal and -shm: mode=ro reads newest uncheckpointed row with no warning and writes nothing.
             before = snapshot_tree(self.root)
             res = self._run("--json")
             after = snapshot_tree(self.root)
+            # Snapshot db + -wal (no -shm) for case 3 before closing writer.
+            no_shm_db = self.root / "line" / "no-shm.sqlite"
+            no_shm_db.write_bytes(self.line_db.read_bytes())
+            Path(str(no_shm_db) + "-wal").write_bytes(Path(str(self.line_db) + "-wal").read_bytes())
         finally:
             conn.close()
-        self.assertEqual(res.returncode, 0)
-        self.assertEqual(before, after)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # SQLite mode=ro creates no new file and leaves .sqlite and -wal untouched;
+        # a separate reader process updates only the WAL read-mark inside existing -shm (same size/mode).
+        shm_key = "line/queue.sqlite-shm"
+        self.assertEqual(set(before), set(after))
+        self.assertEqual({k: v for k, v in before.items() if k != shm_key}, {k: v for k, v in after.items() if k != shm_key})
+        self.assertEqual((before[shm_key][0], before[shm_key][2]), (after[shm_key][0], after[shm_key][2]))
         data = json.loads(res.stdout)
         self.assertTrue(any("phone-journal" in u for u in data["unavailable"]))
         self.assertTrue(any("edu-attempts" in u for u in data["unavailable"]))
-        self.assertTrue(any("-wal" in u for u in data["unavailable"]))
-        self.assertEqual(len(data["effects"]), 1)
+        self.assertFalse(any("-wal" in u for u in data["unavailable"]))
+        self.assertEqual(
+            {e["id"] for e in data["effects"]},
+            {"44444444-5555-6666-7777-888888888888", "11111111-2222-3333-4444-555555555599"},
+        )
+
+        # 2) No -wal (clean close): immutable=1 reads all rows with no warning and writes nothing.
+        self.assertFalse(Path(str(self.line_db) + "-wal").exists())
+        before = snapshot_tree(self.root)
+        res2 = self._run("--json")
+        after = snapshot_tree(self.root)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(before, after)
+        data2 = json.loads(res2.stdout)
+        self.assertFalse(any("-wal" in u for u in data2["unavailable"]))
+        self.assertEqual(len(data2["effects"]), 2)
+
+        # 3) -wal without -shm: immutable=1 warns and creates no -shm file.
+        before = snapshot_tree(self.root)
+        res3 = subprocess.run([
+            sys.executable, "-I", "-B", str(SCRIPT),
+            "--since", "2026-12-28T00:00:00Z",
+            "--phone-journal", str(self.phone_journal),
+            "--phone-proposals", str(self.phone_proposals),
+            "--line-db", str(no_shm_db),
+            "--edu-attempts", str(self.edu_attempts),
+            "--claude-dir", str(self.claude_dir),
+            "--agy-home", str(self.agy_home),
+            "--json",
+        ], capture_output=True, text=True, check=False)
+        after = snapshot_tree(self.root)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        self.assertEqual(before, after)
+        self.assertFalse(Path(str(no_shm_db) + "-shm").exists())
+        data3 = json.loads(res3.stdout)
+        self.assertTrue(any("-wal" in u for u in data3["unavailable"]))
+        self.assertEqual([e["id"] for e in data3["effects"]], ["44444444-5555-6666-7777-888888888888"])
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_prescan_skips_unrelated_prioritizes_ledger_and_checks_trunc_and_boundary(self):
+        loader = importlib.machinery.SourceFileLoader("ap_effect_trace", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        lid = "f1e2d3c4-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T12:00:00Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        # Unrelated session + read-only connector session must be skipped.
+        p_skip = self.claude_dir / "proj" / "skip.jsonl"
+        p_read = self.claude_dir / "proj" / "read-only.jsonl"
+        write_jsonl(p_skip, [{"type": "user", "timestamp": "2026-12-28T12:10:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "hello"}}])
+        write_jsonl(p_read, [{"type": "assistant", "timestamp": "2026-12-28T12:11:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "mcp__gmail__get_message", "input": {}}]}}])
+        # Newer connector-only session must be scanned AFTER older ledger-id sessions.
+        p_conn = self.claude_dir / "proj" / "conn-newer.jsonl"
+        write_jsonl(p_conn, [
+            {"type": "assistant", "timestamp": "2026-12-28T12:12:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "mcp__gmail__send_message", "input": {"to": INVENTED_EMAIL}}]}},
+            {"type": "user", "timestamp": "2026-12-28T12:12:05Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": json.dumps({"ok": True, "messageId": "m1"})}]}},
+        ])
+        # Ledger id placed strictly across the 1 MiB prescan block boundary (preceded by a space for TOKEN_RE).
+        p_bound = self.claude_dir / "proj" / "boundary-id.jsonl"
+        row_tpl = {"type": "user", "timestamp": "2026-12-28T12:00:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": ""}]}}
+        prefix_len = len(json.dumps(row_tpl).split('""', 1)[0]) + 1
+        row_tpl["message"]["content"][0]["content"] = "x" * (mod.PRESCAN_BLOCK - prefix_len - len(lid) // 2 - 1) + " " + lid
+        write_jsonl(p_bound, [row_tpl])
+        self.assertEqual(p_bound.read_bytes()[mod.PRESCAN_BLOCK - len(lid) // 2:mod.PRESCAN_BLOCK - len(lid) // 2 + len(lid)], lid.encode("utf-8"))
+        # Truncated AGY transcript where ledger id lives only in transcript_full.jsonl.
+        p_agy = self._make_agy(
+            "agy-trunc-id",
+            [{"type": "GENERIC", "created_at": "2026-12-28T12:00:02Z", "step_index": 0, "truncated_fields": ["content"], "content": "cut"}],
+            [],
+            full_rows=[{"type": "GENERIC", "created_at": "2026-12-28T12:00:02Z", "step_index": 0, "content": f"id={lid}"}],
+        )
+        os.utime(p_conn, (1798460000, 1798460000))
+        os.utime(p_bound, (1798459500, 1798459500))
+        os.utime(p_agy, (1798459400, 1798459400))
+
+        order = []
+        orig_cc, orig_agy = mod._scan_claude, mod._scan_agy
+        def wrap_cc(path, sid, *a, **kw):
+            order.append(sid)
+            return orig_cc(path, sid, *a, **kw)
+        def wrap_agy(path, cid, *a, **kw):
+            order.append(cid)
+            return orig_agy(path, cid, *a, **kw)
+        mod._scan_claude, mod._scan_agy = wrap_cc, wrap_agy
+        from io import StringIO
+        buf, old = StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc = mod.main([
+                "--since", "2026-12-28T00:00:00Z",
+                "--phone-journal", str(self.phone_journal),
+                "--phone-proposals", str(self.phone_proposals),
+                "--line-db", str(self.line_db),
+                "--edu-attempts", str(self.edu_attempts),
+                "--claude-dir", str(self.claude_dir),
+                "--agy-home", str(self.agy_home),
+                "--json",
+            ])
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ["boundary-id", "agy-trunc-id", "conn-newer"])
+        self.assertNotIn("skip", order)
+        self.assertNotIn("read-only", order)
+        by_id = {e["id"]: e for e in json.loads(buf.getvalue())["effects"]}
+        self.assertEqual(by_id[lid]["session"], "boundary-id")
+
+    # spec: specs/ap/effect-trace.md#R4
+    # spec: specs/ap/effect-trace.md#R8
+    def test_repl_script_calls_dot_and_bracket_forms(self):
+        code = "\n".join([
+            "await tools.mcp__gmail__send_message({ to: 'a@example.invalid' });",
+            'await tools["mcp__slack__post_message"]({ channel: "C1" });',
+            "await tools['mcp__drive__share_file']({ id: '1' });",
+            "await tools.mcp__gmail__get_message({ id: '2' });",
+            "await run('line-ctl send');",
+            "await run('phone-approve');",
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-repl.jsonl", [
+            {"type": "user", "timestamp": "2026-12-28T15:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "run script"}},
+            {"type": "assistant", "timestamp": "2026-12-28T15:01:00Z", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu-repl", "name": "REPL", "input": {"code": code}},
+                {"type": "tool_use", "id": "tu-edit", "name": "Edit", "input": {"new_string": "tools.mcp__gmail__send_message({})"}},
+            ]}},
+            {"type": "user", "timestamp": "2026-12-28T15:01:05Z", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu-repl", "content": "done"},
+                {"type": "tool_result", "tool_use_id": "tu-edit", "content": "ok"},
+            ]}},
+        ])
+        # Second REPL call with no tool_result before EOF is still emitted.
+        write_jsonl(self.claude_dir / "proj" / "s-repl-abort.jsonl", [
+            {"type": "assistant", "timestamp": "2026-12-28T15:02:00Z", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu-abort", "name": "mcp__bridge__eval", "input": {"script": "tools.mcp__calendar__create_event({})"}},
+            ]}},
+        ])
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        got = sorted((e["session"], e["channel"], e["end"], e["raw_state"]) for e in data["effects"])
+        self.assertEqual(got, [
+            ("s-repl", "mail", "unknown", "called in a script"),
+            ("s-repl", "share", "unknown", "called in a script"),
+            ("s-repl", "slack", "unknown", "called in a script"),
+            ("s-repl-abort", "calendar", "unknown", "called in a script"),
+        ])
+        self.assertTrue(any("line-ctl send" in s and "phone-approve" in s for s in data["cannot_see"]))
 
     # spec: specs/ap/effect-trace.md#R4
     # spec: specs/ap/effect-trace.md#R5

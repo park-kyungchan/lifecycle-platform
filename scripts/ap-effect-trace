@@ -36,15 +36,20 @@ READ_VERB_RE = re.compile(r"(?:^|_)(?:get|list|search|read|find|fetch|view|draft
 RCV_KEYS = ("to", "cc", "bcc", "recipient", "recipients", "email", "emails", "emailAddress",
             "channel", "channel_id", "attendees", "share_with", "user_email", "target")
 TXT_KEYS = ("subject", "body", "text", "message", "summary", "title")
+CONN_RAW_RE = re.compile(rb"mcp_[A-Za-z0-9_.:/-]+", re.I)
+CODE_KEYS = ("code", "script", "source", "js", "javascript", "expression", "program", "cell")
+REPL_TOOL_RE = re.compile(r"(?:^|[^a-z])(?:repl|js|javascript|eval|exec|execute|run|code)(?:[^a-z]|$)", re.I)
+SCRIPT_CALL_RE = re.compile(r"\btools(?:\s*\?\.\s*|\s*\.\s*)(mcp__[A-Za-z0-9_.-]+)\s*(?:\?\.\s*)?\(|\btools\s*(?:\?\.\s*)?\[\s*([\"'`])(mcp__[A-Za-z0-9_.-]+)\2\s*\]\s*(?:\?\.\s*)?\(", re.I)
+PRESCAN_BLOCK = 1024 * 1024
 CANNOT_SEE = (
     "cannot see: sessions on the PC and in the phone's Claude app",
     "cannot see: scripts whose output names no id, and deleted records",
+    "cannot see: dynamic or aliased calls in scripts; line-ctl send and phone-approve only via ledgers",
     "cannot see: root could change every record on this host",
 )
 
 
-class BudgetHit(Exception):
-    pass
+class BudgetHit(Exception): pass
 
 
 def _parse_utc(raw):
@@ -113,10 +118,10 @@ def _check_budget(deadline):
         raise BudgetHit("memory_limit")
 
 
-def _open_ro(path):
+def _open_ro(path, mode="r"):
     if not stat.S_ISREG(os.stat(path).st_mode):
         raise OSError("not_regular_file")
-    return open(path, "r", encoding="utf-8", errors="replace")
+    return open(path, mode, **({} if "b" in mode else {"encoding": "utf-8", "errors": "replace"}))
 
 
 def _read_jsonl(path, label=None, unavailable=None):
@@ -287,13 +292,15 @@ def read_line(db_path, since, key, unavailable):
     except OSError as exc:
         unavailable.append(f"line-db: unreadable ({type(exc).__name__})")
         return []
-    wal = db_path + "-wal"
     try:
-        if os.path.exists(wal) and os.path.getsize(wal) > 0:
-            unavailable.append("line-db: non-empty -wal; uncheckpointed rows not read")
+        has_wal, wal_size = True, os.stat(db_path + "-wal").st_size
+    except FileNotFoundError:
+        has_wal, wal_size = False, 0
     except OSError:
-        pass
-    uri = "file:" + urllib.parse.quote(os.path.abspath(db_path), safe="/") + "?mode=ro&immutable=1"
+        has_wal, wal_size = True, 1
+    if not (use_wal := has_wal and os.path.exists(db_path + "-shm")) and has_wal and wal_size > 0:
+        unavailable.append("line-db: non-empty -wal without -shm; uncheckpointed rows not read")
+    uri = "file:" + urllib.parse.quote(os.path.abspath(db_path), safe="/") + ("?mode=ro" if use_wal else "?mode=ro&immutable=1")
     conn = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -355,6 +362,37 @@ def _conn_channel(name):
     if READ_VERB_RE.search(low.rsplit("__", 1)[-1] if "__" in low else low):
         return None
     return next((ch for ch, rx in CONNECTOR_RES if rx.search(low)), None)
+
+
+def _script_calls(name, args):
+    if not isinstance(name, str) or not isinstance(args, dict) or not REPL_TOOL_RE.search(name) or READ_VERB_RE.search(name.rsplit("__", 1)[-1] if "__" in name else name):
+        return []
+    return [ch for k in CODE_KEYS if isinstance(v := args.get(k), str) and "mcp__" in v.lower()
+            for m in SCRIPT_CALL_RE.finditer(v) if (ch := _conn_channel(m.group(1) or m.group(3)))]
+
+
+def _prescan(path, id_re, overlap, deadline, check_trunc):
+    has_conn = saw_trunc = False
+    tail = b""
+    with _open_ro(path, "rb") as fh:
+        while chunk := fh.read(PRESCAN_BLOCK):
+            _check_budget(deadline)
+            buf = tail + chunk
+            if id_re is not None and id_re.search(buf):
+                return True, has_conn
+            if not has_conn and any(_conn_channel(m.group(0).decode("ascii", "ignore")) for m in CONN_RAW_RE.finditer(buf)):
+                has_conn = True
+                if id_re is None and not check_trunc:
+                    return False, True
+            saw_trunc = saw_trunc or (check_trunc and b"truncated_fields" in buf)
+            tail = buf[-overlap:] if overlap else b""
+    if check_trunc and saw_trunc:
+        try:
+            fid, fconn = _prescan(path.parent / "transcript_full.jsonl", id_re, overlap, deadline, False)
+            return fid, has_conn or fconn
+        except OSError:
+            pass
+    return False, has_conn
 
 
 def _field(args, keys):
@@ -451,8 +489,13 @@ def _scan_claude(path, sid, ledger_by_id, since, key, deadline):
             typ, ts = v.get("type"), _parse_utc(v.get("timestamp"))
             if typ == "assistant":
                 for b in ((v.get("message") or {}).get("content") or []):
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
-                        uses[b["id"]] = (ts, _conn_channel(b.get("name")), b.get("input"), lno)
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        ch = _conn_channel(b.get("name"))
+                        if b.get("id"):
+                            uses[b["id"]] = (ts, ch, b.get("input"), lno)
+                        if not ch and (ts or 0) >= since:
+                            conns.extend(_mk(ts, sch, f"{b.get('id') or f'L{lno}'}#s{i}", "session_connector", "unknown", "called in a script", None, None, key, runtime="claude", session=sid, call_ts=ts)
+                                         for i, sch in enumerate(_script_calls(b.get("name"), b.get("input"))))
             elif typ == "queue-operation" and v.get("operation") == "enqueue":
                 w = _user_said(t, False, False) if (t := _said_text(v.get("content"), False)) is not None else None
                 if w is not None:
@@ -470,14 +513,15 @@ def _scan_claude(path, sid, ledger_by_id, since, key, deadline):
                     for b in mc:
                         if not isinstance(b, dict) or b.get("type") != "tool_result":
                             continue
-                        cts, ch, args, clno = uses.get(b.get("tool_use_id"), (ts, None, None, lno))
+                        tuid = b.get("tool_use_id")
+                        cts, ch, args, clno = uses.get(tuid, (ts, None, None, lno))
                         out = _tool_text(b.get("content"))
                         for tok in (set(TOKEN_RE.findall(out)) if (out and ledger_by_id) else ()):
                             if tok in ledger_by_id:
                                 hits.append((tok, "claude", sid, cts or ts))
                         if ch and (cts or ts or 0) >= since:
                             end, rs = _conn_end(bool(b.get("is_error")), out)
-                            conns.append(_mk(cts or ts, ch, b.get("tool_use_id") or f"L{clno}", "session_connector",
+                            conns.append(_mk(cts or ts, ch, tuid or f"L{clno}", "session_connector",
                                              end, rs, _field(args, RCV_KEYS), _field(args, TXT_KEYS), key,
                                              runtime="claude", session=sid, call_ts=cts or ts))
                 elif (v.get("origin") or {}).get("kind") == "human" and v.get("rowSource") not in ("harness", "local", "hook"):
@@ -544,16 +588,15 @@ def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, since, key, deadli
 
 
 def _format_effect(eff, show):
-    named = eff["receiver_named_by_owner"]
+    lbl = f"receiver named by the owner (number or address): {eff['receiver_named_by_owner']}"
     if eff["session"] is None:
-        l1, l2 = f"who wanted: no session found | receiver named by the owner: {named}", "who did: no session found"
+        w, d = "no session found", "no session found"
     elif eff["owner_status"] == "no_person":
-        l1, l2 = f"who wanted: no person in this session | receiver named by the owner: {named}", f"who did: {eff['runtime']} {eff['session']} (headless)"
+        w, d = "no person in this session", f"{eff['runtime']} {eff['session']} (headless)"
     else:
-        refs = ", ".join(f"L{x['line']}@{x['time']}" for x in eff["owner_lines"]) or "none before call"
-        l1, l2 = f"who wanted: {refs} | receiver named by the owner: {named}", f"who did: {eff['runtime']} {eff['session']}"
-    to_s = f"hmac-sha256:{eff['to_hmac']}" if eff["to_hmac"] else "unknown"
-    lines = [l1, l2, f"what: {eff['time']} {eff['channel']} id={eff['id'] or 'none'} to={to_s}", f"end: {eff['end']} ({eff['source']}: {eff['raw_state']})"]
+        w, d = ", ".join(f"L{x['line']}@{x['time']}" for x in eff["owner_lines"]) or "none before call", f"{eff['runtime']} {eff['session']}"
+    to_s = f"hmac-sha256:{eff['to_hmac'][:12]}" if eff["to_hmac"] else "unknown"
+    lines = [f"who wanted: {w} | {lbl}", f"who did: {d}", f"what: {eff['time']} {eff['channel']} id={eff['id'] or 'none'} to={to_s}", f"end: {eff['end']} ({eff['source']}: {eff['raw_state']})"]
     if show:
         lines.append(f"  content-to: {eff['rcv'] or ''} | content-text: {eff['text'] or ''}")
         lines.extend(f"  owner L{x['line']}@{x['time']}: {x['text']}" for x in eff["owner_lines"])
@@ -562,18 +605,12 @@ def _format_effect(eff, show):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ap-effect-trace")
-    ap.add_argument("--since", default="24h")
-    ap.add_argument("--channel", choices=CHANNELS)
-    ap.add_argument("--to", dest="to_filter")
-    ap.add_argument("--session")
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--content", action="store_true")
-    ap.add_argument("--phone-journal", default=DEF_PHONE_JOURNAL)
-    ap.add_argument("--phone-proposals", default=DEF_PHONE_PROPOSALS)
-    ap.add_argument("--line-db", default=DEF_LINE_DB)
-    ap.add_argument("--edu-attempts", default=DEF_EDU_ATTEMPTS)
-    ap.add_argument("--claude-dir", default=DEF_CLAUDE_DIR)
-    ap.add_argument("--agy-home", action="append", default=[])
+    ap.add_argument("--since", default="24h"); ap.add_argument("--channel", choices=CHANNELS)
+    ap.add_argument("--to", dest="to_filter"); ap.add_argument("--session")
+    ap.add_argument("--json", action="store_true"); ap.add_argument("--content", action="store_true")
+    ap.add_argument("--phone-journal", default=DEF_PHONE_JOURNAL); ap.add_argument("--phone-proposals", default=DEF_PHONE_PROPOSALS)
+    ap.add_argument("--line-db", default=DEF_LINE_DB); ap.add_argument("--edu-attempts", default=DEF_EDU_ATTEMPTS)
+    ap.add_argument("--claude-dir", default=DEF_CLAUDE_DIR); ap.add_argument("--agy-home", action="append", default=[])
     args = ap.parse_args(argv)
     if args.content and not sys.stdout.isatty():
         print("ap-effect-trace: --content requires a terminal", file=sys.stderr)
@@ -592,13 +629,31 @@ def main(argv=None):
         if eff["id"]:
             ledger_by_id.setdefault(eff["id"], []).append(eff)
     files, hist_cache, unread, stopped = _discover(args.claude_dir, args.agy_home, since), {}, 0, None
-    for idx, (_mt, rt, path, sid, hist_path) in enumerate(files):
+    id_bytes = [k.encode("utf-8") for k in ledger_by_id]
+    id_re = re.compile(b"|".join(re.escape(b) for b in id_bytes)) if id_bytes else None
+    overlap, priority, secondary = max((len(b) for b in id_bytes), default=0) + 256, [], []
+    for idx, entry in enumerate(files):
+        try:
+            _check_budget(deadline)
+            has_id, has_conn = _prescan(entry[2], id_re, overlap, deadline, entry[1] == "agy")
+        except BudgetHit as exc:
+            stopped, unread = str(exc), len(files) - idx + len(priority) + len(secondary)
+            break
+        except OSError:
+            unavailable.append(f"session-record: unreadable ({entry[1]})")
+            continue
+        if has_id:
+            priority.append(entry)
+        elif has_conn:
+            secondary.append(entry)
+    ordered = [] if stopped else priority + secondary
+    for idx, (_mt, rt, path, sid, hist_path) in enumerate(ordered):
         try:
             _check_budget(deadline)
             hits, conns, olines, has_human = (_scan_claude(path, sid, ledger_by_id, since, key, deadline) if rt == "claude"
                                               else _scan_agy(path, sid, hist_cache, hist_path, ledger_by_id, since, key, deadline))
         except BudgetHit as exc:
-            stopped, unread = str(exc), len(files) - idx
+            stopped, unread = str(exc), len(ordered) - idx
             break
         except OSError:
             unavailable.append(f"session-record: unreadable ({rt})")
@@ -621,26 +676,15 @@ def main(argv=None):
         effects = [e for e in effects if want and e["to_hmac"] == want]
     effects.sort(key=lambda e: (e["ts"] or 0.0, e["id"] or ""), reverse=True)
     if args.json:
-        out_effs = []
-        for e in effects:
-            d = {k: e[k] for k in ("time", "channel", "id", "source", "end", "raw_state", "to_hmac",
-                                   "runtime", "session", "headless", "owner_status", "receiver_named_by_owner")}
-            d["owner_lines"] = [{"line": x["line"], "time": x["time"]} for x in e["owner_lines"]]
-            if args.content:
-                d["content"] = {"receiver": e["rcv"], "text": e["text"], "owner_texts": [x["text"] for x in e["owner_lines"]]}
-            out_effs.append(d)
-        payload = {"effects": out_effs, "unavailable": unavailable, "cannot_see": list(CANNOT_SEE)}
-        if stopped:
-            payload["stopped"] = {"reason": stopped, "unread_sessions": unread}
+        keys = ("time", "channel", "id", "source", "end", "raw_state", "to_hmac", "runtime", "session", "headless", "owner_status", "receiver_named_by_owner")
+        out_effs = [{**{k: e[k] for k in keys}, "owner_lines": [{"line": x["line"], "time": x["time"]} for x in e["owner_lines"]],
+                     **({"content": {"receiver": e["rcv"], "text": e["text"], "owner_texts": [x["text"] for x in e["owner_lines"]]}} if args.content else {})} for e in effects]
+        payload = {"effects": out_effs, "unavailable": unavailable, "cannot_see": list(CANNOT_SEE),
+                   **({"stopped": {"reason": stopped, "unread_sessions": unread}} if stopped else {})}
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        for e in effects:
-            print("\n".join(_format_effect(e, args.content)))
-        for note in unavailable:
-            print(f"unavailable: {note}")
-        print("\n".join(CANNOT_SEE))
-        if stopped:
-            print(f"stopped ({stopped}): {unread} session record(s) not read")
+        print("\n".join([ln for e in effects for ln in _format_effect(e, args.content)] + [f"unavailable: {n}" for n in unavailable] + list(CANNOT_SEE)
+                        + ([f"stopped ({stopped}): {unread} session record(s) not read"] if stopped else [])))
     return 3 if stopped else 0
 
 
