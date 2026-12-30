@@ -163,22 +163,25 @@ class GitForm(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def run_git_form(self, *words, env=None):
+    def run_git_form(self, *words, env=None, with_stderr=False):
         e = environment()
         e.update(env or {})
         p = subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT), "--git", *words], capture_output=True, text=True, cwd=self.root, env=e
         )
         out = json.loads(p.stdout) if p.returncode == 0 else json.loads(p.stderr)
-        return p.returncode, out
+        return (p.returncode, out, p.stderr) if with_stderr else (p.returncode, out)
 
     # spec: specs/ap/policy.md#R27
     def test_without_a_base_nothing_is_compared(self):
         self.commit(policy(models={"allowed": ["opus"], "never": []}), "narrow the models")
-        rc, out = self.run_git_form()  # no refs/remotes/origin/main
+        rc, out, err = self.run_git_form(with_stderr=True)  # no refs/remotes/origin/main
         self.assertEqual((rc, out["base"]), (0, None))
-        rc, out = self.run_git_form(env={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"})
-        self.assertEqual((rc, out["base"]), (0, None))
+        self.assertIn("left out", err)
+        rc, out, err = self.run_git_form(
+            env={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"}, with_stderr=True
+        )
+        self.assertEqual((rc, out["base"], err), (0, None, ""))
         rc, out = self.run_git_form("--base-commit", "f" * 40)
         self.assertEqual((rc, out["base"]), (0, None))
 

@@ -425,6 +425,8 @@ def main(argv):
 
     faults.extend(reference_faults(root, tracked, targets))
     faults.extend(misspelled(root, listed))
+    if os.environ.get("GITHUB_ACTIONS") != "true" and base_commit(root) is None:
+        print("check-spec-trace: no base commit (refs/remotes/origin/main); not_wrapped and acceptance comparisons left out", file=sys.stderr)
     if (wrapped := not_wrapped(root)) is None:
         return unreadable("the base cannot be compared")
     faults.extend(wrapped)
