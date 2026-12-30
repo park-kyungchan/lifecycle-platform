@@ -129,8 +129,9 @@ def _start_fake_mcp(state: _FakeMcpState):
                 self.send_header("Location", state.redirect_location)
                 self.end_headers()
                 return
-            if state.fail_code:
-                self.send_response(state.fail_code)
+            if state.fail_code or any(p in json.dumps(body) for p in ("/etc/passwd", "/etc/shadow")):
+                # The web firewall of the real mail service answers 403 to a body with one of these paths (measured 2026-12-30).
+                self.send_response(state.fail_code or 403)
                 self.end_headers()
                 self.wfile.write(b'{"error":"fail"}')
                 return
@@ -512,8 +513,8 @@ class LoginAlarmTest(unittest.TestCase):
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 0, out + err)
         body = self.sent_mails()[0]["text"]
-        self.assertIn("파일 변경: /etc/shadow", body)
-        self.assertIn("파일 없음: /etc/sudoers", body)
+        self.assertIn("파일 변경: 계정 비밀번호(shadow)", body)
+        self.assertIn("파일 없음: 관리자 권한 규칙(sudoers)", body)
         self.assertNotIn("new-synthetic-shadow", body + out + err + (self.state_dir / "state.json").read_text())
         self.assertNotIn(hashlib.sha256(b"new-synthetic-shadow\n").hexdigest(), body + out + err + (self.state_dir / "state.json").read_text())
 
@@ -529,8 +530,8 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertIn("file_unreadable:/etc/pam.d/sshd", out)
         self.assertEqual(len(self.sent_mails()), 1)
         body = self.sent_mails()[0]["text"]
-        self.assertIn("파일 읽기 실패: /etc/pam.d/sshd", body)
-        self.assertIn("파일 변경: /etc/passwd", body)
+        self.assertIn("파일 읽기 실패: SSH 로그인 규칙(pam sshd)", body)
+        self.assertIn("파일 변경: 계정 목록(passwd)", body)
 
         # Next run with the same unreadable file sends no duplicate mail, still exits 1.
         self.mcp_state.calls.clear()
