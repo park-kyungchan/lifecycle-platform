@@ -6099,6 +6099,7 @@ impl Co {
 const TOP: &str = "rev-parse --show-toplevel";
 const BRANCH: &str = "symbolic-ref --short -q HEAD";
 const STATUS: &str = "status --porcelain --untracked-files=no";
+const REMOTE_URL: &str = "config --get remote.origin.url";
 const HEAD: &str = "rev-parse --verify HEAD^{commit}";
 const TIP: &str = "rev-parse --verify refs/remotes/origin/main^{commit}";
 fn fetch_words() -> String {
@@ -6156,6 +6157,10 @@ impl W {
             TOP => ("toplevel", format!("{}\n", co.top)),
             BRANCH => ("branch", format!("{}\n", co.branch)),
             STATUS => ("status", if co.dirty { " M f\n" } else { "" }.to_owned()),
+            REMOTE_URL => (
+                "remote-url",
+                "https://example.invalid/o/other.git\n".to_owned(),
+            ),
             HEAD if co.merged => ("after", format!("{}\n", co.after)),
             HEAD => ("head", format!("{}\n", co.head)),
             TIP => ("tip", format!("{}\n", co.tip)),
@@ -6195,6 +6200,7 @@ fn steps_of(co: &Co, upto: usize) -> Vec<(String, String)> {
         TOP.to_owned(),
         BRANCH.to_owned(),
         STATUS.to_owned(),
+        REMOTE_URL.to_owned(),
         fetch_words(),
         HEAD.to_owned(),
         TIP.to_owned(),
@@ -6268,7 +6274,7 @@ fn co_a_current_call_runs_the_steps() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["checkouts"][0]["result"], "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
 }
 
 #[test]
@@ -6331,14 +6337,14 @@ fn co_forwarded() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, row) = one(Co::new);
     row_is(&row, &co, Some(&c(10)), Some(&c(11)), "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
 }
 
 #[test]
 fn co_the_merge_is_given_the_tip_digits() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, _) = one(Co::new);
-    let merge = &w.at_checkouts()[7].1;
+    let merge = &w.at_checkouts()[8].1;
     assert_eq!(*merge, format!("merge --ff-only --quiet {}", co.tip));
     assert!(merge.rsplit(' ').next().unwrap().len() == 40);
 }
@@ -6366,7 +6372,7 @@ fn co_the_read_after_the_merge_decides() {
     // A failed read after the merge.
     let (w, co, row) = one(|p| Co::new(p).failing("after"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
 }
 
 #[test]
@@ -6378,7 +6384,7 @@ fn co_current() {
         co
     });
     row_is(&row, &co, Some(&c(10)), Some(&c(10)), "current");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
 }
 
 #[test]
@@ -6438,7 +6444,7 @@ fn co_fetch_failed() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("fetch"));
     row_is(&row, &co, None, None, "fetch_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 4));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 5));
 }
 
 #[test]
@@ -6446,7 +6452,7 @@ fn co_diverged() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("merge-base"));
     row_is(&row, &co, Some(&c(10)), None, "diverged");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 8));
 }
 
 #[test]
@@ -6454,10 +6460,10 @@ fn co_a_failed_read_of_step_five_is_git_failed() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("head"));
     row_is(&row, &co, None, None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 5));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
     let (w, co, row) = one(|p| Co::new(p).failing("tip"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
     // A read that prints no commit.
     let (_, co, row) = one(|p| {
         let mut co = Co::new(p);
@@ -6480,7 +6486,7 @@ fn co_the_next_checkout_is_taken_after_a_result_that_stops_one() {
     let rows = v["checkouts"].as_array().unwrap();
     row_is(&rows[0], &first, None, None, "dirty");
     row_is(&rows[1], &second, Some(&c(10)), Some(&c(11)), "forwarded");
-    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 9)].concat();
+    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 10)].concat();
     assert_eq!(w.at_checkouts(), want);
 }
 
@@ -13744,4 +13750,301 @@ fn r92_pass_line_emits_explicit_script_and_schema_members() {
         assert_eq!(m["member_result"], want_res, "{m}");
         assert_eq!(m["reason_code"], want_reason, "{m}");
     }
+}
+
+// ---- R93: delivered checkout pinned to judged tip and gated on a live store ------------------------
+
+struct R93Sys {
+    w: W,
+    /// Optional hook run once just before the first checkout `fetch` (simulates a push between
+    /// judging and forwarding).
+    before_co_fetch: Option<Box<dyn FnOnce()>>,
+    /// Once `fail_search_after` reaches 0, every subsequent `ont search` fails.
+    fail_search_after: Option<usize>,
+    /// Override stdout for checkout `config --get remote.origin.url`.
+    remote_url_override: Option<Result<String, ()>>,
+}
+
+impl R93Sys {
+    fn new(w: W) -> Self {
+        Self {
+            w,
+            before_co_fetch: None,
+            fail_search_after: None,
+            remote_url_override: None,
+        }
+    }
+}
+
+impl System for R93Sys {
+    fn call(&mut self, program: &str, a: &[String], body: &Value, ms: u64) -> Answer {
+        if program == "ont"
+            && a.first().map(String::as_str) == Some("search")
+            && let Some(left) = self.fail_search_after.as_mut()
+        {
+            if *left == 0 {
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: Value::Null,
+                });
+            }
+            *left -= 1;
+        }
+        if program == "git" && a.first().map(String::as_str) == Some("--no-optional-locks") {
+            let words = &a[9..];
+            if words.first().map(String::as_str) == Some("config")
+                && let Some(ov) = &self.remote_url_override
+            {
+                self.w
+                    .calls
+                    .push((program.into(), a.to_vec(), body.clone()));
+                return match ov {
+                    Ok(s) => W::text(true, s),
+                    Err(()) => W::text(false, ""),
+                };
+            }
+            if words.first().map(String::as_str) == Some("fetch")
+                && let Some(hook) = self.before_co_fetch.take()
+            {
+                hook();
+            }
+        }
+        self.w.call(program, a, body, ms)
+    }
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.w.call_env(program, args, input, ms, env)
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.w.read(path)
+    }
+    fn path_exists(&self, path: &str) -> bool {
+        self.w.path_exists(path)
+    }
+    fn launch(
+        &mut self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &str,
+        files: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        self.w.launch(argv, env, cwd, files)
+    }
+    fn now(&self) -> std::time::Instant {
+        self.w.now()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.w.wall()
+    }
+    fn pause(&mut self, duration: std::time::Duration) {
+        self.w.pause(duration)
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.w.policy_file()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.w.environment()
+    }
+}
+
+#[test]
+fn r93_commit_pushed_between_judging_and_forwarding_does_not_land() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c0 = rev(&s.clone, "HEAD");
+    let c1 = rev(&s.origin, "refs/heads/main");
+    // Make `c1` the tip that this run judged (already current for the pair).
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1.clone());
+    let mut req = w.request();
+    req["url"] = json!(s.origin);
+    req["checkouts"] = json!([s.clone]);
+
+    let seed = s.seed.clone();
+    let origin = s.origin.clone();
+    let mut sys = R93Sys::new(w);
+    sys.before_co_fetch = Some(Box::new(move || {
+        // Push an unreviewed commit `c2` to `origin/main` right before forwarding fetches.
+        std::fs::write(format!("{seed}/unreviewed.txt"), "bad\n").unwrap();
+        plain(&seed, &["add", "unreviewed.txt"]);
+        plain(&seed, &["commit", "--quiet", "-m", "unreviewed"]);
+        plain(&seed, &["push", "--quiet", "origin", "main"]);
+        assert_ne!(rev(&origin, "refs/heads/main"), c1);
+    }));
+
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    let c1 = rev(&s.seed, "HEAD~1");
+    let c2 = rev(&s.origin, "refs/heads/main");
+    assert_ne!(c1, c2);
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c0, "to": c1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c1);
+    assert_eq!(rev(&s.clone, "refs/remotes/origin/main"), c2);
+    assert!(std::fs::metadata(format!("{}/unreviewed.txt", s.clone)).is_err());
+}
+
+#[test]
+fn r93_delivered_checkout_ahead_of_judged_tip_never_goes_backwards() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c1 = rev(&s.origin, "refs/heads/main");
+    // Advance origin and checkout to `c2`, ahead of judged `c1`.
+    std::fs::write(format!("{}/ahead.txt", s.seed), "ahead\n").unwrap();
+    plain(&s.seed, &["add", "ahead.txt"]);
+    plain(&s.seed, &["commit", "--quiet", "-m", "ahead"]);
+    plain(&s.seed, &["push", "--quiet", "origin", "main"]);
+    let c2 = rev(&s.origin, "refs/heads/main");
+    plain(
+        &s.clone,
+        &["pull", "--quiet", "--ff-only", "origin", "main"],
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c2);
+
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1);
+    let mut req = w.request();
+    req["url"] = json!(s.origin);
+    req["checkouts"] = json!([s.clone]);
+
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c2, "to": Value::Null, "result": "diverged"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c2);
+}
+
+#[test]
+fn r93_store_away_before_forwarding_leaves_all_checkouts_untouched() {
+    // spec: specs/ap/deliver.md#R93
+    const CASE: &str = "AP_TEST_R93_STORE_AWAY_CASE";
+    if std::env::var(CASE).as_deref() == Ok("1") {
+        let mut w = W::new();
+        w.real_git = true;
+        w.invocation = Some("inv-r93-store-away".into());
+        let s = scratch(&w);
+        let before = rev(&s.clone, "HEAD");
+        let tip = rev(&s.origin, "refs/heads/main");
+        (w.file, w.tree, w.bytes) = (Some(tip.clone()), Some(tip.clone()), binary(&tip));
+        w.origin_once = Some(tip);
+        let mut req = w.request();
+        req["url"] = json!(s.origin);
+        req["checkouts"] = json!([s.clone]);
+
+        let mut sys = R93Sys::new(w);
+        // Let step 2 (running attempts) and step 2b (engine dead attempts) succeed, then drop the store.
+        sys.fail_search_after = Some(2);
+        let (v, exit) = execute(&mut sys, &req);
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+        assert_eq!(
+            v["checkouts"][0],
+            json!({"path": s.clone, "from": Value::Null, "to": Value::Null, "result": "store_unreadable"}),
+            "{v}"
+        );
+        assert!(sys.w.at_checkouts().is_empty());
+        assert_eq!(rev(&s.clone, "HEAD"), before);
+        return;
+    }
+    let err = run_pass_case(
+        "r93_store_away_before_forwarding_leaves_all_checkouts_untouched",
+        CASE,
+        "1",
+    );
+    let pass = parse_one_pass_line(&err);
+    let checkout_member = pass["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["member"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("checkout:"))
+        })
+        .unwrap_or_else(|| panic!("missing checkout member in {pass}"));
+    assert_eq!(checkout_member["member_result"], "failed", "{pass}");
+    assert_eq!(checkout_member["reason_code"], "store_unreadable", "{pass}");
+}
+
+#[test]
+fn r93_unreadable_remote_url_fails_closed() {
+    // spec: specs/ap/deliver.md#R93
+    // Unreadable `remote.origin.url` with no policy clone match fails closed without fetching.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    let r = w.with_checkouts(vec![co.clone()]);
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Err(()));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co.path, "from": Value::Null, "to": Value::Null, "result": "git_failed"}),
+        "{v}"
+    );
+    assert_eq!(sys.w.at_checkouts(), steps_of(&co, 4));
+
+    // Empty `remote.origin.url` also fails closed without fetching.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    let r = w.with_checkouts(vec![co.clone()]);
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Ok("   \n".into()));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["checkouts"][0]["result"], "git_failed", "{v}");
+    assert_eq!(sys.w.at_checkouts(), steps_of(&co, 4));
+
+    // When `policy.json` identifies the delivered clone, an unreadable `remote.origin.url` still
+    // pins the checkout to the judged tip rather than falling back to `refs/remotes/origin/main`.
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c0 = rev(&s.clone, "HEAD");
+    let c1 = rev(&s.origin, "refs/heads/main");
+    let policy_path = w.t.join("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({"repositories": {"o/r": {"clone": s.clone}}}).to_string(),
+    )
+    .unwrap();
+    w.policy = Some(policy_path);
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1.clone());
+    let mut r = w.request();
+    r["url"] = json!("https://example.invalid/unrelated.git");
+    r["checkouts"] = json!([s.clone]);
+    let seed = s.seed.clone();
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Err(()));
+    sys.before_co_fetch = Some(Box::new(move || {
+        std::fs::write(format!("{seed}/unreviewed.txt"), "bad\n").unwrap();
+        plain(&seed, &["add", "unreviewed.txt"]);
+        plain(&seed, &["commit", "--quiet", "-m", "unreviewed"]);
+        plain(&seed, &["push", "--quiet", "origin", "main"]);
+    }));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c0, "to": c1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c1);
 }
