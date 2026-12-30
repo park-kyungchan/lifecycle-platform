@@ -27,7 +27,8 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
   When the oldest journal entry (`journalctl --no-pager -o json --lines=+1`) is younger than `since` (or the journal is empty), the run emits `"기록이 비었습니다"` once and handles everything read as usual.
   If the oldest entry cannot be parsed or lacks a valid timestamp, it counts as `"읽을 수 없는 기록"`, marks an error, and reading goes on.
 - R3: Mail and formatting.
-  At most one mail is sent per run over HTTPS JSON-RPC to `https://mcp.mail.hostinger.com/mcp` (supporting `text/event-stream` responses split only on `\r\n`, `\n`, or `\r`, keeping `Mcp-Session-Id`, and refusing HTTP redirects so the token is never forwarded, failing with `mail:HTTP_<code>`). The MCP URL is parsed with `urlsplit`, refusing any username or password and admitting only `https` with a hostname or `http` to loopback hostnames `127.0.0.1` and `::1` (`bad_mcp_url`).
+  At most one mail is sent per run over HTTPS JSON-RPC to `https://mcp.mail.hostinger.com/mcp` (supporting `text/event-stream` responses split only on `\r\n`, `\n`, or `\r`, keeping `Mcp-Session-Id`, and refusing HTTP redirects so the token is never forwarded, failing with `mail:HTTP_<code>`).
+  The MCP URL is parsed with `urlsplit`, refusing any username or password and admitting only `https` with a hostname or `http` to loopback hostnames `127.0.0.1` and `::1` (`bad_mcp_url`).
   A tool call succeeds only when `isError` is false and the parsed JSON `status` is an exact integer from `200` to `299` (missing, string, boolean, or other values fail and leave state unchanged).
   Config (`/root/.config/hostinger-mail/config.json` by default) and `token_file` are read with `O_NOFOLLOW` and accepted only when owned by root with mode `0600` (no group/other bits).
   Accepted logins whose source is in `known_sources` appear under `"평소 기기"`; all other events appear above it under `"처음 보는 접속"`.
