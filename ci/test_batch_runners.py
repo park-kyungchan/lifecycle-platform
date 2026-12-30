@@ -872,7 +872,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         mod = load_claude()
         seen: list[list[dict]] = []
 
-        def ok_post(method, url, key, body=None, timeout=60):
+        def ok_post(method, url, key, body=None, timeout=60, phase=None):
             self.assertEqual(method, "POST")
             seen.append(self.ledger_rows())
             return 200, json.dumps({"id": "msgbatch_t1", "processing_status": "in_progress"}).encode("utf-8")
@@ -904,7 +904,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
 
         # A 4xx POST and a key-read refusal release their reservation; 5xx and errors keep it.
-        def refused_post(method, url, key, body=None, timeout=60):
+        def refused_post(method, url, key, body=None, timeout=60, phase=None):
             seen.append(self.ledger_rows())
             return 400, b"bad"
 
@@ -916,8 +916,23 @@ class TestClaudeGrantPreflight(unittest.TestCase):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         self.assertIn("resolve", out["detail"])
-        with mock.patch.object(mod, "api_request", side_effect=RuntimeError("boom")):
-            code, out = self.run_in_process(mod, dry_run=False)
+        import http.server
+        import threading
+
+        class DropAfterReadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.close_connection = True
+
+        drop_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropAfterReadHandler)
+        threading.Thread(target=drop_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{drop_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            drop_srv.shutdown()
+            drop_srv.server_close()
         self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         # A key read refusal after the reservation releases it too; nothing is posted.
         os.chmod(self.key_file, 0o644)
@@ -1282,6 +1297,20 @@ class TestClaudeGrantPreflight(unittest.TestCase):
 
         # KeyboardInterrupt during connect() (step 3): releases the reservation and re-raises.
         with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Proxy with a bad port before connect(): releases the reservation.
+        with mock.patch.dict(os.environ, {**self.env(), "HTTPS_PROXY": "http://proxy.example:80a0"}):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt while building the TLS context before connect(): releases and re-raises.
+        with mock.patch.object(http.client, "_create_https_context", side_effect=KeyboardInterrupt):
             with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
                 with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
                     mod.cmd_submit(self.args(False))
