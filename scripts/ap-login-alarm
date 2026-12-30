@@ -140,7 +140,7 @@ def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
         if prev_lock is not None and (cur_l["enabled"] != prev_lock.get("enabled") or sha != prev_lock.get("sha256")): ev.append(f"테일넷 신뢰 키 변경 (enabled={cur_l['enabled']}, count={cur_l['count']})")
     except (RuntimeError, ValueError) as e: _issue("tailnet:lock_failed", "테일넷 신뢰 키 상태 읽기 실패", f"tailnet:lock:{_err(e)}", prev_i, cur_i, ev, errs)
     return ev, [], patch
-def send_mail(cfg, tok, url, subject, body):
+def send_mail(cfg, tok, url, subject, body, leaving=lambda: None):  # leaving() runs just before the one call that lets the mail go
     _need(url.startswith(("https://", "http://127.0.0.1:", "http://[::1]:")), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
     def rpc(i, method, params):
         h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "ap-login-alarm/1",
@@ -172,8 +172,8 @@ def send_mail(cfg, tok, url, subject, body):
     rpc(None, "notifications/initialized", {}); bid, dest = cfg.get("mailboxResourceId"), cfg.get("to")
     if not bid or not dest:
         box = tool(2, "account_current", {})["data"]["mailboxes"][0]; bid, dest = bid or box["resourceId"], dest or box["address"]
-    tool(3, "send_email", {"mailboxResourceId": bid, "to": dest if isinstance(dest, list) else [dest],
-                           "subject": subject, "text": body, "displayName": cfg.get("displayName", "ap-login-alarm")})
+    leaving(); tool(3, "send_email", {"mailboxResourceId": bid, "to": dest if isinstance(dest, list) else [dest],
+                                      "subject": subject, "text": body, "displayName": cfg.get("displayName", "ap-login-alarm")})
 def read_config(path):
     cfg = json.loads(_read_private(path).decode("utf-8")); _need(isinstance(cfg, dict), "bad_config")
     known, tf = cfg.get("known_sources", []), cfg.get("token_file", DEF_TOK)
