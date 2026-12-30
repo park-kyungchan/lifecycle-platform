@@ -1,12 +1,13 @@
-# Shelf: read-only plan for data leaving this host for Drive
+# Shelf: plan, put, find, get, and pass for data leaving this host for Drive
 
-`scripts/ap-shelf` reads the row table `scripts/ap-shelf.json` and classifies every unit of rarely used data as allowed to leave (`go: true`, reason `ok`) or staying (`go: false`, first failing reason).
-This first part implements only `plan`; it never writes, moves, hashes, uploads, or deletes.
+`scripts/ap-shelf` reads the row table `scripts/ap-shelf.json`, classifies every unit of rarely used data as allowed to leave (`go: true`, reason `ok`) or staying (`go: false`, first failing reason), moves proved units to Google Drive, searches saved cards, restores units, and runs bounded passes.
+This specification covers Part 1 (`plan`) and Part 2 (`put`, `find`, `get`, `pass`).
 
 ## Table
 
 `scripts/ap-shelf.json` holds `rows`, each with `name`, `units` (`helium`, `claude`, `runs`, `work`, `dumps`), and `idle_days`.
 Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path for isolated tests.
+Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-platform/shelf`, mode `0700`: `lock`, append-only `cards.jsonl` mode `0600`, and `STOP`).
 
 ## Requirements
 
@@ -27,3 +28,22 @@ Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path
 - R9: Gate rule 7 (`git`) rejects any unit containing a repository (normal, bare, or linked worktree), clean or not.
 - R10: Gate rule 8 (`keyfile`) rejects any unit containing a non-directory entry matching `scripts/ap-private-copy:27-32, 76-78` (`CRED`, `CRED_NAMES`, `CRED_DIRS`: `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.jks`, `*.cred`, `*.credentials`, `*.secret`, `*.secrets`, `*.token`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `rclone.conf`, `auth.json`, `token.json`, `tokens.json`, `credentials`, and `(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)`), `credentials*`, `service-account*.json`, `token*.json`, or anything below a directory named `.ssh` or `.gnupg`.
 - R11: `ap-shelf plan [--row NAME] [--json]` writes nothing to disk, hashes no file content, and emits either per-row summary plus top 10 go and stay units, or one JSON object per line with `row`, `paths`, `bytes`, `files`, `newest` (UTC), `go`, and `reason`.
+- R12: State under `AP_SHELF_STATE` (default `/var/lib/agent-platform/shelf`, mode `0700`) holds `lock` (`flock` exclusive, one writer), `cards.jsonl` (mode `0600`, append-only, fsync'd, last line per `id` wins;
+  partial write on disk-full is truncated back), and `STOP`;
+  there is no waiting period between upload and local delete.
+- R13: `ap-shelf put (<path>... | --row NAME) [--limit-bytes N] [--by-mtime] [--apply]` previews without `--apply`;
+  with `--apply` it gates each unit (failing exit 2 on not-`go`), lists every entry (`file`, `dir`, `link`) sorted with `mode`, `uid`, `gid`, `mtime_ns`, `size`, `link_target`, and file `sha256`, rejecting any other entry type.
+- R14: `--by-mtime` applies only to manual `put` and makes reason `used` read only the newest `mtime` (ignoring `ctime`); every other gate reason still runs, and `pass` rejects `--by-mtime`.
+- R15: `put` cards state `sending` (`id` = `<row>-<YYYYMMDD>-<8 hex of list hash>`), refuses to overwrite any existing remote object, streams PAX tar (entry list first as `.shelf-list.jsonl`) through `zstd` and `gpg` to `<remote>:shelf/<obj_id>.tar.zst.gpg` using `ap-archive`'s settings, rclone, and gpg helpers, reads it back decrypting in memory via `fetch_prove_key` and `read_back`, verifies every entry and hash, and cards `proved` with remote object `ID`, `Size`, and `md5`.
+- R16: After `proved`, `put` cards `aside` with old and new paths, renames each part to `<dir>/.shelf-<id>-<n>` using `renameat2(RENAME_NOREPLACE)` and fsyncs parent directories, then re-checks that no process holds any aside part open, mapped, or as `cwd`, that the entry list is unchanged (excluding `ctime`) with no extra entry, and that the Drive object keeps its `ID`, `Size`, and `md5`;
+  any mismatch renames back with `RENAME_NOREPLACE` (`stayed`), or leaves both and cards `both` (exit 3) if the old path is taken.
+- R17: Once the aside re-check passes, `put` cards `deleting`, removes the aside parts without following symlinks, and cards `gone`.
+- R18: At the start of `put --apply`, `get`, and `pass`, under lock: cards in `aside` are renamed back and carded `stayed` (or `both` if the old path is taken);
+  cards in `deleting` re-verify the Drive object (`ID`, `Size`, `md5`) before finishing deletion and carding `gone`;
+  cards in `sending` or `proved` are carded `abandoned` while keeping any Drive object untouched.
+- R19: `ap-shelf find <words>... [--json]` returns cards whose `id`, old paths, or `first_line` (first user text for Claude/Codex, title if present for Helium, first heading of `START.md` or `README.md` for directories, max 160 chars) contain all words, newest first, at most 20 items plus the count of remaining matches.
+- R20: `ap-shelf get <id> [--into DIR | --back]` downloads, decrypts in memory, validates the manifest and every member hash while writing (refusing absolute paths, `..`, or members below any symlink), restores owner, mode, `mtime_ns`, and symlinks;
+  `--into` (default `/root/workspace/restored/<id>`) and `--back` refuse if any destination already exists.
+- R21: `ap-shelf pass` exits 0 immediately with one line during UTC hours 04 to 13, when `STOP` exists, or when `lock` is held;
+  otherwise it plans, moves oldest newest-write units first up to 10,000,000,000 bytes per UTC day or 5,000 s, checks `STOP` and UTC hour before each unit, stops after 3 consecutive failures, groups up to 200 units or 1,000,000,000 bytes of one row per object (each with its own card and steps e to g), backs up `cards.jsonl` encrypted to `shelf/cards/<date>.gpg` without overwriting, and prints one JSON summary line (`free_before`, `free_after`, `units`, `bytes`, `reasons`).
+- R22: No stdout or stderr output contains a key, a passphrase, or any session line except a card's `first_line` in `find`, and nothing is ever deleted or overwritten on Drive.
