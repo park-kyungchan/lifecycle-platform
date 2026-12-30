@@ -730,6 +730,7 @@ class EffectTraceTest(unittest.TestCase):
         p_fit = self.claude_dir / "proj" / "claude-fits.jsonl"
         write_jsonl(p_fit, [
             {"type": "user", "timestamp": "2026-12-28T09:50:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "start"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:59:55Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sms"}}]}},
             {"type": "user", "timestamp": "2026-12-28T10:10:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": lid}]}},
         ])
         p_after = self.claude_dir / "proj" / "claude-newer-after.jsonl"
@@ -774,6 +775,151 @@ class EffectTraceTest(unittest.TestCase):
         ])
         by_id = {e["id"]: e for e in json.loads(buf.getvalue())["effects"]}
         self.assertEqual(by_id[lid]["session"], "claude-fits")
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_reader_after_effect_never_wins_and_earlier_session_wins(self):
+        lid = "e0010001-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        # AGY reader started a day later and printed the ledger: scanned before Claude.
+        p_reader = self._make_agy(
+            "agy-reader",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-29T01:00:00Z", "step_index": 0, "content": "audit"},
+                {"type": "GENERIC", "created_at": "2026-12-29T01:00:05Z", "step_index": 1, "content": f"journal: {lid}"},
+            ],
+            [{"conversationId": "agy-reader", "display": "audit", "timestamp": 1798506000000}],
+        )
+        # Actual caller started before the effect and spans it.
+        p_caller = self.claude_dir / "proj" / "claude-caller.jsonl"
+        write_jsonl(p_caller, [
+            {"type": "user", "timestamp": "2026-12-28T09:10:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "send it"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:16:50Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "p1", "name": "Bash", "input": {"command": "propose"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:16:51Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p1", "content": lid}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:16:55Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "approve"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:17:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "p2", "name": "Bash", "input": {"command": "approve"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:06Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p2", "content": f"ok {lid}"}]}},
+        ])
+        os.utime(p_reader, (1798506010, 1798506010))
+        os.utime(p_caller, (1798449430, 1798449430))
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        effs = json.loads(res.stdout)["effects"]
+        self.assertEqual(len(effs), 1)
+        self.assertEqual(effs[0]["runtime"], "claude")
+        self.assertEqual(effs[0]["session"], "claude-caller")
+        self.assertEqual(effs[0]["readers"], 1)
+        # Same session's propose answer and later approval call stay one session and keep the approval's owner lines.
+        self.assertEqual([x["line"] for x in effs[0]["owner_lines"]], [1, 4])
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_only_reader_or_stale_hit_reports_no_session_found(self):
+        lid_read = "e0020001-1111-2222-3333-444444444444"
+        lid_old = "e0020002-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid_read, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid_old, "kind": "sms", "ok": True, "sent": True},
+        ])
+        write_jsonl(self.claude_dir / "proj" / "only-reader.jsonl", [
+            {"type": "user", "timestamp": "2026-12-29T02:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "read log"}},
+            {"type": "assistant", "timestamp": "2026-12-29T02:00:01Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "cat"}}]}},
+            {"type": "user", "timestamp": "2026-12-29T02:00:02Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": lid_read}]}},
+            {"type": "assistant", "timestamp": "2026-12-29T02:01:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r2", "name": "Bash", "input": {"command": "cat"}}]}},
+            {"type": "user", "timestamp": "2026-12-29T02:01:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r2", "content": lid_read}]}},
+        ])
+        # More than 24 h before the effect: neither session nor reader.
+        write_jsonl(self.claude_dir / "proj" / "too-old.jsonl", [
+            {"type": "assistant", "timestamp": "2026-12-27T09:16:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "o1", "name": "Bash", "input": {"command": "old"}}]}},
+            {"type": "user", "timestamp": "2026-12-27T09:16:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "o1", "content": lid_old}]}},
+        ])
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {e["id"]: e for e in json.loads(res.stdout)["effects"]}
+        self.assertIsNone(by_id[lid_read]["session"])
+        self.assertEqual(by_id[lid_read]["readers"], 1)
+        self.assertIsNone(by_id[lid_old]["session"])
+        self.assertEqual(by_id[lid_old]["readers"], 0)
+        txt = self._run()
+        self.assertEqual(txt.returncode, 0, txt.stderr)
+        self.assertEqual(txt.stdout.count("who did: no session found"), 2)
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_two_qualifying_sessions_nearer_wins_and_keeps_searching_covering(self):
+        from io import StringIO
+        loader = importlib.machinery.SourceFileLoader("ap_effect_trace_nearer", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        lid = "e0030001-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        # Farther session ends later so _discover ranks it BEFORE the nearer session.
+        p_far = self.claude_dir / "proj" / "s-far.jsonl"
+        write_jsonl(p_far, [
+            {"type": "user", "timestamp": "2026-12-28T09:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "far"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:10:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "f1", "name": "Bash", "input": {"command": "x"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:10:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "f1", "content": lid}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:10Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "still open"}},
+        ])
+        p_near = self.claude_dir / "proj" / "s-near.jsonl"
+        write_jsonl(p_near, [
+            {"type": "user", "timestamp": "2026-12-28T09:15:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "near"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:16:58Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "n1", "name": "Bash", "input": {"command": "y"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:02Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "n1", "content": lid}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:20Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "done"}},
+        ])
+        # Non-covering session after the effect must see id_re=None once both covering sessions are checked.
+        p_later = self.claude_dir / "proj" / "s-later.jsonl"
+        write_jsonl(p_later, [
+            {"type": "user", "timestamp": "2026-12-28T09:18:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "later"}},
+        ])
+        seen = []
+        orig_prescan = mod._prescan
+        def spy_prescan(path, id_re, *a, **kw):
+            seen.append((path.stem, id_re is not None))
+            return orig_prescan(path, id_re, *a, **kw)
+        mod._prescan = spy_prescan
+        buf, old = StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc = mod.main([
+                "--since", "2026-12-28T00:00:00Z", "--json",
+                "--phone-journal", str(self.phone_journal), "--phone-proposals", str(self.phone_proposals),
+                "--line-db", str(self.line_db), "--edu-attempts", str(self.edu_attempts),
+                "--claude-dir", str(self.claude_dir), "--agy-home", str(self.agy_home),
+            ])
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("s-far", True), ("s-near", True), ("s-later", False)])
+        eff = json.loads(buf.getvalue())["effects"][0]
+        self.assertEqual(eff["session"], "s-near")
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_pre_effect_call_beats_in_grace_post_effect_hit(self):
+        lid = "e0040001-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        p_grace = self.claude_dir / "proj" / "s-grace.jsonl"
+        write_jsonl(p_grace, [
+            {"type": "user", "timestamp": "2026-12-28T09:16:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "open"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:17:08Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "g1", "name": "Bash", "input": {"command": "peek"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:09Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "g1", "content": lid}]}},
+        ])
+        p_before = self.claude_dir / "proj" / "s-before.jsonl"
+        write_jsonl(p_before, [
+            {"type": "user", "timestamp": "2026-12-28T09:15:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "send"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:16:55Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "send"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:06Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": lid}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:20Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "done"}},
+        ])
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["effects"][0]["session"], "s-before")
 
 
 if __name__ == "__main__":
