@@ -122,7 +122,11 @@ def read_cost(path, now):
     if now - good["at_ts"] > 26 * 3600:
         raise RuntimeError("cost_is_old")
     credit = good["credits"]["trial"]
-    return {"beyond": max(0, round(good["net"])), "left": round(credit["left"]), "until": utc(credit["expires_ts"])[:10]}
+    cost = {"beyond": max(0, round(good["net"])), "left": round(credit["left"]), "until": utc(credit["expires_ts"])[:10]}
+    if good.get("fixed_daily_krw") is not None and credit.get("original"):
+        cost["to_stop"] = round(credit["left"] - 0.1 * credit["original"])  # paid work stops at 90 % of the credit
+        cost["fixed"] = round(good["fixed_daily_krw"] * max(0, credit["expires_ts"] - now) / 86400)
+    return cost
 
 def pick_ask(questions, known, guard, day, soon, first_day):
     if first_day and (day - first_day).days < FIRST_MORNINGS and not any(

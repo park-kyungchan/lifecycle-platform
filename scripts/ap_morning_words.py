@@ -46,6 +46,8 @@ QUESTIONS = {
         ("멈춰 둔 수학교육 이론 정리를 다시 할까요? 답이 없으면 멈춘 채로 둡니다. 다시 하려면 이렇게 써 주십시오.", "이론 정리 계속"),
     "q-owner-cloud-zero-cost-remind-20261227":
         ("크레딧이 끝난 뒤에 요금이 나갈 수 있는 구멍은 아직 다 막지 못했습니다.", ""),
+    "q-owner-print-backup-key-20261230":
+        ("백업을 여는 열쇠를 종이에 인쇄해 두셔야 합니다. 시간 되실 때 이렇게 써 주십시오.", "열쇠 인쇄 준비해"),
 }
 
 # Where the trouble is, by the program that found it: one program finds many kinds, so the name says the place and
@@ -190,10 +192,19 @@ def _use(r):
     return [(2, f"Claude 사용: 지난 하루 일주일 한도의 {u['pct']}%{before}.")]
 
 
+def _enough(c):
+    """Whether the credit carries what runs every day until it ends, before paid work stops at 90 per cent of it."""
+    if c.get("to_stop") is None:
+        return []
+    spare = c["to_stop"] - c["fixed"]
+    how = "모자랍니다" if spare < 0 else "거의 딱 맞습니다" if spare < 10000 else "여유가 있습니다"
+    return [(1, f"- 그 크레딧은 90%를 쓰면 멈춥니다. 거기까지 {max(0, c['to_stop']):,}원, 끝나는 날까지 고정비 {c['fixed']:,}원이라 {how}.")]
+
+
 def _always(r):
     a, c = r.get("always"), r.get("cost")
     out = [(0, "- 구글 클라우드 요금은 오늘 읽지 못했습니다.")] if c is None else [
-        (1, f"- 구글 클라우드: 크레딧 말고 더 낸 돈 {c['beyond']:,}원, 남은 크레딧 약 {c['left'] // 10000}만 원({_date(c['until'])}까지).")]
+        (1, f"- 구글 클라우드: 크레딧 말고 더 낸 돈 {c['beyond']:,}원, 남은 크레딧 약 {c['left'] // 10000}만 원({_date(c['until'])}까지).")] + _enough(c)
     if a is None:
         return out + [(0, "- 다른 알림은 오늘 읽지 못했습니다.")]
     says = [" → ".join(filter(None, QUESTIONS[x["key"]])) if x["key"] in QUESTIONS else x.get("say") for x in a]

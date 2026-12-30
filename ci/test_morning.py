@@ -82,7 +82,8 @@ class Morning(unittest.TestCase):
         self.put("usage.json", {"accounts": [{"runtime": "claude", "windows": [{"window": "seven_day", "samples": [
             [now - 86400, 90.0], [now - 50000, 96.0], [now - 40000, 1.0], [now - 60, 7.0]]}]}]})
         self.put("alerts.json", {})
-        self.put("cost.json", {"last_good": {"at_ts": now - 60, "net": -0.0002, "credits": {"trial": {"left": 109447.3, "expires_ts": 1804550400}}}})
+        self.put("cost.json", {"last_good": {"at_ts": now - 60, "net": -0.0002, "fixed_daily_krw": 938.0,
+                                         "credits": {"trial": {"left": 109447.3, "original": 403070.0, "expires_ts": now + 70 * 86400}}}})
         self.store = {
             "intent": [{"key": "edu-lesson-screen", "status": "confirmed", "origin": "r1"}, {"key": "host-user-cleanup", "status": "draft", "origin": "r2"},
                        {"key": "studio-music-art", "status": "confirmed", "origin": "r1"}, {"key": "old", "status": "met", "closed_at": ago(3)},
@@ -230,7 +231,8 @@ class Morning(unittest.TestCase):
         self.assertEqual(r["landed"], {"lesson": [1, 0], "studio": [0, 1]})
         self.assertEqual(r["copies"], {"ok": ["ont-backup"], "bad": ["ap-live-copy"], "unknown": ["ont-backup-academy", "ap-pg-dump", "ap-private-copy"]})
         self.assertEqual(r["usage"], {"pct": 12, "before": None})
-        self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09"})
+        self.assertEqual({k: r["cost"][k] for k in ("beyond", "left", "to_stop")}, {"beyond": 0, "left": 109447, "to_stop": 69140})
+        self.assertAlmostEqual(r["cost"]["fixed"], 65660, delta=2)
         self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around", "log"})
 
     def told(self, *findings, back=(), let_go=()):
@@ -301,6 +303,15 @@ class Morning(unittest.TestCase):
         self.assertEqual(self.run_it("--send")[0], 2)
 
     # spec: specs/ap/morning.md#R3
+    def test_the_mail_says_whether_the_credit_carries_the_fixed_cost(self):
+        words = load(WORDS)
+        for to_stop, fixed, said in ((65186, 64000, "거의 딱 맞습니다"), (60000, 64000, "모자랍니다"), (90000, 64000, "여유가 있습니다")):
+            cost = {"beyond": 0, "left": 105981, "until": "2027-03-09", "to_stop": to_stop, "fixed": fixed}
+            text = words.render({"hours": 24, "always": [], "cost": cost})[1]
+            self.assertIn(f"거기까지 {to_stop:,}원, 끝나는 날까지 고정비 {fixed:,}원이라 {said}.", text)
+        old = words.render({"hours": 24, "always": [], "cost": {"beyond": 0, "left": 105981, "until": "2027-03-09"}})[1]
+        self.assertNotIn("90%", old)
+
     def test_a_withdrawn_sentence_is_not_said_and_a_reminder_keeps_its_line(self):
         said = "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다."
         trouble, _ = self.told(self.finding("t", "owner:told", 2, "dismissed", said, "info"))
