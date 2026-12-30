@@ -1,0 +1,425 @@
+"""Offline tests of scripts/ap-login-alarm and deploy/ap-login-alarm.{service,timer}."""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "ap-login-alarm"
+DEPLOY = REPO / "deploy"
+SPEC = REPO / "specs" / "ap" / "login-alarm.md"
+
+WATCH_FILES = (
+    "/etc/shadow",
+    "/etc/passwd",
+    "/root/.ssh/authorized_keys",
+    "/etc/pam.d/login",
+    "/etc/pam.d/sshd",
+    "/etc/sudoers",
+)
+
+FAKE_JOURNALCTL = """#!/usr/bin/env python3
+import json, os, sys
+fx = json.load(open(os.environ["FAKE_DIR"] + "/journal.json"))
+args = sys.argv[1:]
+if fx.get("exit", 0):
+    sys.stderr.write("boom\\n")
+    sys.exit(fx["exit"])
+if "raw" in fx:
+    sys.stdout.write(fx["raw"])
+    sys.exit(0)
+if "--cursor" in args:
+    c = args[args.index("--cursor") + 1]
+    res = fx.get("cursor_check", [{"__CURSOR": c, "MESSAGE": "ok"}])
+    for row in res:
+        print(json.dumps(row))
+    sys.exit(0)
+if "--after-cursor" in args:
+    for row in fx.get("entries", []):
+        print(json.dumps(row))
+    if fx.get("show_cursor"):
+        print("-- cursor: " + fx["show_cursor"])
+    sys.exit(0)
+if "-n" in args and "1" in args:
+    tail = fx.get("tail", [{"__CURSOR": "c-init", "MESSAGE": "init"}])
+    for row in tail:
+        print(json.dumps(row))
+    sys.exit(0)
+sys.exit(2)
+"""
+
+FAKE_TAILSCALE = """#!/usr/bin/env python3
+import json, os, sys
+fx = json.load(open(os.environ["FAKE_DIR"] + "/tailscale.json"))
+args = sys.argv[1:]
+if args == ["status", "--json"]:
+    if fx.get("status_exit", 0):
+        sys.exit(fx["status_exit"])
+    print(json.dumps(fx["status"]) if isinstance(fx["status"], dict) else fx["status"])
+    sys.exit(0)
+if args == ["lock", "status", "--json"]:
+    if fx.get("lock_exit", 0):
+        sys.exit(fx["lock_exit"])
+    print(json.dumps(fx["lock"]) if isinstance(fx["lock"], dict) else fx["lock"])
+    sys.exit(0)
+sys.exit(2)
+"""
+
+
+def _load_module():
+    loader = importlib.machinery.SourceFileLoader("ap_login_alarm", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class _FakeMcpState:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.fail_code: int = 0
+        self.use_sse: bool = False
+        self.session_id: str = "sess-1"
+        self.seen_sessions: list[str | None] = []
+
+
+def _start_fake_mcp(state: _FakeMcpState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A002
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            state.seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            state.calls.append(body)
+            if state.fail_code:
+                self.send_response(state.fail_code)
+                self.end_headers()
+                self.wfile.write(b'{"error":"fail"}')
+                return
+            if "id" not in body:
+                self.send_response(202)
+                self.send_header("Mcp-Session-Id", state.session_id)
+                self.end_headers()
+                return
+            req_id = body["id"]
+            method = body["method"]
+            if method == "initialize":
+                result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+            elif method == "tools/call":
+                name = body["params"]["name"]
+                if name == "account_current":
+                    wrapped = {"status": 200, "body": {"data": {"mailboxes": [{"resourceId": "mb-1", "address": "owner-box-dest"}]}}}
+                elif name == "send_email":
+                    wrapped = {"status": 200, "body": {"ok": True}}
+                else:
+                    wrapped = {"status": 404, "body": {}}
+                result = {"content": [{"type": "text", "text": json.dumps(wrapped)}]}
+            else:
+                result = {}
+            msg = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result})
+            self.send_response(200)
+            self.send_header("Mcp-Session-Id", state.session_id)
+            if state.use_sse:
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                sse = f": heartbeat\n\nevent: message\ndata: {msg}\n\n"
+                self.wfile.write(sse.encode("utf-8"))
+            else:
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(msg.encode("utf-8"))
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+
+
+class LoginAlarmTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        for name, code in (("journalctl", FAKE_JOURNALCTL), ("tailscale", FAKE_TAILSCALE)):
+            p = self.bin / name
+            p.write_text(code, encoding="utf-8")
+            p.chmod(0o755)
+        self.state_dir = self.dir / "state"
+        self.files_root = self.dir / "fs"
+        self.secret_shadow = b"synthetic-shadow-line-do-not-leak\n"
+        self.secret_token = "tok-synthetic-secret-999"
+        self.shadow_sha256 = hashlib.sha256(self.secret_shadow).hexdigest()
+        for rel in WATCH_FILES:
+            p = self.files_root / rel.lstrip("/")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(self.secret_shadow if rel == "/etc/shadow" else f"content-{rel}\n".encode())
+        self.tok_path = self.dir / "token"
+        self.tok_path.write_text(self.secret_token + "\n", encoding="utf-8")
+        os.chmod(self.tok_path, 0o600)
+        self.cfg_path = self.dir / "config.json"
+        self.write_config({"token_file": str(self.tok_path), "known_sources": ["192.0.2.10"]})
+        self.write_journal({"tail": [{"__CURSOR": "c-0", "MESSAGE": "start"}]})
+        self.write_tailscale(
+            status={
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {
+                    "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
+                    "ing": {"DNSName": "ing-1.example.ts.net.", "Tags": ["tag:ingress"]},
+                },
+            },
+            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:aaa", "Votes": 1}]},
+        )
+        self.mcp_state = _FakeMcpState()
+        self.srv, self.mcp_url = _start_fake_mcp(self.mcp_state)
+        self.mod = _load_module()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def write_config(self, obj: dict) -> None:
+        self.cfg_path.write_text(json.dumps(obj), encoding="utf-8")
+        os.chmod(self.cfg_path, 0o600)
+
+    def write_journal(self, obj: dict) -> None:
+        (self.dir / "journal.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def write_tailscale(self, status=None, lock=None, status_exit: int = 0, lock_exit: int = 0) -> None:
+        (self.dir / "tailscale.json").write_text(
+            json.dumps({"status": status, "lock": lock, "status_exit": status_exit, "lock_exit": lock_exit}),
+            encoding="utf-8",
+        )
+
+    def sent_mails(self) -> list[dict]:
+        return [
+            c["params"]["arguments"]
+            for c in self.mcp_state.calls
+            if c.get("method") == "tools/call" and c.get("params", {}).get("name") == "send_email"
+        ]
+
+    def run_alarm(self, use_subprocess: bool = False) -> tuple[int, str, str]:
+        argv = [
+            "--config", str(self.cfg_path),
+            "--state-dir", str(self.state_dir),
+            "--mcp-url", self.mcp_url,
+            "--files-root", str(self.files_root),
+        ]
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir)}
+        if use_subprocess and os.geteuid() == 0:
+            r = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *argv], capture_output=True, text=True, env=env)
+            return r.returncode, r.stdout, r.stderr
+        real_fstat = os.fstat
+
+        def patched_fstat(fd: int):
+            st = real_fstat(fd)
+            if os.geteuid() != 0 and st.st_uid == os.geteuid():
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, "fstat", side_effect=patched_fstat), mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            rc = self.mod.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def assert_no_secrets(self, text: str) -> None:
+        for secret in (self.secret_token, self.shadow_sha256, "synthetic-shadow-line-do-not-leak", "owner-box-dest"):
+            self.assertNotIn(secret, text)
+
+    def test_first_run_and_mail_failure_keeps_no_state(self) -> None:
+        self.mcp_state.fail_code = 500
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.state_dir / "state.json").exists())
+        self.assert_no_secrets(out + err)
+
+        self.mcp_state.fail_code = 0
+        self.mcp_state.calls.clear()
+        self.mcp_state.seen_sessions.clear()
+        self.mcp_state.use_sse = True
+        rc, out, err = self.run_alarm(use_subprocess=True)
+        self.assertEqual(rc, 0, out + err)
+        mails = self.sent_mails()
+        self.assertEqual(len(mails), 1)
+        self.assertEqual(mails[0]["text"], "감시를 시작했습니다")
+        self.assertTrue(all(s == "sess-1" for s in self.mcp_state.seen_sessions[1:]))
+        state_path = self.state_dir / "state.json"
+        key_path = self.state_dir / "shadow.key"
+        self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        state_raw = state_path.read_text(encoding="utf-8")
+        self.assert_no_secrets(out + err + state_raw + mails[0]["text"])
+        self.assertTrue(json.loads(state_raw)["files"]["/etc/shadow"].startswith("hmac-sha256:"))
+
+    def test_events_known_vs_unknown_failed_and_cursor_retry(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        # 2026-12-30T00:57:00Z -> 2026-12-30 09:57:00 KST
+        ts = str(int(1798592220 * 1_000_000))
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-0", "MESSAGE": "ok"}],
+            "entries": [
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 192.0.2.1 port 50000 ssh2"},
+                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": "Accepted password for root from 192.0.2.10 port 50001 ssh2"},
+                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "login", "MESSAGE": "ROOT LOGIN ON ttyS0"},
+                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for root from 192.0.2.5 port 44444 ssh2"},
+                {"__CURSOR": "c-5", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Invalid user admin from 192.0.2.5 port 44445"},
+                {"__CURSOR": "c-6", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "login", "MESSAGE": "FAILED LOGIN 1 FROM ttyS0 FOR root, Authentication failure"},
+            ],
+        })
+        self.mcp_state.fail_code = 502
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-0")
+        self.assert_no_secrets(out + err)
+
+        self.mcp_state.fail_code = 0
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        mails = self.sent_mails()
+        self.assertEqual(len(mails), 1)
+        body = mails[0]["text"]
+        self.assertLess(body.index("처음 보는 접속"), body.index("평소 기기"))
+        self.assertIn("2026-12-30 09:57:00 KST, SSH, 192.0.2.1", body)
+        self.assertIn("2026-12-30 09:57:00 KST, console, ttyS0", body)
+        self.assertIn("2026-12-30 09:57:00 KST, SSH, 192.0.2.10", body)
+        self.assertIn("로그인 실패 3회 (출처: 192.0.2.5(2), ttyS0(1))", body)
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-6")
+        self.assert_no_secrets(out + err + body)
+
+        self.mcp_state.calls.clear()
+        self.write_journal({"cursor_check": [{"__CURSOR": "c-6", "MESSAGE": "ok"}], "entries": []})
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.assertEqual(self.sent_mails(), [])
+
+    def test_rotated_journal_reports_gap(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-other", "MESSAGE": "purged"}],
+            "entries": [],
+            "tail": [{"__CURSOR": "c-tail", "MESSAGE": "tail"}],
+        })
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(self.sent_mails()), 1)
+        self.assertIn("기록이 비었습니다", self.sent_mails()[0]["text"])
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-tail")
+
+    def test_file_changed_absent_unreadable(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        (self.files_root / "etc/shadow").write_bytes(b"new-synthetic-shadow\n")
+        (self.files_root / "etc/sudoers").unlink()
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("파일 변경: /etc/shadow", body)
+        self.assertIn("파일 없음: /etc/sudoers", body)
+        self.assertNotIn("new-synthetic-shadow", body + out + err + (self.state_dir / "state.json").read_text())
+        self.assertNotIn(hashlib.sha256(b"new-synthetic-shadow\n").hexdigest(), body + out + err + (self.state_dir / "state.json").read_text())
+
+        # Replace with a directory so even root gets IsADirectoryError.
+        self.mcp_state.calls.clear()
+        sshd_pam = self.files_root / "etc/pam.d/sshd"
+        sshd_pam.unlink()
+        sshd_pam.mkdir()
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertIn("file_unreadable:/etc/pam.d/sshd", out)
+        self.assertEqual(self.sent_mails(), [])
+
+    def test_tailnet_node_change_ignores_ingress_and_lock_keys(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        self.write_tailscale(
+            status={
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {
+                    "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
+                    "ing2": {"DNSName": "ing-2.example.ts.net.", "Tags": ["tag:ingress"]},
+                },
+            },
+            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:aaa", "Votes": 1}]},
+        )
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.sent_mails(), [])
+
+        self.write_tailscale(
+            status={
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {"p2": {"DNSName": "newbox.example.ts.net.", "Tags": []}},
+            },
+            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:bbb", "Votes": 1}]},
+        )
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("테일넷 노드 추가: newbox.example.ts.net", body)
+        self.assertIn("테일넷 노드 제거: laptop.example.ts.net", body)
+        self.assertIn("테일넷 신뢰 키 변경", body)
+        self.assertNotIn("ing-2", body)
+
+    def test_config_and_token_privacy_refused(self) -> None:
+        os.chmod(self.tok_path, 0o644)
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertIn("private_file_refused", out)
+        self.assert_no_secrets(out + err)
+
+        os.chmod(self.tok_path, 0o600)
+        os.chmod(self.cfg_path, 0o644)
+        self.assertEqual(self.run_alarm()[0], 1)
+
+        os.chmod(self.cfg_path, 0o600)
+        real_fstat = os.fstat
+
+        def non_root(fd: int):
+            st = real_fstat(fd)
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 1000, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+        with mock.patch.object(os, "fstat", side_effect=non_root):
+            with self.assertRaisesRegex(RuntimeError, "private_file_refused"):
+                self.mod.read_config(str(self.cfg_path))
+
+        link_cfg = self.dir / "cfg-link.json"
+        link_cfg.symlink_to(self.cfg_path)
+        with self.assertRaises(OSError):
+            self.mod.read_config(str(link_cfg))
+
+    def test_units_spec_and_line_budget(self) -> None:
+        lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 220, f"script has {len(lines)} lines")
+        svc = (DEPLOY / "ap-login-alarm.service").read_text(encoding="utf-8")
+        tmr = (DEPLOY / "ap-login-alarm.timer").read_text(encoding="utf-8")
+        self.assertNotIn("Environment=ONT_ROLE=", svc)
+        self.assertIn("ProtectSystem=strict", svc)
+        self.assertIn("ProtectHome=read-only", svc)
+        self.assertIn("ReadWritePaths=/var/lib/agent-platform/login-alarm", svc)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("OnCalendar=*-*-* *:01/5:00 UTC", tmr)
+        self.assertTrue(SPEC.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

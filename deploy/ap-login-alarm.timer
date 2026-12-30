@@ -1,0 +1,11 @@
+[Unit]
+Description=Check root logins, auth files, and tailnet changes every 5 minutes
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/login-alarm.md
+
+[Timer]
+OnCalendar=*-*-* *:01/5:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

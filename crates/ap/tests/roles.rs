@@ -545,6 +545,7 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump-hot"
                 | "ap-door"
                 | "ap-dashboard-feed"
+                | "ap-login-alarm"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
