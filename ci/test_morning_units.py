@@ -11,7 +11,7 @@ DETECT_RS = REPO / "crates" / "ap" / "src" / "watch" / "detect.rs"
 EXPECTED_UNIT = (
     "After=network-online.target",
     "Wants=network-online.target",
-    "StartLimitIntervalSec=1200",
+    "StartLimitIntervalSec=2400",
     "StartLimitBurst=4",
 )
 
@@ -76,6 +76,9 @@ class MorningUnitsTest(unittest.TestCase):
             self.assertEqual(svc.count(line), 1, f"expected once in [Service]: {line}")
         role_lines = [line for line in svc if line.startswith("Environment=ONT_ROLE=")]
         self.assertEqual(role_lines, ["Environment=ONT_ROLE=verifier"])
+        # The limit holds only if every try fits in its window, also when each runs into its timeout.
+        value = {k: int(v) for k, _, v in (line.partition("=") for line in unit + svc) if v.isdigit()}
+        self.assertGreater(value["StartLimitIntervalSec"], value["StartLimitBurst"] * (value["TimeoutStartSec"] + value["RestartSec"]))
         restart_prevent = [line for line in svc if line.startswith("RestartPreventExitStatus=")]
         self.assertEqual(restart_prevent, ["RestartPreventExitStatus=2 3"])
 

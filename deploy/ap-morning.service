@@ -3,7 +3,7 @@ Description=Send the daily morning mail to the owner
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/morning.md
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=1200
+StartLimitIntervalSec=2400
 StartLimitBurst=4
 
 [Service]
