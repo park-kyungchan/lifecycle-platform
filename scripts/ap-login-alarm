@@ -116,7 +116,7 @@ def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
     ev, patch = [], {}
     try:
         st = json.loads(_run(["tailscale", "status", "--json"]))
-        _need(isinstance(st, dict) and "Self" in st and "Peer" in st and (st["Peer"] is None or isinstance(st["Peer"], dict)), "bad_tailscale_status")
+        _need(isinstance(st, dict) and st.get("BackendState") == "Running" and "Self" in st and "Peer" in st and (st["Peer"] is None or isinstance(st["Peer"], dict)), "bad_tailscale_status")
         cur_i.discard("tailnet:status_failed"); nodes, bad_n = set(), 0
         for info in [st["Self"]] + (list(st["Peer"].values()) if st["Peer"] else []):
             tags = info.get("Tags") if isinstance(info, dict) else False
@@ -133,20 +133,20 @@ def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
     try:
         lk = json.loads(_run(["tailscale", "lock", "status", "--json"]))
         _need(isinstance(lk, dict) and isinstance(lk.get("Enabled"), bool), "bad_tailscale_lock"); rk = lk.get("TrustedKeys")
-        _need((rk is None and not lk["Enabled"]) or (isinstance(rk, list) and all(isinstance(k, dict) and isinstance(k.get("Key"), str) and k["Key"] for k in rk)), "bad_trusted_keys")
-        keys = [] if rk is None else sorted(k["Key"] for k in rk); cur_i.discard("tailnet:lock_failed")
+        _need((rk is None and not lk["Enabled"]) or (isinstance(rk, list) and all(isinstance(k, dict) and isinstance(k.get("Public"), str) and k["Public"].strip() for k in rk)), "bad_trusted_keys")
+        keys = [] if rk is None else sorted(k["Public"] for k in rk); cur_i.discard("tailnet:lock_failed")
         sha = hashlib.sha256(json.dumps({"enabled": lk["Enabled"], "keys": keys}).encode()).hexdigest()
         cur_l = {"enabled": lk["Enabled"], "sha256": sha, "count": len(keys)}; patch["lock"] = cur_l
         if prev_lock is not None and (cur_l["enabled"] != prev_lock.get("enabled") or sha != prev_lock.get("sha256")): ev.append(f"테일넷 신뢰 키 변경 (enabled={cur_l['enabled']}, count={cur_l['count']})")
     except (RuntimeError, ValueError) as e: _issue("tailnet:lock_failed", "테일넷 신뢰 키 상태 읽기 실패", f"tailnet:lock:{_err(e)}", prev_i, cur_i, ev, errs)
     return ev, [], patch
 def send_mail(cfg, tok, url, subject, body, leaving=lambda: None):  # leaving() runs just before the one call that lets the mail go
-    _need(url.startswith(("https://", "http://127.0.0.1:", "http://[::1]:")), "bad_mcp_url"); sid = []
+    _need(url.startswith(("https://", "http://127.0.0.1:", "http://[::1]:")), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
     def rpc(i, method, params):
         h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "ap-login-alarm/1",
              "Accept": "application/json, text/event-stream", **({"Mcp-Session-Id": sid[0]} if sid else {})}
         p = {"jsonrpc": "2.0", "method": method, "params": params, **({"id": i} if i is not None else {})}
-        with urllib.request.urlopen(urllib.request.Request(url, json.dumps(p).encode(), h), timeout=30) as r:
+        with op.open(urllib.request.Request(url, json.dumps(p).encode(), h), timeout=30) as r:
             if r.headers.get("Mcp-Session-Id") and not sid: sid.append(r.headers["Mcp-Session-Id"])
             raw, ctype = r.read().decode("utf-8"), r.headers.get("Content-Type", "")
         if i is None: return None

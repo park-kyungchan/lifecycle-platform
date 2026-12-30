@@ -78,6 +78,19 @@ sys.exit(2)
 """
 
 
+def _fake_lock(*keys: str, enabled: bool = True) -> dict:
+    return {
+        "SchemaVersion": 1,
+        "Enabled": enabled,
+        "PublicKey": "tlpub:0000000000000001",
+        "NodeKey": "nodekey:0000000000000001",
+        "Head": "aumhash:0000000000000001",
+        "NodeKeySigned": True,
+        "TrustedKeys": [{"Kind": "tka01", "Votes": 1, "Public": k} for k in keys],
+        "State": "enabled" if enabled else "disabled",
+    }
+
+
 def _load_module():
     loader = importlib.machinery.SourceFileLoader("ap_login_alarm", str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -97,6 +110,8 @@ class _FakeMcpState:
         self.session_id: str = "sess-1"
         self.seen_sessions: list[str | None] = []
         self.send_email_wrapped: dict | None = None
+        self.redirect_code: int = 0
+        self.redirect_location: str = ""
 
 
 def _start_fake_mcp(state: _FakeMcpState):
@@ -109,6 +124,11 @@ def _start_fake_mcp(state: _FakeMcpState):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             state.seen_sessions.append(self.headers.get("Mcp-Session-Id"))
             state.calls.append(body)
+            if state.redirect_code:
+                self.send_response(state.redirect_code)
+                self.send_header("Location", state.redirect_location)
+                self.end_headers()
+                return
             if state.fail_code:
                 self.send_response(state.fail_code)
                 self.end_headers()
@@ -182,13 +202,14 @@ class LoginAlarmTest(unittest.TestCase):
         self.write_journal({"entries": []})
         self.write_tailscale(
             status={
+                "BackendState": "Running",
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
                 "Peer": {
                     "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
                     "ing": {"DNSName": "ing-1.example.ts.net.", "Tags": ["tag:ingress"]},
                 },
             },
-            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:aaa", "Votes": 1}]},
+            lock=_fake_lock("tlpub:aaa"),
         )
         self.mcp_state = _FakeMcpState()
         self.srv, self.mcp_url = _start_fake_mcp(self.mcp_state)
@@ -680,6 +701,7 @@ class LoginAlarmTest(unittest.TestCase):
         # Unnamed node + new valid node + lock change -> all reported once, exit 1.
         self.write_tailscale(
             status={
+                "BackendState": "Running",
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
                 "Peer": {
                     "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
@@ -687,7 +709,7 @@ class LoginAlarmTest(unittest.TestCase):
                     "p2": {"DNSName": "newbox.example.ts.net.", "Tags": []},
                 },
             },
-            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:bbb", "Votes": 1}]},
+            lock=_fake_lock("tlpub:bbb"),
         )
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 1)
@@ -700,7 +722,7 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertEqual(self.sent_mails(), [])
 
         # Failing tailscale status still checks lock and mails status failure once.
-        self.write_tailscale(status_exit=1, lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:ccc", "Votes": 1}]})
+        self.write_tailscale(status_exit=1, lock=_fake_lock("tlpub:ccc"))
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 1)
         body = self.sent_mails()[0]["text"]
@@ -713,13 +735,14 @@ class LoginAlarmTest(unittest.TestCase):
         # Recovery clears issues and exits 0.
         self.write_tailscale(
             status={
+                "BackendState": "Running",
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
                 "Peer": {
                     "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
                     "p2": {"DNSName": "newbox.example.ts.net.", "Tags": []},
                 },
             },
-            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:ccc", "Votes": 1}]},
+            lock=_fake_lock("tlpub:ccc"),
         )
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 0, out + err)
@@ -731,13 +754,14 @@ class LoginAlarmTest(unittest.TestCase):
         self.write_journal({"entries": []})
         self.write_tailscale(
             status={
+                "BackendState": "Running",
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
                 "Peer": {
                     "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
                     "ing2": {"DNSName": "ing-2.example.ts.net.", "Tags": ["tag:ingress"]},
                 },
             },
-            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:aaa", "Votes": 1}]},
+            lock=_fake_lock("tlpub:aaa"),
         )
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 0, out + err)
@@ -745,10 +769,11 @@ class LoginAlarmTest(unittest.TestCase):
 
         self.write_tailscale(
             status={
+                "BackendState": "Running",
                 "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
                 "Peer": {"p2": {"DNSName": "newbox.example.ts.net.", "Tags": []}},
             },
-            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:bbb", "Votes": 1}]},
+            lock=_fake_lock("tlpub:bbb"),
         )
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 0, out + err)
@@ -757,6 +782,110 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertIn("테일넷 노드 제거: laptop.example.ts.net", body)
         self.assertIn("테일넷 신뢰 키 변경", body)
         self.assertNotIn("ing-2", body)
+
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R4
+    def test_tailnet_lock_refuses_old_key_and_bad_public(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        base_lock = json.loads((self.state_dir / "state.json").read_text())["lock"]
+        ok_status = {
+            "BackendState": "Running",
+            "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+            "Peer": {"p1": {"DNSName": "laptop.example.ts.net.", "Tags": []}},
+        }
+        bad_entries = (
+            [{"Key": "nlpub:aaa", "Votes": 1}],
+            [{"Kind": "tka01", "Votes": 1, "Public": ""}],
+            [{"Kind": "tka01", "Votes": 1, "Public": "   "}],
+            [{"Kind": "tka01", "Votes": 1, "Public": 123}],
+            [{"Kind": "tka01", "Votes": 1}],
+        )
+        for idx, entries in enumerate(bad_entries):
+            self.mcp_state.calls.clear()
+            lock = _fake_lock()
+            lock["TrustedKeys"] = entries
+            self.write_tailscale(status=ok_status, lock=lock)
+            rc, out, err = self.run_alarm()
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn("tailnet:lock:bad_trusted_keys", json.loads(out)["errors"])
+            self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["lock"], base_lock)
+            self.assertNotIn("nlpub:aaa", out + err)
+            if idx == 0:
+                self.assertEqual(len(self.sent_mails()), 1)
+                self.assertIn("테일넷 신뢰 키 상태 읽기 실패", self.sent_mails()[0]["text"])
+                self.assertNotIn("nlpub:aaa", self.sent_mails()[0]["text"])
+            else:
+                self.assertEqual(self.sent_mails(), [])
+
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R2
+    # spec: specs/ap/login-alarm.md#R4
+    def test_tailnet_backend_state_not_running_is_status_failed(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        base_nodes = json.loads((self.state_dir / "state.json").read_text())["nodes"]
+        for idx, bad_status in enumerate((
+            {"BackendState": "Stopped", "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]}, "Peer": {}},
+            {"BackendState": "NeedsLogin", "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]}, "Peer": {}},
+            {"Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]}, "Peer": {}},
+        )):
+            self.mcp_state.calls.clear()
+            self.write_tailscale(status=bad_status, lock=_fake_lock("tlpub:aaa"))
+            rc, out, err = self.run_alarm()
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn("tailnet:status:bad_tailscale_status", json.loads(out)["errors"])
+            self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["nodes"], base_nodes)
+            if idx == 0:
+                self.assertEqual(len(self.sent_mails()), 1)
+                body = self.sent_mails()[0]["text"]
+                self.assertIn("테일넷 상태 읽기 실패", body)
+                self.assertNotIn("테일넷 노드 제거", body)
+                self.assertNotIn("테일넷 노드 추가", body)
+            else:
+                self.assertEqual(self.sent_mails(), [])
+
+        self.mcp_state.calls.clear()
+        self.write_tailscale(
+            status={
+                "BackendState": "Running",
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {"p1": {"DNSName": "laptop.example.ts.net.", "Tags": []}},
+            },
+            lock=_fake_lock("tlpub:aaa"),
+        )
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.sent_mails(), [])
+
+    # spec: specs/ap/login-alarm.md#R3
+    def test_mail_refuses_redirect_without_contacting_target(self) -> None:
+        target_hits: list[str] = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            do_POST = do_GET
+
+        target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+        try:
+            self.mcp_state.redirect_location = f"http://127.0.0.1:{target_srv.server_address[1]}/steal"
+            for code in (301, 302, 303, 307, 308):
+                self.mcp_state.redirect_code = code
+                rc, out, err = self.run_alarm()
+                self.assertEqual(rc, 1, f"code={code} out={out}")
+                self.assertIn(f"mail:HTTP_{code}", json.loads(out)["errors"])
+                self.assertFalse((self.state_dir / "state.json").exists())
+                self.assertEqual(target_hits, [])
+                self.assert_no_secrets(out + err)
+        finally:
+            target_srv.shutdown()
+            target_srv.server_close()
 
     # spec: specs/ap/login-alarm.md#R4
     def test_config_and_token_privacy_refused(self) -> None:

@@ -16,7 +16,8 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
   Console `ROOT LOGIN`, `FAILED LOGIN`, and `TOO MANY LOGIN TRIES` match case-insensitively with quotes stripped (`from` host when present, unparseable `ROOT LOGIN` as `unknown`, never known).
   SSH failures (`error: PAM: Authentication failure`, `Failed ...`, `Invalid user`, `error: maximum authentication attempts exceeded`, `User ... not allowed`) group by `_PID`: `error: PAM: Authentication failure` and `Failed` count as the higher of the two numbers, while the others count only when that `_PID` has neither.
   (b) SHA-256 digests of `/etc/passwd`, `/root/.ssh/authorized_keys`, `/etc/pam.d/login`, `/etc/pam.d/sshd`, and `/etc/sudoers`, plus an HMAC-SHA256 of `/etc/shadow` using a 32-byte random key stored in `<state-dir>/shadow.key` (mode `0600`);
-  and (c) `tailscale status --json` (excluding `tag:ingress` nodes) and `tailscale lock status --json` (`Enabled` and `TrustedKeys`).
+  and (c) `tailscale status --json` (`BackendState` must equal `"Running"`;
+  `Self` and `Peer` excluding `Tags` containing `"tag:ingress"`, reading `DNSName` or `HostName`) and `tailscale lock status --json` (`Enabled` and `TrustedKeys`, each entry carrying a non-empty string `Public`, or `null` when `Enabled` is false).
 - R2: State and first run.
   State lives in `/var/lib/agent-platform/login-alarm/state.json` (mode `0600`, written atomically by rename).
   State keeps `since` (epoch seconds at the start of the last run whose mail was accepted or that had nothing to say) and `seen` (a map from entry key to the epoch seconds when it was handled, pruned after 15 minutes while still checked against the loaded map for that run).
@@ -26,12 +27,12 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
   When the oldest journal entry (`journalctl --no-pager -o json --lines=+1`) is younger than `since` (or the journal is empty), the run emits `"기록이 비었습니다"` once and handles everything read as usual.
   If the oldest entry cannot be parsed or lacks a valid timestamp, it counts as `"읽을 수 없는 기록"`, marks an error, and reading goes on.
 - R3: Mail and formatting.
-  At most one mail is sent per run over HTTPS JSON-RPC to `https://mcp.mail.hostinger.com/mcp` (supporting `text/event-stream` responses split only on `\r\n`, `\n`, or `\r`, and keeping `Mcp-Session-Id`).
+  At most one mail is sent per run over HTTPS JSON-RPC to `https://mcp.mail.hostinger.com/mcp` (supporting `text/event-stream` responses split only on `\r\n`, `\n`, or `\r`, keeping `Mcp-Session-Id`, and refusing HTTP redirects so the token is never forwarded, failing with `mail:HTTP_<code>`).
   A tool call succeeds only when `isError` is false and the parsed JSON `status` is an exact integer from `200` to `299` (missing, string, boolean, or other values fail and leave state unchanged).
   Config (`/root/.config/hostinger-mail/config.json` by default) and `token_file` are read with `O_NOFOLLOW` and accepted only when owned by root with mode `0600` (no group/other bits).
   Accepted logins whose source is in `known_sources` appear under `"평소 기기"`; all other events appear above it under `"처음 보는 접속"`.
 - R4: Failure and confidentiality.
-  Any missing/unreadable/malformed/non-private config, token, state, shadow key, journal, file, tailscale output, or mail send exits `1` (so `ap watch` opens `failed ap-login-alarm.service`).
+  Any missing/unreadable/malformed/non-private config, token, state, shadow key, journal, file, tailscale output (including `BackendState` other than `"Running"` or a `TrustedKeys` entry without a non-empty string `Public`), or mail send (including HTTP redirects) exits `1` (so `ap watch` opens `failed ap-login-alarm.service`).
   Partial errors (unreadable journal entry, unreadable watched file, unnamed tailnet node, failing `tailscale` command) do not silence other sources: the run mails new events, writes updated state, and still exits `1`.
   Output, journal, state, repository, and tests never contain a token, password, `/etc/shadow` raw digest, or mail address.
 

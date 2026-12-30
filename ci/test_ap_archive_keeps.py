@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -166,6 +167,17 @@ def _load_ap_archive():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+def _safe_tempdir(prefix):
+    """Create a TemporaryDirectory whose basename holds no protected word (Rule N)."""
+    for _ in range(100):
+        td = tempfile.TemporaryDirectory(prefix=prefix)
+        name = os.path.basename(td.name)
+        if not any(w.lower() in PROTECTED_WORDS for w in re.findall(r"[A-Za-z]+", name)):
+            return td
+        td.cleanup()
+    raise RuntimeError(f"could not create unprotected temp dir for prefix {prefix!r}")
 
 
 def write_file(path, text="x\n", mtime=OLD_TS, mode=None):
@@ -334,7 +346,7 @@ class ArchiveEnv:
 
 class BaseCase(unittest.TestCase):
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory(prefix="ap-keeps-")
+        self._td = _safe_tempdir("ap-keeps-")
         self.e = ArchiveEnv(self._td.name)
 
     def tearDown(self):
@@ -351,7 +363,7 @@ class TestNames(BaseCase):
         for w in PROTECTED_WORDS:
             for variant in (w.lower(), w.upper()):
                 with self.subTest(word=variant):
-                    td = tempfile.TemporaryDirectory(prefix="ap-keeps-n-")
+                    td = _safe_tempdir("ap-keeps-n-")
                     try:
                         e = ArchiveEnv(td.name)
                         f = write_file(os.path.join(e.work, f"ws-{variant}_2", "a.txt"))
@@ -370,7 +382,7 @@ class TestNames(BaseCase):
         for w in PROTECTED_WORDS:
             for variant in (w.lower(), w.upper()):
                 with self.subTest(word=variant):
-                    td = tempfile.TemporaryDirectory(prefix="ap-keeps-n-")
+                    td = _safe_tempdir("ap-keeps-n-")
                     try:
                         e = ArchiveEnv(td.name)
                         keep = write_file(os.path.join(e.work, "ws-clean", "keep.txt"))
@@ -390,7 +402,7 @@ class TestNames(BaseCase):
         for w in PROTECTED_WORDS:
             for variant in (w.lower(), w.upper()):
                 with self.subTest(word=variant):
-                    td = tempfile.TemporaryDirectory(prefix="ap-keeps-n-")
+                    td = _safe_tempdir("ap-keeps-n-")
                     try:
                         e = ArchiveEnv(td.name)
                         keep = write_file(os.path.join(e.work, "ws-clean", "keep.txt"))
@@ -411,7 +423,7 @@ class TestNames(BaseCase):
         for w in PROTECTED_WORDS:
             for variant in (w.lower(), w.upper()):
                 with self.subTest(word=variant):
-                    td = tempfile.TemporaryDirectory(prefix="ap-keeps-n-")
+                    td = _safe_tempdir("ap-keeps-n-")
                     try:
                         e = ArchiveEnv(td.name)
                         j = e.make_session(f"-root-workspace-work-{variant}-proj", "s1", [{"cwd": cwd}])
@@ -907,7 +919,7 @@ class TestProtectedRepository(BaseCase):
             ("ok", "https://example.com/clean-bare.git", False),
         ):
             with self.subTest(remote=tag):
-                td = tempfile.TemporaryDirectory(prefix="ap-keeps-bare-")
+                td = _safe_tempdir("ap-keeps-bare-")
                 try:
                     e = ArchiveEnv(td.name)
                     bare = os.path.join(td.name, "outer-bare")
