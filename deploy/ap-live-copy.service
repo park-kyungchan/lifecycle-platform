@@ -4,7 +4,7 @@ Description=Nightly encrypted copy of live work and unpushed commits
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs
-ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
+ExecStartPost=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
 ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'
 TemporaryFileSystem=/dev/shm:size=4G,mode=0700
 Slice=night.slice
