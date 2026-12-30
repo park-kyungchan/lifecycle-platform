@@ -171,8 +171,11 @@ class LeadReviewTest(unittest.TestCase):
     def _save(self): self.state.write_text(json.dumps(self.cfg))
     def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
     def _run(self, script, args, extra=None):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc"), **(extra or {})}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_PLANS_DIR": str(self.root / "plans"), "AP_ADHOC_DIR": str(self.root / "adhoc"), **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
+    def _planned(self, **files):
+        """The receipt of a plan that brought these files back ({name without .py: blob}), so that a large change of Gemini may land."""
+        (self.root / "plans").mkdir(exist_ok=True); (self.root / "plans/r.json").write_text(json.dumps({"digest": "r", "repository": "o/r", "files": {k + ".py": v for k, v in files.items()}}))
     def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
     def test_02_review_rejects_bad_inputs_and_outputs(self):
         g = self.task / "g.md"; g.write_text("Goal.")
@@ -1048,7 +1051,7 @@ class LeadReviewTest(unittest.TestCase):
             "routing": {"cross_family": False},
             "units": {"approval": {"contract": "verifier", "guarded": ["AGENTS.md", "engine/**"], "sample": 5}},
         }))
-        env = {"AP_POLICY_FILE": str(pol)}
+        env = {"AP_POLICY_FILE": str(pol)}; self._planned(x=HEAD)
         def make_diff(path, n_lines):
             return f"diff --git a/{path} b/{path}\n" + "".join(f"+line {i}\n" for i in range(n_lines))
         def run_default(author, extra=()):
@@ -1659,7 +1662,7 @@ class LeadReviewTest(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", base)
         first = put({b"a.py": b"start\nfirst\n"})
         big = ("start\nfirst\n" + "".join(f"line_{i:05d}_" + "x" * 60 + "\n" for i in range(2800))).encode()
-        head = put({b"a.py": big})
+        head = put({b"a.py": big}); self._planned(a=git("rev-parse", "HEAD:a.py"))
         git("update-ref", "refs/remotes/origin/b", head)
         rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\na.py:2: fix\n")
         self.cfg.update({
@@ -1821,7 +1824,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertNotIn("report", closes[0])
     # spec: specs/ap/review.md#R21
     def test_63_default_part_size_200k(self):
-        g = self.task / "g.md"; g.write_text("Goal.")
+        g = self.task / "g.md"; g.write_text("Goal."); self._planned(big=HEAD, p1=HEAD, p2=HEAD)
         one_190k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(1900))
         self.assertGreater(len(one_190k), 185000); self.assertLess(len(one_190k), 195000)
         self.cfg["diff"] = one_190k; self._save(); self.log.unlink(missing_ok=True)
@@ -2140,7 +2143,7 @@ class LeadReviewTest(unittest.TestCase):
         self.cfg["reviews"] = [word_row]
         self.cfg["close_delay"] = 0.2
         self._save(); self.log.unlink(missing_ok=True)
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc")}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_PLANS_DIR": str(self.root / "plans"), "AP_ADHOC_DIR": str(self.root / "adhoc")}
         # Use a wrapper on close that records the accept into FAKE_STATE so the second caller sees it.
         lock_fake = orig_fake.replace(
             "out = {'status': 'closed', 'verdict': _verdict}",

@@ -674,6 +674,34 @@ def count_changed_lines(diff_text):
         elif not saw_hunk and ((ln.startswith("+") and not ln.startswith("+++ ")) or (ln.startswith("-") and not ln.startswith("--- "))): count += 1
     return count
 check_same_family_guard(gres)
+if author_family == "google":
+    if narrow:
+        *ff, fe = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
+        fl = [(m.split(b" "), pt) for m, pt in zip(ff[::2], ff[1::2])]
+        if fe or len(ff) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in fl): fail("paths_unread", "the list of changed paths is not of its form")
+        fs = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", base, head], "diff_failed")) if x]
+    else: fl, fs = listed, sections
+    sec_map, planned, total = {h: x.decode("utf-8", "replace").replace("\r", "\u240d") for h, x in fs}, {}, 0
+    try: entries = list(Path(os.environ.get("AP_PLANS_DIR") or "/var/lib/agent-platform/plans").glob("*.json"))
+    except OSError: entries = []
+    for rp in entries:
+        try: rec = json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, ValueError): continue
+        if isinstance(rec, dict) and isinstance(rec.get("repository"), str) and rec["repository"].lower() == repo.lower() and isinstance(rec.get("files"), dict):
+            for k, v in rec["files"].items():
+                if isinstance(k, str) and (v is None or (isinstance(v, str) and HEX40_RE.fullmatch(v))): planned.setdefault(k, set()).add(v)
+    for (_, nm, _, nh, _), pt in fl:
+        best, hb = count_changed_lines(sec_map.get(header(pt), "")), (None if nm == b"000000" else nh.decode("ascii", "replace"))
+        for b in planned.get(pt.decode("utf-8", "replace"), ()):
+            if b == hb: best = 0; break
+            if b is None or hb is None:
+                br = run(git + ["cat-file", "blob", hb if b is None else b])
+                if br.returncode == 0: best = min(best, br.stdout.count("\n") + bool(br.stdout and not br.stdout.endswith("\n")))
+            elif HEX40_RE.fullmatch(hb):
+                dr = run(diff_git + ["--text", b, hb])
+                if dr.returncode == 0: best = min(best, count_changed_lines(dr.stdout))
+        total += best
+    if total > 150: fail("plan_missing", f"{a.author_model} changed {total} lines (>150); such a change lands only after plan back (content/skills/lead/references/plan.md) or is made by Opus.")
 if a.effort is not None: effort = a.effort
 else:
     changed_lines = max(count_changed_lines(diff), int(info.get("additions") or 0) + int(info.get("deletions") or 0))
