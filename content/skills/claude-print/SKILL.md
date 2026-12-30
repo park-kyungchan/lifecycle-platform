@@ -1,21 +1,20 @@
 ---
 name: claude-print
-description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a fresh Opus 5.6 review of any other run's work, a counsel or a proposal with a fresh context, an attack on a design, or a lookup."
+description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a fresh Opus 5.6 for a review, a counsel, a proposal, an attack on a design, or a lookup."
 ---
 
 # claude-print
 
-One prompt, one run, one file as the answer. The run cannot ask back. [forms.md](../lead/references/forms.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack and a review need in their prompt.
+One prompt, one run, one file as the answer. The run cannot ask back. [forms.md](../lead/references/forms.md) says what a counsel, a proposal, an attack and a review need in their prompt.
 
 ## Write the prompt
 
-The source is `anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md`, below `/root/workspace/external/reference-docs/`; the numbers are its lines. The run reads that guide itself. Give it:
+The source is `anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md`, below `/root/workspace/external/reference-docs/`; the numbers are its lines. A run by `ap-adhoc-run` is given that guide, but no `AGENTS.md`: what must bind it stands in the prompt. Give it:
 
 - **The whole problem, not the steps** (`:63-115`): the goal, how the answer is judged or scored, the time it has, what must stay the same, and that nobody will answer questions.
 - **The sources themselves** (`:167-212`), by path, drawings and screenshots included, instead of your description. With more than one source, ask what in them does not match: it shows whether the run read them.
-- **How much to check** (`:386-403`): a writing run tests what it changed once and runs the full suite once at the end, without benchmarks or repeats. For a migration or a fault that is hard to reproduce, say that it may check as much as it needs. Other work it notices, it lists and leaves alone.
+- **How much to check** (`:386-403`), above all where a migration or a fault that is hard to reproduce may take as much as it needs; and what others found, as claims to test (`:417-425`).
 - **A first pass or finished work** (`:323-384`). A second round is a new run with the first result and single, clear points; "improve it" is none.
-- **What others found, as claims to test** (`:417-425`), not to obey.
 
 Do not tell a run that judges which answer you expect. Put no credential, token, cookie or student name into a prompt.
 

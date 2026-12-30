@@ -4,7 +4,7 @@ Six steps (two drafts, judge, late wishes, one architecture, native, level below
 
 ## Before the first run
 
-Make `research/road-<date>/` in the task directory. What you write, each filled prompt and each answer stay there, and a later change of a row starts from there. The records of the runs lie under their trace ids. You write:
+Make `road-<date>/` in the task directory. What you write, each filled prompt and each answer stay there, and a later change of a row starts from there. The records of the runs lie under their trace ids. You write:
 
 - **words**: all his words on this program, verbatim, with an English reading: a copy made for these runs, which cannot read the store; names of pupils, parents and customers are replaced by roles. **people**: who they are and their week, the kinds of facts, the walls outside, the numbers today. Roles instead of names, no answer of yours, no name of a part that exists. Walls (a statute, a licence, a price) are read at their source; what you do not know is marked unknown.
 - **present**, only for something that runs. **sealed**: what you and your predecessors already expect the road to find. Both are written before the first run and go into no draft.

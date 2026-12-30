@@ -1,13 +1,6 @@
 ---
 name: corpus-refresh
-description: >-
-  Refresh the reference corpus (lifecycle-corpus, installed at /root/workspace/external/reference-docs)
-  from its upstream sources: Palantir (docs, announcements, blog, talks), Anthropic (news,
-  research, engineering, claude.com resources, claude.dev blog), and allowlisted YouTube channels
-  (youtube/channels.yaml). Use when the user asks to refresh, update, re-sync or check for new
-  pages, posts or videos in palantir/, anthropic/ or youtube/ (e.g. "corpus refresh", "팔란티어 문서
-  갱신", "앤트로픽 새 글 반영", "유튜브 자막 갱신"). Not for answering questions from the corpus
-  (use its START.md).
+description: "Refresh the reference corpus (lifecycle-corpus) from its sources: Palantir, Anthropic, allowlisted YouTube channels (\"corpus refresh\", \"팔란티어 문서 갱신\", \"앤트로픽 새 글 반영\", \"유튜브 자막 갱신\"). Not for answering questions from it."
 ---
 
 # Corpus refresh
