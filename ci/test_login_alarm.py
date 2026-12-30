@@ -35,6 +35,8 @@ FAKE_JOURNALCTL = """#!/usr/bin/env python3
 import json, os, sys
 fx = json.load(open(os.environ["FAKE_DIR"] + "/journal.json"))
 args = sys.argv[1:]
+with open(os.environ["FAKE_DIR"] + "/journal_args.jsonl", "a", encoding="utf-8") as af:
+    af.write(json.dumps(args) + "\\n")
 if fx.get("exit", 0):
     sys.stderr.write("boom\\n")
     sys.exit(fx["exit"])
@@ -95,6 +97,7 @@ class _FakeMcpState:
         self.use_sse: bool = False
         self.session_id: str = "sess-1"
         self.seen_sessions: list[str | None] = []
+        self.send_email_wrapped: dict | None = None
 
 
 def _start_fake_mcp(state: _FakeMcpState):
@@ -126,7 +129,7 @@ def _start_fake_mcp(state: _FakeMcpState):
                 if name == "account_current":
                     wrapped = {"status": 200, "body": {"data": {"mailboxes": [{"resourceId": "mb-1", "address": "owner-box-dest"}]}}}
                 elif name == "send_email":
-                    wrapped = {"status": 200, "body": {"ok": True}}
+                    wrapped = state.send_email_wrapped if state.send_email_wrapped is not None else {"status": 200, "body": {"ok": True}}
                 else:
                     wrapped = {"status": 404, "body": {}}
                 result = {"content": [{"type": "text", "text": json.dumps(wrapped)}]}
@@ -279,12 +282,12 @@ class LoginAlarmTest(unittest.TestCase):
         self.write_journal({
             "cursor_check": [{"__CURSOR": "c-0", "MESSAGE": "ok"}],
             "entries": [
-                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 192.0.2.1 port 50000 ssh2"},
-                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": "Accepted password for root from 192.0.2.10 port 50001 ssh2"},
-                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "login", "MESSAGE": "ROOT LOGIN ON ttyS0"},
-                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for root from 192.0.2.5 port 44444 ssh2"},
-                {"__CURSOR": "c-5", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Invalid user admin from 192.0.2.5 port 44445"},
-                {"__CURSOR": "c-6", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "login", "MESSAGE": "FAILED LOGIN 1 FROM ttyS0 FOR root, Authentication failure"},
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Accepted publickey for root from 192.0.2.1 port 50000 ssh2"},
+                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd-session", "MESSAGE": "Accepted password for root from 192.0.2.10 port 50001 ssh2"},
+                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login", "MESSAGE": "ROOT LOGIN ON ttyS0"},
+                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Failed password for root from 192.0.2.5 port 44444 ssh2"},
+                {"__CURSOR": "c-5", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd", "MESSAGE": "Invalid user admin from 192.0.2.5 port 44445"},
+                {"__CURSOR": "c-6", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login", "MESSAGE": "FAILED LOGIN 1 FROM ttyS0 FOR root, Authentication failure"},
             ],
         })
         self.mcp_state.fail_code = 502
@@ -340,14 +343,233 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertNotIn("new-synthetic-shadow", body + out + err + (self.state_dir / "state.json").read_text())
         self.assertNotIn(hashlib.sha256(b"new-synthetic-shadow\n").hexdigest(), body + out + err + (self.state_dir / "state.json").read_text())
 
-        # Replace with a directory so even root gets IsADirectoryError.
+        # Replace with a directory so even root gets IsADirectoryError; other files still run, mailed once, exit 1.
         self.mcp_state.calls.clear()
         sshd_pam = self.files_root / "etc/pam.d/sshd"
+        orig_pam = sshd_pam.read_bytes()
         sshd_pam.unlink()
         sshd_pam.mkdir()
+        (self.files_root / "etc/passwd").write_bytes(b"changed-passwd\n")
         rc, out, err = self.run_alarm()
         self.assertEqual(rc, 1)
         self.assertIn("file_unreadable:/etc/pam.d/sshd", out)
+        self.assertEqual(len(self.sent_mails()), 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("파일 읽기 실패: /etc/pam.d/sshd", body)
+        self.assertIn("파일 변경: /etc/passwd", body)
+
+        # Next run with the same unreadable file sends no duplicate mail, still exits 1.
+        self.mcp_state.calls.clear()
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        self.assertIn("file_unreadable:/etc/pam.d/sshd", out)
+        self.assertEqual(self.sent_mails(), [])
+
+        # Restoring identical bytes clears the issue without a spurious file-change mail.
+        sshd_pam.rmdir()
+        sshd_pam.write_bytes(orig_pam)
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.sent_mails(), [])
+
+    # spec: specs/ap/login-alarm.md#R1
+    def test_real_line_forms_and_pid_dedup(self) -> None:
+        self.write_config({"token_file": str(self.tok_path), "known_sources": ["192.0.2.10", "unknown"]})
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        ts = str(int(1798592220 * 1_000_000))
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-0"}],
+            "entries": [
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "10", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted keyboard-interactive/pam for root from 192.0.2.10 port 51000 ssh2"},
+                # One attempt written as 3 lines (same _PID=101) -> counts 1.
+                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "101", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Invalid user bob from 198.51.100.12 port 51002"},
+                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "101", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "error: PAM: Authentication failure for illegal user bob from 198.51.100.12"},
+                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "101", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Failed keyboard-interactive/pam for invalid user bob from 198.51.100.12 port 51002 ssh2"},
+                # Same _PID=102: 2 PAM + 1 Failed + 1 max attempts -> max(2, 1) = 2.
+                {"__CURSOR": "c-5", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "102", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "error: PAM: Authentication failure for root from 198.51.100.11"},
+                {"__CURSOR": "c-6", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "102", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "error: PAM: Authentication failure for root from 198.51.100.11"},
+                {"__CURSOR": "c-7", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "102", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Failed keyboard-interactive/pam for root from 198.51.100.11 port 51001 ssh2"},
+                {"__CURSOR": "c-8", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "102", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "error: maximum authentication attempts exceeded for invalid user bob from 198.51.100.11 port 51001 ssh2 [preauth]"},
+                # Same _PID=103: Invalid user + maximum attempts only -> counts 2.
+                {"__CURSOR": "c-9", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "103", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Invalid user eve from 198.51.100.13 port 51003"},
+                {"__CURSOR": "c-10", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "103", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "error: maximum authentication attempts exceeded for invalid user eve from 198.51.100.13 port 51003 ssh2 [preauth]"},
+                # AllowUsers rejection alone -> counts 1.
+                {"__CURSOR": "c-11", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "_PID": "104", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "User carol from 203.0.113.5 not allowed because not listed in AllowUsers"},
+                # Real console forms, case-insensitive, quoted, from-host, unparseable.
+                {"__CURSOR": "c-12", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "ROOT LOGIN  on '/dev/ttyS0'"},
+                {"__CURSOR": "c-13", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "root login  on \"/dev/ttyS1\" from '203.0.113.20'"},
+                {"__CURSOR": "c-14", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "ROOT LOGIN  unparseable"},
+                {"__CURSOR": "c-15", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "FAILED LOGIN (1) on '/dev/ttyS0' FOR 'root', Authentication failure"},
+                {"__CURSOR": "c-16", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "TOO MANY LOGIN TRIES (3) on '/dev/ttyS2' FOR 'root'"},
+            ],
+        })
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        body = self.sent_mails()[0]["text"]
+        unusual_part, usual_part = body.split("평소 기기")
+        self.assertIn("2026-12-30 09:57:00 KST, SSH, 192.0.2.10", usual_part)
+        self.assertIn("2026-12-30 09:57:00 KST, console, /dev/ttyS0", unusual_part)
+        self.assertIn("2026-12-30 09:57:00 KST, console, 203.0.113.20", unusual_part)
+        self.assertIn("2026-12-30 09:57:00 KST, console, unknown", unusual_part)
+        self.assertNotIn("unknown", usual_part)
+        self.assertIn("로그인 실패 8회 (출처: /dev/ttyS0(1), /dev/ttyS2(1), 198.51.100.11(2), 198.51.100.12(1), 198.51.100.13(2), 203.0.113.5(1))", unusual_part)
+
+    # spec: specs/ap/login-alarm.md#R1
+    def test_forged_ssh_username_and_ipv6(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        ts = str(int(1798592220 * 1_000_000))
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-0"}],
+            "entries": [
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 192.0.2.10 from 198.51.100.99 port 52000 ssh2"},
+                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 192.0.2.10 port 22 from badhost port 52000 ssh2"},
+                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted keyboard-interactive/pam for root from 2001:db8::42 port 52001 ssh2"},
+                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "User bob from 192.0.2.10 from 198.51.100.88 not allowed because not listed in AllowUsers"},
+            ],
+        })
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        body = self.sent_mails()[0]["text"]
+        self.assertNotIn("평소 기기", body)
+        self.assertNotIn("192.0.2.10", body)
+        self.assertIn("SSH, 198.51.100.99", body)
+        self.assertIn("SSH, unknown", body)
+        self.assertIn("SSH, 2001:db8::42", body)
+        self.assertIn("로그인 실패 1회 (출처: 198.51.100.88(1))", body)
+
+    # spec: specs/ap/login-alarm.md#R1
+    # spec: specs/ap/login-alarm.md#R4
+    def test_journal_all_null_bad_ts_and_uid(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        ts = str(int(1798592220 * 1_000_000))
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-0"}],
+            "entries": [
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.1 port 50000 ssh2"},
+                {"__CURSOR": "c-2", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": None},
+                {"__CURSOR": "c-3", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.2 port 50001 ssh2"},
+                {"__CURSOR": "c-4", "__REALTIME_TIMESTAMP": "bad-ts", "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.3 port 50002 ssh2"},
+                {"__CURSOR": "c-5", "__REALTIME_TIMESTAMP": ts, "_UID": "1000", "SYSLOG_IDENTIFIER": "login",
+                 "MESSAGE": "ROOT LOGIN ON ttyS9"},
+                {"__CURSOR": "c-6", "__REALTIME_TIMESTAMP": ts, "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.4 port 50003 ssh2"},
+            ],
+        })
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("SSH, 198.51.100.1", body)
+        self.assertIn("SSH, 198.51.100.2", body)
+        self.assertIn("시간 알 수 없음, SSH, 198.51.100.3", body)
+        self.assertIn("읽을 수 없는 기록 2건", body)
+        self.assertIn("다른 계정 기록 2건 (태그: login(1), sshd(1))", body)
+        self.assertNotIn("ttyS9", body)
+        self.assertNotIn("198.51.100.4", body)
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-6")
+        invocations = [json.loads(l) for l in (self.dir / "journal_args.jsonl").read_text().splitlines()]
+        self.assertTrue(all("--all" in args for args in invocations))
+
+    # spec: specs/ap/login-alarm.md#R3
+    def test_mail_status_must_be_int_2xx(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        ts = str(int(1798592220 * 1_000_000))
+        self.write_journal({
+            "cursor_check": [{"__CURSOR": "c-0"}],
+            "entries": [
+                {"__CURSOR": "c-1", "__REALTIME_TIMESTAMP": ts, "_UID": "0", "SYSLOG_IDENTIFIER": "sshd",
+                 "MESSAGE": "Accepted publickey for root from 198.51.100.5 port 50000 ssh2"},
+            ],
+        })
+        for bad in ({"body": {"ok": True}}, {"status": "200", "body": {}}, {"status": True, "body": {}},
+                    {"status": 199, "body": {}}, {"status": 300, "body": {}}):
+            self.mcp_state.send_email_wrapped = bad
+            rc, out, err = self.run_alarm()
+            self.assertEqual(rc, 1, f"bad={bad} out={out}")
+            self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-0")
+        self.mcp_state.send_email_wrapped = {"status": 201, "body": {"ok": True}}
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(json.loads((self.state_dir / "state.json").read_text())["cursor"], "c-1")
+
+    # spec: specs/ap/login-alarm.md#R2
+    # spec: specs/ap/login-alarm.md#R4
+    def test_tailnet_partial_errors_reported_once(self) -> None:
+        self.assertEqual(self.run_alarm()[0], 0)
+        self.mcp_state.calls.clear()
+        self.write_journal({"cursor_check": [{"__CURSOR": "c-0"}], "entries": []})
+        # Unnamed node + new valid node + lock change -> all reported once, exit 1.
+        self.write_tailscale(
+            status={
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {
+                    "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
+                    "noname": {"DNSName": "", "HostName": ""},
+                    "p2": {"DNSName": "newbox.example.ts.net.", "Tags": []},
+                },
+            },
+            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:bbb", "Votes": 1}]},
+        )
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("테일넷 노드 이름 없음 (1개)", body)
+        self.assertIn("테일넷 노드 추가: newbox.example.ts.net", body)
+        self.assertIn("테일넷 신뢰 키 변경", body)
+        self.mcp_state.calls.clear()
+        self.assertEqual(self.run_alarm()[0], 1)
+        self.assertEqual(self.sent_mails(), [])
+
+        # Failing tailscale status still checks lock and mails status failure once.
+        self.write_tailscale(status_exit=1, lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:ccc", "Votes": 1}]})
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 1)
+        body = self.sent_mails()[0]["text"]
+        self.assertIn("테일넷 상태 읽기 실패", body)
+        self.assertIn("테일넷 신뢰 키 변경", body)
+        self.mcp_state.calls.clear()
+        self.assertEqual(self.run_alarm()[0], 1)
+        self.assertEqual(self.sent_mails(), [])
+
+        # Recovery clears issues and exits 0.
+        self.write_tailscale(
+            status={
+                "Self": {"DNSName": "vps.example.ts.net.", "Tags": ["tag:vps"]},
+                "Peer": {
+                    "p1": {"DNSName": "laptop.example.ts.net.", "Tags": []},
+                    "p2": {"DNSName": "newbox.example.ts.net.", "Tags": []},
+                },
+            },
+            lock={"Enabled": True, "TrustedKeys": [{"Key": "nlpub:ccc", "Votes": 1}]},
+        )
+        rc, out, err = self.run_alarm()
+        self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.sent_mails(), [])
 
     def test_tailnet_node_change_ignores_ingress_and_lock_keys(self) -> None:
