@@ -50,8 +50,14 @@ def _parse_utc(raw):
     return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).timestamp()
 
 
+def _d(x):
+    return x if isinstance(x, dict) else {}
+
+
 def _fmt_utc(ts):
-    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts is not None else "unknown-time"
+    if ts is None: return "unknown-time"
+    try: return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError): return "unknown-time"
 
 
 def _parse_since(raw, now):
@@ -275,14 +281,18 @@ def read_line(db_path, since, key, unavailable):
         s_id = "send_id" if "send_id" in cols else "NULL"
         s_tx = "text_preview" if "text_preview" in cols else "''"
         s_st = "state" if "state" in cols else "'unknown'"
-        out, bad_ts = [], 0
+        out, bad_ts, bad_range = [], 0, 0
         for send_id, source_id, text_preview, sent_at, state in conn.execute(
                 f"SELECT {s_id}, source_id, {s_tx}, sent_at, {s_st} FROM outbound_messages WHERE sent_at >= ?", (int(since * 1000),)):
             if not isinstance(sent_at, (int, float)) or isinstance(sent_at, bool): bad_ts += 1; continue
+            if not math.isfinite(sent_at): bad_range += 1; continue
+            try: dt.datetime.fromtimestamp(sent_at / 1000.0, dt.timezone.utc)
+            except (ValueError, OverflowError, OSError): bad_range += 1; continue
             s = str(state or "")
             end, rs = ("sent", "sent") if s == "sent" else ("not_sent", "refused") if s == "refused" else ("unknown", "sending" if s == "sending" else "unknown")
             out.append(_mk(sent_at / 1000.0, "line", str(send_id) if send_id else None, "line_db", end, rs, source_id, text_preview, key))
         if bad_ts: unavailable.append(f"line-db: {bad_ts} row(s) with non-numeric sent_at skipped")
+        if bad_range: unavailable.append(f"line-db: {bad_range} row(s) with invalid sent_at skipped")
         return out
     except sqlite3.Error as exc:
         unavailable.append(f"line-db: unreadable ({type(exc).__name__})"); return []
@@ -339,9 +349,9 @@ def _pick_first(eff):
 def _attach_owner(eff, owner_lines, has_human, win):
     rcvs = eff["rcvs"]
     if not has_human:
-        eff.update(owner_status="no_person", owner_lines=[], rcv_named=[None] * len(rcvs), receiver_named_by_owner="not checked"); return
+        eff.update(owner_status="no_person" if has_human is False else "not_checked", owner_lines=[], rcv_named=[None] * len(rcvs), receiver_named_by_owner="not checked"); return
     hit_line, hit_ts, is_sub = win[2], win[3], win[5]
-    prior = [ln for ln in owner_lines if ln[1] is not None and ln[1] <= hit_ts and (is_sub or ln[0] < hit_line)]
+    prior = [ln for ln in owner_lines if ln[1] <= hit_ts and (is_sub or ln[0] < hit_line)]
     ak = eff["source"] != "phone_journal"
     flags = [None if _rcv_in_text(r, "", ak) is None else any(_rcv_in_text(r, ln[2], ak) for ln in prior if ln[1] >= hit_ts - DAY_S) for r in rcvs]
     ck = [f for f in flags if f is not None]; hit_n, tot_n = sum(ck), len(ck)
@@ -351,7 +361,7 @@ def _attach_owner(eff, owner_lines, has_human, win):
                rcv_named=flags, receiver_named_by_owner=status)
 
 
-def _discover(claude_dir, agy_homes, since):
+def _discover(claude_dir, agy_homes, since, unavailable=None):
     path_map, entries, parent_paths = {}, [], {}
     def add(rt, p, sid, hist, is_sub=False):
         try: st = os.lstat(p)
@@ -381,7 +391,14 @@ def _discover(claude_dir, agy_homes, since):
                 if is_sub: parent_paths.setdefault(("claude", sid), cdir / rel[0] / f"{rel[1]}.jsonl")
                 add("claude", p, sid, None, is_sub)
     root = Path(DEF_AGY_ROOT)
-    homes = list(agy_homes) or [root] + (sorted(d for d in (root / ".agy-accounts").iterdir() if d.is_dir()) if (root / ".agy-accounts").is_dir() else [])
+    if agy_homes:
+        homes = list(agy_homes)
+    else:
+        homes, acc = [root], root / ".agy-accounts"
+        if acc.is_dir():
+            try: homes.extend(sorted(d for d in acc.iterdir() if d.is_dir()))
+            except OSError as exc:
+                if unavailable is not None: unavailable.append(f"agy-accounts: unreadable ({type(exc).__name__})")
     for home in homes:
         if (brain := Path(home) / ".gemini" / "antigravity-cli" / "brain").is_dir():
             for p in brain.glob("*/.system_generated/logs/transcript.jsonl"): add("agy", p, p.parts[-4], brain.parent / "history.jsonl")
@@ -434,56 +451,64 @@ def _record_hits(hits, out, ledger_by_id, rt, sid, lno, ts, is_sub=False):
 
 
 def _scan_claude(path, sid, ledger_by_id, deadline, unavailable=None, is_subagent=False):
-    owner, queued, hits, has_human = [], [], [], False
+    owner, hits, has_human, bad_ts = [], [], False, False
     label = f"claude:{sid}/{path.stem}" if is_subagent else f"claude:{sid}"
     for lno, v in _iter_jsonl(path, label, unavailable, deadline):
         if v.get("isMeta") is True or v.get("isCompactSummary") is True: continue
         is_side, typ, ts = is_subagent or v.get("isSidechain") is True, v.get("type"), _parse_utc(v.get("timestamp"))
-        if typ == "queue-operation" and v.get("operation") == "enqueue" and not is_side:
-            if (t := _said_text(v.get("content"), False)) is not None and (w := _user_said(t, False, False)) is not None:
-                queued.append((lno, ts, w))
-        elif typ == "attachment" and not is_side:
-            att = v.get("attachment") or {}
-            if att.get("type") == "queued_command" and (att.get("origin") or {}).get("kind") == "human":
+        if typ == "attachment" and not is_side:
+            att = _d(v.get("attachment"))
+            if att.get("type") == "queued_command" and _d(att.get("origin")).get("kind") == "human":
                 if (t := _said_text(att.get("prompt"), True)) is not None and (w := _user_said(t, False, False)) is not None and not _headless(v):
-                    has_human = True; owner.append((lno, ts, w))
+                    if ts is None:
+                        bad_ts = True
+                        if unavailable is not None: unavailable.append(f"{label}: human line L{lno} skipped (invalid timestamp)")
+                    else: has_human = True; owner.append((lno, ts, w))
         elif typ == "user":
-            mc = (v.get("message") or {}).get("content")
+            mc = _d(v.get("message")).get("content")
             if isinstance(mc, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in mc):
                 for b in mc:
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         c = b.get("content")
                         out = c if isinstance(c, str) else "\n".join(x["text"] for x in c if isinstance(x, dict) and isinstance(x.get("text"), str)) if isinstance(c, list) else ""
                         _record_hits(hits, out, ledger_by_id, "claude", sid, lno, ts, is_subagent)
-            elif not is_side and (v.get("origin") or {}).get("kind") == "human" and v.get("rowSource") not in ("harness", "local", "hook"):
+            elif not is_side and _d(v.get("origin")).get("kind") == "human" and v.get("rowSource") not in ("harness", "local", "hook"):
                 if (t := _said_text(mc, True)) is not None and (w := _user_said(t, True, False)) is not None and not _headless(v):
-                    has_human = True; owner.append((lno, ts, w))
-    human_texts = {ln[2] for ln in owner}
-    owner.extend((ql, qt, qw) for ql, qt, qw in queued if qw in human_texts and not any(ln[2] == qw and ln[1] == qt for ln in owner))
-    owner.sort(key=lambda x: x[0])
-    return hits, owner, has_human
+                    if ts is None:
+                        bad_ts = True
+                        if unavailable is not None: unavailable.append(f"{label}: human line L{lno} skipped (invalid timestamp)")
+                    else: has_human = True; owner.append((lno, ts, w))
+    return hits, owner, (None if bad_ts else has_human)
 
 
 def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, deadline, unavailable=None):
     if hist_path not in hist_cache: hist_cache[hist_path] = _load_agy_history(hist_path, unavailable, deadline)
-    hist, full, seen, owner, hits = hist_cache[hist_path], None, {}, [], []
+    hist, full, seen, owner, hits, unverified = hist_cache[hist_path], None, {}, [], [], False
     for lno, v in _iter_jsonl(path, f"agy:{cid}", unavailable, deadline):
+        is_side_raw = v.get("isSidechain") is True
+        is_meta_raw = v.get("isMeta") is True or v.get("isCompactSummary") is True
         if isinstance(v.get("truncated_fields"), list) and "content" in v["truncated_fields"]:
             if full is None:
                 rows = _read_jsonl(path.parent / "transcript_full.jsonl", f"agy-full:{cid}", unavailable, deadline) or []
-                full = {r["step_index"]: r for r in rows if isinstance(r.get("step_index"), int)}
+                full = {r["step_index"]: r for r in rows if type(r.get("step_index")) is int}
             if (resolved := full.get(v.get("step_index"))) is not None: v = resolved
-            elif v.get("type") == "USER_INPUT": continue
+            elif v.get("type") == "USER_INPUT":
+                if not is_side_raw and not is_meta_raw and v.get("source") in (None, "USER_EXPLICIT"): unverified = True
+                continue
         if v.get("isMeta") is True or v.get("isCompactSummary") is True: continue
         is_side, typ, ts = v.get("isSidechain") is True, v.get("type"), _parse_utc(v.get("created_at"))
         if typ == "USER_INPUT" and not is_side and isinstance(v.get("content"), str):
             if (w := _user_said(v["content"], True, True)) is not None:
                 seen[w] = nth = seen.get(w, 0) + 1
-                if v.get("source") in (None, "USER_EXPLICIT") and hist is not None and ts is not None and sum(1 for t in hist.get((cid, w), ()) if t <= int(ts) + AGY_SKEW) >= nth:
-                    owner.append((lno, ts, w))
+                if v.get("source") in (None, "USER_EXPLICIT"):
+                    if hist is None or ts is None:
+                        unverified = True
+                        if ts is None and unavailable is not None: unavailable.append(f"agy:{cid}: USER_INPUT L{lno} skipped (invalid timestamp)")
+                    elif sum(1 for t in hist.get((cid, w), ()) if t <= int(ts) + AGY_SKEW) >= nth:
+                        owner.append((lno, ts, w))
         elif typ in ANSWER_TYPES and isinstance(v.get("content"), str):
             _record_hits(hits, v["content"], ledger_by_id, "agy", cid, lno, ts)
-    return hits, owner, bool(owner)
+    return hits, owner, (None if unverified else bool(owner))
 
 
 def _fmt_hit(h):
@@ -494,9 +519,10 @@ def _format_effect(eff, show, stopped=False):
     st, wins, also = eff["owner_status"], eff["first_hits"], eff["also_in"]
     lbl_v = "not checked (first place is after the act)" if st == "after_the_act" else eff["receiver_named_by_owner"]
     lbl = f"receiver written in one of them (number or address): {lbl_v}"
-    d = ("no id to search for" if st == "no_id" else ("not searched to the end" if (stopped or st == "session_not_searched_to_end") else "no record holds this id") if not wins else ", ".join(_fmt_hit(h) for h in wins) + (" (after the act)" if wins[0][4] else ""))
+    d = ("no id to search for" if st == "no_id" else ("not searched to the end" if (stopped or st == "session_not_searched_to_end") else "hit with invalid timestamp skipped" if eff.get("bad_ts_hit") else "no record holds this id") if not wins else ", ".join(_fmt_hit(h) for h in wins) + (" (after the act)" if wins[0][4] else ""))
     if also: d += " | also in: " + ", ".join(_fmt_hit(h) for h in also)
     if stopped and st != "no_id" and "not searched to the end" not in d: d += " (not searched to the end)"
+    elif eff.get("bad_ts_hit") and wins: d += " (hit with invalid timestamp skipped)"
     w = ((", ".join(f"L{x['line']}@{x['time']}" for x in eff["owner_lines"]) or "none before that line") if st in ("found", "none_before_call")
          else {"after_the_act": "not checked (first place is after the act)", "parent_missing": "not checked (parent session file absent)", "session_not_searched_to_end": "not checked (not searched to the end)" if wins else "not checked", "no_person": "no person in this session"}.get(st, "not checked"))
     id_s = eff["id"] if (eff["id"] and ID_RE.fullmatch(eff["id"])) else ("invalid" if eff["id"] else "none")
@@ -537,7 +563,7 @@ def main(argv=None):
         if (lid := eff["id"]) and ID_RE.fullmatch(lid): ledger_by_id.setdefault(lid, []).append(eff)
         else: eff["owner_status"] = "no_id"; bad_ids += int(bool(lid))
     if bad_ids: unavailable.append(f"ledger-id: {bad_ids} id(s) skipped (not 6-64 safe chars)")
-    _, path_map, parent_paths = _discover(args.claude_dir, args.agy_home, since)
+    _, path_map, parent_paths = _discover(args.claude_dir, args.agy_home, since, unavailable)
     matched, stopped, unread_paths = _grep_sessions(path_map, list(ledger_by_id.keys()), deadline, unavailable)
     hist_cache, sess_owner, last_prog = {}, {}, started
     for idx, (_, rt, path, sid, hist_path, is_sub) in enumerate(matched):
@@ -550,10 +576,15 @@ def main(argv=None):
             stopped = stopped or str(exc)
             unread_paths.update(str(e[2]) for e in matched[idx:]); break
         except OSError:
+            stopped = stopped or "unreadable"
+            unread_paths.add(str(path))
             unavailable.append(f"session-record: unreadable ({rt})"); continue
         if not is_sub: sess_owner[(rt, sid)] = (olines, has_human, "ok")
         for tok, hrt, hsid, hline, hit_ts, hit_sub in hits:
-            if hit_ts is None: continue
+            if hit_ts is None:
+                unavailable.append(f"{hrt}:{hsid}: hit line L{hline} skipped (invalid timestamp)")
+                for eff in ledger_by_id.get(tok, ()): eff["bad_ts_hit"] = True
+                continue
             for eff in ledger_by_id.get(tok, ()):
                 if eff["ts"] is not None and hit_ts >= eff["ts"] - DAY_S:
                     eff["_hits"].append((hrt, hsid, hline, hit_ts, hit_ts > eff["ts"] + AFTER_ACT_SECS, hit_sub))
@@ -575,14 +606,16 @@ def main(argv=None):
                 unavailable.append(f"claude:{k[1]}: parent session file unreadable or absent")
                 sess_owner[k] = ([], False, "missing")
         ol, hh, state = sess_owner[k]
-        if state == "ok": eff["headless"] = not hh; _attach_owner(eff, ol, hh, win)
+        if state == "ok": eff["headless"] = hh is False; _attach_owner(eff, ol, hh, win)
         elif state == "stopped": eff["owner_status"] = "session_not_searched_to_end"
         else: eff["owner_status"] = "parent_missing"
 
     for eff in (e for es in ledger_by_id.values() for e in es):
         winners, also_in = _pick_first(eff)
         eff.update(first_hits=winners, also_in=also_in)
-        if not winners: continue
+        if not winners:
+            if eff.get("bad_ts_hit"): eff["owner_status"] = "not_checked"
+            continue
         w0 = winners[0]
         eff.update(runtime=w0[0], session=w0[1])
         if w0[4]: eff["owner_status"] = "after_the_act"

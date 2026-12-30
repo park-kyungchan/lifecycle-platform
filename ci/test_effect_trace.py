@@ -915,6 +915,177 @@ class EffectTraceTest(unittest.TestCase):
         filtered = json.loads(self._run("--to", INV_PHONE, "--json").stdout)
         self.assertTrue(any("to-filter: 1 row(s) with no known receiver skipped" in u for u in filtered["unavailable"]))
 
+    # spec: specs/ap/effect-trace.md#R5
+    def test_claude_queue_operation_never_promoted_or_double_counted(self):
+        id_dup, id_q1, id_later = "qop00001", "qop00002", "qop00003"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:05Z", "op": "result", "id": id_dup, "kind": "sms", "sent": True},
+            {"t": "2026-12-28T10:01:05Z", "op": "result", "id": id_q1, "kind": "sms", "sent": True},
+            {"t": "2026-12-28T10:02:05Z", "op": "result", "id": id_later, "kind": "sms", "sent": True},
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-qdup.jsonl", [
+            cc_human("2026-12-28T10:00:00Z", "ok"),
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-28T10:00:02Z", "content": "ok"},
+            cc_res("2026-12-28T10:00:03Z", "q1", id_dup),
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-qpair.jsonl", [
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-28T10:01:00Z", "content": "go"},
+            {"type": "attachment", "timestamp": "2026-12-28T10:01:01Z", "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": "go"}},
+            cc_res("2026-12-28T10:01:03Z", "q2", id_q1),
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-qlater.jsonl", [
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-28T10:02:00Z", "content": "later"},
+            cc_res("2026-12-28T10:02:02Z", "q3", id_later),
+            cc_human("2026-12-28T10:02:10Z", "later"),
+        ])
+        by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
+        self.assertEqual([x["line"] for x in by_id[id_dup]["owner_lines"]], [1])
+        self.assertEqual([x["line"] for x in by_id[id_q1]["owner_lines"]], [2])
+        self.assertEqual((by_id[id_later]["owner_status"], by_id[id_later]["owner_lines"]), ("none_before_call", []))
+
+    # spec: specs/ap/effect-trace.md#R5
+    # spec: specs/ap/effect-trace.md#R6
+    def test_agy_unreadable_history_or_missing_full_reports_not_checked(self):
+        ids = ("agyh0001", "agyh0002", "agyh0003", "agyh0004")
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:05Z", "op": "result", "id": sid, "kind": "sms", "sent": True} for sid in ids
+        ])
+        # Absent history.jsonl with USER_INPUT -> not_checked, not no_person.
+        ld1 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-nohist" / ".system_generated" / "logs"
+        write_jsonl(ld1 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "content": "hi"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:02Z", "step_index": 1, "content": ids[0]},
+        ])
+        j1 = json.loads(self._run("--session", "agy-nohist", "--json").stdout)["effects"][0]
+        self.assertEqual((j1["owner_status"], j1["headless"], j1["receiver_named_by_owner"]), ("not_checked", False, "not checked"))
+        self.assertNotIn("no person in this session", self._run("--session", "agy-nohist").stdout)
+        # Symlinked history.jsonl -> not_checked.
+        real_h = self.root / "real-hist.jsonl"
+        write_jsonl(real_h, [])
+        hist_p = self.agy_home / ".gemini" / "antigravity-cli" / "history.jsonl"
+        hist_p.symlink_to(real_h)
+        ld2 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-symhist" / ".system_generated" / "logs"
+        write_jsonl(ld2 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "content": "hi"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:02Z", "step_index": 1, "content": ids[1]},
+        ])
+        j2 = json.loads(self._run("--session", "agy-symhist", "--json").stdout)["effects"][0]
+        self.assertEqual((j2["owner_status"], j2["headless"]), ("not_checked", False))
+        # Readable history.jsonl, truncated USER_INPUT missing from transcript_full.jsonl -> not_checked.
+        hist_p.unlink()
+        write_jsonl(hist_p, [])
+        ld3 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-missfull" / ".system_generated" / "logs"
+        write_jsonl(ld3 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "truncated_fields": ["content"], "content": "cut"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:02Z", "step_index": 1, "content": ids[2]},
+        ])
+        write_jsonl(ld3 / "transcript_full.jsonl", [])
+        j3 = json.loads(self._run("--session", "agy-missfull", "--json").stdout)["effects"][0]
+        self.assertEqual((j3["owner_status"], j3["headless"]), ("not_checked", False))
+        # Readable history.jsonl, USER_INPUT with invalid created_at -> not_checked + unavailable.
+        ld4 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-badts" / ".system_generated" / "logs"
+        write_jsonl(ld4 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "not-a-ts", "step_index": 0, "content": "hi"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:02Z", "step_index": 1, "content": ids[3]},
+        ])
+        d4 = json.loads(self._run("--session", "agy-badts", "--json").stdout)
+        self.assertEqual((d4["effects"][0]["owner_status"], d4["effects"][0]["headless"]), ("not_checked", False))
+        self.assertTrue(any("invalid timestamp" in u for u in d4["unavailable"]))
+
+    # spec: specs/ap/effect-trace.md#R3
+    # spec: specs/ap/effect-trace.md#R5
+    def test_unreadable_matched_session_and_invalid_hit_or_owner_timestamps(self):
+        id_unr, id_badhit, id_badown = "err00001", "err00002", "err00003"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:05Z", "op": "result", "id": id_unr, "kind": "sms", "sent": True},
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-unr.jsonl", [cc_res("2026-12-28T10:00:01Z", "u1", id_unr)])
+        mod = load_mod("ap_effect_trace_unreadable")
+        orig_cc = mod._scan_claude
+        def boom(p, sid, *a, **kw):
+            if sid == "s-unr":
+                raise PermissionError("gone")
+            return orig_cc(p, sid, *a, **kw)
+        mod._scan_claude = boom
+        rc, out_j, _ = self._run_mod(mod, "--json")
+        self.assertEqual(rc, 3)
+        dj = json.loads(out_j)
+        self.assertEqual(dj["stopped"], {"reason": "unreadable", "unread_sessions": 1})
+        self.assertTrue(dj["effects"][0]["search_incomplete"])
+        rc_t, txt, _ = self._run_mod(mod)
+        self.assertEqual(rc_t, 3)
+        self.assertIn("not searched to the end", txt)
+        self.assertNotIn("no record holds this id", txt)
+        # Invalid hit timestamp and invalid human line timestamp.
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:05Z", "op": "result", "id": id_badhit, "kind": "sms", "sent": True},
+            {"t": "2026-12-28T10:01:05Z", "op": "result", "id": id_badown, "kind": "sms", "sent": True},
+        ])
+        write_jsonl(self.claude_dir / "proj" / "s-badhit.jsonl", [cc_res("not-a-ts", "b1", id_badhit)])
+        write_jsonl(self.claude_dir / "proj" / "s-badown.jsonl", [
+            cc_human("not-a-ts", f"text {INV_PHONE}"),
+            cc_res("2026-12-28T10:01:01Z", "b2", id_badown),
+        ])
+        data = json.loads(self._run("--json").stdout)
+        by_id = {e["id"]: e for e in data["effects"]}
+        self.assertEqual(by_id[id_badhit]["owner_status"], "not_checked")
+        self.assertEqual((by_id[id_badown]["owner_status"], by_id[id_badown]["headless"], by_id[id_badown]["receiver_named_by_owner"]),
+                         ("not_checked", False, "not checked"))
+        unavail = "\n".join(data["unavailable"])
+        self.assertIn("hit line L1 skipped (invalid timestamp)", unavail)
+        self.assertIn("human line L1 skipped (invalid timestamp)", unavail)
+        txt2 = self._run().stdout
+        self.assertIn("hit with invalid timestamp skipped", txt2)
+        self.assertNotIn("no record holds this id", txt2)
+        self.assertNotIn("none before that line", txt2)
+
+    # spec: specs/ap/effect-trace.md#R1
+    # spec: specs/ap/effect-trace.md#R3
+    # spec: specs/ap/effect-trace.md#R5
+    def test_corrupt_nested_types_extreme_sent_at_and_unreadable_agy_accounts(self):
+        cid = "nest0001"
+        write_jsonl(self.phone_journal, [{"t": "2026-12-28T10:00:05Z", "op": "result", "id": cid, "kind": "sms", "sent": True}])
+        write_jsonl(self.claude_dir / "proj" / "s-nest.jsonl", [
+            {"type": "attachment", "timestamp": "2026-12-28T10:00:00Z", "attachment": "not-a-dict"},
+            {"type": "attachment", "timestamp": "2026-12-28T10:00:00Z", "attachment": {"type": "queued_command", "origin": "human", "prompt": "x"}},
+            {"type": "user", "timestamp": "2026-12-28T10:00:00Z", "message": "not-a-dict"},
+            {"type": "user", "timestamp": "2026-12-28T10:00:00Z", "origin": "human", "message": {"content": "x"}},
+            cc_res("2026-12-28T10:00:02Z", "n1", cid),
+        ])
+        conn = sqlite3.connect(str(self.line_db))
+        conn.execute("CREATE TABLE outbound_messages (send_id TEXT, source_id TEXT, text_preview TEXT, sent_at, state TEXT)")
+        conn.executemany("INSERT INTO outbound_messages VALUES (?, ?, ?, ?, ?)", [
+            ("line-ok-01", INV_LINE, "hi", 1798449500000, "sent"),
+            ("line-inf-01", INV_LINE, "hi", float("inf"), "sent"),
+            ("line-big-01", INV_LINE, "hi", 1e20, "sent"),
+        ])
+        conn.commit(); conn.close()
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        by_id = {e["id"]: e for e in data["effects"]}
+        self.assertEqual(by_id[cid]["session"], "s-nest")
+        self.assertIn("line-ok-01", by_id)
+        self.assertNotIn("line-inf-01", by_id); self.assertNotIn("line-big-01", by_id)
+        self.assertTrue(any("2 row(s) with invalid sent_at skipped" in u for u in data["unavailable"]))
+        # PermissionError on .agy-accounts iterdir() is reported instead of crashing.
+        mod = load_mod("ap_effect_trace_acc")
+        fake_root = self.root / "fake-root"
+        (fake_root / ".agy-accounts").mkdir(parents=True)
+        mod.DEF_AGY_ROOT = str(fake_root)
+        orig_iterdir = Path.iterdir
+        def deny(self_p):
+            if self_p == fake_root / ".agy-accounts":
+                raise PermissionError("denied")
+            return orig_iterdir(self_p)
+        unavail = []
+        try:
+            Path.iterdir = deny
+            mod._discover(self.claude_dir, [], 0.0, unavail)
+        finally:
+            Path.iterdir = orig_iterdir
+        self.assertTrue(any("agy-accounts: unreadable (PermissionError)" in u for u in unavail))
+
 
 if __name__ == "__main__":
     unittest.main()
