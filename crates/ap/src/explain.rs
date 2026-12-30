@@ -36,15 +36,17 @@ const NAMED: [(&str, &str); 4] = [
     ("views", "view"),
 ];
 
-/// One line of a specification, with the number of the rule it belongs to.
+/// One line of a specification, with its 1-based line number and the number of the rule it belongs to.
 struct Line {
     path: String,
+    num: usize,
     rule: Option<String>,
     text: String,
 }
 /// The specifications and the schema of one commit, and the words that say which.
 pub struct Source {
     at: String,
+    place: Option<(String, String)>,
     lines: Vec<Line>,
     schema: Value,
 }
@@ -72,17 +74,28 @@ impl Source {
                 continue;
             }
             let before = lines.last().filter(|l| l.path == path);
+            let num = before.map_or(1, |l| l.num + 1);
             let rule = match begins(text) {
                 Some(number) => Some(number.to_owned()),
                 None if text.trim().is_empty() || text.starts_with('#') => None,
                 None => before.and_then(|l| l.rule.clone()),
             };
             let (path, text) = (path.to_owned(), text.to_owned());
-            lines.push(Line { path, rule, text });
+            lines.push(Line {
+                path,
+                num,
+                rule,
+                text,
+            });
         }
         let schema = serde_json::from_str(&schema).ok()?;
         let at = at.to_owned();
-        (!lines.is_empty()).then_some(Self { at, lines, schema })
+        (!lines.is_empty()).then_some(Self {
+            at,
+            place: None,
+            lines,
+            schema,
+        })
     }
     fn members(&self, kind: &str) -> impl Iterator<Item = (&String, &Value)> {
         self.schema[kind].as_object().into_iter().flatten()
@@ -169,7 +182,8 @@ pub fn read(s: &mut impl System, here: bool) -> Result<Source, Failure> {
         if !reply.success {
             continue;
         }
-        if let Some(source) = Source::of(&at, &String::from_utf8_lossy(&reply.stdout)) {
+        if let Some(mut source) = Source::of(&at, &String::from_utf8_lossy(&reply.stdout)) {
+            source.place = Some(place);
             return Ok(source);
         }
     }
@@ -262,6 +276,7 @@ fn within(said: &str, room: usize) -> String {
         true => {
             let end = head
                 .rfind(". ")
+                .max(head.rfind(".\n"))
                 .filter(|e| *e > room / 2)
                 .map_or(head.len(), |e| e + 1);
             head[..end].to_owned()
@@ -323,16 +338,42 @@ fn rule(source: &Source, spec: Option<&str>, number: &str) -> Result<String, Fai
             }));
         }
     };
-    let said: Vec<&str> = (source.lines.iter())
+    let item: Vec<&Line> = (source.lines.iter())
         .filter(|l| l.path == start.path && l.rule == start.rule)
-        .map(|l| l.text.as_str())
         .collect();
-    let said = said.join("\n");
+    let from = item.first().map_or(start.num, |l| l.num);
+    let to = item.last().map_or(from, |l| l.num);
+    let said = item
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let head = format!("{}#{number} ({})\n", start.path, source.at);
-    let shown = within(&said, ANSWER - head.len() - 96);
+    if head.len() + said.len() < ANSWER {
+        return Ok(format!("{head}{said}\n"));
+    }
+    let range = if from == to {
+        format!("{from}p")
+    } else {
+        format!("{from},{to}p")
+    };
+    let cmd = match &source.place {
+        Some((dir, commit)) if dir == "." => {
+            format!("git show {commit}:{} | sed -n '{range}'", start.path)
+        }
+        Some((dir, commit)) => {
+            format!(
+                "git -C {dir} show {commit}:{} | sed -n '{range}'",
+                start.path
+            )
+        }
+        None => format!("sed -n '{range}' {}", start.path),
+    };
+    let max_rest = format!("\n[{} more bytes: {cmd}]", said.len()).len();
+    let shown = within(&said, ANSWER.saturating_sub(head.len() + max_rest + 1));
     let rest = match said.len() - shown.len() {
         0 => String::new(),
-        n => format!("\n[{n} more bytes: grep -n '^- {number}' {}]", start.path),
+        n => format!("\n[{n} more bytes: {cmd}]"),
     };
     Ok(format!("{head}{shown}{rest}\n"))
 }
@@ -626,7 +667,7 @@ fn code(source: &Source, word: &str) -> Option<String> {
             said.push(format!(
                 "{}{number}: {}",
                 line.path,
-                clause.trim_start_matches("- ")
+                clause.trim_start().trim_start_matches("- ")
             ));
         }
         if let (false, Some((line, _))) = (criterion, rules.first()) {
