@@ -8,7 +8,7 @@ and exit 3 when the store is missing, empty, unreadable, or its marker invalid o
 of the programs with copy "open" (host/programs.json) and the older task directories (ws-*, ap-*, ont-*, mem-*,
 lifecycle-*, studio-*, lc-*, learn-*), from --archive every finished work and file (takes() says what neither gives),
 bundles of unpushed commits for allowlisted repositories (lifecycle-platform, lifecycle-corpus,
-kcpalantir-dashboard, and those of the programs with copy "open"), and archive-state/ (log.jsonl cut after the last newline at its opening size,
+kcpalantir-dashboard), and archive-state/ (log.jsonl cut after the last newline at its opening size,
 and <name>.manifest.gz directly inside --archive-state, default /var/lib/agent-platform/archive,
 unfiltered because each manifest already lies in its own encrypted archive on the same Drive),
 deduplicates identical content with hard links, compresses with gzip level 6, excludes store dumps,
@@ -213,8 +213,7 @@ def excluded(name: str, is_dir: bool) -> bool:
     return low.startswith(".env.") or low in CRED_NAMES or low.endswith(CRED_EXTS) or low.endswith(ARCHIVE_EXTS) or bool(CRED_RE.search(low))
 
 def allowed_work_root(name: str) -> bool: return name.lower().startswith(ALLOWED_WORK_PREFIXES) and not excluded(name, True)
-def allowed_repo(name: str, programs: tuple = ()) -> bool:
-    return (name in ALLOWED_REPOS or any(p.copy == "open" and name in p.repositories for p in programs)) and not excluded(name, True)
+def allowed_repo(name: str) -> bool: return name in ALLOWED_REPOS and not excluded(name, True)
 def takes(path: str, work: str, programs: tuple = (), closed: frozenset[str] = frozenset()) -> bool:
     """Whether this copy takes the directory `path`, a direct entry of `work` or else of the archive.
 
@@ -247,12 +246,12 @@ def load_config(path: str, folder: str, keep: int) -> tuple[str, str]:
     if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0): fail("recipient_missing", 2)
     return recipient, f"{remote.split(':', 1)[0]}:{folder}"
 
-def parse_extra_repos(specs: list[str], programs: tuple = ()) -> list[tuple[str, Path]]:
+def parse_extra_repos(specs: list[str]) -> list[tuple[str, Path]]:
     out: list[tuple[str, Path]] = []
     for spec in specs:
         if "=" not in spec: fail("config_invalid", 2)
         name, raw = spec.split("=", 1)
-        if not allowed_repo(name, programs) or not raw or re.search(r"[\x00-\x1f]", raw): fail("config_invalid", 2)
+        if not allowed_repo(name) or not raw or re.search(r"[\x00-\x1f]", raw): fail("config_invalid", 2)
         out.append((name, Path(os.path.abspath(raw))))
     return out
 
@@ -779,7 +778,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
     files = links = equal = changed = skipped = named = unread = 0
     repo_targets: list[tuple[str, Path]] = []; seen_repos: set[str] = set()
     for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
-        if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name, programs) and (Path(entry.path) / ".git").exists():
+        if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name) and (Path(entry.path) / ".git").exists():
             repo_targets.append((entry.name, Path(entry.path))); seen_repos.add(entry.name)
     for name, rpath in extra_repos:
         if name in seen_repos: continue
@@ -862,7 +861,7 @@ def main() -> None:
     recipient, target = load_config(args.config, args.folder, args.keep)
     try: programs, closed = table.load(args.programs), table.private_paths(args.private_config)
     except table.ProgramsError as exc: fail(str(exc), 2)
-    extra_repos = parse_extra_repos(args.extra_repo, programs)
+    extra_repos = parse_extra_repos(args.extra_repo)
     archive = Path(args.archive).resolve()
     work_dir, repos_dir, state = Path(args.work).resolve(), Path(args.repos).resolve(), Path(args.state).resolve()
     state.mkdir(parents=True, mode=0o700, exist_ok=True)

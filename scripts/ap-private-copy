@@ -7,8 +7,10 @@ decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, 
 older archives matching its own name pattern after verification, holds an exclusive lock file
 (exiting 4 when another run holds it), and exits 1 after copying if a directory directly below
 work or archive that holds a file (outside .git, node_modules, target, .venv, wt) or cannot be read, or one
-below tools where such a file changed in the last 14 days, has no owner rule. Prints counts and hashes only for copied data,
-never a file name or content below edu-lessons or academy trees.
+below tools where such a file changed in the last 14 days, has no owner rule; also while such a file changed in what
+left_out says still "waits for" a word, or in what the open copy refuses by name inside a home. Names each night what
+is left out of every copy. Prints counts and hashes only for copied data, never a file name or content below
+edu-lessons or academy trees.
 """
 import argparse, errno, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -156,7 +158,7 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
         if not isinstance(reason, str) or not reason.strip():
             raise CopyError("config_invalid")
         reason_s = reason.strip()
-        if not reason_s.startswith(("made again by ", "not copied: ")):
+        if not reason_s.startswith(("made again by ", "not copied: ", "waits for ")):
             raise CopyError("config_invalid")
         left_out[_validate_path(p, check_forbidden=False)] = reason_s
     return copy_sets, left_out
@@ -362,6 +364,35 @@ def _dir_is_live(path: str, cutoff: float) -> bool:
     return unreadable
 
 
+def _refused_inside(home: str, live_copy, named: frozenset[str], cutoff: float) -> list[str]:
+    """What changed since `cutoff` in a home the open copy takes and what that copy refuses there by name. Not looked at:
+    real/ (find_gaps names it), a build's or Git's own directories, links, and what left_out names."""
+    out: list[str] = []
+    for d, ds, fs in os.walk(home, followlinks=False, onerror=lambda exc: out.append(exc.filename or home)):
+        stay = []
+        for n in sorted(ds):
+            p = os.path.join(d, n)
+            if n in GAP_SKIP_DIRS or n.lower() in ("real", "__pycache__") or p in named or os.path.islink(p): continue
+            if not live_copy.excluded(n, True): stay.append(n)
+            elif _dir_is_live(p, cutoff): out.append(p)
+        ds[:] = stay
+        for n in sorted(fs):
+            p = os.path.join(d, n)
+            if p in named or not live_copy.excluded(n, False): continue
+            try: st = os.lstat(p)
+            except OSError: out.append(p); continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff: out.append(p)
+    return out
+
+
+def _holds_real(root: str) -> bool:
+    """Whether a directory named real below `root` holds a file."""
+    for d, ds, _ in os.walk(root, followlinks=False):
+        ds[:] = [n for n in ds if n not in GAP_SKIP_DIRS]
+        if any(n.lower() == "real" and any(fs for _, _, fs in os.walk(os.path.join(d, n))) for n in ds): return True
+    return False
+
+
 def _acquire_lock(path: str) -> int | None:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -384,23 +415,39 @@ def _acquire_lock(path: str) -> int | None:
 
 
 def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str],
-              archive_root: str | None = None, programs: tuple = ()) -> list[str]:
-    """Entries of work, archive and tools that no copy takes and nobody named; a name left out in work is so once finished."""
+              archive_root: str | None = None, programs: tuple = (), quiet: list[str] | None = None) -> list[str]:
+    """Entries of work, archive and tools that no copy takes and nobody named; a name left out in work is so once finished.
+
+    What left_out says "waits for" a word stays a gap while it is worked on, and so does what the open copy refuses by name
+    in a home that only the table lets it take. `quiet` receives what is in no copy and raises no alarm by itself."""
     live_copy = _load_live_copy()
     work, archive = os.path.normpath(work_root), os.path.normpath(archive_root) if archive_root else None
-    covered = [p for trees, _ in copy_sets.values() for p in trees] + list(left_out)
-    if archive:
-        covered += [os.path.join(archive, os.path.basename(p)) for p in left_out if os.path.dirname(p) == work]
-    closed = frozenset(covered)
+    trees = [p for ts, _ in copy_sets.values() for p in ts]
+    closed, quiet = frozenset([*trees, *left_out]), [] if quiet is None else quiet
     covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
     cutoff = time.time() - GAP_LIVE_SECONDS
-    gaps: list[str] = []
+    gaps = [f"{p.directory} (home missing)" for p in programs if p.copy == "open" and not os.path.isdir(p.directory)]
+
+    def reason(full: str) -> str | None:
+        """Why left_out leaves `full` out: by its path, by its name in work, or with the home of the private program it belongs to."""
+        name = os.path.basename(full)
+        paths = [full, os.path.join(work, name)] if os.path.dirname(full) == archive else [full]
+        owner = live_copy.table.outcome_of(programs, name) if len(paths) == 2 else None
+        if owner is not None and owner.copy == "private": paths.append(owner.directory)
+        return next((why for p in paths for c, why in left_out.items() if p == c or p.startswith(c + "/")), None)
+
+    def shown(full: str) -> str:
+        named = full in closed or os.path.join(work, os.path.basename(full)) in left_out or live_copy.table.home_of(programs, full)
+        return full if named or not live_copy.DOMAIN_RE.search(os.path.basename(full).lower()) else "<academy directory>"
+
     for root in (work_root, *([archive_root] if archive_root else []), tools_root):
         if not os.path.isdir(root): raise CopyError(f"gap_root_missing: {root}")
         norm_root = os.path.normpath(root)
         try: entries = sorted(os.scandir(norm_root), key=lambda e: e.name)
         except OSError: raise CopyError(f"gap_root_unreadable: {root}")
         own = norm_root in (work, archive)
+        if norm_root == work and (loose_files := sum(e.is_file(follow_symlinks=False) for e in entries)):
+            quiet.append(f"{loose_files} files directly in {work}")
         for entry in entries:
             full = os.path.normpath(entry.path)
             try:
@@ -408,12 +455,20 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
                 if not loose and (entry.is_symlink() or not entry.is_dir(follow_symlinks=False)): continue
             except OSError:
                 gaps.append(full); continue
-            if (own and not loose and live_copy.takes(full, work, programs, closed)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
+            copied, why = full in covered_dbs or any(full == t or full.startswith(t + "/") for t in trees), reason(full)
+            if not copied and why is not None:
+                if not why.startswith("made again by "): quiet.append(shown(full))
+                if not (why.startswith("waits for ") and _dir_is_live(full, cutoff)): continue
+            elif own and not loose and _holds_real(full): quiet.append(f"{shown(full)} (below real/)")
+            if copied: continue
+            if why is None and own and not loose and live_copy.takes(full, work, programs, closed):
+                row = live_copy.table.home_of(programs, full)
+                if row is None or live_copy.allowed_work_root(entry.name): continue
+                if refused := _refused_inside(full, live_copy, closed, cutoff):
+                    paths = ": " + "; ".join(os.path.relpath(p, full) for p in refused) if row.data == "none" else ""
+                    gaps.append(f"{full} ({len(refused)} refused by name inside{paths})")
                 continue
-            owner = live_copy.table.outcome_of(programs, entry.name) if norm_root == archive else None
-            if owner is not None and owner.copy == "private" and owner.directory in left_out:
-                continue
-            if loose or _dir_is_live(full, 0.0 if own else cutoff):
+            if why is not None or loose or _dir_is_live(full, 0.0 if own else cutoff):
                 gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
     return gaps
 
@@ -453,8 +508,10 @@ def main(argv: list[str] | None = None) -> int:
         for name in chosen:
             try: print(copy_set(name, *copy_sets[name], opts))
             except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
-        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs)
+        quiet: list[str] = []
+        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs, quiet)
         except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
+        if quiet: print(f"private-copy: in no copy, {len(quiet)} named: {', '.join(quiet)}")
         if gaps:
             print(f"private-copy: gap {len(gaps)} uncovered: {', '.join(gaps)}", file=sys.stderr)
             return 3 if failed else 1

@@ -25,11 +25,17 @@
         "/root/workspace/archive/bundles/open"
       ],
       "databases": []
+    },
+    "studio-commits": {
+      "trees": [
+        "/root/workspace/platforms/studio/.git"
+      ],
+      "databases": []
     }
   },
   "left_out": {
-    "/root/workspace/work/academy": "not copied: home of the program, its finished outcomes in the archive follow it; the owner has not been asked",
-    "/root/workspace/work/phone": "not copied: home of the program, its finished outcomes in the archive follow it; the owner has not been asked",
+    "/root/workspace/work/academy": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
+    "/root/workspace/work/phone": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
     "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
     "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
@@ -41,12 +47,12 @@
     "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-ops-item-audit": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-print-queues": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-skills-eval": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-studyreport-create": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/ws-edu-decision-evidence": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-python-course": "not copied: waits for its move to learning/sources, which the set learning copies",
+    "/root/workspace/work/edu-ops-item-audit": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-print-queues": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-skills-eval": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-studyreport-create": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-decision-evidence": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-python-course": "waits for its move to learning/sources, which the set learning copies",
     "/root/workspace/archive/acad-reliability-review": "not copied: finished Academy papers; the owner has not been asked",
     "/root/workspace/archive/acad-wrongnote-review": "not copied: finished Academy papers; the owner has not been asked",
     "/root/workspace/archive/edu-dailyrecord-g3": "not copied: finished Academy papers; the owner has not been asked",

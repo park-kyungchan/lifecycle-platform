@@ -59,8 +59,9 @@ class ProgramsTest(unittest.TestCase):
         for path in (f"{WORK}/learning", f"{ARCHIVE}/learning-first-unit", f"{WORK}/foreign", f"{ARCHIVE}/ws-edu-new", f"{ARCHIVE}/bundles",
                      f"{ARCHIVE}/real", f"{WORK}/edu-lessons", *(f"{r}/{n}" for r in (WORK, ARCHIVE) for n in ASKED)):
             with self.subTest(path=path): self.assertFalse(self.takes(path))
-        self.assertTrue(self.live.allowed_repo("studio", self.programs))
-        self.assertFalse(any(self.live.allowed_repo(r, self.programs) for r in ("academy-platform", "phone-harness-workspace")))
+        # A bundle passes no filter for pupils' names: the commits of a program that holds pupils' data go into the private copy
+        self.assertEqual({r for p in self.programs for r in p.repositories if self.live.allowed_repo(r)},
+                         {"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
 
     # spec: specs/ap/archive.md#R66
     def test_what_waits_for_the_owner_is_named_as_left_out(self) -> None:
@@ -69,7 +70,7 @@ class ProgramsTest(unittest.TestCase):
             with self.subTest(name=name): self.assertIn("the owner has not been asked", left_out[f"{WORK}/{name}"])
         self.private.add_program_sets(copy_sets, left_out, self.programs, "/absent")
         self.assertEqual(copy_sets["learning"], ([f"{WORK}/learning"], []))
-        self.assertEqual(set(copy_sets), {"edu-lessons", "small", "bundles-open", "learning"})
+        self.assertEqual(set(copy_sets), {"edu-lessons", "small", "bundles-open", "studio-commits", "learning"})
 
     def test_a_table_that_cannot_be_used_is_refused_by_code(self) -> None:
         good = {"name": "a", "directory": "/w/a", "also": [], "intent": "a", "repositories": [], "data": "none", "copy": "open"}

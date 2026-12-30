@@ -55,7 +55,6 @@ LEFT_OUT_ON_PURPOSE = {
     "scripts/ap-pg": "production script under test by ci/test_ap_pg.py and tests/test_ap_pg_dump_lock.py (used or faked as a database helper by scripts/test-backup-store.sh, ci/test_private_database.py, ci/test_ontology_try.py, and ontology/try), not a check",
     "scripts/ap-pupil-terms": "production script under test by ci/test_pupil_terms.py (faked in ci/test_ap_academy_move.py), not a check",
     "scripts/ap-storage-check": "production script under test by ci/test_ap_storage_check.py, ci/test_storage_scaling.py, and tests/test_ap_storage_check.py, not a check",
-    "scripts/ap_programs.py": "production helper under test by ci/test_programs.py, not a check; the table it reads, host/programs.json, is a gate file by host/**",
     "scripts/ap_pupil_store.py": "production helper under test by ci/test_pupil_terms.py, not a check",
     "scripts/backup-store.sh": "production script under test by scripts/test-backup-store.sh (copied into the harness of ci/test_ap_academy_move.py and referenced in ci/test_ap_pg.py and ci/test_private_database.py), not a check",
     "scripts/pc-pull.sh": "production script under test by scripts/test-pc-pull.sh, not a check",

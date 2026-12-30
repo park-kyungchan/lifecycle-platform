@@ -160,10 +160,10 @@ counts the corpus every day.
 
 **A repository inside `work/` is a linked worktree of a clone in `platforms/`,
 not a full clone.** The open copy leaves `.git` out and bundles unpushed commits
-only from the repositories of open programs and three older ones (`specs/ap/archive.md`
-R67), so commits that exist only in a clone in an open home are in no copy, and
-neither are those of `academy-platform` and `phone-harness-workspace` until they
-are pushed. A program without a remote keeps its own repository in its home
+only from three repositories (`specs/ap/archive.md` R67); the private copy takes
+the `.git` of `platforms/studio` whole. So commits that exist only in a clone in
+an open home are in no copy, and neither are those of `academy-platform` and
+`phone-harness-workspace` until they are pushed. A program without a remote keeps its own repository in its home
 (`learning/program`, copied with its `.git`).
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
