@@ -195,10 +195,21 @@ class ClaudeFeed(WithFakes):
     """The pool claude-max-api-monthly from the ledger of scripts/ap-batch-claude against credit_grants."""
 
     def test_spend_is_counted_as_summarize_spend_counts_it(self):
-        for month in ("2040-02", "2040-01", "2040-03"):
-            want = batch.summarize_spend(LEDGER, month, month + "-10")
-            self.assertEqual(feed.month_spend(LEDGER, month), (want["month_settled_usd"], want["month_reserved_usd"]))
+        with_open = LEDGER + [
+            {"reservation_id": "rsv-open", "job": "evals", "started_at": "2040-02-10T01:00:00Z", "reserved_usd": 3.5},
+            {"reservation_id": "rsv-rel", "job": "evals", "started_at": "2040-02-10T02:00:00Z", "reserved_usd": 9.0},
+            {"reservation_id": "rsv-rel", "released_at": "2040-02-10T02:01:00Z"},
+            {"reservation_id": "rsv-att", "job": "drift", "started_at": "2040-02-10T03:00:00Z", "reserved_usd": 4.0},
+            {"reservation_id": "rsv-att", "batch_id": "b-att", "job": "drift", "started_at": "2040-02-10T03:00:00Z", "reserved_usd": 4.0},
+            {"reservation_id": "rsv-prev", "job": "drift", "started_at": "2040-01-31T23:59:59Z", "reserved_usd": 2.25},
+        ]
+        for rows in (LEDGER, with_open):
+            for month in ("2040-02", "2040-01", "2040-03"):
+                want = batch.summarize_spend(rows, month, month + "-10")
+                self.assertEqual(feed.month_spend(rows, month), (want["month_settled_usd"], want["month_reserved_usd"]))
         self.assertEqual(feed.month_spend(LEDGER, "2040-02"), (7.5833, 12.5))
+        self.assertEqual(feed.month_spend(with_open, "2040-02"), (7.5833, 20.0))
+        self.assertEqual(feed.month_spend(with_open, "2040-01"), (0.0, 42.25))
         self.assertEqual(feed.month_spend([], "2040-02"), (0.0, 0.0))
         bad = LEDGER + [{"batch_id": "b9", "started_at": "2040-02-01T00:00:00Z", "reserved_usd": "many"}]
         with self.assertRaises(ValueError):

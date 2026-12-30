@@ -872,7 +872,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         mod = load_claude()
         seen: list[list[dict]] = []
 
-        def ok_post(method, url, key, body=None, timeout=60):
+        def ok_post(method, url, key, body=None, timeout=60, phase=None):
             self.assertEqual(method, "POST")
             seen.append(self.ledger_rows())
             return 200, json.dumps({"id": "msgbatch_t1", "processing_status": "in_progress"}).encode("utf-8")
@@ -903,18 +903,37 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertAlmostEqual(spend["month_total_usd"], round(self.estimate, 4), places=4)
         self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
 
-        # A refused POST (SystemExit) and an error each release their reservation and re-raise.
-        def refused_post(method, url, key, body=None, timeout=60):
+        # A 4xx POST and a key-read refusal release their reservation; 5xx and errors keep it.
+        def refused_post(method, url, key, body=None, timeout=60, phase=None):
             seen.append(self.ledger_rows())
-            mod.fail("api_http_error", "HTTP 500", exit_code=3)
+            return 400, b"bad"
 
         with mock.patch.object(mod, "api_request", side_effect=refused_post):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "api_http_error"))
         self.assertEqual(len(seen[-1]), 3)
-        with mock.patch.object(mod, "api_request", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                self.run_in_process(mod, dry_run=False)
+        with mock.patch.object(mod, "api_request", return_value=(500, b"boom")):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("resolve", out["detail"])
+        import http.server
+        import threading
+
+        class DropAfterReadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.close_connection = True
+
+        drop_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropAfterReadHandler)
+        threading.Thread(target=drop_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{drop_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            drop_srv.shutdown()
+            drop_srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         # A key read refusal after the reservation releases it too; nothing is posted.
         os.chmod(self.key_file, 0o644)
         post = mock.Mock()
@@ -924,15 +943,20 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         post.assert_not_called()
 
         rows = self.ledger_rows()
-        self.assertEqual(len(rows), 2 + 3 * 2)
-        for rsv_row, release in zip(rows[2::2], rows[3::2]):
+        self.assertEqual(len(rows), 2 + 4 * 2 - 2)
+        for rsv_row in (rows[2], rows[4], rows[5], rows[6]):
             self.assertNotIn("batch_id", rsv_row)
+        for rsv_row, release in ((rows[2], rows[3]), (rows[6], rows[7])):
             self.assertEqual(set(release), {"reservation_id", "released_at"})
             self.assertEqual(release["reservation_id"], rsv_row["reservation_id"])
-        self.assertEqual(len({r["reservation_id"] for r in rows}), 4)
-        # Released reservations count nowhere; the stops and the grant see only the posted batch.
-        self.assertEqual(mod.summarize_spend(rows, "2026-12", "2026-12-08"), spend)
-        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
+        released_rids = {r["reservation_id"] for r in rows if r.get("released_at")}
+        self.assertEqual(released_rids, {rows[2]["reservation_id"], rows[6]["reservation_id"]})
+        self.assertEqual(len({r["reservation_id"] for r in rows}), 5)
+        # Posted batch + 2 kept ambiguous reservations count; released 400 and key-read count nowhere.
+        kept = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+        self.assertAlmostEqual(kept["month_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(kept["day_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), 3 * rsv["reserved_usd"])
 
     # spec: specs/ap/batch-runners.md#R12
     def test_refusal_posts_nothing(self) -> None:
@@ -1038,6 +1062,300 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((code, out.get("code")), (2, "budget_floor"), out)
         self.assertEqual((key_reads, posts), ([], []))
         self.assertEqual([r["reservation_id"] for r in self.ledger_rows()], ["rsv-other"])
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_lost_answer_keeps_reservation_concurrent_cap_and_old_ledger(self) -> None:
+        import http.server
+        import threading
+
+        mod = load_claude()
+        mode: dict = {"kind": "drop", "created": []}
+        self.set_row(self.row(left="60.00"))
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                if mode.get("get_status") is not None:
+                    self.send_response(mode["get_status"]); self.end_headers()
+                    self.wfile.write(mode.get("get_body", b"{}"))
+                    return
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/v1/messages/batches/"):
+                    want = path.rsplit("/", 1)[-1]
+                    hit = next((b for b in mode["created"] if b["id"] == want), None)
+                    self.send_response(200 if hit else 404); self.end_headers()
+                    self.wfile.write(json.dumps(hit or {"error": "not_found"}).encode("utf-8"))
+                    return
+                self.send_response(200); self.end_headers()
+                self.wfile.write(json.dumps({"data": mode["created"]}).encode("utf-8"))
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                k = mode["kind"]
+                if k == "drop":
+                    mode["created"].append({"id": "msgbatch_lost", "created_at": self.headers.get("X-Fake-At", "2026-12-08T12:00:01Z")})
+                    self.connection.close()
+                    return
+                status, body = (k, b'{"error":"e"}') if k in (400, 500) else (
+                    (200, b"not-json") if k == "badjson" else (200, json.dumps({"id": f"msgbatch_{len(mode['created']) + 1}"}).encode("utf-8"))
+                )
+                if k == "ok": mode["created"].append({"id": f"msgbatch_{len(mode['created']) + 1}"})
+                self.send_response(status); self.end_headers(); self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+                for kind, want_code, kept in (
+                    ("drop", "batch_submit_unknown", True), (500, "batch_submit_unknown", True),
+                    ("badjson", "batch_submit_unknown", True), (400, "api_http_error", False),
+                ):
+                    mode["kind"] = kind
+                    code, out = self.run_in_process(mod, dry_run=False)
+                    self.assertEqual((code, out["code"]), (3, want_code), kind)
+                    if kept:
+                        self.assertIn("list", out["detail"])
+                        self.assertIn("resolve --reservation-id", out["detail"])
+                        self.assertIn("--batch-id", out["detail"])
+                        self.assertNotIn("--release", out["detail"])
+                rows = self.ledger_rows()
+                spend = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+                self.assertAlmostEqual(spend["month_reserved_usd"], round(3 * self.estimate, 4), places=4)
+                self.assertAlmostEqual(spend["day_total_usd"], round(3 * self.estimate, 4), places=4)
+
+                # list + resolve --batch-id attach (with prior collect) and refuse owned/older batches.
+                def call(fn, ns, now=None):
+                    buf = io.StringIO()
+                    env = self.env() if now is None else {**self.env(), "AP_BATCH_NOW": now}
+                    with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                        fn(ns)
+                    return ctx.exception.code, json.loads(buf.getvalue())
+
+                _, open_rsv = mod.reconcile_ledger(rows)
+                r_drop, r_500, r_bad = sorted(open_rsv, key=lambda k: [r.get("reservation_id") for r in rows].index(k))
+                listed = call(mod.cmd_list, argparse.Namespace(limit=10))
+                self.assertEqual(listed[0], 0)
+                self.assertEqual(listed[1]["batches"], [{"id": "msgbatch_lost", "created_at": "2026-12-08T12:00:01Z"}])
+                self.assertEqual(
+                    [r["reservation_id"] for r in listed[1]["open_reservations"]],
+                    sorted([r_drop, r_500, r_bad]),
+                )
+                for item in listed[1]["open_reservations"]:
+                    self.assertEqual(set(item), {"reservation_id", "started_at", "reserved_usd"})
+                self.assertIn("resolve --reservation-id", listed[1]["hint"])
+                self.assertIn("--batch-id", listed[1]["hint"])
+                self.assertNotIn("--release", listed[1]["hint"])
+                # --release is an unknown option.
+                rel_proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(CLAUDE_BIN), "resolve", "--reservation-id", r_drop, "--batch-id", "msgbatch_lost", "--release"],
+                    capture_output=True, text=True, env=self.env(), check=False,
+                )
+                self.assertEqual(rel_proc.returncode, 2)
+                self.assertIn("unrecognized arguments: --release", rel_proc.stderr)
+                # resolve --batch-id refuses an unknown batch id before modifying the ledger.
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_missing"))[1]["code"],
+                    "batch_not_found",
+                )
+                # Finding sequence: answer lost -> collect (no reservation_id/started_at) -> resolve --batch-id.
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x"))[1]["code"], "reservation_not_open")
+                # Refuses a batch owned by another reservation or carrying its own started_at.
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_lost"))[1]["code"], "batch_has_owner")
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_started", "job": "drift", "started_at": "2026-12-08T12:00:00Z", "reserved_usd": 1.0})
+                mode["created"].extend([
+                    {"id": "msgbatch_started", "created_at": "2026-12-08T12:00:00Z"},
+                    {"id": "msgbatch_old", "created_at": "2026-12-08T11:54:59Z"},
+                    {"id": "msgbatch_nocreated"},
+                    {"id": "msgbatch_badcreated", "created_at": "not-a-time"},
+                ])
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_started"))[1]["code"], "batch_has_owner")
+                for bad_id in ("msgbatch_old", "msgbatch_nocreated", "msgbatch_badcreated"):
+                    self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id=bad_id))[1]["code"], "batch_older", bad_id)
+                after = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertAlmostEqual(after["month_settled_usd"], 0.0001, places=4)
+                self.assertAlmostEqual(after["month_reserved_usd"], round(2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["day_total_usd"], round(0.0001 + 2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["by_job_usd"]["evals"], round(0.0001 + 2 * self.estimate, 4), places=4)
+                # Isolated finding sequence: answer lost -> collect -> resolve --batch-id counts settled once in month, day, job.
+                self.ledger.unlink()
+                mode["kind"], mode["created"] = "drop", []
+                code, out = self.run_in_process(mod, dry_run=False)
+                self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+                lost_rid = self.ledger_rows()[0]["reservation_id"]
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=lost_rid, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                iso = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertEqual(
+                    (iso["month_settled_usd"], iso["month_reserved_usd"], iso["month_total_usd"], iso["day_total_usd"], iso["by_job_usd"]),
+                    (0.0001, 0.0, 0.0001, 0.0001, {"evals": 0.0001}),
+                )
+
+                # Two concurrent submits with day_cap allowing only one: one succeeds, one is refused.
+                self.ledger.unlink()
+                pol = json.loads(self.policy.read_text(encoding="utf-8"))
+                pol["api"]["day_cap_usd"] = round(self.estimate * 1.5, 6)
+                self.policy.write_text(json.dumps(pol), encoding="utf-8")
+                mode["kind"], mode["created"] = "ok", []
+                barrier, orig_lock, results, seen_t = threading.Barrier(2), mod.locked_ledger, [], set()
+
+                @contextlib.contextmanager
+                def synced_lock(path):
+                    tid = threading.get_ident()
+                    if tid not in seen_t:
+                        seen_t.add(tid); barrier.wait(timeout=5)
+                    with orig_lock(path) as led: yield led
+
+                def worker():
+                    with self.assertRaises(SystemExit): mod.cmd_submit(self.args(False))
+
+                with mock.patch.dict(os.environ, self.env()), mock.patch.object(mod, "emit", side_effect=lambda o, c=0: (results.append((c, o)), sys.exit(c))), mock.patch.object(mod, "locked_ledger", synced_lock):
+                    ts = [threading.Thread(target=worker) for _ in range(2)]
+                    for th in ts: th.start()
+                    for th in ts: th.join()
+                self.assertEqual(sorted(c for c, _ in results), [0, 2])
+                self.assertEqual({o["code"] for c, o in results if c == 2}, {"day_cap_exceeded"})
+                self.assertEqual(len(mode["created"]), 1)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+        # Old ledger rows (with/without batch_id, no reservation_id) keep their sums; open reservations add in.
+        old = [
+            {"batch_id": "b1", "job": "drift", "started_at": "2026-12-01T00:00:00Z", "reserved_usd": 4.0},
+            {"batch_id": "b1", "settled_usd": 1.25, "settled_at": "2026-12-01T01:00:00Z"},
+            {"batch_id": "b2", "job": "evals", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 2.5},
+            {"job": "legacy-no-id", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 99.0},
+        ]
+        s_old = mod.summarize_spend(old, "2026-12", "2026-12-08")
+        self.assertEqual((s_old["month_settled_usd"], s_old["month_reserved_usd"], s_old["day_total_usd"]), (1.25, 2.5, 2.5))
+        s_open = mod.summarize_spend(old + [{"reservation_id": "rsv-o", "job": "evals", "started_at": "2026-12-08T02:00:00Z", "reserved_usd": 0.5}], "2026-12", "2026-12-08")
+        self.assertEqual((s_open["month_settled_usd"], s_open["month_reserved_usd"], s_open["day_total_usd"]), (1.25, 3.0, 3.0))
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_submit_connect_step_releases_and_post_send_keeps(self) -> None:
+        import errno
+        import http.client
+        import http.server
+        import socket
+        import ssl
+        import threading
+
+        mod = load_claude()
+        self.set_row(self.row(left="60.00"))
+
+        # Lone surrogate in custom_id: fails during step (1) body encoding with no reservation at all.
+        surrogate_req = self.base / "surrogate.jsonl"
+        surrogate_req.write_text(
+            '{"custom_id": "\\ud800", "params": {"model": "claude-haiku-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "Hi"}]}}\n',
+            encoding="utf-8",
+        )
+        orig_req = self.req
+        self.req = surrogate_req
+        try:
+            code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            self.req = orig_req
+        self.assertEqual((code, out["code"]), (2, "requests_invalid_json"))
+        self.assertFalse(self.ledger.exists())
+
+        # Closed port on 127.0.0.1: connection refused in step (3) releases the reservation.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{closed_port}/v1"):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Unresolvable name (patched resolver): step (3) failure releases the reservation.
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no host")):
+            with mock.patch.object(mod, "API_BASE", "http://no-such-host.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Connect timeout, unreachable network, and failed TLS handshake in HTTPSConnection.connect(): all release.
+        for label, err in (
+            ("timeout", TimeoutError("connect timed out")),
+            ("unreachable", OSError(errno.ENETUNREACH, "Network is unreachable")),
+            ("handshake", ssl.SSLError("TLS handshake failed")),
+        ):
+            with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=err):
+                with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                    code, out = self.run_in_process(mod, dry_run=False)
+            self.assertEqual((code, out["code"]), (3, "api_network_error"), label)
+            self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {}, label)
+
+        # KeyboardInterrupt before the POST begins: releases the reservation.
+        post = mock.Mock(side_effect=AssertionError("posted"))
+        with mock.patch.object(mod, "read_key_file", side_effect=KeyboardInterrupt), mock.patch.object(mod, "api_request", post):
+            with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                mod.cmd_submit(self.args(False))
+        post.assert_not_called()
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt during connect() (step 3): releases the reservation and re-raises.
+        with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Proxy with a bad port before connect(): releases the reservation.
+        with mock.patch.dict(os.environ, {**self.env(), "HTTPS_PROXY": "http://proxy.example:80a0"}):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt while building the TLS context before connect(): releases and re-raises.
+        with mock.patch.object(http.client, "_create_https_context", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Body without an id (after step 4 succeeded): keeps the reservation.
+        class NoIdHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+        noid_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NoIdHandler)
+        threading.Thread(target=noid_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{noid_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            noid_srv.shutdown()
+            noid_srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
+
+        # Timeout after the request was read: keeps the reservation with end-of-day/month hint.
+        release_server = threading.Event()
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                release_server.wait(timeout=2)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"), mock.patch.object(mod, "POST_TIMEOUT_SECONDS", 0.1):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            release_server.set()
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("2026-12-08", out["detail"])
+        self.assertIn("2026-12", out["detail"])
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 2)
 
 
 class TestVertexBatchRunner(unittest.TestCase):
