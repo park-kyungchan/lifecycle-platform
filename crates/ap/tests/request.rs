@@ -38,6 +38,8 @@ fn oid(kind: &str, key: &str) -> Value {
 /// parameters it answers `already_applied` with the first edits, with others `request_id_reused`.
 struct F {
     calls: Vec<(Vec<String>, Value)>,
+    /// The type each call asks for and its bound in milliseconds.
+    bounds: Vec<(Value, u64)>,
     stores: Vec<Option<String>>,
     files: BTreeMap<String, Vec<u8>>,
     objects: BTreeMap<String, Value>,
@@ -101,6 +103,7 @@ impl F {
     fn new() -> Self {
         let mut f = Self {
             calls: vec![],
+            bounds: vec![],
             stores: vec![],
             files: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -140,7 +143,7 @@ impl F {
         );
         f.objects.insert(
             "f1".into(),
-            json!({"object_type": "finding", "state": "open"}),
+            json!({"object_type": "finding", "state": "open", "severity": "act"}),
         );
         // Schema 24: a host is a subject too.
         f.objects
@@ -351,13 +354,20 @@ impl F {
         }
         let matches = |o: &Value| {
             o["object_type"] == body["object_type"]
-                && all
-                    .iter()
-                    .all(|c| o[c["eq"][0].as_str().unwrap()] == c["eq"][1])
+                && all.iter().all(|c| {
+                    let (how, to) = c.as_object().unwrap().iter().next().unwrap();
+                    let held = &o[to[0].as_str().unwrap()];
+                    match how.as_str() {
+                        "eq" => *held == to[1],
+                        "in" => to[1].as_array().unwrap().contains(held),
+                        _ => held.as_str() >= to[1].as_str(),
+                    }
+                })
         };
+        let kind = body["object_type"].as_str().unwrap();
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid("request", k), "head": {"fields": Self::fields(o)}}))
+            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": Self::fields(o)}}))
             .map(|mut o| {
                 if self.heavy {
                     let size = o.to_string().len();
@@ -378,7 +388,8 @@ impl F {
             o["object_type"] == body["object_type"]
                 && all
                     .iter()
-                    .any(|c| o.get(c["eq"][0].as_str().unwrap()).is_none())
+                    .filter_map(|c| c["eq"][0].as_str())
+                    .any(|name| o.get(name).is_none())
         });
         let unqualified = self.unqualified || (self.unqualified_line_use && is_line_use);
         ok(
@@ -388,8 +399,9 @@ impl F {
     }
 }
 impl System for F {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         assert_eq!(program, "ont", "only the store is called");
+        self.bounds.push((input["object_type"].clone(), ms));
         let mut args = args.to_vec();
         let store = args.iter().position(|a| a == "--store").map(|i| {
             let s = args[i + 1].clone();
@@ -442,6 +454,9 @@ impl System for F {
     }
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
+    }
+    fn programs_file(&self) -> Option<std::path::PathBuf> {
+        Some("/etc/programs.json".into())
     }
 }
 fn rec() -> Value {
@@ -3011,7 +3026,11 @@ fn r35_words_that_begin_with_a_stop_get_a_hint_and_keep_their_kind() {
         assert_eq!(f.request("rq3")["kind"], "order", "{said}");
         let mut f = F::new();
         assert!(
-            injected(&mut f, &agy_record(), said).ends_with(hint),
+            injected(&mut f, &agy_record(), said)
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with(hint),
             "{said}"
         );
     }
@@ -8303,4 +8322,343 @@ fn r30_antigravity_stop_accepts_line_slightly_after_hook_clock() {
     hook(&mut f_far, None, &stop).unwrap();
     assert_eq!(verified_count(&f_far), 0);
     assert_eq!(current(&f_far)["words_verified"], false);
+}
+
+/// The table of programs, with a home below the fake's work root for each, and their intents.
+fn with_programs(f: &mut F, status: &str) {
+    let row = |name: &str, also: &[&str], intent: &str| {
+        json!({"name": name, "directory": format!("/w/work/{name}"), "also": also, "intent": intent,
+            "repositories": [], "data": "none", "copy": "open"})
+    };
+    let rows = json!([
+        row("walk", &["/w/work/walk-old"], "walk-goal"),
+        row("class", &["/w/work/talk"], "class-goal"),
+        row("hub", &["/w/work/lead"], "hub-goal"),
+    ]);
+    let table = rows.to_string().into_bytes();
+    f.files.insert("/etc/programs.json".into(), table);
+    for key in ["walk-goal", "class-goal", "hub-goal"] {
+        let intent = json!({"object_type": "intent", "status": status});
+        f.objects.insert(key.into(), intent);
+    }
+}
+/// The record of a session opened in `dirs[0]` where a person typed "hello <n>" in each of `dirs`.
+fn typed_from(dirs: &[&str]) -> (String, Vec<u8>) {
+    let folder: String = dirs[0]
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut all = vec![json!({"type": "mode", "sessionId": "sess-1"})];
+    all.push(json!({"type": "attachment", "cwd": dirs[0], "timestamp": T, "attachment": {"type": "hook"}}));
+    for (n, dir) in dirs.iter().enumerate() {
+        let at = format!("2026-11-17T12:00:0{n}.250Z");
+        all.push(with(typed(&at, &format!("hello {n}")), "cwd", json!(dir)));
+    }
+    (
+        format!("{HOME}/.claude/projects/{folder}/hooked.jsonl"),
+        lines(&all),
+    )
+}
+/// A session whose every message was sent through both hooks; the routes of its current requests by their words.
+fn after_a_session(f: &mut F, dirs: &[&str]) -> Vec<Value> {
+    let (path, record) = typed_from(dirs);
+    let at = |v: Value| with(v, "transcript_path", json!(path));
+    for (n, dir) in dirs.iter().enumerate() {
+        f.wall = wall_at("2026-11-17T11:59:50Z") + std::time::Duration::from_secs(n as u64);
+        let sent = with(at(submitted(&format!("hello {n}"))), "cwd", json!(dir));
+        let line = hook(f, None, &sent).unwrap();
+        assert!(line.contains("(unverified, unrouted)"), "{line}");
+    }
+    f.files.insert(path.clone(), record);
+    assert_eq!(hook(f, None, &at(stopped("sess-1"))), None);
+    let mut mine: Vec<&Value> = f.requests().into_iter().map(|(_, o)| o).collect();
+    mine.retain(|o| o["status"] == "current" && o["session"] == "sess-1");
+    mine.sort_by_key(|o| o["words"].as_str().unwrap().to_owned());
+    assert_eq!(mine.len(), dirs.len(), "no message is lost");
+    mine.iter()
+        .map(|o| match o["route"].as_str().unwrap() {
+            "subject" => o["subject"]["native_key"].clone(),
+            other => json!(other),
+        })
+        .collect()
+}
+// spec: specs/ap/request.md#R37
+#[test]
+fn r37_a_session_typed_in_one_home_is_filed_under_its_confirmed_intent() {
+    let filed: &[(&[&str], &str)] = &[
+        (&["/w/work/walk"], "walk-goal"),
+        (&["/w/work/walk", "/w/work/walk/wt/one"], "walk-goal"),
+        (&["/w/work/hub/wt/a.b_c"], "hub-goal"),
+        // An older home, the desk, the work root, a name that only begins alike, a place without a program.
+        (&["/w/work/walk-old"], "unrouted"),
+        (&["/w/work/lead"], "unrouted"),
+        (&["/w/work"], "unrouted"),
+        (&["/w/work/walker"], "unrouted"),
+        (&["/w/work/talk"], "unrouted"),
+        (&["/srv/walk"], "unrouted"),
+        // The session went elsewhere, or came from elsewhere.
+        (&["/w/work/walk", "/w/work/class"], "unrouted"),
+        (&["/w/work", "/w/work/walk"], "unrouted"),
+        (&["/w/work/walk", "/w/work/walk/../class"], "unrouted"),
+    ];
+    for (dirs, to) in filed {
+        let mut f = F::new();
+        with_programs(&mut f, "confirmed");
+        assert_eq!(
+            after_a_session(&mut f, dirs),
+            vec![json!(to); dirs.len()],
+            "{dirs:?}"
+        );
+        // Filing changes no intent and files no message twice.
+        let writes = f.writes();
+        let (path, _) = typed_from(dirs);
+        hook(
+            &mut f,
+            None,
+            &with(stopped("sess-1"), "transcript_path", json!(path)),
+        );
+        assert_eq!(f.writes(), writes, "{dirs:?}");
+        assert_eq!(f.objects["walk-goal"]["status"], "confirmed");
+    }
+    // An intent that is not confirmed gets nothing: an order routed to it could confirm it.
+    for status in ["draft", "assumed", "met", "retired"] {
+        let mut f = F::new();
+        with_programs(&mut f, status);
+        assert_eq!(
+            after_a_session(&mut f, &["/w/work/walk"]),
+            ["unrouted"],
+            "{status}"
+        );
+    }
+    // A table that is not there or cannot be used, and a record of another folder than the directory it names.
+    for table in [None, Some("{"), Some("[{\"name\": \"walk\"}]")] {
+        let mut f = F::new();
+        with_programs(&mut f, "confirmed");
+        f.files.remove("/etc/programs.json");
+        if let Some(t) = table {
+            f.files.insert("/etc/programs.json".into(), t.into());
+        }
+        assert_eq!(
+            after_a_session(&mut f, &["/w/work/walk"]),
+            ["unrouted"],
+            "{table:?}"
+        );
+    }
+    let mut f = F::new();
+    with_programs(&mut f, "confirmed");
+    let (path, _) = typed_from(&["/w/work/walk"]);
+    let (_, other) = typed_from(&["/w/work/walk/deep"]);
+    let at = |v: Value| with(v, "transcript_path", json!(path));
+    hook(&mut f, None, &at(submitted("hello 0")));
+    f.files.insert(path.clone(), other);
+    hook(&mut f, None, &at(stopped("sess-1")));
+    let kept = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(
+        (&kept.1["words_verified"], &kept.1["route"]),
+        (&json!(true), &json!("unrouted"))
+    );
+}
+// spec: specs/ap/request.md#R37
+#[test]
+fn r37_what_an_agent_decided_and_what_nobody_typed_is_not_filed() {
+    let (path, record) = typed_from(&["/w/work/walk"]);
+    let at = |v: Value| with(v, "transcript_path", json!(path));
+    // A route by hand stands.
+    for (by_hand, held) in [
+        (json!({"aside": "answered"}), "aside"),
+        (json!({"intent": "open"}), "subject"),
+    ] {
+        let mut f = F::new();
+        with_programs(&mut f, "confirmed");
+        hook(&mut f, None, &at(submitted("hello 0")));
+        let mut q = json!({"op": "route", "request_id": "r1", "agent": "lead", "session": "sess-1", "request": "rq3"});
+        q.as_object_mut()
+            .unwrap()
+            .extend(by_hand.as_object().unwrap().clone());
+        run(&mut f, &q);
+        f.files.insert(path.clone(), record.clone());
+        hook(&mut f, None, &at(stopped("sess-1")));
+        assert_eq!(f.request("rq4")["route"], held);
+        assert_ne!(f.request("rq4")["subject"]["native_key"], "walk-goal");
+    }
+    // A prompt whose line the record does not hold stays unverified and unfiled, and what the store refuses or does
+    // not answer leaves the message as it was, without a word.
+    let mut f = F::new();
+    with_programs(&mut f, "confirmed");
+    hook(&mut f, None, &at(submitted("not in the record")));
+    f.files.insert(path.clone(), record.clone());
+    assert_eq!(hook(&mut f, None, &at(stopped("sess-1"))), None);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    let mut f = F::new();
+    with_programs(&mut f, "confirmed");
+    hook(&mut f, None, &at(submitted("hello 0")));
+    f.files.insert(path.clone(), record);
+    f.cut = Some("route_request");
+    assert_eq!(hook(&mut f, None, &at(stopped("sess-1"))), None);
+    assert_eq!(f.request("rq4")["route"], "unrouted");
+    // The next turn files it.
+    assert_eq!(hook(&mut f, None, &at(stopped("sess-1"))), None);
+    assert_eq!(f.request("rq4")["subject"]["native_key"], "walk-goal");
+}
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_the_prompt_of_a_headless_run_goes_aside_by_its_entrypoint() {
+    let line = |entry: &str, source: &str, origin: Value| {
+        json!({"type": "user", "timestamp": "2026-11-17T12:00:00.250Z", "sessionId": "sess-1", "cwd": "/w/work/walk",
+            "entrypoint": entry, "promptSource": source, "origin": origin, "message": {"content": "/swarm Read brief.md"}})
+    };
+    let human = json!({"kind": "human"});
+    for (record, route) in [
+        (vec![line("sdk-cli", "sdk", Value::Null)], "aside"),
+        // Not certain: a person may sit there.
+        (vec![line("sdk-cli", "sdk", human.clone())], "unrouted"),
+        (vec![line("claude-vscode", "sdk", Value::Null)], "unrouted"),
+        (vec![line("cli", "typed", Value::Null)], "unrouted"),
+        (vec![], "unrouted"),
+    ] {
+        let mut f = F::new();
+        with_programs(&mut f, "confirmed");
+        let (path, _) = typed_from(&["/w/work/walk"]);
+        let at = |v: Value| with(v, "transcript_path", json!(path));
+        hook(&mut f, None, &at(submitted("/swarm Read brief.md")));
+        f.files.insert(path.clone(), lines(&record));
+        assert_eq!(hook(&mut f, None, &at(stopped("sess-1"))), None);
+        let kept = f.request("rq3");
+        assert_eq!(
+            (&kept["status"], &kept["route"]),
+            (&json!("current"), &json!(route)),
+            "{record:?}"
+        );
+        assert_eq!(kept["words"], "/swarm Read brief.md");
+        if route == "aside" {
+            assert_eq!(
+                kept["route_reason"],
+                "the prompt of a headless run, not the user"
+            );
+        }
+    }
+}
+// spec: specs/ap/request.md#R30
+// spec: specs/ap/request.md#R37
+#[test]
+fn r30_r37_antigravity_gets_the_brief_once_and_files_by_its_workspaces() {
+    let agy = format!(
+        "{HOME}/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
+    );
+    let said = |n: usize, words: &str| {
+        json!({"step_index": n, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": format!("2026-11-17T11:59:0{n}Z"), "content": words})
+    };
+    let pre = |words: &str| {
+        json!({"hookEventName": "PreInvocation", "conversationId": "conv-1", "lastUserInput": words,
+            "transcriptPath": agy, "workspacePaths": ["/w/work/walk"]})
+    };
+    let stop = |dirs: Value| json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": agy, "workspacePaths": dirs});
+    let hold = |n: u32| {
+        json!({"object_type": "hold", "status": "active", "effect": format!("never touch {n}"), "until": "his word",
+            "set_at": "2026-11-17T08:00:00Z"})
+    };
+    let message = |out: Option<String>| -> String {
+        let v: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        assert_eq!(v["injectSteps"].as_array().map(Vec::len), Some(1));
+        v["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let start = || {
+        let mut f = F::new();
+        with_programs(&mut f, "confirmed");
+        f.objects.insert("hold-1".into(), hold(1));
+        f.objects.insert("hold-2".into(), hold(2));
+        f.wall = wall_at("2026-11-17T11:59:00Z");
+        f
+    };
+    let mut f = start();
+    let first = message(hook(&mut f, None, &pre("go on")));
+    assert!(first.starts_with("ap request: recorded rq3 ("), "{first}");
+    for part in [
+        "\nprogram: walk | intent walk-goal",
+        "never touch 1",
+        "never touch 2",
+        "ap status --rules",
+    ] {
+        assert!(first.contains(part), "{part}: {first}");
+    }
+    // The hook ends after 30 seconds: each list of the brief is asked once, within four.
+    let lists = ["hold", "intent", "unit", "question", "finding"];
+    f.bounds.retain(|(kind, _)| lists.iter().any(|l| kind == l));
+    assert_eq!(f.bounds.len(), lists.len(), "{:?}", f.bounds);
+    assert!(
+        f.bounds.iter().all(|(_, ms)| *ms <= 4_000),
+        "{:?}",
+        f.bounds
+    );
+    // The same turn goes on, and a later message comes: no second brief.
+    assert_eq!(hook(&mut f, None, &pre("go on")).unwrap(), "{}");
+    let answered = json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-11-17T11:59:01Z"});
+    f.files.insert(
+        agy.clone(),
+        lines(&[said(0, "go on"), answered.clone(), said(2, "and more")]),
+    );
+    push_agy_history(&mut f, &agy, "go on", "2026-11-17T11:59:00Z");
+    push_agy_history(&mut f, &agy, "and more", "2026-11-17T11:59:02Z");
+    f.wall = wall_at("2026-11-17T11:59:02Z");
+    let later = message(hook(&mut f, None, &pre("and more")));
+    assert!(
+        later.starts_with("ap request: recorded ") && !later.contains('\n'),
+        "{later}"
+    );
+    // Filed when every workspace lies in the one home; without a workspace, or with two programs, not.
+    let routes = |f: &F| -> Vec<Value> {
+        let all = f.requests().into_iter();
+        let mine = all.filter(|(_, o)| o["status"] == "current");
+        mine.map(|(_, o)| o["subject"]["native_key"].clone())
+            .collect()
+    };
+    for none in [
+        Value::Null,
+        json!([]),
+        json!(["/w/work/walk", "/w/work/class"]),
+        json!(["/w/work"]),
+    ] {
+        assert_eq!(hook(&mut f, None, &stop(none)).unwrap(), "{}");
+        assert_eq!(routes(&f), [Value::Null, Value::Null]);
+    }
+    // What was typed while the conversation stood in another program stays unfiled when it comes back.
+    let all = [
+        said(0, "go on"),
+        answered,
+        said(2, "and more"),
+        said(4, "teach"),
+    ];
+    f.files.insert(agy.clone(), lines(&all));
+    push_agy_history(&mut f, &agy, "teach", "2026-11-17T11:59:04Z");
+    f.wall = wall_at("2026-11-17T11:59:04Z");
+    let elsewhere = with(pre("teach"), "workspacePaths", json!(["/w/work/class"]));
+    message(hook(&mut f, None, &elsewhere));
+    assert_eq!(
+        hook(&mut f, None, &stop(json!(["/w/work/walk"]))).unwrap(),
+        "{}"
+    );
+    let filed = [json!("walk-goal"), json!("walk-goal"), Value::Null];
+    assert_eq!(routes(&f), filed);
+    assert!(
+        f.requests()
+            .iter()
+            .all(|(_, o)| o["words"] != "teach" || o["words_verified"] == true)
+    );
+    // What the store does not say is said, and the message is recorded all the same.
+    let mut f = start();
+    let vague = json!({"object_type": "hold"});
+    f.objects.insert("hold-3".into(), vague);
+    let blind = message(hook(&mut f, None, &pre("go on")));
+    assert!(
+        blind.contains("recorded rq3") && blind.contains("holds are unknown"),
+        "{blind}"
+    );
 }

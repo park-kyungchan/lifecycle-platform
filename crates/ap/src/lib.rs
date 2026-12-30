@@ -34,6 +34,8 @@ pub mod explain;
 
 pub mod policy;
 
+pub mod programs;
+
 pub mod watch;
 
 pub mod check;
