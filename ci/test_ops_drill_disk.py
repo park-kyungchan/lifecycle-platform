@@ -1402,10 +1402,15 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.service").exists())
         self.assertFalse((DEPLOY_DIR / "ap-live-copy-drill.timer").exists())
         lines = (DEPLOY_DIR / "ap-live-copy.service").read_text(encoding="utf-8").splitlines()
-        self.assertEqual([l for l in lines if l.startswith("ExecStart=")], [
-            "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs",
-            "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh",
-        ])
+        self.assertEqual(
+            [l for l in lines if l.startswith("ExecStart=")],
+            ["ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs"],
+            "gang-a-install (academy-platform guard_exec) refuses more than one ExecStart= with exec_start_unclear",
+        )
+        self.assertEqual(
+            [l for l in lines if l.startswith("ExecStartPost=")],
+            ["ExecStartPost=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh"],
+        )
         for line in ("Type=oneshot", "ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", "TemporaryFileSystem=/dev/shm:size=4G,mode=0700", "Environment=AP_DRILL_ONLY=live-copy", "TimeoutStartSec=10800"):
             self.assertIn(line, lines)
         self.assertFalse([l for l in lines if l.startswith(("Environment=ONT_ROLE=", "SuccessExitStatus="))])

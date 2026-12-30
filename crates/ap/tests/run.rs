@@ -5899,6 +5899,131 @@ fn policy_a_path_that_is_not_utf8_is_no_policy_without_a_file_and_invalid_with_o
     assert!(refused.detail.as_str().unwrap().starts_with("file "));
 }
 
+// spec: specs/ap/policy.md#R5
+// spec: specs/ap/run.md#R7
+#[test]
+fn policy_reviews_advice_gates_reviewer_role() {
+    let mut f = Fake::new();
+    f.agy_lines(&g_run("stage ok"));
+    let agy_req = |f: &Fake, out: &str, role: &str, model: &str, effort: &str| {
+        let mut r = f.agy(out);
+        r["role"] = json!(role);
+        r["model"] = json!(model);
+        r["effort"] = json!(effort);
+        if role == "implementer" {
+            r["host"] = json!("vps");
+            r["limits"] = json!({"scratch": f.p(&format!("sc-{out}")), "write": [f.p("cwd")]});
+        } else {
+            r["limits"] = json!({"scratch": f.p(&format!("sc-{out}"))});
+        }
+        r
+    };
+    let g1 = f.agy_home("g1");
+    let mut p = json!({
+        "models": {
+            "allowed": [
+                "opus",
+                "gemini-helium-high",
+                "gemini-4-neon-low",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high"
+            ],
+            "never": []
+        },
+        "accounts": {
+            "claude": [f.p("a1")]
+        },
+        "reviews": {
+            "models": ["opus"],
+            "advice": ["gemini-helium-*"]
+        }
+    });
+    // Neon tiers are refused `model_not_reviewer` BEFORE account lookup (no `agy` account key yet).
+    f.policy_is(&p);
+    for (model, effort) in [
+        ("gemini-4-neon-low", "low"),
+        ("gemini-4-neon-medium", "medium"),
+        ("gemini-4-neon-high", "high"),
+    ] {
+        let out = format!("rev-{model}.md");
+        assert_eq!(
+            code(f.run(&agy_req(&f, &out, "reviewer", model, effort))),
+            "model_not_reviewer@model",
+            "{model}"
+        );
+        f.untouched(&out);
+    }
+    // With `agy` account configured: Helium and Opus pass as reviewer; Neon tiers pass as implementer.
+    p["accounts"]["agy"] = json!([g1]);
+    f.policy_is(&p);
+    let (v, s) = f
+        .run(&agy_req(
+            &f,
+            "rev-helium.md",
+            "reviewer",
+            "gemini-helium-high",
+            "high",
+        ))
+        .unwrap();
+    assert_eq!((s, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let mut opus = f.request("rev-opus.md");
+    opus["model"] = json!("opus");
+    opus["effort"] = json!("high");
+    let (v, s) = f.run(&opus).unwrap();
+    assert_eq!((s, v["state"].as_str()), (0, Some("ok")), "{v}");
+    for (model, effort) in [
+        ("gemini-4-neon-low", "low"),
+        ("gemini-4-neon-medium", "medium"),
+        ("gemini-4-neon-high", "high"),
+    ] {
+        let out = format!("impl-{model}.md");
+        let (v, s) = f
+            .run(&agy_req(&f, &out, "implementer", model, effort))
+            .unwrap();
+        assert_eq!((s, v["state"].as_str()), (0, Some("ok")), "{model}: {v}");
+    }
+    // Malformed `reviews` or `reviews.advice` fails closed.
+    let mut bad = p.clone();
+    bad["reviews"] = json!([]);
+    f.policy_is(&bad);
+    assert_eq!(
+        code(f.run(&agy_req(
+            &f,
+            "bad-obj.md",
+            "reviewer",
+            "gemini-helium-high",
+            "high"
+        ))),
+        "policy_invalid@policy"
+    );
+    let mut bad = p.clone();
+    bad["reviews"]["advice"] = json!([]);
+    f.policy_is(&bad);
+    assert_eq!(
+        code(f.run(&agy_req(
+            &f,
+            "bad-adv.md",
+            "reviewer",
+            "gemini-helium-high",
+            "high"
+        ))),
+        "policy_invalid@policy"
+    );
+    // Without `reviews.advice` (even while `reviews.models` is present), admission is as today.
+    p["reviews"].as_object_mut().unwrap().remove("advice");
+    f.policy_is(&p);
+    let (v, s) = f
+        .run(&agy_req(
+            &f,
+            "no-advice.md",
+            "reviewer",
+            "gemini-4-neon-high",
+            "high",
+        ))
+        .unwrap();
+    assert_eq!((s, v["state"].as_str()), (0, Some("ok")), "{v}");
+}
+
 // ---- A stage that belongs to a unit or an intent (specs/ap/run-object.md) --------------------------
 
 impl Fake {

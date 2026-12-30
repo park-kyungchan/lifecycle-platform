@@ -10,9 +10,7 @@
 use ap::host::{Answer, Failure, Reply, System};
 use ap::watch::RUNTIMES;
 use ap::watch::checks::{GITHUB_REPOSITORIES, parse_token_expiry};
-use ap::watch::detect::{
-    APT, BACKUP, CGROUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS, PROC_STAT, SECOND_BACKUP,
-};
+use ap::watch::detect::{BACKUP, CHECKS_LOG, DELIVERY, SECOND_BACKUP};
 use ap::watch::drift::{
     DEFAULT_PC_ONT, DELIVER_CLONE, HOST_TREE, INSTALLED_AP, INSTALLED_ONT, INVENTORY_PATH, UNIT_DIR,
 };
@@ -451,13 +449,6 @@ impl F {
             .insert(INSTALLED_ONT.into(), b"ont-binary\n".to_vec());
         f.files
             .insert("/proc/uptime".into(), b"100000.00 190000.00\n".to_vec());
-        f.files
-            .insert(MEMORY_EVENTS.into(), b"low 0\nhigh 5\nmax 0\n".to_vec());
-        f.files.insert(
-            APT.into(),
-            b"\nStart-Date: 2026-11-01  08:05:21\nCommandline: apt-get upgrade\nEnd-Date: 2026-11-01  08:06:00\n"
-                .to_vec(),
-        );
         f
     }
     fn file(&mut self, path: &str, t: &str, bytes: Option<&str>) {
@@ -1962,22 +1953,6 @@ fn r32_findings_of_host_name_the_host_local() {
         (Some("reopen_finding"), host("local"))
     );
     assert_eq!(f.finding(&kd)["subject"]["native_key"], "local");
-    // `pc down` (R30) names the host `pc`.
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(15);
-    let now = f.now();
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 600, "local", json!("pc_unreachable"))],
-    );
-    f.pass();
-    let bodies = f.bodies();
-    assert_eq!(
-        (bodies[0]["action_type"].as_str(), subject_of(&bodies[0])),
-        (Some("open_finding"), host("pc"))
-    );
     // The action of another detector carries none, and nor does a close.
     let mut f = F::quiet();
     probe(&mut f, "watch-probe-1.service");
@@ -2179,16 +2154,13 @@ fn r7_the_family_of_a_finding_is_the_longest_prefix_of_its_summary() {
 fn r8_no_state_json_is_the_baseline_of_the_comparing_signals() {
     let mut f = F::new();
     f.record();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 900\n".to_vec());
     f.deliver.as_mut().unwrap()["end"] = json!("refused");
     f.deliver.as_mut().unwrap()["code"] = json!("build_busy");
     f.backup.as_mut().unwrap()["remote"] = json!("failed");
     let v = f.pass();
     assert_eq!(v["opened"], json!([]), "{v}");
     let s = f.state();
-    assert_eq!(s["host"]["memory_high"], 900);
-    assert_eq!(s["host"]["memory_rose_at"], Value::Null);
-    assert_eq!(s["host"]["apt_start"], "2026-11-01 08:05:21");
+    assert!(s.get("host").is_none());
     assert_eq!(
         s["delivery"]["refusal"],
         json!({"end": "refused", "code": "build_busy", "since": BASE})
@@ -2197,11 +2169,13 @@ fn r8_no_state_json_is_the_baseline_of_the_comparing_signals() {
     assert_eq!(s["records"]["backup_at"], utc(BASE - 600));
     // A state.json that does not parse is the baseline again.
     std::fs::write(f.dir.join("state.json"), b"{not json").unwrap();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 950\n".to_vec());
     f.at(5);
     let v = f.pass();
     assert_eq!(v["opened"], json!([]), "{v}");
-    assert_eq!(f.state()["host"]["memory_high"], 950);
+    assert_eq!(
+        f.state()["delivery"]["refusal"],
+        json!({"end": "refused", "code": "build_busy", "since": BASE + 300})
+    );
     assert!(!f.dir.join(".state.json.tmp").exists());
 }
 
@@ -2210,16 +2184,21 @@ fn r8_no_state_json_is_the_baseline_of_the_comparing_signals() {
 fn r8_an_unreadable_detectors_member_is_carried_over_unchanged() {
     let mut f = F::quiet();
     let before = f.state();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 7\n".to_vec());
-    f.dead.insert("df".into());
+    let saved = f.deliver.take();
     f.at(5);
     let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["state"], "unreadable");
-    assert_eq!(f.state()["host"], before["host"]);
-    f.dead.clear();
+    assert_eq!(v["detectors"]["delivery"]["state"], "unreadable");
+    assert_eq!(f.state()["delivery"], before["delivery"]);
+    let mut restored = saved.unwrap();
+    restored["end"] = json!("refused");
+    restored["code"] = json!("build_busy");
+    f.deliver = Some(restored);
     f.at(10);
     f.pass();
-    assert_eq!(f.state()["host"]["memory_high"], 7);
+    assert_eq!(
+        f.state()["delivery"]["refusal"],
+        json!({"end": "refused", "code": "build_busy", "since": BASE + 600})
+    );
 }
 
 // spec: specs/ap/watch.md#R9
@@ -2459,11 +2438,48 @@ fn r10_an_absent_last_json_makes_delivery_unreadable() {
 #[test]
 fn r11_failed_units_except_those_of_delivery_and_records() {
     let mut f = F::quiet();
+    let t = f.now() - 60;
     probe(&mut f, "ap-deliver.service");
     probe(&mut f, "ont-backup.service");
+    probe(&mut f, "ap-pg-dump.service");
+    probe(&mut f, "ap-pg-dump-hot.service");
     probe(&mut f, "nginx.service");
+    // In the ordinary case `records` yields a signal for each failed dump unit, so `services` sets
+    // `failed <unit>` aside (one failure, one finding).
+    let inv_d = "99999999999944448888aaaaaaaa0001";
+    let inv_h = "99999999999944448888aaaaaaaa0002";
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&[
+            j_start("ap-pg-dump.service", inv_d, t, "rd1"),
+            j_failed("ap-pg-dump.service", inv_d, t + 2, "rd2", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&[
+            j_start("ap-pg-dump-hot.service", inv_h, t, "rh1"),
+            j_failed("ap-pg-dump-hot.service", inv_h, t + 2, "rh2", "exit-code"),
+        ]
+        .join("\n")),
+    );
     let v = f.pass();
-    assert_eq!(v["opened"], json!([k("services", "failed nginx.service")]));
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        opened,
+        BTreeSet::from([
+            k("services", "failed nginx.service"),
+            k("records", "pass unit ap-pg-dump.service exit-code"),
+            k("records", "pass unit ap-pg-dump-hot.service exit-code"),
+        ]),
+        "{v}"
+    );
 }
 
 // spec: specs/ap/watch.md#R11
@@ -2882,91 +2898,6 @@ fn r12_the_disk_floor() {
     f.at(10);
     let v = f.pass();
     assert_eq!(v["closed"], json!([k("host", "disk floor")]));
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_slice_memory_high_holds_for_60_minutes_after_the_counter_rose() {
-    let mut f = F::quiet();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 6\n".to_vec());
-    f.at(5);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]));
-    f.at(6);
-    let v = f.pass();
-    let km = k("host", "slice memory high");
-    assert_eq!(v["opened"], json!([km]));
-    assert_eq!(f.finding(&km)["severity"], "info");
-    f.at(64);
-    f.reset();
-    f.pass();
-    assert!(f.actions().iter().all(|(a, _)| a == "see_finding_again"));
-    assert_eq!(f.finding(&km)["state"], "open");
-    f.at(66);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(67);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(68);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([km]));
-    // A lower counter (the slice made again) is no rise; an absent file is unknown.
-    f.files.insert(MEMORY_EVENTS.into(), b"high 0\n".to_vec());
-    f.at(70);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]));
-    f.files.remove(MEMORY_EVENTS);
-    f.at(75);
-    f.pass();
-    assert_eq!(f.state()["host"]["memory_high"], 0);
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_an_apt_start_newer_than_state_json_signals_for_one_pass() {
-    let mut f = F::quiet();
-    let mut log = f.files[APT].clone();
-    log.extend(b"\nStart-Date: 2026-11-19  00:02:00\nCommandline: apt-get install x\n");
-    f.files.insert(APT.into(), log);
-    f.at(5);
-    let v = f.pass();
-    // spec: specs/ap/watch.md#R56 — edge-triggered `apt <start>` opens on 1st pass, closes on M_close = 3.
-    let ka = k("host", "apt 2026-11-19 00:02:00");
-    assert_eq!(v["opened"], json!([ka]));
-    assert_eq!(f.finding(&ka)["severity"], "info");
-    f.at(10);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(15);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(20);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([ka]));
-    assert_eq!(f.state()["host"]["apt_start"], "2026-11-19 00:02:00");
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_an_old_agent_cli_is_listed_with_its_pid_name_and_times_only() {
-    let mut f = F::quiet();
-    f.ps = [
-        "      1 1018769 Sat Nov  7 07:03:38 2026 systemd",
-        "   4242  604801 Wed Nov 11 23:59:59 2026 claude",
-        "   4243  604799 Thu Nov 12 00:00:01 2026 codex",
-        "   4244  999999 Sat Nov  7 07:03:38 2026 node",
-    ]
-    .join("\n");
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([]));
-    let v = f.pass();
-    let ko = k("host", "old cli 4242 Wed Nov 11 23:59:59 2026");
-    assert_eq!(v["opened"], json!([ko]));
-    let o = f.finding(&ko);
-    assert_eq!(o["severity"], "info");
-    assert_eq!(
-        o["evidence"],
-        "pid 4242, command claude, started Wed Nov 11 23:59:59 2026, elapsed 604801 seconds"
-    );
-    // Listed only: no call of the pass signals or kills.
-    assert!(f.programs().iter().all(|(p, _)| p != "kill"));
 }
 
 // ---- records.
@@ -3493,12 +3424,9 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 14);
-    assert_eq!(v["detectors"]["ci"], json!({"state": "ok", "signals": 0}));
-    assert_eq!(
-        v["detectors"]["sessions"],
-        json!({"state": "ok", "signals": 0})
-    );
+    assert_eq!(names.len(), 12);
+    assert!(v["detectors"].get("ci").is_none());
+    assert!(v["detectors"].get("sessions").is_none());
     assert_eq!(
         v["detectors"]["holds"],
         json!({"state": "ok", "signals": 0})
@@ -3512,10 +3440,7 @@ fn r17_the_answer_and_the_exits() {
         json!({"state": "ok", "signals": 0})
     );
     for d in ap::watch::DETECTORS {
-        let want = match d {
-            "host" => json!({"state": "ok", "signals": 0, "busy": null}),
-            _ => json!({"state": "ok", "signals": 0}),
-        };
+        let want = json!({"state": "ok", "signals": 0});
         assert_eq!(v["detectors"][d], want);
     }
     probe(&mut f, "z.service");
@@ -3752,13 +3677,7 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
     files.sort();
     assert_eq!(
         files,
-        [
-            "alerts.json",
-            "ci-levels.json",
-            "login.json",
-            "pass.lock",
-            "state.json"
-        ]
+        ["alerts.json", "login.json", "pass.lock", "state.json"]
     );
 }
 
@@ -3808,48 +3727,6 @@ fn r8_no_state_json_keeps_a_kept_end_failed_finding_open() {
     assert_eq!(f.state()["delivery"]["failed"], Value::Null);
 }
 
-// spec: specs/ap/watch.md#R8
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r8_no_state_json_keeps_the_host_findings_that_compare_with_it() {
-    let mut f = F::quiet();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 6\n".to_vec());
-    let mut log = f.files[APT].clone();
-    log.extend(b"\nStart-Date: 2026-11-19  00:02:00\nCommandline: apt-get install x\n");
-    f.files.insert(APT.into(), log);
-    let (km, ka) = (
-        k("host", "slice memory high"),
-        k("host", "apt 2026-11-19 00:02:00"),
-    );
-    // Pre-existing open info findings (R56: already-open findings are never re-gated by N_open).
-    f.plant(
-        &km,
-        stored("host", "slice memory high: x", "info", "open", BASE),
-    );
-    f.plant(
-        &ka,
-        stored("host", "apt 2026-11-19 00:02:00: x", "info", "open", BASE),
-    );
-    std::fs::remove_file(f.dir.join("state.json")).unwrap();
-    f.at(10);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]), "{v}");
-    assert_eq!(f.finding(&km)["state"], "open");
-    assert_eq!(f.finding(&ka)["state"], "open");
-    // Info M_close = 3 consecutive clean passes once state.json baseline exists.
-    f.at(15);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(20);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(25);
-    let v = f.pass();
-    let closed = v["closed"].as_array().unwrap();
-    assert!(
-        closed.contains(&json!(km)) && closed.contains(&json!(ka)),
-        "{v}"
-    );
-}
-
 // ---- Failed unit names beginning with `-`.
 
 // spec: specs/ap/watch.md#R11
@@ -3871,233 +3748,6 @@ fn r11_a_failed_unit_starting_with_dash_passes_double_dash() {
     assert!(dash < unit, "{:?}", shown.1);
 }
 
-// ---- host: cpu over (R12).
-
-/// The `cpu ` counters of a baseline: 2,000 ticks, half idle.
-const CPU0: [u64; 8] = [1_000, 0, 0, 1_000, 0, 0, 0, 0];
-/// 1,000 ticks after `CPU0`, 250 of them idle, iowait or steal: 75 per cent busy.
-const CPU75: [u64; 8] = [1_600, 0, 150, 1_100, 50, 0, 0, 100];
-/// 1,000 ticks after `CPU0`, 500 of them idle, iowait or steal: 50 per cent busy.
-const CPU50: [u64; 8] = [1_400, 0, 100, 1_300, 100, 0, 0, 100];
-
-/// `/proc/stat` with the `cpu ` counters `c` and two CPUs, and the `usage_usec` of the top-level
-/// groups `agents.slice` and `system.slice`, beside the root's own file `cgroup.procs`.
-fn cpu(f: &mut F, c: [u64; 8], agents: u64, system: u64) {
-    let line = c.map(|n| n.to_string()).join(" ");
-    let stat = format!("cpu  {line} 0 0\ncpu0 {line} 0 0\ncpu1 {line} 0 0\nintr 7 1\n");
-    f.files.insert(PROC_STAT.into(), stat.into_bytes());
-    for (g, u) in [("agents.slice", agents), ("system.slice", system)] {
-        let s = format!("usage_usec {u}\nuser_usec 1\nsystem_usec 1\n");
-        f.files
-            .insert(format!("{CGROUP}/{g}/cpu.stat"), s.into_bytes());
-    }
-    f.types.insert(CGROUP.into(), "directory".into());
-    f.finds.insert(
-        CGROUP.into(),
-        "agents.slice\td\t\nsystem.slice\td\t\ncgroup.procs\tf\t\n".into(),
-    );
-}
-fn cpu_policy(f: &mut F) {
-    set_policy(
-        f,
-        json!({"quota": {"slice": "agents.slice", "busy_limit": 50}}),
-    );
-}
-fn cpu_key() -> String {
-    k("host", "cpu over 50%")
-}
-fn plant_cpu(f: &mut F) {
-    f.plant(
-        &cpu_key(),
-        stored("host", "cpu over 50%: the host's CPU", "act", "open", BASE),
-    );
-}
-/// The actions of the pass on the finding `cpu over 50%`.
-fn cpu_actions(f: &F) -> Vec<String> {
-    let all = f.actions().into_iter();
-    all.filter(|(_, key)| key == &cpu_key())
-        .map(|(a, _)| a)
-        .collect()
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_cpu_over_the_limit_opens_with_each_groups_share() {
-    let mut f = F::quiet();
-    cpu_policy(&mut f);
-    cpu(&mut f, CPU0, 1_000_000, 2_000_000);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
-    f.reset();
-    f.at(5);
-    let (agents, system) = (241_000_000, 47_000_000);
-    cpu(&mut f, CPU75, agents, system);
-    let v = f.pass();
-    assert_eq!(cpu_actions(&f), vec!["open_finding"], "{v}");
-    assert!(v["opened"].as_array().unwrap().contains(&json!(cpu_key())));
-    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
-    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
-    let o = f.finding(&cpu_key());
-    assert_eq!(o["severity"], "act");
-    assert_eq!(o["kind"], "incident");
-    assert_eq!(o["detector"], "watch:host");
-    assert_eq!(o["subject"]["native_key"], "local");
-    assert_eq!(
-        o["summary"],
-        "cpu over 50%: the host's CPU was 75% busy over the 300 seconds since the pass before \
-         (quota.busy_limit 50%; idle, iowait and steal are not busy)"
-    );
-    // Each group's share of one core over the 300 seconds.
-    let share = |du: u64| (du as f64 * 100.0 / 300_000_000.0).round() as i64;
-    let (pa, ps) = (share(agents - 1_000_000), share(system - 2_000_000));
-    assert_eq!((pa, ps), (80, 15));
-    let evidence = o["evidence"].as_str().unwrap();
-    assert_eq!(
-        evidence,
-        format!(
-            "busy 75% of 2 CPUs over 300 s (limit 50%); per cent of one core: \
-             agents.slice {pa}, system.slice {ps}"
-        )
-    );
-    assert!(!evidence.contains("cgroup.procs"), "{evidence}");
-    let s = f.state();
-    assert_eq!(
-        s["host"]["cpu"],
-        json!({"at": utc(BASE + 300), "total": 3_000, "not_busy": 1_250,
-            "groups": {"agents.slice": agents, "system.slice": system}})
-    );
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_cpu_at_the_limit_is_no_signal() {
-    let mut f = F::quiet();
-    cpu_policy(&mut f);
-    plant_cpu(&mut f);
-    cpu(&mut f, CPU0, 0, 0);
-    f.pass();
-    assert_eq!(cpu_actions(&f), Vec::<String>::new());
-    f.reset();
-    f.at(5);
-    cpu(&mut f, CPU50, 150_000_000, 0);
-    let v1 = f.pass();
-    assert_eq!(v1["detectors"]["host"]["busy"], 50, "{v1}");
-    assert_eq!(v1["closed"], json!([]));
-    // Second consecutive clean pass at 50% busy closes the act finding (R56 M_close = 2).
-    f.at(10);
-    cpu(
-        &mut f,
-        [1_800, 0, 200, 1_600, 200, 0, 0, 200],
-        300_000_000,
-        0,
-    );
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["busy"], 50, "{v}");
-    assert_eq!(cpu_actions(&f), vec!["close_finding"], "{v}");
-    assert_eq!(f.finding(&cpu_key())["state"], "closed");
-    assert!(!v["opened"].as_array().unwrap().contains(&json!(cpu_key())));
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_cpu_first_pass_is_the_baseline_and_unknown() {
-    let mut f = F::new();
-    f.record();
-    cpu_policy(&mut f);
-    plant_cpu(&mut f);
-    // Counters that would be far over the limit had a pass before been kept.
-    cpu(&mut f, [9_000, 0, 0, 10, 0, 0, 0, 0], 5_000_000, 6_000_000);
-    let v = f.pass();
-    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
-    assert_eq!(f.finding(&cpu_key())["state"], "open");
-    assert_eq!(f.finding(&cpu_key())["last_seen_at"], utc(BASE));
-    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
-    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
-    let c = &f.state()["host"]["cpu"];
-    assert_eq!(c["at"], utc(BASE));
-    assert_eq!(c["total"], 9_010);
-    assert_eq!(c["not_busy"], 10);
-    assert_eq!(
-        c["groups"],
-        json!({"agents.slice": 5_000_000, "system.slice": 6_000_000})
-    );
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_cpu_a_fallen_counter_is_unknown() {
-    let mut f = F::quiet();
-    cpu_policy(&mut f);
-    cpu(&mut f, CPU0, 9_000_000, 9_000_000);
-    f.pass();
-    plant_cpu(&mut f);
-    f.reset();
-    // A reboot: the counters start again below the pass before's.
-    f.at(5);
-    cpu(&mut f, [10, 0, 0, 10, 0, 0, 0, 0], 1_000, 1_000);
-    let v = f.pass();
-    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
-    assert_eq!(f.finding(&cpu_key())["state"], "open");
-    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
-    let c = &f.state()["host"]["cpu"];
-    assert_eq!(
-        (c["total"].clone(), c["not_busy"].clone()),
-        (json!(20), json!(10))
-    );
-    assert_eq!(c["at"], utc(BASE + 300));
-    // The next pass compares with the new counters: 1,000 ticks, 250 of them not busy, 75 per
-    // cent, over the limit; it opens the finding (the planted one gone from the store).
-    f.findings.remove(&cpu_key());
-    f.reset();
-    f.at(10);
-    cpu(&mut f, [610, 0, 150, 110, 50, 0, 0, 100], 60_001_000, 1_000);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
-    assert_eq!(cpu_actions(&f), vec!["open_finding"], "{v}");
-    let evidence = f.finding(&cpu_key())["evidence"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        evidence.ends_with("per cent of one core: agents.slice 20, system.slice 0"),
-        "{evidence}"
-    );
-}
-
-// spec: specs/ap/watch.md#R12
-#[test]
-fn r12_cpu_without_quota_is_unknown() {
-    let mut f = F::quiet();
-    set_policy(&mut f, json!({"repositories": []}));
-    plant_cpu(&mut f);
-    cpu(&mut f, CPU0, 0, 0);
-    f.pass();
-    f.reset();
-    f.at(5);
-    cpu(&mut f, CPU75, 0, 0);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
-    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
-    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
-    assert_eq!(f.finding(&cpu_key())["state"], "open");
-    assert_eq!(f.state()["host"]["cpu"]["total"], 3_000);
-    // A `busy_limit` out of `quota_config`'s range: still unknown, still read.
-    set_policy(
-        &mut f,
-        json!({"quota": {"slice": "agents.slice", "busy_limit": 5}}),
-    );
-    f.reset();
-    f.at(10);
-    cpu(&mut f, [2_600, 0, 150, 1_100, 50, 0, 0, 100], 0, 0);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["busy"], 100, "{v}");
-    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
-    assert_eq!(f.finding(&cpu_key())["state"], "open");
-    assert_eq!(f.state()["host"]["cpu"]["total"], 4_000);
-}
-
-// ---- accounts, checks, runtimes, drift.
-
 fn set_policy(f: &mut F, v: Value) {
     let path = "/invented/policy.json";
     f.policy = Some(PathBuf::from(path));
@@ -4116,7 +3766,6 @@ fn r20_policy_absence_and_parse_failure_and_detector_order() {
     );
     let mut f = F::quiet();
     let ks = k("accounts", "sign-in /invented/claude");
-    let kl = k("accounts", "limit /invented/claude");
     let km = k("checks", "main red example-owner/app rust");
     let kd = k("checks", "dependabot example-owner/app");
     let ke = k(
@@ -4129,16 +3778,6 @@ fn r20_policy_absence_and_parse_failure_and_detector_order() {
             "accounts",
             "sign-in /invented/claude: x",
             "act",
-            "open",
-            BASE,
-        ),
-    );
-    f.plant(
-        &kl,
-        stored(
-            "accounts",
-            "limit /invented/claude: x",
-            "info",
             "open",
             BASE,
         ),
@@ -4197,7 +3836,7 @@ fn r20_policy_absence_and_parse_failure_and_detector_order() {
     assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
     assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
     assert_eq!(v["closed"], json!([]));
-    for key in [&ks, &kl, &km, &kd, &ke] {
+    for key in [&ks, &km, &kd, &ke] {
         assert_eq!(f.finding(key)["state"], "open");
     }
 }
@@ -4357,297 +3996,6 @@ fn r59_the_pc_sign_in_is_said_before_its_end_and_outlives_a_silent_pc() {
     f.at(76 * 60);
     assert_eq!(f.pass()["opened"], json!([absent]));
     assert_eq!(f.finding(&absent)["severity"], "act");
-}
-
-// spec: specs/ap/watch.md#R22
-#[test]
-fn r22_accounts_limit_newest_per_window_and_search_failure() {
-    let mut f = F::quiet();
-    let d1 = "/invented/acc-a";
-    let d2 = "/invented/acc-b";
-    let d3 = "/invented/acc-c";
-    set_policy(
-        &mut f,
-        json!({
-            "models": {"allowed": ["sonnet"], "never": []},
-            "accounts": {"claude": [d1]}
-        }),
-    );
-    f.files.insert(
-        format!("{d1}/.credentials.json"),
-        json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
-            .to_string()
-            .into_bytes(),
-    );
-    // d1: older 0.95 superseded by newer 0.40 -> no signal.
-    f.runs.insert(
-        "run-a-old".into(),
-        json!({
-            "account": d1,
-            "started_at": utc(BASE - 3_600),
-            "limit": json!({"windows": {"five_hour": {"utilization": 0.95}}}).to_string()
-        }),
-    );
-    f.runs.insert(
-        "run-a-new".into(),
-        json!({
-            "account": d1,
-            "started_at": utc(BASE - 600),
-            "limit": json!({"windows": {"five_hour": {"utilization": 0.40}}}).to_string()
-        }),
-    );
-    // d2: older seven_day 0.92, newer run only has five_hour 0.50 -> seven_day newest is 0.92 -> signal.
-    f.runs.insert(
-        "run-b-old".into(),
-        json!({
-            "account": d2,
-            "started_at": utc(BASE - 2 * 3_600),
-            "limit": json!({"windows": {"seven_day": {"utilization": 0.92}}}).to_string()
-        }),
-    );
-    f.runs.insert(
-        "run-b-new".into(),
-        json!({
-            "account": d2,
-            "started_at": utc(BASE - 300),
-            "limit": json!({"window": "five_hour", "utilization": 0.50}).to_string()
-        }),
-    );
-    // d3: exact 0.90 in single-window shape, plus an >6h old run ignored.
-    f.runs.insert(
-        "run-c-now".into(),
-        json!({
-            "account": d3,
-            "started_at": utc(BASE - 100),
-            "limit": json!({"window": "five_hour", "utilization": 0.90}).to_string()
-        }),
-    );
-    f.runs.insert(
-        "run-d-stale".into(),
-        json!({
-            "account": "/invented/acc-old",
-            "started_at": utc(BASE - 6 * 3_600 - 1),
-            "limit": json!({"window": "five_hour", "utilization": 0.99}).to_string()
-        }),
-    );
-    let _ = f.pass();
-    let v = f.pass();
-    let kb = k("accounts", &format!("limit {d2}"));
-    let kc = k("accounts", &format!("limit {d3}"));
-    let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
-    opened.sort();
-    let mut want = vec![kb.clone(), kc.clone()];
-    want.sort();
-    assert_eq!(opened, want);
-    assert_eq!(f.finding(&kb)["severity"], "info");
-    let ev = f.finding(&kb)["evidence"].as_str().unwrap();
-    assert!(
-        ev.contains("seven_day") && ev.contains("0.92") && ev.contains("run-b-old"),
-        "{ev}"
-    );
-    // Search failure -> unreadable.
-    f.dead.insert("ont".into());
-    f.at(5);
-    let (v, exit) = f.run(&[]);
-    assert_eq!(exit, 1);
-    assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
-}
-
-/// A `run` row of `runtime` and `account` started `ago` seconds before the base.
-fn run_of(runtime: &str, account: &str, ago: u64) -> Value {
-    json!({"role": "implementer", "runtime": runtime, "model": "invented-model",
-        "account": account, "started_at": utc(BASE - ago)})
-}
-
-/// The `ont search` calls of `run` a pass made.
-fn run_searches(f: &F) -> usize {
-    let calls = f.calls.borrow();
-    calls
-        .iter()
-        .filter(|(p, a, i)| {
-            p == "ont" && a.iter().any(|w| w == "search") && i["object_type"] == "run"
-        })
-        .count()
-}
-
-// spec: specs/ap/watch.md#R51
-#[test]
-fn accounts_unused_for_30_days_listed() {
-    const DAY: u64 = 86_400;
-    let mut f = F::quiet();
-    let claude = "/invented/home/.claude";
-    set_policy(
-        &mut f,
-        json!({
-            "accounts": {
-                "claude/opus": [claude],
-                "claude/sonnet": [format!("{claude}/")],
-                "agy": ["/invented/agy/a", "/invented/agy/b"],
-                "agy/fixer": ["/invented/agy/a"],
-                "codex": ["/invented/.codex-template"],
-                "other": ["/invented/other/z"]
-            }
-        }),
-    );
-    f.files.insert(
-        format!("{claude}/.credentials.json"),
-        json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
-            .to_string()
-            .into_bytes(),
-    );
-    // claude .claude: newest run 31 days ago -> unused, evidence the newest run.
-    f.runs.insert(
-        "run-claude-old".into(),
-        run_of("claude", ".claude", 40 * DAY),
-    );
-    f.runs.insert(
-        "run-claude-new".into(),
-        run_of("claude", ".claude", 31 * DAY),
-    );
-    // agy a: 30 days exactly is not more than 30 days -> listed nowhere.
-    f.runs
-        .insert("run-agy-a".into(), run_of("agy", "a", 30 * DAY));
-    // agy b: no run; codex: only a run 91 days ago -> no run in 90 days.
-    f.runs.insert(
-        "run-codex-old".into(),
-        run_of("codex", ".codex-template", 91 * DAY),
-    );
-    // A sign-in only the store names: codex ws-x 45 days ago; agy c used yesterday.
-    f.runs
-        .insert("run-codex-ws".into(), run_of("codex", "ws-x", 45 * DAY));
-    f.runs.insert("run-agy-c".into(), run_of("agy", "c", DAY));
-    let v1 = f.pass();
-    assert_eq!(run_searches(&f), 1);
-    assert_eq!(v1["opened"], json!([]));
-    let v = f.pass();
-    let kc = k("accounts", "unused claude .claude");
-    let kb = k("accounts", "unused agy b");
-    let kx = k("accounts", "unused codex .codex-template");
-    let kw = k("accounts", "unused codex ws-x");
-    let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
-    opened.sort();
-    let mut want = vec![kc.clone(), kb.clone(), kx.clone(), kw.clone()];
-    want.sort();
-    assert_eq!(opened, want, "{v}");
-    for key in &want {
-        let finding = f.finding(key);
-        assert_eq!(finding["severity"], "info");
-        assert_eq!(finding["kind"], "incident");
-        assert_eq!(finding["detector"], "watch:accounts");
-        assert!(finding["summary"].as_str().unwrap().starts_with("unused "));
-        assert_eq!(
-            ap::watch::family("accounts", finding["summary"].as_str().unwrap()).as_deref(),
-            Some("unused")
-        );
-    }
-    assert_eq!(
-        f.finding(&kc)["evidence"],
-        format!("started_at {}, run run-claude-new", utc(BASE - 31 * DAY))
-    );
-    assert_eq!(
-        f.finding(&kw)["evidence"],
-        format!("started_at {}, run run-codex-ws", utc(BASE - 45 * DAY))
-    );
-    assert_eq!(f.finding(&kb)["evidence"], "no run in 90 days");
-    assert_eq!(f.finding(&kx)["evidence"], "no run in 90 days");
-    // A run of agy b closes its finding; the others stay open.
-    f.runs
-        .insert("run-agy-b".into(), run_of("agy", "b", 2 * DAY));
-    // spec: specs/ap/watch.md#R56 — Info finding closes on 3rd consecutive clean pass.
-    f.at(5);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(10);
-    assert_eq!(f.pass()["closed"], json!([]));
-    f.at(15);
-    f.reset();
-    let v = f.pass();
-    assert_eq!(run_searches(&f), 1);
-    assert_eq!(v["closed"], json!([kb]));
-    for key in [&kc, &kx, &kw] {
-        assert_eq!(f.finding(key)["state"], "open");
-    }
-    // A store with no run in 90 days leaves the family unknown: nothing closes.
-    f.runs.clear();
-    f.at(10);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["accounts"]["state"], "ok");
-    assert_eq!(v["closed"], json!([]));
-    for key in [&kc, &kx, &kw] {
-        assert_eq!(f.finding(key)["state"], "open");
-    }
-    // No policy file: the family is unknown (R20).
-    f.runs
-        .insert("run-agy-c2".into(), run_of("agy", "c", 50 * DAY));
-    f.policy = None;
-    f.at(15);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]));
-    assert_eq!(v["opened"], json!([]));
-    // A failed search makes `accounts` unreadable (R22).
-    set_policy(&mut f, json!({"accounts": {"agy": ["/invented/agy/b"]}}));
-    f.dead.insert("ont".into());
-    f.at(20);
-    let (v, exit) = f.run(&[]);
-    assert_eq!(exit, 1);
-    assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
-}
-
-// spec: specs/ap/watch.md#R51
-#[test]
-fn accounts_unused_reads_no_account_file() {
-    let mut f = F::quiet();
-    let claude = "/invented/home/.claude";
-    let agy = "/invented/agy/a";
-    let codex = "/invented/codex-template";
-    set_policy(
-        &mut f,
-        json!({"accounts": {"claude": [claude], "agy": [agy], "codex/fixer": [codex]}}),
-    );
-    // Files in every directory: only R21's credentials file of the Claude directory is read.
-    for dir in [claude, agy, codex] {
-        f.files.insert(
-            format!("{dir}/.credentials.json"),
-            json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
-                .to_string()
-                .into_bytes(),
-        );
-        f.files
-            .insert(format!("{dir}/auth.json"), b"{\"invented\":1}".to_vec());
-    }
-    f.runs
-        .insert("run-other".into(), run_of("agy", "other", 3_600));
-    let _ = f.pass();
-    let v = f.pass();
-    let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
-    opened.sort();
-    let mut want = vec![
-        k("accounts", "unused claude .claude"),
-        k("accounts", "unused agy a"),
-        k("accounts", "unused codex codex-template"),
-    ];
-    want.sort();
-    assert_eq!(opened, want, "{v}");
-    let reads = f.reads.borrow().clone();
-    let touched: Vec<&String> = reads
-        .iter()
-        .filter(|p| [claude, agy, codex].iter().any(|d| p.starts_with(d)))
-        .collect();
-    // Two passes ran for R56 N_open = 2 on Info findings; each pass read only .credentials.json.
-    assert!(
-        !touched.is_empty()
-            && touched
-                .iter()
-                .all(|p| **p == format!("{claude}/.credentials.json")),
-        "{touched:?}"
-    );
-    for (program, args) in f.programs() {
-        assert!(
-            !args
-                .iter()
-                .any(|a| [agy, codex].iter().any(|d| a.contains(d))),
-            "{program} {args:?}"
-        );
-    }
 }
 
 // spec: specs/ap/watch.md#R23
@@ -6168,7 +5516,7 @@ fn r28_r29_the_clones_are_those_of_the_host_s_request() {
     assert_eq!(UNIT_DIR, "/etc/systemd/system");
 }
 
-// ---- pc down (R30).
+// ---- check fallback (R58).
 
 fn pc_policy(f: &mut F) {
     set_policy(
@@ -6176,7 +5524,7 @@ fn pc_policy(f: &mut F) {
         json!({"hosts": {"pc": {"ssh": "agent@ap-checks", "work": "/invented/work", "busy_load": 0.5}}}),
     );
 }
-/// A line of the checks log ending at `end`, with the members R30 must never repeat planted.
+/// A line of the checks log ending at `end`, with the members R58 must never repeat planted.
 fn checks_line(end: u64, host: &str, reason: Value) -> String {
     json!({"start": utc(end - 5), "end": utc(end), "seconds": 5.0, "host": host, "reason": reason,
         "dir": "/planted/dir-7", "repository": "planted-owner/planted-repo", "head": "c".repeat(40),
@@ -6184,20 +5532,10 @@ fn checks_line(end: u64, host: &str, reason: Value) -> String {
         "pc_available_mb": 4096})
     .to_string()
 }
-/// A line of the door's record arriving at `at` and closed `ms` milliseconds later.
-fn door_line(at: u64, ms: u64, verb: Value, exit: Value, reason: Value) -> String {
-    json!({"at": utc(at), "run": "/planted/run-9.run.json", "role": "planted-role", "verb": verb,
-        "name": "planted-name", "ms": ms, "exit": exit, "reason": reason})
-    .to_string()
-}
 fn put(f: &mut F, path: &str, lines: &[String]) {
     f.files
         .insert(path.into(), format!("{}\n", lines.join("\n")).into_bytes());
 }
-fn pc_key() -> String {
-    k("host", "pc down")
-}
-
 // spec: specs/ap/watch.md#R58
 // spec: specs/ap/watch.md#R7
 #[test]
@@ -6292,280 +5630,37 @@ fn r58_checks_that_did_not_run_count_and_are_not_said_to_have_run_here() {
     );
 }
 
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_an_unreachable_check_opens_pc_down_and_a_newer_one_on_the_pc_closes_it() {
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(15);
-    let now = f.now();
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 600, "local", json!("pc_unreachable"))],
-    );
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
-    assert_eq!(
-        v["detectors"]["host"],
-        json!({"state": "ok", "signals": 1, "busy": null})
-    );
-    let o = f.finding(&pc_key());
-    assert_eq!(o["severity"], "act");
-    assert_eq!(o["kind"], "incident");
-    assert_eq!(o["detector"], "watch:host");
-    let summary = o["summary"].as_str().unwrap();
-    assert!(summary.starts_with("pc down: "), "{summary}");
-    assert!(summary.contains("`Start-ScheduledTask -TaskName ap-checks-keepalive`"));
-    assert!(summary.contains("`tailscale ping ap-checks`"), "{summary}");
-    assert_eq!(
-        o["evidence"],
-        format!(
-            "checks.jsonl at {}: host local, reason pc_unreachable",
-            utc(now - 600)
-        )
-    );
-    // Nothing of it is kept in state.json.
-    let state = f.state();
-    let host = state["host"].as_object().unwrap();
-    assert!(host.keys().all(|m| !m.contains("pc")), "{host:?}");
-    // The same reading seen again within the hour records nothing.
-    f.at(20);
-    f.reset();
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]));
-    assert_eq!(f.actions(), vec![]);
-    // A newer line on the PC closes it at the next pass.
-    f.at(25);
-    let now = f.now();
-    let lines = [
-        checks_line(now - 600, "local", json!("pc_unreachable")),
-        checks_line(now - 60, "pc", Value::Null),
-    ];
-    put(&mut f, CHECKS_LOG, &lines);
-    let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "closed");
-}
-
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_a_door_check_that_fell_back_is_a_reading_and_a_door_fn_is_not() {
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(30);
-    let now = f.now();
-    let old_pc = checks_line(now - 1_200, "pc", Value::Null);
-    put(&mut f, CHECKS_LOG, &[old_pc]);
-    // `fn` lines (even with a `pc_lost` reason) and a check that went elsewhere are no reading.
-    let lines = [
-        door_line(now - 300, 1_000, json!("fn"), Value::Null, json!("pc_lost")),
-        door_line(now - 200, 1_000, Value::Null, Value::Null, json!("pc_lost")),
-        door_line(now - 100, 1_000, json!("check"), Value::Null, json!("here")),
-        door_line(
-            now - 90,
-            1_000,
-            json!("check"),
-            Value::Null,
-            json!("client_gone"),
-        ),
-    ];
-    put(&mut f, DOOR_LOG, &lines);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
-    // A `check` line with `pc_lost` newer than the checks-log line on the PC opens it.
-    let mut lines = lines.to_vec();
-    lines.push(door_line(
-        now - 900,
-        60_000,
-        json!("check"),
-        Value::Null,
-        json!("pc_lost"),
-    ));
-    put(&mut f, DOOR_LOG, &lines);
-    f.at(31);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
-    // The time of a door line is its arrival plus the whole seconds of `ms`: 900 - 60 = 840 s old.
-    assert_eq!(
-        f.finding(&pc_key())["evidence"],
-        format!("door.jsonl at {}: reason pc_lost", utc(now - 840))
-    );
-    // At an equal time `reached` wins: the checks line on the PC ends at the door line's time.
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 840, "pc", Value::Null)],
-    );
-    f.at(32);
-    let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
-    // A door line with an integer exit reached the PC; a later one that ran on it closes as well.
-    lines.push(door_line(
-        now + 60,
-        2_999,
-        json!("check"),
-        json!(1),
-        Value::Null,
-    ));
-    put(&mut f, DOOR_LOG, &lines);
-    put(&mut f, CHECKS_LOG, &[]);
-    f.at(33);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "closed");
-}
-
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_a_row_a_stage_reported_is_no_reading_and_its_door_line_is_one() {
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(40);
-    let now = f.now();
-    // The door's row of a call the stage ran here after `pc_unreachable`, and the door's lines of it.
-    let mut reported: Value =
-        serde_json::from_str(&checks_line(now - 100, "local", json!("pc_unreachable"))).unwrap();
-    reported["reported_by"] = json!("stage");
-    reported["run"] = json!("/planted/run-9.run.json");
-    reported["lock_wait_seconds"] = json!(0.5);
-    put(&mut f, CHECKS_LOG, &[reported.to_string()]);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
-    // Neither a `checked` line, nor a check refused `reason_required`, nor one closed
-    // `no_pc_in_policy` is a reading; the `check` line of the call is the one.
-    let mut lines = vec![
-        door_line(now - 100, 1_000, json!("checked"), json!(0), Value::Null),
-        door_line(
-            now - 90,
-            10,
-            json!("check"),
-            Value::Null,
-            json!("reason_required"),
-        ),
-        door_line(
-            now - 80,
-            10,
-            json!("check"),
-            Value::Null,
-            json!("no_pc_in_policy"),
-        ),
-    ];
-    put(&mut f, DOOR_LOG, &lines);
-    f.at(41);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
-    lines.push(door_line(
-        now - 101,
-        1_000,
-        json!("check"),
-        Value::Null,
-        json!("pc_unreachable"),
-    ));
-    put(&mut f, DOOR_LOG, &lines);
-    f.at(42);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
-    assert_eq!(
-        f.finding(&pc_key())["evidence"],
-        format!("door.jsonl at {}: reason pc_unreachable", utc(now - 100))
-    );
-}
-
-// spec: specs/ap/watch.md#R30
+// spec: specs/ap/watch.md#R58
 // spec: specs/ap/watch.md#R7
 #[test]
-fn r30_without_a_reading_of_the_last_60_minutes_an_open_pc_down_is_neither_seen_nor_closed() {
-    assert_eq!(family("host", "pc down: x").as_deref(), Some("pc down"));
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(70);
-    let now = f.now();
-    let open = stored(
-        "host",
-        "pc down: the local PC took no check",
-        "act",
-        "open",
-        now - 7_200,
-    );
-    f.plant(&pc_key(), open);
-    f.reset();
-    // No record at all.
-    let v = f.pass();
-    assert_eq!(
-        v["detectors"]["host"],
-        json!({"state": "ok", "signals": 0, "busy": null})
-    );
-    assert_eq!(f.actions(), vec![], "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "open");
-    // Only a reading 61 minutes old, among lines that are no reading (garbage included).
-    let lines = [
-        "not json".to_owned(),
-        "[1,2]".to_owned(),
-        json!({"end": "yesterday", "host": "pc"}).to_string(),
-        checks_line(now - 3_660, "local", json!("pc_unreachable")),
-        door_line(now - 3_700, 0, json!("check"), json!(0), Value::Null),
-    ];
-    put(&mut f, CHECKS_LOG, &lines);
-    f.at(71);
-    let v = f.pass();
-    assert_eq!(f.actions(), vec![], "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "open");
-    // A reading exactly 60 minutes old counts, and a later one than the pass counts too.
-    f.at(70);
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 3_600, "local", json!("pc_lost"))],
-    );
-    let v = f.pass();
-    assert_eq!(v["seen"], json!([pc_key()]), "{v}");
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now + 90, "pc", Value::Null)],
-    );
-    f.at(71);
-    let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
-}
-
-// spec: specs/ap/watch.md#R30
-// spec: specs/ap/watch.md#R7
-#[test]
-fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves_it_open() {
+fn r58_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves_it_open() {
+    let key = k("host", "check fallback");
     let mut f = F::quiet();
     f.at(10);
     let now = f.now();
     put(
         &mut f,
         CHECKS_LOG,
-        &[checks_line(now - 60, "local", json!("pc_unreachable"))],
-    );
-    put(
-        &mut f,
-        DOOR_LOG,
-        &[door_line(
-            now - 60,
-            0,
-            json!("check"),
-            Value::Null,
-            json!("pc_lost"),
-        )],
+        &[
+            checks_line(now - 60, "local", json!("pc_unreachable")),
+            checks_line(now - 50, "local", json!("pc_unreachable")),
+            checks_line(now - 40, "local", json!("pc_unreachable")),
+        ],
     );
     let open = stored(
         "host",
-        "pc down: the local PC took no check",
+        "check fallback: no worker took these checks",
         "act",
         "open",
         now - 7_200,
     );
-    f.plant(&pc_key(), open);
+    f.plant(&key, open);
     f.reset();
-    // No policy file: unknown, `host` reads, nothing is changed and no record is read.
+    // No policy file: unknown, `host` reads, nothing is changed and no checks log is read.
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
     assert_eq!(f.actions(), vec![]);
+    assert_eq!(f.finding(&key)["state"], "open");
     // A policy that does not parse: the same.
     f.policy = Some(PathBuf::from("/invented/policy.json"));
     f.files
@@ -6573,8 +5668,8 @@ fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves
     f.at(11);
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
-    assert!(f.actions().iter().all(|(_, key)| key != &pc_key()));
-    assert_eq!(f.finding(&pc_key())["state"], "open");
+    assert!(f.actions().iter().all(|(_, k)| k != &key));
+    assert_eq!(f.finding(&key)["state"], "open");
     // A policy without `hosts.pc` (or whose `hosts.pc` is no object): known, no signal, closed.
     for policy in [
         json!({}),
@@ -6583,10 +5678,10 @@ fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves
     ] {
         set_policy(&mut f, policy);
         f.plant(
-            &pc_key(),
+            &key,
             stored(
                 "host",
-                "pc down: the local PC took no check",
+                "check fallback: no worker took these checks",
                 "act",
                 "open",
                 now - 7_200,
@@ -6595,143 +5690,75 @@ fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves
         f.reset();
         f.at(12);
         let v = f.pass_close2();
-        assert!(
-            v["closed"].as_array().unwrap().contains(&json!(pc_key())),
-            "{v}"
-        );
+        assert!(v["closed"].as_array().unwrap().contains(&json!(key)), "{v}");
         let reads = f.reads.borrow();
-        assert!(
-            !reads.iter().any(|p| p == CHECKS_LOG || p == DOOR_LOG),
-            "{reads:?}"
-        );
+        assert!(!reads.iter().any(|p| p == CHECKS_LOG), "{reads:?}");
     }
-    // Each pass in pass_close2 reads the policy file once (2 passes = 2 reads).
-    let reads = f.reads.borrow();
-    assert_eq!(
-        reads
-            .iter()
-            .filter(|p| *p == "/invented/policy.json")
-            .count(),
-        2
-    );
 }
 
-// spec: specs/ap/watch.md#R30
+// spec: specs/ap/watch.md#R58
 #[test]
-fn r30_a_busy_pc_that_answered_gives_no_signal_and_closes_an_open_finding() {
+fn r58_the_evidence_holds_no_byte_of_a_planted_dir_command_or_repository() {
+    let key = k("host", "check fallback");
     let mut f = F::quiet();
     pc_policy(&mut f);
     f.at(20);
     let now = f.now();
-    for reason in ["pc_busy", "pc_memory_low", "pc_engine_differs"] {
-        let lines = [
-            checks_line(now - 600, "local", json!("pc_unreachable")),
-            checks_line(now - 300, "local", json!(reason)),
-        ];
-        put(&mut f, CHECKS_LOG, &lines);
-        let v = f.pass();
-        assert_eq!(v["opened"], json!([]), "{reason}: {v}");
-    }
-    let door = [
-        door_line(now - 600, 0, json!("check"), Value::Null, json!("pc_lost")),
-        door_line(now - 300, 0, json!("check"), Value::Null, json!("pc_busy")),
-    ];
-    put(&mut f, CHECKS_LOG, &[]);
-    put(&mut f, DOOR_LOG, &door);
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[
+            checks_line(now - 60, "local", json!("pc_lost")),
+            checks_line(now - 50, "local", json!("pc_lost")),
+            checks_line(now - 40, "local", json!("pc_lost")),
+        ],
+    );
     let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
+    assert_eq!(f.finding(&key)["state"], "open", "{v}");
+    let o = f.finding(&key);
+    let text = format!("{} {}", o["summary"], o["evidence"]);
+    for planted in [
+        "/planted", "planted-", "run-9", "cccccccc", "--flag", "pc_cpus", "pc_load", "4096",
+    ] {
+        assert!(!text.contains(planted), "{planted} in {text}");
+    }
+}
+
+// spec: specs/ap/watch.md#R58
+#[test]
+fn r58_a_record_that_exists_and_cannot_be_read_makes_host_unreadable() {
+    let key = k("host", "check fallback");
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(20);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[checks_line(now - 60, "local", json!("pc_unreachable"))],
+    );
+    f.unreadable.insert(CHECKS_LOG.into());
     f.plant(
-        &pc_key(),
+        &key,
         stored(
             "host",
-            "pc down: the local PC took no check",
+            "check fallback: no worker took these checks",
             "act",
             "open",
             now - 7_200,
         ),
     );
-    let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
-}
-
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_the_evidence_holds_no_byte_of_a_planted_dir_command_or_repository() {
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(20);
-    let now = f.now();
-    for (path, lines) in [
-        (
-            CHECKS_LOG,
-            vec![checks_line(now - 60, "local", json!("pc_lost"))],
-        ),
-        (
-            DOOR_LOG,
-            vec![door_line(
-                now - 60,
-                0,
-                json!("check"),
-                Value::Null,
-                json!("pc_lost"),
-            )],
-        ),
-    ] {
-        f.files.remove(CHECKS_LOG);
-        f.files.remove(DOOR_LOG);
-        put(&mut f, path, &lines);
-        let v = f.pass();
-        assert_eq!(f.finding(&pc_key())["state"], "open", "{v}");
-        let o = f.finding(&pc_key());
-        let text = format!("{} {}", o["summary"], o["evidence"]);
-        for planted in [
-            "/planted", "planted-", "run-9", "cccccccc", "--flag", "pc_cpus", "pc_load", "4096",
-        ] {
-            assert!(!text.contains(planted), "{planted} in {text}");
-        }
-        f.findings.clear();
-        f.reset();
-    }
-}
-
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_a_record_that_exists_and_cannot_be_read_makes_host_unreadable() {
-    for path in [CHECKS_LOG, DOOR_LOG] {
-        let mut f = F::quiet();
-        pc_policy(&mut f);
-        f.at(20);
-        let now = f.now();
-        put(
-            &mut f,
-            path,
-            &[checks_line(now - 60, "local", json!("pc_unreachable"))],
-        );
-        f.unreadable.insert(path.into());
-        f.plant(
-            &pc_key(),
-            stored(
-                "host",
-                "pc down: the local PC took no check",
-                "act",
-                "open",
-                now - 7_200,
-            ),
-        );
-        let v = f.pass();
-        assert_eq!(v["detectors"]["host"]["state"], "unreadable", "{path}: {v}");
-        assert!(v["closed"].as_array().unwrap().is_empty(), "{v}");
-        assert!(f.finding(&k("host", "unreadable"))["summary"].is_string());
-        assert_eq!(f.finding(&pc_key())["state"], "open");
-    }
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "unreadable", "{v}");
+    assert!(v["closed"].as_array().unwrap().is_empty(), "{v}");
+    assert!(f.finding(&k("host", "unreadable"))["summary"].is_string());
+    assert_eq!(f.finding(&key)["state"], "open");
     // A record that does not exist adds nothing and is no cause of `unreadable`.
     let mut f = F::quiet();
     pc_policy(&mut f);
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
 }
-
-// ---- PC checks account ont drift (R33).
 
 fn apcheck_policy(f: &mut F) {
     set_policy(
@@ -6913,7 +5940,7 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
 fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_closes() {
     let mut f = F::quiet();
 
-    // 1. Blocked PC sync (`not_accepted` / `local_attempt_missing_review`) opens an `act` finding.
+    // 1. Blocked PC sync (`failed` / `not_accepted`) opens an `act` finding.
     f.deliver.as_mut().unwrap()["pc"] = json!({
         "host": "pc",
         "target": "/home/apcheck/.cargo/bin/ont",
@@ -6921,15 +5948,12 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         "to": "1111111111111111111111111111111111111111",
         "sha256": null,
         "install": null,
-        "result": "not_accepted",
-        "code": "local_attempt_missing_review",
+        "result": "failed",
+        "code": "not_accepted",
     });
     f.at(5);
     let v = f.pass();
-    let kp = k(
-        "delivery",
-        "pc pc not_accepted local_attempt_missing_review",
-    );
+    let kp = k("delivery", "pc pc failed not_accepted");
     assert_eq!(opened(&v), vec![kp.clone()], "{v}");
     let found = f.finding(&kp);
     assert_eq!(found["severity"], "act");
@@ -6937,7 +5961,7 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         found["evidence"]
             .as_str()
             .unwrap()
-            .contains("code local_attempt_missing_review"),
+            .contains("code not_accepted"),
         "{found}"
     );
 
@@ -6969,8 +5993,8 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         "to": "1111111111111111111111111111111111111111",
         "sha256": null,
         "install": null,
-        "result": "not_accepted",
-        "code": "local_attempt_missing_review",
+        "result": "failed",
+        "code": "not_accepted",
     });
     f.at(70);
     let v = f.pass();
@@ -7351,7 +6375,7 @@ fn r19_feed_quota_writes_no_state_file() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    let want = ["quota.lock", "quota-weekly.json"];
+    let want = ["quota.lock"];
     assert_eq!(files, want.map(str::to_owned).into());
 }
 
@@ -7526,150 +6550,6 @@ fn r39_feed_quota_notes_every_pool_drops_passed_resets_and_counts_a_pc_stage_cla
     );
 }
 
-/// A feed fixture with three accounts under the weekly bound: AGY `c` at 16.4, Codex at 2 and Claude at 15.
-fn weekly_low_fixture() -> F {
-    let mut f = F::quiet();
-    let work_root = f.dir.parent().unwrap().to_path_buf();
-    let agy_dir = work_root.join(".agy-template-c");
-    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
-    std::fs::write(&agy_token, "synthetic-agy").unwrap();
-    let codex_dir = work_root.join(".codex-template");
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
-    set_policy(
-        &mut f,
-        json!({"accounts": {
-            "agy": [agy_dir.to_string_lossy()],
-            "codex": [codex_dir.to_string_lossy()],
-            "claude/sonnet": ["/invented/.claude-obs"]
-        }}),
-    );
-    f.agy_quota = json_reply(
-        true,
-        &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
-            {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-19T05:00:00Z"},
-            {"window": "weekly", "remaining_fraction": 0.164, "reset_time": "2026-11-23T00:00:00Z"}
-        ]}]}}}),
-    );
-    f.codex_quota = Some(json!({"rateLimitsByLimitId": {"codex": {
-        "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": BASE + 10_800},
-        "secondary": {"usedPercent": 98, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
-    }}}));
-    f.runs.insert(
-        "run-claude-1".into(),
-        json!({
-            "runtime": "claude",
-            "account": ".claude-obs",
-            "started_at": utc(BASE - 120),
-            "ended_at": utc(BASE - 60),
-            "limit": json!({"windows": {
-                "five_hour": {"utilization": 0.35, "resets_at": BASE + 7_200},
-                "seven_day": {"utilization": 0.85, "resets_at": BASE + 172_800}
-            }}).to_string()
-        }),
-    );
-    f
-}
-
-// spec: specs/ap/watch.md#R40
-#[test]
-fn r40_a_low_weekly_window_opens_one_finding_until_its_reset() {
-    let mut f = weekly_low_fixture();
-    let (v, exit) = f.run(&["--feed-quota"]);
-    assert_eq!(exit, 0, "{v}");
-    assert_eq!(v["outcome"], "applied");
-    let read = |f: &F| -> Value {
-        serde_json::from_slice(&std::fs::read(f.dir.join("quota-weekly.json")).unwrap()).unwrap()
-    };
-    assert_eq!(
-        read(&f),
-        json!({"read_at": utc(BASE), "low": [
-            {"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-11-23T00:00:00Z"},
-            {"runtime": "codex", "account": "codex-template", "remaining_pct": 2, "resets_at": utc(BASE + 86_400)},
-            {"runtime": "claude", "account": "claude-obs", "remaining_pct": 15, "resets_at": utc(BASE + 172_800)}
-        ]})
-    );
-    let mode = std::fs::metadata(f.dir.join("quota-weekly.json"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-
-    // An `info` signal opens on its second pass (R56); a later pass opens none again.
-    let low = |v: &Value, member: &str| -> Vec<String> {
-        let keys = ["agy c", "codex codex-template", "claude claude-obs"];
-        keys.iter()
-            .filter(|a| {
-                let key = k("accounts", &format!("quota low {a}"));
-                v[member].as_array().unwrap().contains(&json!(key))
-            })
-            .map(|a| (*a).to_owned())
-            .collect()
-    };
-    assert!(low(&f.pass(), "opened").is_empty());
-    assert_eq!(
-        low(&f.pass(), "opened"),
-        ["agy c", "codex codex-template", "claude claude-obs"]
-    );
-    assert!(low(&f.pass(), "opened").is_empty());
-    let finding = f.finding(&k("accounts", "quota low agy c"));
-    assert_eq!(finding["severity"], "info");
-    let summary = finding["summary"].as_str().unwrap();
-    assert!(summary.starts_with("quota low agy c: "), "{summary}");
-    assert_eq!(family("accounts", summary).as_deref(), Some("quota low"));
-    assert_eq!(
-        finding["evidence"],
-        "16 percent left, resets at 2026-11-23T00:00:00Z"
-    );
-
-    // An old file is no reading: nothing closes.
-    f.at(4 * 60);
-    for _ in 0..4 {
-        assert!(low(&f.pass(), "closed").is_empty());
-    }
-    // The feed runs again after the reset of Codex's window, whose account it cannot read any more.
-    f.at(24 * 60 + 1);
-    f.codex_quota = None;
-    let (v, exit) = f.run(&["--feed-quota"]);
-    assert_eq!(exit, 0, "{v}");
-    let closed: Vec<String> = (0..3).flat_map(|_| low(&f.pass(), "closed")).collect();
-    assert!(
-        closed.contains(&"codex codex-template".to_owned()),
-        "{closed:?}"
-    );
-    assert!(!closed.contains(&"agy c".to_owned()), "{closed:?}");
-}
-
-// spec: specs/ap/watch.md#R40
-#[test]
-fn r40_no_window_under_the_bound_yields_nothing_and_a_failing_write_keeps_the_feed() {
-    // Every weekly reading at or over 20.
-    let mut f = weekly_low_fixture();
-    f.agy_quota = json_reply(
-        true,
-        &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
-            {"window": "weekly", "remaining_fraction": 0.25, "reset_time": "2026-11-23T00:00:00Z"}
-        ]}]}}}),
-    );
-    f.codex_quota = Some(json!({"rateLimitsByLimitId": {"codex": {
-        "secondary": {"usedPercent": 80, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
-    }}}));
-    f.runs.clear();
-    let (v, exit) = f.run(&["--feed-quota"]);
-    assert_eq!(exit, 0, "{v}");
-    let written = std::fs::read_to_string(f.dir.join("quota-weekly.json")).unwrap();
-    assert!(written.contains("\"low\":[]"), "{written}");
-
-    // A file that cannot be written (a directory has its name) leaves the answer, the batch and the exit code.
-    let mut f = weekly_low_fixture();
-    std::fs::create_dir(f.dir.join("quota-weekly.json")).unwrap();
-    let (v, exit) = f.run(&["--feed-quota"]);
-    assert_eq!(exit, 0, "{v}");
-    assert_eq!(v["outcome"], "applied");
-    assert_eq!(f.batches.borrow().len(), 1);
-}
-
 // spec: specs/ap/watch.md#R39
 #[test]
 fn r39_feed_quota_empty_skips_batch_and_errors_exit_1_or_3() {
@@ -7722,10 +6602,9 @@ fn r39_feed_quota_empty_skips_batch_and_errors_exit_1_or_3() {
     assert_eq!(v["error"]["code"], "io_error");
 }
 
-// spec: specs/ap/watch.md#R30
 // spec: specs/ap/watch.md#R33
 #[test]
-fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_answers() {
+fn r33_stopped_cloud_is_never_drift_and_drift_runs_only_when_it_answers() {
     let cloud_policy = json!({
         "hosts": {
             "pc": {"ssh": "apcheck@ap-checks", "work": "/invented/work", "busy_load": 1.0},
@@ -7858,75 +6737,6 @@ fn r33_stopped_cloud_vm_preserves_open_drift_cloud_ont_until_fixed() {
     let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kc]), "{v}");
     assert_eq!(f.finding(&kc)["state"], "closed");
-}
-
-// spec: specs/ap/watch.md#R30
-// spec: specs/ap/door.md#R6
-#[test]
-fn r30_door_cloud_check_never_closes_open_pc_down() {
-    let cloud_policy = json!({
-        "hosts": {
-            "pc": {"ssh": "apcheck@ap-checks", "work": "/home/apcheck/work/ap-checks", "busy_load": 1.0},
-            "cloud": {
-                "ssh": "apcheck@gce-checks",
-                "work": "/home/apcheck/work/ap-checks",
-                "busy_load": 1.0,
-                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}
-            }
-        }
-    });
-    let mut f = F::quiet();
-    set_policy(&mut f, cloud_policy);
-    f.pc_ssh = Ok((255, String::new()));
-    f.cloud_ssh = Some(Ok((255, String::new())));
-
-    // 1. Light call fails to reach PC -> `pc down` opens.
-    f.files.insert(
-        "/var/lib/agent-platform/checks.jsonl".into(),
-        format!(
-            "{}\n",
-            json!({"end": utc(BASE - 120), "host": "local", "reason": "pc_unreachable"})
-        )
-        .into_bytes(),
-    );
-    let v = f.pass();
-    let kd = k("host", "pc down");
-    assert_eq!(opened(&v), vec![kd.clone()], "{v}");
-    assert_eq!(f.finding(&kd)["state"], "open");
-
-    // 2. Newer stage whole check runs on cloud via door: door.jsonl has `exit: 0, host: "cloud"`.
-    //    Must NOT count as PC reached and must NOT close `pc down`.
-    f.files.insert(
-        "/var/lib/agent-platform/door.jsonl".into(),
-        format!(
-            "{}\n",
-            json!({"at": utc(BASE - 30), "ms": 5000, "verb": "check", "exit": 0, "reason": null, "host": "cloud"})
-        )
-        .into_bytes(),
-    );
-    f.at(5);
-    let v = f.pass();
-    assert_eq!(
-        v["closed"],
-        json!([]),
-        "door cloud check must not close pc down: {v}"
-    );
-    assert_eq!(f.finding(&kd)["state"], "open");
-
-    // 3. Even when checks.jsonl also has the cloud row with `reason: "pc_unreachable"`, `pc down` stays open.
-    f.files.insert(
-        "/var/lib/agent-platform/checks.jsonl".into(),
-        format!(
-            "{}\n{}\n",
-            json!({"end": utc(BASE - 120), "host": "local", "reason": "pc_unreachable"}),
-            json!({"end": utc(BASE - 25), "host": "cloud", "reason": "pc_unreachable"}),
-        )
-        .into_bytes(),
-    );
-    f.at(10);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]), "{v}");
-    assert_eq!(f.finding(&kd)["state"], "open");
 }
 
 // spec: specs/ap/watch.md#R25
@@ -9509,266 +8319,6 @@ fn r11_ap_pg_dump_is_read_once_installed() {
     );
 }
 
-// spec: specs/ap/watch.md#R53
-#[test]
-fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
-    let mut f = F::quiet();
-    f.policy = Some("/etc/agent-platform/policy.json".into());
-    f.files.insert(
-        "/etc/agent-platform/policy.json".into(),
-        json!({
-            "hosts": {
-                "pc": {
-                    "ssh": "apcheck@ap-checks",
-                    "stages": {"ssh": "apstage@ap-stages"}
-                }
-            }
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    f.files.insert(
-        "/var/lib/agent-platform/measure/load.jsonl".into(),
-        json!({
-            "at": "2026-11-18T23:55:00Z",
-            "load1": 0.5,
-            "cpus": 2,
-            "agents_slice": null,
-            "tailnet": [
-                {
-                    "peer": "ap-stages",
-                    "port": 8080,
-                    "opened_by": "peer",
-                    "bytes_in": 123,
-                    "bytes_out": 456,
-                    "sockets": 1,
-                    "new": 1
-                }
-            ]
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    let v1 = f.pass();
-    assert!(
-        v1["opened"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(k("host", "pc flow port 8080"))),
-        "{v1}"
-    );
-    // Append a newer load.jsonl minute so pass #2 satisfies R56 N_open = 2 for Info `pc flow idle`.
-    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
-    load.extend(b"\n");
-    load.extend(
-        json!({
-            "at": "2026-11-18T23:58:00Z",
-            "load1": 0.5,
-            "cpus": 2,
-            "agents_slice": null,
-            "tailnet": [{
-                "peer": "ap-stages",
-                "port": 8080,
-                "opened_by": "peer",
-                "bytes_in": 123,
-                "bytes_out": 456,
-                "sockets": 1,
-                "new": 1
-            }]
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    f.files
-        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
-    let v = f.pass();
-    let opened = v["opened"].as_array().unwrap();
-    assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
-}
-
-// spec: specs/ap/watch.md#R53
-#[test]
-fn pc_flow_idle_respects_open_and_ended_pc_runs_watch_md_r53() {
-    let mut f = F::quiet();
-    f.policy = Some("/etc/agent-platform/policy.json".into());
-    f.files.insert(
-        "/etc/agent-platform/policy.json".into(),
-        json!({
-            "hosts": {
-                "pc": {
-                    "ssh": "apcheck@ap-checks",
-                    "stages": {"ssh": "apstage@ap-stages"}
-                }
-            }
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    f.files.insert(
-        "/var/lib/agent-platform/measure/load.jsonl".into(),
-        json!({
-            "at": "2026-11-18T23:55:00Z",
-            "load1": 0.5,
-            "cpus": 2,
-            "agents_slice": null,
-            "tailnet": [
-                {
-                    "peer": "ap-stages",
-                    "port": 7432,
-                    "opened_by": "peer",
-                    "bytes_in": 100,
-                    "bytes_out": 200,
-                    "sockets": 1,
-                    "new": 0
-                }
-            ]
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    // Open pc run covers 2026-11-18T23:55:00Z: no pc flow idle.
-    f.runs.insert(
-        "run-pc-open".into(),
-        json!({
-            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
-            "started_at": "2026-11-18T23:50:00Z"
-        }),
-    );
-    let v = f.pass();
-    let opened = v["opened"].as_array().unwrap();
-    assert!(!opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
-
-    // Ended pc run before 2026-11-18T23:57:00Z: pc flow idle opens.
-    f.runs.insert(
-        "run-pc-open".into(),
-        json!({
-            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
-            "started_at": "2026-11-18T23:50:00Z",
-            "ended_at": "2026-11-18T23:56:00Z"
-        }),
-    );
-    f.files.insert(
-        "/var/lib/agent-platform/measure/load.jsonl".into(),
-        json!({
-            "at": "2026-11-18T23:57:00Z",
-            "load1": 0.5,
-            "cpus": 2,
-            "agents_slice": null,
-            "tailnet": [
-                {
-                    "peer": "ap-stages",
-                    "port": 7432,
-                    "opened_by": "peer",
-                    "bytes_in": 100,
-                    "bytes_out": 200,
-                    "sockets": 1,
-                    "new": 0
-                }
-            ]
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    let _ = f.pass();
-    // Append a second idle minute after flow_at so R56 N_open = 2 opens `pc flow idle`.
-    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
-    load.extend(b"\n");
-    load.extend(
-        json!({
-            "at": "2026-11-18T23:58:00Z",
-            "load1": 0.5,
-            "cpus": 2,
-            "agents_slice": null,
-            "tailnet": [{
-                "peer": "ap-stages",
-                "port": 7432,
-                "opened_by": "peer",
-                "bytes_in": 100,
-                "bytes_out": 200,
-                "sockets": 1,
-                "new": 0
-            }]
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    f.files
-        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
-    let v2 = f.pass();
-    let opened2 = v2["opened"].as_array().unwrap();
-    assert!(opened2.contains(&json!(k("host", "pc flow idle"))), "{v2}");
-}
-
-// spec: specs/ap/watch.md#R53
-#[test]
-fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
-    let mut f = F::quiet();
-    f.policy = Some("/etc/agent-platform/policy.json".into());
-    f.files.insert(
-        "/etc/agent-platform/policy.json".into(),
-        json!({
-            "hosts": {
-                "pc": {
-                    "ssh": "apcheck@ap-checks",
-                    "stages": {"ssh": "apstage@ap-stages"}
-                }
-            }
-        })
-        .to_string()
-        .into_bytes(),
-    );
-    // The lines as scripts/ap-load-series writes them: `at` first.
-    let series = |at: &str, port: u64| {
-        format!(
-            r#"{{"at":"{at}","load1":0.5,"cpus":2,"agents_slice":null,"tailnet":[{{"peer":"ap-stages","port":{port},"opened_by":"peer","bytes_in":10,"bytes_out":20,"sockets":1,"new":1}}]}}"#
-        )
-        .into_bytes()
-    };
-    // First pass: no pc run is open, so `pc flow idle` opens.
-    f.files.insert(
-        "/var/lib/agent-platform/measure/load.jsonl".into(),
-        series("2026-11-18T23:55:00Z", 7432),
-    );
-    let _ = f.pass();
-    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
-    load.push(b'\n');
-    load.extend(series("2026-11-18T23:55:30Z", 7432));
-    f.files
-        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
-    let v = f.pass();
-    let idle = k("host", "pc flow idle");
-    assert!(
-        v["opened"].as_array().unwrap().contains(&json!(idle)),
-        "{v}"
-    );
-    let first_at = f.state()["host"]["flow_at"].as_u64().unwrap();
-
-    // Second pass: the run search fails while the PC peer has a socket on port 8080.
-    f.run_search_fails = true;
-    let mut lines = series("2026-11-18T23:55:00Z", 7432);
-    lines.push(b'\n');
-    lines.extend(series("2026-11-18T23:56:00Z", 8080));
-    f.files
-        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), lines);
-    f.at(1);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
-    assert!(
-        v["opened"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(k("host", "pc flow port 8080"))),
-        "{v}"
-    );
-    // `pc flow idle` is unknown: neither judged anew nor closed as not seen.
-    assert!(
-        !v["closed"].as_array().unwrap().contains(&json!(idle)),
-        "{v}"
-    );
-    assert_eq!(f.finding(&idle)["state"], "open");
-    assert!(f.state()["host"]["flow_at"].as_u64().unwrap() > first_at);
-}
-
 // ---- The triage of the scan's hits (R54): `ap watch --triage-records`.
 
 /// The credential directory of a triage test, beside the fake's watch directory and home.
@@ -10285,88 +8835,6 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     }
 }
 
-// spec: specs/ap/watch.md#R7
-// spec: specs/ap/watch.md#R30
-#[test]
-fn r30_pc_down_suppressed_by_active_host_hold_and_counts_pc_queue_timeout_reached() {
-    let mut f = F::quiet();
-    pc_policy(&mut f);
-    f.at(15);
-    let now = f.now();
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 600, "local", json!("pc_unreachable"))],
-    );
-    // 1. Active hold on host `pc` suppresses opening `pc down`.
-    f.pc_active_holds = Some(Ok(1));
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "{v}");
-    assert_eq!(v["detectors"]["host"]["signals"], json!(0));
-    // 2. Store read error (`unknown_function`) continues cleanly and opens `pc down`.
-    f.pc_active_holds = Some(Err("unknown_function".into()));
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "open");
-    // 3. Active hold does not falsely close an already-open `pc down` finding.
-    f.at(20);
-    f.pc_active_holds = Some(Ok(1));
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "open");
-    // 4. `cloud_queue_timeout` never counts as a `pc down` reading (does not close `pc down`).
-    f.at(25);
-    let now = f.now();
-    f.pc_active_holds = Some(Ok(0));
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[
-            checks_line(now - 600, "local", json!("pc_unreachable")),
-            checks_line(now - 60, "local", json!("cloud_queue_timeout")),
-        ],
-    );
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "open");
-    // 5. `pc_queue_timeout` proves the probe answered (`reached`) and closes `pc down`.
-    f.at(30);
-    let now = f.now();
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[
-            checks_line(now - 600, "local", json!("pc_unreachable")),
-            checks_line(now - 30, "local", json!("pc_queue_timeout")),
-        ],
-    );
-    let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "closed");
-    // 6. Door line with `pc_queue_timeout` also counts as `reached` (re-check against unreachable).
-    f.at(35);
-    let now = f.now();
-    put(
-        &mut f,
-        CHECKS_LOG,
-        &[checks_line(now - 300, "local", json!("pc_unreachable"))],
-    );
-    put(
-        &mut f,
-        DOOR_LOG,
-        &[door_line(
-            now - 10,
-            0,
-            json!("check"),
-            Value::Null,
-            json!("pc_queue_timeout"),
-        )],
-    );
-    let v = f.pass();
-    assert_eq!(v["reopened"], json!([]), "{v}");
-    assert_eq!(f.finding(&pc_key())["state"], "closed");
-}
-
 fn jline(v: Value) -> String {
     serde_json::to_string(&v).unwrap()
 }
@@ -10425,10 +8893,13 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R10
 // spec: specs/ap/watch.md#R13
 #[test]
-fn pass_order_stays_fifteen_and_pass_family_registered_on_delivery_and_records() {
-    assert_eq!(ap::watch::PASS_ORDER.len(), 15);
+fn pass_order_stays_thirteen_and_pass_family_registered_on_delivery_and_records() {
+    assert_eq!(ap::watch::PASS_ORDER.len(), 13);
+    assert!(ap::watch::PASS_ORDER.contains(&"compliance"));
     assert!(ap::watch::PASS_ORDER.contains(&"holds"));
-    assert_eq!(ap::watch::PASS_ORDER.last(), Some(&"ci"));
+    assert_eq!(ap::watch::PASS_ORDER.last(), Some(&"holds"));
+    assert!(!ap::watch::PASS_ORDER.contains(&"ci"));
+    assert!(!ap::watch::PASS_ORDER.contains(&"sessions"));
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
         family("delivery", "pass roles roles_install_failed").as_deref(),
@@ -10814,8 +9285,8 @@ fn unit_only_failure_without_ap_pass_opens_pass_unit_and_recovers() {
         .join("\n")),
     );
     let v = f.pass();
-    let kd = k("delivery", "pass unit exit-code");
-    let kb = k("records", "pass unit timeout");
+    let kd = k("delivery", "pass unit ap-deliver.service exit-code");
+    let kb = k("records", "pass unit ont-backup.service timeout");
     let opened: BTreeSet<String> = v["opened"]
         .as_array()
         .unwrap()
@@ -11192,131 +9663,6 @@ fn compliance_closes_offence_after_24h_and_opens_second_per_row() {
     assert_eq!(f.finding(&m2)["state"], "open");
 }
 
-// spec: specs/ap/watch.md#R56
-#[test]
-fn w16_r56_info_hysteresis_opens_on_2_and_closes_on_3_and_error_freezes() {
-    let mut f = F::quiet();
-    let key = k("host", "slice memory high");
-    // F::quiet() already recorded memory_high = 0, so high 6 is breach #1 (deferred by N_open=2).
-    f.files.insert(MEMORY_EVENTS.into(), b"high 6\n".to_vec());
-    f.at(5);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "Info must not open on 1st breach");
-    // Rise counter -> 7 (2nd consecutive Info breach within 60m hold): opens!
-    f.files.insert(MEMORY_EVENTS.into(), b"high 7\n".to_vec());
-    f.at(10);
-    let v = f.pass();
-    assert!(v["opened"].as_array().unwrap().contains(&json!(key)));
-    assert_eq!(f.finding(&key)["severity"], "info");
-
-    // Advance past 60m hold so signal clears: 1st clean pass keeps open.
-    f.at(80);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]));
-    // 2nd clean pass keeps open (Info M_close = 3).
-    f.at(85);
-    let v = f.pass();
-    assert_eq!(v["closed"], json!([]));
-    // Detector error freezes clear_streak at 2 (never closes!).
-    f.dead.insert("df".into());
-    f.at(90);
-    let v = f.pass();
-    assert_eq!(v["detectors"]["host"]["state"], "unreadable");
-    assert_eq!(v["closed"], json!([]));
-    assert_eq!(f.finding(&key)["state"], "open");
-    // Detector recovers: 3rd clean pass closes!
-    f.dead.clear();
-    f.at(95);
-    let v = f.pass();
-    assert!(v["closed"].as_array().unwrap().contains(&json!(key)));
-}
-
-// spec: specs/ap/watch.md#R56
-#[test]
-fn w16_r56_pre_upgrade_open_info_not_regated_and_warn_state_loads() {
-    let mut f = F::quiet();
-    let key = k("host", "slice memory high");
-    // Plant pre-upgrade open Info finding with RECENT last_seen_at + legacy state.json holding "warn".
-    f.plant(
-        &key,
-        stored("host", "slice memory high: x", "info", "open", BASE),
-    );
-    std::fs::write(
-        f.dir.join("state.json"),
-        serde_json::to_vec(&json!({
-            "host": {"memory_high": 6, "memory_high_at": BASE},
-            "hysteresis": {
-                key.clone(): {
-                    "detector": "host",
-                    "breach_streak": 0,
-                    "clear_streak": 0,
-                    "severity": "warn"
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    f.files.insert(MEMORY_EVENTS.into(), b"high 7\n".to_vec());
-    f.at(5);
-    let _ = f.pass();
-    // Legacy "warn" loaded cleanly and streak incremented to 1 on open finding (not reset/dropped).
-    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
-    assert_eq!(f.finding(&key)["state"], "open");
-}
-
-// spec: specs/ap/watch.md#R56
-#[test]
-fn w16_r56_unopened_info_unknown_family_freezes_streak() {
-    let mut f = F::quiet();
-    f.policy = Some("/etc/agent-platform/policy.json".into());
-    f.files.insert(
-        "/etc/agent-platform/policy.json".into(),
-        json!({"hosts": {"pc": {"ssh": "apcheck@ap-checks", "stages": {"ssh": "apstage@ap-stages"}}}})
-            .to_string()
-            .into_bytes(),
-    );
-    let series = |at: &str| {
-        format!(
-            r#"{{"at":"{at}","load1":0.5,"cpus":2,"agents_slice":null,"tailnet":[{{"peer":"ap-stages","port":7432,"opened_by":"peer","bytes_in":10,"bytes_out":20,"sockets":1,"new":1}}]}}"#
-        )
-        .into_bytes()
-    };
-    let idle = k("host", "pc flow idle");
-    // Pass 1: 1st Info breach (N_open = 2 defers opening, breach_streak = 1 saved with family).
-    f.files.insert(
-        "/var/lib/agent-platform/measure/load.jsonl".into(),
-        series("2026-11-18T23:55:00Z"),
-    );
-    assert_eq!(f.pass()["opened"], json!([]));
-    assert_eq!(f.state()["hysteresis"][&idle]["breach_streak"], 1);
-    assert_eq!(f.state()["hysteresis"][&idle]["family"], "pc flow idle");
-
-    // Pass 2: run search fails -> `pc flow idle` is unknown; unopened streak MUST freeze, not prune!
-    f.run_search_fails = true;
-    f.at(5);
-    let v2 = f.pass();
-    assert!(
-        !v2["opened"].as_array().unwrap().contains(&json!(idle)),
-        "{v2}"
-    );
-    assert_eq!(f.state()["hysteresis"][&idle]["breach_streak"], 1);
-
-    // Pass 3: run search recovers + 2nd breach -> opens immediately (streak reached 2).
-    f.run_search_fails = false;
-    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
-    load.push(b'\n');
-    load.extend(series("2026-11-18T23:56:00Z"));
-    f.files
-        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
-    f.at(10);
-    let v = f.pass();
-    assert!(
-        v["opened"].as_array().unwrap().contains(&json!(idle)),
-        "{v}"
-    );
-}
-
 // spec: specs/ap/deliver.md#R84
 #[test]
 fn r84_deliver_ci_pending_grace_and_immediate_failed_unverified() {
@@ -11435,7 +9781,7 @@ fn records_ingests_pg_dump_services_with_scoped_state_and_independent_findings()
     );
     assert_eq!(
         f.service_passes["sp-pg-dump-hot-bbbb0000000044448888aaaaaaaa0001"]["next_due_by"],
-        utc(t + 10 + 3 * 3_600)
+        utc(t + 10 + 3 * 900)
     );
     assert_eq!(
         f.service_passes["sp-pg-dump-cccc0000000044448888aaaaaaaa0001"]["outcome"],
@@ -12428,1491 +10774,6 @@ fn r60_restricted_effect_never_reaches_summary_or_evidence() {
     assert!(unscoped_evidence.contains("ont get"), "{unscoped_evidence}");
 }
 
-// ---- ci (R61)
-
-fn ci_run_row(run: u64, at_secs: u64, jobs: &[(&str, u64)]) -> Value {
-    let mut map = serde_json::Map::new();
-    for (name, secs) in jobs {
-        map.insert((*name).to_owned(), json!(*secs));
-    }
-    json!({"run": run, "at": utc(at_secs), "jobs": map})
-}
-
-fn ci_write_levels(f: &F, v: &Value) {
-    std::fs::create_dir_all(&f.dir).unwrap();
-    let path = f.dir.join("ci-levels.json");
-    std::fs::write(&path, format!("{v}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-}
-
-fn ci_read_levels(f: &F) -> Value {
-    let b = std::fs::read(f.dir.join("ci-levels.json")).unwrap();
-    serde_json::from_slice(&b).unwrap()
-}
-
-fn ci_levels_with_runs(repo: &str, read_at: u64, runs: Vec<Value>) -> Value {
-    json!({
-        "version": 1,
-        "repositories": {
-            repo: {
-                "read_at": utc(read_at),
-                "generation": 1,
-                "runs": runs,
-                "levels": {}
-            }
-        }
-    })
-}
-
-fn ci_spread_secs(base: u64, i: usize) -> u64 {
-    // Spread of +/- 8 % across a repeating 8-step cycle.
-    const OFFSETS: [i64; 8] = [-8, -5, -2, 0, 2, 5, 8, 0];
-    let pct = OFFSETS[i % OFFSETS.len()];
-    ((base as i64 * (100 + pct)) / 100) as u64
-}
-
-fn ci_actions_calls(f: &F) -> Vec<Vec<String>> {
-    f.calls
-        .borrow()
-        .iter()
-        .filter(|(prog, args, _)| {
-            prog == "gh"
-                && args.first().map(String::as_str) == Some("api")
-                && args.get(1).is_some_and(|e| e.contains("/actions/runs"))
-        })
-        .map(|(_, args, _)| args.clone())
-        .collect()
-}
-
-fn ci_set_repo_policy(f: &mut F, repos: &[&str]) {
-    let mut map = serde_json::Map::new();
-    for r in repos {
-        map.insert((*r).to_owned(), json!({"clone": format!("/invented/{r}")}));
-    }
-    set_policy(f, json!({"repositories": map}));
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_unchanged_runs_with_8pct_spread_open_no_finding() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let mut runs = Vec::new();
-    let t0 = f.now() - 300 * 60;
-    for i in 0..60 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", ci_spread_secs(200, i))],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let v = f.pass();
-    assert_eq!(
-        v["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v}"
-    );
-    assert_eq!(v["opened"], json!([]), "{v}");
-    assert_eq!(ci_actions_calls(&f).len(), 0);
-
-    // Feed 220 more unchanged runs (11 batches of 20) within the 55-minute read window.
-    for batch in 0..11 {
-        let mut levels = ci_read_levels(&f);
-        let arr = levels["repositories"][repo]["runs"].as_array_mut().unwrap();
-        for j in 0..20 {
-            let i = 60 + batch * 20 + j;
-            arr.push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", ci_spread_secs(200, i))],
-            ));
-        }
-        if arr.len() > 200 {
-            let drop = arr.len() - 200;
-            arr.drain(..drop);
-        }
-        ci_write_levels(&f, &levels);
-        let v = f.pass();
-        assert_eq!(
-            v["detectors"]["ci"],
-            json!({"state": "ok", "signals": 0}),
-            "{v}"
-        );
-        assert_eq!(v["opened"], json!([]), "{v}");
-    }
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_runs_25pct_slower_open_one_finding_within_20_runs() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..60 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", ci_spread_secs(200, i))],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let v0 = f.pass();
-    assert_eq!(
-        v0["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v0}"
-    );
-
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    let mut opened_at = None;
-    for j in 0..20 {
-        let i = 60 + j;
-        let mut levels = ci_read_levels(&f);
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", 250)],
-            ));
-        ci_write_levels(&f, &levels);
-        let v = f.pass();
-        if !v["opened"].as_array().unwrap().is_empty() {
-            assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
-            opened_at = Some(j + 1);
-            break;
-        }
-    }
-    assert!(
-        opened_at.is_some(),
-        "finding did not open within 20 slower runs"
-    );
-    let found = f.finding(&fk).clone();
-    assert_eq!(found["detector"], "watch:ci");
-    assert_eq!(found["kind"], "incident");
-    assert_eq!(found["severity"], "act");
-    assert_eq!(found["state"], "open");
-    let summary = found["summary"].as_str().unwrap();
-    assert!(
-        summary.starts_with(&format!("ci level {repo} #1: ci/python 200 s to ")),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("(+") && summary.contains(" %)"),
-        "{summary}"
-    );
-    let evidence = found["evidence"].as_str().unwrap();
-    assert!(
-        evidence.starts_with("to accept the new level dismiss this finding with the reason; to undo it, change the job: the finding closes by itself; "),
-        "{evidence}"
-    );
-    assert!(evidence.contains("ci/python"), "{evidence}");
-
-    // Next pass opens no second finding.
-    let v_next = f.pass();
-    assert_eq!(v_next["opened"], json!([]), "{v_next}");
-    assert_eq!(
-        v_next["detectors"]["ci"],
-        json!({"state": "ok", "signals": 1}),
-        "{v_next}"
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_two_jobs_over_emit_one_finding_naming_both() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..60 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 200), ("ci/rust", 300)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 60 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 260), ("ci/rust", 450)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    let v = f.pass();
-    assert_eq!(
-        v["detectors"]["ci"],
-        json!({"state": "ok", "signals": 1}),
-        "{v}"
-    );
-    assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
-    let summary = f.finding(&fk)["summary"].as_str().unwrap();
-    // Largest rise first: ci/rust +50 %, ci/python +30 %.
-    let p_rust = summary
-        .find("ci/rust 300 s to 450 s (+50 %)")
-        .unwrap_or_else(|| panic!("{summary}"));
-    let p_py = summary
-        .find("ci/python 200 s to 260 s (+30 %)")
-        .unwrap_or_else(|| panic!("{summary}"));
-    assert!(p_rust < p_py, "expected largest rise first: {summary}");
-    let evidence = f.finding(&fk)["evidence"].as_str().unwrap();
-    assert!(
-        evidence.contains("ci/rust") && evidence.contains("ci/python"),
-        "{evidence}"
-    );
-    assert!(
-        evidence.contains("78") && evidence.contains("79") && evidence.contains("80"),
-        "{evidence}"
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_hysteresis_between_1_1_and_1_2_and_closes_under_1_1() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..60 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 200)],
-        ));
-    }
-    // Not over, m20 = 230 (between 1.1x = 220 and 1.2x = 240): stays not over.
-    for j in 0..20 {
-        let i = 60 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 230)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let v1 = f.pass();
-    assert_eq!(
-        v1["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v1}"
-    );
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
-        false
-    );
-
-    // Go over: m20 = 250 (>= 1.2x = 240, diff >= 30, q25 > 1.05x = 210).
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 80 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", 250)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    let v2 = f.pass();
-    assert_eq!(v2["opened"], json!([fk.clone()]), "{v2}");
-
-    // Drop to 230 (between 1.1x = 220 and 1.2x = 240): stays over.
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 100 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", 230)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v3 = f.pass();
-    assert_eq!(
-        v3["detectors"]["ci"],
-        json!({"state": "ok", "signals": 1}),
-        "{v3}"
-    );
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
-        true
-    );
-    assert_eq!(f.finding(&fk)["state"], "open");
-
-    // Drop to 219 (< 1.1x = 220): ends and closes after 2 clean passes (R56).
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 120 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", 219)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v4 = f.pass_close2();
-    assert_eq!(v4["closed"], json!([fk.clone()]), "{v4}");
-    assert_eq!(f.finding(&fk)["state"], "closed");
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/python"]["over"],
-        false
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_dismissed_finding_accepts_new_base_and_bumps_generation() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 300 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 260)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk1 = k("ci", &format!("ci level {repo} #1"));
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
-
-    // Dismiss #1: no signal, base becomes 260, over becomes false, generation becomes 2.
-    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2}"
-    );
-    let after = ci_read_levels(&f);
-    assert_eq!(after["repositories"][repo]["generation"], 2);
-    assert_eq!(
-        after["repositories"][repo]["levels"]["ci/python"]["base"],
-        260
-    );
-    assert_eq!(
-        after["repositories"][repo]["levels"]["ci/python"]["over"],
-        false
-    );
-
-    // Repeating the pass on the same rows keeps the accepted level (no regression back to 200).
-    let v2b = f.pass();
-    assert_eq!(
-        v2b["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2b}"
-    );
-    let after2 = ci_read_levels(&f);
-    assert_eq!(after2["repositories"][repo]["generation"], 2);
-    assert_eq!(
-        after2["repositories"][repo]["levels"]["ci/python"]["base"],
-        260
-    );
-    assert_eq!(
-        after2["repositories"][repo]["levels"]["ci/python"]["over"],
-        false
-    );
-
-    // Further 25 % rise (260 -> 325): opens a new finding #2.
-    let mut levels = after;
-    for j in 0..20 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python", 325)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let fk2 = k("ci", &format!("ci level {repo} #2"));
-    let v3 = f.pass();
-    assert_eq!(v3["opened"], json!([fk2.clone()]), "{v3}");
-    assert!(
-        f.finding(&fk2)["summary"]
-            .as_str()
-            .unwrap()
-            .contains("260 s to 325 s (+25 %)")
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_dismissed_after_job_falls_back_bumps_generation_for_next_job() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 300 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 200), ("ci/b", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 260), ("ci/b", 200)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk1 = k("ci", &format!("ci level {repo} #1"));
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
-
-    // Job A falls back under 1.1 x base before #1 is dismissed: A.over turns false.
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 200), ("ci/b", 200)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2}"
-    );
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo]["levels"]["ci/a"]["over"],
-        false
-    );
-
-    // Owner dismisses #1 while no job is over.
-    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
-    let v3 = f.pass();
-    assert_eq!(
-        v3["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v3}"
-    );
-    let after = ci_read_levels(&f);
-    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
-    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
-
-    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
-    let mut levels = after;
-    for j in 0..20 {
-        let i = 80 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 200), ("ci/b", 260)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let fk2 = k("ci", &format!("ci level {repo} #2"));
-    let v4 = f.pass();
-    assert_eq!(v4["opened"], json!([fk2.clone()]), "{v4}");
-    assert_eq!(f.finding(&fk2)["state"], "open");
-    assert_eq!(f.finding(&fk1)["state"], "dismissed");
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_dismissed_after_job_leaves_40_rows_bumps_generation_for_next_job() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 300 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 200), ("ci/b", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 260), ("ci/b", 200)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk1 = k("ci", &format!("ci level {repo} #1"));
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
-
-    // Owner dismisses #1 and 40 rows arrive without job A before the next pass.
-    f.findings.get_mut(&fk1).unwrap()["state"] = json!("dismissed");
-    let mut levels = ci_read_levels(&f);
-    for j in 0..40 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/b", 200)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2}"
-    );
-    let after = ci_read_levels(&f);
-    assert!(
-        after["repositories"][repo]["levels"].get("ci/a").is_none(),
-        "{after}"
-    );
-    assert_eq!(after["repositories"][repo]["generation"], 2, "{after}");
-    assert_eq!(after["repositories"][repo]["asked"], false, "{after}");
-
-    // Job B later grows: opens a NEW finding #2 instead of asking for dismissed #1.
-    let mut levels = after;
-    for j in 0..20 {
-        let i = 100 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/b", 260)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let fk2 = k("ci", &format!("ci level {repo} #2"));
-    let v3 = f.pass();
-    assert_eq!(v3["opened"], json!([fk2.clone()]), "{v3}");
-    assert_eq!(f.finding(&fk2)["state"], "open");
-    assert_eq!(f.finding(&fk1)["state"], "dismissed");
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_half_of_longest_rule_suppresses_small_job() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/small", 40), ("ci/big", 300)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/small", 80), ("ci/big", 300)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let v = f.pass();
-    assert_eq!(
-        v["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v}"
-    );
-    assert_eq!(v["opened"], json!([]), "{v}");
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_renamed_job_drops_old_level_and_closes_finding() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 260)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([fk.clone()]), "{v1}");
-
-    // 40 new runs with only `ci/python (1)`: old level drops, finding closes.
-    let mut levels = ci_read_levels(&f);
-    for j in 0..40 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/python (1)", 200)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v2 = f.pass_close2();
-    assert_eq!(v2["closed"], json!([fk.clone()]), "{v2}");
-    let after = ci_read_levels(&f);
-    assert!(
-        after["repositories"][repo]["levels"]
-            .get("ci/python")
-            .is_none(),
-        "{after}"
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_read_interval_55min_and_killed_pass_repeats_identically() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let run_at = f.now() - 1000;
-    f.gh_actions_runs.insert(
-        repo.into(),
-        json_reply(
-            true,
-            &json!([{"id": 101, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
-        ),
-    );
-    f.gh_run_jobs.insert(
-        (repo.into(), 101),
-        json_reply(
-            true,
-            &json!([{"name": "python", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 180)}]),
-        ),
-    );
-
-    // Simulate a write failure (pass killed before replacing ci-levels.json).
-    std::fs::create_dir_all(f.dir.join(".ci-levels.json.tmp")).unwrap();
-    let v_fail = f.pass();
-    assert_eq!(
-        v_fail["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v_fail}"
-    );
-    assert!(!f.dir.join("ci-levels.json").exists());
-    let calls_first = ci_actions_calls(&f);
-    assert_eq!(calls_first.len(), 2, "{calls_first:?}");
-
-    // Remove blocker and repeat: reads the exact same gh calls and writes ci-levels.json (0600).
-    std::fs::remove_dir_all(f.dir.join(".ci-levels.json.tmp")).unwrap();
-    f.reset();
-    let v1 = f.pass();
-    assert_eq!(
-        v1["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v1}"
-    );
-    let calls_retry = ci_actions_calls(&f);
-    assert_eq!(calls_retry, calls_first);
-    let mode = std::fs::metadata(f.dir.join("ci-levels.json"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
-    assert_eq!(
-        ci_read_levels(&f)["repositories"][repo]["runs"][0]["jobs"]["ci/python"],
-        180
-    );
-
-    // Second pass 54 minutes later: NO gh call.
-    f.reset();
-    f.at(54);
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2}"
-    );
-    assert_eq!(ci_actions_calls(&f).len(), 0);
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_future_read_at_is_due_immediately() {
-    let mut f = F::quiet();
-    let (repo, t) = ("example-owner/app", f.now() - 1000);
-    ci_set_repo_policy(&mut f, &[repo]);
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now() + 86_400, vec![]));
-    let runs = json!([{"id": 202, "run_attempt": 1, "created_at": utc(t), "name": "ci"}]);
-    let jobs = json!([{"name": "python", "conclusion": "success", "started_at": utc(t), "completed_at": utc(t + 180)}]);
-    f.gh_actions_runs
-        .insert(repo.into(), json_reply(true, &runs));
-    f.gh_run_jobs
-        .insert((repo.into(), 202), json_reply(true, &jobs));
-    let v = f.pass();
-    assert_eq!(v["detectors"]["ci"], json!({"state": "ok", "signals": 0}));
-    assert_eq!(ci_actions_calls(&f).len(), 2);
-    let lv = ci_read_levels(&f);
-    assert_eq!(lv["repositories"][repo]["read_at"], utc(f.now()));
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_unreadable_cases_preserve_file_bytes_and_other_repos() {
-    let repo_a = "example-owner/aaa";
-    let repo_b = "example-owner/bbb";
-
-    // 1. Two due repositories: pass 1 reads repo_a, pass 2 (300 s later) fails on repo_b
-    // while keeping what pass 1 read for repo_a and leaving repo_b untouched.
-    let mut f = F::quiet();
-    ci_set_repo_policy(&mut f, &[repo_a, repo_b]);
-    let old_read = f.now() - 3600;
-    let run_a_at = f.now() - 300;
-    let initial = json!({
-        "version": 1,
-        "repositories": {
-            repo_a: {"read_at": utc(old_read), "generation": 1, "runs": [], "levels": {}},
-            repo_b: {"read_at": utc(old_read), "generation": 1, "runs": [ci_run_row(7, old_read - 60, &[("ci/x", 100)])], "levels": {"ci/x": {"base": 100, "since": utc(old_read - 60), "over": false}}}
-        }
-    });
-    ci_write_levels(&f, &initial);
-    f.gh_actions_runs.insert(
-        repo_a.into(),
-        json_reply(
-            true,
-            &json!([{"id": 11, "run_attempt": 1, "created_at": utc(run_a_at), "name": "ci"}]),
-        ),
-    );
-    f.gh_run_jobs.insert(
-        (repo_a.into(), 11),
-        json_reply(true, &json!([{"name": "okjob", "conclusion": "success", "started_at": utc(run_a_at), "completed_at": utc(run_a_at + 90)}])),
-    );
-    f.gh_actions_runs
-        .insert(repo_b.into(), exited(1, "", "boom"));
-    let v0 = f.pass();
-    assert_eq!(
-        v0["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v0}"
-    );
-    let read_a_at = utc(f.now());
-    let saved_a = ci_read_levels(&f);
-    assert_eq!(
-        saved_a["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
-        90
-    );
-    assert_eq!(saved_a["repositories"][repo_a]["read_at"], read_a_at);
-    let mut expected_b = initial["repositories"][repo_b].clone();
-    expected_b["asked"] = json!(false);
-    assert_eq!(saved_a["repositories"][repo_b], expected_b);
-
-    f.at(5);
-    let v1 = f.pass();
-    assert_eq!(
-        v1["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v1}"
-    );
-    let fu = k("ci", "unreadable");
-    let ev = f.finding(&fu)["evidence"].as_str().unwrap();
-    assert!(ev.contains(&format!("repos/{repo_b}/actions/runs")), "{ev}");
-    assert!(ev.contains("exit 1"), "{ev}");
-    let saved = ci_read_levels(&f);
-    assert_eq!(
-        saved["repositories"][repo_a]["runs"][0]["jobs"]["ci/okjob"],
-        90
-    );
-    assert_eq!(saved["repositories"][repo_a]["read_at"], read_a_at);
-    assert_eq!(saved["repositories"][repo_b], expected_b);
-
-    // 2. gh answers malformed JSON for the second repository.
-    f.gh_actions_runs.insert(repo_b.into(), ok("{not-array"));
-    f.at(10);
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v2}"
-    );
-    assert_eq!(ci_read_levels(&f)["repositories"][repo_b], expected_b);
-
-    // 3. File is garbage: not overwritten, byte for byte identical.
-    let garbage = b"{not valid json at all";
-    std::fs::write(f.dir.join("ci-levels.json"), garbage).unwrap();
-    f.at(15);
-    let v3 = f.pass();
-    assert_eq!(
-        v3["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v3}"
-    );
-    assert_eq!(
-        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
-        garbage
-    );
-
-    // 4. File version is 2: not overwritten, byte for byte identical.
-    let v2_bytes = b"{\"version\":2,\"repositories\":{}}\n";
-    std::fs::write(f.dir.join("ci-levels.json"), v2_bytes).unwrap();
-    f.at(20);
-    let v4 = f.pass();
-    assert_eq!(
-        v4["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v4}"
-    );
-    assert_eq!(
-        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
-        v2_bytes
-    );
-
-    // 5. Store cannot be read while a job is over: unreadable, file bytes unchanged.
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/python", 260)],
-        ));
-    }
-    let over_file = json!({
-        "version": 1,
-        "repositories": {
-            repo_a: {
-                "read_at": utc(f.now()),
-                "generation": 1,
-                "runs": runs,
-                "levels": {"ci/python": {"base": 200, "since": utc(t0 + 39 * 60), "over": true}}
-            }
-        }
-    });
-    ci_set_repo_policy(&mut f, &[repo_a]);
-    let over_bytes = format!("{over_file}\n").into_bytes();
-    std::fs::write(f.dir.join("ci-levels.json"), &over_bytes).unwrap();
-    f.refuse.insert("get".into(), "store_down".into());
-    f.at(25);
-    let v5 = f.pass();
-    assert_eq!(
-        v5["detectors"]["ci"],
-        json!({"state": "unreadable", "signals": 1}),
-        "{v5}"
-    );
-    assert_eq!(
-        std::fs::read(f.dir.join("ci-levels.json")).unwrap(),
-        over_bytes
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_filters_attempts_and_jobs_caps_15_per_pass_and_keeps_200_rows() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 500 * 60;
-
-    // 19 runs with run_attempt 1 + 1 run with run_attempt 2.
-    let mut list = Vec::new();
-    for i in 1..=19u64 {
-        list.push(json!({"id": i, "run_attempt": 1, "created_at": utc(t0 + i * 60), "name": "ci"}));
-        let jobs = if i == 1 {
-            json!([
-                {"name": "good", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 120)},
-                {"name": "skip", "conclusion": "skipped", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 5)},
-                {"name": "fail", "conclusion": "failure", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 30)},
-                {"name": "zero", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60)},
-                {"name": "back", "conclusion": "success", "started_at": utc(t0 + i * 60 + 10), "completed_at": utc(t0 + i * 60)}
-            ])
-        } else if i == 2 {
-            // Only non-counting jobs: row kept with empty jobs object.
-            json!([{"name": "skip", "conclusion": "skipped", "started_at": null, "completed_at": null}])
-        } else {
-            json!([{"name": "good", "conclusion": "success", "started_at": utc(t0 + i * 60), "completed_at": utc(t0 + i * 60 + 100)}])
-        };
-        f.gh_run_jobs
-            .insert((repo.into(), i), json_reply(true, &jobs));
-    }
-    list.push(json!({"id": 999, "run_attempt": 2, "created_at": utc(t0 + 25 * 60), "name": "ci"}));
-    f.gh_actions_runs
-        .insert(repo.into(), json_reply(true, &Value::Array(list)));
-
-    let v1 = f.pass();
-    assert_eq!(
-        v1["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v1}"
-    );
-    let job_calls: Vec<String> = ci_actions_calls(&f)
-        .into_iter()
-        .filter(|a| a[1].contains("/jobs?"))
-        .map(|a| a[1].clone())
-        .collect();
-    assert_eq!(job_calls.len(), 15, "{job_calls:?}");
-    assert!(
-        job_calls.iter().all(|c| !c.contains("/999/")),
-        "{job_calls:?}"
-    );
-    let saved = ci_read_levels(&f);
-    assert_eq!(saved["repositories"][repo]["read_at"], utc(f.now()));
-    let runs = saved["repositories"][repo]["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 15);
-    assert_eq!(runs[0]["jobs"], json!({"ci/good": 120}));
-    assert_eq!(runs[1]["jobs"], json!({}));
-
-    // 200 rows cap and skipping runs older than the oldest row.
-    let mut full_runs = Vec::new();
-    for i in 100..300u64 {
-        full_runs.push(ci_run_row(i, t0 + i * 60, &[("ci/good", 100)]));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now() - 3600, full_runs));
-    f.gh_actions_runs.insert(
-        repo.into(),
-        json_reply(
-            true,
-            &json!([
-                {"id": 50, "run_attempt": 1, "created_at": utc(t0 + 50 * 60), "name": "ci"},
-                {"id": 300, "run_attempt": 1, "created_at": utc(t0 + 300 * 60), "name": "ci"}
-            ]),
-        ),
-    );
-    f.gh_run_jobs.insert(
-        (repo.into(), 300),
-        json_reply(
-            true,
-            &json!([{"name": "good", "conclusion": "success", "started_at": utc(t0 + 300 * 60), "completed_at": utc(t0 + 300 * 60 + 105)}]),
-        ),
-    );
-    f.reset();
-    let v2 = f.pass();
-    assert_eq!(
-        v2["detectors"]["ci"],
-        json!({"state": "ok", "signals": 0}),
-        "{v2}"
-    );
-    let job_calls2: Vec<String> = ci_actions_calls(&f)
-        .into_iter()
-        .filter(|a| a[1].contains("/jobs?"))
-        .map(|a| a[1].clone())
-        .collect();
-    assert_eq!(job_calls2.len(), 1, "{job_calls2:?}");
-    assert!(job_calls2[0].contains("/300/"), "{job_calls2:?}");
-    let runs2 = ci_read_levels(&f)["repositories"][repo]["runs"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(runs2.len(), 200);
-    assert_eq!(runs2[0]["run"], 101);
-    assert_eq!(runs2[199]["run"], 300);
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_one_repo_per_pass_four_due_read_in_four_passes() {
-    let mut f = F::quiet();
-    let repos = [
-        "example-owner/r0",
-        "example-owner/r1",
-        "example-owner/r2",
-        "example-owner/r3",
-    ];
-    ci_set_repo_policy(&mut f, &repos);
-    let run_at = f.now() - 1000;
-    for (i, repo) in repos.iter().enumerate() {
-        let id = 100 + i as u64;
-        f.gh_actions_runs.insert(
-            (*repo).into(),
-            json_reply(
-                true,
-                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
-            ),
-        );
-        f.gh_run_jobs.insert(
-            ((*repo).into(), id),
-            json_reply(
-                true,
-                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 60)}]),
-            ),
-        );
-    }
-
-    let mut read_order = Vec::new();
-    for step in 0..4u64 {
-        f.reset();
-        f.at(step * 5); // 300 s apart
-        let v = f.pass();
-        assert_eq!(
-            v["detectors"]["ci"],
-            json!({"state": "ok", "signals": 0}),
-            "step {step}: {v}"
-        );
-        let calls = ci_actions_calls(&f);
-        let queried: BTreeSet<String> = calls
-            .iter()
-            .filter_map(|a| {
-                a[1].strip_prefix("repos/")
-                    .and_then(|rest| rest.split_once("/actions/runs"))
-                    .map(|(r, _)| r.to_owned())
-            })
-            .collect();
-        assert_eq!(
-            queried.len(),
-            1,
-            "step {step}: expected exactly 1 repo queried, got {queried:?} ({calls:?})"
-        );
-        read_order.extend(queried);
-    }
-    let unique: BTreeSet<&str> = read_order.iter().map(String::as_str).collect();
-    assert_eq!(unique.len(), 4, "expected all 4 repos read: {read_order:?}");
-    let saved = ci_read_levels(&f);
-    for repo in repos {
-        assert_eq!(
-            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 60,
-            "missing repo {repo}: {saved}"
-        );
-    }
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_failing_repo_does_not_starve_other_three() {
-    let mut f = F::quiet();
-    let bad = "example-owner/r0";
-    let good = ["example-owner/r1", "example-owner/r2", "example-owner/r3"];
-    let all = [bad, good[0], good[1], good[2]];
-    ci_set_repo_policy(&mut f, &all);
-
-    let old_read = f.now() - 3600;
-    let initial = json!({
-        "version": 1,
-        "repositories": {
-            bad: {
-                "read_at": utc(old_read),
-                "generation": 1,
-                "runs": [ci_run_row(7, old_read - 60, &[("ci/old", 90)])],
-                "levels": {"ci/old": {"base": 90, "since": utc(old_read - 60), "over": false}}
-            }
-        }
-    });
-    ci_write_levels(&f, &initial);
-
-    let run_at = f.now() - 1000;
-    f.gh_actions_runs.insert(bad.into(), exited(1, "", "boom"));
-    for (i, repo) in good.iter().enumerate() {
-        let id = 200 + i as u64;
-        f.gh_actions_runs.insert(
-            (*repo).into(),
-            json_reply(
-                true,
-                &json!([{"id": id, "run_attempt": 1, "created_at": utc(run_at), "name": "ci"}]),
-            ),
-        );
-        f.gh_run_jobs.insert(
-            ((*repo).into(), id),
-            json_reply(
-                true,
-                &json!([{"name": "build", "conclusion": "success", "started_at": utc(run_at), "completed_at": utc(run_at + 75)}]),
-            ),
-        );
-    }
-
-    // With 4 due repos and 1 always failing, slot rotation reads all 3 healthy repos within 6 passes.
-    let mut bad_failures = 0;
-    for step in 0..6u64 {
-        f.reset();
-        f.at(step * 5);
-        let v = f.pass();
-        if v["detectors"]["ci"]["state"] == "unreadable" {
-            bad_failures += 1;
-        }
-        let calls = ci_actions_calls(&f);
-        let queried: BTreeSet<String> = calls
-            .iter()
-            .filter_map(|a| {
-                a[1].strip_prefix("repos/")
-                    .and_then(|rest| rest.split_once("/actions/runs"))
-                    .map(|(r, _)| r.to_owned())
-            })
-            .collect();
-        assert_eq!(
-            queried.len(),
-            1,
-            "step {step}: expected 1 repo queried, got {queried:?}"
-        );
-    }
-    assert!(bad_failures >= 1, "expected failing repo to be attempted");
-
-    let saved = ci_read_levels(&f);
-    for repo in good {
-        assert_eq!(
-            saved["repositories"][repo]["runs"][0]["jobs"]["ci/build"], 75,
-            "healthy repo {repo} was not read: {saved}"
-        );
-    }
-    let mut expected_bad = initial["repositories"][bad].clone();
-    expected_bad["asked"] = json!(false);
-    assert_eq!(
-        saved["repositories"][bad], expected_bad,
-        "failing repo state must stay untouched"
-    );
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_self_closed_finding_reopens_same_generation() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 300 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 200), ("ci/b", 200)],
-        ));
-    }
-    for j in 0..20 {
-        let i = 40 + j;
-        runs.push(ci_run_row(
-            i as u64 + 1,
-            t0 + i as u64 * 60,
-            &[("ci/a", 260), ("ci/b", 200)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk1 = k("ci", &format!("ci level {repo} #1"));
-    let v1 = f.pass();
-    assert_eq!(v1["opened"], json!([fk1.clone()]), "{v1}");
-
-    // Job A falls back and #1 closes by itself (not dismissed).
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 200), ("ci/b", 200)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v2 = f.pass_close2();
-    assert_eq!(v2["closed"], json!([fk1.clone()]), "{v2}");
-    assert_eq!(f.finding(&fk1)["state"], "closed");
-    let after = ci_read_levels(&f);
-    assert_eq!(after["repositories"][repo]["generation"], 1, "{after}");
-    assert_eq!(after["repositories"][repo]["asked"], true, "{after}");
-
-    // Job B later grows: #1 is emitted again and reopened, as before.
-    let mut levels = after;
-    for j in 0..20 {
-        let i = 80 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 200), ("ci/b", 260)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    let v3 = f.pass();
-    assert_eq!(v3["reopened"], json!([fk1.clone()]), "{v3}");
-    assert_eq!(f.finding(&fk1)["state"], "open");
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_open_finding_stays_open_when_ci_fails_while_others_open_and_close() {
-    let repo = "example-owner/app";
-    for case in ["broken_file", "gh_fails", "ont_get_fails"] {
-        let mut f = F::quiet();
-        ci_set_repo_policy(&mut f, &[repo]);
-        let t0 = f.now() - 300 * 60;
-        let mut runs = Vec::new();
-        for i in 0..40 {
-            runs.push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 200)],
-            ));
-        }
-        for j in 0..20 {
-            let i = 40 + j;
-            runs.push(ci_run_row(
-                i as u64 + 1,
-                t0 + i as u64 * 60,
-                &[("ci/a", 260)],
-            ));
-        }
-        ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-        let fk_ci = k("ci", &format!("ci level {repo} #1"));
-
-        // Open another detector's finding (`services`) and `ci level` (`services` runs before `ci`).
-        probe(&mut f, "closing.service");
-        let fk_close = k("services", "failed closing.service");
-        let v1 = f.pass();
-        assert_eq!(
-            v1["opened"],
-            json!([fk_close.clone(), fk_ci.clone()]),
-            "{case}: {v1}"
-        );
-
-        // Clear `closing.service` and run one clean pass so the next pass closes it (R56).
-        f.failed_units.clear();
-        let v2 = f.pass();
-        assert_eq!(v2["closed"], json!([]), "{case}: {v2}");
-        assert_eq!(f.finding(&fk_close)["state"], "open", "{case}");
-        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
-
-        // Introduce the `ci` failure and a new `services` failure for the same pass.
-        probe(&mut f, "opening.service");
-        let fk_open = k("services", "failed opening.service");
-        match case {
-            "broken_file" => {
-                std::fs::write(f.dir.join("ci-levels.json"), b"{not valid json").unwrap();
-            }
-            "gh_fails" => {
-                f.gh_actions_runs.insert(repo.into(), exited(1, "", "boom"));
-                f.at(60);
-            }
-            "ont_get_fails" => {
-                f.refuse.insert("get".into(), "store_down".into());
-            }
-            _ => unreachable!(),
-        }
-
-        let v3 = f.pass();
-        assert_eq!(
-            v3["detectors"]["ci"],
-            json!({"state": "unreadable", "signals": 1}),
-            "{case}: {v3}"
-        );
-        let opened = v3["opened"].as_array().unwrap();
-        let closed = v3["closed"].as_array().unwrap();
-        assert!(
-            opened.contains(&json!(fk_open.clone())),
-            "{case}: other finding did not open: {v3}"
-        );
-        assert_eq!(f.finding(&fk_open)["state"], "open", "{case}");
-        assert_eq!(
-            closed,
-            &vec![json!(fk_close.clone())],
-            "{case}: expected only {fk_close} to close: {v3}"
-        );
-        assert_eq!(f.finding(&fk_close)["state"], "closed", "{case}");
-        assert_eq!(f.finding(&fk_ci)["state"], "open", "{case}");
-    }
-}
-
-fn ci_seed_over(repo: &str) -> (F, Value) {
-    let mut f = F::quiet();
-    ci_set_repo_policy(&mut f, &[repo]);
-    let (now, t0) = (f.now(), f.now() - 18_000);
-    let runs = (0..60)
-        .map(|i| {
-            ci_run_row(
-                i + 1,
-                t0 + i * 60,
-                &[("ci/a", if i < 40 { 200 } else { 260 })],
-            )
-        })
-        .collect();
-    let lv = ci_levels_with_runs(repo, now, runs);
-    ci_write_levels(&f, &lv);
-    (f, lv)
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_lost_file_skips_dismissed_generations_and_keeps_base() {
-    let repo = "example-owner/app";
-    let fk = |g| k("ci", &format!("ci level {repo} #{g}"));
-    let rec = |g, st, now| json!({"detector": "watch:ci", "kind": "incident", "severity": "act", "state": st, "summary": format!("ci level {repo} #{g}: ci/a 200 s to 260 s (+30 %)"), "evidence": "old", "last_seen_at": utc(now - 86400)});
-    let lvl = |f: &F| ci_read_levels(f)["repositories"][repo]["levels"]["ci/a"]["base"].clone();
-    let (mut f, _) = ci_seed_over(repo);
-    for g in [1, 2] {
-        f.plant(&fk(g), rec(g, "dismissed", f.now()));
-    }
-    assert_eq!(f.pass()["opened"], json!([fk(3)]));
-    assert_eq!(lvl(&f), 200);
-    assert_eq!(f.pass()["opened"], json!([]));
-    assert_eq!(f.finding(&fk(3))["state"], "open");
-    assert_eq!(lvl(&f), 200);
-    f.findings.get_mut(&fk(3)).unwrap()["state"] = json!("dismissed");
-    assert_eq!(f.pass()["detectors"]["ci"]["state"], "ok");
-    assert_eq!(lvl(&f), 260);
-    let (mut fc, _) = ci_seed_over(repo);
-    fc.plant(&fk(1), rec(1, "closed", fc.now()));
-    assert_eq!(fc.pass()["reopened"], json!([fk(1)]));
-    assert_eq!(fc.finding(&fk(1))["state"], "open");
-    let (mut fl, lv) = ci_seed_over(repo);
-    (1..=101).for_each(|g| fl.plant(&fk(g), rec(g, "dismissed", fl.now())));
-    std::fs::write(fl.dir.join("ci-levels.json"), format!("{lv}\n")).unwrap();
-    assert_eq!(fl.pass()["opened"], json!([]));
-    assert_eq!(ci_read_levels(&fl)["repositories"][repo]["generation"], 101);
-    assert_eq!(fl.pass()["opened"], json!([fk(102)]));
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_missing_policy_or_repositories_keeps_open_finding() {
-    let repo = "example-owner/app";
-    for has_policy in [false, true] {
-        let (mut f, _) = ci_seed_over(repo);
-        let fk = k("ci", &format!("ci level {repo} #1"));
-        assert_eq!(f.pass()["opened"], json!([fk.clone()]));
-        if has_policy {
-            set_policy(&mut f, json!({}));
-        } else {
-            f.policy = None;
-        }
-        for _ in 0..2 {
-            assert_eq!(f.pass()["closed"], json!([]));
-            assert_eq!(f.finding(&fk)["state"], "open");
-        }
-    }
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_missing_levels_and_short_over_keep_finding_open() {
-    let (a, b) = ("example-owner/a", "example-owner/b");
-    let fk = |r| k("ci", &format!("ci level {r} #1"));
-    let empty = || json_reply(true, &json!([]));
-    let (mut f, _) = ci_seed_over(a);
-    let t0 = f.now() - 18_000;
-    let runs = |n, s| {
-        (0..n)
-            .map(|i: u64| ci_run_row(i + 1, t0 + i * 60, &[("ci/a", s)]))
-            .collect::<Vec<_>>()
-    };
-    f.gh_actions_runs.insert(a.into(), empty());
-    assert_eq!(f.pass()["opened"], json!([fk(a)]));
-    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
-    for _ in 0..5 {
-        assert_eq!(f.pass()["closed"], json!([]));
-        assert_eq!(f.finding(&fk(a))["state"], "open");
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(a, f.now(), runs(40, 200)));
-    assert_eq!(f.pass_close2()["closed"], json!([fk(a)]));
-    let (mut f2, mut lv) = ci_seed_over(a);
-    lv["repositories"][b] = lv["repositories"][a].clone();
-    ci_set_repo_policy(&mut f2, &[a, b]);
-    ci_write_levels(&f2, &lv);
-    assert_eq!(f2.pass()["opened"].as_array().unwrap().len(), 2);
-    lv = ci_read_levels(&f2);
-    lv["repositories"][a]["runs"] = json!(runs(40, 200));
-    lv["repositories"].as_object_mut().unwrap().remove(b);
-    f2.gh_actions_runs.insert(b.into(), empty());
-    ci_write_levels(&f2, &lv);
-    assert_eq!(f2.pass_close2()["closed"], json!([fk(a)]));
-    assert_eq!(f2.finding(&fk(b))["state"], "open");
-    let (mut f3, _) = ci_seed_over(a);
-    assert_eq!(f3.pass()["opened"], json!([fk(a)]));
-    let mut lv3 = ci_read_levels(&f3);
-    lv3["repositories"][a]["runs"] = json!(runs(19, 200));
-    ci_write_levels(&f3, &lv3);
-    for _ in 0..2 {
-        assert_eq!(f3.pass()["closed"], json!([]));
-        assert_eq!(f3.finding(&fk(a))["state"], "open");
-    }
-}
-
-// spec: specs/ap/watch.md#R61
-#[test]
-fn r61_new_job_without_level_keeps_finding_open_under_200_rows() {
-    let repo = "example-owner/app";
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    let (mut f, _) = ci_seed_over(repo);
-    let t0 = f.now() - 18_000;
-    let ab = [("ci/a", 260), ("ci/b", 200)];
-    let rare = [("ci/b", 200), ("ci/rare", 200)];
-    let row = |i: u64, j: &[(&str, u64)]| ci_run_row(i + 1, t0 + i * 60, j);
-    assert_eq!(f.pass()["opened"], json!([fk.clone()]));
-    std::fs::remove_file(f.dir.join("ci-levels.json")).unwrap();
-    let mut rows: Vec<_> = (0..40)
-        .map(|i| row(i, if i == 0 { &ab[1..] } else { &ab }))
-        .collect();
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows.clone()));
-    for _ in 0..2 {
-        assert_eq!(f.pass()["closed"], json!([]));
-        assert_eq!(f.finding(&fk)["state"], "open");
-    }
-    rows.push(row(40, &ab));
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), rows));
-    assert_eq!(f.pass_close2()["closed"], json!([fk.clone()]));
-    let (mut f2, _) = ci_seed_over(repo);
-    assert_eq!(f2.pass()["opened"], json!([fk.clone()]));
-    let r200 = (0..200)
-        .map(|i| row(i, if i == 199 { &rare } else { &ab[1..] }))
-        .collect();
-    ci_write_levels(&f2, &ci_levels_with_runs(repo, f2.now(), r200));
-    assert_eq!(f2.pass_close2()["closed"], json!([fk]));
-}
-
 // spec: specs/ap/watch.md#R5
 #[test]
 fn r5_summary_refreshes_on_see_again_for_open_and_planned_after_57m_only() {
@@ -14088,65 +10949,6 @@ fn r5_summary_refreshes_on_reopen_with_and_without_severity_change() {
     );
 }
 
-// spec: specs/ap/watch.md#R5
-#[test]
-fn r61_ci_summary_refreshes_when_second_slow_job_appears() {
-    let mut f = F::quiet();
-    let repo = "example-owner/app";
-    ci_set_repo_policy(&mut f, &[repo]);
-    let t0 = f.now() - 200 * 60;
-    let mut runs = Vec::new();
-    for i in 0..40 {
-        runs.push(ci_run_row(
-            i + 1,
-            t0 + i * 60,
-            &[("ci/a", 200), ("ci/b", 300)],
-        ));
-    }
-    for i in 40..60 {
-        runs.push(ci_run_row(
-            i + 1,
-            t0 + i * 60,
-            &[("ci/a", 260), ("ci/b", 300)],
-        ));
-    }
-    ci_write_levels(&f, &ci_levels_with_runs(repo, f.now(), runs));
-    let fk = k("ci", &format!("ci level {repo} #1"));
-    assert_eq!(f.pass()["opened"], json!([fk.clone()]));
-    let s1 = f.finding(&fk)["summary"].as_str().unwrap().to_owned();
-    assert!(s1.contains("ci/a") && !s1.contains("ci/b"), "{s1}");
-
-    let mut levels = ci_read_levels(&f);
-    for j in 0..20 {
-        let i = 60 + j;
-        levels["repositories"][repo]["runs"]
-            .as_array_mut()
-            .unwrap()
-            .push(ci_run_row(
-                i + 1,
-                t0 + i * 60,
-                &[("ci/a", 260), ("ci/b", 450)],
-            ));
-    }
-    ci_write_levels(&f, &levels);
-    // Within 57 minutes: no extra write.
-    f.at(30);
-    f.reset();
-    f.pass();
-    assert!(f.actions().is_empty());
-
-    // After 57 minutes: summary updates to name both slow jobs (largest rise first).
-    f.at(60);
-    f.reset();
-    f.pass();
-    assert_eq!(f.actions(), [("see_finding_again".to_owned(), fk.clone())]);
-    let s2 = f.finding(&fk)["summary"].as_str().unwrap().to_owned();
-    assert!(s2.contains("ci/b") && s2.contains("ci/a"), "{s2}");
-    let p_b = s2.find("ci/b").unwrap();
-    let p_a = s2.find("ci/a").unwrap();
-    assert!(p_b < p_a, "{s2}");
-}
-
 // spec: specs/ap/watch.md#R54
 #[test]
 fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
@@ -14221,4 +11023,773 @@ fn r54_triage_summary_refreshes_on_see_again_and_reopen() {
     assert_eq!(f.finding(&kt)["summary"], want_3);
     assert_eq!(f.finding(&kt)["state"], "open");
     assert_eq!(f.finding(&kt)["severity"], "urgent");
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_info_hysteresis_opens_on_2_and_closes_on_3_and_error_freezes() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let key = k("checks", &format!("settings {repo} ruleset:extra"));
+    let write_settings = |f: &F, diffs: Value| {
+        let v = json!({
+            "read_at": utc(f.now()),
+            "exit": if diffs.as_array().unwrap().is_empty() { 0 } else { 1 },
+            "cause": Value::Null,
+            "answer": {"mode": "check", "repositories": [{
+                "repository": repo,
+                "result": if diffs.as_array().unwrap().is_empty() { "same" } else { "differs" },
+                "code": Value::Null,
+                "differences": diffs,
+                "undo": null
+            }]},
+            "last_good": Value::Null,
+            "last_good_repos": {}
+        });
+        std::fs::write(f.dir.join("settings.json"), format!("{v}\n")).unwrap();
+    };
+    let info_diff =
+        json!([{"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}]);
+    write_settings(&f, info_diff.clone());
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "Info must not open on 1st breach");
+    write_settings(&f, info_diff);
+    f.at(10);
+    let v = f.pass();
+    assert!(v["opened"].as_array().unwrap().contains(&json!(key)));
+    assert_eq!(f.finding(&key)["severity"], "info");
+
+    // Clear signal: 1st and 2nd clean passes keep open; detector error freezes at 2; 3rd closes.
+    write_settings(&f, json!([]));
+    f.at(15);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(20);
+    assert_eq!(f.pass()["closed"], json!([]));
+    std::fs::remove_file(f.dir.join("settings.json")).unwrap();
+    f.settings = None;
+    f.at(25);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
+    assert_eq!(v["closed"], json!([]));
+    assert_eq!(f.finding(&key)["state"], "open");
+    write_settings(&f, json!([]));
+    f.at(30);
+    let v = f.pass();
+    assert!(v["closed"].as_array().unwrap().contains(&json!(key)));
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_pre_upgrade_open_info_not_regated_and_warn_state_loads() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let key = k("checks", &format!("settings {repo} ruleset:extra"));
+    f.plant(
+        &key,
+        stored(
+            "checks",
+            &format!("settings {repo} ruleset:extra: x"),
+            "info",
+            "open",
+            BASE,
+        ),
+    );
+    std::fs::write(
+        f.dir.join("state.json"),
+        serde_json::to_vec(&json!({
+            "hysteresis": {
+                key.clone(): {
+                    "detector": "checks",
+                    "breach_streak": 0,
+                    "clear_streak": 0,
+                    "severity": "warn"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let v = json!({
+        "read_at": utc(BASE + 300),
+        "exit": 1,
+        "cause": Value::Null,
+        "answer": {"mode": "check", "repositories": [{
+            "repository": repo,
+            "result": "differs",
+            "code": Value::Null,
+            "differences": [{"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}],
+            "undo": null
+        }]},
+        "last_good": Value::Null,
+        "last_good_repos": {}
+    });
+    std::fs::write(f.dir.join("settings.json"), format!("{v}\n")).unwrap();
+    f.at(5);
+    let _ = f.pass();
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+    assert_eq!(f.finding(&key)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_unopened_info_unknown_family_freezes_streak() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let key = k("checks", &format!("settings {repo} ruleset:extra"));
+    let write_settings = |f: &F| {
+        let v = json!({
+            "read_at": utc(f.now()),
+            "exit": 1,
+            "cause": Value::Null,
+            "answer": {"mode": "check", "repositories": [{
+                "repository": repo,
+                "result": "differs",
+                "code": Value::Null,
+                "differences": [{"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}],
+                "undo": null
+            }]},
+            "last_good": Value::Null,
+            "last_good_repos": {}
+        });
+        std::fs::write(f.dir.join("settings.json"), format!("{v}\n")).unwrap();
+    };
+    // Pass 1: 1st Info breach (N_open = 2 defers opening, breach_streak = 1 saved with family).
+    write_settings(&f);
+    f.at(5);
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+    assert_eq!(
+        f.state()["hysteresis"][&key]["family"],
+        format!("settings {repo}")
+    );
+
+    // Pass 2: no policy file -> `settings` is unknown; unopened streak must freeze, not prune.
+    f.policy = None;
+    f.at(10);
+    let v2 = f.pass();
+    assert_eq!(v2["detectors"]["checks"]["state"], "ok", "{v2}");
+    assert!(
+        !v2["opened"].as_array().unwrap().contains(&json!(key)),
+        "{v2}"
+    );
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+
+    // Pass 3: policy returns + 2nd breach -> opens immediately (streak reached 2).
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    write_settings(&f);
+    f.at(15);
+    let v = f.pass();
+    assert!(v["opened"].as_array().unwrap().contains(&json!(key)), "{v}");
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_a_dismissed_disk_floor_gives_no_alert_while_an_open_one_does() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.plant(
+        &kd,
+        stored("host", "disk floor: x", "act", "dismissed", BASE),
+    );
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("open");
+    f.at(10);
+    f.pass();
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], false);
+}
+
+// spec: specs/ap/watch.md#R6
+#[test]
+fn retired_ci_and_sessions_findings_close_after_two_passes() {
+    let mut f = F::quiet();
+    let k_ci = k("ci", "ci level example-owner/app #1");
+    let k_sess = k("sessions", "silent_adhoc_run");
+    f.plant(
+        &k_ci,
+        stored(
+            "ci",
+            "ci level example-owner/app #1: slow",
+            "act",
+            "open",
+            BASE,
+        ),
+    );
+    f.plant(
+        &k_sess,
+        stored("sessions", "silent_adhoc_run: stalled", "act", "open", BASE),
+    );
+    f.at(5);
+    let v1 = f.pass();
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    assert_eq!(f.finding(&k_ci)["state"], "open");
+    assert_eq!(f.finding(&k_sess)["state"], "open");
+    f.at(10);
+    let v2 = f.pass();
+    let closed: BTreeSet<String> = v2["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(closed, BTreeSet::from([k_ci, k_sess]), "{v2}");
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn unit_only_backup_and_dump_failures_with_same_reason_open_two_findings() {
+    let mut f = F::quiet();
+    let t = f.now() - 60;
+    let inv_b = "66666666666644448888aaaaaaaa0001";
+    let inv_d = "77777777777744448888aaaaaaaa0001";
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&[
+            j_start("ont-backup.service", inv_b, t, "ub1"),
+            j_failed("ont-backup.service", inv_b, t + 2, "ub2", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&[
+            j_start("ap-pg-dump.service", inv_d, t, "ud1"),
+            j_failed("ap-pg-dump.service", inv_d, t + 2, "ud2", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    let v = f.pass();
+    let kb = k("records", "pass unit ont-backup.service exit-code");
+    let kd = k("records", "pass unit ap-pg-dump.service exit-code");
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(opened, BTreeSet::from([kb, kd]), "{v}");
+    assert_eq!(v["detectors"]["records"]["signals"], 2, "{v}");
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_unreadable_or_journal_failed_falls_back_to_services_for_dump_units() {
+    let mut f = F::quiet();
+    f.backup = None;
+    probe(&mut f, "ap-pg-dump.service");
+    probe(&mut f, "ap-pg-dump-hot.service");
+    let v = f.pass();
+    assert_eq!(v["detectors"]["records"]["state"], "unreadable", "{v}");
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        opened.contains(&k("services", "failed ap-pg-dump.service")),
+        "{v}"
+    );
+    assert!(
+        opened.contains(&k("services", "failed ap-pg-dump-hot.service")),
+        "{v}"
+    );
+    assert!(opened.contains(&k("records", "unreadable")), "{v}");
+
+    let mut g = F::quiet();
+    probe(&mut g, "ap-pg-dump.service");
+    g.journalctl_out
+        .insert("ap-pg-dump.service".into(), failed("journal unavailable"));
+    let vg = g.pass();
+    assert_eq!(vg["detectors"]["records"]["state"], "ok", "{vg}");
+    let opened_g: BTreeSet<String> = vg["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        opened_g.contains(&k("services", "failed ap-pg-dump.service")),
+        "{vg}"
+    );
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn daily_pg_dump_bootstrap_reads_full_day_window() {
+    let mut f = F::new();
+    f.record();
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    let now = f.now();
+    let since_for = |unit: &str| {
+        let calls = f.calls.borrow();
+        let args = calls
+            .iter()
+            .find(|(p, a, _)| p == "journalctl" && a.windows(2).any(|w| w == ["-u", unit]))
+            .map(|(_, a, _)| a)
+            .unwrap_or_else(|| panic!("no journalctl call for {unit}"));
+        let raw = args
+            .windows(2)
+            .find(|w| w[0] == "--since")
+            .map(|w| w[1].as_str())
+            .unwrap_or_else(|| panic!("no --since in {args:?}"));
+        raw.strip_prefix('@')
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("unexpected --since {raw:?}"))
+    };
+    assert_eq!(now.saturating_sub(since_for("ap-pg-dump.service")), 90_000);
+    assert_eq!(
+        now.saturating_sub(since_for("ap-pg-dump-hot.service")),
+        21_600
+    );
+    assert_eq!(now.saturating_sub(since_for("ont-backup.service")), 21_600);
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_deduplicates_pg_dump_failure_and_keeps_both_services_evidence() {
+    let mut f = F::quiet();
+    let t = f.now() - 60;
+    let inv_h = "dddd0000000044448888aaaaaaaa0011";
+    let inv_d = "eeee0000000044448888aaaaaaaa0011";
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump-hot.service",
+            inv_h,
+            t,
+            "dh11",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump.service",
+            inv_d,
+            t + 5,
+            "dd11",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    let v = f.pass();
+    let pk = k("records", "pass pg_dump pg_dump_failed");
+    assert_eq!(v["opened"], json!([pk]), "{v}");
+    assert_eq!(v["detectors"]["records"]["signals"], 1, "{v}");
+    let evidence = f.finding(&pk)["evidence"].as_str().unwrap();
+    assert!(evidence.contains("ap-pg-dump-hot.service"), "{evidence}");
+    assert!(evidence.contains("ap-pg-dump.service"), "{evidence}");
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_finding_stays_silent_when_detector_is_unreadable() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.at(5);
+    f.pass();
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], false);
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.dead.insert("df".into());
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "unreadable", "{v}");
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "unreadable"}])
+    );
+}
+
+// spec: specs/ap/watch.md#R20
+#[test]
+fn accounts_makes_no_run_search_and_compliance_uses_24h_window() {
+    let mut f = F::quiet();
+    let d1 = "/invented/acc-a";
+    set_policy(
+        &mut f,
+        json!({"models": {"allowed": ["sonnet"], "never": []}, "accounts": {"claude": [d1]}}),
+    );
+    f.files.insert(
+        format!("{d1}/.credentials.json"),
+        json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
+            .to_string()
+            .into_bytes(),
+    );
+    f.extra_env
+        .push(("AP_COMPLIANCE_RUN_CUTOFF".into(), utc(BASE - 10 * 86_400)));
+    f.reset();
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["accounts"],
+        json!({"state": "ok", "signals": 0})
+    );
+    let calls = f.calls.borrow();
+    let run_ge: Vec<String> = calls
+        .iter()
+        .filter(|(p, a, i)| {
+            p == "ont" && a.iter().any(|w| w == "search") && i["object_type"] == "run"
+        })
+        .map(|(_, _, i)| i["where"]["all"][0]["ge"][1].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(run_ge.len(), 1, "{run_ge:?}");
+    let since = epoch(&run_ge[0]).unwrap();
+    assert_eq!((BASE + 300).saturating_sub(since), 86_400, "{run_ge:?}");
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn dump_unfinished_invocation_before_failed_one_falls_back_to_services() {
+    let mut f = F::quiet();
+    let t = f.now() - 120;
+    let inv_open = "88888888888844448888aaaaaaaa0001";
+    let inv_fail = "88888888888844448888aaaaaaaa0002";
+    probe(&mut f, "ap-pg-dump.service");
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&[
+            j_start("ap-pg-dump.service", inv_open, t, "u1"),
+            j_start("ap-pg-dump.service", inv_fail, t + 10, "u2"),
+            j_failed("ap-pg-dump.service", inv_fail, t + 12, "u3", "exit-code"),
+        ]
+        .join("\n")),
+    );
+    let kd = k("services", "failed ap-pg-dump.service");
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R11
+// spec: specs/ap/watch.md#R13
+#[test]
+fn dump_failed_with_journal_missing_unit_falls_back_to_services() {
+    let mut f = F::quiet();
+    probe(&mut f, "ap-pg-dump.service");
+    f.journalctl_out.insert("ap-pg-dump.service".into(), ok(""));
+    let kd = k("services", "failed ap-pg-dump.service");
+    let v = f.pass();
+    assert_eq!(v["detectors"]["records"]["state"], "ok", "{v}");
+    assert_eq!(v["opened"], json!([kd]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_and_still_holding_stays_silent() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["reopened"], json!([]), "{v2}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_breach_again_reopens_and_rings_and_can_be_dismissed() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([kd]), "{v1}");
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    // Clean pass ends the dismissal in the store.
+    f.df = " Avail\n20000M\n".into();
+    f.at(10);
+    let v3 = f.pass();
+    assert_eq!(v3["closed"], json!([kd]), "{v3}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Breach after the clean pass is a new incident: reopens, rings, and can be dismissed again.
+    f.df = " Avail\n7317M\n".into();
+    f.at(15);
+    let v4 = f.pass();
+    assert_eq!(v4["reopened"], json!([kd]), "{v4}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], false);
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(20);
+    let v5 = f.pass();
+    assert_eq!(v5["reopened"], json!([]), "{v5}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_lost_state_breach_again_reopens_and_rings() {
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.pass();
+
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    // Losing state.json while still holding must not reopen a dismissed finding.
+    std::fs::remove_file(f.dir.join("state.json")).unwrap();
+    f.at(10);
+    let vh = f.pass();
+    assert_eq!(vh["reopened"], json!([]), "{vh}");
+    assert_eq!(f.finding(&kd)["state"], "dismissed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Clean pass closes the dismissed finding; losing state.json before the next breach must not
+    // silence the new incident.
+    f.df = " Avail\n20000M\n".into();
+    f.at(15);
+    let vc = f.pass();
+    assert_eq!(vc["closed"], json!([kd]), "{vc}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    std::fs::remove_file(f.dir.join("state.json")).unwrap();
+
+    f.df = " Avail\n7317M\n".into();
+    f.at(20);
+    let vb = f.pass();
+    assert_eq!(vb["reopened"], json!([kd]), "{vb}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
+    );
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_while_family_unknown_stops_ringing_at_that_pass() {
+    let mut f = F::quiet();
+    f.deliver.as_mut().unwrap()["end"] = json!("failed");
+    f.deliver.as_mut().unwrap()["code"] = json!("x_y");
+    let ke = k("delivery", "end failed x_y");
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([ke]), "{v1}");
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "x_y"}])
+    );
+    assert_eq!(f.state()["hysteresis"][&ke]["dismissed"], false);
+
+    // Dismiss the finding, then make `end` unknown (no prior `delivery` state + `build_busy` < 30m)
+    // while keeping the existing `hysteresis` entry with `dismissed: false`.
+    f.findings.get_mut(&ke).unwrap()["state"] = json!("dismissed");
+    let mut st = f.state();
+    st.as_object_mut().unwrap().remove("delivery");
+    std::fs::write(f.dir.join("state.json"), format!("{st}\n")).unwrap();
+    f.deliver.as_mut().unwrap()["end"] = json!("refused");
+    f.deliver.as_mut().unwrap()["code"] = json!("build_busy");
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["detectors"]["delivery"]["state"], "ok", "{v2}");
+    assert_eq!(f.finding(&ke)["state"], "dismissed");
+    assert_eq!(f.state()["hysteresis"][&ke]["dismissed"], true);
+    assert_eq!(f.alerts(), json!([]));
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_dismissed_clean_close_failure_stays_silent_and_closes_next_pass() {
+    // 1. Clean pass with close_finding failure, followed by clean pass: stays silent and closes on pass 4.
+    let mut f = F::quiet();
+    let kd = k("host", "disk floor");
+    f.df = " Avail\n7317M\n".into();
+    f.pass();
+    f.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    f.at(5);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    f.df = " Avail\n20000M\n".into();
+    f.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    f.at(10);
+    let (v3, exit3) = f.run(&[]);
+    assert_eq!(exit3, 1, "{v3}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+    assert_eq!(f.state()["hysteresis"][&kd]["dismissed"], true);
+
+    f.refuse.clear();
+    f.at(15);
+    let v4 = f.pass();
+    assert_eq!(v4["closed"], json!([kd]), "{v4}");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // 2. Clean pass with close_finding failure, followed by unreadable detector: floor does not ring.
+    let mut g = F::quiet();
+    g.df = " Avail\n7317M\n".into();
+    g.pass();
+    g.findings.get_mut(&kd).unwrap()["state"] = json!("dismissed");
+    g.at(5);
+    g.pass();
+    assert_eq!(g.alerts(), json!([]));
+
+    g.df = " Avail\n20000M\n".into();
+    g.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    g.at(10);
+    let (vg3, exitg3) = g.run(&[]);
+    assert_eq!(exitg3, 1, "{vg3}");
+    assert_eq!(g.finding(&kd)["state"], "open");
+
+    g.refuse.clear();
+    g.dead.insert("df".into());
+    g.at(15);
+    let vg4 = g.pass();
+    assert_eq!(vg4["detectors"]["host"]["state"], "unreadable", "{vg4}");
+    assert_eq!(g.state()["hysteresis"][&kd]["dismissed"], true);
+    assert_eq!(
+        g.alerts(),
+        json!([{"class": "disk", "unit": "filesystem", "code": "unreadable"}])
+    );
+
+    // 3. Clean pass with close_finding failure, followed by unknown family: delivery alert does not ring.
+    let mut h = F::quiet();
+    h.deliver.as_mut().unwrap()["end"] = json!("failed");
+    h.deliver.as_mut().unwrap()["code"] = json!("x_y");
+    let ke = k("delivery", "end failed x_y");
+    h.pass();
+    h.findings.get_mut(&ke).unwrap()["state"] = json!("dismissed");
+    h.at(5);
+    h.pass();
+    assert_eq!(h.alerts(), json!([]));
+
+    h.deliver.as_mut().unwrap()["end"] = json!("current");
+    h.deliver.as_mut().unwrap()["code"] = Value::Null;
+    h.refuse
+        .insert("close_finding".into(), "unavailable".into());
+    h.at(10);
+    let (vh3, exith3) = h.run(&[]);
+    assert_eq!(exith3, 1, "{vh3}");
+    assert_eq!(h.finding(&ke)["state"], "open");
+
+    h.refuse.clear();
+    let mut st = h.state();
+    st.as_object_mut().unwrap().remove("delivery");
+    std::fs::write(h.dir.join("state.json"), format!("{st}\n")).unwrap();
+    h.deliver.as_mut().unwrap()["end"] = json!("refused");
+    h.deliver.as_mut().unwrap()["code"] = json!("build_busy");
+    h.at(15);
+    let vh4 = h.pass();
+    assert_eq!(vh4["detectors"]["delivery"]["state"], "ok", "{vh4}");
+    assert_eq!(h.state()["hysteresis"][&ke]["dismissed"], true);
+    assert_eq!(h.alerts(), json!([]));
+}
+
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R6
+#[test]
+fn retired_families_in_staying_detectors_keep_dismissals_and_close_open() {
+    let mut f = F::quiet();
+    let k_apt_d = k("host", "apt 2026-11-01T00:00:00Z");
+    let k_pc_d = k("host", "pc down");
+    let k_unused_d = k("accounts", "unused claude /invented/old");
+    let k_apt_o = k("host", "apt 2026-11-02T00:00:00Z");
+    f.plant(
+        &k_apt_d,
+        stored(
+            "host",
+            "apt 2026-11-01T00:00:00Z: upgrade",
+            "info",
+            "dismissed",
+            BASE,
+        ),
+    );
+    f.plant(
+        &k_pc_d,
+        stored("host", "pc down: offline", "act", "dismissed", BASE),
+    );
+    f.plant(
+        &k_unused_d,
+        stored(
+            "accounts",
+            "unused claude /invented/old: 30d",
+            "info",
+            "dismissed",
+            BASE,
+        ),
+    );
+    f.plant(
+        &k_apt_o,
+        stored(
+            "host",
+            "apt 2026-11-02T00:00:00Z: upgrade",
+            "info",
+            "open",
+            BASE,
+        ),
+    );
+    f.reset();
+    f.at(5);
+    let v1 = f.pass();
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    f.at(10);
+    let v2 = f.pass();
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    f.at(15);
+    let v3 = f.pass();
+    assert_eq!(v3["closed"], json!([k_apt_o]), "{v3}");
+
+    assert_eq!(f.finding(&k_apt_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_pc_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_unused_d)["state"], "dismissed");
+    assert_eq!(f.finding(&k_apt_o)["state"], "closed");
+    let touched: BTreeSet<String> = f.actions().into_iter().map(|(_, key)| key).collect();
+    for dismissed in [&k_apt_d, &k_pc_d, &k_unused_d] {
+        assert!(
+            !touched.contains(dismissed),
+            "touched {dismissed}: {touched:?}"
+        );
+    }
 }

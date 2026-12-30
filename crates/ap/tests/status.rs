@@ -146,6 +146,36 @@ impl F {
         })
         .collect()
     }
+    /// The one aggregate the verb asks: units by intent and state, with the zero groups of the enum.
+    fn aggregate(&self, b: &Value) -> Answer {
+        assert_eq!(b["object_type"], "unit");
+        assert_eq!(b["group_by"], json!(["intent", "state"]));
+        assert_eq!(b["metrics"], json!(["count"]));
+        let all = b["where"]["all"].as_array().unwrap();
+        let (states, intents) = (&all[0]["in"], &all[1]["in"]);
+        assert_eq!(
+            (&states[0], &intents[0]),
+            (&json!("state"), &json!("intent"))
+        );
+        let mut groups = vec![];
+        for i in intents[1].as_array().unwrap() {
+            let of_state = |state: &str| {
+                let units = self.objects.iter().filter(|((k, _), _)| k == "unit");
+                let mine = units.filter(|(_, u)| u["intent"] == *i && u["state"] == state);
+                let count = mine.count();
+                let asked = states[1].as_array().unwrap().iter().any(|s| s == state);
+                if asked { count } else { 0 }
+            };
+            let all = ["draft", "running", "merged", "done", "dropped"];
+            if all.iter().any(|state| of_state(state) > 0) {
+                groups.extend(all.iter().map(
+                    |state| json!({"key": {"intent": i, "state": state}, "count": of_state(state)}),
+                ));
+            }
+        }
+        let qualified = self.unqualified != Some("unit");
+        self.ok(json!({"kind": "aggregation", "groups": groups, "basis": {"qualified": qualified}}))
+    }
     fn search(&self, b: &Value) -> Answer {
         self.search_with(b, false)
     }
@@ -450,6 +480,7 @@ impl System for F {
                 }
                 self.search(input)
             }
+            "aggregate" => self.aggregate(input),
             "read" => self.read_list(input),
             "render" => self.render(input),
             "log" => self.log(input),
@@ -885,7 +916,7 @@ fn r2_the_verb_only_reads() {
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "read", "render"].contains(n)),
+                .all(|n| ["get", "search", "aggregate", "read", "render"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
@@ -953,15 +984,20 @@ fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
     let v = run(&mut f, &Call::Overview);
     assert_eq!(v["requests_unrouted"]["count"], 223);
     assert_eq!(v["findings"].as_array().unwrap().len(), 226);
-    // Units of every state are read for the counts: all 220 merged ones are counted.
+    // The closed units are counted by the engine and none is read: all 220 merged ones are counted.
     let alpha = &v["intents"].as_array().unwrap()[0];
     assert_eq!(alpha["units"]["merged"], 221);
-    let pages = f
+    let of_units: Vec<&(Vec<String>, Value)> = f
         .calls
         .iter()
-        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "unit")
-        .count();
-    assert!(pages >= 3, "{pages} pages of units");
+        .filter(|c| c.1["object_type"] == "unit")
+        .collect();
+    let names: Vec<&str> = of_units.iter().map(|c| c.0[0].as_str()).collect();
+    assert_eq!(names, ["search", "aggregate"]);
+    assert_eq!(
+        of_units[0].1["where"]["all"],
+        json!([{"in": ["state", ["stopped", "accepted", "running", "ready", "draft"]]}])
+    );
     for (args, body) in &f.calls {
         if args[0] != "search" {
             continue;

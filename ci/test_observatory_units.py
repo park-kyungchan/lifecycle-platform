@@ -14,8 +14,7 @@ EXPECTED_EXEC_START = (
     "run --state /var/lib/agent-platform/observatory "
     "--out /var/lib/agent-platform/observatory/record.json "
     "--timer-rest 3300 "
-    "--explanations /opt/observatory/current/sources.json "
-    "--levels /var/lib/agent-platform/watch/ci-levels.json"
+    "--explanations /opt/observatory/current/sources.json"
 )
 EXPECTED_CONFINEMENT = (
     "NoNewPrivileges=yes",
@@ -48,6 +47,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("[Service]", svc)
         self.assertIn("Type=oneshot", svc)
         self.assertIn(EXPECTED_EXEC_START, svc)
+        self.assertNotIn("--levels", "\n".join(svc))
         self.assertIn("Slice=agents.slice", svc)
         self.assertIn("Nice=19", svc)
         self.assertIn("IOSchedulingClass=idle", svc)
@@ -119,7 +119,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("OnCalendar=*-*-* *:04/5:00 UTC", readme)
         self.assertIn("--timer-rest 3300", readme)
         self.assertIn("--explanations /opt/observatory/current/sources.json", readme)
-        self.assertIn("--levels /var/lib/agent-platform/watch/ci-levels.json", readme)
+        self.assertNotIn("--levels /var/lib/agent-platform/watch/ci-levels.json", readme)
         self.assertIn("Undo: `systemctl disable --now ap-observatory-record.timer`", readme)
 
         cpu_readme = (REPO_ROOT / "host" / "deployments" / "cpu-ceiling" / "README.md").read_text(encoding="utf-8")

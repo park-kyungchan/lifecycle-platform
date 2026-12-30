@@ -53,8 +53,8 @@ A step that ended as planned is no reason to ask. While you wait, park the act i
 | --- | --- | --- |
 | His words, intent, criteria, design, plan, orders, judging results | you | server |
 | What a person sees or handles, its words and pictures included | Opus 5.6 only (skill [front-end](../front-end/SKILL.md)) | drawing on gce-checks ([BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md)) |
-| Building where the way is known and a test decides, also over many files | Helium, medium or high effort, several orders at once | PC |
-| A goal without a known way that a design rests on | one fresh Opus first; Helium then runs the variants | server, then PC |
+| Building where the way is known and a test decides, also over many files | Helium, medium or high effort, several orders at once; Neon for a complex backend | PC |
+| A goal without a known way that a design rests on | one fresh Opus first; Helium or Neon then runs the variants | server, then PC |
 | Long reading, extraction, checking facts | Helium (skill [agy-print](../agy-print/SKILL.md)): it returns places, and you open those a decision rests on | server |
 | Collecting facts for lessons and documents | light Claude | beside their tools |
 | Counsel, attack, review | a fresh Opus 5.6 that did not write it | server |
@@ -74,7 +74,7 @@ What a worker, a reviewer, a counsel or another Lead says is a claim. Test it, d
 
 ## Look at results
 
-- **Every pull request gets one look**: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>`. It takes the effort from the size and the paths; `--effort` wins. Say in the goal what would hurt and when to stop. Read the diff yourself where it guards something or is hard to undo.
+- **Every pull request gets one look**: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>`. It takes the effort from the size and the paths; `--effort` wins. Say in the goal what would hurt and when to stop. Exit 3 (`word`) counts as a repair, as before, while a gate file waits for the owner's word; when it has come, `--admit <report> --gate-word <key>` records the accept without another model call. Read the diff yourself where it guards something or is hard to undo.
 - **Before that look**, only for H or a guarded file and never on a front end, [second-pass](scripts/second-pass): mend what blocks, note the rest. Its answer is advice; an empty or cut one means not looked at.
 - **A finding that blocks** is never put off: mend it, or take that part out. First ask whether the code or the rule is wrong, and which case the design does not know. After a repair only the repair is read again (`--since` the head that got the verdict "repair"); what still blocks then is taken out, or the change is closed. A new finding then blocks when the repair brought it in, or for loss or exposure of data, an effect that cannot be undone and has no guard, a new right, a way around a limit, or a weakened check. Every other finding goes on a list `later:`.
 - **What cannot be undone**: an act on data is tried on a copy first; a real message to a parent you read yourself. Both then wait for his word.

@@ -48,7 +48,7 @@ const KEPT_BYTES: usize = 65_536;
 const KEPT_FILES: usize = 20;
 const PC_PROBE_MS: u64 = 15_000;
 const PC_PUSH_MS: u64 = 60_000;
-const PC_PROBE_SCRIPT: &str = r#"p=$1; if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'ABSENT\n'; exit 0; fi; if [ ! -f "$p" ] || [ -L "$p" ]; then printf 'NOT_REGULAR\n'; exit 0; fi; h=$(sha256sum -- "$p" 2>/dev/null | awk '{print $1}') || exit 1; v=$("$p" --version </dev/null 2>/dev/null | head -n 1) || v=; printf 'SHA256 %s\nVERSION %s\n' "$h" "$v""#;
+const PC_PROBE_SCRIPT: &str = r#"p=$1; if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'ABSENT\n'; exit 0; fi; if [ ! -f "$p" ] || [ -L "$p" ]; then printf 'NOT_REGULAR\n'; exit 0; fi; if h_line=$(sha256sum -- "$p" 2>/dev/null); then h=$(printf '%s\n' "$h_line" | awk '{print $1}'); else exit 1; fi; if v_all=$("$p" --version </dev/null 2>/dev/null); then v=$(printf '%s\n' "$v_all" | head -n 1); else v=; fi; printf 'SHA256 %s\nVERSION %s\n' "$h" "$v""#;
 const PC_INSTALL_SCRIPT: &str = r#"set -eu
 bin=$1
 want_sha=$2
@@ -64,61 +64,37 @@ trap 'rm -f -- "$tmp"' EXIT
 umask 022
 cat > "$tmp" || { printf 'RESULT failed_restored write_failed\n'; exit 1; }
 chmod 0755 -- "$tmp" || { printf 'RESULT failed_restored chmod_failed\n'; exit 1; }
-got_sha=$(sha256sum -- "$tmp" | awk '{print $1}')
+if got_sha_line=$(sha256sum -- "$tmp" 2>/dev/null); then
+  got_sha=$(printf '%s\n' "$got_sha_line" | awk '{print $1}')
+else
+  got_sha=
+fi
 if [ "$got_sha" != "$want_sha" ]; then
   printf 'RESULT failed_restored sha256_mismatch\n'
   exit 1
 fi
-backup=
-old_sha=
-if [ -f "$bin" ] && [ ! -L "$bin" ]; then
-  old_sha=$(sha256sum -- "$bin" | awk '{print $1}')
-  old_12=$(printf '%s' "$old_sha" | cut -c1-12)
-  backup="${bin}.before-${old_12}"
-  bk_tmp="${backup}.tmp.$$"
-  if ! ( cp -p -- "$bin" "$bk_tmp" && chmod 0755 -- "$bk_tmp" && mv -f -- "$bk_tmp" "$backup" ); then
-    rm -f -- "$bk_tmp"
-    printf 'RESULT failed_restored backup_failed\n'
-    exit 1
-  fi
+if got_ver_all=$("$tmp" --version </dev/null 2>/dev/null); then
+  got_ver=$(printf '%s\n' "$got_ver_all" | head -n 1)
+else
+  got_ver=
 fi
-if ! mv -f -- "$tmp" "$bin"; then
-  printf 'RESULT failed_restored rename_failed %s\n' "$backup"
-  exit 1
-fi
-after_sha=$(sha256sum -- "$bin" 2>/dev/null | awk '{print $1}' || true)
-after_ver=$("$bin" --version </dev/null 2>/dev/null | head -n 1 || true)
 ver_ok=0
 set -f
-set -- $after_ver
+set -- $got_ver
 set +f
 if [ "$#" -eq 3 ] && [ "$1" = "ont" ] && [ "$3" = "$want_commit" ]; then
   ver_ok=1
 fi
-if [ "$after_sha" = "$want_sha" ] && [ "$ver_ok" = 1 ]; then
-  printf 'RESULT installed ok %s\n' "$backup"
-  exit 0
-fi
-if [ -n "$backup" ] && [ -f "$backup" ]; then
-  rb_tmp="${bin}.rb.$$"
-  if cp -p -- "$backup" "$rb_tmp" && chmod 0755 -- "$rb_tmp" && mv -f -- "$rb_tmp" "$bin"; then
-    rb_sha=$(sha256sum -- "$bin" 2>/dev/null | awk '{print $1}' || true)
-    if [ "$rb_sha" = "$old_sha" ]; then
-      printf 'RESULT failed_restored readback_failed %s\n' "$backup"
-      exit 1
-    fi
-  fi
-  rm -f -- "$rb_tmp"
-  printf 'RESULT failed readback_restore_failed %s\n' "$backup"
+if [ "$ver_ok" != 1 ]; then
+  printf 'RESULT failed_restored version_mismatch\n'
   exit 1
 fi
-rm -f -- "$bin" 2>/dev/null || true
-if [ ! -e "$bin" ]; then
-  printf 'RESULT failed_restored readback_failed\n'
+if ! mv -f -- "$tmp" "$bin"; then
+  printf 'RESULT failed_restored rename_failed\n'
   exit 1
 fi
-printf 'RESULT failed readback_failed\n'
-exit 1"#;
+printf 'RESULT installed ok\n'
+exit 0"#;
 
 /// The optional `pc`, `pc_stage` or `cloud` member of a delivery request (`specs/ap/deliver.md` R60).
 #[derive(Clone, Debug, PartialEq)]
@@ -128,7 +104,7 @@ pub(crate) struct RemoteTarget {
     pub(crate) bin: String,
 }
 
-/// Parameters for one gated remote engine push (`specs/ap/deliver.md` R62, R63, R69).
+/// Parameters for one plain remote engine copy (`specs/ap/deliver.md` R62, R63).
 pub(crate) struct RemotePush<'a> {
     pub(crate) target: &'a RemoteTarget,
     /// `"pc"` (for `pc` and `pc_stage`) or `"cloud"` — selects the unreachable/push_failed code
@@ -138,14 +114,8 @@ pub(crate) struct RemotePush<'a> {
     pub(crate) store_req: &'a Value,
     pub(crate) env: &'a [(String, String)],
     pub(crate) scratch: &'a Path,
-    pub(crate) by: &'a Value,
-    pub(crate) reason: &'a Value,
-    pub(crate) default_repo: &'a str,
-    pub(crate) enforce_timer_limits: bool,
     /// When `Some(pin)`, refuse without pushing if local `ont` does not name `pin`.
     pub(crate) expected_pin: Option<&'a str>,
-    /// When true, close any dead running attempts for `target.host` before pushing.
-    pub(crate) close_dead_first: bool,
 }
 
 /// Parameters for one bounded `tailscale ssh` call through `System::launch` (R62, `watch.md` R33).
@@ -2279,7 +2249,6 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     {
         return Ok(());
     }
-    pc_dead(s, c)?;
     if engine_dead(s, c)? {
         return Ok(());
     }
@@ -3166,7 +3135,7 @@ fn differs(s: &mut impl System, c: &Call, target: &Value) -> No {
     let newest = all.iter().find(ended).map(|a| json!({"install": a["id"]}));
     No("pair_differs", newest.unwrap_or(Value::Null))
 }
-/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41, R62).
+/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41).
 fn limits_over(all: &[Value], tip: Option<&str>) -> Step<()> {
     let is = |a: &Value, k: &str, v: &[&str]| v.contains(&prop(a, k).as_str());
     let no = |code, a: &Value| Err(No(code, json!({"install": a["id"]})));
@@ -3329,6 +3298,24 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
     let target = id("installed_artifact", ENGINE);
     let filter = [("target", target), ("status", json!("running"))];
     let (running, _) = search(s, c, "install", &filter)?;
+    // Close any running attempt of a remote host without a probe so `install_running` never
+    // refuses this host's next engine install (R61).
+    for a in running.iter().filter(|a| !is_local_host(a)) {
+        let Some(host) = host_key(a) else { continue };
+        let commit = prop(a, "commit");
+        let request = format!("pc.{host}.{commit}.{}", field(a, "attempt"));
+        let mut p = json!({
+            "install": a["id"],
+            "outcome": "failed",
+            "code": "dead_call",
+            "to": "neither",
+        });
+        if let Some(dur) = duration_since_rfc3339(s.wall(), &prop(a, "started_at")) {
+            p["duration_seconds"] = json!(dur);
+        }
+        apply(s, c, "close_install", format!("{request}.close"), p)
+            .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
+    }
     let Some(a) = running
         .iter()
         .filter(|a| is_local_host(a))
@@ -5249,219 +5236,48 @@ fn pc_probe_with(
     })
 }
 
-/// Closes running `install` attempts of `/usr/local/bin/ont` whose `host` is neither `local` nor
-/// absent (R61). When `only_host` is `Some(h)`, closes only running attempts of host `h`.
-fn reconcile_dead_remote(
+/// Checks that the newest closed `installed` local attempt of `/usr/local/bin/ont` at `pin`
+/// carries a 40-hex `head` and a complete `review` (`specs/ap/deliver.md` R62).
+fn local_engine_accepted(
     s: &mut impl System,
     store_req: &Value,
-    env: &[(String, String)],
-    scratch: &Path,
-    targets: &[&RemoteTarget],
-    only_host: Option<&str>,
-) -> Step<()> {
+    pin: &str,
+) -> Result<(), &'static str> {
     let target = id("installed_artifact", ENGINE);
-    let filter = [("target", target), ("status", json!("running"))];
-    let (running, _) = search_req(s, store_req, "install", &filter)?;
-    let dead_pc: Vec<Value> = running
-        .into_iter()
-        .filter(|a| {
-            host_key(a).is_some_and(|h| h != "local" && only_host.is_none_or(|want| h == want))
-        })
-        .collect();
-    if dead_pc.is_empty() {
-        return Ok(());
-    }
-    let zeros = "0".repeat(40);
-    let mut probed: HashMap<String, Option<RemoteOnt>> = HashMap::new();
-    let mut local_ont: Option<Option<(String, String)>> = None;
-    for a in &dead_pc {
-        let Some(host) = host_key(a) else { continue };
-        let (commit, from, from_sha) = (prop(a, "commit"), prop(a, "from"), prop(a, "from_sha256"));
-        let request = format!("pc.{host}.{commit}.{}", field(a, "attempt"));
-        let mut p = json!({"install": a["id"]});
-        let matches_req = targets.iter().copied().find(|t| t.host == host);
-        if let Some(remote) = matches_req {
-            let probe = probed
-                .entry(host.to_owned())
-                .or_insert_with(|| pc_probe_with(s, env, scratch, remote));
-            let local = &*local_ont
-                .get_or_insert_with(|| ont_local_env(s, env).map(|(_, sha, ver)| (sha, ver)));
-            let at_commit = matches!(
-                (&*probe, local),
-                (
-                    Some(RemoteOnt::Present { sha256, commit: Some(rc) }),
-                    Some((lsha, lcommit)),
-                ) if *rc == commit && *lcommit == commit && sha256 == lsha
-            );
-            let at_from = match &*probe {
-                Some(RemoteOnt::Absent) => from == zeros && from_sha.is_empty(),
-                Some(RemoteOnt::Present { sha256, commit: rc }) => {
-                    if from == zeros {
-                        !from_sha.is_empty() && *sha256 == from_sha
-                    } else {
-                        rc.as_deref() == Some(from.as_str())
-                            && (from_sha.is_empty() || *sha256 == from_sha)
-                    }
-                }
-                _ => false,
-            };
-            if at_commit {
-                (p["outcome"], p["to"]) = (json!("installed"), json!(commit));
-            } else if at_from {
-                (p["outcome"], p["code"], p["to"]) =
-                    (json!("not_started"), json!("dead_call"), json!(from));
-            } else {
-                (p["outcome"], p["code"], p["to"]) =
-                    (json!("failed"), json!("dead_call"), json!("neither"));
-            }
-        } else {
-            (p["outcome"], p["code"], p["to"]) =
-                (json!("failed"), json!("dead_call"), json!("neither"));
-        }
-        if let Some(dur) = duration_since_rfc3339(s.wall(), &prop(a, "started_at")) {
-            p["duration_seconds"] = json!(dur);
-        }
-        drop_nulls(&mut p);
-        apply_req(s, store_req, "close_install", format!("{request}.close"), p)
-            .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
-    }
-    Ok(())
-}
-
-/// Step 2 for remote (`pc`/`cloud`) install attempts (R61): closes every running `install` attempt
-/// of `/usr/local/bin/ont` whose `host` is neither `local` nor absent, so `install_running` never
-/// deadlocks local VPS delivery or a new remote push.
-fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
-    let mut targets: Vec<&RemoteTarget> = Vec::new();
-    if let Some(pc) = c.pc.as_ref() {
-        targets.push(pc);
-    }
-    if let Some(stage) = c.pc_stage.as_ref() {
-        targets.push(stage);
-    }
-    if let Some(cloud) = c.cloud.as_ref() {
-        targets.push(cloud);
-    }
-    reconcile_dead_remote(s, c.r, &c.env, Path::new(&c.state), &targets, None)
-}
-
-/// Resolves the closed accepting packet review for the engine's id `pin` (R63, R69): the newest closed
-/// `installed` attempt of `/usr/local/bin/ont` on host `local` at `pin` gives its `head`, `review` and
-/// `reviews`. Without one, returns the exact blocking constraint code (`no_local_installed_attempt` or
-/// `local_attempt_missing_review`) and makes no rev-list of any clone.
-fn pc_accepted(same_commit: &[Value]) -> Result<Accepted, &'static str> {
-    let mut local_installed: Vec<&Value> = same_commit
+    let Ok((rows, _)) = search_req(
+        s,
+        store_req,
+        "install",
+        &[("target", target), ("commit", json!(pin))],
+    ) else {
+        return Err("store_unreadable");
+    };
+    let mut local_installed: Vec<&Value> = rows
         .iter()
         .filter(|a| {
-            is_local_host(a) && prop(a, "status") == "closed" && prop(a, "outcome") == "installed"
+            is_local_host(a)
+                && prop(a, "status") == "closed"
+                && prop(a, "outcome") == "installed"
+                && prop(a, "commit") == pin
         })
         .collect();
-    if local_installed.is_empty() {
-        return Err("no_local_installed_attempt");
-    }
     local_installed
         .sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    local_installed
-        .into_iter()
-        .find_map(|a| {
-            let head = prop(a, "head");
-            let review = field(a, "review");
-            (hex40(&head) && complete_id(review)).then(|| {
-                let reviews: Vec<Value> = field(a, "reviews")
-                    .as_array()
-                    .filter(|v| !v.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| vec![review.clone()]);
-                (head, review.clone(), reviews, prop(a, "repository"))
-            })
-        })
-        .ok_or("local_attempt_missing_review")
-}
-
-/// Starts a remote `install` attempt (non-local `host`), returning its created `install` id.
-fn start_remote(
-    s: &mut impl System,
-    store_req: &Value,
-    host: Value,
-    request: String,
-    mut p: Value,
-) -> Step<Value> {
-    p["host"] = host;
-    drop_nulls(&mut p);
-    let v = apply_req(s, store_req, "start_install", request, p)?;
-    let edit = &v["result"]["edits"][0];
-    let created = edit["change"] == "initial"
-        && complete_id(&edit["id"])
-        && edit["id"]["object_type"] == "install";
-    if !created {
-        return Err(store_unreadable(Value::Null));
-    }
-    Ok(edit["id"].clone())
-}
-
-/// Returns true when the newest ended `install` attempt on a remote host left that host at `pin`,
-/// so no new engine push (Plan) is needed after waking it (`palantir/docs/apollo/core/plans-and-constraints.md:170-173`).
-fn ended_attempt_left_host_at(attempt: &Value, pin: &str) -> bool {
-    if pin.bytes().all(|b| b == b'0') {
-        return false;
-    }
-    let outcome = prop(attempt, "outcome");
-    let to = prop(attempt, "to");
-    match outcome.as_str() {
-        "installed" => {
-            if !to.is_empty() {
-                to == pin
-            } else {
-                prop(attempt, "commit") == pin
-            }
-        }
-        "failed_restored" => {
-            if !to.is_empty() {
-                to == pin
-            } else {
-                prop(attempt, "from") == pin
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Returns the timer limit refusal code when automatic pushes of `pin` to remote `host` are
-/// currently suppressed over all `host` install attempts (`limits_over(&on_host, Some(pin))`,
-/// covering `suppressed`, `held_by_rollback`, `attempts_exhausted`, and `attempt_exists`), ONLY
-/// when a push would actually be needed — returning `None` when the newest ended attempt on `host`
-/// left the host at `pin` (whether `installed` at `pin` or `failed_restored` back to `pin`), so a
-/// stopped cloud VM that already holds `pin` still wakes (`specs/ap/check.md` R4, R19;
-/// `specs/ap/deliver.md` R41).
-pub(crate) fn remote_pin_suppressed(
-    s: &mut impl System,
-    store_req: &Value,
-    host: &str,
-    pin: &str,
-) -> Option<&'static str> {
-    let target = id("installed_artifact", ENGINE);
-    let Ok((all, _)) = search_req(s, store_req, "install", &[("target", target)]) else {
-        return None;
+    let Some(newest) = local_installed.first() else {
+        return Err("not_accepted");
     };
-    let mut on_host: Vec<Value> = all.into_iter().filter(|a| is_host(a, host)).collect();
-    on_host.sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    let ended = ["installed", "failed_restored", "failed"];
-    if on_host
-        .iter()
-        .find(|a| ended.contains(&prop(a, "outcome").as_str()))
-        .is_some_and(|newest| ended_attempt_left_host_at(newest, pin))
-    {
-        return None;
-    }
-    match limits_over(&on_host, Some(pin)) {
-        Ok(()) => None,
-        Err(No(code, _)) => Some(code),
+    let head = prop(newest, "head");
+    let review = field(newest, "review");
+    if hex40(&head) && complete_id(review) {
+        Ok(())
+    } else {
+        Err("not_accepted")
     }
 }
 
-/// Shared reviewed-attempt gated remote engine push (`specs/ap/deliver.md` R62, R63, R69),
-/// used by `ap deliver` (for `pc` and `cloud`) and by `ap check` when waking `cloud` whose
-/// engine differs (`specs/ap/check.md` R19). Never starts a stopped instance.
+/// Plain remote engine copy (`specs/ap/deliver.md` R62, R63), used by `ap deliver` (for `pc`,
+/// `pc_stage`, and `cloud`) and by `ap check` when a worker's engine differs (`specs/ap/check.md`
+/// R19). Never starts a stopped instance and records no `install` object.
 pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> Value {
     let target_host = req.target;
     let unreach_code = if req.label == "cloud" {
@@ -5474,28 +5290,26 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
     } else {
         "pc_push_failed"
     };
-    let make =
-        |from: Value, to: Value, sha256: Value, install: Value, result: &str, code: Value| {
-            json!({
-                "host": target_host.host,
-                "target": target_host.bin,
-                "from": from,
-                "to": to,
-                "sha256": sha256,
-                "install": install,
-                "result": result,
-                "code": code,
-            })
-        };
+    let make = |from: Value, to: Value, sha256: Value, result: &str, code: Value| {
+        json!({
+            "host": target_host.host,
+            "target": target_host.bin,
+            "from": from,
+            "to": to,
+            "sha256": sha256,
+            "install": null,
+            "result": result,
+            "code": code,
+        })
+    };
     // Active holds targeting `req.label` (`pc` for `pc` and `pc_stage`, `cloud` for `cloud`) skip
-    // the remote SSH push before probing or starting an install, for both `ap deliver` and
-    // `ap check`'s direct `push_remote_engine` call; unreadable/missing store fails open (same
-    // convention as `check.rs` and `watch/detect.rs`).
+    // the remote SSH push before probing or copying, for both `ap deliver` and `ap check`'s direct
+    // `push_remote_engine` call; unreadable/missing store fails open (same convention as `check.rs`
+    // and `watch/detect.rs`).
     if crate::store::host_active_holds(s, req.store_req["store"].as_str(), req.label)
         .is_ok_and(|n| n > 0)
     {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5505,7 +5319,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
     }
     let Some((ont_bytes, local_sha, pin)) = ont_local_env(s, req.env) else {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5520,34 +5333,12 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             Value::Null,
             Value::Null,
             Value::Null,
-            Value::Null,
             "failed",
             json!("engine_differs"),
         );
     }
-    if req.close_dead_first
-        && reconcile_dead_remote(
-            s,
-            req.store_req,
-            req.env,
-            req.scratch,
-            &[target_host],
-            Some(&target_host.host),
-        )
-        .is_err()
-    {
-        return make(
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            "store_unreadable",
-            json!("store_unreadable"),
-        );
-    }
     let Some(remote) = pc_probe_with(s, req.env, req.scratch, target_host) else {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5566,135 +5357,31 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             json!(pin),
             json!(pin),
             json!(local_sha),
-            Value::Null,
             "same",
             Value::Null,
         );
     }
-    let target = id("installed_artifact", ENGINE);
-    if req.enforce_timer_limits {
-        let all = match search_req(s, req.store_req, "install", &[("target", target.clone())]) {
-            Ok((all, _)) => {
-                let mut filtered: Vec<Value> = all
-                    .into_iter()
-                    .filter(|a| is_host(a, &target_host.host))
-                    .collect();
-                filtered.sort_by_key(|a| {
-                    std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at")))
-                });
-                filtered
-            }
-            Err(_) => {
-                return make(
-                    json!(remote_commit),
-                    json!(remote_commit),
-                    json!(remote_sha),
-                    Value::Null,
-                    "store_unreadable",
-                    json!("store_unreadable"),
-                );
-            }
-        };
-        if let Err(No(reason, _)) = limits_over(&all, Some(&pin)) {
+    match local_engine_accepted(s, req.store_req, &pin) {
+        Ok(()) => {}
+        Err("store_unreadable") => {
             return make(
                 json!(remote_commit),
                 json!(remote_commit),
                 json!(remote_sha),
-                Value::Null,
-                "suppressed",
-                json!(reason),
-            );
-        }
-    }
-    let same_commit = match search_req(
-        s,
-        req.store_req,
-        "install",
-        &[("target", target.clone()), ("commit", json!(pin))],
-    ) {
-        Ok((rows, _)) => rows,
-        Err(_) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
                 "store_unreadable",
                 json!("store_unreadable"),
             );
         }
-    };
-    let (head, review, reviews, named) = match pc_accepted(&same_commit) {
-        Ok(accepted) => accepted,
         Err(code) => {
             return make(
                 json!(remote_commit),
                 json!(remote_commit),
                 json!(remote_sha),
-                Value::Null,
-                "not_accepted",
-                json!(code),
-            );
-        }
-    };
-    let attempt = same_commit
-        .iter()
-        .filter(|a| is_host(a, &target_host.host))
-        .count()
-        + 1;
-    // The remote attempt names the repository of the local attempt whose review it carries, else
-    // the caller's default (R69).
-    let repository = if named.is_empty() {
-        req.default_repo
-    } else {
-        &named
-    };
-    let from_param = remote_commit.clone().unwrap_or_else(|| "0".repeat(40));
-    let request = format!("pc.{}.{pin}.{attempt}", target_host.host);
-    let p = json!({
-        "target": target,
-        "kind": "forward",
-        "repository": repository,
-        "commit": pin,
-        "attempt": attempt,
-        "from": from_param,
-        "from_sha256": remote_sha,
-        "by": req.by,
-        "reason": req.reason,
-        "head": head,
-        "review": review,
-        "reviews": reviews,
-    });
-    let t_start = s.now();
-    let install_id = match start_remote(
-        s,
-        req.store_req,
-        id("host", &target_host.host),
-        request.clone(),
-        p,
-    ) {
-        Ok(id) => id,
-        Err(No("store_unreadable", _)) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
-                "store_unreadable",
-                json!("store_unreadable"),
-            );
-        }
-        Err(No(code, _)) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
                 "failed",
                 json!(code),
             );
         }
-    };
+    }
     let install_cmd = format!(
         "sh -c {} ap-deliver-pc {} {} {}",
         crate::check::quote(PC_INSTALL_SCRIPT),
@@ -5703,7 +5390,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         crate::check::quote(&pin),
     );
     let cwd = req.scratch.to_str().unwrap_or("/");
-    let t_build = s.now();
     let pushed = tailscale_ssh(
         s,
         &SshCall {
@@ -5721,98 +5407,34 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         let parts: Vec<&str> = line.split_whitespace().collect();
         let outcome = (*parts.get(1)?).to_owned();
         let code = (*parts.get(2)?).to_owned();
-        let backup = parts
-            .get(3)
-            .filter(|b| b.starts_with('/') && b.len() <= 400)
-            .map(|b| (*b).to_owned());
-        Some((ok, outcome, code, backup))
+        Some((ok, outcome, code))
     });
-    let build_seconds = if parsed.is_some() {
-        elapsed_secs(s.now(), t_build)
-    } else {
-        None
-    };
-    let (outcome, close_to, rec_to, close_code, backup, after_sha) = match parsed {
-        Some((true, ref o, _, backup)) if o == "installed" => (
-            "installed",
-            pin.clone(),
-            json!(pin),
-            Value::Null,
-            backup,
-            json!(local_sha),
-        ),
-        Some((_, ref o, code, backup)) if o == "failed_restored" => (
+    let (outcome, rec_to, close_code, after_sha) = match parsed {
+        Some((true, ref o, _)) if o == "installed" => {
+            ("installed", json!(pin), Value::Null, json!(local_sha))
+        }
+        Some((_, ref o, code)) if o == "failed_restored" => (
             "failed_restored",
-            from_param.clone(),
             json!(remote_commit),
             json!(code),
-            backup,
             json!(remote_sha),
         ),
-        Some((_, ref o, code, backup)) if o == "failed" => (
-            "failed",
-            "neither".to_owned(),
-            json!("neither"),
-            json!(code),
-            backup,
-            Value::Null,
-        ),
+        Some((_, ref o, code)) if o == "failed" => {
+            ("failed", json!("neither"), json!(code), Value::Null)
+        }
         _ => (
             "failed",
-            "neither".to_owned(),
             json!("neither"),
             json!(push_fail_code),
-            None,
             Value::Null,
         ),
     };
-    let mut close_p = json!({
-        "install": install_id,
-        "outcome": outcome,
-        "to": close_to,
-        "code": close_code,
-        "rollback_binary": backup,
-    });
-    if let Some(dur) = elapsed_secs(s.now(), t_start) {
-        close_p["duration_seconds"] = json!(dur);
-    }
-    if let Some(build) = build_seconds {
-        close_p["build_seconds"] = json!(build);
-    }
-    drop_nulls(&mut close_p);
-    let closed = apply_req(
-        s,
-        req.store_req,
-        "close_install",
-        format!("{request}.close"),
-        close_p,
-    )
-    .is_ok();
-    if closed {
-        make(
-            json!(remote_commit),
-            rec_to,
-            after_sha,
-            install_id,
-            outcome,
-            close_code,
-        )
-    } else {
-        make(
-            json!(remote_commit),
-            rec_to,
-            after_sha,
-            install_id,
-            "store_unreadable",
-            json!("store_unreadable"),
-        )
-    }
+    make(json!(remote_commit), rec_to, after_sha, outcome, close_code)
 }
 
 /// Pushes the local VPS `ont` binary to a remote checks account (`specs/ap/deliver.md` R62, R63).
-/// Returns the record's `pc` or `cloud` object; never changes VPS `end`, `code` or exit.
+/// Returns the record's `pc`, `pc_stage` or `cloud` object; never changes VPS `end`, `code` or exit.
 fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str) -> Value {
-    let default_repo = c.r["repository"].as_str().unwrap_or_default();
     push_remote_engine(
         s,
         &RemotePush {
@@ -5821,12 +5443,7 @@ fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str
             store_req: c.r,
             env: &c.env,
             scratch: Path::new(&c.state),
-            by: &c.by,
-            reason: &c.r["reason"],
-            default_repo,
-            enforce_timer_limits: c.r.get("by").is_none(),
             expected_pin: None,
-            close_dead_first: false,
         },
     )
 }
@@ -7760,7 +7377,6 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 let mr = match res {
                     "installed" | "same" => "ok",
                     "held" => "skipped",
-                    "suppressed" if scode == "attempt_exists" => "skipped",
                     "unreachable" => "expected_offline",
                     _ => "failed",
                 };
@@ -7981,7 +7597,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     {
         c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
     }
-    // The stage account takes the same bytes, with its own attempts, limits and record (R62).
+    // The stage account takes the same bytes as a plain copy, with its own record (R62).
     if ended
         && r.get("rollback").is_none()
         && let Some(stage) = c.pc_stage.clone()
@@ -9670,5 +9286,132 @@ mod pg_ddl_tests {
             marker_state("/dev/null/observatory-page.restart-pending"),
             MarkerState::Error
         );
+    }
+
+    // spec: specs/ap/deliver.md#R63
+    #[test]
+    fn r63_pc_install_script_refuses_bad_digest_or_version_without_replacing_old_file() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let root =
+            std::env::temp_dir().join(format!("ap-deliver-pc-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("ont");
+        let bin_str = bin.to_str().unwrap();
+        let old_commit = "0".repeat(40);
+        let new_commit = "2".repeat(40);
+        let old_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {old_commit}\\n'; fi\n"
+        )
+        .into_bytes();
+        let new_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {new_commit}\\n'; fi\n"
+        )
+        .into_bytes();
+        let wrong_ver_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {}\\n'; fi\n",
+            "1".repeat(40)
+        )
+        .into_bytes();
+        let run_script = |stdin_bytes: &[u8], want_sha: &str, want_commit: &str| {
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    PC_INSTALL_SCRIPT,
+                    "ap-deliver-pc",
+                    bin_str,
+                    want_sha,
+                    want_commit,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        let dir_names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        std::fs::write(&bin, &old_bytes).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Cut/truncated copy (wrong digest) leaves old file in place with no temp or backup.
+        let (ok, out) = run_script(&new_bytes[..12], &digest(&new_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored sha256_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2. Wrong --version leaves old file in place with no temp or backup.
+        let (ok, out) = run_script(&wrong_ver_bytes, &digest(&wrong_ver_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored version_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2b. `--version` printing the right commit while exiting non-zero leaves old file in place.
+        let crash_ver_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {new_commit}\\n'; exit 1; fi\n"
+        )
+        .into_bytes();
+        let (ok, out) = run_script(&crash_ver_bytes, &digest(&crash_ver_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored version_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2c. Probe script also ignores `--version` output when `--version` exits non-zero.
+        let probe_bin = root.join("probe-ont");
+        std::fs::write(&probe_bin, &crash_ver_bytes).unwrap();
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe_out = Command::new("sh")
+            .args([
+                "-c",
+                PC_PROBE_SCRIPT,
+                "ap-deliver-pc-probe",
+                probe_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(probe_out.status.success(), "{probe_out:?}");
+        let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+        assert!(
+            probe_stdout.ends_with("VERSION \n"),
+            "probe must clear version on non-zero exit: {probe_stdout:?}"
+        );
+        let _ = std::fs::remove_file(&probe_bin);
+
+        // 3. Matching digest and --version replaces old file atomically with no backup.
+        let (ok, out) = run_script(&new_bytes, &digest(&new_bytes), &new_commit);
+        assert!(ok && out.trim() == "RESULT installed ok", "{out}");
+        assert_eq!(std::fs::read(&bin).unwrap(), new_bytes);
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(dir_names(), ["ont"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
