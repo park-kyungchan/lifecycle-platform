@@ -120,7 +120,7 @@ OWNER_RULES = (
     ("AGENTS.md", "what only the user can accept", ("only the user", "cannot be undone", "sign in", "pay", "change the goal")),
     ("AGENTS.md", "an approval covers only the act it names", ("an approval covers only", "act", "target", "covers only what can be undone")),
     ("AGENTS.md", "hard-to-undo changes get a reviewed design", ("hard to undo", "policy file", "whole host", "reviewed design")),
-    ("AGENTS.md", "Opus 5.6 counsel before a decision", ("intent", "design", "plan", "deployment", "whole host", "counsel", "opus 5.6", "`claude-print`", "gemini gives no counsel", "`agy-print`")),
+    ("AGENTS.md", "Opus 5.6 counsel before a decision", ("intent", "design", "plan", "deployment", "whole host", "counsel", "opus 5.6", "`claude-print`", "gemini gives no counsel", "`agy-print`", "whose right result is already written")),
     ("skills/lead/SKILL.md", "policy and whole-host designs are reviewed", ("reviewed design", "policy file", "whole host")),
     ("skills/lead/SKILL.md", "a counsel does not replace the user's word", ("counsel", "never stands in for the user")),
     ("skills/lead/references/forms.md", "confirmations come as typed messages", ("confirmation", "cannot be undone", "message that the user types", "never through a question dialog")),
@@ -133,6 +133,8 @@ OWNER_RULES = (
     ("skills/claude-print/SKILL.md", "a headless prompt is not recorded as the user's words", ("AP_REQUEST_SKIP=1", "words of the user")),
     ("skills/claude-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
     ("skills/agy-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
+    ("skills/report/SKILL.md", "no credential and no private data in a report", ("never show", "credential", "private data")),
+    ("runtime-references/CLOUD-CREDITS.md", "a creative tool only when the user names it", ("creative studio tools", "only when the user names", "never for a screen")),
 )
 for name, rule, words in OWNER_RULES:
     if not any(all(w.lower() in line.lower() for w in words) for line in texts.get(name, "").splitlines()):

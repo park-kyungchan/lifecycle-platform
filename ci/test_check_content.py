@@ -121,7 +121,8 @@ class RetiredNames(Scratch, unittest.TestCase):
     """A file of content/ that names a removed skill or path fails, with its file and line."""
 
     def test_a_retired_skill_or_path_fails(self):
-        for name in ("lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions"):
+        for name in ("lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions",
+                     "google-ultra", "egress-tunnel", "lifecycle-tutor", "TASK-DIRECTORY", "NAMING.md"):
             with self.subTest(name=name):
                 root = self.fixture()
                 line = self.append(root, f"See {name} for the rest.")
@@ -231,6 +232,8 @@ class OwnerRules(Scratch, unittest.TestCase):
                                   ("skills/lead/SKILL.md", "never stands in for the user", "a counsel does not replace the user's word"),
                                   ("skills/lead/references/forms.md", "never through a question dialog", "confirmations come as typed messages"),
                                   ("skills/lead/references/forms.md", "These always block", "what always blocks a change"),
+                                  ("skills/report/SKILL.md", "Never show a credential", "no credential and no private data in a report"),
+                                  ("runtime-references/CLOUD-CREDITS.md", "Creative studio tools", "a creative tool only when the user names it"),
                                   ("skills/claude-print/SKILL.md", "is not optional", "a headless prompt is not recorded as the user's words")):
             with self.subTest(rule=rule):
                 root = self.fixture()
@@ -247,6 +250,7 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
             ("AGENTS.md", "in a fresh run that did not write the change", "in any run", "the reviewer is always Opus 5.6 in a fresh run"),
             ("AGENTS.md", "and a change that the reviewer reports as weakening a gate file needs the owner's word for that head", "on any pull request", "the reviewer is always Opus 5.6 in a fresh run"),
+            ("AGENTS.md", " and whose right result is already written", "", "Opus 5.6 counsel before a decision"),
             ("AGENTS.md", " Gemini gives no counsel; `agy-print` is for checking facts, not counsel.", "", "Opus 5.6 counsel before a decision"),
         )
         for name, old, new, rule in cases:

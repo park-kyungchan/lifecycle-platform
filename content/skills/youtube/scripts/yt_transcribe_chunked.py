@@ -6,7 +6,7 @@ Each chunk is one request with videoMetadata startOffset/endOffset; results are 
 (resumable: an existing chunk file is skipped), then merged. Appends one JSON line per chunk to
 <outdir>/cost.jsonl (tokens, seconds, estimated USD). Never prints credentials.
 
-  yt_transcribe_chunked.py --url URL --duration 27603 --outdir DIR [--chunk-min 30]
+  yt_transcribe_chunked.py --url URL --duration 27603 --outdir DIR [--chunk-min 15]
         [--concurrency 4] [--only 1,2] [--fps 0.2] [--resolution medium] [--merge-only]
 """
 import argparse, concurrent.futures, json, os, subprocess, sys, threading, time, urllib.error, urllib.request

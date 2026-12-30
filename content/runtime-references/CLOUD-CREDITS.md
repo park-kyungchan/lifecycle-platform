@@ -6,6 +6,7 @@ Read this when work shall run on the Google subscription or the cloud credits, o
 
 - `ap status --quota --text` shows the windows, `ont render <<< '{"view":"credit_pools"}'` the credits with their last day. The rolling windows of the subscription (Helium in bulk) come before metered credits, and among credits the one that ends first. Colab only when that view lists it.
 - Do not ask `gcloud billing budgets` for a balance: it hangs on a question. In an Antigravity session put `HOME=/root` before `gcloud` and `rclone`, or they find no login.
+- Creative studio tools: only when the user names the tool for the task; never for a screen, a page, a picture or a 3D asset of ours.
 
 ## Batch jobs
 
