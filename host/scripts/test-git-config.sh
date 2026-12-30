@@ -50,7 +50,7 @@ rewrite() {
       -e "s|/var/lib/agent-platform/private/pupil-terms/roster\*\.json|$scratch/roster/students-*.json|g" \
       "$1" >"$2"
 }
-for file in work clones lessons system; do
+for file in clones lessons system; do
   rewrite "$repo_root/git/$file.gitconfig" "$scratch/lib/$file.gitconfig"
 done
 for hook in pre-commit pre-push; do
@@ -131,9 +131,9 @@ refused_with() { # description, expected line pattern, expected number of lines
 # --- 1. matching: Git's own includeIf ------------------------------------------
 new_ws
 pass_if "ws repository: hooksPath" equals "$(git -C "$ws" config --get core.hooksPath)" "$scratch/lib/hooks"
-pass_if "ws repository: push.default" equals "$(git -C "$ws" config --get push.default)" upstream
+pass_if "ws repository: no push.default" equals "$(git -C "$ws" config --get push.default || true)" ""
 pass_if "ws repository: scope is the system file's include" \
-  equals "$(git -C "$ws" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+  equals "$(git -C "$ws" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
 stage "$ws" note.txt 'a line with Zelda Quillfeather in it'
 commit_try "$ws"
 refused_with "ws repository holds a term" '^private_term_staged@note.txt: 1 added lines' 1
@@ -203,8 +203,8 @@ for any_name in "$scratch/work/other-demo" "$scratch/root-workspace/work/academy
     "$scratch/root-workspace/work/learning/program" "$scratch/root-workspace/work/edu-lessons-2" \
     "$scratch/root-workspace/archive/edu-finished/repo" "$scratch/root-workspace/archive/ws-finished"; do
   make_repo "$any_name"
-  pass_if "any name $any_name: scope is work.gitconfig" \
-    equals "$(git -C "$any_name" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+  pass_if "any name $any_name: scope is clones.gitconfig" \
+    equals "$(git -C "$any_name" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
   stage "$any_name" note.txt 'Zelda Quillfeather'
   commit_try "$any_name"
   refused_with "any name $any_name holds a term" '^private_term_staged@note.txt: 1 added lines' 1
@@ -227,8 +227,6 @@ for task_dir in ws-v4 ap-v4 ont-v4 mem-v4; do
   make_repo "$scratch/root-workspace/work/$task_dir"
   pass_if "root-workspace $task_dir: hooksPath" \
     equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get core.hooksPath)" "$scratch/lib/hooks"
-  pass_if "root-workspace $task_dir: push.default" \
-    equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get push.default)" upstream
 done
 rw_clone="$scratch/root-workspace/platforms/lifecycle-platform"
 make_repo "$rw_clone"
@@ -247,13 +245,8 @@ pass_if "system file: the scopes, in this order" \
   "/home/palantirkc/work/ /home/palantirkc/platforms/ /root/workspace/work/ /root/workspace/archive/ /root/workspace/platforms/ /root/workspace/work/edu-lessons/"
 pass_if "hook pre-commit is executable" test -x "$repo_root/git/hooks/pre-commit"
 pass_if "hook pre-push is executable" test -x "$repo_root/git/hooks/pre-push"
-pass_if "work file has push.default upstream" \
-  equals "$(git config --file "$repo_root/git/work.gitconfig" --get push.default)" upstream
 pass_if "clones file has no push.default" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get push.default || true)" ""
-pass_if "work file sets roster*.json" \
-  equals "$(git config --file "$repo_root/git/work.gitconfig" --get agents.roster)" \
-  "/var/lib/agent-platform/private/pupil-terms/roster*.json"
 pass_if "clones file sets roster*.json" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get agents.roster)" \
   "/var/lib/agent-platform/private/pupil-terms/roster*.json"
@@ -1019,10 +1012,8 @@ for studio_repo in "$scratch/work/studio-x" "$scratch/root-workspace/work/studio
   make_repo "$studio_repo"
   pass_if "studio scope $studio_repo: hooksPath" \
     equals "$(git -C "$studio_repo" config --get core.hooksPath || true)" "$scratch/lib/hooks"
-  pass_if "studio scope $studio_repo: push.default" \
-    equals "$(git -C "$studio_repo" config --get push.default || true)" upstream
-  pass_if "studio scope $studio_repo: scope is work.gitconfig" \
-    equals "$(git -C "$studio_repo" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+  pass_if "studio scope $studio_repo: scope is clones.gitconfig" \
+    equals "$(git -C "$studio_repo" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
 done
 
 studio_ws="$scratch/work/studio-x"

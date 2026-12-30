@@ -6,13 +6,13 @@
 # whatever its name; only edu-lessons, whose rows are the pupils' own and which
 # has no remote, is taken out again by the last lines.
 [includeIf "gitdir:/home/palantirkc/work/"]
-	path = /usr/local/lib/agents-git/work.gitconfig
+	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/home/palantirkc/platforms/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/work/"]
-	path = /usr/local/lib/agents-git/work.gitconfig
+	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/archive/"]
-	path = /usr/local/lib/agents-git/work.gitconfig
+	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/platforms/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/work/edu-lessons/"]
