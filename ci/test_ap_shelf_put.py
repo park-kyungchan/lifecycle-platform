@@ -349,13 +349,13 @@ class ApShelfPutTest(unittest.TestCase):
         dest.write_bytes(g.stdout)
         return len(g.stdout), hashlib.md5(g.stdout).hexdigest()
 
-    # spec: specs/ap/shelf.md#R12
     # spec: specs/ap/shelf.md#R13
-    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R14
     # spec: specs/ap/shelf.md#R16
     # spec: specs/ap/shelf.md#R17
-    # spec: specs/ap/shelf.md#R19
+    # spec: specs/ap/shelf.md#R18
     # spec: specs/ap/shelf.md#R20
+    # spec: specs/ap/shelf.md#R21
     def test_roundtrip_put_find_get_into_and_back(self):
         u = self._make_work_unit("rich-unit", heading="한글 Alpha Project", rich=True)
         orig_snap = _tree_snapshot(u)
@@ -412,8 +412,8 @@ class ApShelfPutTest(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("target_exists", berr2)
 
-    # spec: specs/ap/shelf.md#R13
-    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R16
     def test_put_preview_gate_and_no_overwrite(self):
         u = self._make_work_unit("preview-unit", heading="Preview")
         p1, p2, p3, p4 = self._fake_clock_patches()
@@ -457,7 +457,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual(obj_file.read_bytes(), b"EXISTING-OBJECT")
         self.assertTrue(u2.exists())
 
-    # spec: specs/ap/shelf.md#R18
+    # spec: specs/ap/shelf.md#R19
     def test_crash_recovery_after_every_card_state(self):
         for crash_state in ("sending", "proved", "aside_moved", "aside_unmoved", "deleting"):
             with self.subTest(crash_state=crash_state):
@@ -518,7 +518,7 @@ class ApShelfPutTest(unittest.TestCase):
                 finally:
                     shutil.rmtree(case_tmp, ignore_errors=True)
 
-    # spec: specs/ap/shelf.md#R16
+    # spec: specs/ap/shelf.md#R17
     def test_aside_file_changed_reverts_to_stayed(self):
         u = self._make_work_unit("chg-unit", heading="Changed")
         orig_rename = self.shelf.rename_noreplace
@@ -536,7 +536,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue(u.exists())
         self.assertEqual(list(self._latest_cards().values())[0]["state"], "stayed")
 
-    # spec: specs/ap/shelf.md#R16
+    # spec: specs/ap/shelf.md#R17
     def test_aside_file_added_reverts_to_stayed(self):
         u = self._make_work_unit("add-unit", heading="Added")
         orig_rename = self.shelf.rename_noreplace
@@ -555,7 +555,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue((u / "extra.txt").exists())
         self.assertEqual(list(self._latest_cards().values())[0]["state"], "stayed")
 
-    # spec: specs/ap/shelf.md#R16
+    # spec: specs/ap/shelf.md#R17
     def test_aside_file_opened_reverts_to_stayed(self):
         u = self._make_work_unit("open-unit", heading="Opened")
         orig_rename = self.shelf.rename_noreplace
@@ -587,7 +587,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue(u.exists())
         self.assertEqual(list(self._latest_cards().values())[0]["state"], "stayed")
 
-    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R16
     def test_corrupt_one_byte_on_drive_keeps_local(self):
         u = self._make_work_unit("corrupt-unit", heading="Corrupt")
         snap = _tree_snapshot(u)
@@ -608,7 +608,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue(u.exists())
         self.assertEqual(_tree_snapshot(u), snap)
 
-    # spec: specs/ap/shelf.md#R16
+    # spec: specs/ap/shelf.md#R17
     def test_old_place_taken_while_aside_cards_both(self):
         u = self._make_work_unit("taken-unit", heading="Taken")
         orig_rename = self.shelf.rename_noreplace
@@ -630,8 +630,8 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue((u / "newcomer.txt").exists())
         self.assertTrue(Path(card["moves"][0]["new"]).exists())
 
-    # spec: specs/ap/shelf.md#R16
-    # spec: specs/ap/shelf.md#R18
+    # spec: specs/ap/shelf.md#R17
+    # spec: specs/ap/shelf.md#R19
     def test_object_missing_on_drive_before_delete(self):
         u = self._make_work_unit("gone-obj-unit", heading="MissingObj")
         orig_rename = self.shelf.rename_noreplace
@@ -675,7 +675,7 @@ class ApShelfPutTest(unittest.TestCase):
         finally:
             shutil.rmtree(case_tmp, ignore_errors=True)
 
-    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R16
     def test_drive_full_or_away_keeps_local(self):
         u = self._make_work_unit("full-unit", heading="DriveFull")
         snap = _tree_snapshot(u)
@@ -693,10 +693,10 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertIn("remote_failed", err)
         self.assertTrue(u.exists())
 
-    # spec: specs/ap/shelf.md#R12
-    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R13
     # spec: specs/ap/shelf.md#R16
     # spec: specs/ap/shelf.md#R17
+    # spec: specs/ap/shelf.md#R18
     def test_disk_full_while_writing_card(self):
         for fail_state in ("sending", "proved", "aside", "deleting", "gone"):
             with self.subTest(fail_state=fail_state):
@@ -751,7 +751,7 @@ class ApShelfPutTest(unittest.TestCase):
                 finally:
                     shutil.rmtree(case_tmp, ignore_errors=True)
 
-    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R15
     def test_by_mtime_and_pass_refuses_it(self):
         # Old mtime, fresh ctime (created and removed a hard link)
         old_u = self._make_work_unit("old-mtime", heading="OldMtime", age_days=10)
@@ -785,7 +785,7 @@ class ApShelfPutTest(unittest.TestCase):
         r = self._run_cli("pass", "--by-mtime")
         self.assertEqual(r.returncode, 2)
 
-    # spec: specs/ap/shelf.md#R20
+    # spec: specs/ap/shelf.md#R21
     def test_get_refuses_unsafe_members(self):
         cases = [
             ("abs", [("/etc/passwd", "file", b"root\n", None)]),
@@ -842,7 +842,7 @@ class ApShelfPutTest(unittest.TestCase):
                 self.assertIn("member_unsafe", err)
                 self.assertFalse(dest.exists())
 
-    # spec: specs/ap/shelf.md#R21
+    # spec: specs/ap/shelf.md#R22
     def test_pass_quiet_stop_lock_limit_and_grouping(self):
         u1 = self._make_work_unit("g1", heading="One")
         u2 = self._make_work_unit("g2", heading="Two")
@@ -912,8 +912,8 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual(rc, 0, gerr)
         self.assertTrue((rest / gone_cards[0]["paths"][0].lstrip("/")).exists())
 
-    # spec: specs/ap/shelf.md#R19
-    # spec: specs/ap/shelf.md#R22
+    # spec: specs/ap/shelf.md#R20
+    # spec: specs/ap/shelf.md#R23
     def test_no_secret_or_session_leak_and_find_limit(self):
         # Claude session fixture
         proj = self.root / "root/.claude/projects/-tmp-safe"
@@ -980,7 +980,7 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual(len(lines_out), 21)
         self.assertIn("5 more", lines_out[-1])
 
-    # spec: specs/ap/shelf.md#R13
+    # spec: specs/ap/shelf.md#R14
     def test_put_row_limit_bytes(self):
         u1 = self._make_work_unit("lim1", heading="L1")
         u2 = self._make_work_unit("lim2", heading="L2")
