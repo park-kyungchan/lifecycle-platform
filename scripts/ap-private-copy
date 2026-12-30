@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Nightly encrypted copy of data that exists once, to gdrive-lifecycle:vps-private-copy-enc.
 
-Reads sets from host/private-copy.json (copy, left_out), verifies each upload by fetching,
+Reads sets from host/private-copy.json (copy, left_out) and adds one for each program with copy "private"
+(host/programs.json), leaves out every directory named real, verifies each upload by fetching,
 decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, prunes only
 older archives matching its own name pattern after verification, holds an exclusive lock file
-(exiting 4 when another run holds it), and exits 1 after copying if any live directory (a file
-outside .git, node_modules, target, .venv, wt changed in the last 14 days, or unreadable)
-directly below work or tools has no owner rule. Prints counts and hashes only for copied data,
+(exiting 4 when another run holds it), and exits 1 after copying if a directory directly below
+work or archive that holds a file (outside .git, node_modules, target, .venv, wt) or cannot be read, or one
+below tools where such a file changed in the last 14 days, has no owner rule. Prints counts and hashes only for copied data,
 never a file name or content below edu-lessons or academy trees.
 """
 import argparse, errno, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time
@@ -18,7 +19,7 @@ DEFAULT_BACKUP_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_DEST = "gdrive-lifecycle:vps-private-copy-enc"
 DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
 DEFAULT_SECRET, DEFAULT_PROJECT, DEFAULT_KEEP = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46", 14
-DEFAULT_WORK_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/tools"
+DEFAULT_WORK_ROOT, DEFAULT_ARCHIVE_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/archive", "/root/workspace/tools"
 MAX_SET_BYTES = 500 * 1024 * 1024
 GAP_LIVE_SECONDS = 14 * 86400
 GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
@@ -57,8 +58,16 @@ def _load_live_copy():
     return mod
 
 
+def _walk(root: str, on_err):
+    """os.walk without any directory named real: private rows that never leave this host (host/programs.json)."""
+    for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+        ds[:] = [x for x in ds if x.lower() != "real" or os.path.islink(os.path.join(d, x))]
+        yield d, ds, fs
+
+
 def _overlaps_forbidden(path: str) -> bool:
     for cand in (os.path.normpath(path), os.path.realpath(path)):
+        if "real" in cand.lower().split("/"): return True
         prefix = cand.rstrip("/") + "/"
         if any(cand == f or cand.startswith(f + "/") or f.startswith(prefix) for f in FORBIDDEN):
             return True
@@ -86,7 +95,7 @@ def _tree_bytes(root: str) -> tuple[int, bool]:
     def on_err(_exc: OSError) -> None:
         nonlocal failed
         failed = True
-    for d, _ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+    for d, _ds, fs in _walk(root, on_err):
         for n in fs:
             p = os.path.join(d, n)
             try:
@@ -103,7 +112,7 @@ def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
     def on_err(_exc: OSError) -> None:
         nonlocal failed
         failed = True
-    for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+    for d, ds, fs in _walk(root, on_err):
         for n in sorted(fs) + sorted(x for x in ds if os.path.islink(os.path.join(d, x))):
             p = os.path.join(d, n)
             try:
@@ -151,6 +160,21 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
             raise CopyError("config_invalid")
         left_out[_validate_path(p, check_forbidden=False)] = reason_s
     return copy_sets, left_out
+
+
+def add_program_sets(copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str], programs: tuple, archive_root: str) -> None:
+    """Add a set for each program with copy "private": its homes that no set copies and left_out does not name, and,
+    unless its first home is left out, its finished outcomes in the archive."""
+    named = {p for trees, _ in copy_sets.values() for p in trees} | set(left_out)
+    for row in programs:
+        if row.copy != "private": continue
+        trees = [_validate_path(h) for h in row.homes if h not in named]
+        if row.directory not in left_out and os.path.isdir(archive_root):
+            trees += sorted(e.path for e in os.scandir(archive_root)
+                            if e.is_dir(follow_symlinks=False) and e.path not in named and (e.name == row.name or e.name.startswith(row.name + "-")))
+        if not trees: continue
+        if row.name in copy_sets: raise CopyError("program_set_named_twice")
+        copy_sets[row.name] = (trees, [])
 
 
 def _load_recipient(path: str) -> str:
@@ -359,26 +383,37 @@ def _acquire_lock(path: str) -> int | None:
         raise CopyError("lock_failed")
 
 
-def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str]) -> list[str]:
+def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str],
+              archive_root: str | None = None, programs: tuple = ()) -> list[str]:
+    """Entries of work, archive and tools that no copy takes and nobody named; a name left out in work is so once finished."""
     live_copy = _load_live_copy()
+    work, archive = os.path.normpath(work_root), os.path.normpath(archive_root) if archive_root else None
     covered = [p for trees, _ in copy_sets.values() for p in trees] + list(left_out)
+    if archive:
+        covered += [os.path.join(archive, os.path.basename(p)) for p in left_out if os.path.dirname(p) == work]
+    closed = frozenset(covered)
     covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
     cutoff = time.time() - GAP_LIVE_SECONDS
     gaps: list[str] = []
-    for root, is_work in ((work_root, True), (tools_root, False)):
+    for root in (work_root, *([archive_root] if archive_root else []), tools_root):
         if not os.path.isdir(root): raise CopyError(f"gap_root_missing: {root}")
         norm_root = os.path.normpath(root)
         try: entries = sorted(os.scandir(norm_root), key=lambda e: e.name)
         except OSError: raise CopyError(f"gap_root_unreadable: {root}")
+        own = norm_root in (work, archive)
         for entry in entries:
             full = os.path.normpath(entry.path)
             try:
-                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False): continue
+                loose = norm_root == archive and entry.is_file(follow_symlinks=False) and live_copy.excluded(entry.name, False)
+                if not loose and (entry.is_symlink() or not entry.is_dir(follow_symlinks=False)): continue
             except OSError:
                 gaps.append(full); continue
-            if (is_work and live_copy.allowed_work_root(entry.name)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
+            if (own and not loose and live_copy.takes(full, work, programs, closed)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
                 continue
-            if _dir_is_live(full, cutoff):
+            owner = live_copy.table.outcome_of(programs, entry.name) if norm_root == archive else None
+            if owner is not None and owner.copy == "private" and owner.directory in left_out:
+                continue
+            if loose or _dir_is_live(full, 0.0 if own else cutoff):
                 gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
     return gaps
 
@@ -387,7 +422,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of data that exists once.")
     for flag, default in (("--config", str(DEFAULT_CONFIG)), ("--recipient", None), ("--dest", DEFAULT_DEST),
                           ("--secret", DEFAULT_SECRET), ("--project", DEFAULT_PROJECT),
-                          ("--work-root", DEFAULT_WORK_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT),
+                          ("--work-root", DEFAULT_WORK_ROOT), ("--archive-root", DEFAULT_ARCHIVE_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT),
+                          ("--programs", str(HERE.parent / "host" / "programs.json")),
                           ("--lock-file", DEFAULT_LOCK)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--keep", type=int, default=DEFAULT_KEEP)
@@ -398,6 +434,10 @@ def main(argv: list[str] | None = None) -> int:
         print("private-copy: invalid_args", file=sys.stderr); return 2
     try:
         copy_sets, left_out = load_config(opts.config)
+        table = _load_live_copy().table
+        try: programs = table.load(opts.programs)
+        except table.ProgramsError as exc: raise CopyError(str(exc))
+        add_program_sets(copy_sets, left_out, programs, os.path.normpath(opts.archive_root))
         if opts.recipient is None:
             opts.recipient = _load_recipient(os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG))
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
@@ -413,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         for name in chosen:
             try: print(copy_set(name, *copy_sets[name], opts))
             except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
-        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out)
+        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs)
         except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
         if gaps:
             print(f"private-copy: gap {len(gaps)} uncovered: {', '.join(gaps)}", file=sys.stderr)

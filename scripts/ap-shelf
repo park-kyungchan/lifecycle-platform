@@ -700,7 +700,11 @@ def load_held_paths():
     if not isinstance(data, dict) or set(data.keys()) != {"schema_version", "held"}:
         return (), False
     sv, items = data["schema_version"], data["held"]
-    if type(sv) is not int or sv != 1 or not isinstance(items, list) or len(items) > HELD_PATHS_MAX_ENTRIES:
+    if type(sv) is not int or sv != 1 or not isinstance(items, list):
+        return (), False
+    if len(items) > HELD_PATHS_MAX_ENTRIES:
+        sys.stderr.write(f"ap-shelf: held_paths_over_limit: held-paths.json names {len(items)} paths and the shelf reads "
+                         f"at most {HELD_PATHS_MAX_ENTRIES}: every unit stays (protected) until paths are taken out\n")
         return (), False
     out = []
     cache = {"parents": {}}
@@ -1980,6 +1984,8 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
         if not stat.S_ISDIR(pst.st_mode):
             info["path_bad"] = True
             continue
+        if os.path.basename(part).lower() == "real":
+            info["name_prot"] = True
         stack = [(part, False)]
         while stack:
             cur, in_git = stack.pop()
@@ -2009,6 +2015,8 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
                         info["run_jsons" if e.name.endswith(".run.json") else "jsonls"].append(e.path)
                     continue
                 if stat.S_ISDIR(est.st_mode):
+                    if e.name.lower() == "real":  # private rows of a program: they never leave this host
+                        info["name_prot"] = True
                     stack.append((e.path, in_git or e.name == ".git"))
                 elif stat.S_ISREG(est.st_mode):
                     if est.st_nlink != 1:

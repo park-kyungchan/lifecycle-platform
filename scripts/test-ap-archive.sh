@@ -811,6 +811,7 @@ test_task_dirs_plan_upload_verify_and_prune() {
   mkdir -p "$work" "$t/proc-td" "$t/git-remotes"; seed_held "$td_state"; local td_held_before; td_held_before=$(held_snap "$td_state")
   # 1. Eligible old dir (with a skipped symlink inside)
   mk "$work/eligible-old/notes.txt" 'eligible content' "$old8"
+  mk "$work/has-real/try/a/real/rows.json" 'private rows' "$old8"
   ln -s /etc/hostname "$work/eligible-old/ext-link"
   # 2. Eligible old dir with a clean pushed git repo
   mkdir -p "$work/eligible-git/wt"

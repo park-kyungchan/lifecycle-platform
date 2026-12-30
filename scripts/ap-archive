@@ -4496,6 +4496,8 @@ def task_dir_files(dir_path, root_real, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
+                if e.name.lower() == "real":  # private rows of a program: they never leave this host
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:

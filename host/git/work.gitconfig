@@ -1,5 +1,5 @@
-# Included by /etc/gitconfig for the task directories ws-*, ap-*, ont-*, mem-*
-# and studio-* under the work directory. Installed as /usr/local/lib/agents-git/work.gitconfig.
+# Included by /etc/gitconfig for every repository below the work directory and
+# the archive. Installed as /usr/local/lib/agents-git/work.gitconfig.
 [core]
 	hooksPath = /usr/local/lib/agents-git/hooks
 [push]

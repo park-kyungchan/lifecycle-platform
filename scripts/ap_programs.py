@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Read the table of programs, host/programs.json: what a program is, where it lives, which nightly copy takes it.
+
+Shared by scripts/ap-live-copy (rows with copy "open") and scripts/ap-private-copy (rows with copy "private").
+A row holds name, directory (its home), also (further homes), intent (its key in the store), repositories, data
+(whose data it holds: pupils, owner or none) and copy. Every home has one row; a finished outcome lies in the archive
+as <program>-<outcome> and stays with its program. Raises ProgramsError with a code and never a path or a row.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+from pathlib import Path
+
+HOST = Path(os.path.realpath(__file__)).parent.parent / "host"
+TABLE = HOST / "programs.json"
+PRIVATE = HOST / "private-copy.json"
+NAME_RE = re.compile(r"[a-z][a-z0-9]*")
+DATA, COPY = ("pupils", "owner", "none"), ("open", "private")
+
+
+class ProgramsError(Exception):
+    """The table cannot be used; str() is a code."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Program:
+    name: str
+    directory: str
+    also: tuple[str, ...]
+    intent: str
+    repositories: tuple[str, ...]
+    data: str
+    copy: str
+
+    @property
+    def homes(self) -> tuple[str, ...]:
+        return (self.directory, *self.also)
+
+
+def _home(path: object) -> bool:
+    return isinstance(path, str) and path.startswith("/") and path != "/" and path == os.path.normpath(path)
+
+
+def load(path: str | os.PathLike[str] = TABLE) -> tuple[Program, ...]:
+    try: rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError): raise ProgramsError("programs_unreadable")
+    if not isinstance(rows, list) or not rows: raise ProgramsError("programs_invalid")
+    keys, out, homes = {f.name for f in dataclasses.fields(Program)}, [], set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != keys: raise ProgramsError("programs_invalid")
+        if not all(isinstance(row[k], list) and all(isinstance(v, str) and v for v in row[k]) for k in ("also", "repositories")):
+            raise ProgramsError("programs_invalid")
+        if not (isinstance(row["name"], str) and NAME_RE.fullmatch(row["name"]) and isinstance(row["intent"], str) and row["intent"]):
+            raise ProgramsError("programs_invalid")
+        if row["data"] not in DATA or row["copy"] not in COPY: raise ProgramsError("programs_invalid")
+        program = Program(**{k: tuple(v) if isinstance(v, list) else v for k, v in row.items()})
+        if not all(_home(h) for h in program.homes): raise ProgramsError("programs_invalid")
+        if homes.intersection(program.homes) or len(set(program.homes)) != len(program.homes) or any(p.name == program.name for p in out):
+            raise ProgramsError("programs_named_twice")
+        homes.update(program.homes)
+        out.append(program)
+    return tuple(out)
+
+
+def home_of(programs: tuple[Program, ...], path: str) -> Program | None:
+    """The program that has `path` itself as a home."""
+    return next((p for p in programs if path in p.homes), None)
+
+
+def outcome_of(programs: tuple[Program, ...], name: str) -> Program | None:
+    """The program whose finished work the archive holds under `name`: <program> or <program>-<outcome>."""
+    return next((p for p in programs if name == p.name or name.startswith(p.name + "-")), None)
+
+
+def private_paths(path: str | os.PathLike[str] = PRIVATE) -> frozenset[str]:
+    """Every tree host/private-copy.json copies or names as left out; the open copy takes none of them."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return frozenset(os.path.normpath(p) for p in [*data["left_out"], *(t for s in data["copy"].values() for t in s["trees"])])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError): raise ProgramsError("private_config_unreadable")

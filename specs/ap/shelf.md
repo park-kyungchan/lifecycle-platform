@@ -23,7 +23,9 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
   an unreadable or unparseable file there keeps the whole `claude` row with reason `proc`), a busy corpus/dump lock, or an unfinished non-empty `-wal` log.
 - R6: Gate rule 4 (`named`) rejects any unit whose path (or path prefix) is named in a systemd unit or timer, cron file, `/root/.claude/settings.json`, or a symlink in `/usr/local/bin` or `/root/.local/bin`, or when any existing source cannot be read.
 - R7: Gate rule 5 (`protected`) rejects any unit with a protected word (`edu`, `phone`, `acad`, `academy`, `education`, `studio`, `music`, `private`, `art`, and `student`, `pupil`, `lesson`, `roster`, `dailytest`, `alimtalk`, each also with a trailing `s`) in any path inside it, in the remotes or config of any repository inside it, or in a session's working directories;
+  or with a directory named `real` (any case, any depth);
   or matching `held-paths.json` or `protected-worktrees.json`;
+  or when `held-paths.json` names more than 200 paths (then every unit stays, and stderr says `held_paths_over_limit` with both numbers);
   or when those files or a session's metadata cannot be read.
 - R8: Gate rule 6 (`store`) rejects any unit matched by an active hold, unresolved hold, or open intent or unit in the store, or when the store cannot be read.
 - R9: Gate rule 7 (`git`) rejects any unit containing a repository (normal, bare, or linked worktree), clean or not; a work directory without a repository may go although its files are not on GitHub, because Drive holds them then (`docs/storage-policy.md`).

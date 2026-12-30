@@ -4,6 +4,7 @@ Synthetic filesystem tree only; no real session contents, names, or paths.
 """
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -340,6 +341,18 @@ class TestApShelfPlan(unittest.TestCase):
         self.assertEqual(self._by_name(self._plan(row="work"), "held-unit")["reason"], "protected")
         held_file.write_text(json.dumps({"schema_version": 1, "held": []}), encoding="utf-8")
         self.assertTrue(self._by_name(self._plan(row="work"), "held-unit")["go"])
+        # More than 200 held paths: nothing leaves, and the reason is said
+        held_file.write_text(json.dumps({"schema_version": 1, "held": [f"/root/workspace/work/h{i}" for i in range(201)]}), encoding="utf-8")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(self._by_name(self._plan(row="work"), "held-unit")["reason"], "protected")
+        self.assertIn("held_paths_over_limit: held-paths.json names 201 paths and the shelf reads at most 200", err.getvalue())
+        held_file.write_text(json.dumps({"schema_version": 1, "held": []}), encoding="utf-8")
+        # A directory named real, at any depth or as the unit itself
+        for name in ("has-real/try/x/real", "has-real-2/Real", "real"):
+            self._make_work(name)
+            self.assertEqual(self._by_name(self._plan(row="work"), name.split("/")[0])["reason"], "protected", name)
+        self._make_work("surreal")
+        self.assertTrue(self._by_name(self._plan(row="work"), "surreal")["go"])
         # protected-worktrees.json
         self._make_work("pwt-unit")
         wt_file = self.root / "etc/agent-platform/protected-worktrees.json"

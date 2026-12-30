@@ -138,11 +138,15 @@ class PrivateCopyTest(unittest.TestCase):
         self.rclone_log = self.root / "rclone.log"
         self.work = self.root / "work"
         self.tools = self.root / "tools"
+        self.archive = self.root / "archive"
+        self.programs = self.root / "programs.json"
         self.edu = self.work / "edu-lessons"
         self.small = self.root / "small-tree"
         self.edu.mkdir(parents=True)
         self.small.mkdir(parents=True)
         self.tools.mkdir(parents=True)
+        self.archive.mkdir()
+        self.write_programs(host="open")
         self.secret_fname = "confidential-lesson-name-9876.txt"
         (self.edu / self.secret_fname).write_text("synthetic-secret-body-4321\n", encoding="utf-8")
         (self.edu / "credentials.json").write_text('{"k":"never-copy"}\n', encoding="utf-8")
@@ -159,6 +163,9 @@ class PrivateCopyTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def write_programs(self, **copies) -> None:
+        self.programs.write_text(json.dumps([{"name": n, "directory": str(self.work / n), "also": [], "intent": n, "repositories": [], "data": "none", "copy": c} for n, c in copies.items()]), encoding="utf-8")
 
     def write_cfg(self, copy_sets=None, left_out=None) -> None:
         if copy_sets is None:
@@ -184,7 +191,9 @@ class PrivateCopyTest(unittest.TestCase):
             "--recipient", str(self.pub),
             "--dest", "fake:vps-private-copy-enc",
             "--work-root", str(self.work),
+            "--archive-root", str(self.archive),
             "--tools-root", str(self.tools),
+            "--programs", str(self.programs),
             "--lock-file", str(lock_file or (self.root / "ap-private-copy.lock")),
             "--retry-wait", "0",
             *extra_args,
@@ -314,6 +323,37 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertNotIn("lc-edu-bad", res.stderr)
         for absent in ("stale-tool", "skip-only-tool", "empty-tool", "ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
             self.assertNotIn(absent, res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_programs_real_and_gaps_of_the_archive(self) -> None:
+        self.write_programs(host="open", learning="private", academy="private")
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [str(self.edu)], "databases": []}},
+                       left_out={str(self.work / "academy"): "not copied: asked", str(self.work / "edu-named"): "not copied: asked"})
+        old = time.time() - 90 * 86400
+        for rel in ("work/learning/notes.md", "work/learning/try/a/Real/rows.json", "work/learning/real/rows.json", "work/edu-lessons/real/rows.json",
+                    "archive/learning-unit/notes.md", "work/host/a.md", "work/academy/a.md", "archive/academy-exam/a.md", "archive/edu-named/a.md",
+                    "archive/content-report/a.md", "archive/unknown.sqlite", "archive/edu-unknown/a.md", "work/foreign/a.md"):
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8"); os.utime(path, (old, old))
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"learning: sent .* 2 of 2 files equal")
+        self.assertRegex(res.stdout, r"edu-lessons: sent .* 1 of 1 files equal")
+        self.assertIn("gap 3 uncovered:", res.stderr)
+        for gap in (str(self.work / "foreign"), str(self.archive / "unknown.sqlite"), "<academy directory>"):
+            self.assertIn(gap, res.stderr)
+
+        shutil.rmtree(self.work / "learning")
+        gone = self.run_copy(extra_args=("--set", "learning"))
+        self.assertIn("learning: missing_source (tree)", gone.stderr)
+        self.write_cfg(copy_sets={"learning": {"trees": [str(self.small)], "databases": []}})
+        self.assertIn("program_set_named_twice", self.run_copy().stderr)
+        self.write_cfg(copy_sets={"x": {"trees": [str(self.edu / "real")], "databases": []}})
+        self.assertIn("forbidden_path_configured", self.run_copy().stderr)
+        self.programs.write_text("[]", encoding="utf-8")
+        self.write_cfg()
+        bad = self.run_copy()
+        self.assertEqual((bad.returncode, "programs_invalid" in bad.stderr), (2, True), bad.stderr)
 
     # spec: specs/ap/archive.md#R66
     def test_unreadable_gap_directory_counts_as_gap(self) -> None:
@@ -568,23 +608,9 @@ class PrivateCopyTest(unittest.TestCase):
                 ],
             },
         )
-        expected_left_out = {
-            "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
-            "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
-            "/root/workspace/tools/rea": "made again by downloading the tools",
-            "/root/workspace/tools/rea-android": "made again by downloading the tools",
-        }
-        self.assertEqual(cfg["left_out"], expected_left_out)
+        self.assertEqual(cfg["copy"]["bundles-open"], {"trees": ["/root/workspace/archive/bundles/open"], "databases": []})
+        self.assertEqual({k for k, v in cfg["left_out"].items() if v.startswith("made again by ")},
+                         {f"/root/workspace/tools/{n}" for n in ("line-gateway", "rea", "rea-android")})
         self.cfg_path.write_text(json.dumps({"copy": {"edu-lessons": {"trees": [str(self.edu)], "databases": []}}, "made_again": {}}), encoding="utf-8")
         old_key = self.run_copy(extra_args=("--set", "edu-lessons"))
         self.assertEqual(old_key.returncode, 2)
@@ -642,7 +668,9 @@ class PrivateCopyTest(unittest.TestCase):
             "--config", str(self.cfg_path),
             "--dest", "fake:vps-private-copy-enc",
             "--work-root", str(self.work),
+            "--archive-root", str(self.archive),
             "--tools-root", str(self.tools),
+            "--programs", str(self.programs),
             "--lock-file", str(self.root / "rcpt.lock"),
             "--retry-wait", "0",
             "--set", "edu-lessons",
