@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Read-only locator of ledger effect IDs in session records (stdlib only).
+Reads phone journal, LINE SQLite, and edu attempts; greps all valid IDs;
+prints earliest five places and recent human messages above the first one.
+"""
+import argparse, datetime as dt, json, math, os, re, sqlite3, stat, subprocess, sys, time, urllib.parse
+from pathlib import Path
+DEF_PHONE, DEF_LINE, DEF_EDU = "/var/lib/phoneagent/state/phone-harness/approvals-log.jsonl", "/var/lib/line-gateway/queue.sqlite", "/var/lib/academy-gated-writes/attempts.jsonl"
+DEF_CLAUDE, DEF_AGY_ROOT, DEF_MAX_SECS, MTIME_SKEW, AGY_SKEW, DAY_S, GREP_ARG_BYTES, TOP_N = "/root/.claude/projects", "/root", 90.0, 60.0, 60, 86400, 64 * 1024, 5
+PEER, ENVS = ("<cross-session-message", "[Cross-session delivery notice]"), ("<event>", "<event ", "<task-notification>", "<task-notification ", "<agent-message>", "<agent-message ", "<command-message>", "<local-command-")
+AGY_TAIL, ID_RE, TOKEN_RE = (("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"), ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")), re.compile(r"^[0-9A-Za-z_-]{6,64}$"), re.compile(r"[A-Za-z0-9_-]+")
+HEADER, NOT_HERE = "Places where an id stands. They do not prove who acted.", "not here: sessions on the PC and the phone (and Antigravity subagents' parents are not named)"
+class TimeLimit(Exception): pass
+def _d(x): return x if isinstance(x, dict) else {}
+def _headless(v): return (isinstance(ep := v.get("entrypoint"), str) and ep != "cli") or v.get("promptSource") == "sdk"
+def _parse_utc(raw):
+    if not isinstance(raw, str) or not (s := raw.strip()): return None
+    try: t = dt.datetime.fromisoformat(s + "T00:00:00+00:00" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) else s[:-1] + "+00:00" if s.endswith("Z") else s); return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).timestamp()
+    except ValueError: return None
+def _fmt_utc(ts):
+    try: return "unknown-time" if ts is None else dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError): return "unknown-time"
+def _parse_since(raw, now):
+    if m := re.fullmatch(r"(\d+)([mhd])", raw.strip()): return now - int(m.group(1)) * {"m": 60, "h": 3600, "d": DAY_S}[m.group(2)]
+    return ts if (ts := _parse_utc(raw)) is not None else (_ for _ in ()).throw(ValueError("invalid_since"))
+def _open_ro(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try: return os.fdopen(fd, "r", encoding="utf-8", errors="replace") if stat.S_ISREG(os.fstat(fd).st_mode) else (_ for _ in ()).throw(OSError("not_regular_file"))
+    except BaseException: os.close(fd); raise
+def _read_jsonl(path, label, bad_list):
+    rows, bad = [], 0
+    try:
+        with _open_ro(path) as fh:
+            for raw in fh:
+                if not raw.strip(): continue
+                try:
+                    if isinstance(v := json.loads(raw), dict): rows.append(v)
+                except ValueError: bad += 1
+    except FileNotFoundError: bad_list.append(f"{label}: absent"); return None
+    except OSError as exc: bad_list.append(f"{label}: unreadable ({type(exc).__name__})"); return None
+    bad and bad_list.append(f"{label}: {bad} malformed JSON line(s) skipped")
+    return rows
+def _unwrap_agy(content):
+    if not content.startswith("<USER_REQUEST>"): return content
+    body, pos = content[14:], len(content)
+    while (i := body.rfind("</USER_REQUEST>", 0, pos)) >= 0:
+        s = body[i + 15:]
+        while s := s.lstrip():
+            if not (hit := next(((o, c) for o, c in AGY_TAIL if s.startswith(o) and c in s[len(o):]), None)): break
+            s = s[len(hit[0]):].split(hit[1], 1)[1]
+        if not s: return body[1:i - 1] if body[:i].startswith("\n") and body[:i].endswith("\n") else body[:i]
+        pos = i
+    return content
+def _user_said(content, by_user, agy):
+    line = _unwrap_agy(content) if agy else content
+    if any(line.startswith(p) for p in PEER): return None
+    if by_user and not agy:
+        if line.startswith("<command-message>") and "<command-name>" in line and "</command-name>" in (rest := line.split("<command-name>", 1)[1]):
+            rest = rest.split("</command-name>", 1)[1]
+            return (rest.split("<command-args>", 1)[1].rsplit("</command-args>", 1)[0].strip() if ("<command-args>" in rest and "</command-args>" in rest) else "") or None
+        return None if any(line.startswith(p) for p in ENVS) else line
+    return None if (not by_user and any(line.startswith(p) for p in ENVS)) else line
+def _said_text(val):
+    if isinstance(val, str): return val
+    if not isinstance(val, list): return None
+    text = None
+    for it in val:
+        if (t := it.get("type") if isinstance(it, dict) else None) == "text" and text is None and isinstance(it.get("text"), str): text = it["text"]
+        elif t != "image": return None
+    return text
+def _mk(ts, ch, lid, src, end, rs):
+    ok = bool(lid and ID_RE.fullmatch(lid))
+    return {"ts": ts, "time": _fmt_utc(ts), "channel": ch, "id": lid if ok else None, "id_state": "ok" if ok else ("invalid" if lid else "missing"), "source": src, "end": end, "raw_state": rs, "hits": []}
+def _load_agy_hist(path, unreadable):
+    if (rows := _read_jsonl(path, f"agy-history:{path}", unreadable)) is None: return None
+    out = {}
+    for v in rows:
+        cid, disp, ts = v.get("conversationId"), v.get("display"), v.get("timestamp")
+        if isinstance(cid, str) and isinstance(disp, str) and isinstance(ts, (int, str)) and not isinstance(ts, bool):
+            try: out.setdefault((cid, disp), []).append(int(ts) // 1000)
+            except ValueError: pass
+    return out
+def read_phone(path, since, unreadable):
+    by_id, out = {}, []
+    for r in (_read_jsonl(path, "phone-journal", unreadable) or []):
+        if (kind := r.get("kind")) not in ("sms", "kakao"): continue
+        if r.get("id"): by_id.setdefault(str(r["id"]), []).append(r)
+        elif (op := r.get("op")) in ("use", "result", "propose", "decide", "refused") and (ts := _parse_utc(r.get("t"))) is not None and ts >= since: out.append(_mk(ts, kind, None, "phone_journal", ("sent" if r.get("sent") is True else "not_sent" if r.get("sent") is False else "unknown") if op == "result" else ("unknown" if op == "use" else "not_sent"), op))
+    for pid, evs in by_id.items():
+        kind, uses, pending, last = evs[-1]["kind"], [], None, None
+        for ev in evs:
+            if (op := ev.get("op")) == "use": uses += [(pending, None)] if pending is not None else []; pending = ev
+            elif op == "result": uses.append((pending or ev, ev)); pending = None
+            elif op in ("propose", "decide", "refused"): last = ev
+        uses += [(pending, None)] if pending is not None else []
+        for u, res in uses:
+            if (ts := _parse_utc((res or u).get("t"))) is not None and ts >= since: out.append(_mk(ts, kind, pid, "phone_journal", *(("unknown", "use_no_result") if res is None else (("sent", "sent") if res.get("sent") is True else ("not_sent", "not_sent") if res.get("sent") is False else ("unknown", "outcome_unknown")))))
+        if not uses and last is not None and (ts := _parse_utc(last.get("t"))) is not None and ts >= since: out.append(_mk(ts, kind, pid, "phone_journal", "not_sent", "rejected" if ((op := last.get("op")) == "decide" and last.get("decision") == "reject") else op))
+    return out
+def read_line(db_path, since, unreadable):
+    try:
+        if not stat.S_ISREG(os.stat(db_path).st_mode): unreadable.append("line-db: not a regular file"); return []
+    except FileNotFoundError: unreadable.append("line-db: absent"); return []
+    except OSError as exc: unreadable.append(f"line-db: unreadable ({type(exc).__name__})"); return []
+    try: has_wal, wal_size = True, os.stat(db_path + "-wal").st_size
+    except FileNotFoundError: has_wal, wal_size = False, 0
+    except OSError: has_wal, wal_size = True, 1
+    if not (use_wal := has_wal and os.path.exists(db_path + "-shm")) and has_wal and wal_size > 0: unreadable.append("line-db: non-empty -wal without -shm; uncheckpointed rows not read")
+    conn = None
+    try:
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(db_path), safe="/") + ("?mode=ro" if use_wal else "?mode=ro&immutable=1"), uri=True, timeout=2.0)
+        if not (cols := {r[1] for r in conn.execute("PRAGMA table_info(outbound_messages)")}): unreadable.append("line-db: outbound_messages table missing"); return []
+        if "state" not in cols: unreadable.append("line-db: state column missing; outcomes unknown")
+        out, bad_ts = [], 0
+        for send_id, sent_at, state in conn.execute(f"SELECT {'send_id' if 'send_id' in cols else 'NULL'}, sent_at, {'state' if 'state' in cols else repr('unknown')} FROM outbound_messages WHERE sent_at >= ?", (int(since * 1000),)):
+            try: (not isinstance(sent_at, (int, float)) or isinstance(sent_at, bool) or not math.isfinite(sent_at)) and (_ for _ in ()).throw(ValueError()); dt.datetime.fromtimestamp(sent_at / 1000.0, dt.timezone.utc)
+            except (ValueError, OverflowError, OSError): bad_ts += 1; continue
+            s = str(state or "")
+            out.append(_mk(sent_at / 1000.0, "line", str(send_id) if send_id else None, "line_db", "sent" if s == "sent" else "not_sent" if s == "refused" else "unknown", s if s in ("sent", "refused", "sending") else "unknown"))
+        if bad_ts: unreadable.append(f"line-db: {bad_ts} row(s) with invalid sent_at skipped")
+        return out
+    except sqlite3.Error as exc: unreadable.append(f"line-db: unreadable ({type(exc).__name__})"); return []
+    finally: conn and conn.close()
+def read_edu(path, since, unreadable):
+    latest, no_id, out = {}, [], []
+    for r in (_read_jsonl(path, "edu-attempts", unreadable) or []):
+        if r.get("kind") == "attempt": latest.__setitem__(str(r["attemptId"]), r) if r.get("attemptId") else no_id.append(r)
+    for aid, a in list(latest.items()) + [(None, r) for r in no_id]:
+        if (ts := _parse_utc(a.get("at"))) is None or ts < since: continue
+        tool, state, step = str(a.get("tool") or ""), a.get("state"), a.get("step")
+        ch = "alimtalk" if "alimtalk" in tool else "print" if "print" in tool else "lms"
+        end, rs = ("sent", "confirmed") if state == "persisted" else (("unknown", "abandoned") if (sb := a.get("settledBy")) == "teacher" else ("not_sent", "not_found" if sb == "readback" else "not_sent")) if state == "absent" else ("not_sent", "not_sent") if (state == "open" and (step == "before_write" or (step == "write_dispatched" and a.get("examStep") == "A"))) else ("unknown", "uncertain" if state == "open" else "unknown_state")
+        out.append(_mk(ts, ch, aid, "edu_attempts", end, rs))
+    return out
+def _discover(claude_dir, agy_homes, since, unreadable):
+    files, folders, cutoff = [], [], since - MTIME_SKEW
+    def add(p, rt, cid, hist, parent):
+        try: st = os.lstat(p); (stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff) and files.append((str(p), rt, cid, hist, parent))
+        except OSError as exc: unreadable.append(f"{p}: unreadable ({type(exc).__name__})")
+    if (cdir := Path(claude_dir)).is_dir():
+        folders.append(str(cdir))
+        for dp, dns, fns in os.walk(cdir, followlinks=False, onerror=lambda e: unreadable.append(f"{e.filename}: unreadable ({type(e).__name__})")):
+            dns.sort()
+            for fn in sorted(fns):
+                if fn.endswith(".jsonl") and len(rel := (p := Path(dp) / fn).relative_to(cdir).parts) >= 2: add(p, "claude", Path(fn).stem if len(rel) == 2 else rel[1], None, str(cdir / rel[0] / f"{rel[1]}.jsonl") if len(rel) >= 3 else None)
+    else: unreadable.append(f"{cdir}: absent or not a directory")
+    homes = list(agy_homes) if agy_homes else [Path(DEF_AGY_ROOT)]
+    if not agy_homes and (acc := Path(DEF_AGY_ROOT) / ".agy-accounts").is_dir():
+        try: homes.extend(sorted(d for d in acc.iterdir() if d.is_dir()))
+        except OSError as exc: unreadable.append(f"{acc}: unreadable ({type(exc).__name__})")
+    for home in homes:
+        if (brain := Path(home) / ".gemini" / "antigravity-cli" / "brain").is_dir():
+            folders.append(str(brain)); [add(p, "agy", p.parts[-4], brain.parent / "history.jsonl", None) for p in sorted(p for name in ("transcript.jsonl", "transcript_full.jsonl") for p in brain.glob(f"*/.system_generated/logs/{name}"))]
+    return files, folders
+def _grep_files(file_map, patterns, deadline, unreadable):
+    paths, payload, batches, cur, cur_b = list(file_map), ("\n".join(patterns) + "\n").encode("utf-8"), [], [], 0
+    if not paths or not patterns: return [], None, 0, len(paths)
+    for p in paths:
+        pb = len(os.fsencode(p)) + 1
+        if cur and cur_b + pb > GREP_ARG_BYTES: batches.append(cur); cur, cur_b = [], 0
+        cur.append(p); cur_b += pb
+    env, matched, seen, done = {**os.environ, "LC_ALL": "C"}, [], set(), 0
+    for batch in batches + ([cur] if cur else []):
+        if (rem := deadline - time.monotonic()) <= 0: unreadable.append("grep: time_limit"); return matched, "time_limit", done, len(paths)
+        try:
+            proc = subprocess.run(["grep", "-lF", "-a", "-Z", "-f", "-", "--"] + batch, input=payload, capture_output=True, timeout=rem, env=env, check=False)
+            for raw in proc.stdout.split(b"\0"):
+                if raw and (p := os.fsdecode(raw)) in file_map and p not in seen: seen.add(p); matched.append(file_map[p])
+            if proc.returncode not in (0, 1): unreadable.append(f"grep: failed (exit {proc.returncode})"); return matched, "grep_failed", done, len(paths)
+            done += len(batch)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            kind = "time_limit" if isinstance(exc, subprocess.TimeoutExpired) else "grep_failed"
+            unreadable.append(f"grep: {kind if kind == 'time_limit' else type(exc).__name__}"); return matched, kind, done, len(paths)
+    return matched, None, done, len(paths)
+def _scan_file(ent, id_set, hist_cache, deadline, unreadable):
+    path, rt, cid, hist_path, parent = ent
+    is_agy, is_full = rt == "agy", path.endswith("/transcript_full.jsonl")
+    if is_agy and hist_path not in hist_cache: hist_cache[hist_path] = _load_agy_hist(hist_path, unreadable)
+    hist, full, seen, hits, persons, bad_lines = hist_cache.get(hist_path) if is_agy else None, None, {}, [], [], []
+    with _open_ro(path) as fh:
+        for lno, raw in enumerate(fh, 1):
+            if lno % 200 == 0 and time.monotonic() >= deadline: raise TimeLimit()
+            toks, need_p = set(TOKEN_RE.findall(raw)) & id_set, parent is None and ((rt == "claude" and ('"user"' in raw or '"queued_command"' in raw)) or (is_agy and '"USER_INPUT"' in raw))
+            if not toks and not need_p: continue
+            try: v = json.loads(raw)
+            except ValueError: v = None
+            v = v if isinstance(v, dict) else None
+            ts = _parse_utc(v.get("timestamp") if rt == "claude" else (v.get("created_at") or v.get("timestamp"))) if v else None
+            hits.extend((tok, ts, path, lno) for tok in toks)
+            if not need_p or v is None or any(v.get(k) is True for k in ("isMeta", "isCompactSummary", "isSidechain")): continue
+            if rt == "claude":
+                if _headless(v): continue
+                if v.get("type") == "attachment" and (att := _d(v.get("attachment"))).get("type") == "queued_command" and _d(att.get("origin")).get("kind") == "human":
+                    if (t := _said_text(att.get("prompt"))) is not None and _user_said(t, False, False) is not None: persons.append((lno, ts))
+                elif v.get("type") == "user" and not (isinstance(mc := _d(v.get("message")).get("content"), list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in mc)):
+                    if _d(v.get("origin")).get("kind") == "human" and v.get("rowSource") not in ("harness", "local", "hook") and (t := _said_text(mc)) is not None and _user_said(t, True, False) is not None: persons.append((lno, ts))
+            else:
+                if not is_full and isinstance(v.get("truncated_fields"), list) and "content" in v["truncated_fields"]:
+                    if full is None:
+                        fp = Path(path).parent / "transcript_full.jsonl"
+                        full = {r["step_index"]: r for r in (_read_jsonl(fp, f"agy-full:{fp}", unreadable) or []) if type(r.get("step_index")) is int}
+                    if (rv := full.get(v.get("step_index"))) is not None: v, ts = rv, _parse_utc(rv.get("created_at") or rv.get("timestamp"))
+                    elif v.get("type") == "USER_INPUT":
+                        if v.get("source") in (None, "USER_EXPLICIT"): bad_lines.append(lno)
+                        continue
+                if v.get("type") == "USER_INPUT" and not any(v.get(k) is True for k in ("isMeta", "isCompactSummary", "isSidechain")) and isinstance(v.get("content"), str) and (w := _user_said(v["content"], True, True)) is not None:
+                    seen[w] = nth = seen.get(w, 0) + 1
+                    if v.get("source") in (None, "USER_EXPLICIT"):
+                        if hist is None or ts is None: bad_lines.append(lno)
+                        elif sum(1 for t in hist.get((cid, w), ()) if t <= int(ts) + AGY_SKEW) >= nth: persons.append((lno, ts))
+    return hits, persons, bad_lines
+def _describe(e, n_files, stopped, file_info):
+    id_s, empty = (e["id"] if e["id_state"] == "ok" else ("invalid" if e["id_state"] == "invalid" else "none")), {"places": [], "more": 0, "more_files": 0, "person_above": None, "subagent_session": None, "person_not_checked": False}
+    l1 = f"{e['time']} {e['channel']} {id_s} {e['end']} ({e['source']}: {e['raw_state']})"
+    if e["id_state"] != "ok": return [l1, "  the ledger holds no id" if e["id_state"] == "missing" else "  the ledger holds no usable id (rejected)"], empty
+    if not (hits := sorted(set(e["hits"]), key=lambda h: (h[0] is None, h[0] or 0.0, h[1], h[2]))): return [l1, "  stopped before all records were searched" if stopped else f"  not found in the {n_files} records searched"], empty
+    top, rest = hits[:TOP_N], hits[TOP_N:]
+    mf, (_, p0, l0) = len({h[1] for h in rest}), top[0]
+    lines, (parent, persons, bad_lines), sub_s, p_out, p_nc = [l1] + [f"  {p} L{ln} {_fmt_utc(ts)}" for ts, p, ln in top] + ([f"  and {len(rest)} more places in {mf} files"] if rest else []), file_info[p0], None, None, False
+    if parent is not None: sub_s = parent; lines.append(f"  a subagent's record; its session is {parent}")
+    elif above := [m for m in persons if m[0] < l0][-3:]: p_out = [{"line": ln, "time": _fmt_utc(ts)} for ln, ts in above]; lines.append("  messages of a person above it in that file: " + ", ".join(f"L{ln} {_fmt_utc(ts)}" for ln, ts in above) + (" (some lines not checked)" if any(ln < l0 for ln in bad_lines) else ""))
+    elif any(ln < l0 for ln in bad_lines): p_nc = True; lines.append("  messages of a person not checked")
+    else: p_out = []; lines.append("  no message of a person found above it in that file")
+    return lines, {"places": [{"file": p, "line": ln, "time": _fmt_utc(ts)} for ts, p, ln in top], "more": len(rest), "more_files": mf, "person_above": p_out, "subagent_session": sub_s, "person_not_checked": p_nc}
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-effect-trace")
+    for flag, kw in (("--since", {"default": "24h"}), ("--max-seconds", {"type": float, "default": DEF_MAX_SECS}), ("--json", {"action": "store_true"}), ("--phone-journal", {"default": DEF_PHONE}), ("--line-db", {"default": DEF_LINE}), ("--edu-attempts", {"default": DEF_EDU}), ("--claude-dir", {"default": DEF_CLAUDE}), ("--agy-home", {"action": "append", "default": []})): ap.add_argument(flag, **kw)
+    args = ap.parse_args(argv)
+    try: since = _parse_since(args.since, time.time())
+    except ValueError: print("ap-effect-trace: invalid --since", file=sys.stderr); return 2
+    if not math.isfinite(args.max_seconds) or args.max_seconds <= 0: print("ap-effect-trace: invalid --max-seconds", file=sys.stderr); return 2
+    deadline, unreadable, by_id, bad_ids = time.monotonic() + args.max_seconds, [], {}, 0
+    acts = read_phone(args.phone_journal, since, unreadable) + read_line(args.line_db, since, unreadable) + read_edu(args.edu_attempts, since, unreadable)
+    for a in acts:
+        if a["id_state"] == "ok": by_id.setdefault(a["id"], []).append(a)
+        elif a["id_state"] == "invalid": bad_ids += 1
+    if bad_ids: unreadable.append(f"ledger-id: {bad_ids} rejected (not 6-64 safe chars)")
+    files, folders = _discover(args.claude_dir, args.agy_home, since, unreadable)
+    matched, stopped, done, total = _grep_files({e[0]: e for e in files}, list(by_id), deadline, unreadable)
+    hist_cache, file_info, id_set = {}, {}, set(by_id)
+    if stopped is None:
+        done, total = 0, len(matched)
+        for idx, ent in enumerate(matched):
+            if time.monotonic() >= deadline: stopped = "time_limit"; unreadable.append("scan: time_limit"); break
+            try: hits, persons, bad_lines = _scan_file(ent, id_set, hist_cache, deadline, unreadable)
+            except TimeLimit: stopped = "time_limit"; unreadable.append("scan: time_limit"); break
+            except OSError as exc: stopped = "unreadable"; unreadable.append(f"{ent[0]}: unreadable ({type(exc).__name__})"); done = idx + 1; continue
+            file_info[ent[0]] = (ent[4], persons, bad_lines)
+            for tok, ts, p, lno in hits:
+                for a in by_id[tok]: a["hits"].append((ts, p, lno))
+            done = idx + 1
+    acts.sort(key=lambda a: (a["ts"] or 0.0, a["id"] or ""), reverse=True)
+    unreadable, since_s, n_files, text_lines, json_acts = list(dict.fromkeys(unreadable)), _fmt_utc(since - MTIME_SKEW), len(files), [HEADER], []
+    for a in acts:
+        tl, ja = _describe(a, n_files, bool(stopped), file_info); text_lines.extend(tl)
+        json_acts.append({"time": a["time"], "channel": a["channel"], "id": a["id"] if a["id_state"] == "ok" else a["id_state"], "end": a["end"], "source": a["source"], "raw_state": a["raw_state"], **ja})
+    if args.json: print(json.dumps({"header": HEADER, "acts": json_acts, "searched": {"folders": folders, "changed_since": since_s, "files": n_files}, "unreadable": unreadable, "not_here": NOT_HERE, **({"stopped": {"reason": stopped, "done": done, "total": total}} if stopped else {})}, ensure_ascii=False, indent=2))
+    else: print("\n".join(text_lines + [f"searched: {n_files} file(s) changed since {since_s} in " + (", ".join(folders) or "none")] + [f"unreadable: {u}" for u in unreadable] + ([f"stopped after {done} of {total} files ({stopped})"] if stopped else []) + [NOT_HERE]))
+    return 3 if stopped else 0
+if __name__ == "__main__": sys.exit(main())
