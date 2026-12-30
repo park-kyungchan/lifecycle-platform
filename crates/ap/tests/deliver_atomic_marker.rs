@@ -148,6 +148,7 @@ struct Mock {
     deploy_units: Vec<(String, String)>,
     systemctl_fails: Vec<String>,
     systemctl_disabled: Vec<String>,
+    systemctl_calls: Vec<Vec<String>>,
     on_ap_hook: Option<Hook>,
     on_content_backup_hook: Option<Hook>,
     refuse_rollback_check_for: Option<String>,
@@ -194,6 +195,7 @@ impl Mock {
             deploy_units: vec![],
             systemctl_fails: vec![],
             systemctl_disabled: vec![],
+            systemctl_calls: vec![],
             on_ap_hook: None,
             on_content_backup_hook: None,
             refuse_rollback_check_for: None,
@@ -457,6 +459,7 @@ impl System for Mock {
                 }
             }
             "systemctl" => {
+                self.systemctl_calls.push(a.to_vec());
                 let joined = a.join(" ");
                 if self.systemctl_fails.iter().any(|f| f == &joined) {
                     Self::text(false, "")
@@ -2419,4 +2422,221 @@ fn w3_close_install_timings_and_omit_unreached_phases() {
         Some(45),
         "W3b recovery must forward persisted build_seconds: {close}"
     );
+}
+
+#[test]
+fn w3a_recovery_runs_units_and_retires_removed_unit() {
+    let mut m = Mock::new("w3a-units");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-91.tar");
+    let old_timer = "[Timer]\nOnCalendar=daily\n";
+    let app_v1 = "[Unit]\nDescription=v1\n";
+    let app_v2 = "[Unit]\nDescription=v2\n";
+    m.base_deploy_units = vec![
+        ("old-job.timer".into(), old_timer.into()),
+        ("app.service".into(), app_v1.into()),
+    ];
+    m.deploy_units = vec![("app.service".into(), app_v2.into())];
+    fs::write(m.t.join("units/old-job.timer"), old_timer).unwrap();
+    fs::write(m.t.join("units/app.service"), app_v1).unwrap();
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["end"], "current", "{v}");
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert!(v["units"].is_array(), "W3a recovery must run units(): {v}");
+    assert!(
+        !m.t.join("units/old-job.timer").exists(),
+        "W3a recovery must remove old-job.timer; units={:?} systemctl={:?}",
+        v["units"],
+        m.systemctl_calls
+    );
+    assert_eq!(
+        fs::read_to_string(m.t.join("units/app.service")).unwrap(),
+        app_v2,
+        "W3a recovery must update app.service to v2"
+    );
+    assert!(
+        m.systemctl_calls
+            .iter()
+            .any(|a| a == &["disable", "--now", "old-job.timer"]),
+        "W3a recovery must disable --now old-job.timer: {:?}",
+        m.systemctl_calls
+    );
+}
+
+#[test]
+fn w3b_recovery_runs_units_and_retires_removed_unit() {
+    let mut m = Mock::new("w3b-units");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-92.tar");
+    let old_timer = "[Timer]\nOnCalendar=daily\n";
+    let app_v1 = "[Unit]\nDescription=v1\n";
+    let app_v2 = "[Unit]\nDescription=v2\n";
+    m.base_deploy_units = vec![
+        ("old-job.timer".into(), old_timer.into()),
+        ("app.service".into(), app_v1.into()),
+    ];
+    m.deploy_units = vec![("app.service".into(), app_v2.into())];
+    fs::write(m.t.join("units/old-job.timer"), old_timer).unwrap();
+    fs::write(m.t.join("units/app.service"), app_v1).unwrap();
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["end"], "current", "{v}");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert!(v["units"].is_array(), "W3b recovery must run units(): {v}");
+    assert!(
+        !m.t.join("units/old-job.timer").exists(),
+        "W3b recovery must remove old-job.timer; units={:?} systemctl={:?}",
+        v["units"],
+        m.systemctl_calls
+    );
+    assert_eq!(
+        fs::read_to_string(m.t.join("units/app.service")).unwrap(),
+        app_v2,
+        "W3b recovery must update app.service to v2"
+    );
+    assert!(
+        m.systemctl_calls
+            .iter()
+            .any(|a| a == &["disable", "--now", "old-job.timer"]),
+        "W3b recovery must disable --now old-job.timer: {:?}",
+        m.systemctl_calls
+    );
+}
+
+#[test]
+fn w3a_recovery_propagates_units_failed_code() {
+    let mut m = Mock::new("w3a-units-fail");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-93.tar");
+    let old_timer = "[Timer]\nOnCalendar=daily\n";
+    m.base_deploy_units = vec![("old-job.timer".into(), old_timer.into())];
+    m.deploy_units = vec![];
+    fs::write(m.t.join("units/old-job.timer"), old_timer).unwrap();
+    m.systemctl_fails = vec!["disable --now old-job.timer".into()];
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["end"], "current", "{v}");
+    assert_eq!(v["code"], "units_failed", "{v}");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(m.closes[0]["parameters"]["code"], "units_failed");
+    assert!(m.t.join("units/old-job.timer").exists());
 }

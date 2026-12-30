@@ -1819,11 +1819,52 @@ fn reconcile_w1_pre_staging(
     Ok(Some(a["id"].clone()))
 }
 
+/// Step 3: initialize/fetch `origin/main` into `c.clone` and return its commit hash.
+fn fetch_tip(s: &mut impl System, c: &Call) -> Step<String> {
+    let url = c.r["url"].as_str().unwrap_or_default();
+    let refspec = "+refs/heads/main:refs/remotes/origin/main";
+    let fetched = run(s, "git", args(&["init", "--quiet", &c.clone]), 30_000).is_some()
+        && git(s, c, &["fetch", "--quiet", "--no-tags", url, refspec]).is_some();
+    let tip = fetched.then(|| {
+        git(
+            s,
+            c,
+            &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+        )
+    });
+    tip.flatten()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| hex40(t))
+        .ok_or(No("fetch_failed", Value::Null))
+}
+
+/// Fetch `origin/main` once (if not yet fetched) and reconcile `deploy/` units for `from..target`
+/// during W3a/W3b recovery, mirroring normal rollout (`deliver.rs` step 10).
+fn reconcile_units(
+    s: &mut impl System,
+    c: &mut Call,
+    fetched_tip: &mut Option<String>,
+    from: &str,
+    target: &str,
+) -> Step<Value> {
+    if fetched_tip.is_none() {
+        *fetched_tip = Some(fetch_tip(s, c)?);
+    }
+    let units_code = units(s, c, from, target, false);
+    if !units_code.is_null() {
+        c.rec["code"] = units_code.clone();
+    }
+    Ok(units_code)
+}
+
 /// Reconcile `<state>/deploy-state.json` across all 5 crash windows before any mutation:
 /// - W1: orphan backup temps / incomplete bundles (and tarballs after `started_at` when a `running`
 ///   pre-staging forward attempt sits at `from`) -> clean & close unstarted attempt cleanly.
 /// - W2: `staging` & `!pair_at(&target)` -> verify bundle & unconditionally restore content + binary -> W4.
-/// - W3: `staging` & `pair_at(&target)` -> fsync swapped artifacts -> `committed` (0 rollback) and idempotent `close_install`; OR terminal marker with store `install_id` still `running` closes idempotently with exact `to` and both rollback handles.
+/// - W3: `staging` & `pair_at(&target)` -> fsync swapped artifacts -> `committed` (0 rollback),
+///   fetch clone, run `units()`, and idempotent `close_install`; OR terminal marker with store
+///   `install_id` still `running` runs `units()` (when `committed` and `pair_at(&target)`) and
+///   closes idempotently with exact `to` and both rollback handles.
 /// - W4: rollback verification -> `rolled_back` (`failed_restored`, `from_commit`) or
 ///   `rollback_failed` (`failed`, `"neither"`) halting further auto-rollouts.
 /// - W5: old marker-unaware `ap` downgrade/move -> reconcile stale `committed`/`rolled_back` marker
@@ -1833,6 +1874,7 @@ fn reconcile_deploy_state<S: System>(
     s: &mut S,
     c: &mut Call,
     running: &[Value],
+    fetched_tip: &mut Option<String>,
 ) -> Step<Option<Value>> {
     let marker = match read_deploy_state(&c.state) {
         Ok(Some(m)) => m,
@@ -2002,7 +2044,8 @@ fn reconcile_deploy_state<S: System>(
                         json!({"stage": "reconcile_committed"}),
                     ));
                 }
-                send_close(s, c, "installed", &target, Value::Null, (&bin_h, &cnt_h))
+                let units_code = reconcile_units(s, c, fetched_tip, &from, &target)?;
+                send_close(s, c, "installed", &target, units_code, (&bin_h, &cnt_h))
                     .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                 c.rec["closed"] = json!({"install": install_oid, "outcome": "installed"});
                 Ok(Some(install_oid))
@@ -2177,7 +2220,12 @@ fn reconcile_deploy_state<S: System>(
                     .as_deref()
                     .filter(|p| takes_back(s, c, p))
                     .map(str::to_owned);
-                send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &verified_cnt))
+                let units_code = if state == "committed" && pair_at(s, c, &file, &target) {
+                    reconcile_units(s, c, fetched_tip, &from, &target)?
+                } else {
+                    Value::Null
+                };
+                send_close(s, c, outcome, to, units_code, (&rb_bin_rec, &verified_cnt))
                     .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                 c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
                 return Ok(Some(install_oid));
@@ -2239,7 +2287,8 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         &[("target", target.clone()), ("status", json!("running"))],
     )?;
     let schema = answer["schema"]["work"]["version"].clone();
-    let handled_id = reconcile_deploy_state(s, c, &running)?;
+    let mut fetched_tip = None;
+    let handled_id = reconcile_deploy_state(s, c, &running, &mut fetched_tip)?;
     let started = |o: &&Value| prop(o, "started_at");
     if let Some(a) = running
         .iter()
@@ -2256,22 +2305,10 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         return rollback(s, c, &target);
     }
     // 3. The clone at the fetched tip.
-    let url = c.r["url"].as_str().unwrap_or_default();
-    let refspec = "+refs/heads/main:refs/remotes/origin/main";
-    let fetched = run(s, "git", args(&["init", "--quiet", &c.clone]), 30_000).is_some()
-        && git(s, c, &["fetch", "--quiet", "--no-tags", url, refspec]).is_some();
-    let tip = fetched.then(|| {
-        git(
-            s,
-            c,
-            &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
-        )
-    });
-    let tip = tip
-        .flatten()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| hex40(t));
-    let tip = tip.ok_or(No("fetch_failed", Value::Null))?;
+    let tip = match fetched_tip {
+        Some(t) => t,
+        None => fetch_tip(s, c)?,
+    };
     c.rec["tip"] = json!(tip);
     // Steps 4 to 7 read the clone's objects only; its tree moves to T only once T is judged (R47).
     // 4. The pair.
