@@ -1217,15 +1217,33 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((s_open["month_settled_usd"], s_open["month_reserved_usd"], s_open["day_total_usd"]), (1.25, 3.0, 3.0))
 
     # spec: specs/ap/batch-runners.md#R12
-    def test_submit_nothing_sent_releases_and_timeout_keeps(self) -> None:
+    def test_submit_connect_step_releases_and_post_send_keeps(self) -> None:
+        import errno
+        import http.client
         import http.server
         import socket
+        import ssl
         import threading
 
         mod = load_claude()
         self.set_row(self.row(left="60.00"))
 
-        # Closed port on 127.0.0.1: connection refused releases the reservation.
+        # Lone surrogate in custom_id: fails during step (1) body encoding with no reservation at all.
+        surrogate_req = self.base / "surrogate.jsonl"
+        surrogate_req.write_text(
+            '{"custom_id": "\\ud800", "params": {"model": "claude-haiku-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "Hi"}]}}\n',
+            encoding="utf-8",
+        )
+        orig_req = self.req
+        self.req = surrogate_req
+        try:
+            code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            self.req = orig_req
+        self.assertEqual((code, out["code"]), (2, "requests_invalid_json"))
+        self.assertFalse(self.ledger.exists())
+
+        # Closed port on 127.0.0.1: connection refused in step (3) releases the reservation.
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.bind(("127.0.0.1", 0))
         closed_port = sock.getsockname()[1]
@@ -1235,12 +1253,24 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((code, out["code"]), (3, "api_network_error"))
         self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
 
-        # Unresolvable name (patched resolver): releases the reservation.
+        # Unresolvable name (patched resolver): step (3) failure releases the reservation.
         with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no host")):
             with mock.patch.object(mod, "API_BASE", "http://no-such-host.invalid/v1"):
                 code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "api_network_error"))
         self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Connect timeout, unreachable network, and failed TLS handshake in HTTPSConnection.connect(): all release.
+        for label, err in (
+            ("timeout", TimeoutError("connect timed out")),
+            ("unreachable", OSError(errno.ENETUNREACH, "Network is unreachable")),
+            ("handshake", ssl.SSLError("TLS handshake failed")),
+        ):
+            with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=err):
+                with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                    code, out = self.run_in_process(mod, dry_run=False)
+            self.assertEqual((code, out["code"]), (3, "api_network_error"), label)
+            self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {}, label)
 
         # KeyboardInterrupt before the POST begins: releases the reservation.
         post = mock.Mock(side_effect=AssertionError("posted"))
@@ -1249,6 +1279,31 @@ class TestClaudeGrantPreflight(unittest.TestCase):
                 mod.cmd_submit(self.args(False))
         post.assert_not_called()
         self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt during connect() (step 3): releases the reservation and re-raises.
+        with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Body without an id (after step 4 succeeded): keeps the reservation.
+        class NoIdHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+        noid_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NoIdHandler)
+        threading.Thread(target=noid_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{noid_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            noid_srv.shutdown()
+            noid_srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
 
         # Timeout after the request was read: keeps the reservation with end-of-day/month hint.
         release_server = threading.Event()
@@ -1271,7 +1326,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         self.assertIn("2026-12-08", out["detail"])
         self.assertIn("2026-12", out["detail"])
-        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 2)
 
 
 class TestVertexBatchRunner(unittest.TestCase):

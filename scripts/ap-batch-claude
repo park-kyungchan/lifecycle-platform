@@ -17,15 +17,16 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
 import secrets
-import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -629,20 +630,51 @@ def inject_system_cache_control(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _nothing_sent(exc: BaseException) -> bool:
-    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
-
+_POST_PHASE = threading.local()
 
 POST_TIMEOUT_SECONDS = 60
 RESOLVE_SKEW_SECONDS = 300
+
+
+def _current_post_phase() -> dict[str, bool] | None:
+    return getattr(_POST_PHASE, "state", None)
+
+
+class _TrackedConnMixin:
+    def connect(self) -> None:
+        phase = _current_post_phase()
+        if phase is not None and not phase["sent"]:
+            phase["in_connect"] = True
+            super().connect()
+            phase["in_connect"] = False
+            phase["sent"] = True
+        else:
+            super().connect()
+
+
+class _TrackedHTTPConnection(_TrackedConnMixin, http.client.HTTPConnection):
+    pass
+
+
+class _TrackedHTTPSConnection(_TrackedConnMixin, http.client.HTTPSConnection):
+    pass
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_TrackedHTTPConnection, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_TrackedHTTPSConnection, req, context=self._context)
 
 
 def api_request(
     method: str,
     url: str,
     key: str,
-    body: dict[str, Any] | None = None,
+    body: dict[str, Any] | bytes | None = None,
     timeout: int = POST_TIMEOUT_SECONDS,
 ) -> tuple[int, bytes]:
     headers = {
@@ -650,10 +682,16 @@ def api_request(
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    if isinstance(body, bytes):
+        data: bytes | None = body
+    elif body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    else:
+        data = None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(_TrackedHTTPHandler(), _TrackedHTTPSHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
@@ -837,6 +875,12 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if len(requests_list) > max_req:
         fail("over_max_requests", f"{len(requests_list)} > {max_req}")
 
+    # Step (1): build and encode the whole POST body before any reservation is written.
+    try:
+        post_body = json.dumps({"requests": requests_list}, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        fail("requests_invalid_json", f"body encode failed: {type(exc).__name__}: {exc}")
+
     now = utc_now()
     month = now.strftime("%Y-%m")
     today = now.strftime("%Y-%m-%d")
@@ -899,13 +943,23 @@ def cmd_submit(args: argparse.Namespace) -> None:
     except BaseException:
         append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
         raise
+    # Steps (3) open the connection, then (4) send. Any end up to the end of step (3)
+    # releases the reservation; any unclear end once step (4) has begun keeps it.
+    phase = {"sent": False, "in_connect": False}
+    _POST_PHASE.state = phase
     try:
-        code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list}, timeout=POST_TIMEOUT_SECONDS)
+        try:
+            code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body=post_body, timeout=POST_TIMEOUT_SECONDS)
+        except BaseException:
+            if phase["in_connect"] and not phase["sent"]:
+                append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
+            raise
     except Exception as exc:
-        if _nothing_sent(exc):
-            append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
+        if phase["in_connect"] and not phase["sent"]:
             fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
         fail("batch_submit_unknown", f"{type(exc).__name__}: {exc}; {hint}", exit_code=3)
+    finally:
+        _POST_PHASE.state = None
     if 400 <= code < 500:
         append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
         fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
