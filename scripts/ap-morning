@@ -85,22 +85,25 @@ def read_left(since):
             "oldest": {"key": dated[0][1], "since": dt.datetime.fromisoformat(dated[0][0]).astimezone(KST).date().isoformat()}
             if dated else None}
 
-def came_back(since):
-    """The keys of the findings reopened in the time: the row of a finding keeps no trace of it, the log does."""
-    out, more = set(), None
+def newest(action, since):
+    """For each finding the session of its newest such action in the time: its row keeps no trace of a reopening, the log does."""
+    out, more = {}, None
     while True:
-        res = ont("log", {"action_type": "reopen_finding", "since": since, "limit": 1000, **({"continuation": more} if more else {})})
+        res = ont("log", {"action_type": action, "since": since, "limit": 1000, **({"continuation": more} if more else {})})
         if res["withheld"]:
             raise RuntimeError("log_withheld")
-        out |= {e["id"]["native_key"] for r in res["rows"] for e in r["edits"]}
+        for row in res["rows"]:  # newest first
+            for e in row["edits"]:
+                out.setdefault(e["id"]["native_key"], row["actor"].get("session") or "")
         if not (more := res.get("continuation")):
             return out
 
 def read_trouble(since, guard):
     live = {"in": ["state", ["open", "planned"]]}
     found = search("finding", {"in": ["severity", ["act", "urgent"]]}, {"any": [live, {"ge": ["first_seen_at", since]}, {"ge": ["ended_at", since]}]})
-    back, is_live = came_back(since), lambda f: f["state"] in live["in"][1]
-    new = [f for f in found if f["state"] != "dismissed" and (f["first_seen_at"] >= since or f["key"] in back)]
+    back, shut, is_live = newest("reopen_finding", since), newest("close_finding", since), lambda f: f["state"] in live["in"][1]
+    let_go = {k for k, s in back.items() if s.startswith("ww-") and shut.get(k) == s}  # one pass of ap watch did both: a dismissal ended
+    new = [f for f in found if f["state"] != "dismissed" and f["key"] not in let_go and (f["first_seen_at"] >= since or f["key"] in back)]
     still, login = [f["detector"] for f in new if is_live(f)], [is_live(f) for f in found if f["detector"] == "watch:login"]
     return {"new": len(new), "fixed": len(new) - len(still), "open": sum(map(is_live, found)), "kinds": [[d, still.count(d)] for d in sorted(set(still))],
             "login": "live" if any(login) else "ended" if login else None, "told": read_told(since, guard, "owner:told")}

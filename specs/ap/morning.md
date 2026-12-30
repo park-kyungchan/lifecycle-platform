@@ -18,6 +18,7 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
   `landed` (for each area the merges that landed, first those with an installation on record, then those without);
   `trouble` (`new`: findings of severity `act` or `urgent`, not dismissed, that were first seen or reopened in the time, each once, `fixed`: those of them that are closed, `kinds`: the others by detector, `open`: every such finding in state `open` or `planned`, `login`: `live` when one of `watch:login` is in those states, whenever it began, else `ended` when one was first seen or ended in the time, else `null`);
   the row of a finding keeps no trace that it was reopened, so the reopenings come from the store's log, also of one that closed again;
+  a finding whose newest reopening and newest close are of one pass of `ap watch` (one `actor.session`) was dismissed until it ended (`specs/ap/watch.md` R5) and counts as dismissed, in `new` and in `fixed`;
   nothing of this is kept in `state.json`, so the first mail and one after a lost state read the last 24 hours in the same way;
   a finding whose severity only rose is not new;
   `watched` (`true` when `ap watch` ended a whole pass in the last hour);

@@ -37,8 +37,9 @@ def fits(row, w):
     return {"eq": lambda: v == a[1], "in": lambda: v in a[1], "ge": lambda: v >= a[1], "prefix": lambda: v.startswith(a[1])}[op]()
 if sys.argv[1] == "log":
     hits, at = [r for r in fx.get("log", []) if r["action_type"] == q["action_type"] and r["at"] >= q["since"]], int(q.get("continuation") or 0)
+    hits.sort(key=lambda r: r["at"], reverse=True)
     print(json.dumps({"status": "ok", "result": {"continuation": str(at + 1) if hits[at + 1:] else None, "withheld": fx.get("withheld", 0), "rows": [
-        {"action_type": r["action_type"], "edits": [{"id": {"native_key": r["key"]}}]} for r in hits[at:at + 1]]}}))
+        {"action_type": r["action_type"], "actor": {"session": r["pass"]} if r["pass"] else {}, "edits": [{"id": {"native_key": r["key"]}}]} for r in hits[at:at + 1]]}}))
     sys.exit(0)
 kind = "request" if sys.argv[1] == "around" else q["object_type"]
 hits = [r for r in fx.get(kind, []) if sys.argv[1] == "around" or fits(r, q["where"])]
@@ -232,10 +233,14 @@ class Morning(unittest.TestCase):
         self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09"})
         self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around", "log"})
 
-    def told(self, *findings, back=()):
-        """The trouble of the reading and the mail, for these findings and the times at which a finding came back."""
+    def told(self, *findings, back=(), let_go=()):
+        """The trouble of the reading and the mail. Each pass of ap watch has its own session: one reopens what came back, a later one
+        closes it; but a dismissal that ends (let_go) is reopened and closed by one pass (specs/ap/watch.md R5)."""
         self.store["finding"] = list(findings)
-        self.store["log"] = [{"key": key, "action_type": "reopen_finding", "at": ago(hours)} for key, hours in back]
+        rows = [("reopen_finding", key, ago(hours), f"ww-back-{hours}") for key, hours in back]
+        rows += [("close_finding", f["key"], f["ended_at"], "ww-later") for f in findings if "ended_at" in f and f["key"] not in dict(let_go)]
+        rows += [(act, key, ago(hours), f"ww-end-{hours}") for key, hours in let_go for act in ("reopen_finding", "close_finding")]
+        self.store["log"] = [dict(zip(("action_type", "key", "at", "pass"), row)) for row in rows]
         return self.reading()["trouble"], self.run_it("--text")[1]
 
     # spec: specs/ap/morning.md#R2
@@ -247,6 +252,22 @@ class Morning(unittest.TestCase):
         self.assertIn("새 문제 2 ·", text)
         self.store["withheld"] = 1  # a log that is not shown whole is not read
         self.assertIsNone(self.reading()["trouble"])
+
+    # spec: specs/ap/morning.md#R2
+    def test_a_dismissal_that_ends_is_no_new_problem(self):
+        for hours in (500, 5):  # dismissed long ago; first seen and dismissed in the time
+            row = {**self.finding("d", "watch:services", hours, "closed"), "ended_at": ago(2)}
+            trouble, text = self.told(row, let_go=(("d", 2),))
+            self.assertEqual((trouble["new"], trouble["fixed"]), (0, 0))
+            self.assertIn("새 문제 0 ·", text)
+
+    # spec: specs/ap/morning.md#R2
+    def test_a_problem_that_comes_back_after_its_dismissal_ended_is_new(self):
+        row = {**self.finding("d", "watch:services", 500, "open"), "ended_at": ago(3)}
+        self.assertEqual(self.told(row, back=(("d", 1),), let_go=(("d", 3),))[0]["new"], 1)
+        for act in self.store["log"]:  # an agent without a session that reopens and closes is no pass of ap watch
+            act["pass"] = None
+        self.assertEqual(self.reading()["trouble"]["new"], 1)
 
     # spec: specs/ap/morning.md#R5
     def test_a_login_path_that_changed_a_second_time(self):
