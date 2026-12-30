@@ -36,7 +36,8 @@ It moves nothing, ends no process, deletes no branch, fetches nothing and never 
   `empty`; `landed` (`why` is empty when it may go, `gone` when it went, else what keeps it).
   No row names a file. Without `pass` the program prints the list, or with `--json` its object, and writes nothing, no object into a repository either.
   A pass with something in `unread` exits `1`.
-- R7: `deploy/ap-place.timer` starts `deploy/ap-place.service` daily at 21:15 UTC, after the nightly copies and before the morning mail; the service names the day of R4, and writes only below `/root/workspace` and its state directory. It sees the real `/tmp`, read-only: a directory hidden from it would be prunable to Git too.
+- R7: `deploy/ap-place.timer` starts `deploy/ap-place.service` daily at 21:15 UTC, after the nightly copies and before the morning mail; the service names the day of R4, and writes only below `/root/workspace` and its state directory.
+  It sees the real `/tmp`, read-only: a directory hidden from it would be prunable to Git too.
 
 ## Not included
 
