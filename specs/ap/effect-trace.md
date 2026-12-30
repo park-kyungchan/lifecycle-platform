@@ -4,7 +4,9 @@ Purpose: step 1 of tracing every effect that leaves this host back to the sessio
 
 ## Requirements
 
-- R1: `scripts/ap-effect-trace` uses the Python standard library only, opens every ledger and session record read-only without creating any file (LINE SQLite uses `mode=ro` without `immutable=1` when both `-wal` and `-shm` exist so newest rows are read; SQLite may touch its own existing `-shm` file, and nothing else is written or created; otherwise it uses `mode=ro&immutable=1` and warns without failing if a non-empty `-wal` exists without `-shm`).
+- R1: `scripts/ap-effect-trace` uses the Python standard library only, opens every ledger and session record read-only without creating any file (LINE SQLite uses `mode=ro` without `immutable=1` when both `-wal` and `-shm` exist so newest rows are read;
+  SQLite may touch its own existing `-shm` file, and nothing else is written or created;
+  otherwise it uses `mode=ro&immutable=1` and warns without failing if a non-empty `-wal` exists without `-shm`).
 - R2: Reads three ledgers with defaults from their source code: phone broker journal (`/var/lib/phoneagent/state/phone-harness/approvals-log.jsonl`) and proposals (`/var/lib/phoneagent/state/phone-harness/approvals.json`), LINE gateway SQLite `outbound_messages` (`/var/lib/line-gateway/queue.sqlite`), and edu-ops attempts (`/var/lib/academy-gated-writes/attempts.jsonl`), each overridable by flag;
   each row ends as `sent`, `not_sent`, or `unknown` from the ledger alone, never from an agent's text;
   an absent or unreadable ledger is named in the closing lines while the other ledgers continue.
