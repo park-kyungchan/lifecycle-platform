@@ -17,6 +17,9 @@ Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/ext
 2. Check what a hand-over claims at its source, the weakest claim first.
 3. Tell him in a few lines what waits, what is broken and what you do now. Then begin: first a loss that happens now, then a dated need of a person, then what removes work, then the rest.
 
+**A program that stays** (several systems, or something owed or shared, on which people will rely for years), new or already in use: work by [program.md](references/program.md).
+It holds the text you lead by and sends you on to the road to an architecture, to a living system, and to what comes before new people; a repair or a page for one person needs none of it.
+
 ## His words
 
 They are incomplete. Say in one sentence how you read them, with the exact target. Name what they leave out, which premise is wrong and by which fact, and the better way, unasked. `ap status <intent> --requests` prints what he said before: never ask it again. "Do it" goes on with the last thing you showed.
