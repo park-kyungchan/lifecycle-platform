@@ -243,6 +243,8 @@ class LoginAlarmTest(unittest.TestCase):
         for secret in (self.secret_token, self.shadow_sha256, "synthetic-shadow-line-do-not-leak", "owner-box-dest"):
             self.assertNotIn(secret, text)
 
+    # spec: specs/ap/login-alarm.md#R2
+    # spec: specs/ap/login-alarm.md#R3
     def test_first_run_and_mail_failure_keeps_no_state(self) -> None:
         self.mcp_state.fail_code = 500
         rc, out, err = self.run_alarm()
@@ -268,6 +270,7 @@ class LoginAlarmTest(unittest.TestCase):
         self.assert_no_secrets(out + err + state_raw + mails[0]["text"])
         self.assertTrue(json.loads(state_raw)["files"]["/etc/shadow"].startswith("hmac-sha256:"))
 
+    # spec: specs/ap/login-alarm.md#R1
     def test_events_known_vs_unknown_failed_and_cursor_retry(self) -> None:
         self.assertEqual(self.run_alarm()[0], 0)
         self.mcp_state.calls.clear()
@@ -380,6 +383,7 @@ class LoginAlarmTest(unittest.TestCase):
         self.assertIn("테일넷 신뢰 키 변경", body)
         self.assertNotIn("ing-2", body)
 
+    # spec: specs/ap/login-alarm.md#R4
     def test_config_and_token_privacy_refused(self) -> None:
         os.chmod(self.tok_path, 0o644)
         rc, out, err = self.run_alarm()
