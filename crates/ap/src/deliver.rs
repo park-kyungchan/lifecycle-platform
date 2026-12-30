@@ -4919,17 +4919,13 @@ fn commit_at(s: &mut impl System, path: &str, spec: &str) -> Option<String> {
     let out = at(s, path, &["rev-parse", "--verify", spec], 30_000)?;
     Some(out.trim_end().to_owned()).filter(|c| hex40(c))
 }
-/// The steps of one checkout (R3); `from` and `to` are the record's, set where the steps read them.
-fn steps(
-    s: &mut impl System,
-    path: &str,
-    from: &mut Option<String>,
-    to: &mut Option<String>,
-) -> &'static str {
+/// Steps 1 to 3 of one checkout (R3): returns `None` when the checkout is clean on `main`, or the
+/// result that stops it before reading its remote or fetching.
+fn checkout_ready(s: &mut impl System, path: &str) -> Option<&'static str> {
     let line = |o: Option<String>| o.map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned());
     let top = line(at(s, path, &["rev-parse", "--show-toplevel"], 30_000));
     if top.as_deref() != Some(path) {
-        return "not_a_checkout";
+        return Some("not_a_checkout");
     }
     let branch = line(at(
         s,
@@ -4938,7 +4934,7 @@ fn steps(
         30_000,
     ));
     if branch.as_deref() != Some("main") {
-        return "not_on_main";
+        return Some("not_on_main");
     }
     match at(
         s,
@@ -4946,10 +4942,115 @@ fn steps(
         &["status", "--porcelain", "--untracked-files=no"],
         30_000,
     ) {
-        None => return "git_failed",
-        Some(changes) if !changes.is_empty() => return "dirty",
-        Some(_) => {}
+        None => Some("git_failed"),
+        Some(changes) if !changes.is_empty() => Some("dirty"),
+        Some(_) => None,
     }
+}
+/// Whether a checkout's `remote.origin.url` names the delivered repository (R93).
+fn checkout_matches_delivered(url: &str, delivered_repo: &str, delivered_url: &str) -> bool {
+    fn norm(u: &str) -> &str {
+        let u = u.trim().trim_end_matches('/');
+        let u = u.strip_prefix("file://").unwrap_or(u);
+        u.strip_suffix(".git").unwrap_or(u)
+    }
+    if !delivered_url.is_empty() && norm(url) == norm(delivered_url) {
+        return true;
+    }
+    repo_from_url(url).is_some_and(|r| {
+        crate::policy::current_name(&r)
+            .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
+    })
+}
+/// The short (7-hex) form of a commit id.
+fn short_id(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+/// Maximum values allowed in one `ont search` `in` filter (`engine/crates/ont/src/search.rs`).
+const MAX_IN_VALUES: usize = 100;
+/// Closed `landed` `merge` commits in `chain` for `repo` with complete ids (R93).
+/// Filters by `merged_commit` in chunks of `MAX_IN_VALUES`, pages until `continuation` is `null`
+/// (with no fixed page cap), and fails closed on any error, unqualified answer, or invalid/repeated
+/// continuation.
+fn landed_for_chain(
+    s: &mut impl System,
+    r: &Value,
+    repo: &str,
+    chain: &[String],
+) -> Result<HashSet<String>, ()> {
+    let mut accepted = HashSet::new();
+    for chunk in chain.chunks(MAX_IN_VALUES) {
+        let mut q = json!({
+            "object_type": "merge",
+            "where": {
+                "all": [
+                    {"eq": ["outcome", "landed"]},
+                    {"in": ["merged_commit", chunk]},
+                ]
+            },
+            "limit": 200,
+        });
+        let mut seen = HashSet::new();
+        loop {
+            let reply = ont(s, r, &["search"], &q).map_err(|_| ())?;
+            let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| ())?;
+            if !reply.success || v["status"] != "ok" || v["result"]["basis"]["qualified"] != true {
+                return Err(());
+            }
+            let objs = v["result"]["objects"].as_array().ok_or(())?;
+            for m in objs {
+                if field(m, "status") == "closed"
+                    && field(m, "outcome") == "landed"
+                    && field(m, "repository")
+                        .as_str()
+                        .is_some_and(|mr| crate::policy::same_repository(mr, repo))
+                    && complete_id(&m["id"])
+                    && let Some(h) = field(m, "merged_commit").as_str().filter(|h| hex40(h))
+                {
+                    accepted.insert(h.to_owned());
+                }
+            }
+            match &v["result"]["continuation"] {
+                Value::Null => break,
+                Value::String(tok) if !tok.is_empty() && seen.insert(tok.clone()) => {
+                    q["continuation"] = json!(tok);
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    Ok(accepted)
+}
+/// First-parent accepted target in `(head, origin_tip]` for a non-delivered repository (R93).
+/// Walks oldest-first; returns `(target, first_unaccepted_short)`.
+fn accepted_target<'a>(
+    chain_newest_first: &'a [String],
+    accepted: &HashSet<String>,
+) -> (Option<&'a str>, Option<String>) {
+    let mut best = None;
+    for commit in chain_newest_first.iter().rev() {
+        if accepted.contains(commit.as_str()) {
+            best = Some(commit.as_str());
+        } else {
+            return (best, Some(short_id(commit).to_owned()));
+        }
+    }
+    (best, None)
+}
+/// Steps 5 to 7 of one checkout (R3, R93); `target` pins the delivered repository's checkout to the
+/// 40-hex commit this run judged instead of `refs/remotes/origin/main`; for another repository,
+/// `other` carries `(request, repo)` so only commits in `from..tip` are queried against the store
+/// and the walk stops before the first unaccepted commit.
+/// `from`, `to` and `detail` are the record's, set where the steps read them.
+fn steps(
+    s: &mut impl System,
+    path: &str,
+    target: Option<&str>,
+    other: Option<(&Value, &str)>,
+    from: &mut Option<String>,
+    to: &mut Option<String>,
+    detail: &mut Option<String>,
+) -> &'static str {
     let refspec = "+refs/heads/main:refs/remotes/origin/main";
     let fetch = ["fetch", "--quiet", "--no-tags", "origin", refspec];
     if at(s, path, &fetch, 60_000).is_none() {
@@ -4959,7 +5060,12 @@ fn steps(
     let Some(head) = from.clone() else {
         return "git_failed";
     };
-    let Some(tip) = commit_at(s, path, "refs/remotes/origin/main^{commit}") else {
+    let tip = match target {
+        Some(t) if hex40(t) => commit_at(s, path, &format!("{t}^{{commit}}")),
+        Some(_) => None,
+        None => commit_at(s, path, "refs/remotes/origin/main^{commit}"),
+    };
+    let Some(tip) = tip else {
         return "git_failed";
     };
     if head == tip {
@@ -4976,20 +5082,81 @@ fn steps(
     {
         return "diverged";
     }
+    let merge_tip = if let Some((r, repo)) = other {
+        let Some(chain) = first_parent_chain(s, path, true, &head, &tip) else {
+            return "git_failed";
+        };
+        let Ok(accepted) = landed_for_chain(s, r, repo, &chain) else {
+            return "store_unreadable";
+        };
+        let (best, rejected) = accepted_target(&chain, &accepted);
+        *detail = rejected;
+        let Some(best) = best else {
+            return "not_accepted";
+        };
+        best.to_owned()
+    } else {
+        tip
+    };
     // The read after the merge decides, whatever the merge's exit.
-    let _ = at(s, path, &["merge", "--ff-only", "--quiet", &tip], 600_000);
+    let _ = at(
+        s,
+        path,
+        &["merge", "--ff-only", "--quiet", &merge_tip],
+        600_000,
+    );
     *to = commit_at(s, path, "HEAD^{commit}");
-    if to.as_deref() == Some(tip.as_str()) {
+    if to.as_deref() == Some(merge_tip.as_str()) {
         "forwarded"
     } else {
         "git_failed"
     }
 }
-/// The record's row of one checkout.
-fn forward(s: &mut impl System, path: &str) -> Value {
-    let (mut from, mut to) = (None, None);
-    let result = steps(s, path, &mut from, &mut to);
-    json!({"path": path, "from": from, "to": to, "result": result})
+/// The record's row of one checkout (R3, R93).
+fn forward(
+    s: &mut impl System,
+    r: &Value,
+    path: &str,
+    delivered_repo: &str,
+    delivered_url: &str,
+    delivered_clone: Option<&str>,
+    delivered_tip: Option<&str>,
+) -> Value {
+    let (mut from, mut to, mut detail) = (None, None, None);
+    let result = if let Some(stop) = checkout_ready(s, path) {
+        stop
+    } else {
+        let url = at(s, path, &["config", "--get", "remote.origin.url"], 30_000)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
+        let is_delivered = delivered_clone == Some(path)
+            || url
+                .as_deref()
+                .is_some_and(|u| checkout_matches_delivered(u, delivered_repo, delivered_url));
+        if is_delivered {
+            match delivered_tip.filter(|t| hex40(t)) {
+                Some(tip) => steps(s, path, Some(tip), None, &mut from, &mut to, &mut detail),
+                None => "git_failed",
+            }
+        } else if let Some(repo) = url.as_deref().and_then(repo_from_url) {
+            steps(
+                s,
+                path,
+                None,
+                Some((r, &repo)),
+                &mut from,
+                &mut to,
+                &mut detail,
+            )
+        } else {
+            "git_failed"
+        }
+    };
+    let mut row = json!({"path": path, "from": from, "to": to, "result": result});
+    if let Some(d) = detail {
+        row["detail"] = json!(d);
+    }
+    row
 }
 /// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
 /// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
@@ -6533,15 +6700,24 @@ fn first_parent_chain(
         git_at(s, dir, &words)?
     };
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.last()?.split(' ').nth(1) != Some(from) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut prev: Option<&str> = None;
+    for l in &lines {
+        let mut parts = l.split(' ');
+        let h = parts.next().filter(|h| hex40(h))?;
+        let p1 = parts.next();
+        if let Some(expected) = prev
+            && h != expected
+        {
+            return None;
+        }
+        prev = p1;
+        out.push(h.to_owned());
+    }
+    if out.first().map(String::as_str) != Some(to) || prev != Some(from) {
         return None;
     }
-    Some(
-        lines
-            .iter()
-            .filter_map(|l| l.split(' ').next().filter(|h| hex40(h)).map(str::to_owned))
-            .collect(),
-    )
+    Some(out)
 }
 /// Marks landed merges held by the installed chain or a checkout's present commit (`specs/ap/deliver.md` R76).
 /// Uses the module's existing `apply` path and never changes `end`, `outcome`, `code`, `detail`, or exit.
@@ -7328,7 +7504,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     member: checkout_member_name(path),
                     member_result: mr,
                     reason_code: res.to_owned(),
-                    detail: String::new(),
+                    detail: row["detail"].as_str().unwrap_or("").to_owned(),
                 });
             }
         } else {
@@ -7625,10 +7801,32 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         ont_pg_corpus(s, &mut c, &tip);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
+        let delivered_repo = c.r["repository"].as_str().unwrap_or_default();
+        let delivered_url = c.r["url"].as_str().unwrap_or_default();
+        let delivered_tip = c.rec["tip"].as_str().filter(|t| hex40(t));
+        let policy = policy_of(s);
+        let delivered_clone = policy["repositories"].as_object().and_then(|repos| {
+            repos.iter().find_map(|(name, cfg)| {
+                crate::policy::current_name(name)
+                    .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
+                    .then(|| cfg["clone"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        });
         let rows: Vec<Value> = list
             .iter()
             .filter_map(Value::as_str)
-            .map(|p| forward(s, p))
+            .map(|p| {
+                forward(
+                    s,
+                    c.r,
+                    p,
+                    delivered_repo,
+                    delivered_url,
+                    delivered_clone.as_deref(),
+                    delivered_tip,
+                )
+            })
             .collect();
         c.rec["checkouts"] = json!(rows);
     }
