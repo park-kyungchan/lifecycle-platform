@@ -15,7 +15,8 @@ Purpose: step 1 of tracing every ledger-backed effect that leaves this host back
   runs `grep -lF` in byte-bounded path batches (with `-a -i -Z`, `LC_ALL=C`, fixed arguments, no shell, `--` before paths, ledger ids validated against `^[0-9A-Za-z_-]{6,64}$`, reporting skipped ids) so a long file list cannot exceed the system argument limit;
   then parses each matched session once, whole (AGY first, then newest mtime);
   if any `grep` batch fails or `grep` is missing, reports it in `unavailable`, marks every touched row as incomplete, and exits 3 with `session not searched to the end` (never `no session found`);
-  for each ledger row, only a session (or a subagent of it, which counts as its session) whose record holds the call that did the act is proven: for the phone, a call starting at or before `effect_time` whose command, tool name, or non-read tool arguments contain `ph_propose_` and whose answer shows the id (when several do, the earliest answer; a time window alone proves nothing);
+  for each ledger row, only a session (or a subagent of it, which counts as its session) whose record holds the call that did the act is proven: for the phone, a call starting at or before `effect_time` whose command, tool name, or non-read tool arguments contain `ph_propose_` and whose answer shows the id (when several do, the earliest answer;
+  a time window alone proves nothing);
   for LINE and edu-ops, the call starting at or before `effect_time` that starts the sending command (e.g. `line-ctl send`/`reply`, `edu-ops` sending command, or the matching edu-ops tool).
   Only then: `who did: <runtime> <session>` and the owner's messages before it;
   else `who did: not proven`, and every session that holds the id at or after `effect_time - 24 h` is listed as `seen by:` nearest first in both text and `--json` (`seen_by`, with `owner_status` `not_proven`), with no owner's messages — never a fallback, not even for a single one;
