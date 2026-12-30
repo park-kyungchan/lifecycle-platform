@@ -23,6 +23,8 @@ A bare `agy -p` leaves no record, so its tokens are lost to every measure; do no
 
 Use a swarm when work spans many sources or files, splits into independent pieces, and a sample can judge it. For one bounded change, a single run is cheaper.
 
+A swarm also carries out a finished plan of Opus (skill [lead](../lead/SKILL.md), Orders): its directory is then a clean worktree that no other worker uses, the plan stands there in place of `src/`, each worker owns the files of its pieces, and the verifier runs the test of each piece and writes command, exit code and commit or hash into the verdict. It changes neither the plan nor a test, stops at the signs the plan names, and commits nothing; you run the tests once more and commit.
+
 Fill [swarm-brief.md](assets/swarm-brief.md) as `swarm.brief.md` in a new directory and copy only safe sources into `src/`. A pupil's data, a clone or an old branch of a repository that ever held such data never goes into `src/`.
 
 Start it with `herdr tab create --cwd <dir> --label <name> --no-focus`, then run:
