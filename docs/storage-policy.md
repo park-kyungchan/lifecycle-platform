@@ -33,6 +33,7 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 | Kind of data | Home | Remote and path | Rule |
 | --- | --- | --- | --- |
 | The store backups (`ont backup` copies of every domain) | Drive | `gdrive-lifecycle`, `00-system/vps-store-backup-enc` | Encrypted with `gpg` to the recipient of `/etc/agent-platform/backup.json`, the plain copy never leaves the host. Keep 24 and 30 daily (`keep`, `keep_daily` of that file). The script deletes on the remote only names of its own form, beyond that count. |
+| Data that exists once (`host/private-copy.json`: `edu-lessons` and small academy/tool state) | Drive | `gdrive-lifecycle`, `00-system/vps-private-copy-enc` | Encrypted with `gpg` to `/etc/agent-platform/backup-recipient.asc`; plain data lives only in a mode-`0700` directory of `/dev/shm`. Each upload is fetched, decrypted and compared file-by-file before keeping the newest 14 copies per set; `scripts/ap-private-copy` deletes on the remote only names matching `<set>-<UTC stamp>.tar.zst.gpg` in its own folder, and exits 1 after copying when any directory directly under `/root/workspace/work` or `/root/workspace/tools` has no owner rule. |
 | The archives of the classes of `specs/ap/archive.md`: `session-records` (R5) and `task-dirs` (R40), each with its manifest | Drive | `gdrive-lifecycle`, `00-system/vps-session-records-enc` (`session-records`) and `00-system/vps-task-dirs-enc` (`task-dirs`) | Encrypted to the same recipient, one object an archive, read back and proved restorable before anything local is deleted. Never deleted on the remote by a tool. The local files are pruned only under an owner word naming `ap-archive:<class>:<id>`. `ap-disk-series.service` runs non-destructive `plan`/`upload --verify`/`upload` only (never `prune`). |
 | PostgreSQL dumps (`pg/dumps/`) `[draft]` | VPS + Drive | local newest 1–2 in `/var/lib/agent-platform/pg/dumps/`; older dumps in `gdrive-lifecycle`, `00-system/vps-pg-dumps-enc` (pending writer) | `[draft]` Encrypted to the same recipient before older dumps leave the host; live `pg/data` never leaves the VPS. |
 | Evaluation and unit evidence (`evals/`, `units/`) `[draft]` | Drive (cold) | `gdrive-lifecycle`, `00-system/vps-evals-units-enc` (pending writer) | `[draft]` Active/recent runs stay on the VPS; cold runs leave only as encrypted archives after manifest verification. |
@@ -52,7 +53,7 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 
 The Ultra Drive's root holds four areas, each a folder:
 
-- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`, `vps-task-dirs-enc`), and the older backup folders moved from the old layout.
+- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`, `vps-task-dirs-enc`), the encrypted copy of data that exists once (`vps-private-copy-enc`), and the older backup folders moved from the old layout.
 - `10-academy`: the Academy's reports and papers and the folders of the teaching work.
 - `20-engineering`: engineering documents and the ontology and platform material.
 - `30-personal`: personal and family files and the rest.
@@ -80,7 +81,7 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 - `[draft]` Docker volumes: unattached volumes are inspected before pruning; non-reproducible data is archived encrypted first (pending writer).
 - `[draft]` Releases (`corpus-releases/`, `/opt/phone-agent.old`): target keeping `current` + `previous` (2 releases) of `corpus-releases/` local; archive older releases and confirmed-unused `.old` trees encrypted before removal (pending writer).
 - `[draft]` Install binaries (`install/ap.before-*`): target keeping newest 10 rollback copies plus `policy.json` and `vps-ops` (pending writer; no retention count is yet specified in `specs/ap/deliver.md`).
-- The remote archives are kept: no tool deletes them. The store backups keep 24 and 30 daily.
+- The remote archives are kept: no tool deletes them. The store backups keep 24 and 30 daily. Private copies (`vps-private-copy-enc`) keep the newest 14 per set, deleting older matching names only after the new upload is fetched, decrypted and proved equal.
 
 ## The risk
 

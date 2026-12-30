@@ -1,0 +1,25 @@
+{
+  "copy": {
+    "edu-lessons": {
+      "trees": [
+        "/root/workspace/work/edu-lessons"
+      ],
+      "databases": []
+    },
+    "small": {
+      "trees": [
+        "/var/lib/academy-read/edu-ops/cards",
+        "/var/lib/gang-a/runner",
+        "/var/lib/gang-a/service",
+        "/var/lib/line-gateway/media",
+        "/root/workspace/tools/line-gateway/.git"
+      ],
+      "databases": [
+        "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
+        "/var/lib/academy-read/edu-ops-print/print-queue.sqlite",
+        "/var/lib/line-gateway/queue.sqlite"
+      ]
+    }
+  },
+  "made_again": {}
+}
