@@ -1,4 +1,4 @@
-//! The table of programs that stay (`/etc/agent-platform/programs.json`, a list of rows): which program a directory
+//! The table of programs that stay (`/root/workspace/platforms/lifecycle-platform/host/programs.json`, a list of rows): which program a directory
 //! belongs to (`specs/ap/status.md` R63, `specs/ap/request.md` R37, `specs/ap/intent.md` R33). It is only read here.
 use crate::host::System;
 use serde_json::Value;

@@ -508,7 +508,7 @@ impl System for Host {
     fn programs_file(&self) -> Option<PathBuf> {
         let named = std::env::var_os("AP_PROGRAMS_FILE").filter(|v| !v.is_empty());
         Some(named.map_or_else(
-            || PathBuf::from("/etc/agent-platform/programs.json"),
+            || PathBuf::from("/root/workspace/platforms/lifecycle-platform/host/programs.json"),
             PathBuf::from,
         ))
     }
