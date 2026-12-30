@@ -83,6 +83,7 @@ class Morning(unittest.TestCase):
             [now - 86400, 90.0], [now - 50000, 96.0], [now - 40000, 1.0], [now - 60, 7.0]]}]}]})
         self.put("alerts.json", {})
         self.put("cost.json", {"last_good": {"at_ts": now - 60, "net": -0.0002, "credits": {"trial": {"left": 109447.3, "expires_ts": 1804550400}}}})
+        self.put("watch.log", {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)), "credit_krw": 403070, "until_90_krw": 65186, "fixed_daily_krw": 938})
         self.store = {
             "intent": [{"key": "edu-lesson-screen", "status": "confirmed", "origin": "r1"}, {"key": "host-user-cleanup", "status": "draft", "origin": "r2"},
                        {"key": "studio-music-art", "status": "confirmed", "origin": "r1"}, {"key": "old", "status": "met", "closed_at": ago(3)},
@@ -230,7 +231,9 @@ class Morning(unittest.TestCase):
         self.assertEqual(r["landed"], {"lesson": [1, 0], "studio": [0, 1]})
         self.assertEqual(r["copies"], {"ok": ["ont-backup"], "bad": ["ap-live-copy"], "unknown": ["ont-backup-academy", "ap-pg-dump", "ap-private-copy"]})
         self.assertEqual(r["usage"], {"pct": 12, "before": None})
-        self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09"})
+        spare = r["cost"].pop("spare")
+        self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09", "to_90": 65186})
+        self.assertAlmostEqual(spare, 65186 + 40307 - 938 * (1804550400 - time.time()) / 86400, delta=3)
         self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around", "log"})
 
     def told(self, *findings, back=(), let_go=()):
@@ -300,6 +303,20 @@ class Morning(unittest.TestCase):
         self.assertNotIn("새로 생긴 문제는 없습니다", text)
         self.assertEqual(self.run_it("--send")[0], 2)
 
+    # spec: specs/ap/morning.md#R2
+    # spec: specs/ap/morning.md#R5
+    def test_the_mail_says_whether_the_credit_carries_the_fixed_cost(self):
+        words, base = load(WORDS), {"beyond": 0, "left": 105981, "until": "2027-03-09"}
+        text = lambda **more: words.render({"hours": 24, "always": [], "cost": base | more})[1]
+        self.assertIn("끝나는 날까지 빼도 41,377원이 남습니다. 크레딧의 90%까지는 65,186원 남았습니다.", text(spare=41377, to_90=65186))
+        self.assertIn("고정비만으로도 5,000원이 모자랍니다. 크레딧의 90%를 이미 넘었습니다.", text(spare=-5000, to_90=-10))
+        self.assertNotIn("고정비", text())
+        soon = time.time() + 7200
+        self.put("cost.json", {"last_good": {"at_ts": time.time() - 60, "net": 0, "credits": {"trial": {"left": 41000.0, "expires_ts": soon}}}})
+        self.assertEqual(set(self.reading()["cost"]), {"beyond", "left", "until"}, "on its last day the watch counts the credit as nothing")
+        (self.dir / "watch.log").write_text(json.dumps({"at": "2026-01-01T00:00:00Z", "credit_krw": 1, "until_90_krw": 1, "fixed_daily_krw": 1}))
+        self.assertIsNone(self.reading()["cost"], "an old line is not read as today's")
+
     # spec: specs/ap/morning.md#R3
     def test_a_withdrawn_sentence_is_not_said_and_a_reminder_keeps_its_line(self):
         said = "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다."
@@ -359,7 +376,7 @@ class Morning(unittest.TestCase):
              "landed": {a: [9, 9] for a, _ in words.AREAS}, "trouble": {"new": 40, "fixed": 3, "open": 90, "kinds": [["watch:ci", 20], ["lead", 17]], "told": [long] * 3},
              "copies": {"ok": [], "bad": list(words.COPIES), "unknown": []}, "left": {"total": 25, "done": 1, "dropped": 1, "areas": {"server": 25},
                                                                                      "oldest": {"key": "ci-loop", "since": "2026-12-27"}},
-             "usage": {"pct": 12, "before": 15}, "cost": {"beyond": 0, "left": 109447, "until": "2027-03-09"}, "always": [{"key": str(i), "say": long} for i in range(5)]}
+             "usage": {"pct": 12, "before": 15}, "cost": {"beyond": 0, "left": 109447, "until": "2027-03-09", "to_90": 65186, "spare": 41377}, "always": [{"key": str(i), "say": long} for i in range(5)]}
         subject, text = words.render(r)
         self.assertLessEqual(len(text), words.LIMIT)
         for must in ("→ 그렇게 해", "사본 뜨기가 실패했습니다", "새 문제 40건", "맡기신 일 25가지", "줄을 뺐습니다"):
