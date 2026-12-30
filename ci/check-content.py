@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent / "content"
 INSTALLED = "/root/.agents/"
 # Names removed from the repository (skills, files): a file under content/ that still names one is a route to nothing.
 # A later removal adds its names here; the rule stays the one fault `retired_name`.
-RETIRED_NAMES = ["lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions"]
+RETIRED_NAMES = ["lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions", "google-ultra", "egress-tunnel", "lifecycle-tutor", "TASK-DIRECTORY", "NAMING.md"]
 # The legacy memory service: long-term memory is off until the user deploys it anew (specs/content/agents-file.md R8),
 # so no file under content/ names the retired service, in any case of its letters.
 RETIRED_MEMORY = re.compile("hindsight", re.I)

@@ -1,6 +1,6 @@
 ---
 name: front-end
-description: "Use when you design, order or change anything the user or a pupil looks at or plays with: a screen, a page, an artifact, a 3D scene, an icon, a way to present something (3D 디자인, 프론트엔드, 화면, 내용전달방식, 아이콘). How a daring design is ordered, judged and shown."
+description: "Use when you design, order or change anything the user or a pupil looks at or plays with: a screen, a page, an artifact, a 3D scene, an icon (3D 디자인, 프론트엔드, 화면, 내용전달방식, 아이콘)."
 ---
 
 # Front end

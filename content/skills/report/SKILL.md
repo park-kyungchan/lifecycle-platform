@@ -16,9 +16,7 @@ Each fact stands in one place only, and a part that would be empty or only repea
 
 - Write Korean prose and keep terms, names, commands, paths and values in English. Explain a new term once, with an example from this host. Name the thing itself, not a metaphor and not a number of ours: say what #1273 changes, not only "#1273".
 - Every number says what it counts, where it comes from and which direction is good; an estimate is marked `PROJECTED`. What is unknown stays unknown.
-- Documented, configured, installed and used are different statements. A timeout shows neither success nor failure; read the target.
 - Put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables. [board-sample.md](references/board-sample.md) shows the form.
-- Never show a credential or private data.
 
 Say what comes next, and then end every final answer with the four lines of the standing rules, each as short as what it has to say: `근거` (reading: "basis"), the `path:line`, the command or the reading that decided it; `자문` (reading: "counsel"), what the fresh Opus over the whole work changed, or why none was needed; `반론` (reading: "objection"), the strongest one and what you did to test it; `미확인` (reading: "not verified"). He cannot see that a rule was followed unless you show it.
 

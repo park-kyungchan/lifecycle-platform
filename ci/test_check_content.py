@@ -26,7 +26,7 @@ READ_BY_THE_CHECK = (
 )
 # Read and never changed by a test: linked, not copied.
 LINKED = ("crates/ap/src", "engine/crates", "scripts")
-TARGET = "runtime-references/NAMING.md"
+TARGET = "runtime-references/CODEBASE-ORIENTATION.md"
 
 
 def run_check(root, corpus=None, host=None, skips=None):
