@@ -1392,7 +1392,10 @@ pub fn hook_with_notice(
     if let Some(event) = r["hook_event_name"].as_str() {
         return match event {
             "UserPromptSubmit" => prompt_hook(s, store, r),
-            "Stop" => (stop_hook(s, store, r), None),
+            "Stop" if r["stop_hook_active"] != true => {
+                settle_at_stop(s, store, &r["session_id"], &r["transcript_path"], true);
+                (None, None)
+            }
             _ => (None, None),
         };
     }
@@ -1401,7 +1404,12 @@ pub fn hook_with_notice(
     };
     let out = match event {
         "PreInvocation" => Some(agy_prompt_hook(s, store, r)),
-        "Stop" => Some(agy_stop_hook(s, store, r)),
+        "Stop" => {
+            if r["continuationActive"] != true {
+                settle_at_stop(s, store, &r["conversationId"], &r["transcriptPath"], false);
+            }
+            Some("{}".to_owned())
+        }
         _ => None,
     };
     (out, None)
@@ -1682,60 +1690,6 @@ fn hook_search(
 ) -> Result<Vec<Found>, Failure> {
     store::search_every_filtered(s, store, "request", Some(json!({"all": all})), None)
         .map(|(rows, _)| rows)
-}
-/// Antigravity `Stop` (R30): upgrades current unverified hook records of `conversationId` when
-/// their `USER_INPUT` line is now in `transcriptPath`, then advises with
-/// `{"decision":"allow","reason":...}` when unrouted requests exist; `{}` when `continuationActive`
-/// is true, none exist, or on error.
-fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
-    if r["continuationActive"] == true {
-        return "{}".to_owned();
-    }
-    let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
-        return "{}".to_owned();
-    };
-    if upgrade_unverified_hook_records(
-        s,
-        store,
-        Settle {
-            session,
-            path: r["transcriptPath"].as_str(),
-            claude: false,
-            skip: None,
-            limit: None,
-            preloaded: None,
-        },
-    )
-    .is_err()
-    {
-        return "{}".to_owned();
-    }
-    let eq = |k: &str, v: &str| json!({"eq": [k, v]});
-    let all = vec![
-        eq("session", session),
-        eq("route", "unrouted"),
-        eq("status", "current"),
-    ];
-    let Ok(mut found) = hook_search(s, store, all) else {
-        return "{}".to_owned();
-    };
-    found.retain(|(_, f)| f["session"] == session);
-    if found.is_empty() {
-        return "{}".to_owned();
-    }
-    found.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
-    let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    let reason = format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
-        found.len(),
-        keys.join(", ")
-    );
-    json!({"decision": "allow", "reason": reason}).to_string()
 }
 /// `UserPromptSubmit` (R27, R36): the prompt recorded, verified or not, followed by the owner's
 /// standing rules when present and not already pasted (R36), nothing for an envelope prompt or a
@@ -2499,50 +2453,30 @@ fn upgrade_unverified_hook_records(
     }
     Ok(replaced)
 }
-/// `Stop` (R28): upgrades current unverified hook records of the session when their line is now in
-/// `transcript_path`, then advises without blocking on any current unrouted requests; nothing on failure.
-fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
-    if r["stop_hook_active"] == true {
-        return None;
-    }
-    let session = r["session_id"].as_str()?;
-    upgrade_unverified_hook_records(
+/// `Stop` (R28, R30 (b)): settles the current unverified hook records of `session` whose line is now in
+/// `path`; it advises nothing, and a failed search leaves them for the next call.
+fn settle_at_stop(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &Value,
+    path: &Value,
+    claude: bool,
+) {
+    let Some(session) = session.as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let _ = upgrade_unverified_hook_records(
         s,
         store,
         Settle {
             session,
-            path: r["transcript_path"].as_str(),
-            claude: true,
+            path: path.as_str(),
+            claude,
             skip: None,
             limit: None,
             preloaded: None,
         },
-    )
-    .ok()?;
-    let eq = |k: &str, v: &str| json!({"eq": [k, v]});
-    let all = vec![
-        eq("session", session),
-        eq("route", "unrouted"),
-        eq("status", "current"),
-    ];
-    let mut found: Vec<Found> = hook_search(s, store, all).ok()?;
-    found.retain(|(_, f)| f["session"] == session);
-    if found.is_empty() {
-        return None;
-    }
-    found.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
-    let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    let message = format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
-        found.len(),
-        keys.join(", ")
     );
-    Some(json!({"systemMessage": message}).to_string())
 }
 fn run(
     s: &mut impl System,
