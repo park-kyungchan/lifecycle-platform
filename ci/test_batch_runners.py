@@ -1216,6 +1216,63 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         s_open = mod.summarize_spend(old + [{"reservation_id": "rsv-o", "job": "evals", "started_at": "2026-12-08T02:00:00Z", "reserved_usd": 0.5}], "2026-12", "2026-12-08")
         self.assertEqual((s_open["month_settled_usd"], s_open["month_reserved_usd"], s_open["day_total_usd"]), (1.25, 3.0, 3.0))
 
+    # spec: specs/ap/batch-runners.md#R12
+    def test_submit_nothing_sent_releases_and_timeout_keeps(self) -> None:
+        import http.server
+        import socket
+        import threading
+
+        mod = load_claude()
+        self.set_row(self.row(left="60.00"))
+
+        # Closed port on 127.0.0.1: connection refused releases the reservation.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{closed_port}/v1"):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Unresolvable name (patched resolver): releases the reservation.
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no host")):
+            with mock.patch.object(mod, "API_BASE", "http://no-such-host.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt before the POST begins: releases the reservation.
+        post = mock.Mock(side_effect=AssertionError("posted"))
+        with mock.patch.object(mod, "read_key_file", side_effect=KeyboardInterrupt), mock.patch.object(mod, "api_request", post):
+            with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                mod.cmd_submit(self.args(False))
+        post.assert_not_called()
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Timeout after the request was read: keeps the reservation with end-of-day/month hint.
+        release_server = threading.Event()
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                release_server.wait(timeout=2)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"), mock.patch.object(mod, "POST_TIMEOUT_SECONDS", 0.1):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            release_server.set()
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("2026-12-08", out["detail"])
+        self.assertIn("2026-12", out["detail"])
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
+
 
 class TestVertexBatchRunner(unittest.TestCase):
     NOW = "2026-12-13T12:00:00Z"

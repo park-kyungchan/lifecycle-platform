@@ -22,6 +22,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -628,6 +629,11 @@ def inject_system_cache_control(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _nothing_sent(exc: BaseException) -> bool:
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+
+
 POST_TIMEOUT_SECONDS = 60
 RESOLVE_SKEW_SECONDS = 300
 
@@ -886,16 +892,19 @@ def cmd_submit(args: argparse.Namespace) -> None:
         ledger.append(reservation)
     try:
         key = read_key_file(str(api.get("key_file", "")))
-    except (SystemExit, Exception):
+        hint = (
+            f"reservation {reservation_id} kept until end of UTC day {today} and month {month}; "
+            f"check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>`"
+        )
+    except BaseException:
         append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
         raise
-    hint = (
-        f"reservation {reservation_id} kept until month and day end; "
-        f"check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>`"
-    )
     try:
         code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list}, timeout=POST_TIMEOUT_SECONDS)
     except Exception as exc:
+        if _nothing_sent(exc):
+            append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
+            fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
         fail("batch_submit_unknown", f"{type(exc).__name__}: {exc}; {hint}", exit_code=3)
     if 400 <= code < 500:
         append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
