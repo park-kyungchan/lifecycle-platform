@@ -1,6 +1,6 @@
 ---
 name: interview
-description: "Use when an intent, a design or a plan needs the user's decisions (Intent interview, Design/Plan 인터뷰, 설계와 계획을 페이지로, 인터뷰 진행, 기준 정하기, 라운드), or when you have more than about five questions for him: the rounds, the page he answers on, and how his answer comes back into the task."
+description: "Use when an intent, a design or a plan needs the user's decisions, or you have more than about five questions for him (Intent interview, Design/Plan 인터뷰, 설계와 계획을 페이지로, 기준 정하기, 라운드)."
 ---
 
 # Interview
@@ -53,7 +53,7 @@ The limits are few: he can see each question, its reason, its options and, but f
 
 - Record his message with its request id, write the answers file, and tell him in a few lines how you read what he changed, what follows from it, and where you disagree.
 - In the pasted text only the choices and what stands after `덧붙임:` (reading: "added") are his. The questions and options are sentences of ours; never quote them as his words, in the store or elsewhere.
-- What he wrote beside a question weighs more than the option he picked. A note is often a new order: find it, give it its own request or intent, and act on it.
+- What he wrote beside a question weighs more than the option he picked. A note is often a new order: find it, give it its own request and a criterion in the intent of its program, and act on it.
 - What he left alone is an assumption that holds until it is contradicted, not a decision of his (`ap intent`, `op` `assume`). What he never had on the screen or left open and the design rests on is asked again.
 - The settled criteria go into the store (`ap intent`), and the next step of the intent names the next round.
 - A pasted answer settles the questions on the page and nothing else. The confirmation of the intent and the acceptance of an act that cannot be undone are asked for in the pane and come as a message that the user types.

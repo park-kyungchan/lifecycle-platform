@@ -1,6 +1,6 @@
 ---
 name: ontology-engineering
-description: "Use when a design adds or changes a recurring decision, or an object, link, action, criterion, function, view or grant of the host's Ontology, or must say what Palantir means by a part of the Ontology. It starts from the decision, asks whether it belongs in the Ontology at all, and then picks the construct."
+description: "Use when a design adds or changes a recurring decision, or an object, link, action, criterion, function, view or grant of the host's Ontology, or must say what Palantir means by a part of it."
 ---
 
 # Ontology engineering
