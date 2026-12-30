@@ -70,6 +70,8 @@ Design basis (corpus citations):
   Every other merge goes on, including one that stood behind the closed merge.
   No hold on a trunk is needed, and a hold on `local` with another `effect` has no influence.
   When the active holds cannot be read, the train refuses with the store's failure and does not start or close the merge.
+  When the hold's `until` is exactly a UTC time `YYYY-MM-DDTHH:MM:SSZ` and that time has passed (`<=` the wall clock), the hold has no influence on R27 without changing its row;
+  otherwise it stands until lifted, and a refusal with an exact `until` names it in the detail as `land_engine:<hold key> until <until>`.
   A merge that already started is not stopped.
 
 ## Interface

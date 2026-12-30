@@ -1657,19 +1657,56 @@ fn is_engine_path(path: &str) -> bool {
     path.starts_with("engine/") || path == "ontology/work.schema.json"
 }
 
-/// Returns the key of an active hold on host `local` whose `effect` is exactly `land engine`,
-/// if one stands (`specs/ap/merge.md` R27). An unreadable hold list returns `Err`.
-fn active_engine_hold(s: &mut impl System, store: Option<&str>) -> Result<Option<String>, Failure> {
+/// Parses an exact UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` into Unix seconds.
+/// Rejects fractional seconds, non-padded fields, invalid calendar dates, and leap second `60`.
+fn exact_utc_secs(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+        || ![0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .into_iter()
+            .all(|i| b[i].is_ascii_digit())
+    {
+        return None;
+    }
+    let secs = parse_utc_secs(ts)?;
+    (crate::run::stamp(UNIX_EPOCH + Duration::from_secs(secs)) == ts).then_some(secs)
+}
+
+/// Returns the key and optional exact UTC `until` time of an active hold on host `local` whose
+/// `effect` is exactly `land engine`, if one stands (`specs/ap/merge.md` R27). An `until` that is
+/// exactly `YYYY-MM-DDTHH:MM:SSZ` and has passed does not stand; any other value (or none) stands.
+/// An unreadable hold list returns `Err`.
+fn active_engine_hold(
+    s: &mut impl System,
+    store: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, Failure> {
     let holds = store::search_bulk(s, store, "hold", vec![json!({"eq": ["status", "active"]})])?;
+    let now = wall_secs(s);
     Ok(holds
         .into_iter()
-        .filter(|(_, h)| {
-            h["subject"]["object_type"].as_str() == Some("host")
-                && h["subject"]["native_key"].as_str() == Some("local")
-                && h["effect"].as_str() == Some("land engine")
+        .filter_map(|(k, h)| {
+            if h["subject"]["object_type"].as_str() != Some("host")
+                || h["subject"]["native_key"].as_str() != Some("local")
+                || h["effect"].as_str() != Some("land engine")
+            {
+                return None;
+            }
+            match h["until"]
+                .as_str()
+                .and_then(|u| exact_utc_secs(u).map(|secs| (u, secs)))
+            {
+                Some((_, secs)) if now > 0 && secs <= now => None,
+                Some((u, _)) => Some((k, Some(u.to_owned()))),
+                None => Some((k, None)),
+            }
         })
-        .map(|(k, _)| k)
-        .min())
+        .min_by(|a, b| a.0.cmp(&b.0)))
 }
 
 /// Returns the newest closed `needs_approval` merge of `(trunk_key, pull_request, head)` in the
@@ -2994,10 +3031,14 @@ fn process_queued_merge(
 
         // R27: While an active hold `land engine` stands on host `local`, close a queued merge
         // whose candidate changes `engine/` or `ontology/work.schema.json` so merges behind it go on.
-        if let Some(hold_key) = active_engine_hold(s, store)? {
+        if let Some((hold_key, until)) = active_engine_hold(s, store)? {
             let changed = diff_paths(s, &wt, &tip, &built.candidate)?;
             if changed.iter().any(|p| is_engine_path(p)) {
-                let detail = clamp_detail(&format!("land_engine:{hold_key}"));
+                let raw = match until {
+                    Some(ts) => format!("land_engine:{hold_key} until {ts}"),
+                    None => format!("land_engine:{hold_key}"),
+                };
+                let detail = clamp_detail(&raw);
                 apply_refuse_merge(s, store, merge_key, MergeOutcome::Held, None, Some(&detail))?;
                 return Ok(Some(json!({
                     "merge": merge_key,

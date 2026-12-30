@@ -6471,6 +6471,116 @@ fn r27_unreadable_holds_refuses_without_starting_or_closing() {
     );
 }
 
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_until_future_closes_with_time_in_detail() {
+    let repo = BareRepo::new("r27-until-future");
+    let base = repo.tip("main");
+    let h_eng = repo.commit_on("feat/eng", "engine/Cargo.toml", "v1\n", "eng");
+    let mut bed = Bed::new(&repo);
+    let until = format_utc(bed.wall_base_secs + 3600);
+    bed.store.holds.insert(
+        "h-land-engine".to_owned(),
+        json!({
+            "status": "active",
+            "effect": "land engine",
+            "subject": FakeStore::obj_id("host", "local"),
+            "until": until,
+        }),
+    );
+    bed.add_pr(1, "feat/eng", &h_eng, &base);
+    bed.add_accept_review("rev-1", 1, &h_eng);
+    let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 11);
+    assert_eq!(out.value["merges"][0]["merge"], m1);
+    assert_eq!(out.value["merges"][0]["outcome"], "held");
+    assert_eq!(
+        out.value["merges"][0]["detail"],
+        format!("land_engine:h-land-engine until {until}")
+    );
+}
+
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_until_past_lets_engine_land() {
+    let repo = BareRepo::new("r27-until-past");
+    let base = repo.tip("main");
+    let h_eng = repo.commit_on("feat/eng", "engine/Cargo.toml", "v1\n", "eng");
+    let mut bed = Bed::new(&repo);
+    let until = format_utc(bed.wall_base_secs - 1);
+    bed.store.holds.insert(
+        "h-land-engine".to_owned(),
+        json!({
+            "status": "active",
+            "effect": "land engine",
+            "subject": FakeStore::obj_id("host", "local"),
+            "until": until,
+        }),
+    );
+    bed.add_pr(1, "feat/eng", &h_eng, &base);
+    bed.add_accept_review("rev-1", 1, &h_eng);
+    let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 0);
+    assert_eq!(out.value["merges"][0]["merge"], m1);
+    assert_eq!(out.value["merges"][0]["outcome"], "landed");
+    assert_eq!(bed.store.holds["h-land-engine"]["status"], "active");
+}
+
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_until_free_text_and_malformed_close() {
+    for (i, until) in [
+        "after the lesson",
+        "2020-01-01T00:00:00.5Z",
+        "2020-02-30T00:00:00Z",
+        "2020-1-1T00:00:00Z",
+        "2020-01-01T00:00:60Z",
+        "2020-01-01T00:00:00Z ",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = BareRepo::new(&format!("r27-until-bad-{i}"));
+        let base = repo.tip("main");
+        let h_eng = repo.commit_on("feat/eng", "engine/Cargo.toml", "v1\n", "eng");
+        let mut bed = Bed::new(&repo);
+        bed.store.holds.insert(
+            "h-land-engine".to_owned(),
+            json!({
+                "status": "active",
+                "effect": "land engine",
+                "subject": FakeStore::obj_id("host", "local"),
+                "until": until,
+            }),
+        );
+        bed.add_pr(1, "feat/eng", &h_eng, &base);
+        bed.add_accept_review("rev-1", 1, &h_eng);
+        let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
+        assert_eq!(out.exit, 11, "until={until:?}");
+        assert_eq!(out.value["merges"][0]["merge"], m1, "until={until:?}");
+        assert_eq!(out.value["merges"][0]["outcome"], "held", "until={until:?}");
+        assert_eq!(
+            out.value["merges"][0]["detail"], "land_engine:h-land-engine",
+            "until={until:?}"
+        );
+    }
+}
+
 // ---- The dispatcher queues what is ready (R26) -------------------------------------------------
 
 /// A bed whose service role is the train's, with one open pull request a number, each with a head of
