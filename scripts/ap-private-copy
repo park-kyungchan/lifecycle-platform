@@ -364,21 +364,21 @@ def _dir_is_live(path: str, cutoff: float) -> bool:
     return unreadable
 
 
-def _refused_inside(home: str, live_copy, named: frozenset[str], cutoff: float) -> list[str]:
+def _refused_inside(home: str, live_copy, cutoff: float) -> list[str]:
     """What changed since `cutoff` in a home the open copy takes and what that copy refuses there by name. Not looked at:
-    real/ (find_gaps names it), a build's or Git's own directories, links, and what left_out names."""
+    real/ (find_gaps names it), a build's or Git's own directories, and links."""
     out: list[str] = []
     for d, ds, fs in os.walk(home, followlinks=False, onerror=lambda exc: out.append(exc.filename or home)):
         stay = []
         for n in sorted(ds):
             p = os.path.join(d, n)
-            if n in GAP_SKIP_DIRS or n.lower() in ("real", "__pycache__") or p in named or os.path.islink(p): continue
+            if n in GAP_SKIP_DIRS or n.lower() in ("real", "__pycache__") or os.path.islink(p): continue
             if not live_copy.excluded(n, True): stay.append(n)
             elif _dir_is_live(p, cutoff): out.append(p)
         ds[:] = stay
         for n in sorted(fs):
             p = os.path.join(d, n)
-            if p in named or not live_copy.excluded(n, False): continue
+            if not live_copy.excluded(n, False): continue
             try: st = os.lstat(p)
             except OSError: out.append(p); continue
             if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff: out.append(p)
@@ -426,7 +426,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
     closed, quiet = frozenset([*trees, *left_out]), [] if quiet is None else quiet
     covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
     cutoff = time.time() - GAP_LIVE_SECONDS
-    gaps = [f"{p.directory} (home missing)" for p in programs if p.copy == "open" and not os.path.isdir(p.directory)]
+    gaps = [f"{h} (home missing)" for p in programs if p.copy == "open" for h in p.homes if not os.path.isdir(h)]
 
     def reason(full: str) -> str | None:
         """Why left_out leaves `full` out: by its path, by its name in work, or with the home of the private program it belongs to."""
@@ -451,7 +451,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
         for entry in entries:
             full = os.path.normpath(entry.path)
             try:
-                loose = norm_root == archive and entry.is_file(follow_symlinks=False) and live_copy.excluded(entry.name, False)
+                loose = norm_root == archive and entry.is_file(follow_symlinks=False) and (live_copy.excluded(entry.name, False) or not left_out.keys().isdisjoint((full, os.path.join(work, entry.name))))
                 if not loose and (entry.is_symlink() or not entry.is_dir(follow_symlinks=False)): continue
             except OSError:
                 gaps.append(full); continue
@@ -464,7 +464,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             if why is None and own and not loose and live_copy.takes(full, work, programs, closed):
                 row = live_copy.table.home_of(programs, full)
                 if row is None or live_copy.allowed_work_root(entry.name): continue
-                if refused := _refused_inside(full, live_copy, closed, cutoff):
+                if refused := _refused_inside(full, live_copy, cutoff):
                     paths = ": " + "; ".join(os.path.relpath(p, full) for p in refused) if row.data == "none" else ""
                     gaps.append(f"{full} ({len(refused)} refused by name inside{paths})")
                 continue
@@ -490,7 +490,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         copy_sets, left_out = load_config(opts.config)
         table = _load_live_copy().table
-        try: programs = table.load(opts.programs)
+        try:
+            programs = table.load(opts.programs)
+            table.private_paths(opts.config, (opts.work_root, opts.archive_root))
         except table.ProgramsError as exc: raise CopyError(str(exc))
         add_program_sets(copy_sets, left_out, programs, os.path.normpath(opts.archive_root))
         if opts.recipient is None:

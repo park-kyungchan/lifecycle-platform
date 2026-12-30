@@ -810,7 +810,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
             for top in sorted(os.scandir(place), key=lambda e: e.name):
                 try:
                     if place is archive and top.is_file(follow_symlinks=False):
-                        if excluded(top.name, False): named += 1
+                        if excluded(top.name, False) or top.path in closed or str(work_dir / top.name) in closed: named += 1
                         else: add(top.path, f"{arc}/{top.name}")
                         continue
                     if top.is_symlink() or not top.is_dir() or not takes(top.path, str(work_dir), programs, closed): continue
@@ -859,7 +859,7 @@ def main() -> None:
     if args.check_store:
         sys.exit(check_store_cli(Path(args.academy_db)))
     recipient, target = load_config(args.config, args.folder, args.keep)
-    try: programs, closed = table.load(args.programs), table.private_paths(args.private_config)
+    try: programs, closed = table.load(args.programs), table.private_paths(args.private_config, (args.work, args.archive))
     except table.ProgramsError as exc: fail(str(exc), 2)
     extra_repos = parse_extra_repos(args.extra_repo)
     archive = Path(args.archive).resolve()

@@ -382,21 +382,43 @@ class PrivateCopyTest(unittest.TestCase):
     def test_what_the_open_copy_refuses_by_name_inside_a_home_is_a_gap(self) -> None:
         self.write_programs(host="open", studio="open")
         old = time.time() - 15 * 86400
-        for rel in ("work/host/try/a/data/rows.csv", "work/host/try/a/run.sqlite", "work/host/named/data/a.csv", "work/host/wt/a.rs", "work/host/real/a.json",
+        for rel in ("work/host/try/a/data/rows.csv", "work/host/try/a/run.sqlite", "work/host/wt/a.rs", "work/host/real/a.json",
                     "work/host/try/b.md", "work/studio/lesson-video/a.md", "work/studio/try/exports/b.md", "work/ws-old/data/a.csv"):
             path = self.root / rel
             path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8")
         stale = self.work / "host" / "evidence" / "a.txt"
         stale.parent.mkdir(); stale.write_text("old", encoding="utf-8"); os.utime(stale, (old, old))
-        self.write_cfg(left_out={str(self.work / "host" / "named" / "data"): "not copied: his word"})
         res = self.run_copy()
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn(f"gap 2 uncovered: {self.work / 'host'} (2 refused by name inside: try/a/data; try/a/run.sqlite), "
                       f"{self.work / 'studio'} (2 refused by name inside)\n", res.stderr)
         for d in (self.work / "host", self.work / "studio", self.remote): shutil.rmtree(d)  # the remote: two runs in one second share a name
+        rows = json.loads(self.programs.read_text(encoding="utf-8")); rows[0]["also"] = [str(self.work / "further")]
+        self.programs.write_text(json.dumps(rows), encoding="utf-8")
         gone = self.run_copy()
         self.assertEqual(gone.returncode, 1, gone.stdout + gone.stderr)
-        self.assertIn(f"gap 2 uncovered: {self.work / 'host'} (home missing), {self.work / 'studio'} (home missing)\n", gone.stderr)
+        self.assertIn("gap 3 uncovered: " + ", ".join(f"{self.work / n} (home missing)" for n in ("host", "further", "studio")) + "\n", gone.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_path_inside_an_entry_of_work_or_the_archive_is_refused(self) -> None:
+        inside = self.work / "host" / "try" / "data"
+        inside.mkdir(parents=True); (inside / "rows.csv").write_text("x", encoding="utf-8")
+        for path in (inside, self.edu / "x", self.archive / "ws-old" / "x", self.work, self.root):
+            for why in ("waits for the owner: asked", "not copied: his word"):
+                with self.subTest(path=path, why=why):
+                    self.write_cfg(left_out={str(path): why})
+                    res = self.run_copy()
+                    self.assertEqual((res.returncode, res.stdout, res.stderr), (2, "", "private-copy: private_path_not_direct\n"))
+        self.write_cfg(copy_sets={"x": {"trees": [str(inside)], "databases": []}})
+        self.assertIn("private_path_not_direct", self.run_copy().stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_file_of_the_archive_that_is_left_out_is_named(self) -> None:
+        (self.archive / "notes.md").write_text("x", encoding="utf-8")
+        self.write_cfg(left_out={str(self.archive / "notes.md"): "not copied: his word"})
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"private-copy: in no copy, 1 named: {self.archive / 'notes.md'}\n", res.stdout)
 
     # spec: specs/ap/archive.md#R66
     def test_unreadable_gap_directory_counts_as_gap(self) -> None:

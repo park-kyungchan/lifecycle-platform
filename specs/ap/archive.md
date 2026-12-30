@@ -82,9 +82,10 @@ Purpose: the disk of this host keeps room because the records nobody reads any m
   It copies no directory named `real` (any case, any depth), and refuses a configured path at or below one with `forbidden_path_configured`.
   After copying, it lists the direct child directories of `/root/workspace/work`, `/root/workspace/archive` and `/root/workspace/tools`, and the files directly in the archive, that neither the open copy takes (R67), nor `copy`, `left_out` or the table covers, and exits 1 with their count and names if any remain.
   A name that `left_out` holds for `work/` holds for the archive too, and the finished outcomes of a private program whose first home is left out are left out with it, for the same reason.
+  A path in `work/` or the archive is named by its direct entry: one in `left_out` deeper than that or holding the whole of either, and one in `copy` below an entry that is not named itself, end both copies before anything is sent (`private_path_not_direct`, exit 2), since neither copy nor the gap check could keep to it.
   What still `waits for ` a word or a move is in no copy and stays a gap while a regular file in it changed in the last 14 days; only `not copied: ` ends the alarm.
   In a home that the table alone lets the open copy take (one without an older prefix), a directory or file which that copy refuses by its name and which changed in the last 14 days is a gap of that home, with the paths only when the program's `data` is `none`;
-  an open program whose `directory` is not there is one too (`home missing`).
+  a home of an open program that is not there is one too (`home missing`).
   Each run prints in one line what is in no copy without being a gap by itself: what `left_out` names for `work/` and the archive (but `made again by `), every place there whose `real` holds a file, and the number of files directly in `work/`.
   A directory of `work/` or the archive counts when it holds a regular file outside `.git`, `node_modules`, `target`, `.venv` and `wt`, however old, one of `tools/` only when such a file changed in the last 14 days, and each when it or a file entry cannot be read;
   a gap whose directory name matches `DOMAIN_RE` of `ap-live-copy` is printed as `<academy directory>` while the others are printed by name, and the count holds both.

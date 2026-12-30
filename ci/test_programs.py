@@ -90,6 +90,18 @@ class ProgramsTest(unittest.TestCase):
             with self.assertRaises(self.table.ProgramsError): self.table.private_paths(Path(tmp, "absent.json"))
 
     # spec: specs/ap/archive.md#R67
+    def test_the_open_copy_refuses_a_private_path_it_would_not_leave_out(self) -> None:
+        def closed(left: str, tree: str = "/v/t", db: str = "/v/d") -> frozenset[str]:
+            path.write_text(json.dumps({"left_out": {left: "x"}, "copy": {"s": {"trees": [tree], "databases": [db]}}}), encoding="utf-8")
+            return self.table.private_paths(path, ("/w", "/a/"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "private.json")
+            self.assertEqual(closed("/a/bundles", "/a/bundles/open"), {"/a/bundles", "/a/bundles/open", "/v/d"})
+            for bad in (("/w/host/x",), ("/a/ws-old/x",), ("/w",), ("/w/bundles", "/w/host/x"), ("/w/bundles", "/v/t", "/w/host/x.db")):
+                with self.subTest(bad=bad), self.assertRaises(self.table.ProgramsError) as cm: closed(*bad)
+                self.assertEqual(str(cm.exception), "private_path_not_direct")
+
+    # spec: specs/ap/archive.md#R67
     def test_the_archive_that_is_built(self) -> None:
         with tempfile.TemporaryDirectory(prefix="programs-test.") as raw:
             tmp = Path(raw).resolve(); work, archive, repos, out = (tmp / d for d in ("work", "archive", "repos", "out"))
@@ -101,10 +113,10 @@ class ProgramsTest(unittest.TestCase):
                       "archive/content-report/a.md", "archive/host-order/a.md", "archive/ws-old-2/a.md"}
             refused = {"work/host/real/rows.json", "work/host/try/y/Real/deep/rows.json", "work/ws-old/real/rows.json", "work/learning/a.md",
                        "work/foreign/a.md", "work/loose.md", "archive/content-report/sub/real/rows.json", "archive/real/rows.json",
-                       "archive/learning-unit/a.md", "archive/edu-old/a.md", "archive/kept/a.md", "archive/edu-backup.tgz"}
+                       "archive/learning-unit/a.md", "archive/edu-old/a.md", "archive/kept/a.md", "archive/edu-backup.tgz", "archive/kept.md"}
             for rel in wanted | refused:
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True); (tmp / rel).write_text(rel, encoding="utf-8")
-            args = {"programs": self.table.load(tmp / "programs.json"), "closed": frozenset({str(work / "kept")})}
+            args = {"programs": self.table.load(tmp / "programs.json"), "closed": frozenset({str(work / "kept"), str(archive / "kept.md")})}
             result = self.live.build_archive(work, repos, out / "a.tar.gz", out, archive=archive, **args)
             with tarfile.open(out / "a.tar.gz") as tf: names = set(tf.getnames())
             self.assertEqual(names - {"RESTORE.txt"}, wanted)
