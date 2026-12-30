@@ -130,7 +130,7 @@ class AgyPick(unittest.TestCase):
             code, out = self.run_pick(q, "--task", removed)
             self.assertEqual((code, out["code"]), (2, "usage"), removed)
         code, out = self.run_pick(q, "--task", "debug", "--family", "neon")
-        self.assertEqual((code, out["code"]), (2, "usage"))
+        self.assertEqual((code, out["code"]), (2, "model_not_allowed"))
         code, out = self.run_pick(q, "--task", "debug", "--family", "carbon")
         self.assertEqual((code, out["model"], out["family"], out["effort"]),
                          (0, "gemini-4-carbon-high", "carbon", "high"))
@@ -140,6 +140,47 @@ class AgyPick(unittest.TestCase):
         # xhigh is parsed as an effort level and gated by policy.json (never silently downgraded)
         code, out = self.run_pick(q, "--task", "debug", "--effort", "xhigh")
         self.assertEqual((code, out["code"], out["detail"]), (2, "model_not_allowed", "gemini-helium-xhigh"))
+
+    def test_agy_pick_family_neon_bounded_and_debug(self):
+        mod = self._load_mod()
+        pol = {
+            "models": {
+                "allowed": ["gemini-helium-low", "gemini-helium-medium", "gemini-helium-high",
+                            "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high"],
+                "never": ["*-contributor", "*-xhigh", "*-max"],
+            },
+            "accounts": {"agy": self.homes},
+        }
+        q = {"tok-a": {"gemini": [0.8, 0.5], "other": [1, 1]}, "tok-b": {"gemini": [0.2, 0.5], "other": [1, 1]}}
+        for task, model, effort in (
+            ("bounded", "gemini-4-neon-medium", "medium"),
+            ("debug", "gemini-4-neon-high", "high"),
+        ):
+            code, out = self._call_injected(mod, q, pol, ["--task", task, "--family", "neon"])
+            self.assertEqual((code, out["status"], out["model"], out["family"], out["effort"], out["account"]),
+                             (0, "ok", model, "neon", effort, "a"), task)
+        # Default TASK_ROUTES stay on helium unless --family neon is passed
+        code, out = self._call_injected(mod, q, pol, ["--task", "bounded"])
+        self.assertEqual((code, out["model"], out["family"]), (0, "gemini-helium-medium", "helium"))
+
+    def test_agy_pick_rejects_neon_xhigh_and_review_design(self):
+        mod = self._load_mod()
+        pol = {
+            "models": {
+                "allowed": ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high"],
+                "never": ["*-contributor", "*-xhigh", "*-max"],
+            },
+            "accounts": {"agy": self.homes},
+        }
+        q = {"tok-a": {"gemini": [0.8, 0.5], "other": [1, 1]}, "tok-b": {"gemini": [0.2, 0.5], "other": [1, 1]}}
+        for task in ("review", "design"):
+            code, out = self._call_injected(mod, q, pol, ["--task", task, "--family", "neon"])
+            self.assertEqual((code, out["code"]), (2, "usage"), task)
+        code, out = self._call_injected(mod, q, pol, ["--task", "debug", "--family", "neon", "--effort", "xhigh"])
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        self.assertEqual(out["detail"], "gemini-4-neon-xhigh matches *-xhigh")
+        code, out = self._call_injected(mod, q, pol, ["--task", "debug", "--family", "neon", "--effort", "max"])
+        self.assertEqual((code, out["code"]), (2, "usage"))
 
     def test_retired_hydrogen_and_refusals(self):
         q = {"tok-a": {"gemini": [1, 1], "other": [1, 1]}, "tok-b": {"gemini": [1, 1], "other": [1, 1]}}

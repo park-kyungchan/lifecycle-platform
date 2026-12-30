@@ -1109,12 +1109,13 @@ class LeadReviewTest(unittest.TestCase):
         g = self.task / "g.md"; g.write_text("Goal.")
         env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
         base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
-        # Opus reviews Sonnet, Helium and Neon (high) without --owner-word on both unguarded and guarded paths;
+        # Opus reviews Sonnet, Helium and Neon (low, medium, high) without --owner-word on both unguarded and guarded paths;
         # Opus reviewing Opus needs --owner-word only on a guarded path.
         for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
             self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
             for author, want_role in (
                 ("sonnet", "same_family_review"), ("gemini-helium-high", "cross_family_review"),
+                ("gemini-4-neon-low", "cross_family_review"), ("gemini-4-neon-medium", "cross_family_review"),
                 ("gemini-4-neon-high", "cross_family_review"), ("opus", "same_family_review")):
                 self.log.unlink(missing_ok=True)
                 if path == "AGENTS.md" and author == "opus":
@@ -1141,15 +1142,15 @@ class LeadReviewTest(unittest.TestCase):
                 self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
                 self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
                 self.assertEqual(adhoc[adhoc.index("--effort") + 1], want_effort)
-        # Neon and Fable are refused as reviewer (--model); as --author-model only the exact name
-        # gemini-4-neon-high is ranked (act-rq-7c4d9abeee1fb627d5271d6791ef7bf4), another Neon name and Fable are refused.
+        # Neon and Fable are refused as reviewer (--model); as --author-model all Neon tiers are ranked
+        # (["gemini-4-neon-*"], act-rq-ed111d8cfa00cd2f16411db4159e20d2), while Fable is refused.
         for bad_rev in ("gemini-4-neon-high", "fable"):
             self.log.unlink(missing_ok=True)
             r = self._run(REVIEW, [*base_args, "--author-model", "gemini-helium-high", "--model", bad_rev], extra=env)
             self.assertEqual(r.returncode, 2, (bad_rev, r.stderr))
             self.assertTrue(r.stderr.startswith("invalid_input: "), (bad_rev, r.stderr))
             self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad_rev)
-        for bad_auth in ("gemini-4-neon-medium", "fable"):
+        for bad_auth in ("fable",):
             self.log.unlink(missing_ok=True)
             r = self._run(REVIEW, [*base_args, "--author-model", bad_auth], extra=env)
             self.assertEqual(r.returncode, 2, (bad_auth, r.stderr))
