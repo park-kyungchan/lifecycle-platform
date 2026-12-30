@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Read-only trace of ledger-backed outbound effects back to owner words.
+
+Joins phone broker, LINE gateway, and edu-ops ledgers with Claude Code and
+Antigravity session records by exact ledger ID only. Emits no names, numbers,
+or texts without --content on a terminal. Standard library only.
+"""
+import argparse, ctypes, datetime as dt, hashlib, hmac, json, math, os, re, resource
+import secrets, sqlite3, stat, subprocess, sys, time, urllib.parse
+from pathlib import Path
+
+DEF_PHONE_JOURNAL = "/var/lib/phoneagent/state/phone-harness/approvals-log.jsonl"
+DEF_PHONE_PROPOSALS = "/var/lib/phoneagent/state/phone-harness/approvals.json"
+DEF_LINE_DB = "/var/lib/line-gateway/queue.sqlite"
+DEF_EDU_ATTEMPTS = "/var/lib/academy-gated-writes/attempts.jsonl"
+DEF_CLAUDE_DIR, DEF_AGY_ROOT = "/root/.claude/projects", "/root"
+CHANNELS = ("sms", "kakao", "line", "lms", "alimtalk", "print")
+MAX_RSS_KIB, MAX_SECS, MAX_SECS_LONG, LONG_SINCE_SECS = 380 * 1024, 90.0, 180.0, 48 * 3600
+PROGRESS_SECS, MTIME_SKEW, AGY_SKEW, DAY_S, GREP_ARG_BYTES = 20.0, 60.0, 60, 86400, 64 * 1024
+
+# Mirrors crates/ap/src/request.rs (PEER, ENVELOPES, AGY_TRAILING_ENVELOPES).
+PEER = ("<cross-session-message", "[Cross-session delivery notice]")
+ENVELOPES = ("<event>", "<event ", "<task-notification>", "<task-notification ",
+             "<agent-message>", "<agent-message ", "<command-message>", "<local-command-")
+AGY_TAIL = (("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+            ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"))
+ID_RE = re.compile(r"^[0-9A-Za-z_-]{6,64}$")
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
+CMD_POS = r"(?:^|[\n;&|(]\s*)(?:(?:sudo|env|[A-Za-z_]\w*=\S+)\s+)*(?:\S+/)?"
+LINE_SEND_RE = re.compile(CMD_POS + r"line-ctl\b[^\n;|&]*\b(?:send|reply)\b", re.I)
+EDU_SEND_RE = re.compile(CMD_POS + r"edu-ops\b[^\n;|&]*\b(?:send|apply|save|assign|write|print|submit|post|dispatch)\b", re.I)
+READ_VERB_RE = re.compile(r"(?:^|_)(?:get|list|search|read|find|fetch|view)(?:_|$)|(?:^|_)(?<!send_)draft(?:_|$)", re.I)
+NON_EXEC_TOOLS = frozenset(("edit", "write", "multiedit", "grep", "glob"))
+PASTED_RE = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content>", re.S | re.I)
+CANNOT_SEE = (
+    "cannot see: sessions on the PC and in the phone's Claude, SMS, and Kakao apps",
+    "cannot see: connector calls (mail, slack, share, calendar) and calls inside scripts (no ledger)",
+    "cannot see: scripts whose output names no id, and deleted or symlinked records",
+    "cannot see: line-ctl send and phone-approve only via ledgers",
+    "cannot see: Antigravity records outside brain/<id>/.system_generated/logs/transcript.jsonl; an Antigravity subagent is a conversation of its own and its parent is not named",
+    "cannot see: root could change every record on this host",
+)
+
+
+class BudgetHit(Exception):
+    pass
+
+
+def _parse_utc(raw):
+    if not isinstance(raw, str) or not (s := raw.strip()): return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s): s += "T00:00:00Z"
+    try: t = dt.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+    except ValueError: return None
+    return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).timestamp()
+
+
+def _fmt_utc(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts is not None else "unknown-time"
+
+
+def _parse_since(raw, now):
+    if m := re.fullmatch(r"(\d+)([mhd])", raw.strip()): return now - int(m.group(1)) * {"m": 60, "h": 3600, "d": DAY_S}[m.group(2)]
+    if (ts := _parse_utc(raw)) is None: raise ValueError("invalid_since")
+    return ts
+
+
+def _norm_phone(s):
+    d = re.sub(r"\D", "", str(s or ""))
+    return (d[2:] if d[2] == "0" else "0" + d[2:]) if d.startswith("82") and 10 <= len(d) <= 13 else d
+
+
+def _norm_rcv(s):
+    if not (t := str(s or "").strip()): return None
+    if "@" in t or re.match(r"^[UCR][0-9A-Fa-f]{8,}$", t): return t.lower()
+    d = _norm_phone(t)
+    return d if len(d) >= 7 and re.fullmatch(r"\+?[\d\s().-]+", t) else t.lower()
+
+
+def _hmac_hex(key, val):
+    return hmac.new(key, norm.encode("utf-8"), hashlib.sha256).hexdigest() if (norm := _norm_rcv(val)) else None
+
+
+def _rcv_in_text(rcv, text):
+    if not (norm := _norm_rcv(rcv)) or not text: return False
+    cleaned = PASTED_RE.sub(" ", text)
+    if re.fullmatch(r"\d{7,}", norm):
+        cands = {re.sub(r"\D", "", str(rcv)), norm}
+        if norm.startswith("0"): cands.update(("82" + norm[1:], "820" + norm[1:]))
+        return any(re.search(r"(?<![\d+])\+?" + r"[-. ]?".join(d) + r"(?!\d)", cleaned) for d in cands if d)
+    if "@" in norm:
+        return bool(re.search(r"(?<![A-Za-z0-9._%+-])" + re.escape(norm) + r"(?![A-Za-z0-9.-])", cleaned, re.I))
+    return norm in cleaned.lower()
+
+
+def _flag_word(v):
+    return "not checked" if v is None else ("yes" if v else "no")
+
+
+def _check_budget(deadline):
+    if time.monotonic() >= deadline: raise BudgetHit("time_limit")
+    if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >= MAX_RSS_KIB: raise BudgetHit("memory_limit")
+
+
+def _open_ro(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError("not_regular_file")
+        return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+    except BaseException: os.close(fd); raise
+
+
+def _iter_jsonl(path, label, unavailable, deadline=None):
+    bad = 0
+    with _open_ro(path) as fh:
+        for lno, raw in enumerate(fh, 1):
+            if deadline is not None and lno % 200 == 0: _check_budget(deadline)
+            if not raw.strip(): continue
+            try: v = json.loads(raw)
+            except ValueError: bad += 1; continue
+            if isinstance(v, dict): yield lno, v
+    if bad and unavailable is not None: unavailable.append(f"{label}: {bad} malformed JSON line(s) skipped")
+
+
+def _read_jsonl(path, label=None, unavailable=None, deadline=None):
+    try: return [v for _, v in _iter_jsonl(path, label, unavailable, deadline)]
+    except FileNotFoundError:
+        if unavailable is not None: unavailable.append(f"{label}: absent")
+    except OSError as exc:
+        if unavailable is not None: unavailable.append(f"{label}: unreadable ({type(exc).__name__})")
+    return None
+
+
+# --- Mirrors crates/ap/src/request.rs (from_record, agy_verified_line, user_said) ---
+
+def _unwrap_agy(content):
+    if not content.startswith("<USER_REQUEST>"): return content
+    body, tag, pos = content[len("<USER_REQUEST>"):], "</USER_REQUEST>", len(content)
+    while (i := body.rfind(tag, 0, pos)) >= 0:
+        s = body[i + len(tag):]
+        while s := s.lstrip():
+            hit = next(((o, c) for o, c in AGY_TAIL if s.startswith(o) and c in s[len(o):]), None)
+            if not hit: break
+            s = s[len(hit[0]):].split(hit[1], 1)[1]
+        if not s:
+            inner = body[:i]
+            return inner[1:-1] if inner.startswith("\n") and inner.endswith("\n") else inner
+        pos = i
+    return content
+
+
+def _user_said(content, by_user, agy):
+    line = _unwrap_agy(content) if agy else content
+    if any(line.startswith(p) for p in PEER): return None
+    if by_user and not agy:
+        if line.startswith("<command-message>") and "<command-name>" in line:
+            _, rest = line.split("<command-name>", 1)
+            if "</command-name>" in rest:
+                _, rest = rest.split("</command-name>", 1)
+                args = rest.split("<command-args>", 1)[1].rsplit("</command-args>", 1)[0].strip() if (
+                    "<command-args>" in rest and "</command-args>" in rest) else ""
+                return args or None
+        return None if any(line.startswith(p) for p in ENVELOPES) else line
+    return None if (not by_user and any(line.startswith(p) for p in ENVELOPES)) else line
+
+
+def _said_text(val, allow_list):
+    if isinstance(val, str): return val
+    if not allow_list or not isinstance(val, list): return None
+    text = None
+    for it in val:
+        t = it.get("type") if isinstance(it, dict) else None
+        if t == "text" and text is None and isinstance(it.get("text"), str): text = it["text"]
+        elif t != "image": return None
+    return text
+
+
+def _headless(v):
+    ep = v.get("entrypoint")
+    return (isinstance(ep, str) and ep != "cli") or v.get("promptSource") == "sdk"
+
+
+def _load_agy_history(path, unavailable=None, deadline=None):
+    if (rows := _read_jsonl(path, "agy-history", unavailable, deadline)) is None: return None
+    out = {}
+    for v in rows:
+        cid, disp, ts = v.get("conversationId"), v.get("display"), v.get("timestamp")
+        if isinstance(cid, str) and isinstance(disp, str) and isinstance(ts, (int, str)) and not isinstance(ts, bool):
+            try: out.setdefault((cid, disp), []).append(int(ts) // 1000)
+            except ValueError: pass
+    return out
+
+
+# --- Ledger readers (read only) ---
+
+def _split_rcvs(val):
+    out, seen = [], set()
+    for it in (val if isinstance(val, list) else [val]):
+        raw = it if isinstance(it, str) else (it.get("email") if isinstance(it, dict) else None)
+        for part in (re.split(r"[,;]", raw) if isinstance(raw, str) else ()):
+            if (s := part.strip()) and (n := _norm_rcv(s)) and n not in seen:
+                seen.add(n); out.append(s)
+    return out
+
+
+def _mk(ts, channel, lid, source, end, raw_state, rcv=None, text=None, key=None, **extra):
+    rcvs = _split_rcvs(rcv)
+    hs = [h for r in rcvs if (h := _hmac_hex(key, r))] if key else []
+    return {"ts": ts, "time": _fmt_utc(ts), "channel": channel, "id": lid, "source": source,
+            "end": end, "raw_state": raw_state, "rcv": ", ".join(rcvs) if rcvs else None, "rcvs": rcvs,
+            "text": text, "to_hmac": hs[0] if hs else None, "to_hmacs": hs, "runtime": None, "session": None,
+            "headless": False, "call_ts": None, "owner_lines": [], "owner_status": "no_session",
+            "rcv_named": [None] * len(rcvs), "receiver_named_by_owner": "not checked", "seen_by": [],
+            "_hits": [], **extra}
+
+
+def read_phone(journal_path, proposals_path, since, key, unavailable):
+    proposals = {}
+    try:
+        with _open_ro(proposals_path) as fh: data = json.load(fh)
+        if isinstance(data, dict): proposals = data
+        else: unavailable.append("phone-proposals: expected JSON object")
+    except FileNotFoundError: unavailable.append("phone-proposals: absent")
+    except (OSError, ValueError) as exc: unavailable.append(f"phone-proposals: unreadable ({type(exc).__name__})")
+    by_id = {}
+    for r in (_read_jsonl(journal_path, "phone-journal", unavailable) or []):
+        if r.get("kind") in ("sms", "kakao") and r.get("id"):
+            by_id.setdefault(str(r["id"]), []).append(r)
+    effects = []
+    for pid, evs in by_id.items():
+        kind = evs[-1]["kind"]
+        pl = (proposals.get(pid) or {}).get("payload") if isinstance(proposals.get(pid), dict) else None
+        rcv = (pl.get("to") if kind == "sms" else pl.get("friend")) if isinstance(pl, dict) else None
+        text = (pl.get("text") or pl.get("body")) if isinstance(pl, dict) else None
+        uses, pending, last = [], None, None
+        for ev in evs:
+            op = ev.get("op")
+            if op == "use":
+                if pending is not None: uses.append((pending, None))
+                pending = ev
+            elif op == "result":
+                uses.append((pending or ev, ev)); pending = None
+            elif op in ("propose", "decide", "refused"):
+                last = ev
+        if pending is not None: uses.append((pending, None))
+        for u, res in uses:
+            if (ts := _parse_utc((res or u).get("t"))) is not None and ts >= since:
+                end, rs = ("unknown", "use_no_result") if res is None else (
+                    ("sent", "sent") if res.get("sent") is True else
+                    ("not_sent", "not_sent") if res.get("sent") is False else ("unknown", "outcome_unknown"))
+                effects.append(_mk(ts, kind, pid, "phone_journal", end, rs, rcv, text, key))
+        if not uses and last is not None and (ts := _parse_utc(last.get("t"))) is not None and ts >= since:
+            op = last.get("op")
+            rs = "rejected" if (op == "decide" and last.get("decision") == "reject") else op
+            effects.append(_mk(ts, kind, pid, "phone_journal", "not_sent", rs, rcv, text, key))
+    return effects
+
+
+def read_line(db_path, since, key, unavailable):
+    try:
+        if not stat.S_ISREG(os.stat(db_path).st_mode):
+            unavailable.append("line-db: not a regular file"); return []
+    except FileNotFoundError: unavailable.append("line-db: absent"); return []
+    except OSError as exc: unavailable.append(f"line-db: unreadable ({type(exc).__name__})"); return []
+    try: has_wal, wal_size = True, os.stat(db_path + "-wal").st_size
+    except FileNotFoundError: has_wal, wal_size = False, 0
+    except OSError: has_wal, wal_size = True, 1
+    if not (use_wal := has_wal and os.path.exists(db_path + "-shm")) and has_wal and wal_size > 0:
+        unavailable.append("line-db: non-empty -wal without -shm; uncheckpointed rows not read")
+    uri = "file:" + urllib.parse.quote(os.path.abspath(db_path), safe="/") + ("?mode=ro" if use_wal else "?mode=ro&immutable=1")
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(outbound_messages)")}
+        if not cols: unavailable.append("line-db: outbound_messages table missing"); return []
+        if "state" not in cols: unavailable.append("line-db: state column missing; outcomes unknown")
+        s_id = "send_id" if "send_id" in cols else "NULL"
+        s_tx = "text_preview" if "text_preview" in cols else "''"
+        s_st = "state" if "state" in cols else "'unknown'"
+        out, bad_ts = [], 0
+        for send_id, source_id, text_preview, sent_at, state in conn.execute(
+                f"SELECT {s_id}, source_id, {s_tx}, sent_at, {s_st} FROM outbound_messages WHERE sent_at >= ?", (int(since * 1000),)):
+            if not isinstance(sent_at, (int, float)) or isinstance(sent_at, bool): bad_ts += 1; continue
+            s = str(state or "")
+            end, rs = ("sent", "sent") if s == "sent" else ("not_sent", "refused") if s == "refused" else ("unknown", "sending" if s == "sending" else "unknown")
+            out.append(_mk(sent_at / 1000.0, "line", str(send_id) if send_id else None, "line_db", end, rs, source_id, text_preview, key))
+        if bad_ts: unavailable.append(f"line-db: {bad_ts} row(s) with non-numeric sent_at skipped")
+        return out
+    except sqlite3.Error as exc:
+        unavailable.append(f"line-db: unreadable ({type(exc).__name__})"); return []
+    finally:
+        if conn is not None: conn.close()
+
+
+def read_edu(path, since, key, unavailable):
+    latest = {str(r["attemptId"]): r for r in (_read_jsonl(path, "edu-attempts", unavailable) or [])
+              if r.get("kind") == "attempt" and r.get("attemptId")}
+    out = []
+    for aid, a in latest.items():
+        if (ts := _parse_utc(a.get("at"))) is None or ts < since: continue
+        tool, state, step = str(a.get("tool") or ""), a.get("state"), a.get("step")
+        ch = "alimtalk" if "alimtalk" in tool else "print" if "print" in tool else "lms"
+        if state == "persisted": end, rs = "sent", "confirmed"
+        elif state == "absent":
+            sb = a.get("settledBy")
+            end, rs = ("unknown", "abandoned") if sb == "teacher" else ("not_sent", "not_found" if sb == "readback" else "not_sent")
+        elif state == "open" and (step == "before_write" or (step == "write_dispatched" and a.get("examStep") == "A")):
+            end, rs = "not_sent", "not_sent"
+        else: end, rs = "unknown", "uncertain" if state == "open" else "unknown_state"
+        tg = a.get("targets")
+        rcv = a.get("studentKey") or ([str(x) for x in tg] if isinstance(tg, list) and tg else None)
+        out.append(_mk(ts, ch, aid, "edu_attempts", end, rs, rcv, None, key, tool=tool))
+    return out
+
+
+# --- Sender matching, discovery & chunked grep prefilter ---
+
+def _yield_priority():
+    try:
+        if (cur := os.nice(0)) < 10: os.nice(10 - cur)
+    except OSError: pass
+    try:
+        if (nr := {"x86_64": 251, "aarch64": 30}.get(os.uname().machine)) is not None:
+            ctypes.CDLL(None).syscall(ctypes.c_long(nr), ctypes.c_int(1), ctypes.c_int(0), ctypes.c_int((2 << 13) | 7))
+    except (OSError, AttributeError): pass
+
+
+def _is_do_call(eff, tname, args):
+    nl = (tname or "").lower()
+    last_tok = nl.rsplit("__", 1)[-1]
+    cmd = next((args[k] for k in ("command", "CommandLine", "cmd") if isinstance(args, dict) and isinstance(args.get(k), str)), "")
+    if eff["source"] == "phone_journal":
+        if "ph_propose_" in nl and not READ_VERB_RE.search(last_tok): return True
+        if cmd: return "ph_propose_" in cmd
+        return bool(args and not READ_VERB_RE.search(last_tok) and nl not in NON_EXEC_TOOLS
+                    and "ph_propose_" in json.dumps(args, ensure_ascii=False))
+    if eff["source"] == "line_db": return bool(LINE_SEND_RE.search(cmd))
+    if eff["source"] == "edu_attempts":
+        tl = (eff.get("tool") or "").lower()
+        return bool((tl and tl in nl and not READ_VERB_RE.search(last_tok)) or EDU_SEND_RE.search(cmd))
+    return False
+
+
+def _pick_sender(eff):
+    if not (hits := eff["_hits"]): return "none", None, []
+    ets = eff["ts"]
+    doers = [h for h in hits if ets is not None and h[2] <= ets and _is_do_call(eff, h[4], h[5])]
+    if eff["source"] == "phone_journal" and doers:
+        first_t = min(h[3] if h[3] is not None else h[2] for h in doers)
+        doers = [h for h in doers if (h[3] if h[3] is not None else h[2]) == first_t]
+    doer_sess = {}
+    for h in doers:
+        if (k := (h[0], h[1])) not in doer_sess or h[2] > doer_sess[k][2]: doer_sess[k] = h
+    seen_best = {}
+    for h in hits:
+        k, dist = (h[0], h[1]), abs(h[2] - ets)
+        if k not in seen_best or (dist, -h[2]) < seen_best[k]: seen_best[k] = (dist, -h[2])
+    ordered = [k for k, _ in sorted(seen_best.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0][0], kv[0][1]))]
+    if len(doer_sess) == 1:
+        win = next(iter(doer_sess.values()))
+        return "proven", win, [k for k in ordered if k != (win[0], win[1])]
+    return "not_proven", None, ordered
+
+
+def _attach_owner(eff, owner_lines, has_human, call_ts):
+    rcvs = eff["rcvs"]
+    if not has_human:
+        eff.update(owner_status="no_person", owner_lines=[], rcv_named=[None] * len(rcvs), receiver_named_by_owner="not checked")
+        return
+    ref_ts = call_ts if call_ts is not None else eff["ts"]
+    prior = [ln for ln in owner_lines if ln[1] is not None and ln[1] <= ref_ts]
+    if not rcvs:
+        flags, status = [], "not checked"
+    else:
+        flags = [any(_rcv_in_text(r, ln[2]) for ln in prior if ln[1] >= ref_ts - DAY_S) for r in rcvs]
+        hit_n, tot_n = sum(flags), len(rcvs)
+        status = "yes" if hit_n == tot_n else f"some ({hit_n}/{tot_n})" if hit_n else "no"
+    eff.update(owner_status="found" if prior else "none_before_call",
+               owner_lines=[{"line": ln[0], "time": _fmt_utc(ln[1]), "text": ln[2]} for ln in prior[-3:]],
+               rcv_named=flags, receiver_named_by_owner=status)
+
+
+def _discover(claude_dir, agy_homes, since):
+    path_map, entries, parent_paths = {}, [], {}
+    def add(rt, p, sid, hist, is_sub=False):
+        try: st = os.lstat(p)
+        except OSError: return
+        if not stat.S_ISREG(st.st_mode): return
+        mt, extras = st.st_mtime, []
+        if rt == "agy":
+            fp = p.parent / "transcript_full.jsonl"
+            try:
+                fst = os.lstat(fp)
+                if stat.S_ISREG(fst.st_mode): mt = max(mt, fst.st_mtime); extras.append(str(fp))
+            except OSError: pass
+        if mt >= since - MTIME_SKEW:
+            ent = (mt, rt, p, sid, hist, is_sub)
+            entries.append(ent); path_map[str(p)] = ent
+            for xp in extras: path_map[xp] = ent
+    cdir = Path(claude_dir)
+    if cdir.is_dir():
+        for dp, dns, fns in os.walk(cdir, followlinks=False):
+            dns.sort()
+            for fn in sorted(fns):
+                if not fn.endswith(".jsonl"): continue
+                p = Path(dp) / fn
+                rel = p.relative_to(cdir).parts
+                if len(rel) < 2: continue
+                is_sub, sid = len(rel) >= 3, (Path(fn).stem if len(rel) == 2 else rel[1])
+                if is_sub: parent_paths.setdefault(("claude", sid), cdir / rel[0] / f"{rel[1]}.jsonl")
+                add("claude", p, sid, None, is_sub)
+    root = Path(DEF_AGY_ROOT)
+    homes = list(agy_homes) or [root] + (sorted(d for d in (root / ".agy-accounts").iterdir() if d.is_dir()) if (root / ".agy-accounts").is_dir() else [])
+    for home in homes:
+        if (brain := Path(home) / ".gemini" / "antigravity-cli" / "brain").is_dir():
+            for p in brain.glob("*/.system_generated/logs/transcript.jsonl"): add("agy", p, p.parts[-4], brain.parent / "history.jsonl")
+    return entries, path_map, parent_paths
+
+
+def _grep_sessions(path_map, patterns, deadline, unavailable):
+    if not path_map or not patterns: return [], None, set()
+    base_cmd = ["grep", "-lF", "-a", "-i", "-Z"] + [x for pat in patterns for x in ("-e", pat)] + ["--"]
+    batches, cur, cur_b = [], [], 0
+    for p in path_map:
+        pb = len(os.fsencode(p)) + 1
+        if cur and cur_b + pb > GREP_ARG_BYTES: batches.append(cur); cur, cur_b = [], 0
+        cur.append(p); cur_b += pb
+    if cur: batches.append(cur)
+    env, seen, matched, stopped, unread = {**os.environ, "LC_ALL": "C"}, set(), [], None, set()
+    for bi, batch in enumerate(batches):
+        reason = msg = None
+        if (rem := deadline - time.monotonic()) <= 0:
+            reason, msg = "time_limit", "grep: time_limit"
+        else:
+            try:
+                proc = subprocess.run(base_cmd + batch, stdin=subprocess.DEVNULL, capture_output=True,
+                                      text=False, timeout=rem, env=env, check=False)
+                for raw in proc.stdout.split(b"\0"):
+                    if raw and (ent := path_map.get(os.fsdecode(raw))) is not None and ent[2] not in seen:
+                        seen.add(ent[2]); matched.append(ent)
+                if proc.returncode not in (0, 1):
+                    reason, msg = "grep_failed", f"grep: failed (exit {proc.returncode})"
+            except subprocess.TimeoutExpired:
+                reason, msg = "time_limit", "grep: time_limit"
+            except FileNotFoundError:
+                reason, msg = "grep_failed", "grep: missing"
+            except OSError as exc:
+                reason, msg = "grep_failed", f"grep: failed ({type(exc).__name__})"
+        if reason:
+            stopped = reason
+            unavailable.append(msg)
+            unread.update(str(path_map[p][2]) for b in batches[bi:] for p in b)
+            break
+    matched.sort(key=lambda e: (0 if e[1] == "agy" else 1, -e[0]))
+    return matched, stopped, unread
+
+
+# --- Session parsers (sidechain/subagent tool calls count; owner words only from main chain) ---
+
+def _record_hits(hits, out, ledger_by_id, rt, sid, cts, out_ts, tname, args):
+    for tok in (set(TOKEN_RE.findall(out)) if (out and ledger_by_id) else ()):
+        if tok in ledger_by_id: hits.append((tok, rt, sid, cts, out_ts, tname, args))
+
+
+def _scan_claude(path, sid, ledger_by_id, deadline, unavailable=None, is_subagent=False):
+    owner, queued, uses, hits, has_human = [], [], {}, [], False
+    label = f"claude:{sid}/{path.stem}" if is_subagent else f"claude:{sid}"
+    for lno, v in _iter_jsonl(path, label, unavailable, deadline):
+        if v.get("isMeta") is True or v.get("isCompactSummary") is True: continue
+        is_side, typ, ts = is_subagent or v.get("isSidechain") is True, v.get("type"), _parse_utc(v.get("timestamp"))
+        if typ == "assistant":
+            for b in ((v.get("message") or {}).get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                    uses[b["id"]] = (ts, b.get("name"), b.get("input"))
+        elif typ == "queue-operation" and v.get("operation") == "enqueue" and not is_side:
+            if (t := _said_text(v.get("content"), False)) is not None and (w := _user_said(t, False, False)) is not None:
+                queued.append((lno, ts, w))
+        elif typ == "attachment" and not is_side:
+            att = v.get("attachment") or {}
+            if att.get("type") == "queued_command" and (att.get("origin") or {}).get("kind") == "human":
+                if (t := _said_text(att.get("prompt"), True)) is not None and (w := _user_said(t, False, False)) is not None and not _headless(v):
+                    has_human = True; owner.append((lno, ts, w))
+        elif typ == "user":
+            mc = (v.get("message") or {}).get("content")
+            if isinstance(mc, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in mc):
+                for b in mc:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        cts, tname, args = uses.get(b.get("tool_use_id"), (ts, None, None))
+                        c = b.get("content")
+                        out = c if isinstance(c, str) else "\n".join(x["text"] for x in c if isinstance(x, dict) and isinstance(x.get("text"), str)) if isinstance(c, list) else ""
+                        _record_hits(hits, out, ledger_by_id, "claude", sid, cts or ts, ts, tname, args)
+            elif not is_side and (v.get("origin") or {}).get("kind") == "human" and v.get("rowSource") not in ("harness", "local", "hook"):
+                if (t := _said_text(mc, True)) is not None and (w := _user_said(t, True, False)) is not None and not _headless(v):
+                    has_human = True; owner.append((lno, ts, w))
+    human_texts = {ln[2] for ln in owner}
+    owner.extend((ql, qt, qw) for ql, qt, qw in queued if qw in human_texts and not any(ln[2] == qw and ln[1] == qt for ln in owner))
+    owner.sort(key=lambda x: x[0])
+    return hits, owner, has_human
+
+
+def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, deadline, unavailable=None):
+    if hist_path not in hist_cache: hist_cache[hist_path] = _load_agy_history(hist_path, unavailable, deadline)
+    hist, full, seen, owner, pending, hits = hist_cache[hist_path], None, {}, [], [], []
+    for lno, v in _iter_jsonl(path, f"agy:{cid}", unavailable, deadline):
+        if isinstance(v.get("truncated_fields"), list) and "content" in v["truncated_fields"]:
+            if full is None:
+                rows = _read_jsonl(path.parent / "transcript_full.jsonl", f"agy-full:{cid}", unavailable, deadline) or []
+                full = {r["step_index"]: r for r in rows if isinstance(r.get("step_index"), int)}
+            if (resolved := full.get(v.get("step_index"))) is not None: v = resolved
+            elif v.get("type") == "USER_INPUT": continue
+        if v.get("isMeta") is True or v.get("isCompactSummary") is True: continue
+        is_side, typ, ts = v.get("isSidechain") is True, v.get("type"), _parse_utc(v.get("created_at"))
+        if typ == "USER_INPUT" and not is_side and isinstance(v.get("content"), str):
+            if (w := _user_said(v["content"], True, True)) is not None:
+                seen[w] = nth = seen.get(w, 0) + 1
+                if v.get("source") in (None, "USER_EXPLICIT") and hist is not None and ts is not None:
+                    if sum(1 for t in hist.get((cid, w), ()) if t <= int(ts) + AGY_SKEW) >= nth:
+                        owner.append((lno, ts, w))
+            continue
+        for tc in (v.get("tool_calls") if isinstance(v.get("tool_calls"), list) else ()):
+            if isinstance(tc, dict): pending.append((ts, tc.get("name"), tc.get("args")))
+        if typ in ("GENERIC", "TOOL_OUTPUT", "TOOL_RESPONSE", "FUNCTION_RESPONSE"):
+            call = pending.pop(0) if pending else None
+            out = v.get("content") if isinstance(v.get("content"), str) else ""
+            _record_hits(hits, out, ledger_by_id, "agy", cid, (call[0] if call else None) or ts, ts,
+                         call[1] if call else None, call[2] if call else None)
+    return hits, owner, bool(owner)
+
+
+def _format_effect(eff, show, stopped=False):
+    st, sid = eff["owner_status"], eff["session"]
+    lbl = f"receiver named by the owner (number or address): {eff['receiver_named_by_owner']}"
+    if st == "not_proven":
+        w, d = "not checked", "not proven | seen by: " + ", ".join(f"{r} {s}" for r, s in eff["seen_by"])
+    elif st == "no_id":
+        w, d = "not checked", "no id to search for"
+    elif st == "session_not_searched_to_end" and sid is not None:
+        w, d = "not checked (session not searched to the end)", f"{eff['runtime']} {sid} (not searched to the end)"
+    elif sid is None:
+        w, d = "not checked", "session not searched to the end" if (stopped or st == "session_not_searched_to_end") else "no session found"
+    elif st == "parent_missing":
+        w, d = "not checked (parent session file absent)", f"{eff['runtime']} {sid}"
+    elif st == "no_person":
+        w, d = "no person in this session", f"{eff['runtime']} {sid} (headless)"
+    else:
+        w, d = ", ".join(f"L{x['line']}@{x['time']}" for x in eff["owner_lines"]) or "none before call", f"{eff['runtime']} {sid}"
+    if stopped and st != "no_id" and "not searched to the end" not in d:
+        d += " (not searched to the end)"
+    hs, nf = eff["to_hmacs"], eff["rcv_named"]
+    to_s = ("unknown" if not hs else f"hmac-sha256:{hs[0][:12]}" if len(hs) == 1
+            else ",".join(f"hmac-sha256:{h[:12]}({_flag_word(ok)})" for h, ok in zip(hs, nf)))
+    lines = [f"who wanted: {w} | {lbl}", f"who did: {d}",
+             f"what: {eff['time']} {eff['channel']} id={eff['id'] or 'none'} to={to_s}",
+             f"end: {eff['end']} ({eff['source']}: {eff['raw_state']})"]
+    if show:
+        rcv_s = ", ".join(f"{r} ({_flag_word(ok)})" for r, ok in zip(eff["rcvs"], nf)) if len(eff["rcvs"]) > 1 else (eff["rcv"] or "")
+        lines.append(f"  content-to: {rcv_s} | content-text: {eff['text'] or ''}")
+        lines.extend(f"  owner L{x['line']}@{x['time']}: {x['text']}" for x in eff["owner_lines"])
+    return lines
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-effect-trace")
+    ap.add_argument("--since", default="24h"); ap.add_argument("--channel", choices=CHANNELS)
+    ap.add_argument("--to", dest="to_filter"); ap.add_argument("--session")
+    ap.add_argument("--json", action="store_true"); ap.add_argument("--content", action="store_true")
+    ap.add_argument("--max-seconds", type=float)
+    ap.add_argument("--phone-journal", default=DEF_PHONE_JOURNAL); ap.add_argument("--phone-proposals", default=DEF_PHONE_PROPOSALS)
+    ap.add_argument("--line-db", default=DEF_LINE_DB); ap.add_argument("--edu-attempts", default=DEF_EDU_ATTEMPTS)
+    ap.add_argument("--claude-dir", default=DEF_CLAUDE_DIR); ap.add_argument("--agy-home", action="append", default=[])
+    args = ap.parse_args(argv)
+    if args.content and not sys.stdout.isatty(): print("ap-effect-trace: --content requires a terminal", file=sys.stderr); return 2
+    now = time.time()
+    try: since = _parse_since(args.since, now)
+    except ValueError: print("ap-effect-trace: invalid --since", file=sys.stderr); return 2
+    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
+        print("ap-effect-trace: invalid --max-seconds", file=sys.stderr); return 2
+    _yield_priority()
+    max_secs = args.max_seconds if args.max_seconds is not None else (MAX_SECS if (now - since) <= LONG_SINCE_SECS else MAX_SECS_LONG)
+    started, key, unavailable = time.monotonic(), secrets.token_bytes(32), []
+    deadline = started + max_secs
+    effects = (read_phone(args.phone_journal, args.phone_proposals, since, key, unavailable)
+               + read_line(args.line_db, since, key, unavailable)
+               + read_edu(args.edu_attempts, since, key, unavailable))
+    ledger_by_id, bad_ids = {}, 0
+    for eff in effects:
+        if (lid := eff["id"]) and ID_RE.fullmatch(lid): ledger_by_id.setdefault(lid, []).append(eff)
+        else: eff["owner_status"] = "no_id"; bad_ids += int(bool(lid))
+    if bad_ids: unavailable.append(f"ledger-id: {bad_ids} id(s) skipped (not 6-64 safe chars)")
+    _, path_map, parent_paths = _discover(args.claude_dir, args.agy_home, since)
+    matched, stopped, unread_paths = _grep_sessions(path_map, list(ledger_by_id.keys()), deadline, unavailable)
+    hist_cache, sess_owner, last_prog = {}, {}, started
+    for idx, (_, rt, path, sid, hist_path, is_sub) in enumerate(matched):
+        try:
+            _check_budget(deadline)
+            hits, olines, has_human = (
+                _scan_claude(path, sid, ledger_by_id, deadline, unavailable, is_subagent=is_sub) if rt == "claude"
+                else _scan_agy(path, sid, hist_cache, hist_path, ledger_by_id, deadline, unavailable))
+        except BudgetHit as exc:
+            stopped = stopped or str(exc)
+            unread_paths.update(str(e[2]) for e in matched[idx:]); break
+        except OSError:
+            unavailable.append(f"session-record: unreadable ({rt})"); continue
+        if not is_sub: sess_owner[(rt, sid)] = (olines, has_human, "ok")
+        for tok, hrt, hsid, call_ts, out_ts, tname, targs in hits:
+            if call_ts is None: continue
+            for eff in ledger_by_id.get(tok, ()):
+                if eff["ts"] is not None and call_ts >= eff["ts"] - DAY_S:
+                    eff["_hits"].append((hrt, hsid, call_ts, out_ts, tname, targs))
+        if not args.json and (now_m := time.monotonic()) - last_prog >= PROGRESS_SECS:
+            last_prog = now_m
+            print(f"ap-effect-trace: parsed {idx + 1}/{len(matched)} records ({now_m - started:.0f}s)", file=sys.stderr, flush=True)
+
+    def bind_owner(eff):
+        nonlocal stopped
+        if (k := (eff["runtime"], eff["session"])) not in sess_owner:
+            if (pp := parent_paths.get(k)) is None: eff["owner_status"] = "parent_missing"; return
+            try:
+                _check_budget(deadline)
+                _, ol, hh = _scan_claude(pp, k[1], {}, deadline, unavailable, is_subagent=False)
+                sess_owner[k] = (ol, hh, "ok")
+            except BudgetHit as exc:
+                stopped = stopped or str(exc); unread_paths.add(str(pp)); sess_owner[k] = ([], False, "stopped")
+            except OSError:
+                unavailable.append(f"claude:{k[1]}: parent session file unreadable or absent")
+                sess_owner[k] = ([], False, "missing")
+        ol, hh, state = sess_owner[k]
+        if state == "ok": eff["headless"] = not hh; _attach_owner(eff, ol, hh, eff["call_ts"])
+        elif state == "stopped": eff["owner_status"] = "session_not_searched_to_end"
+        else: eff["owner_status"] = "parent_missing"
+
+    for eff in (e for es in ledger_by_id.values() for e in es):
+        kind, win, seen_by = _pick_sender(eff)
+        eff["seen_by"] = seen_by
+        if kind == "proven": eff.update(runtime=win[0], session=win[1], call_ts=win[2]); bind_owner(eff)
+        elif kind == "not_proven": eff["owner_status"] = "not_proven"
+    if stopped:
+        for e in effects:
+            if e["session"] is None and e["owner_status"] not in ("not_proven", "no_id"): e["owner_status"] = "session_not_searched_to_end"
+    unread = len(unread_paths)
+    if args.channel: effects = [e for e in effects if e["channel"] == args.channel]
+    if args.session: effects = [e for e in effects if e["session"] == args.session]
+    if args.to_filter:
+        want = _hmac_hex(key, args.to_filter)
+        if no_rcv := sum(1 for e in effects if not e["to_hmacs"]): unavailable.append(f"to-filter: {no_rcv} row(s) with no known receiver skipped")
+        effects = [e for e in effects if want and want in e["to_hmacs"]]
+    effects.sort(key=lambda e: (e["ts"] or 0.0, e["id"] or ""), reverse=True)
+    unavailable = list(dict.fromkeys(unavailable))
+    if args.json:
+        keys = ("time", "channel", "id", "source", "end", "raw_state", "to_hmac", "runtime", "session", "headless", "owner_status", "receiver_named_by_owner")
+        out_effs = [{**{k: e[k] for k in keys},
+                     "search_incomplete": bool(stopped and e["owner_status"] != "no_id"),
+                     "receivers": [{"to_hmac": h, "named_by_owner": _flag_word(ok)} for h, ok in zip(e["to_hmacs"], e["rcv_named"])],
+                     "seen_by": [{"runtime": r, "session": s} for r, s in e["seen_by"]],
+                     "readers": len(e["seen_by"]),
+                     "owner_lines": [{"line": x["line"], "time": x["time"]} for x in e["owner_lines"]],
+                     **({"content": {"receiver": e["rcv"], "text": e["text"], "owner_texts": [x["text"] for x in e["owner_lines"]]}} if args.content else {})} for e in effects]
+        payload = {"effects": out_effs, "unavailable": unavailable, "cannot_see": list(CANNOT_SEE),
+                   **({"stopped": {"reason": stopped, "unread_sessions": unread}} if stopped else {})}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("\n".join([ln for e in effects for ln in _format_effect(e, args.content, bool(stopped))]
+                        + [f"unavailable: {n}" for n in unavailable] + list(CANNOT_SEE)
+                        + ([f"stopped ({stopped}): {unread} session record(s) not read"] if stopped else [])))
+    return 3 if stopped else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
