@@ -336,15 +336,16 @@ fn merge_r16_gate_help_omits_merge() {
 // spec: specs/ap/status.md#R63
 // spec: specs/ap/status.md#R64
 #[test]
-fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
+fn r63_r64_status_help_and_readme_name_the_brief_its_bound_and_the_rules() {
     let help = String::from_utf8(ap(&["status", "--help"]).stdout).unwrap();
     assert!(
-        help.contains("3,072") && help.contains("1,024") && help.contains("00."),
-        "ap status --help must describe the 00. first-rules 3,072-byte block and 1,024-byte body:\n{help}"
+        help.contains("1,500 bytes") && help.contains("ap status --rules"),
+        "ap status --help must name the bound of the brief and the call for the first rules:\n{help}"
     );
     for stale in [
         "in at most 2 KB",
         "2,048",
+        "3,072",
         "5,120",
         "sql_front_door",
         "sql_builder_outcomes",
@@ -364,12 +365,13 @@ fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
         .next()
         .unwrap();
     assert!(
-        section.contains("3,072") && section.contains("1,024") && section.contains("00."),
-        "crates/ap/README.md ## The status must describe the 00. first-rules 3,072-byte block and 1,024-byte body:\n{section}"
+        section.contains("1,500 bytes") && section.contains("ap status --rules"),
+        "crates/ap/README.md ## The status must name the bound of the brief and the call for the first rules:\n{section}"
     );
     for stale in [
         "prints in at most 2 KB",
         "2,048",
+        "3,072",
         "5,120",
         "sql_front_door",
         "sql_builder_outcomes",

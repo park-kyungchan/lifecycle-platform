@@ -86,6 +86,12 @@ struct F {
     git_merged_prs: BTreeSet<(String, u64)>,
     /// Current wall clock in seconds since the Unix epoch.
     now: u64,
+    /// The path of the table of programs, read from `files`; none by default.
+    programs: Option<String>,
+    home: Option<std::path::PathBuf>,
+    /// What Git says of a worktree: its commits that are not in main, and its changed files.
+    trees: BTreeMap<String, (&'static str, &'static str)>,
+    git_seen: Vec<Vec<String>>,
 }
 impl F {
     fn empty() -> Self {
@@ -117,6 +123,10 @@ impl F {
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
             now: NOW,
+            programs: None,
+            home: None,
+            trees: BTreeMap::new(),
+            git_seen: vec![],
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -216,7 +226,7 @@ impl F {
             let ok = match (c.get("eq"), c.get("in")) {
                 (Some(e), _) => val == &e[1],
                 (_, Some(i)) => i[1].as_array().unwrap().contains(val),
-                _ => panic!("filter {c}"),
+                _ => val.as_str().unwrap() >= c["ge"][1].as_str().unwrap(),
             };
             if ok { 2 } else { 0 }
         };
@@ -398,6 +408,21 @@ impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
         if program == "git" {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let ["--no-optional-locks", "-C", tree, _, _, _, _, ask, ..] = strs.as_slice() {
+                self.git_seen.push(args.to_vec());
+                let said = self.trees.get(*tree).map(|(ahead, changed)| match *ask {
+                    "rev-list" => *ahead,
+                    "status" => *changed,
+                    other => panic!("git {other}"),
+                });
+                let out = said.unwrap_or_default().as_bytes().to_vec();
+                return Ok(Reply {
+                    success: said.is_some(),
+                    exit: Some(i32::from(said.is_none())),
+                    bytes: out.clone(),
+                    stdout: out,
+                });
+            }
             match strs.as_slice() {
                 [
                     "--no-replace-objects",
@@ -514,6 +539,15 @@ impl System for F {
     }
     fn policy_file(&self) -> Option<std::path::PathBuf> {
         self.policy.as_ref().map(std::path::PathBuf::from)
+    }
+    fn programs_file(&self) -> Option<std::path::PathBuf> {
+        self.programs.as_ref().map(std::path::PathBuf::from)
+    }
+    fn home(&self) -> Option<std::path::PathBuf> {
+        self.home.clone()
+    }
+    fn proc_stat(&self, pid: u64) -> std::io::Result<Option<(char, u64)>> {
+        Ok((pid == 41).then_some(('S', 77)))
     }
     fn wall(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now)
@@ -4369,8 +4403,8 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
             "{names:?}"
         );
     }
-    assert!(f.reads.borrow().iter().all(|p| p == CONFIG || p == LAST));
-    assert!(f.reads.borrow().iter().any(|p| p == LAST));
+    let known = |p: &String| p == CONFIG || p == LAST || p.ends_with("/AGENTS.md");
+    assert!(f.reads.borrow().iter().all(known));
     // A key that is no intent, or that names only a unit, is `unknown_intent` with exit 2.
     for k in ["no-such", "u-run"] {
         let e = refusal(&mut f, &Call::Brief(k.into()));
@@ -5249,674 +5283,470 @@ fn question(f: &mut F, key: &str, state: &str, to: &str, asked_at: &str, text: &
     f.put("question", key, o);
 }
 
-fn split_body(lines: &[String]) -> &[String] {
-    let at = lines
-        .iter()
-        .position(|l| l.starts_with("this directory: "))
-        .expect("body starts with this directory");
-    &lines[at..]
+/// A work root on disk with the homes of three programs, and a fake whose table names them.
+struct Desk(std::path::PathBuf);
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Desk {
+    fn new(f: &mut F) -> Self {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ap-brief-{}-{n}", std::process::id()));
+        let desk = Self(root);
+        for d in ["loom/wt", "loom-old/wt", "class", "talk", "hub", "lead"] {
+            std::fs::create_dir_all(desk.0.join(d)).unwrap();
+        }
+        let row = |name: &str, also: &[&str], intent: &str, data: &str| {
+            let also: Vec<String> = also.iter().map(|a| desk.at(a)).collect();
+            json!({"name": name, "directory": desk.at(name), "also": also, "intent": intent,
+                "repositories": [format!("{name}-app")], "data": data, "copy": "open"})
+        };
+        let rows = json!([
+            row("loom", &["loom-old"], "loom-goal", "none"),
+            row("class", &["talk"], "class", "pupils"),
+            row("hub", &["lead"], "hub", "none"),
+        ]);
+        f.files.insert(TABLE.into(), rows.to_string());
+        f.programs = Some(TABLE.into());
+        f.work = Some(desk.0.clone());
+        f.home = Some(desk.0.join("nobody"));
+        intent(
+            f,
+            "loom-goal",
+            "confirmed",
+            json!({"directory": desk.at("loom"), "lead_session": "5e551011-dead",
+            "notes": "where it stands\nnext: weave the second thread.\ndue: 11-20 the first cloth"}),
+        );
+        intent(
+            f,
+            "class",
+            "assumed",
+            json!({"directory": desk.at("class"), "notes": "next: teach."}),
+        );
+        intent(
+            f,
+            "hub",
+            "assumed",
+            json!({"directory": desk.at("hub"), "notes": "next: keep it alive."}),
+        );
+        desk
+    }
+    fn at(&self, below: &str) -> String {
+        self.0.join(below).to_str().unwrap().to_owned()
+    }
+    fn open(&self, f: &mut F, below: &str) -> Vec<String> {
+        let dir = self.at(below).trim_end_matches('/').to_owned();
+        let lines = brief_of(f, &Call::Open(Some(dir)));
+        assert!(
+            bytes_of(&lines) <= 1500,
+            "{} bytes: {lines:#?}",
+            bytes_of(&lines)
+        );
+        lines
+    }
+}
+const TABLE: &str = "/etc/programs.json";
+fn said(f: &mut F, key: &str, at: &str, topic: &str, words: &str, more: Value) {
+    let mut o = json!({"topic": topic, "kind": "order", "said_at": at, "status": "current", "route": "unrouted",
+        "words_verified": true, "words": words, "reading": "invented"});
+    for (k, v) in more.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    f.put("request", key, o);
+}
+fn starting<'a>(lines: &'a [String], with: &str) -> Vec<&'a str> {
+    let all = lines.iter().map(String::as_str);
+    all.filter(|l| l.starts_with(with)).collect()
 }
 
 // spec: specs/ap/status.md#R63
 #[test]
-fn r63_short_brief_sections_units_questions_and_missing_next() {
+fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
     let mut f = F::empty();
-    principle(
-        &mut f,
-        "owner-words",
-        "00.01",
-        "current",
-        "Record what the owner asks before acting.",
+    let desk = Desk::new(&mut f);
+    for tree in [
+        "loom/wt/ahead",
+        "loom/wt/landed",
+        "loom/wt/broken",
+        "loom-old/wt/a",
+        "loom-old/wt/b",
+    ] {
+        std::fs::create_dir_all(desk.0.join(tree)).unwrap();
+    }
+    f.trees.insert(desk.at("loom/wt/ahead"), ("c0ffee\n", ""));
+    f.trees.insert(desk.at("loom/wt/landed"), ("", ""));
+    std::fs::create_dir_all(desk.0.join("loom/try/cloth/plan.json.d")).unwrap();
+    f.files.insert(
+        desk.at("loom/try/cloth/plan.json"),
+        json!({"pieces": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}).to_string(),
     );
-    hold(
-        &mut f,
-        "cloud-spend",
-        "active",
-        "2026-11-17T08:00:00Z",
-        json!({"effect": "start no cloud machine.", "until": "the owner lifts it"}),
-    );
-    intent(
-        &mut f,
-        "watch-refit",
-        "confirmed",
-        json!({
-            "directory": "/w/watch",
-            "amended_at": "2026-11-17T10:00:00Z",
-            "notes": "context line\nnext: Build unit watch-hourly.",
-        }),
-    );
-    // Second intent in the same directory without a next step.
-    intent(
-        &mut f,
-        "watch-docs",
-        "assumed",
-        json!({
-            "directory": "/w/watch",
-            "amended_at": "2026-11-17T09:00:00Z",
-            "notes": "",
-        }),
+    let ledger = [
+        json!({"at": NOW - 9000, "event": "checked", "digest": "d"}),
+        json!({"at": NOW - 7500, "event": "given", "lease": "L1", "pieces": ["a", "b"]}),
+        json!({"at": NOW - 60, "event": "taken", "piece": "a", "lease": "L1"}),
+    ];
+    let ledger: Vec<String> = ledger.iter().map(Value::to_string).collect();
+    let state = desk.at("loom/try/cloth/plan.json.d/ledger.jsonl");
+    f.files.insert(state.clone(), ledger.join("\n"));
+    f.files.insert(
+        desk.at("loom/AGENTS.md"),
+        "# loom\n- For: weavers.\n- Must not: cut a thread.\n".into(),
     );
     unit(
         &mut f,
         "u-stop",
         "stopped",
-        json!({"intent": oid("intent", "watch-refit"), "stop_cause": "check_failed"}),
+        json!({"intent": oid("intent", "loom-goal")}),
     );
     unit(
         &mut f,
-        "u-approve",
-        "accepted",
-        json!({
-            "intent": oid("intent", "watch-refit"),
-            "class": "contract",
-            "head": "4be19c2deadbeef",
-            "approved_head": "1111111deadbeef",
-        }),
-    );
-    unit(
-        &mut f,
-        "u-merge",
-        "accepted",
-        json!({
-            "intent": oid("intent", "watch-refit"),
-            "class": "plain",
-            "head": "9999999deadbeef",
-        }),
-    );
-    unit(
-        &mut f,
-        "u-approved-contract",
-        "accepted",
-        json!({
-            "intent": oid("intent", "watch-refit"),
-            "class": "effect",
-            "head": "abcdef012345",
-            "approved_head": "abcdef012345",
-        }),
-    );
-    question(
-        &mut f,
-        "q-here-1",
-        "open",
-        "user",
-        "2026-11-17T09:00:00Z",
-        "Keep the old flag?",
-        json!({"intent": oid("intent", "watch-refit")}),
-    );
-    question(
-        &mut f,
-        "q-else",
-        "open",
-        "user",
-        "2026-11-17T09:30:00Z",
-        "Another directory question",
-        json!({"intent": oid("intent", "other-task")}),
-    );
-    f.files.insert(
-        LAST.into(),
-        json!({
-            "at": "2026-11-17T11:30:00Z",
-            "end": "installed",
-            "tip": "9f31c2ab00001111",
-            "target": "all",
-        })
-        .to_string(),
-    );
-    f.cwd = Some("/w/watch/wt/one".into());
-
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert_eq!(
-        lines,
-        [
-            "first rules:",
-            "00.01 owner-words: Record what the owner asks before acting.",
-            "holds, do not do these:",
-            "hold cloud-spend: start no cloud machine. until: the owner lifts it",
-            "this directory: watch-refit (confirmed)",
-            "next: Build unit watch-hourly.",
-            "unit u-stop stopped: check_failed. Read: ap status u-stop",
-            "unit u-approve accepted: waits for your approve of 4be19c2",
-            "unit u-approved-contract accepted: waits for merge",
-            "unit u-merge accepted: waits for merge",
-            "this directory: watch-docs (assumed)",
-            "next: none recorded; write it with ap intent, op note",
-            "question q-here-1: Keep the old flag?",
-            "waits for the owner elsewhere: 1 (ont fn sql_open_questions to=user)",
-            "urgent: none",
-            "installed: main 9f31c2ab, delivery ended installed at 2026-11-17T11:30:00Z",
-            "more: ap status <key> | ap status --all | ap explain <word>",
-        ]
-    );
-    assert!(bytes_of(split_body(&lines)) <= 1024);
-
-    // Elsewhere line is omitted when zero.
-    f.objects.remove(&("question".into(), "q-else".into()));
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        !lines
-            .iter()
-            .any(|l| l.starts_with("waits for the owner elsewhere:")),
-        "{lines:#?}"
-    );
-    // No `sql_front_door` call is made.
-    assert!(!f.calls.iter().any(|(a, _)| a[0] == "fn"), "{:?}", f.calls);
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_task_directory_shows_only_its_own_intents_deepest_first() {
-    let mut f = F::empty();
-    for i in 0..10 {
-        intent(
-            &mut f,
-            &format!("other-{i:02}"),
-            "confirmed",
-            json!({
-                "directory": format!("/w/other-{i:02}"),
-                "amended_at": format!("2026-11-17T10:{i:02}:00Z"),
-                "notes": format!("next: step {i}"),
-            }),
-        );
-    }
-    intent(
-        &mut f,
-        "parent-intent",
-        "confirmed",
-        json!({
-            "directory": "/w/mine",
-            "amended_at": "2026-11-17T11:00:00Z",
-            "notes": "next: parent step",
-        }),
-    );
-    intent(
-        &mut f,
-        "deep-intent",
-        "draft",
-        json!({
-            "directory": "/w/mine/sub",
-            "amended_at": "2026-11-17T08:00:00Z",
-            "notes": "next: deep step",
-        }),
-    );
-    intent(
-        &mut f,
-        "third-own",
-        "assumed",
-        json!({
-            "directory": "/w/mine",
-            "amended_at": "2026-11-17T07:00:00Z",
-            "notes": "next: third step",
-        }),
-    );
-    f.cwd = Some("/w/mine/sub/wt".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let shown: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("this directory: "))
-        .collect();
-    assert_eq!(
-        shown,
-        [
-            "this directory: deep-intent (draft)",
-            "this directory: parent-intent (confirmed)",
-        ]
-    );
-    let joined = lines.join("\n");
-    for i in 0..10 {
-        assert!(!joined.contains(&format!("other-{i:02}")), "{joined}");
-    }
-    assert!(!joined.contains("third-own"), "{joined}");
-    assert!(
-        lines.contains(&"(+1 more intent here: ap status --all)".to_owned()),
-        "{lines:#?}"
-    );
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_orders_open_intents_by_later_of_amended_and_noted_at() {
-    let mut f = F::empty();
-    let base = ("/w/n", "next: s");
-    for (k, a, n) in [
-        ("i-a", "2026-11-17T10:00:00Z", ""),
-        ("i-n", "2026-11-17T08:00:00Z", "2026-11-17T11:00:00Z"),
-        ("i-o", "2026-11-17T09:00:00Z", ""),
-    ] {
-        let mut v = json!({"directory": base.0, "amended_at": a, "notes": base.1});
-        if !n.is_empty() {
-            v["noted_at"] = json!(n);
-        }
-        intent(&mut f, k, "confirmed", v);
-    }
-    f.cwd = Some("/w/n".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let shown: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("this directory: "))
-        .collect();
-    let want = [
-        "this directory: i-n (confirmed)",
-        "this directory: i-a (confirmed)",
-    ];
-    assert_eq!(shown, want);
-    assert!(lines.contains(&"(+1 more intent here: ap status --all)".to_owned()));
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_short_brief_selects_and_filters_urgent_findings_and_counts_hidden_intent_units() {
-    let mut f = F::empty();
-    for (k, at) in [
-        ("i-one", "2026-11-17T11:00:00Z"),
-        ("i-two", "2026-11-17T10:00:00Z"),
-        ("i-three", "2026-11-17T09:00:00Z"),
-    ] {
-        intent(
-            &mut f,
-            k,
-            "confirmed",
-            json!({"directory": "/w/many", "amended_at": at, "notes": format!("next: step {k}")}),
-        );
-    }
-    unit(
-        &mut f,
-        "u-hidden",
+        "u-else",
         "stopped",
-        json!({"intent": oid("intent", "i-three"), "stop_cause": "check_failed"}),
+        json!({"intent": oid("intent", "class")}),
     );
-    question(
-        &mut f,
-        "q-hidden",
-        "open",
-        "user",
-        "2026-11-17T09:00:00Z",
-        "Hidden intent question?",
-        json!({"intent": oid("intent", "i-three")}),
-    );
-    finding(
-        &mut f,
-        "f-info",
-        "info",
-        "open",
-        "2026-11-17T10:00:00Z",
-        json!({"summary": "ignore info"}),
-    );
-    finding(
-        &mut f,
-        "f-urgent",
-        "urgent",
-        "open",
-        "2026-11-17T10:01:00Z",
-        json!({"summary": "fix now"}),
-    );
-    f.cwd = Some("/w/many".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        lines.contains(
-            &"(+1 more intent here, 1 stopped/accepted unit: ap status --all)".to_owned()
-        ),
-        "{lines:#?}"
-    );
-    assert!(
-        lines.contains(&"question q-hidden: Hidden intent question?".to_owned()),
-        "{lines:#?}"
-    );
-    assert!(
-        lines.contains(&"urgent f-urgent: fix now".to_owned()),
-        "{lines:#?}"
-    );
-    assert!(!lines.iter().any(|l| l.contains("f-info")), "{lines:#?}");
-
-    // Every front-door search uses `select` with `BULK_PAGE` (1000), and findings filter severity.
-    for kind in ["principle", "hold", "intent", "unit", "question", "finding"] {
-        let (_, body) = f
-            .calls
-            .iter()
-            .find(|(a, b)| {
-                a.first().map(String::as_str) == Some("search") && b["object_type"] == kind
-            })
-            .unwrap_or_else(|| panic!("missing search for {kind}: {:?}", f.calls));
-        assert_eq!(body["limit"], 1000, "{kind}: {body}");
-        assert!(body["select"].is_array(), "{kind}: {body}");
-        if kind == "finding" {
-            let filters = body["where"]["all"].as_array().unwrap();
-            assert!(
-                filters.contains(&json!({"eq": ["severity", "urgent"]})),
-                "finding filter missing severity=urgent: {body}"
-            );
-        }
-    }
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_next_step_requires_next_colon_and_reads_line_after_bare_next() {
-    let mut f = F::empty();
-    intent(
-        &mut f,
-        "prose-then-next",
-        "confirmed",
-        json!({
-            "directory": "/w/a",
-            "amended_at": "2026-11-17T10:00:00Z",
-            "notes": "Next steps need cleanup.\nnext: Build unit foo.",
-        }),
-    );
-    f.cwd = Some("/w/a".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        lines.contains(&"next: Build unit foo.".to_owned()),
-        "{lines:#?}"
-    );
-
-    let mut g = F::empty();
-    intent(
-        &mut g,
-        "bare-next",
-        "confirmed",
-        json!({
-            "directory": "/w/b",
-            "amended_at": "2026-11-17T10:00:00Z",
-            "notes": "next:\nBuild unit bar.",
-        }),
-    );
-    g.cwd = Some("/w/b".into());
-    let glines = brief_of(&mut g, &Call::Open(None));
-    assert!(
-        glines.contains(&"next: Build unit bar.".to_owned()),
-        "{glines:#?}"
-    );
-}
-
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_long_keys_and_prefixes_keep_body_within_1024_with_truncation_markers() {
-    // Question whose prefix leaves room <= 3 bytes for body must still mark truncation with `...`.
-    let mut qf = F::empty();
-    intent(
-        &mut qf,
-        "short-i",
-        "confirmed",
-        json!({"directory": "/w/q", "amended_at": "2026-11-17T10:00:00Z", "notes": "next: check."}),
-    );
-    let qkey = "q".repeat(189);
-    question(
-        &mut qf,
-        &qkey,
-        "open",
-        "user",
-        "2026-11-17T09:00:00Z",
-        "Long body text",
-        json!({"intent": oid("intent", "short-i")}),
-    );
-    qf.cwd = Some("/w/q".into());
-    let qlines = brief_of(&mut qf, &Call::Open(None));
-    let qbody = split_body(&qlines);
-    assert!(bytes_of(qbody) <= 1024, "{qbody:#?}");
-    let ql = qbody
-        .iter()
-        .find(|l| l.starts_with("question "))
-        .expect("question line must be present");
-    assert!(
-        ql.ends_with("..."),
-        "missing ellipsis on clipped question: {ql}"
-    );
-    assert!(
-        ql.len() <= 200,
-        "question line exceeded 200 bytes: {}",
-        ql.len()
-    );
-
-    // Two matching intents with 480-byte keys exceed 1024 unless secondary intent is dropped.
-    let mut f = F::empty();
-    for (prefix, at) in [("a", "2026-11-17T11:00:00Z"), ("b", "2026-11-17T10:00:00Z")] {
-        let key = format!("{prefix}-{}", "k".repeat(480));
-        intent(
-            &mut f,
-            &key,
-            "confirmed",
-            json!({"directory": "/w/long", "amended_at": at, "notes": "next: Build unit foo."}),
-        );
-    }
-    f.cwd = Some("/w/long".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let body = split_body(&lines);
-    assert!(
-        bytes_of(body) <= 1024,
-        "body exceeded 1024 ({}): {body:#?}",
-        bytes_of(body)
-    );
-    assert!(
-        body.iter().any(|l| l.starts_with("(+1 more intent here")),
-        "{body:#?}"
-    );
-    assert!(
-        !body.iter().any(|l| l == "next: "),
-        "silent empty next: {body:#?}"
-    );
-
-    // Unmatched directory whose newest open intents have long keys stays within 1024 bytes.
-    let mut u = F::empty();
-    for (prefix, at) in [
-        ("x", "2026-11-17T11:00:00Z"),
-        ("y", "2026-11-17T10:00:00Z"),
-        ("z", "2026-11-17T09:00:00Z"),
-    ] {
-        intent(
-            &mut u,
-            &format!("{prefix}-{}", "m".repeat(450)),
-            "confirmed",
-            json!({"directory": "/w/elsewhere", "amended_at": at}),
-        );
-    }
-    u.cwd = Some("/w/unmatched".into());
-    let ulines = brief_of(&mut u, &Call::Open(None));
-    let ubody = split_body(&ulines);
-    assert!(
-        bytes_of(ubody) <= 1024,
-        "unmatched body exceeded 1024 ({}): {ubody:#?}",
-        bytes_of(ubody)
-    );
-    assert!(
-        ubody[0].contains("(+") || ubody[0].ends_with("..."),
-        "truncation not marked: {}",
-        ubody[0]
-    );
-
-    // One matching intent with a 900-byte key still stays within 1024 bytes and marks clipping.
-    let mut s = F::empty();
-    intent(
-        &mut s,
-        &format!("s-{}", "n".repeat(900)),
-        "confirmed",
-        json!({"directory": "/w/huge", "notes": format!("next: {}", "p".repeat(300))}),
-    );
-    s.cwd = Some("/w/huge".into());
-    let slines = brief_of(&mut s, &Call::Open(None));
-    let sbody = split_body(&slines);
-    assert!(
-        bytes_of(sbody) <= 1024,
-        "single huge key body exceeded 1024 ({}): {sbody:#?}",
-        bytes_of(sbody)
-    );
-    assert!(
-        sbody.iter().any(|l| l.ends_with("...")),
-        "expected ellipsis when clipping huge key/next: {sbody:#?}"
-    );
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_directory_without_intent_prints_one_line() {
-    let mut f = F::empty();
-    for (k, at) in [
-        ("i-one", "2026-11-17T08:00:00Z"),
-        ("i-two", "2026-11-17T10:00:00Z"),
-        ("i-three", "2026-11-17T11:00:00Z"),
-        ("i-four", "2026-11-17T09:00:00Z"),
-    ] {
-        intent(
-            &mut f,
-            k,
-            "confirmed",
-            json!({"directory": format!("/w/{k}"), "amended_at": at}),
-        );
-    }
-    f.cwd = Some("/w/unmatched".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        lines.contains(
-            &"this directory: no intent names it. Newest open: i-three, i-two, i-four".to_owned()
-        ),
-        "{lines:#?}"
-    );
-    assert!(bytes_of(split_body(&lines)) <= 1024);
-
-    let mut empty = F::empty();
-    empty.cwd = Some("/w/unmatched".into());
-    let elines = brief_of(&mut empty, &Call::Open(None));
-    assert!(
-        elines.contains(&"this directory: no intent names it. Newest open: none".to_owned()),
-        "{elines:#?}"
-    );
-}
-
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_thirty_holds_are_all_printed_and_never_dropped() {
-    let mut f = F::empty();
-    let long_effect = "h".repeat(250);
-    for i in 0..30 {
-        hold(
-            &mut f,
-            &format!("hold-{i:02}"),
-            "active",
-            &format!("2026-11-17T10:{i:02}:00Z"),
-            json!({"effect": format!("eff-{i:02} {long_effect}"), "until": format!("cond-{i:02}")}),
-        );
-    }
-    f.cwd = Some("/w/one".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    for i in 0..30 {
-        let line = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("hold hold-{i:02}: eff-{i:02} ")))
-            .unwrap_or_else(|| panic!("missing hold-{i:02} in {lines:#?}"));
-        assert!(line.contains(&format!("until: cond-{i:02}")), "{line}");
-        assert!(line.contains("..."), "{line}");
-    }
-    assert!(
-        bytes_of(split_body(&lines)) <= 1024,
-        "body exceeded 1024: {}",
-        bytes_of(split_body(&lines))
-    );
-}
-
-// spec: specs/ap/status.md#R43
-// spec: specs/ap/status.md#R63
-#[test]
-fn r43_r63_unreadable_cwd_refuses_and_empty_holds_or_delivery_say_so() {
-    let mut f = F::empty();
-    f.cwd = None;
-    let e = refusal(&mut f, &Call::Open(None));
-    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
-
-    f.cwd = Some("/w/empty".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        lines.contains(&"holds, do not do these: none".to_owned()),
-        "{lines:#?}"
-    );
-    assert!(
-        lines.contains(&"installed: no record of a delivery can be read here".to_owned()),
-        "{lines:#?}"
-    );
-}
-
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_failed_hold_search_refuses_with_no_brief() {
-    let mut f = F::empty();
-    f.cwd = Some("/w/one".into());
-    f.refuse_search = Some(("hold", json!({"code": "store_failure"})));
-    let err = refusal(&mut f, &Call::Open(None));
-    assert_eq!(
-        (err.code, err.field.as_str(), err.detail["code"].clone()),
-        ("store_refused", "holds", json!("store_failure"))
-    );
-    assert_eq!(ap::store::code(&err), "store_failure");
-
-    let mut u = F::empty();
-    u.cwd = Some("/w/one".into());
-    u.unqualified = Some("hold");
-    let err = refusal(&mut u, &Call::Open(None));
-    assert_eq!(err.code, "store_answer_unqualified");
-    assert_eq!(err.field, "holds");
-}
-
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_body_without_rules_and_holds_stays_within_one_kilobyte() {
-    let mut f = F::empty();
-    principle(&mut f, "p-one", "00.01", "current", &"r".repeat(600));
     hold(
         &mut f,
-        "h-one",
+        "h-1",
         "active",
         "2026-11-17T08:00:00Z",
-        json!({"effect": "e".repeat(190), "until": "the owner lifts it"}),
+        json!({"effect": "start no cloud machine.", "until": "his word"}),
+    );
+    question(
+        &mut f,
+        "q-1",
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Blue?",
+        json!({"intent": oid("intent", "loom-goal")}),
+    );
+    question(
+        &mut f,
+        "q-2",
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Red?",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-1",
+        "2026-11-17T10:00:00Z",
+        "loom",
+        "make it\nblue",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-2",
+        "2026-11-17T11:00:00Z",
+        "work",
+        "loom: and wide",
+        json!({"route": "subject", "subject": oid("intent", "loom-goal")}),
+    );
+    // Not his for certain, set aside, of another program, or too long ago.
+    said(
+        &mut f,
+        "w-3",
+        "2026-11-17T11:10:00Z",
+        "loom",
+        "an agent's",
+        json!({"words_verified": false}),
+    );
+    said(
+        &mut f,
+        "w-4",
+        "2026-11-17T11:20:00Z",
+        "loom",
+        "a remark",
+        json!({"route": "aside"}),
+    );
+    said(
+        &mut f,
+        "w-5",
+        "2026-11-17T11:30:00Z",
+        "class",
+        "a lesson",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-6",
+        "2026-11-10T11:30:00Z",
+        "loom",
+        "long ago",
+        json!({"route": "aside"}),
+    );
+    let expected = [
+        "program: loom | intent loom-goal (confirmed, lead 5e551011 not running here) | repositories: loom-app",
+        "half done: plan cloth/plan out 2 h, 1 of 3 back | units stopped or waiting: u-stop | 2 of 3 worktrees with work not in main (ahead, broken?) | 2 worktrees in old homes",
+        "next: weave the second thread.",
+        "due: 11-20 the first cloth",
+        "must not (until: his word): start no cloud machine",
+        "must not here: cut a thread.",
+        "questions that wait for the owner: 2, 1 of this program (ont fn sql_open_questions to=user)",
+        "his words 11-17 11:00Z: \"loom: and wide\"",
+        "his words 11-17 10:00Z: \"make it blue\"",
+        "unfiled: 2",
+        "rules: the owner's first rules bind you; read them once: ap status --rules",
+        "more: ap status <key> | ap status --all --text | ap explain <word>",
+    ];
+    // The home, a worktree in it and an old home are one program.
+    for place in ["loom", "loom/wt/ahead", "loom-old"] {
+        assert_eq!(desk.open(&mut f, place), expected, "{place}");
+    }
+    // A plan that came back is no longer out.
+    f.files.insert(
+        state,
+        format!(
+            "{}\n{}",
+            ledger.join("\n"),
+            json!({"at": NOW, "event": "back"})
+        ),
+    );
+    assert!(!desk.open(&mut f, "loom")[1].contains("plan "));
+    // No lock is taken in a worktree where another session may work.
+    assert!(f.git_seen.iter().all(|a| a[0] == "--no-optional-locks"));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_the_work_root_and_the_desk_show_every_program_and_what_belongs_to_none() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    std::fs::create_dir_all(desk.0.join("stray-idea")).unwrap();
+    std::fs::create_dir_all(desk.0.join("loom/wt/ahead")).unwrap();
+    f.trees.insert(desk.at("loom/wt/ahead"), ("", " M a\n"));
+    said(
+        &mut f,
+        "w-1",
+        "2026-11-17T10:00:00Z",
+        "work",
+        "do all of it",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-2",
+        "2026-11-17T11:00:00Z",
+        "loom",
+        "only loom",
+        json!({}),
+    );
+    for place in ["", "lead", "lead/try"] {
+        let lines = desk.open(&mut f, place);
+        assert_eq!(
+            lines[0], "no program here; programs: loom, class, hub",
+            "{place}"
+        );
+        for line in [
+            "half done: 1 of 1 worktrees with work not in main (loom/ahead)",
+            "loom (confirmed) next: weave the second thread.",
+            "class (assumed) next: teach.",
+            "due: loom 11-20 the first cloth",
+            "must not: no hold is active",
+            "his words 11-17 10:00Z: \"do all of it\"",
+            "unfiled: 1 in work/ and lead/, 2 on the host; file each: ap request, op route",
+            "in work/ but of no program: 1, newest first: stray-idea",
+        ] {
+            assert!(
+                lines.contains(&line.to_owned()),
+                "{place} {line}: {lines:#?}"
+            );
+        }
+        assert_eq!(starting(&lines, "his words").len(), 1, "{lines:#?}");
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_without_a_table_an_open_intent_names_the_directory_and_a_broken_one_is_said() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    f.programs = None;
+    let lines = desk.open(&mut f, "loom/wt");
+    assert_eq!(
+        lines[0],
+        "program: loom-goal | intent loom-goal (confirmed, lead 5e551011 not running here)"
+    );
+    assert_eq!(
+        starting(&lines, "next:"),
+        ["next: weave the second thread."]
+    );
+    // The deepest directory wins, then the newest; a name that only begins alike does not count.
+    let deep = json!({"directory": desk.at("loom/wt"), "notes": "next:\n\nBuild it."});
+    intent(&mut f, "deep", "draft", deep);
+    assert_eq!(
+        starting(&desk.open(&mut f, "loom/wt"), "next:"),
+        ["next: Build it."]
+    );
+    let lines = desk.open(&mut f, "loom-old");
+    assert_eq!(
+        lines[0],
+        "no program here; newest open intents: class, deep, hub"
+    );
+    // Notes without a next step, and an intent without notes.
+    intent(
+        &mut f,
+        "deep",
+        "draft",
+        json!({"directory": desk.at("loom/wt"), "notes": "Next steps need care."}),
+    );
+    assert_eq!(
+        starting(&desk.open(&mut f, "loom/wt"), "next:"),
+        ["next: Next steps need care."]
     );
     intent(
         &mut f,
-        "busy-intent",
-        "confirmed",
-        json!({
-            "directory": "/w/busy",
-            "notes": format!("next: {}", "n".repeat(400)),
-        }),
+        "deep",
+        "draft",
+        json!({"directory": desk.at("loom/wt")}),
     );
-    for i in 0..7 {
+    let none = "next: none recorded; write it with ap intent, op note";
+    assert_eq!(starting(&desk.open(&mut f, "loom/wt"), "next:"), [none]);
+    f.programs = Some(TABLE.into());
+    for table in ["{", "[]", "[{\"name\":\"loom\"}]"] {
+        f.files.insert(TABLE.into(), table.into());
+        let lines = desk.open(&mut f, "loom");
+        let said = "the table of programs cannot be read: nothing is filed by itself";
+        assert!(lines.contains(&said.to_owned()), "{table}: {lines:#?}");
+        assert_eq!(
+            starting(&lines, "next:"),
+            ["next: weave the second thread."]
+        );
+    }
+}
+
+// spec: specs/ap/status.md#R64
+#[test]
+fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    let long = "가나다 ".repeat(400);
+    for key in ["loom-goal", "class", "hub"] {
+        let more = json!({"directory": desk.at("loom"), "lead_session": "s".repeat(120),
+            "notes": format!("next: {long}\ndue: {long}")});
+        intent(&mut f, key, "confirmed", more);
+    }
+    f.files
+        .insert(desk.at("loom/AGENTS.md"), format!("- Must not: {long}"));
+    for i in 0..30 {
+        let set = format!("2026-11-17T10:{i:02}:00Z");
+        let more =
+            json!({"effect": format!("eff-{i:02} {long}"), "until": format!("cond-{i:02} {long}")});
+        hold(&mut f, &format!("h-{i:02}"), "active", &set, more);
         unit(
             &mut f,
             &format!("u-{i:02}"),
-            if i < 2 { "stopped" } else { "accepted" },
-            json!({
-                "intent": oid("intent", "busy-intent"),
-                "stop_cause": "check_failed",
-                "class": "contract",
-                "head": "abcdef0123456789",
-            }),
+            "stopped",
+            json!({"intent": oid("intent", "loom-goal")}),
         );
-    }
-    for i in 0..4 {
+        finding(
+            &mut f,
+            &format!("f-{i:02}"),
+            "urgent",
+            "open",
+            &set,
+            json!({"summary": long}),
+        );
         question(
             &mut f,
             &format!("q-{i:02}"),
             "open",
             "user",
-            &format!("2026-11-17T09:{i:02}:00Z"),
-            &"q".repeat(250),
-            json!({"intent": oid("intent", "busy-intent")}),
+            &set,
+            &long,
+            json!({}),
         );
+        said(&mut f, &format!("w-{i:02}"), &set, "loom", &long, json!({}));
+        std::fs::create_dir_all(desk.0.join(format!("loom/wt/tree-{i:02}"))).unwrap();
+        std::fs::create_dir_all(desk.0.join(format!("stray-{i:02}"))).unwrap();
     }
-    for i in 0..4 {
-        finding(
-            &mut f,
-            &format!("f-urg-{i:02}"),
-            "urgent",
-            "open",
-            &format!("2026-11-17T10:{i:02}:00Z"),
-            json!({"summary": "s".repeat(220)}),
-        );
+    for place in ["", "loom", "class"] {
+        let lines = desk.open(&mut f, place);
+        // The newest six with effect and end, and the others counted with the way to them.
+        let held = starting(&lines, "must not (until: cond-");
+        assert_eq!(held.len(), 6, "{place}: {lines:#?}");
+        for (line, i) in held.iter().zip(24..) {
+            assert!(
+                line.contains(&format!("cond-{i:02}")) && line.contains(&format!("eff-{i:02}")),
+                "{line}"
+            );
+        }
+        let older = "must not: 24 older holds, read them before you act: ap status --all --text";
+        assert!(lines.contains(&older.to_owned()), "{lines:#?}");
+        for kept in ["half done:", "rules:", "more:", "his words"] {
+            assert!(
+                place != "loom" || !starting(&lines, kept).is_empty(),
+                "{kept}: {lines:#?}"
+            );
+        }
+        assert!(lines.iter().any(|l| l.contains("next: 가나")), "{lines:#?}");
     }
-    f.cwd = Some("/w/busy".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let body = split_body(&lines);
-    assert!(
-        bytes_of(body) <= 1024,
-        "body exceeded 1024 ({}): {body:#?}",
-        bytes_of(body)
+}
+
+// spec: specs/ap/status.md#R43
+// spec: specs/ap/status.md#R63
+#[test]
+fn r43_r63_an_unreadable_directory_or_hold_is_a_refusal_and_the_words_are_not() {
+    let mut f = F::empty();
+    f.cwd = None;
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
+
+    let desk = Desk::new(&mut f);
+    f.cwd = Some(desk.at("loom"));
+    f.refuse_search = Some(("hold", json!({"code": "store_failure"})));
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail["code"].clone()),
+        ("store_refused", "holds", json!("store_failure"))
     );
+    f.refuse_search = None;
+    f.unqualified = Some("hold");
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("store_answer_unqualified", "holds")
+    );
+    f.unqualified = None;
+
+    f.refuse_search = Some(("request", json!({"code": "store_failure"})));
+    let lines = desk.open(&mut f, "loom");
+    for line in [
+        "his words: could not be read now",
+        "unfiled: could not be counted now",
+    ] {
+        assert!(lines.contains(&line.to_owned()), "{lines:#?}");
+    }
+    assert_eq!(
+        starting(&lines, "must not"),
+        ["must not: no hold is active"]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_a_lead_is_alive_when_its_process_is_the_one_that_was_registered() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    let sessions = desk.0.join("nobody/.claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for (start, said) in [("77", "alive"), ("78", "not running here")] {
+        let file = sessions.join("41.json");
+        std::fs::write(&file, "").unwrap();
+        let at = json!({"pid": 41, "procStart": start, "sessionId": "5e551011-dead"});
+        f.files
+            .insert(file.to_str().unwrap().into(), at.to_string());
+        let lines = desk.open(&mut f, "loom");
+        assert!(
+            lines[0].contains(&format!("lead 5e551011 {said}")),
+            "{lines:#?}"
+        );
+    }
 }
 
 // spec: specs/ap/status.md#R66
@@ -6149,136 +5979,29 @@ fn principle(f: &mut F, key: &str, order_key: &str, status: &str, statement: &st
     );
 }
 
-// spec: specs/ap/status.md#R63
 // spec: specs/ap/status.md#R64
 #[test]
-fn r63_r64_first_rules_appear_first_in_order_and_whole() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    let long_first = format!("Start at the corpus.\n{}", "word ".repeat(60).trim_end());
+fn r64_the_first_rules_are_asked_by_their_own_call_in_order_and_whole() {
+    let mut f = F::empty();
+    let long = format!("Start at the corpus.\n{}", "word ".repeat(900).trim_end());
     principle(&mut f, "p-second", "00.02", "current", "Propose unasked.");
-    principle(&mut f, "p-first", "00.01", "current", &long_first);
+    principle(&mut f, "p-first", "00.01", "current", &long);
     principle(&mut f, "p-retired", "00.03", "retired", "Old rule.");
     principle(&mut f, "p-later", "01.01", "current", "Later pillar rule.");
     principle(&mut f, "p-pillar", "00", "current", "Top pillar.");
-    f.cwd = Some("/w/one".into());
-
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let expected_first = format!("00.01 p-first: {}", long_first.replace('\n', " "));
-    assert_eq!(lines[0], "first rules:");
-    assert_eq!(lines[1], expected_first);
-    assert_eq!(lines[2], "00.02 p-second: Propose unasked.");
-    assert_eq!(lines[3], "holds, do not do these:");
-    let joined = lines.join("\n");
-    for absent in ["p-retired", "p-later", "p-pillar"] {
-        assert!(
-            !joined.contains(absent),
-            "unexpected {absent} in:\n{joined}"
-        );
-    }
-}
-
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    let body = "r".repeat(900);
-    for i in 1..=6 {
-        principle(
-            &mut f,
-            &format!("p-rule-{i:02}"),
-            &format!("00.{i:02}"),
-            "current",
-            &body,
-        );
-    }
-    let step = "x".repeat(120);
-    for i in 0..20 {
-        intent(
-            &mut f,
-            &format!("intent-{i:02}"),
-            "confirmed",
-            json!({
-                "directory": "/w/one",
-                "amended_at": "2026-11-17T10:00:00Z",
-                "notes": format!("next: {step}"),
-            }),
-        );
-        question(
-            &mut f,
-            &format!("owner-{i:02}"),
-            "open",
-            "user",
-            "2026-11-17T10:00:00Z",
-            &step,
-            json!({"intent": oid("intent", "intent-00")}),
-        );
-        finding(
-            &mut f,
-            &format!("broken-{i:02}"),
-            "urgent",
-            "open",
-            "2026-11-17T10:00:00Z",
-            json!({"summary": &step}),
-        );
-    }
-    f.cwd = Some("/w/one".into());
-
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let split = lines
-        .iter()
-        .position(|l| l.starts_with("holds, do not do these:"))
-        .unwrap();
-    let rules_part = &lines[..split];
-    assert!(
-        bytes_of(rules_part) <= 3072,
-        "rules exceeded 3072: {}",
-        bytes_of(rules_part)
-    );
-    assert!(
-        bytes_of(split_body(&lines)) <= 1024,
-        "body exceeded 1024: {}",
-        bytes_of(split_body(&lines))
-    );
-    assert_eq!(rules_part[0], "first rules:");
-    let shown_rules = &rules_part[1..rules_part.len() - 1];
-    assert_eq!(shown_rules.len(), 3, "{rules_part:#?}");
-    for (idx, line) in shown_rules.iter().enumerate() {
-        let n = idx + 1;
-        assert_eq!(line, &format!("00.{n:02} p-rule-{n:02}: {body}"));
-    }
+    let call = args(&["--rules"]).unwrap().call;
+    let first = format!("00.01 p-first: {}", long.replace('\n', " "));
     assert_eq!(
-        rules_part.last().unwrap(),
-        "rules not shown: p-rule-04, p-rule-05, p-rule-06"
+        brief_of(&mut f, &call),
+        ["first rules:", &first, "00.02 p-second: Propose unasked."]
     );
-
-    // Even an extreme set whose key names alone exceed 3,072 bytes stays within 3,072 bytes.
-    let mut extreme = F::empty();
-    extreme.cwd = Some("/w/one".into());
-    for i in 1..=120 {
-        principle(
-            &mut extreme,
-            &format!("p-very-long-principle-key-name-number-{i:03}"),
-            &format!("00.{i:03}"),
-            "current",
-            &body,
-        );
+    for bad in [
+        &["--rules", "k"][..],
+        &["--rules", "--text"],
+        &["--brief", "--rules"],
+    ] {
+        assert!(args(bad).is_err(), "{bad:?}");
     }
-    let elines = brief_of(&mut extreme, &Call::Open(None));
-    let esplit = elines
-        .iter()
-        .position(|l| l.starts_with("holds, do not do these:"))
-        .unwrap();
-    let erules = &elines[..esplit];
-    assert!(
-        bytes_of(erules) <= 3072,
-        "extreme rules exceeded 3072: {}",
-        bytes_of(erules)
-    );
-    let last = erules.last().unwrap();
-    assert!(last.starts_with("rules not shown: "), "{last}");
-    assert!(last.ends_with("more)"), "{last}");
 }
 
 // spec: specs/ap/status.md#R3

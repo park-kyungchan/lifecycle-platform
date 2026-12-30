@@ -742,6 +742,12 @@ impl System for F {
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
     }
+    fn programs_file(&self) -> Option<std::path::PathBuf> {
+        Some("/etc/programs.json".into())
+    }
+    fn work_root(&self) -> std::path::PathBuf {
+        "/w/work".into()
+    }
 }
 fn writer(op: &str, rid: &str) -> Value {
     json!({"op": op, "request_id": rid, "agent": "lead", "session": "s-lead"})
@@ -4128,4 +4134,49 @@ fn r18_read_list_real_engine_matches_old_way() {
         serde_json::to_vec(&old_rd_v).unwrap()
     );
     assert_eq!(new_rd.calls.iter().filter(|c| *c == "read").count(), 1);
+}
+
+// spec: specs/ap/intent.md#R33
+#[test]
+fn r33_a_new_intent_lives_in_a_program() {
+    let table = json!([{"name": "walk", "directory": "/w/work/walk", "also": ["/w/work/walk-old"],
+        "intent": "walk-goal", "repositories": [], "data": "none", "copy": "open"}]);
+    let named = |d: &str| with(draft(), json!({"directory": d}));
+    for d in [
+        "/w/work",
+        "/w/work/",
+        "/w/work/new-idea",
+        "/w/work/walker",
+        "/w/work/new/walk",
+    ] {
+        let mut f = F::new();
+        f.files
+            .insert("/etc/programs.json".into(), table.to_string().into_bytes());
+        let e = refusal(&mut f, &named(d));
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str()),
+            ("directory_of_no_program", "directory"),
+            "{d}"
+        );
+        assert_eq!(e.detail["homes"], json!(["/w/work/walk"]));
+        assert!(f.calls.is_empty(), "{d}: nothing is asked or applied");
+        // Without a table that can be read the directory is not judged.
+        f.files.insert("/etc/programs.json".into(), b"{".to_vec());
+        run(&mut f, &named(d));
+    }
+    for d in [
+        "/w/work/walk",
+        "/w/work/walk/try/one",
+        "/w/work/walk-old",
+        "/srv/elsewhere",
+    ] {
+        let mut f = F::new();
+        f.files
+            .insert("/etc/programs.json".into(), table.to_string().into_bytes());
+        run(&mut f, &named(d));
+    }
+    let mut f = F::new();
+    f.files
+        .insert("/etc/programs.json".into(), table.to_string().into_bytes());
+    run(&mut f, &draft());
 }

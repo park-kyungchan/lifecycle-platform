@@ -1,6 +1,7 @@
 //! `ap request`: one message of the user recorded as a `request` of the store with its words, routed,
 //! and the current requests of a topic listed (README "One request", `specs/ap/request.md`).
 use crate::host::{Failure, Host, LIMIT, System, digest, error, fail, id};
+use crate::programs::{self, Table};
 use crate::store::{self, Actor, Applied, Found, at, bad, only, shaped, sized};
 use serde_json::{Value, json};
 use std::{
@@ -1394,6 +1395,7 @@ pub fn hook_with_notice(
             "UserPromptSubmit" => prompt_hook(s, store, r),
             "Stop" if r["stop_hook_active"] != true => {
                 settle_at_stop(s, store, &r["session_id"], &r["transcript_path"], true);
+                file_at_stop(s, store, r, true);
                 (None, None)
             }
             _ => (None, None),
@@ -1407,6 +1409,7 @@ pub fn hook_with_notice(
         "Stop" => {
             if r["continuationActive"] != true {
                 settle_at_stop(s, store, &r["conversationId"], &r["transcriptPath"], false);
+                file_at_stop(s, store, r, false);
             }
             Some("{}".to_owned())
         }
@@ -1427,19 +1430,24 @@ fn agy_inject_notice(message: &str) -> String {
 fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
     let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
     let stop = stop_hint(r["lastUserInput"].as_str().unwrap_or_default());
-    match agy_prompt_recorded(s, store, r, path) {
+    let recorded = agy_prompt_recorded(s, store, r, path);
+    let brief = match &recorded {
+        Ok(Some(_)) => agy_brief(s, store, r, path),
+        _ => String::new(),
+    };
+    match recorded {
         Ok(None) => "{}".to_owned(),
         Ok(Some((key, Some(at)))) => {
             let path_json = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
             agy_inject_notice(&format!(
                 "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
                  route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path_json},\"at\":\"{at}\"}}.{stop}"
+                 \"words_from\":{{\"record\":{path_json},\"at\":\"{at}\"}}.{stop}{brief}"
             ))
         }
         Ok(Some((key, None))) => agy_inject_notice(&format!(
             "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-             route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
+             route it (op route, request {key}), or supersede it with your kind and reading.{stop}{brief}"
         )),
         Err(code) => {
             let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
@@ -1448,6 +1456,24 @@ fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Strin
                  with ap request{record}."
             ))
         }
+    }
+}
+/// The brief of a session (`specs/ap/status.md` R63), once: at the first message of an Antigravity conversation, whose
+/// record holds no answer yet. Antigravity has no hook at the start of a session.
+fn agy_brief(s: &mut impl System, store: Option<&str>, r: &Value, path: Option<&str>) -> String {
+    let answered = path.and_then(|p| s.read(p).ok()).is_some_and(|bytes| {
+        bytes.split(|b| *b == b'\n').any(|l| {
+            serde_json::from_slice::<Value>(l)
+                .is_ok_and(|v| v["source"] == "MODEL" && v["isSidechain"] != true)
+        })
+    });
+    let first = r["workspacePaths"][0].as_str();
+    let Some(dir) = r["cwd"].as_str().or(first).filter(|_| !answered) else {
+        return String::new();
+    };
+    match crate::status::front::brief(s, store, Some(dir), true) {
+        Ok(lines) => format!("\n{}", lines.join("\n")),
+        Err(_) => format!("\n{}", crate::host::STORE_DOWN),
     }
 }
 /// Deterministic `request_id` for a verified Antigravity `USER_INPUT` line (R30).
@@ -2008,6 +2034,7 @@ fn is_command(stored: &str, truncated: bool, name: &str, words: &str) -> bool {
 }
 /// Reason written when settling sets an unverified hook request aside as a session timer prompt.
 const TIMER_ASIDE_REASON: &str = "a timer of the session, not the user";
+const HEADLESS_ASIDE_REASON: &str = "the prompt of a headless run, not the user";
 /// The first 19 bytes of `time` when formatted `YYYY-MM-DDTHH:MM:SS...`.
 fn at_second(time: &str) -> Option<&str> {
     time.as_bytes()
@@ -2028,34 +2055,33 @@ struct OwnerLine {
 }
 struct ParsedRecord {
     owner: Vec<OwnerLine>,
-    timers: Vec<(u64, String)>,
+    /// Prompts that no person typed: their second, their words and the reason they go aside with.
+    machine: Vec<(u64, String, &'static str)>,
 }
-/// Whether a timer line (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent, null or
-/// not `human`, `turnOrigin` `scheduled`, not a peer envelope) at or after `said_at` less 5 seconds
-/// equals `(words, truncated)` once bounded (R11).
-fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &str) -> bool {
-    let Some(req_secs) = crate::watch::epoch(said_at) else {
-        return false;
-    };
-    let earliest = req_secs.saturating_sub(5);
-    timers.iter().any(|(line_secs, w)| {
-        *line_secs >= earliest && {
-            let (text, cut) = bound(w.clone());
-            text == words && cut == truncated
-        }
-    })
+/// The reason to set `(words, truncated)` aside when a line that no person typed, a timer's or a headless run's (R28),
+/// at or after `said_at` less 5 seconds holds them once bounded (R11).
+fn by_machine(
+    lines: &[(u64, String, &'static str)],
+    words: &str,
+    truncated: bool,
+    said_at: &str,
+) -> Option<&'static str> {
+    let earliest = crate::watch::epoch(said_at)?.saturating_sub(5);
+    let same = |w: &str| bound(w.to_owned()) == (words.to_owned(), truncated);
+    let mut late = lines.iter().filter(|(secs, _, _)| *secs >= earliest);
+    late.find(|(_, w, _)| same(w)).map(|(_, _, why)| *why)
 }
 /// User lines of human origin in a session record (R7 (a) with `origin.kind` `human` and (c) for
 /// Claude Code, else (d)) with the time of the first answer line after each (main-thread
 /// `assistant` with `timestamp` for Claude Code; `source` `MODEL` with `created_at` for
 /// Antigravity, never `SYSTEM` or `SYSTEM_SDK`), and timer lines (`type` `user`, `isMeta` true,
-/// not `isSidechain`, `origin` absent, null or not `human`, `turnOrigin` `scheduled`) with valid
-/// timestamps, parsed once per settling so each unverified request checks them without re-parsing
+/// not `isSidechain`, `origin` absent, null or not `human`, `turnOrigin` `scheduled`) and prompts of a
+/// headless run (`promptSource` `sdk`, an `entrypoint` that begins with `sdk-`) with valid timestamps, parsed once per settling so each unverified request checks them without re-parsing
 /// the file.
 fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>) -> ParsedRecord {
     let mut owner: Vec<OwnerLine> = vec![];
     let mut unanswered = 0;
-    let mut timers = vec![];
+    let mut machine = vec![];
     let mut agy_seen = AgySeen::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -2094,7 +2120,23 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
                 && !peer(w)
                 && let Some(secs) = record_epoch(&v["timestamp"])
             {
-                timers.push((secs, w.to_owned()));
+                machine.push((secs, w.to_owned(), TIMER_ASIDE_REASON));
+            }
+            continue;
+        }
+        if claude
+            && v["type"] == "user"
+            && v["promptSource"] == "sdk"
+            && v["entrypoint"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("sdk-"))
+            && v["origin"]["kind"] != "human"
+        {
+            if v["isSidechain"] != true
+                && let Some(w) = v["message"]["content"].as_str()
+                && let Some(secs) = record_epoch(&v["timestamp"])
+            {
+                machine.push((secs, w.to_owned(), HEADLESS_ASIDE_REASON));
             }
             continue;
         }
@@ -2153,7 +2195,7 @@ fn parsed_record_lines(bytes: &[u8], claude: bool, agy: Option<&AgySidecars<'_>>
             first_answer: None,
         });
     }
-    ParsedRecord { owner, timers }
+    ParsedRecord { owner, machine }
 }
 /// What `Stop` stores for the unverified prompt `(words, truncated)` when the parsed session
 /// record lines hold its line (R28): the words and whether they are cut, and the name when a line
@@ -2400,14 +2442,14 @@ fn upgrade_unverified_hook_records(
             if claude
                 && route.is_none()
                 && settled(&parsed.owner, words, truncated, None).is_none()
-                && is_timer(&parsed.timers, words, truncated, said_at)
+                && let Some(why) = by_machine(&parsed.machine, words, truncated, said_at)
             {
                 let _ = store::set_request_aside(
                     s,
                     store,
                     &actor,
                     format!("{rid_base}-aside"),
-                    (&old_key, TIMER_ASIDE_REASON),
+                    (&old_key, why),
                 );
             }
             continue;
@@ -2477,6 +2519,137 @@ fn settle_at_stop(
             preloaded: None,
         },
     );
+}
+/// The bound of each call of `file_at_stop`, and the time after which it begins no other.
+const FILE_CALL_MS: u64 = 3_000;
+const FILE_BUDGET: Duration = Duration::from_secs(5);
+/// How Claude Code names the directory of a session's records: the path with every other byte than an ASCII letter or
+/// digit as `-`.
+fn record_folder(dir: &str) -> String {
+    let keep = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+    dir.chars().map(keep).collect()
+}
+/// The directory the session of a Claude Code record was opened in, then the directory of every line a person typed;
+/// empty when the record does not say one of them for certain.
+fn typed_in(path: &str, bytes: &[u8]) -> Vec<String> {
+    let folder = path.rsplit('/').nth(1).unwrap_or_default();
+    let mut dirs: Vec<String> = vec![];
+    for line in bytes.split(|b| *b == b'\n') {
+        // Only the lines that can matter are parsed: a record may hold hundreds of megabytes.
+        let human = std::str::from_utf8(line).is_ok_and(|l| l.contains("\"human\""));
+        if !human && !dirs.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let cwd = v["cwd"].as_str();
+        if dirs.is_empty()
+            && let Some(opened) = cwd
+        {
+            if record_folder(opened) != folder {
+                return vec![];
+            }
+            dirs.push(opened.to_owned());
+        }
+        if v["origin"]["kind"] == "human" || v["attachment"]["origin"]["kind"] == "human" {
+            match cwd {
+                Some(cwd) if !dirs.is_empty() => dirs.push(cwd.to_owned()),
+                _ => return vec![],
+            }
+        }
+    }
+    dirs
+}
+/// The directories an Antigravity hook names: its workspaces and, when given, `cwd`.
+fn workspaces(r: &Value) -> Vec<String> {
+    let named = r["workspacePaths"].as_array().into_iter().flatten();
+    let mut dirs: Vec<String> = named
+        .map(|v| v.as_str().unwrap_or_default().to_owned())
+        .collect();
+    if !dirs.is_empty()
+        && let Some(cwd) = r["cwd"].as_str()
+    {
+        dirs.push(cwd.to_owned());
+    }
+    dirs
+}
+/// `Stop` (R37): files the session's verified hook records that nobody has routed under the intent of the one program
+/// in whose home the whole session was typed, when that intent is confirmed. Any doubt and any failure leaves them
+/// unfiled, where the brief counts them (`specs/ap/status.md` R63).
+fn file_at_stop(s: &mut impl System, store: Option<&str>, r: &Value, claude: bool) {
+    let (session, path) = match claude {
+        true => (&r["session_id"], &r["transcript_path"]),
+        false => (&r["conversationId"], &r["transcriptPath"]),
+    };
+    let (Some(session), Some(path)) = (
+        session.as_str().filter(|id| !id.is_empty()),
+        path.as_str().filter(|p| admitted(s, p)),
+    ) else {
+        return;
+    };
+    let Table::Rows(programs) = programs::read(s) else {
+        return;
+    };
+    // Most sessions end here, before anything else is read.
+    let folder = path.rsplit('/').nth(1).unwrap_or_default();
+    let may = |home: &str| folder.starts_with(&record_folder(home));
+    if claude && !programs.iter().any(|p| may(&p.directory)) {
+        return;
+    }
+    let start = s.now();
+    let eq = |k: &str, v: &str| json!({"eq": [k, v]});
+    let mine = vec![
+        eq("session", session),
+        eq("status", "current"),
+        eq("route", "unrouted"),
+    ];
+    let select = ["session", "status", "route", "words_verified", "reading"];
+    let Ok((mut rows, _, _)) = store::one_page(s, store, "request", mine, &select, FILE_CALL_MS)
+    else {
+        return;
+    };
+    rows.retain(|(_, f)| {
+        f["session"] == session
+            && f["status"] == "current"
+            && f["route"] == "unrouted"
+            && f["words_verified"] == true
+            && f["reading"]
+                .as_str()
+                .is_some_and(|t| t.starts_with(HOOK_READING))
+    });
+    if rows.is_empty() {
+        return;
+    }
+    let dirs = match claude {
+        true => s.read(path).map_or(vec![], |bytes| typed_in(path, &bytes)),
+        false => workspaces(r),
+    };
+    let Some(program) = programs::at_home(&programs, &dirs) else {
+        return;
+    };
+    // Only into a confirmed intent: an order routed to an open one could confirm it. A later amendment is newer than
+    // these words, and the store refuses an older word (`by_older_than_amendment`).
+    let confirmed = vec![eq("status", "confirmed")];
+    let select = ["status"];
+    let confirmed = store::one_page(s, store, "intent", confirmed, &select, FILE_CALL_MS);
+    if !confirmed.is_ok_and(|(rows, qualified, _)| {
+        let is = |(k, f): &Found| *k == program.intent && f["status"] == "confirmed";
+        qualified && rows.iter().any(is)
+    }) {
+        return;
+    }
+    let actor = hook_actor(session);
+    for (key, _) in rows {
+        if s.now().saturating_duration_since(start) >= FILE_BUDGET {
+            return;
+        }
+        let rid = &digest(format!("{session}\n{key}").as_bytes())[..32];
+        let to = json!({"request": id("request", &key), "subject": id("intent", &program.intent)});
+        let body = store::body(&actor, "route_request", format!("hook-f-{rid}"), to);
+        let apply = ["action", "apply", "--client", "ap"];
+        let _ = store::call_in(s, store, &apply, &body, (0, FILE_CALL_MS));
+    }
 }
 fn run(
     s: &mut impl System,
