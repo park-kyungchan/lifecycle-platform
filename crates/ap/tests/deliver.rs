@@ -1488,14 +1488,24 @@ impl W {
                 let all = body["where"]["all"].as_array().unwrap();
                 // The engine answers `qualified: false` to a filter on an optional property as soon
                 // as one scanned object lacks it.
-                let qualified = all
-                    .iter()
-                    .all(|f| allowed.contains(&f["eq"][0].as_str().unwrap()));
+                let qualified = all.iter().all(|f| {
+                    f["eq"][0]
+                        .as_str()
+                        .or_else(|| f["in"][0].as_str())
+                        .is_some_and(|k| allowed.contains(&k))
+                });
                 let objects: Vec<Value> = rows
                     .iter()
                     .filter(|r| {
-                        all.iter()
-                            .all(|f| r[f["eq"][0].as_str().unwrap()] == f["eq"][1])
+                        all.iter().all(|f| {
+                            if let Some(k) = f["eq"][0].as_str() {
+                                r[k] == f["eq"][1]
+                            } else if let Some(k) = f["in"][0].as_str() {
+                                f["in"][1].as_array().is_some_and(|vs| vs.contains(&r[k]))
+                            } else {
+                                false
+                            }
+                        })
                     })
                     .map(|r| {
                         let fields: serde_json::Map<String, Value> = r
@@ -13812,8 +13822,13 @@ struct R93Sys {
     before_co_fetch: Option<Box<dyn FnOnce()>>,
     /// Once `fail_search_after` reaches 0, every subsequent `ont search` fails.
     fail_search_after: Option<usize>,
+    /// Scripted page replies for `merge` searches carrying a `merged_commit` filter.
+    merge_pages: std::collections::VecDeque<Value>,
     /// Always return a non-null continuation for `merge` searches (truncation).
     truncate_merge_search: bool,
+    /// Alternate continuations `"a"` and `"b"` for `merge` searches (cycle).
+    cycle_merge_search: bool,
+    cycle_flip: bool,
     /// Override stdout for checkout `config --get remote.origin.url`.
     remote_url_override: Option<Result<String, ()>>,
 }
@@ -13824,7 +13839,10 @@ impl R93Sys {
             w,
             before_co_fetch: None,
             fail_search_after: None,
+            merge_pages: std::collections::VecDeque::new(),
             truncate_merge_search: false,
+            cycle_merge_search: false,
+            cycle_flip: false,
             remote_url_override: None,
         }
     }
@@ -13843,13 +13861,30 @@ impl System for R93Sys {
                 }
                 *left -= 1;
             }
-            if self.truncate_merge_search && body["object_type"] == "merge" {
+            if body["object_type"] == "merge"
+                && body["where"]["all"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|f| f["in"][0] == "merged_commit"))
+                && let Some(page) = self.merge_pages.pop_front()
+            {
+                return W::ok(page);
+            }
+            if (self.truncate_merge_search || self.cycle_merge_search)
+                && body["object_type"] == "merge"
+            {
+                let cont = if self.cycle_merge_search {
+                    let tok = if self.cycle_flip { "b" } else { "a" };
+                    self.cycle_flip = !self.cycle_flip;
+                    tok
+                } else {
+                    "more"
+                };
                 return W::ok(json!({
                     "status": "ok",
                     "result": {
                         "basis": {"qualified": true, "unresolved_excluded": 0},
                         "objects": [],
-                        "continuation": "more",
+                        "continuation": cont,
                         "kind": "object_set"
                     },
                     "schema": 1
@@ -14005,26 +14040,35 @@ fn r93_store_away_before_forwarding_leaves_all_checkouts_untouched() {
         w.real_git = true;
         w.invocation = Some("inv-r93-store-away".into());
         let s = scratch(&w);
-        let before = rev(&s.clone, "HEAD");
+        let c0 = rev(&s.clone, "HEAD");
         let tip = rev(&s.origin, "refs/heads/main");
+        let (work, co_dir, _, b0) = r93_other_repo(&w);
+        let _b1 = r93_commit(&work, "one.txt");
         (w.file, w.tree, w.bytes) = (Some(tip.clone()), Some(tip.clone()), binary(&tip));
-        w.origin_once = Some(tip);
+        w.origin_once = Some(tip.clone());
         let mut req = w.request();
         req["url"] = json!(s.origin);
-        req["checkouts"] = json!([s.clone]);
+        req["checkouts"] = json!([s.clone, co_dir]);
 
         let mut sys = R93Sys::new(w);
         // Let step 2 (running attempts) and step 2b (engine dead attempts) succeed, then drop the store.
         sys.fail_search_after = Some(2);
         let (v, exit) = execute(&mut sys, &req);
         assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+        // The delivered checkout is pinned to the judged tip and needs no merge search.
         assert_eq!(
             v["checkouts"][0],
-            json!({"path": s.clone, "from": Value::Null, "to": Value::Null, "result": "store_unreadable"}),
+            json!({"path": s.clone, "from": c0, "to": tip, "result": "forwarded"}),
             "{v}"
         );
-        assert!(sys.w.at_checkouts().is_empty());
-        assert_eq!(rev(&s.clone, "HEAD"), before);
+        assert_eq!(rev(&s.clone, "HEAD"), tip);
+        // The non-delivered checkout needs the merge search and stops `store_unreadable`.
+        assert_eq!(
+            v["checkouts"][1],
+            json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
+            "{v}"
+        );
+        assert_eq!(rev(&co_dir, "HEAD"), b0);
         return;
     }
     let err = run_pass_case(
@@ -14033,18 +14077,27 @@ fn r93_store_away_before_forwarding_leaves_all_checkouts_untouched() {
         "1",
     );
     let pass = parse_one_pass_line(&err);
-    let checkout_member = pass["members"]
-        .as_array()
-        .unwrap()
+    let members = pass["members"].as_array().unwrap();
+    let failed = members
         .iter()
-        .find(|m| {
+        .find(|m| m["member_result"] == "failed" && m["reason_code"] == "store_unreadable")
+        .unwrap_or_else(|| panic!("missing store_unreadable checkout member in {pass}"));
+    assert!(
+        failed["member"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("checkout:")),
+        "{pass}"
+    );
+    assert!(
+        members.iter().any(|m| {
             m["member"]
                 .as_str()
                 .is_some_and(|n| n.starts_with("checkout:"))
-        })
-        .unwrap_or_else(|| panic!("missing checkout member in {pass}"));
-    assert_eq!(checkout_member["member_result"], "failed", "{pass}");
-    assert_eq!(checkout_member["reason_code"], "store_unreadable", "{pass}");
+                && m["member_result"] == "ok"
+                && m["reason_code"] == "forwarded"
+        }),
+        "{pass}"
+    );
 }
 
 #[test]
@@ -14220,6 +14273,7 @@ fn r93_other_repo_accepted_below_unaccepted_tip_lands() {
 #[test]
 fn r93_other_repo_truncated_merge_search_is_store_unreadable() {
     // spec: specs/ap/deliver.md#R93
+    // Repeated continuation fails closed.
     let mut w = W::new();
     w.real_git = true;
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
@@ -14233,9 +14287,117 @@ fn r93_other_repo_truncated_merge_search_is_store_unreadable() {
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(
         v["checkouts"][0],
-        json!({"path": co_dir, "from": Value::Null, "to": Value::Null, "result": "store_unreadable"}),
+        json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
         "{v}"
     );
-    assert!(sys.w.at_checkouts().is_empty());
     assert_eq!(rev(&co_dir, "HEAD"), b0);
+
+    // Alternating continuation cycle ("a" -> "b" -> "a") also fails closed.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let _b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    sys.cycle_merge_search = true;
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
+}
+
+#[test]
+fn r93_other_repo_advances_past_four_thousand_landed_rows() {
+    // spec: specs/ap/deliver.md#R93
+    // Case 1: 4,200 unrelated landed rows in the store; filtering by `merged_commit` finds `b1`.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    for i in 0..4_200usize {
+        let sha = format!("{i:040x}");
+        w.merge_row("closed", "landed", &sha, "success", "o/noise");
+    }
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+    let searches = w.searches();
+    let filtered = searches.iter().any(|q| {
+        q["object_type"] == "merge"
+            && q["where"]["all"].as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|f| f["in"] == json!(["merged_commit", [b1]]))
+            })
+    });
+    assert!(filtered, "expected merged_commit filter in {searches:?}");
+
+    // Case 2: 21 distinct pages (4,200 rows) with `b1` on page 21 still complete without hitting a 20-page cap.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    let mk_obj = |idx: usize, repo: &str, commit: &str| {
+        json!({
+            "id": oid("merge", &format!("p-{idx}")),
+            "head": {"fields": {
+                "status": {"kind": "value", "value": "closed"},
+                "outcome": {"kind": "value", "value": "landed"},
+                "merged_commit": {"kind": "value", "value": commit},
+                "check_conclusion": {"kind": "value", "value": "success"},
+                "repository": {"kind": "value", "value": repo},
+            }}
+        })
+    };
+    for page in 0..21usize {
+        let mut objects: Vec<Value> = (0..200usize)
+            .map(|j| {
+                let idx = page * 200 + j;
+                mk_obj(idx, "o/noise", &format!("{idx:040x}"))
+            })
+            .collect();
+        let cont = if page == 20 {
+            objects[199] = mk_obj(4_199, "o/other", &b1);
+            Value::Null
+        } else {
+            json!(format!("p{}", page + 1))
+        };
+        sys.merge_pages.push_back(json!({
+            "status": "ok",
+            "result": {
+                "basis": {"qualified": true, "unresolved_excluded": 0},
+                "objects": objects,
+                "continuation": cont,
+                "kind": "object_set"
+            },
+            "schema": 1
+        }));
+    }
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert!(sys.merge_pages.is_empty(), "all 21 pages should be read");
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
 }
