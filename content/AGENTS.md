@@ -15,7 +15,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 ## How work is done
 
-- `ap status --brief` shows the holds, the next step and what waits. Claude Code prints it at a start and after a compaction; in any other CLI run it yourself, in the directory you work in, before your first act and again after a compaction. If the store does not answer, the holds are unknown: do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
+- `ap status --brief` shows the holds, the next step and what waits. Claude Code prints it to a session at a start and after a compaction; a subagent, and any other CLI, sees nothing of it: run it yourself, in the directory you work in, before your first act and again after a compaction. If the store does not answer, the holds are unknown: do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
 - An Opus 5.6 session or subagent then reads `/root/workspace/external/reference-docs/anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md` once before its first act and after a compaction, and works by it; the prompt decides where the two differ.
 - Start a design or a decision at the corpus, `/root/workspace/external/reference-docs/`: Palantir's for the Ontology and the platform (`palantir/START.md`), Anthropic's for agents, context and harnesses (`ROUTES.md`). Name the `path:line` you opened, or what you searched in vain, and look at the whole over server, PC and cloud.
 - A change goes the way of `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md`: a worktree from `origin/main`, a pull request, the hosted check, one look by a fresh Opus 5.6 run, the merge train, delivery, and one real use. Builds and suites run through `ap check`, not on this server.
@@ -52,5 +52,5 @@ Write to the user in Korean, as the skill `report` describes; what a pupil, a pa
 ## Where things are
 
 - Work belongs to a program that stays; `/root/workspace/work/AGENTS.md` lists the programs. Make no other directory beside them: worktrees go into the program's `wt/`, the papers of one outcome into its task directory `try/<outcome>/`, private rows into `real/`.
-- A checkout `/root/workspace/platforms/<repo>/` can lag: read with `git -C /root/workspace/platforms/<repo> show origin/main:<path>`, and edit only in a worktree of your own.
+- A checkout `/root/workspace/platforms/<repo>/` can lag: fetch, then read with `git -C /root/workspace/platforms/<repo> show origin/main:<path>`, and edit only in a worktree of your own.
 - `/root/.agents/runtime-references/` has a short page for each occasion: BUILD-AND-DELIVERY (changing a repository), CODEBASE-ORIENTATION (what lies where, names), CLI-RUNTIMES (other sessions and CLIs), ONTOLOGY-USE (the store beyond the brief), OFFICIAL-DOCS (documentation), CLOUD-CREDITS (Google credits, batch jobs, Drive, archives), EGRESS-TUNNEL (the PC's browser by this host's address).

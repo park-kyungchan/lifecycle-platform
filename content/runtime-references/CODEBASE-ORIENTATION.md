@@ -24,7 +24,7 @@ Read this when you do not know where a fact, a piece of code or the papers of a 
 | Path | What it is | What ends it |
 | --- | --- | --- |
 | `AGENTS.md` | ten lines: for whom, repository, intent, what must not be done; no state | the program |
-| `wt/<branch>/` | a worktree | its merge |
+| `wt/<name>/` | a worktree | its merge |
 | `try/<outcome>/` | the **task directory** of one criterion: designs, plans, orders, rounds of an interview, trials, reviews | its criterion; then it goes to the archive and is not deleted |
 | `real/` | private rows, mode 0700; named so and nowhere else, because the copies and guards know the name | the user's word |
 
