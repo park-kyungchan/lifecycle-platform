@@ -54,8 +54,9 @@ PG_DUMP_RE = re.compile(r"^ap-pg-(\d{8}T\d{6}Z)\.dump$")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 PROTECTED_WORDS = frozenset({
-    "edu", "phone", "acad", "academy", "education", "studio", "music", "private",
-    "student", "pupil", "lesson", "roster", "dailytest", "alimtalk",
+    "edu", "phone", "acad", "academy", "education", "studio", "music", "private", "art",
+    "student", "students", "pupil", "pupils", "lesson", "lessons",
+    "roster", "rosters", "dailytest", "dailytests", "alimtalk", "alimtalks",
 })
 _PROTECTED_RE = re.compile(
     r"(?<![A-Za-z])(?:" + "|".join(sorted(PROTECTED_WORDS)) + r")(?![A-Za-z])",
@@ -900,6 +901,44 @@ def _session_cwds_protected(jsonl_path, session_dir, held, protected_wts, cache)
     return not found_cwd
 
 
+def _unit_cwds_protected(run_jsons, jsonls, held, protected_wts, cache):
+    """True when any *.run.json or *.jsonl in a runs/work unit has a protected cwd or unreadable/bad *.run.json."""
+    def read_reg(path):
+        state, info = _open_regular_nofollow_abs(path)
+        if state != "ok":
+            return None
+        fd, _ = info
+        try:
+            return _read_fd_all(fd)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    for path in run_jsons:
+        data = read_reg(path)
+        if data is None:
+            return True
+        try:
+            obj = json.loads(data.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                             parse_constant=_reject_json_constant)
+        except (ValueError, UnicodeError, RecursionError):
+            return True
+        if not isinstance(obj, dict):
+            return True
+        val = obj.get("cwd")
+        if val is not None and (
+            not isinstance(val, str) or _path_matches_held(val, held, cache)
+            or _path_matches_worktrees(val, protected_wts) or _cwd_protected_cached(val, cache)
+        ):
+            return True
+    for path in jsonls:
+        data = read_reg(path)
+        if data is None or _scan_cwd_bytes(data, held, protected_wts, cache)[0]:
+            return True
+    return False
+
+
 # From scripts/ap-archive:2022-2056
 def _extract_proto_file_uris(raw):
     """Extract length-prefixed `file://` byte strings from a protobuf blob."""
@@ -1352,7 +1391,7 @@ def load_store_state():
     """Load intents, holds, and units from the store once."""
     empty = {
         "ok": False, "excluded_dirs": set(), "effects": [],
-        "unresolved_holds": [], "closed_units": set(), "held_units": set(),
+        "unresolved_holds": [], "closed_units": set(), "held_units": set(), "unit_intent_dirs": {},
     }
     intents, ok = ont_search_all("intent")
     if not ok:
@@ -1432,6 +1471,7 @@ def load_store_state():
     return {
         "ok": True, "excluded_dirs": excluded_dirs, "effects": effects,
         "unresolved_holds": sorted(unresolved), "closed_units": closed_units, "held_units": held_units,
+        "unit_intent_dirs": {uk: intent_dirs[ik] for uk, ik in unit_intent_keys.items() if ik in intent_dirs},
     }
 
 
@@ -1820,6 +1860,8 @@ def _inspect_unit(unit, open_inos):
         "name_prot": False,
         "has_keyfile": False,
         "repos": [],
+        "run_jsons": [],
+        "jsonls": [],
     }
     root = unit["root"]
     try:
@@ -1902,6 +1944,8 @@ def _inspect_unit(unit, open_inos):
                 if stat.S_ISLNK(est.st_mode):
                     if is_keyfile(e.name, e.path):
                         info["has_keyfile"] = True
+                    if e.name.endswith((".run.json", ".jsonl")):
+                        info["run_jsons" if e.name.endswith(".run.json") else "jsonls"].append(e.path)
                     continue
                 if stat.S_ISDIR(est.st_mode):
                     stack.append((e.path, in_git or e.name == ".git"))
@@ -1912,6 +1956,8 @@ def _inspect_unit(unit, open_inos):
                     info["bytes"] += est.st_size
                     if is_keyfile(e.name, e.path):
                         info["has_keyfile"] = True
+                    if e.name.endswith((".run.json", ".jsonl")):
+                        info["run_jsons" if e.name.endswith(".run.json") else "jsonls"].append(e.path)
                 else:
                     info["path_bad"] = True
             if names is not None and (".git" in names or {"HEAD", "objects", "refs"}.issubset(names)):
@@ -1997,6 +2043,16 @@ def evaluate_unit(row, unit, ctx, now_ns):
             return verdict("protected")
     elif unit["kind"] == "helium":
         if conv_state != "ok" or _agy_session_protected(unit["db_abs"], held, pwts, cache):
+            return verdict("protected")
+    elif unit["kind"] in ("runs", "work"):
+        if _unit_cwds_protected(info["run_jsons"], info["jsonls"], held, pwts, cache):
+            return verdict("protected")
+        idir = ctx["store"]["unit_intent_dirs"].get(unit["unit_key"]) if unit.get("unit_key") else None
+        if idir and (
+            _path_matches_held(idir, held, cache)
+            or _path_matches_worktrees(idir, pwts)
+            or _cwd_protected_cached(idir, cache)
+        ):
             return verdict("protected")
     for repo_dir in info["repos"]:
         if repo_protected(repo_dir, cache=cache):

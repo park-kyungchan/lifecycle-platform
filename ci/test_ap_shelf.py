@@ -530,11 +530,49 @@ class TestApShelfPlan(unittest.TestCase):
     def test_protected_words(self):
         for word in ("student", "pupil", "lesson", "roster", "dailytest", "alimtalk"):
             self.assertIn(word, self.shelf.PROTECTED_WORDS)
-            self._make_work(f"w-{word}-x")
-            self.assertEqual(self._by_name(self._plan(row="work"), f"w-{word}-x")["reason"], "protected")
-        self.assertNotIn("art", self.shelf.PROTECTED_WORDS)
+            for name in (f"w-{word}-x", f"w-{word}s-x"):
+                self._make_work(name)
+                self.assertEqual(self._by_name(self._plan(row="work"), name)["reason"], "protected", name)
         self._make_work("my-art-notes")
-        self.assertTrue(self._by_name(self._plan(row="work"), "my-art-notes")["go"])
+        self.assertEqual(self._by_name(self._plan(row="work"), "my-art-notes")["reason"], "protected")
+        for clean in ("part", "start", "artifact"):
+            self._make_work(clean)
+            self.assertTrue(self._by_name(self._plan(row="work"), clean)["go"], clean)
+        self.assertTrue(self.shelf._config_val_protected("https://example.invalid/org/lessons.git"))
+        self.assertTrue(self.shelf.name_protected("/root/workspace/work/lessons"))
+        self.assertFalse(self.shelf.name_protected("/root/workspace/work/artifact"))
+
+    # spec: specs/ap/shelf.md#R12
+    def test_runs_and_work_cwds_and_closed_unit_intent_dir(self):
+        d_run, _ = self._make_work("w-run-prot")
+        (d_run / "a.run.json").write_text(json.dumps({"cwd": "/root/workspace/work/lessons"}), encoding="utf-8")
+        d_bad, _ = self._make_work("w-run-bad")
+        (d_bad / "b.run.json").write_text("{bad json", encoding="utf-8")
+        d_nocwd, _ = self._make_work("w-run-nocwd")
+        (d_nocwd / "c.run.json").write_text(json.dumps({"state": "done"}), encoding="utf-8")
+        d_jsonl, _ = self._make_work("w-jsonl-prot")
+        (d_jsonl / "s.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/my-art-notes"}) + "\n", encoding="utf-8")
+        d_jclean, _ = self._make_work("w-jsonl-nocwd")
+        (d_jclean / "s.jsonl").write_text(json.dumps({"msg": "ok"}) + "\n", encoding="utf-8")
+        u_dir = self.root / "var/lib/agent-platform/units/u-prot"
+        u_dir.mkdir(parents=True)
+        (u_dir / "note.txt").write_text("ok\n", encoding="utf-8")
+        r_dir = self.root / "var/lib/agent-platform/reviews/rev-prot"
+        r_dir.mkdir(parents=True)
+        (r_dir / "x.run.json").write_text(json.dumps({"cwd": "/root/workspace/work/students"}), encoding="utf-8")
+        _make_fake_ont(
+            self.bin_dir,
+            intents=[_obj("intent", "i-prot", {"status": "met", "directory": "/root/workspace/work/lessons"})],
+            units=[_obj("unit", "u-prot", {"state": "done", "intent": {"object_type": "intent", "native_key": "i-prot"}})],
+        )
+        wres = self._plan(row="work")
+        for name in ("w-run-prot", "w-run-bad", "w-jsonl-prot"):
+            self.assertEqual(self._by_name(wres, name)["reason"], "protected", name)
+        for name in ("w-run-nocwd", "w-jsonl-nocwd"):
+            self.assertTrue(self._by_name(wres, name)["go"], name)
+        rres = self._plan(row="runs")
+        self.assertEqual(self._by_name(rres, "rev-prot")["reason"], "protected")
+        self.assertEqual(self._by_name(rres, "u-prot")["reason"], "protected")
 
     # spec: specs/ap/shelf.md#R5
     def test_gate3_open_claude_and_codex_cmdline_id(self):
