@@ -1195,7 +1195,8 @@ pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<
         ),
         Call::Brief(intent) => brief(s, store, intent),
         Call::Open(directory) => {
-            Ok(json!({"brief": front::brief(s, store, directory.as_deref(), false)?}))
+            let gemini = s.antigravity();
+            Ok(json!({"brief": front::brief(s, store, directory.as_deref(), gemini)?}))
         }
         Call::Rules => Ok(json!({"brief": front::rules(s, store)?})),
         Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, None),

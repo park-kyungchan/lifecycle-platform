@@ -88,6 +88,7 @@ struct F {
     now: u64,
     /// The path of the table of programs, read from `files`; none by default.
     programs: Option<String>,
+    antigravity: bool,
     home: Option<std::path::PathBuf>,
     /// What Git says of a worktree: its commits that are not in main, and its changed files.
     trees: BTreeMap<String, (&'static str, &'static str)>,
@@ -124,6 +125,7 @@ impl F {
             git_merged_prs: BTreeSet::new(),
             now: NOW,
             programs: None,
+            antigravity: false,
             home: None,
             trees: BTreeMap::new(),
             git_seen: vec![],
@@ -542,6 +544,9 @@ impl System for F {
     }
     fn programs_file(&self) -> Option<std::path::PathBuf> {
         self.programs.as_ref().map(std::path::PathBuf::from)
+    }
+    fn antigravity(&self) -> bool {
+        self.antigravity
     }
     fn home(&self) -> Option<std::path::PathBuf> {
         self.home.clone()
@@ -5510,6 +5515,36 @@ fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
     assert!(!desk.open(&mut f, "loom")[1].contains("plan "));
     // No lock is taken in a worktree where another session may work.
     assert!(f.git_seen.iter().all(|a| a[0] == "--no-optional-locks"));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_a_call_from_antigravity_gets_his_words_only_where_nobodys_data_lies() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    for (key, topic) in [("w-1", "loom"), ("w-2", "class"), ("w-3", "work")] {
+        said(
+            &mut f,
+            key,
+            "2026-11-17T10:00:00Z",
+            topic,
+            "do it",
+            json!({}),
+        );
+    }
+    for (antigravity, place, shown) in [
+        (false, "loom", 1),
+        (false, "class", 1),
+        (false, "", 1),
+        (true, "loom", 1),
+        (true, "class", 0),
+        (true, "", 0),
+    ] {
+        f.antigravity = antigravity;
+        let lines = desk.open(&mut f, place);
+        let words = starting(&lines, "his words");
+        assert_eq!(words.len(), shown, "{antigravity} {place}: {lines:#?}");
+    }
 }
 
 // spec: specs/ap/status.md#R63

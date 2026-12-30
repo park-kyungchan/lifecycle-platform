@@ -318,6 +318,10 @@ pub trait System {
     fn programs_file(&self) -> Option<PathBuf> {
         None
     }
+    /// Whether an Antigravity conversation runs this call, so that its answer goes to a model of Google.
+    fn antigravity(&self) -> bool {
+        false
+    }
     /// The directory of the host's Git hooks (`specs/ap/run-limits.md` R4, R16 (k)): none unless
     /// the real host names one, so a test fake is never subject to the host's hooks.
     fn git_hooks(&self) -> Option<PathBuf> {
@@ -511,6 +515,10 @@ impl System for Host {
             || PathBuf::from("/root/workspace/platforms/lifecycle-platform/host/programs.json"),
             PathBuf::from,
         ))
+    }
+    /// Antigravity names its conversation in the environment of every command it runs.
+    fn antigravity(&self) -> bool {
+        std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
     }
     fn parallel_quota_probes(&self) -> bool {
         true
