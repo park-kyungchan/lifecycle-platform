@@ -38,6 +38,7 @@ DEFAULT_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
 GENERATIVE_LOCATION = "global"
 EMBEDDING_LOCATION = "us-central1"
 JOB_NAME_RE = re.compile(r"^/?projects/[^/]+/locations/([^/]+)/batchPredictionJobs/[^/]+$")
+LOCATION_RE = re.compile(r"[a-z0-9-]+")
 OUTPUT_RID_RE = re.compile(r"(?:^|/)outputs/([^/]+)/?$")
 DEFAULT_BUCKET = "ap-vertex-batch-7a7ef156"
 
@@ -588,13 +589,19 @@ def default_location(model_resource: str) -> str:
     return EMBEDDING_LOCATION if is_embedding_model(model_resource) else GENERATIVE_LOCATION
 
 
+def check_location(location: str) -> str:
+    if not LOCATION_RE.fullmatch(location):
+        fail("invalid_location", f"location={location!r}")
+    return location
+
+
 def resolve_submit_location(flag: str | None, model_resource: str) -> str:
     """--location, else VERTEX_BATCH_LOCATION, else by the kind of model."""
     if flag:
-        return flag
+        return check_location(flag)
     env = env_location()
     if env:
-        return env
+        return check_location(env)
     return default_location(model_resource)
 
 
@@ -603,12 +610,12 @@ def job_location_candidates(flag: str | None, job: str) -> list[str]:
     else global and then us-central1 (an embedding job lives there)."""
     named = JOB_NAME_RE.match(job)
     if named:
-        return [named.group(1)]
+        return [check_location(named.group(1))]
     if flag:
-        return [flag]
+        return [check_location(flag)]
     env = env_location()
     if env:
-        return [env]
+        return [check_location(env)]
     return [GENERATIVE_LOCATION, EMBEDDING_LOCATION]
 
 
@@ -687,6 +694,7 @@ def http_json(
 
 
 def vertex_endpoint(location: str) -> str:
+    check_location(location)
     if location == "global":
         return "https://aiplatform.googleapis.com/v1"
     return f"https://{location}-aiplatform.googleapis.com/v1"
@@ -1360,7 +1368,7 @@ def check_submit_caps(
 
 def cmd_init_bucket(args: argparse.Namespace) -> None:
     check_no_project_or_bucket_override(args)
-    location = args.location or env_location() or EMBEDDING_LOCATION
+    location = check_location(args.location or env_location() or EMBEDDING_LOCATION)
     try:
         token = adc_token()
         info = ensure_bucket(token, DEFAULT_PROJECT, DEFAULT_BUCKET, location)
@@ -1553,6 +1561,7 @@ def locate_job(args: argparse.Namespace, token: str) -> tuple[str, int, bytes]:
 
 def cmd_status(args: argparse.Namespace) -> None:
     check_no_project_or_bucket_override(args)
+    job_location_candidates(args.location, args.job)
     try:
         token = adc_token()
         _, code, raw = locate_job(args, token)
@@ -1694,6 +1703,7 @@ def extract_rid_from_job(job: dict[str, Any]) -> str | None:
 
 def cmd_collect(args: argparse.Namespace) -> None:
     check_no_project_or_bucket_override(args)
+    job_location_candidates(args.location, args.job)
     try:
         token = adc_token()
         url, code, raw = locate_job(args, token)

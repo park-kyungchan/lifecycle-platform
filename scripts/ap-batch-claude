@@ -1097,7 +1097,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
     results_url = batch.get("results_url")
     if not results_url:
         fail("results_url_missing", args.batch_id, exit_code=3)
-    _, raw_jsonl = api_ok("GET", results_url, key, timeout=180)
+    _, raw_jsonl = api_ok("GET", f"{API_BASE}/messages/batches/{urllib.parse.quote(args.batch_id, safe='')}/results", key, timeout=180)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")

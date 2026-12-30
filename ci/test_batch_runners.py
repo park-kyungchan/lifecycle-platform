@@ -626,6 +626,24 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(clean_out["finish_reasons"], {"end_turn": 1})
         self.assertEqual(clean_out["cut"], 0)
 
+    def test_claude_collect_ignores_results_url_host(self) -> None:
+        import http.server, threading
+        cl, tgt_hits, srv_hits = load_claude(), [], []
+        row = json.dumps({"custom_id": "a", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}}}}).encode() + b"\n"
+        def serve(fn):
+            s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (http.server.BaseHTTPRequestHandler,), {"log_message": lambda *a: None, "do_GET": fn}))
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(lambda: (s.shutdown(), s.server_close()))
+            return s
+        tgt = serve(lambda r: (tgt_hits.append(r.path), r.send_response(200), r.end_headers(), r.wfile.write(b"{}")))
+        batch = json.dumps({"processing_status": "ended", "results_url": f"http://127.0.0.1:{tgt.server_port}/steal"}).encode()
+        srv = serve(lambda r: (srv_hits.append(r.path), r.send_response(200), r.end_headers(), r.wfile.write(row if r.path.endswith("/results") else batch)))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(cl, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+            buf, args = io.StringIO(), cl.build_parser().parse_args(["collect", "--batch-id", "msgbatch_r", "--out", str(self.base / "r.jsonl")])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+        self.assertEqual((int(ctx.exception.code), tgt_hits, srv_hits, json.loads(buf.getvalue())["counts"]["succeeded"]), (0, [], ["/v1/messages/batches/msgbatch_r", "/v1/messages/batches/msgbatch_r/results"], 1))
+
 
 class TestClaudeGrantPreflight(unittest.TestCase):
     NOW = "2026-12-08T12:00:00Z"
@@ -3394,6 +3412,24 @@ class TestVertexBatchRunner(unittest.TestCase):
             self.assertEqual(hits, [])
         finally:
             srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
+
+    def test_invalid_location_refused_before_request(self) -> None:
+        vx, req, calls, bad = load_vertex(), self.request_file(), [], "evil.example#"
+        bad_job = f"projects/p/locations/{bad}/batchPredictionJobs/1"
+        cases = [
+            (["status", "--job", bad_job], {}), (["collect", "--job", bad_job, "--out", f"{req}.o"], {}),
+            (["--location", bad, "status", "--job", "batchPredictionJobs/1"], {}), (["status", "--job", "batchPredictionJobs/1"], {"VERTEX_BATCH_LOCATION": bad}),
+            (["--location", bad, "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {}),
+            (["submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {"VERTEX_BATCH_LOCATION": bad}),
+        ]
+        for argv, extra in cases:
+            with mock.patch.dict(os.environ, {**self.vertex_env(), **extra}), mock.patch.object(vx, "adc_token", side_effect=AssertionError("token")), \
+                 mock.patch.object(vx, "http_json", side_effect=lambda *a, **kw: calls.append(a[1])):
+                buf, args = io.StringIO(), vx.build_parser().parse_args(argv)
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                    args.func(args)
+            self.assertEqual((int(ctx.exception.code), json.loads(buf.getvalue())["code"]), (2, "invalid_location"), argv)
+        self.assertEqual(calls, [])
 
 
 class TestBatchInputScan(unittest.TestCase):
