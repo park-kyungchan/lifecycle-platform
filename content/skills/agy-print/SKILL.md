@@ -9,7 +9,7 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 ## Choose the model and the account
 
-`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` default to helium; `--family neon` selects neon for backend work. Reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
+`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` default to helium; `--family neon` selects neon, which otherwise only leads a swarm. Reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
 
 ## Run it
 
@@ -22,6 +22,8 @@ A bare `agy -p` leaves no record, so its tokens are lost to every measure; do no
 ## Many pieces at once: a swarm
 
 Use a swarm when work spans many sources or files, splits into independent pieces, and a sample can judge it. For one bounded change, a single run is cheaper.
+
+A swarm also carries out a finished plan of Opus (skill [lead](../lead/SKILL.md), Orders). Its directory is then a clean worktree that no other worker uses, on this server, and the plan stands there as `swarm.brief.md`. The limit of the sources holds for the whole worktree: no credential, no pupil's data, and never a worktree or clone of a repository that holds or ever held such data. Of such a repository it gets only the files the plan needs, exported without history into a new repository. Each worker owns the files of its pieces, and those files take the place of `draft/`. The verifier runs the test of each piece and writes command, exit code and the hash of `git diff` into `verdict.json`, where `refuted` counts the pieces whose test fails. The swarm changes neither the plan nor a test, stops at the signs the plan names, and commits nothing; you compare the hash, run the tests once more and commit.
 
 Fill [swarm-brief.md](assets/swarm-brief.md) as `swarm.brief.md` in a new directory and copy only safe sources into `src/`. A pupil's data, a clone or an old branch of a repository that ever held such data never goes into `src/`.
 
