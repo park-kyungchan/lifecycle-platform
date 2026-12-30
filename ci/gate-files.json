@@ -40,6 +40,8 @@
     "scripts/ap-observatory-record",
     "scripts/ap-private-copy",
     "scripts/ap-pupil-texts",
+    "scripts/ap-shelf",
+    "scripts/ap-shelf.json",
     "scripts/ap_morning_words.py",
     "scripts/cloud-cost/**",
     "scripts/install-ap.sh",
@@ -75,6 +77,7 @@
     "specs/ap/roles.md",
     "specs/ap/run-limits.md",
     "specs/ap/run.md",
+    "specs/ap/shelf.md",
     "tests/**"
   ]
 }
