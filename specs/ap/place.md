@@ -21,7 +21,8 @@ It moves nothing, ends no process, deletes no branch, fetches nothing and never 
   another path in such a directory is not), or a pattern such as `wt/unit-*` below an absolute path that takes one of them in;
   a path in an effect ends at the first letter that is not ASCII, so a Korean particle may follow it;
   a process with its working directory, an open or a mapped file in it; a file, directory, `HEAD` or reflog changed in the last day.
-  An active hold without an effect, or on anything but a host, keeps every worktree, and so does each of these sources that cannot be read, a repository whose worktrees or links could not be read among them.
+  An active hold without an effect, or on anything but a host, keeps every worktree, and so does each of these sources that cannot be read, a repository whose worktrees or links could not be read among them;
+  a worktree whose directory is not there is such a one, unless Git calls it prunable or lists it no more.
 - R4: Announced first.
   `pass --from <day>` removes nothing before that day (UTC), and a worktree only when the list of a pass at least 20 hours older already held it as landed with the same head. A list that cannot be read counts as none.
 - R5: The removal.
@@ -35,7 +36,7 @@ It moves nothing, ends no process, deletes no branch, fetches nothing and never 
   `empty`; `landed` (`why` is empty when it may go, `gone` when it went, else what keeps it).
   No row names a file. Without `pass` the program prints the list, or with `--json` its object, and writes nothing, no object into a repository either.
   A pass with something in `unread` exits `1`.
-- R7: `deploy/ap-place.timer` starts `deploy/ap-place.service` daily at 21:15 UTC, after the nightly copies and before the morning mail; the service names the day of R4, and writes only below `/root/workspace` and its state directory.
+- R7: `deploy/ap-place.timer` starts `deploy/ap-place.service` daily at 21:15 UTC, after the nightly copies and before the morning mail; the service names the day of R4, and writes only below `/root/workspace` and its state directory. It sees the real `/tmp`, read-only: a directory hidden from it would be prunable to Git too.
 
 ## Not included
 

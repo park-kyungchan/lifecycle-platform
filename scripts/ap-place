@@ -82,16 +82,32 @@ def links_in(at):
     """Where the links below a directory point, as written and at their end. Read without Git, which names neither a committed link nor one in an ignored directory."""
     found, todo = [], [at]
     while todo:
+        d = todo.pop()
         try:
-            with os.scandir(todo.pop()) as entries:
-                for e in entries:
-                    if e.is_symlink():
-                        found += [os.path.normpath(os.path.join(os.path.dirname(e.path), os.readlink(e.path))), os.path.realpath(e.path)]
-                    elif e.is_dir(follow_symlinks=False):
-                        todo.append(e.path)
-        except FileNotFoundError:  # it went while it was looked at
-            pass
+            entries = list(os.scandir(d))
+        except FileNotFoundError:
+            if d == at:
+                raise  # the caller asks Git whether it is gone
+            continue  # it went while it was looked at
+        for e in entries:
+            if e.is_symlink():
+                try:
+                    found += [os.path.normpath(os.path.join(d, os.readlink(e.path))), os.path.realpath(e.path)]
+                except FileNotFoundError:  # this link went, the others stand
+                    pass
+            elif e.is_dir(follow_symlinks=False):
+                todo.append(e.path)
     return found
+
+
+def links_from(repo, at):
+    """The links of a checkout. One that is not there has none only when Git no longer lists it or calls it prunable; else it is unread."""
+    try:
+        return [(at, to) for to in links_in(at)]
+    except FileNotFoundError:
+        if at == repo or any(w["worktree"] == at and "prunable" not in w for w in worktrees(repo)):
+            raise
+        return []
 
 
 def covers(effect, path):
@@ -212,10 +228,14 @@ def repositories():
     return sorted(seen.values())
 
 
+def worktrees(repo):
+    return [dict((x.split(" ", 1) + [""])[:2] for x in e.split("\0") if x) for e in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0") if e.strip("\0")]
+
+
 def look(repo):
     """Every linked worktree of a repository as a row, and what the repository alone holds."""
     rows = []
-    entries = [dict((x.split(" ", 1) + [""])[:2] for x in e.split("\0") if x) for e in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0") if e.strip("\0")]
+    entries = worktrees(repo)
     line = set(out(repo, "rev-list", "--first-parent", MAIN, ok=(0, 128)).split())  # none without an origin/main
     for w in entries[1:]:
         at, head = w["worktree"], w.get("HEAD", "")
@@ -283,7 +303,7 @@ def survey(before, now, may_remove):
         try:
             mine = look(repo)
             rows += mine
-            links += [(at, to) for at in sorted({repo, *(r["path"] for r in mine)}) for to in links_in(at)]
+            links += [x for at in sorted({repo, *(r["path"] for r in mine)}) for x in links_from(repo, at)]
         except (Unread, OSError, subprocess.SubprocessError):
             unread.append(repo)
     guards = Guards(unread)  # a link into any worktree may stand in a repository that could not be read

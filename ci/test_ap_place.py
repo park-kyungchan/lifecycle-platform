@@ -1,4 +1,6 @@
 """Tests of scripts/ap-place and deploy/ap-place.{service,timer} (specs/ap/place.md): synthetic repositories and a synthetic /proc only."""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -8,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ap_shelf import _make_fake_ont, _obj  # noqa: E402
@@ -264,6 +267,34 @@ class Place(unittest.TestCase):
             self.assertEqual(self.rows()[n]["why"], "a link of another worktree points into it")
         self.assertTrue(self.rows()["h-unread"]["why"].startswith("could not be read"))
 
+    # spec: specs/ap/place.md#R3
+    def test_a_worktree_that_is_not_there_is_unread_unless_git_calls_it_prunable(self):
+        at, away = self.tree("one"), self.tmp / "away"
+        self.git(self.main, "worktree", "add", "-q", "--detach", str(away), "origin/main")
+        self.git(self.main, "worktree", "lock", str(away))
+        shutil.rmtree(away)
+        r = self.two_days()
+        self.assertEqual((r.returncode, at.exists(), self.rows()["one"]["why"]), (1, True, f"could not be read: {self.main}"))
+        self.git(self.main, "worktree", "unlock", str(away))
+        self.assertEqual((self.two_days().returncode, at.exists()), (0, False))
+
+    # spec: specs/ap/place.md#R3
+    def test_a_link_that_goes_during_the_look_hides_no_other(self):
+        loader = importlib.machinery.SourceFileLoader("ap_place", str(SCRIPT))
+        place = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(place)
+        for n in range(9):
+            (self.bin / f"ln{n}").symlink_to(f"/nowhere/{n}")
+        real, asked = os.readlink, []
+
+        def readlink(path, **kw):
+            asked.append(path)
+            if len(asked) == 1:
+                raise FileNotFoundError(path)
+            return real(path, **kw)
+        with mock.patch("os.readlink", readlink):
+            self.assertEqual(len(set(place.links_in(str(self.bin)))), 8)
+
     # spec: specs/ap/place.md#R5
     def test_a_hold_set_while_a_pass_runs_stops_the_removals_that_are_left(self):
         trees = [self.tree(n) for n in ("one", "two")]
@@ -367,8 +398,10 @@ class Place(unittest.TestCase):
     def test_the_units(self):
         svc, tmr = ((REPO / "deploy" / f"ap-place.{x}").read_text().splitlines() for x in ("service", "timer"))
         self.assertRegex("\n".join(svc), r"(?m)^ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 20\d\d-\d\d-\d\d$")
-        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "PrivateTmp=yes", "Environment=ONT_ROLE=verifier", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
+        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "Environment=TMPDIR=/var/lib/agent-platform/place", "Environment=ONT_ROLE=verifier", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
             self.assertEqual(svc.count(line), 1, line)
+        # A directory that the unit does not see is one whose links it misses, and Git calls it prunable there.
+        self.assertNotRegex("\n".join(svc), r"(?m)^(PrivateTmp|InaccessiblePaths|TemporaryFileSystem|RootDirectory|RootImage)=")
         self.assertEqual([x for x in tmr if x.startswith("OnCalendar=")], ["OnCalendar=*-*-* 21:15:00 UTC"])
 
 

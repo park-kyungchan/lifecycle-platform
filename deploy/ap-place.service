@@ -16,6 +16,8 @@ UMask=0077
 Environment=TZ=UTC
 Environment=HOME=/root
 Environment=ONT_ROLE=verifier
+# No PrivateTmp: a worktree in /tmp may link into one that has landed. /tmp is read-only here, so scratch files go beside the list.
+Environment=TMPDIR=/var/lib/agent-platform/place
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 StateDirectory=agent-platform/place
 StateDirectoryMode=0700
@@ -31,5 +33,4 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateTmp=yes
 ReadWritePaths=/root/workspace /var/lib/agent-platform/place
