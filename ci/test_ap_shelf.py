@@ -330,9 +330,9 @@ class TestApShelfPlan(unittest.TestCase):
         bare_dir = self.tmp / "harmless.bare.git"
         _make_git_repo(d_rem / "repo", remote_url="https://example.invalid/org/education-something.git", bare_parent=bare_dir)
         self.assertEqual(self._by_name(self._plan(row="work"), "harmless-proj")["reason"], "protected")
-        # Change remote to clean URL -> goes.
+        # Change remote to clean URL -> no longer protected, stays git (gate 7 rejects any repo).
         subprocess.run(["git", "-C", str(d_rem / "repo"), "remote", "set-url", "origin", "https://example.invalid/org/plain.git"], check=True)
-        self.assertTrue(self._by_name(self._plan(row="work"), "harmless-proj")["go"])
+        self.assertEqual(self._by_name(self._plan(row="work"), "harmless-proj")["reason"], "git")
         # held-paths.json (holds a subdirectory inside the unit)
         self._make_work("held-unit")
         held_file = self.root / "var/lib/agent-platform/archive/held-paths.json"
@@ -370,31 +370,49 @@ class TestApShelfPlan(unittest.TestCase):
 
     # spec: specs/ap/shelf.md#R9
     def test_gate7_git_dirty_stash_unpushed_linked_and_clean(self):
+        self.assertFalse(hasattr(self.shelf, "git_repo_safe"))
         base = self.root / "root/workspace/work"
         _make_git_repo(base / "git-dirty/repo", dirty=True, bare_parent=self.tmp / "b1.git")
         _make_git_repo(base / "git-stash/repo", stash=True, bare_parent=self.tmp / "b2.git")
         _make_git_repo(base / "git-unpushed/repo", unpushed=True, bare_parent=self.tmp / "b3.git")
         _make_git_repo(base / "git-main-with-wt/repo", linked_wt=base / "git-linked-wt", bare_parent=self.tmp / "b4.git")
         _make_git_repo(base / "git-clean/repo", bare_parent=self.tmp / "b5.git")
-        # Keep bare repos outside AP_SHELF_ROOT so they aren't units.
+        bare_unit = base / "git-bare/empty.git"
+        bare_unit.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_unit)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Keep bare remotes outside AP_SHELF_ROOT so they aren't units.
         res = self._plan(row="work")
-        self.assertEqual(self._by_name(res, "git-dirty")["reason"], "git")
-        self.assertEqual(self._by_name(res, "git-stash")["reason"], "git")
-        self.assertEqual(self._by_name(res, "git-unpushed")["reason"], "git")
-        self.assertEqual(self._by_name(res, "git-main-with-wt")["reason"], "git")
-        self.assertEqual(self._by_name(res, "git-linked-wt")["reason"], "git")
-        self.assertTrue(self._by_name(res, "git-clean")["go"])
+        for name in ("git-dirty", "git-stash", "git-unpushed", "git-main-with-wt", "git-linked-wt", "git-clean", "git-bare"):
+            item = self._by_name(res, name)
+            self.assertFalse(item["go"], name)
+            self.assertEqual(item["reason"], "git", name)
+        # runs row also stays git on clean pushed clone.
+        runs_clone = self.root / "var/lib/agent-platform/evals/intake/runs-clean-repo"
+        _make_git_repo(runs_clone, bare_parent=self.tmp / "b6.git")
+        ritem = self._by_name(self._plan(row="runs"), "runs-clean-repo")
+        self.assertFalse(ritem["go"])
+        self.assertEqual(ritem["reason"], "git")
 
     # spec: specs/ap/shelf.md#R10
     def test_gate8_keyfile_and_clean(self):
         d, _ = self._make_work("key-unit")
-        for fname in (".env", ".env.local", "cert.pem", "priv.key", "store.p12", "app.secret", "id_rsa", "id_ed25519", "credentials.json", "token.json", "rclone.conf"):
+        for fname in (
+            ".env", ".env.local", "app.env", "cert.pem", "priv.key", "store.p12",
+            "store.pfx", "vault.kdbx", "trust.jks", "app.secret", "id_rsa", "id_ed25519",
+            "id_ecdsa", "id_dsa", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
+            "credentials.json", ".credentials.json", "auth.json", "secrets.json",
+            "service-account-x.json", "service-accountx.json", "token.json", "tokenx.json",
+            "rclone.conf", ".ssh/known_hosts", ".gnupg/pubring.kbx",
+        ):
             kf = d / fname
+            kf.parent.mkdir(parents=True, exist_ok=True)
             kf.write_text("dummy\n", encoding="utf-8")
             item = self._by_name(self._plan(row="work"), "key-unit")
             self.assertFalse(item["go"], f"{fname} should stay")
             self.assertEqual(item["reason"], "keyfile", f"{fname} should be keyfile")
             kf.unlink()
+            if kf.parent != d:
+                kf.parent.rmdir()
         item = self._by_name(self._plan(row="work"), "key-unit")
         self.assertTrue(item["go"])
         self.assertEqual(item["reason"], "ok")
@@ -586,6 +604,90 @@ class TestApShelfPlan(unittest.TestCase):
         self.assertNotIn("edu-lessons", rendered)
         self.assertNotIn("ontology-platform", rendered)
         self.assertIn('"reason":"pupil"', rendered)
+
+    # spec: specs/ap/shelf.md#R12
+    def test_gate9_pupil_all_rows_except_dumps_and_sqlite_pages(self):
+        # work and runs rows are checked for pupil; dumps is not.
+        wdir, wf = self._make_work("work-hit")
+        wf.write_text("ref /var/lib/gang-a/x\n", encoding="utf-8")
+        rdir = self.root / "var/lib/agent-platform/evals/intake/runs-hit"
+        rdir.mkdir(parents=True)
+        (rdir / "log.txt").write_text("ref dailyrecord_get\n", encoding="utf-8")
+        dumps_dir = self.root / "var/lib/agent-platform/pg/dumps"
+        base_s = self.future_now_ns / 1e9
+        for idx, age_days in enumerate((2.0, 3.0, 4.0, 5.0)):
+            p = dumps_dir / f"ap-pg-2026121{idx}T000000Z.dump"
+            p.write_bytes(b"/var/lib/gang-a/dump")
+            ts = base_s - age_days * DAY_S
+            os.utime(p, (ts, ts))
+        self.assertEqual(self._by_name(self._plan(row="work"), "work-hit")["reason"], "pupil")
+        self.assertEqual(self._by_name(self._plan(row="runs"), "runs-hit")["reason"], "pupil")
+        self.assertTrue(self._by_name(self._plan(row="dumps"), "ap-pg-20261213T000000Z.dump")["go"])
+
+        # SQLite *.db with marker split across two overflow pages (text and blob).
+        marker = b"/var/lib/line-gateway"
+        for kind in ("text", "blob"):
+            sdir, _ = self._make_work(f"db-{kind}")
+            db_path = sdir / "data.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA page_size=512")
+                conn.execute("CREATE TABLE items (v)")
+                pad = b"x" * 140 + marker + b"y" * 495
+                conn.execute("INSERT INTO items VALUES (?)", (pad.decode("utf-8") if kind == "text" else pad,))
+                conn.commit()
+            finally:
+                conn.close()
+            raw = db_path.read_bytes()
+            self.assertNotIn(marker, raw, f"expected {kind} marker split across SQLite pages")
+            self.assertEqual(self._by_name(self._plan(row="work"), f"db-{kind}")["reason"], "pupil")
+
+        # Corrupt/unreadable *.db stays pupil.
+        bdir, _ = self._make_work("db-corrupt")
+        (bdir / "bad.db").write_bytes(b"not a sqlite database")
+        self.assertEqual(self._by_name(self._plan(row="work"), "db-corrupt")["reason"], "pupil")
+
+    # spec: specs/ap/shelf.md#R1
+    # spec: specs/ap/shelf.md#R7
+    def test_pupil_stores_table_and_protected_words(self):
+        stores = self.shelf.load_pupil_stores(str(TABLE))
+        for want in (
+            "/var/lib/gang-a", "/var/lib/line-gateway", "pupil-terms",
+            "academy-capture", "academy_dailyrecord", "dailyrecord_get",
+            "academy_operations", "edu-lessons/", "edu-lesson-marble/",
+        ):
+            self.assertIn(want, stores)
+        for old in (
+            "edu-lessons/days", "edu-lessons/real", "edu-lessons/private",
+            "edu-lesson-marble/real", "edu-lesson-marble/data", "edu-lesson-marble/captures",
+        ):
+            self.assertNotIn(old, stores)
+        for word in ("student", "pupil", "lesson", "roster", "dailytest", "alimtalk"):
+            self.assertIn(word, self.shelf.PROTECTED_WORDS)
+            self._make_work(f"w-{word}-x")
+            self.assertEqual(self._by_name(self._plan(row="work"), f"w-{word}-x")["reason"], "protected")
+        self.assertNotIn("art", self.shelf.PROTECTED_WORDS)
+        self._make_work("my-art-notes")
+        self.assertTrue(self._by_name(self._plan(row="work"), "my-art-notes")["go"])
+
+    # spec: specs/ap/shelf.md#R5
+    def test_gate3_open_claude_and_codex_cmdline_id(self):
+        cid = "55555555-5555-5555-5555-555555555555"
+        xid = "66666666-6666-6666-6666-666666666666"
+        proj = self.root / "root/.claude/projects/-root-workspace-work-safe-proj"
+        proj.mkdir(parents=True)
+        (proj / f"{cid}.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        codex_d = self.root / "root/.codex/sessions/2026/02"
+        codex_d.mkdir(parents=True)
+        (codex_d / f"rollout-2026-02-01T00-00-00-{xid}.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        for pid, sid in (("5001", cid), ("5002", xid)):
+            pdir = self.root / "proc" / pid
+            (pdir / "fd").mkdir(parents=True)
+            os.symlink(str(self.tmp), str(pdir / "cwd"))
+            (pdir / "cmdline").write_bytes(f"agent\x00--resume\x00{sid}\x00".encode("utf-8"))
+        cres = self._plan(row="claude")
+        self.assertEqual(self._by_name(cres, f"{cid}.jsonl")["reason"], "open")
+        self.assertEqual(self._by_name(cres, f"rollout-2026-02-01T00-00-00-{xid}.jsonl")["reason"], "open")
 
 
 if __name__ == "__main__":

@@ -11,14 +11,17 @@
     "/var/lib/ontology-platform/academy",
     "/var/lib/phone",
     "/var/lib/studio",
+    "/var/lib/gang-a",
+    "/var/lib/line-gateway",
     "/root/workspace/private",
-    "edu-lesson-marble/real",
-    "edu-lesson-marble/data",
-    "edu-lesson-marble/captures",
+    "pupil-terms",
+    "edu-lesson-marble/",
     "academy-context",
+    "academy-capture",
+    "academy_dailyrecord",
+    "dailyrecord_get",
+    "academy_operations",
     "/imported/",
-    "edu-lessons/days",
-    "edu-lessons/real",
-    "edu-lessons/private"
+    "edu-lessons/"
   ]
 }

@@ -53,9 +53,12 @@ PG_DUMPS_KEEP_NEWEST = 3
 PG_DUMP_RE = re.compile(r"^ap-pg-(\d{8}T\d{6}Z)\.dump$")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
-PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education", "studio", "music", "private"})
+PROTECTED_WORDS = frozenset({
+    "edu", "phone", "acad", "academy", "education", "studio", "music", "private",
+    "student", "pupil", "lesson", "roster", "dailytest", "alimtalk",
+})
 _PROTECTED_RE = re.compile(
-    r"(?<![A-Za-z])(?:edu|phone|acad|academy|education|studio|music|private)(?![A-Za-z])",
+    r"(?<![A-Za-z])(?:" + "|".join(sorted(PROTECTED_WORDS)) + r")(?![A-Za-z])",
     re.I,
 )
 _WORD_RE = re.compile(r"[A-Za-z]+")
@@ -1503,91 +1506,70 @@ def store_blocks(unit, store):
     return False
 
 
-# ---- git safety (gate 7, extended from scripts/ap-archive:4433-4469) ----
-
-def git_repo_safe(repo_dir, git_env):
-    """True when repo is clean, non-detached, no stash, all commits on a remote, and no linked worktree."""
-    git_entry = os.path.join(repo_dir, ".git")
-    is_bare = False
-    try:
-        gst = os.lstat(git_entry)
-    except FileNotFoundError:
-        is_bare = True
-    except OSError:
-        return False
-    else:
-        if stat.S_ISLNK(gst.st_mode) or stat.S_ISREG(gst.st_mode):
-            return False
-        if not stat.S_ISDIR(gst.st_mode):
-            return False
-
-    def git(*args):
-        return subprocess.run(
-            ["git", "-C", repo_dir, "-c", "core.fsmonitor=false", *args],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=git_env, timeout=30,
-        )
-
-    try:
-        if is_bare:
-            bp = git("rev-parse", "--is-bare-repository")
-            if bp.returncode != 0 or bp.stdout.strip() != b"true":
-                return False
-            wl = git("worktree", "list", "--porcelain")
-            if wl.returncode != 0:
-                return False
-            wt_count = sum(1 for ln in wl.stdout.splitlines() if ln.startswith(b"worktree "))
-            if wt_count > 1:
-                return False
-        else:
-            gd = git("rev-parse", "--path-format=absolute", "--git-dir")
-            cd = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-            if gd.returncode != 0 or cd.returncode != 0:
-                return False
-            gdir = _rstrip_one_nl(gd.stdout.decode("utf-8", "surrogateescape"))
-            cdir = _rstrip_one_nl(cd.stdout.decode("utf-8", "surrogateescape"))
-            if not gdir or not cdir or os.path.realpath(gdir) != os.path.realpath(cdir):
-                return False
-            wl = git("worktree", "list", "--porcelain")
-            if wl.returncode != 0:
-                return False
-            wt_count = sum(1 for ln in wl.stdout.splitlines() if ln.startswith(b"worktree "))
-            if wt_count != 1:
-                return False
-            st = git("status", "--porcelain", "--untracked-files=normal")
-            if st.returncode != 0 or st.stdout.strip():
-                return False
-            br = git("symbolic-ref", "-q", "HEAD")
-            if br.returncode != 0 or not br.stdout.strip():
-                return False
-        sh = git("stash", "list")
-        if sh.returncode != 0 or sh.stdout.strip():
-            return False
-        un = git("rev-list", "--count", "--all", "--not", "--remotes")
-        if un.returncode != 0 or un.stdout.strip() != b"0":
-            return False
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return True
-
-
 # ---- keyfile check (gate 8) ----
 
-def is_keyfile(name):
+# From scripts/ap-private-copy:27-32, 76-78 (lines 33-40 GIT_CONFIG_SECRET omitted: gate 7 rejects every repo).
+CRED_RE = re.compile(
+    r"(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$"
+    r"|\.(pem|key|p12|pfx|kdbx|jks|cred|credentials|secret|secrets|token|env)$|^\.env",
+    re.I,
+)
+CRED_NAMES = frozenset({
+    ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "rclone.conf",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json", "credentials",
+})
+CRED_DIRS = frozenset({".ssh", ".gnupg"})
+
+
+def is_keyfile(name, path=""):
+    if path and CRED_DIRS.intersection(_logical_path(path).split(os.sep)):
+        return True
     low = name.lower()
-    if low == ".env" or low.startswith(".env."):
+    if low in CRED_NAMES or CRED_RE.search(name):
         return True
-    if low.endswith((".pem", ".key", ".p12", ".secret")):
+    if low.startswith("credentials"):
         return True
-    if low in ("id_rsa", "id_ed25519", "token.json", "rclone.conf"):
-        return True
-    return low.startswith("credentials")
+    return low.startswith(("service-account", "token")) and low.endswith(".json")
 
 
 # ---- pupil store text check (gate 9) ----
 
+def _db_has_pupil_store(abs_path, rx):
+    """Search TEXT/BLOB values and schema SQL of a SQLite `.db` (mode=ro&immutable=1); unreadable -> True."""
+    uri = "file:" + urllib.parse.quote(abs_path, safe="/") + "?mode=ro&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        conn.text_factory = bytes
+        rows = conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+        for typ, name, sql in rows:
+            for meta in (name, sql):
+                if isinstance(meta, (bytes, bytearray, memoryview)) and rx.search(meta) is not None:
+                    return True
+            if typ != b"table":
+                continue
+            if not isinstance(name, (bytes, bytearray)):
+                return True
+            tname = name.decode("utf-8", "strict")
+            qname = '"' + tname.replace('"', '""') + '"'
+            for row in conn.execute(f"SELECT * FROM {qname}"):
+                for val in row:
+                    if isinstance(val, (bytes, bytearray, memoryview)) and rx.search(val) is not None:
+                        return True
+    except (sqlite3.Error, OSError, ValueError, UnicodeError):
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    return False
+
+
 def _file_has_pupil_store(abs_path, rx, overlap):
     """Read a regular file in <=4 MiB pieces with `overlap` bytes carried across boundaries.
+    For `*.db`, also searches SQLite TEXT/BLOB values (read-only, immutable).
     Returns True if any pupil store pattern matches or the file cannot be read."""
     state, info = _open_regular_nofollow_abs(abs_path)
     if state != "ok":
@@ -1607,6 +1589,8 @@ def _file_has_pupil_store(abs_path, rx, overlap):
         return True
     finally:
         os.close(fd)
+    if abs_path.lower().endswith(".db"):
+        return _db_has_pupil_store(abs_path, rx)
     return False
 
 
@@ -2026,7 +2010,7 @@ def _inspect_unit(unit, open_inos):
                 info["path_bad"] = True
             info["files"] += 1
             info["bytes"] += pst.st_size
-            if is_keyfile(os.path.basename(part)):
+            if is_keyfile(os.path.basename(part), part):
                 info["has_keyfile"] = True
             continue
         if not stat.S_ISDIR(pst.st_mode):
@@ -2055,7 +2039,7 @@ def _inspect_unit(unit, open_inos):
                 if (est.st_dev, est.st_ino) in open_inos:
                     info["is_open"] = True
                 if stat.S_ISLNK(est.st_mode):
-                    if is_keyfile(e.name):
+                    if is_keyfile(e.name, e.path):
                         info["has_keyfile"] = True
                     continue
                 if stat.S_ISDIR(est.st_mode):
@@ -2065,7 +2049,7 @@ def _inspect_unit(unit, open_inos):
                         info["path_bad"] = True
                     info["files"] += 1
                     info["bytes"] += est.st_size
-                    if is_keyfile(e.name):
+                    if is_keyfile(e.name, e.path):
                         info["has_keyfile"] = True
                 else:
                     info["path_bad"] = True
@@ -2075,7 +2059,7 @@ def _inspect_unit(unit, open_inos):
 
 
 def evaluate_unit(row, unit, ctx, now_ns):
-    """Apply the 8 gate rules in order; returns the JSONL output dict for this unit."""
+    """Apply the 9 gate rules in order; returns the JSONL output dict for this unit."""
     proc = ctx["proc"]
     info = _inspect_unit(unit, proc["open_inos"] if proc["ok"] else set())
     cutoff_ns = now_ns - row["idle_days"] * DAY_NS
@@ -2116,6 +2100,10 @@ def evaluate_unit(row, unit, ctx, now_ns):
         or _any_under(unit["paths"], proc["cwds"])
         or _any_under(unit["paths"], proc["map_paths"])
         or (unit["kind"] == "helium" and unit["sid"] in proc["active_agy_ids"])
+        or (
+            unit["kind"] == "claude"
+            and any(m.lower() in proc["active_agy_ids"] for m in UUID_RE.findall(os.path.basename(unit["jsonl_path"])))
+        )
     ):
         return verdict("open")
     # 4. named
@@ -2155,16 +2143,14 @@ def evaluate_unit(row, unit, ctx, now_ns):
     # 6. store
     if store_blocks(unit, ctx["store"]):
         return verdict("store")
-    # 7. git
-    git_env = _git_env()
-    for repo_dir in info["repos"]:
-        if not git_repo_safe(repo_dir, git_env):
-            return verdict("git")
+    # 7. git (as scripts/ap-archive:3752, 4560: any repo stays)
+    if info["repos"]:
+        return verdict("git")
     # 8. keyfile
     if info["has_keyfile"]:
         return verdict("keyfile")
     # 9. pupil (last, because it reads file contents)
-    if unit["kind"] in ("helium", "claude") and _unit_has_pupil_store(unit, ctx["pupil_matcher"]):
+    if unit["kind"] != "dumps" and _unit_has_pupil_store(unit, ctx["pupil_matcher"]):
         return verdict("pupil")
     return verdict("ok")
 
