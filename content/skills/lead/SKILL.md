@@ -38,7 +38,7 @@ You see your work from inside, and a long session defends what it concluded. So 
 
 ## What only the user can give
 
-These are never yours: a login, a payment, a change of the goal, a schema version, a guarded change that Opus wrote, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that he types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him in one sentence before it is written down.
+These are never yours: a login, a payment, a change of the goal, a schema version, a change that the reviewer reports as weakening a gate file, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that he types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him in one sentence before it is written down.
 
 Ask him at most twice in one work:
 

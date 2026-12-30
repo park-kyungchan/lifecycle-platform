@@ -827,10 +827,9 @@ fn admit_by_owner_word_or_refuse(
 /// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
 /// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
-/// false a look on the author's family records `same_family_admitted: true`, except that when `author_model` equals
-/// `model` and the policy has `units.approval`, changed paths must match neither `units.approval.guarded` nor the R15
-/// gate files (else a pull request needs `owner_word` of R14 or refuses `review_same_family`, and a packet without a
-/// pull request is refused). An absent policy or member admits nothing. Reads `model`, optional `account`, policy and
+/// false a look on the author's family is admitted and records `same_family_admitted: true`, also when `author_model`
+/// equals `model`, for a `pull_request` and for a `packet` of a landed head without checking guarded or gate paths.
+/// An absent policy or member admits nothing. Reads `model`, optional `account`, policy and
 /// snapshot only, before the prompt file and any write. Returns `(same_family_admitted, derived_author_family)`.
 fn start_admission(
     s: &mut impl System,
@@ -921,24 +920,12 @@ fn start_admission(
         let Some(model) = r.get("model").and_then(Value::as_str) else {
             return Ok((false, derived_author_family));
         };
-        let author = r
+        let Some(author) = r
             .get("author_family")
             .and_then(Value::as_str)
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
-            .or(derived_author_family);
-        let same_model = r
-            .get("author_model")
-            .and_then(Value::as_str)
-            .is_some_and(|am| am == model);
-        if same_model && policy.pointer("/units/approval").is_some() {
-            let model_family = family_of(model).or(author).unwrap_or("unknown");
-            let author_family = author.unwrap_or(model_family);
-            if let Some(detail) = guarded_path_refusal(s, r, &policy, model_family, author_family) {
-                return admit_by_owner_word_or_refuse(s, r, derived_author_family, detail);
-            }
-            return Ok((true, derived_author_family));
-        }
-        let Some(author) = author else {
+            .or(derived_author_family)
+        else {
             return Ok((false, derived_author_family));
         };
         return Ok((family_of(model) == Some(author), derived_author_family));

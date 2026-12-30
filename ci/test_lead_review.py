@@ -1111,8 +1111,7 @@ class LeadReviewTest(unittest.TestCase):
         g = self.task / "g.md"; g.write_text("Goal.")
         env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
         base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
-        # Opus reviews Sonnet, Helium and Neon (low, medium, high) without --owner-word on both unguarded and guarded paths;
-        # Opus reviewing Opus needs --owner-word only on a guarded path.
+        # Opus reviews Sonnet, Helium, Neon (low, medium, high) and Opus without --owner-word on both unguarded and guarded paths.
         for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
             self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
             for author, want_role in (
@@ -1120,24 +1119,10 @@ class LeadReviewTest(unittest.TestCase):
                 ("gemini-4-neon-low", "cross_family_review"), ("gemini-4-neon-medium", "cross_family_review"),
                 ("gemini-4-neon-high", "cross_family_review"), ("opus", "same_family_review")):
                 self.log.unlink(missing_ok=True)
-                if path == "AGENTS.md" and author == "opus":
-                    r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
-                    self.assertEqual(r.returncode, 2, (path, author, r.stderr))
-                    self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
-                    self.assertIn("--owner-word", r.stderr)
-                    self.assertIn("same_family_review", r.stderr)
-                    self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
-                    self.assertEqual(self._calls("ap-adhoc-run"), [])
-                    self.log.unlink(missing_ok=True)
-                    r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
-                    self.assertEqual(r.returncode, 0, (path, author, r.stderr))
-                    start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-                    self.assertEqual(start.get("owner_word"), "w-1")
-                else:
-                    r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
-                    self.assertEqual(r.returncode, 0, (path, author, r.stderr))
-                    start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
-                    self.assertNotIn("owner_word", start)
+                r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                self.assertNotIn("owner_word", start)
                 self.assertEqual((start["model"], start["effort"], start["author_model"]), ("opus", want_effort, author))
                 adhoc = self._calls("ap-adhoc-run")[0]["argv"]
                 self.assertEqual(adhoc[adhoc.index("--role") + 1], want_role, (path, author))

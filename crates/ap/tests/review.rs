@@ -6323,9 +6323,10 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
 }
 
 // spec: specs/ap/review.md#R6
-// spec: specs/ap/review.md#R14
+// spec: specs/ap/review.md#R17
+// spec: specs/ap/review.md#R18
 #[test]
-fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
+fn r6_r14_cross_family_false_same_model_guarded_admitted_without_owner_word() {
     let mut h = GateHarness::new("cf-false-same-model");
     let wt = h.seed_work("wt");
     std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
@@ -6471,40 +6472,8 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 2. Opus on Opus with guarded path and no word: refused review_same_family (guarded_path).
-    let detail = gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, true, None),
-        "review_same_family",
-        "model",
-    );
-    assert_eq!(detail["family"], "anthropic");
-    assert_eq!(detail["author_family"], "anthropic");
-    assert_eq!(detail["reason"], "guarded_path");
-    assert_eq!(detail["paths"], json!(["guarded.rs"]));
-    h.finish();
-
-    // 3. Opus on Opus with gate file and no word: refused review_same_family (guarded_path).
-    let detail = gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &gate_head, true, None),
-        "review_same_family",
-        "model",
-    );
-    assert_eq!(detail["reason"], "guarded_path");
-    assert_eq!(detail["paths"], json!(["gate-target.sh"]));
-    h.finish();
-
-    // 4. Opus on Opus with guarded path and a good word: admitted.
+    // 2. Opus on Opus with guarded path and no word: admitted (same_family_admitted: true).
     h.steps = VecDeque::from(vec![
-        word_get(
-            "w-ok",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
         pr(&guarded_head, "OPEN", "main"),
         start_step(
@@ -6517,7 +6486,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         execute(
             &mut h,
             "start",
-            &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-ok"))
+            &req_with("opus", Some(&base_sha), &guarded_head, true, None)
         )
         .unwrap()
         .1,
@@ -6525,81 +6494,110 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 5. Opus on Opus with guarded path and expired, foreign, or unverified word: refused.
+    // 3. Opus on Opus with gate file and no word: admitted (same_family_admitted: true).
     h.steps = VecDeque::from(vec![
-        word_get(
-            "w-exp",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW + 1,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": true})),
-    ]);
-    gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-exp")),
-        "word_expired",
-        "owner_word",
-    );
-    h.finish();
-
-    h.steps = VecDeque::from(vec![word_get(
-        "w-other",
-        same_family_word("owner/repo#99:same_family_review"),
-        NOW,
-    )]);
-    gate_refusal(
-        &mut h,
-        "start",
-        &req_with(
-            "opus",
+        search_reviews(vec![]),
+        pr(&gate_head, "OPEN", "main"),
+        start_step(
+            &gate_head,
             Some(&base_sha),
-            &guarded_head,
-            true,
-            Some("w-other"),
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
         ),
-        "word_other_target",
-        "owner_word",
-    );
-    h.finish();
-
-    h.steps = VecDeque::from(vec![
-        word_get(
-            "w-unv",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": false})),
     ]);
-    gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-unv")),
-        "word_not_verified",
-        "owner_word",
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &gate_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
     );
     h.finish();
 
-    // 6. Opus on Opus with unreadable paths (missing base): refused review_same_family (paths_unreadable).
-    let detail = gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", None, &guarded_head, true, None),
-        "review_same_family",
-        "model",
+    // 4. Closing that same review with a weakened gate file and no word: refused gate_weakened.
+    let weak_rep = h.report_path(
+        b"Verdict: accept\nhead\nGate: gate-target.sh: yes: bypass: lets caller pass\n",
     );
-    assert_eq!(detail["reason"], "paths_unreadable");
+    h.steps = VecDeque::from(vec![get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": gate_head, "pull_request": 12}),
+    )]);
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        (
+            "gate_weakened",
+            "report",
+            json!({"files": ["gate-target.sh"]})
+        )
+    );
     h.finish();
 
-    // 7. Landed packet (no pull_request) with guarded path: refused, and no word opens it.
-    let detail = gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, false, None),
-        "review_same_family",
-        "model",
+    // 5. Reviewer outside reviews.models or below author in reviews.rank: still refused.
+    let mut bad_rev = req_with("opus", Some(&base_sha), &guarded_head, true, None);
+    bad_rev["model"] = json!("sonnet");
+    gate_refusal(&mut h, "start", &bad_rev, "reviewer_not_admitted", "model");
+    h.finish();
+
+    let mut both_models: Value =
+        serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    both_models["reviews"]["models"] = json!(["opus", "sonnet"]);
+    std::fs::write(&h.policy, serde_json::to_vec(&both_models).unwrap()).unwrap();
+    gate_refusal(&mut h, "start", &bad_rev, "review_below_author", "model");
+    h.finish();
+    set_policy(&mut h, true);
+
+    // 6. Opus on Opus with missing base: admitted (same_family_admitted: true).
+    h.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&guarded_head, "OPEN", "main"),
+        start_step(
+            &guarded_head,
+            None,
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", None, &guarded_head, true, None)
+        )
+        .unwrap()
+        .1,
+        0
     );
-    assert_eq!(detail["reason"], "guarded_path");
+    h.finish();
+
+    // 7. Landed packet (no pull_request) with guarded path: admitted (same_family_admitted: true);
+    // owner_word without pull_request stays invalid_input.
+    let mut landed_step = start_step(
+        &guarded_head,
+        Some(&base_sha),
+        json!({"author_family": "anthropic", "same_family_admitted": true}),
+    );
+    landed_step.body["parameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pull_request");
+    h.steps = VecDeque::from(vec![landed_step]);
+    assert_eq!(
+        execute(
+            &mut h,
+            "start",
+            &req_with("opus", Some(&base_sha), &guarded_head, false, None)
+        )
+        .unwrap()
+        .1,
+        0
+    );
     h.finish();
 
     gate_refusal(
