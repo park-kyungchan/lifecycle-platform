@@ -3856,12 +3856,6 @@ pub(crate) fn payload(
     fs::create_dir(&parts).map_err(|_| "stage")?;
     let dir = tree.dir.as_str();
     fs::write(parts.join("head"), &tree.head).map_err(|_| "stage")?;
-    let known = pc_head
-        .filter(|h| git(ctx, dir, &["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some());
-    let needed = match known {
-        Some(h) => git(ctx, dir, &["merge-base", "--is-ancestor", "HEAD", h]).is_none(),
-        None => true,
-    };
     let mut members = vec![
         "head",
         "index-info",
@@ -3869,6 +3863,23 @@ pub(crate) fn payload(
         "global-excludes",
         "tree.tar",
     ];
+    if let Some(base) = git(
+        ctx,
+        dir,
+        &["merge-base", "refs/remotes/origin/main", "HEAD"],
+    )
+    .and_then(line)
+    .filter(|b| hex40(b))
+    {
+        fs::write(parts.join("base"), base).map_err(|_| "stage")?;
+        members.push("base");
+    }
+    let known = pc_head
+        .filter(|h| git(ctx, dir, &["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some());
+    let needed = match known {
+        Some(h) => git(ctx, dir, &["merge-base", "--is-ancestor", "HEAD", h]).is_none(),
+        None => true,
+    };
     if needed {
         let file = parts.join("head.bundle");
         let file = file.to_str().ok_or("stage")?;
