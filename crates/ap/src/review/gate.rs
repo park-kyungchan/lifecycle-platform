@@ -505,19 +505,19 @@ fn raw_diff(s: &mut impl System, clone: &str, base: &str, head: &str) -> Result<
     )
 }
 
-/// Returns changed paths between R15's merge base and `head` matching `guarded` or the R15 union
-/// of `ci/gate-files.json` at that base and fetched `origin/main` (reusing `fetch_and_base`,
-/// `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and `review::outside`), or a short error
-/// reason so standing same-family admission fails closed whenever `origin/main` cannot be
-/// refreshed, `base` differs from the merge base, or paths cannot be read (`specs/ap/review.md`
-/// R6, R14, R15).
+/// Returns `(matched_paths, has_list)` for changed paths between R15's merge base and `head`
+/// matching `guarded` or the R15 union of `ci/gate-files.json` at that base and fetched
+/// `origin/main` (reusing `fetch_and_base`, `gate_patterns_at`, `raw_diff`, `parse_raw_diff`, and
+/// `review::outside`), or a short error reason so standing same-family admission fails closed
+/// whenever `origin/main` cannot be refreshed, `base` differs from the merge base, or paths
+/// cannot be read (`specs/ap/review.md` R6, R14, R15).
 pub(super) fn matched_guarded_paths(
     s: &mut impl System,
     repository: &str,
     base: &str,
     head: &str,
     guarded: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     if !hex40(base) || !hex40(head) || base == head {
         return Err("base_or_head_invalid".to_owned());
     }
@@ -530,7 +530,7 @@ pub(super) fn matched_guarded_paths(
     if base != merge_base {
         return Err("base_differs".to_owned());
     }
-    let (gate_patterns, _) = gate_patterns_at(s, &clone, &merge_base, &origin_main)
+    let (gate_patterns, has_list) = gate_patterns_at(s, &clone, &merge_base, &origin_main)
         .map_err(|_| "gate_files_unread".to_owned())?;
     let mut patterns: BTreeSet<String> = guarded.iter().cloned().collect();
     patterns.insert(GATE_LIST_PATH.to_owned());
@@ -565,7 +565,7 @@ pub(super) fn matched_guarded_paths(
             matched.insert(p.clone());
         }
     }
-    Ok(matched.into_iter().collect())
+    Ok((matched.into_iter().collect(), has_list))
 }
 
 fn changed_gate_files(

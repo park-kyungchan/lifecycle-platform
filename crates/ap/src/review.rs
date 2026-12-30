@@ -756,14 +756,17 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 }
 /// Checks whether a pull request (or landed packet) touches a path matching `units.approval.guarded`
 /// or the R15 union of `ci/gate-files.json`, failing closed if unreadable or unrefreshed
-/// (`specs/ap/review.md` R6, R14, R15). Returns `None` when no guarded or gate path matched, or
-/// `Some(detail)` describing the `review_same_family` refusal.
+/// (`specs/ap/review.md` R6, R14, R15). When `admit_with_gate_list` is `true`, a readable
+/// `ci/gate-files.json` at the base or fetched `origin/main` admits the change without a word
+/// (still failing closed on unreadable paths or unusable matched paths). Returns `None` when
+/// admitted, or `Some(detail)` describing the `review_same_family` refusal.
 fn guarded_path_refusal(
     s: &mut impl System,
     r: &Value,
     policy: &Value,
     model_family: &str,
     author_family: &str,
+    admit_with_gate_list: bool,
 ) -> Option<Value> {
     let check = match (
         crate::policy::approval(policy),
@@ -777,8 +780,9 @@ fn guarded_path_refusal(
         _ => Err("missing_inputs_or_approval".to_owned()),
     };
     match check {
-        Ok(matched) if matched.is_empty() => None,
-        Ok(matched) => Some(json!({
+        Ok((_, true)) if admit_with_gate_list => None,
+        Ok((matched, _)) if matched.is_empty() => None,
+        Ok((matched, _)) => Some(json!({
             "family": model_family,
             "author_family": author_family,
             "reason": "guarded_path",
@@ -827,8 +831,12 @@ fn admit_by_owner_word_or_refuse(
 /// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
 /// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
-/// false a look on the author's family is admitted and records `same_family_admitted: true`, also when `author_model`
-/// equals `model`, for a `pull_request` and for a `packet` of a landed head without checking guarded or gate paths.
+/// false a look on the author's family records `same_family_admitted: true`, except that when `author_model` equals
+/// `model` and the policy has `units.approval`, a `pull_request` whose repository has a readable `ci/gate-files.json`
+/// at its base or fetched `origin/main` is admitted without a word; without a list, when the list or paths cannot be
+/// read, for an unmapped repository, or for a `packet` without a `pull_request`, changed paths must match neither
+/// `units.approval.guarded` nor the R15 gate files (else a pull request needs `owner_word` of R14 or refuses
+/// `review_same_family`, and a packet without a pull request is refused).
 /// An absent policy or member admits nothing. Reads `model`, optional `account`, policy and
 /// snapshot only, before the prompt file and any write. Returns `(same_family_admitted, derived_author_family)`.
 fn start_admission(
@@ -920,12 +928,26 @@ fn start_admission(
         let Some(model) = r.get("model").and_then(Value::as_str) else {
             return Ok((false, derived_author_family));
         };
-        let Some(author) = r
+        let author = r
             .get("author_family")
             .and_then(Value::as_str)
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
-            .or(derived_author_family)
-        else {
+            .or(derived_author_family);
+        let same_model = r
+            .get("author_model")
+            .and_then(Value::as_str)
+            .is_some_and(|am| am == model);
+        if same_model && policy.pointer("/units/approval").is_some() {
+            let model_family = family_of(model).or(author).unwrap_or("unknown");
+            let author_family = author.unwrap_or(model_family);
+            if let Some(detail) =
+                guarded_path_refusal(s, r, &policy, model_family, author_family, has_pull_request)
+            {
+                return admit_by_owner_word_or_refuse(s, r, derived_author_family, detail);
+            }
+            return Ok((true, derived_author_family));
+        }
+        let Some(author) = author else {
             return Ok((false, derived_author_family));
         };
         return Ok((family_of(model) == Some(author), derived_author_family));
@@ -963,7 +985,7 @@ fn start_admission(
                 .iter()
                 .any(|(a, rev)| a == author_model && rev == model)
         {
-            match guarded_path_refusal(s, r, &policy, model_family, author) {
+            match guarded_path_refusal(s, r, &policy, model_family, author, false) {
                 None => return Ok((true, derived_author_family)),
                 Some(detail) => pair_refusal = Some(detail),
             }
