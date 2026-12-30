@@ -629,8 +629,7 @@ def inject_system_cache_control(params: dict[str, Any]) -> dict[str, Any]:
 
 
 POST_TIMEOUT_SECONDS = 60
-RELEASE_GRACE_SECONDS = POST_TIMEOUT_SECONDS + 60
-MAX_LIST_PAGES = 10
+RESOLVE_SKEW_SECONDS = 300
 
 
 def api_request(
@@ -677,45 +676,6 @@ def _parse_json_object(raw: bytes) -> dict[str, Any]:
     if not isinstance(data, dict):
         fail("api_invalid_response", "expected JSON object", exit_code=3)
     return data
-
-
-def list_api_batches(
-    key: str, since: dt.datetime, limit: int = 100, max_pages: int = MAX_LIST_PAGES
-) -> list[dict[str, Any]]:
-    """List batches back to `since` across at most `max_pages`; fails closed on any API or shape error."""
-    per_page = max(1, min(100, limit))
-    items: list[dict[str, Any]] = []
-    after_id: str | None = None
-    seen_cursors: set[str] = set()
-    for _ in range(max_pages):
-        url = f"{API_BASE}/messages/batches?limit={per_page}"
-        if after_id:
-            url += f"&after_id={urllib.parse.quote(after_id, safe='')}"
-        _, raw = api_ok("GET", url, key)
-        data = _parse_json_object(raw)
-        page = data.get("data")
-        if not isinstance(page, list):
-            fail("api_invalid_response", "expected JSON object with data list", exit_code=3)
-        for entry in page:
-            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
-                fail("api_invalid_response", "batch entry missing id", exit_code=3)
-            items.append(entry)
-        has_more = data.get("has_more", False)
-        if not isinstance(has_more, bool):
-            fail("api_invalid_response", "expected boolean has_more", exit_code=3)
-        if not has_more:
-            return items
-        if page:
-            last_raw = page[-1].get("created_at")
-            last_dt = parse_utc_time(last_raw) if isinstance(last_raw, str) else None
-            if last_dt is not None and last_dt < since:
-                return items
-        last_id = data.get("last_id")
-        if not isinstance(last_id, str) or not last_id or last_id in seen_cursors:
-            fail("api_invalid_response", "has_more without usable last_id", exit_code=3)
-        seen_cursors.add(last_id)
-        after_id = last_id
-    fail("api_list_incomplete", f"exceeded {max_pages} pages without reaching reservation start", exit_code=3)
 
 
 def job_limits(job_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -929,7 +889,10 @@ def cmd_submit(args: argparse.Namespace) -> None:
     except (SystemExit, Exception):
         append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
         raise
-    hint = f"reservation {reservation_id} kept; check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>` or `--release`"
+    hint = (
+        f"reservation {reservation_id} kept until month and day end; "
+        f"check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>`"
+    )
     try:
         code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list}, timeout=POST_TIMEOUT_SECONDS)
     except Exception as exc:
@@ -985,54 +948,41 @@ def cmd_list(args: argparse.Namespace) -> None:
         ),
         key=lambda r: (str(r.get("started_at") or ""), r["reservation_id"]),
     )
-    emit({"status": "ok", "batches": data["data"], "open_reservations": open_list})
+    emit(
+        {
+            "status": "ok",
+            "batches": data["data"],
+            "open_reservations": open_list,
+            "hint": "open reservations stay counted until month and day end unless attached with `ap-batch-claude resolve --reservation-id <id> --batch-id <id>`",
+        }
+    )
+
+
+def _check_attachable(bid: str, rid: str, batches: dict[str, dict[str, Any]], rsv: dict[str, Any]) -> dt.datetime:
+    existing = batches.get(bid)
+    if existing is not None and (
+        existing.get("reservation_id") not in (None, rid) or existing.get("started_at") is not None
+    ):
+        fail("batch_has_owner", bid)
+    started_raw = rsv.get("started_at")
+    started_dt = parse_utc_time(started_raw) if isinstance(started_raw, str) else None
+    if started_dt is None:
+        fail("batch_older", {"batch_id": bid, "reason": "started_at_unreadable"})
+    return started_dt
 
 
 def cmd_resolve(args: argparse.Namespace) -> None:
     rid = args.reservation_id
+    bid = args.batch_id.strip()
+    if not bid:
+        fail("batch_id_empty", rid)
+    if "/" in bid or "\\" in bid or bid in (".", ".."):
+        fail("batch_id_invalid", bid)
     with locked_ledger(ledger_path()) as ledger:
         batches, open_rsv = reconcile_ledger(ledger.rows())
         if rid not in open_rsv:
             fail("reservation_not_open", rid)
-        rsv = open_rsv[rid]
-        if not args.release:
-            bid = args.batch_id.strip()
-            if not bid:
-                fail("batch_id_empty", rid)
-            if "/" in bid or "\\" in bid or bid in (".", ".."):
-                fail("batch_id_invalid", bid)
-            if bid in batches and batches[bid].get("reservation_id") not in (None, rid):
-                fail("batch_already_attached", bid)
-
-    if args.release:
-        started_raw = rsv.get("started_at")
-        started_dt = parse_utc_time(started_raw) if isinstance(started_raw, str) else None
-        if started_dt is None:
-            fail("batch_maybe_running", {"reservation_id": rid, "reason": "started_at_unreadable"})
-        age = (utc_now() - started_dt).total_seconds()
-        if age < RELEASE_GRACE_SECONDS:
-            fail("batch_maybe_running", {"reservation_id": rid, "wait_seconds": max(0, math.ceil(RELEASE_GRACE_SECONDS - age))})
-        key = read_key_file(str(load_api_policy().get("key_file", "")))
-        api_batches = list_api_batches(key, since=started_dt)
-        with locked_ledger(ledger_path()) as ledger:
-            batches, open_rsv = reconcile_ledger(ledger.rows())
-            if rid not in open_rsv:
-                fail("reservation_not_open", rid)
-            found = list(
-                dict.fromkeys(
-                    b["id"]
-                    for b in api_batches
-                    if b["id"] not in batches
-                    and (
-                        (created_dt := parse_utc_time(b["created_at"]) if isinstance(b.get("created_at"), str) else None) is None
-                        or created_dt >= started_dt
-                    )
-                )
-            )
-            if found:
-                fail("batch_found", {"batch_ids": found})
-            ledger.append({"reservation_id": rid, "released_at": utc_now().strftime(TIME_FORMAT)})
-        emit({"status": "ok", "reservation_id": rid, "action": "released"})
+        _check_attachable(bid, rid, batches, open_rsv[rid])
 
     key = read_key_file(str(load_api_policy().get("key_file", "")))
     url = f"{API_BASE}/messages/batches/{urllib.parse.quote(bid, safe='')}"
@@ -1051,8 +1001,13 @@ def cmd_resolve(args: argparse.Namespace) -> None:
         batches, open_rsv = reconcile_ledger(ledger.rows())
         if rid not in open_rsv:
             fail("reservation_not_open", rid)
-        if bid in batches and batches[bid].get("reservation_id") not in (None, rid):
-            fail("batch_already_attached", bid)
+        started_dt = _check_attachable(bid, rid, batches, open_rsv[rid])
+        created_raw = batch.get("created_at")
+        created_dt = parse_utc_time(created_raw) if isinstance(created_raw, str) else None
+        if created_dt is None:
+            fail("batch_older", {"batch_id": bid, "reason": "created_at_unreadable"})
+        if (started_dt - created_dt).total_seconds() > RESOLVE_SKEW_SECONDS:
+            fail("batch_older", {"batch_id": bid, "reason": "created_before_reservation"})
         ledger.append({**open_rsv[rid], "batch_id": bid})
     emit({"status": "ok", "reservation_id": rid, "batch_id": bid, "action": "attached"})
 
@@ -1162,15 +1117,13 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--dry-run", action="store_true", help="Validate budget/schema without sending")
     ps.set_defaults(func=cmd_submit)
 
-    pl = sub.add_parser("list", help="List recent batches at Anthropic and open ledger reservations")
+    pl = sub.add_parser("list", help="List recent batches at Anthropic and open ledger reservations (stay counted until month and day end unless attached with resolve --batch-id)")
     pl.add_argument("--limit", type=int, default=20)
     pl.set_defaults(func=cmd_list)
 
-    pr = sub.add_parser("resolve", help="Attach a batch id to or release an open reservation")
+    pr = sub.add_parser("resolve", help="Attach a batch id to an open reservation (unattached reservations stay counted until month and day end)")
     pr.add_argument("--reservation-id", required=True)
-    prg = pr.add_mutually_exclusive_group(required=True)
-    prg.add_argument("--batch-id", default="")
-    prg.add_argument("--release", action="store_true")
+    pr.add_argument("--batch-id", required=True)
     pr.set_defaults(func=cmd_resolve)
 
     pst = sub.add_parser("status", help="Check batch status")

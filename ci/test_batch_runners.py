@@ -1098,13 +1098,16 @@ class TestClaudeGrantPreflight(unittest.TestCase):
                     code, out = self.run_in_process(mod, dry_run=False)
                     self.assertEqual((code, out["code"]), (3, want_code), kind)
                     if kept:
-                        self.assertIn("list", out["detail"]); self.assertIn("resolve", out["detail"])
+                        self.assertIn("list", out["detail"])
+                        self.assertIn("resolve --reservation-id", out["detail"])
+                        self.assertIn("--batch-id", out["detail"])
+                        self.assertNotIn("--release", out["detail"])
                 rows = self.ledger_rows()
                 spend = mod.summarize_spend(rows, "2026-12", "2026-12-08")
                 self.assertAlmostEqual(spend["month_reserved_usd"], round(3 * self.estimate, 4), places=4)
                 self.assertAlmostEqual(spend["day_total_usd"], round(3 * self.estimate, 4), places=4)
 
-                # list + resolve attach (with prior collect) and release reconcile without double-counting.
+                # list + resolve --batch-id attach (with prior collect) and refuse owned/older batches.
                 def call(fn, ns, now=None):
                     buf = io.StringIO()
                     env = self.env() if now is None else {**self.env(), "AP_BATCH_NOW": now}
@@ -1123,36 +1126,55 @@ class TestClaudeGrantPreflight(unittest.TestCase):
                 )
                 for item in listed[1]["open_reservations"]:
                     self.assertEqual(set(item), {"reservation_id", "started_at", "reserved_usd"})
+                self.assertIn("resolve --reservation-id", listed[1]["hint"])
+                self.assertIn("--batch-id", listed[1]["hint"])
+                self.assertNotIn("--release", listed[1]["hint"])
+                # --release is an unknown option.
+                rel_proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(CLAUDE_BIN), "resolve", "--reservation-id", r_drop, "--batch-id", "msgbatch_lost", "--release"],
+                    capture_output=True, text=True, env=self.env(), check=False,
+                )
+                self.assertEqual(rel_proc.returncode, 2)
+                self.assertIn("unrecognized arguments: --release", rel_proc.stderr)
                 # resolve --batch-id refuses an unknown batch id before modifying the ledger.
                 self.assertEqual(
-                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_missing", release=False))[1]["code"],
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_missing"))[1]["code"],
                     "batch_not_found",
                 )
-                # resolve --release refuses while younger than POST timeout + 60s, on unknown API batch, and on API error.
-                self.assertEqual(
-                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:01:59Z")[1]["code"],
-                    "batch_maybe_running",
-                )
-                found_rc, found_out = call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")
-                self.assertEqual((found_rc, found_out["code"], found_out["detail"]), (2, "batch_found", {"batch_ids": ["msgbatch_lost"]}))
-                mode["get_status"] = 500
-                self.assertEqual(
-                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[0],
-                    3,
-                )
-                mode["get_status"], mode["get_body"] = 200, b"not-json"
-                self.assertEqual(
-                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[1]["code"],
-                    "api_invalid_response",
-                )
-                mode["get_status"] = None
+                # Finding sequence: answer lost -> collect (no reservation_id/started_at) -> resolve --batch-id.
                 mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
-                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost", release=False))[1]["action"], "attached")
-                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="", release=True), now="2026-12-08T12:02:00Z")[1]["action"], "released")
-                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x", release=False))[1]["code"], "reservation_not_open")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x"))[1]["code"], "reservation_not_open")
+                # Refuses a batch owned by another reservation or carrying its own started_at.
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_lost"))[1]["code"], "batch_has_owner")
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_started", "job": "drift", "started_at": "2026-12-08T12:00:00Z", "reserved_usd": 1.0})
+                mode["created"].extend([
+                    {"id": "msgbatch_started", "created_at": "2026-12-08T12:00:00Z"},
+                    {"id": "msgbatch_old", "created_at": "2026-12-08T11:54:59Z"},
+                    {"id": "msgbatch_nocreated"},
+                    {"id": "msgbatch_badcreated", "created_at": "not-a-time"},
+                ])
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_started"))[1]["code"], "batch_has_owner")
+                for bad_id in ("msgbatch_old", "msgbatch_nocreated", "msgbatch_badcreated"):
+                    self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id=bad_id))[1]["code"], "batch_older", bad_id)
                 after = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
                 self.assertAlmostEqual(after["month_settled_usd"], 0.0001, places=4)
-                self.assertAlmostEqual(after["month_reserved_usd"], round(self.estimate, 4), places=4)
+                self.assertAlmostEqual(after["month_reserved_usd"], round(2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["day_total_usd"], round(0.0001 + 2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["by_job_usd"]["evals"], round(0.0001 + 2 * self.estimate, 4), places=4)
+                # Isolated finding sequence: answer lost -> collect -> resolve --batch-id counts settled once in month, day, job.
+                self.ledger.unlink()
+                mode["kind"], mode["created"] = "drop", []
+                code, out = self.run_in_process(mod, dry_run=False)
+                self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+                lost_rid = self.ledger_rows()[0]["reservation_id"]
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=lost_rid, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                iso = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertEqual(
+                    (iso["month_settled_usd"], iso["month_reserved_usd"], iso["month_total_usd"], iso["day_total_usd"], iso["by_job_usd"]),
+                    (0.0001, 0.0, 0.0001, 0.0001, {"evals": 0.0001}),
+                )
 
                 # Two concurrent submits with day_cap allowing only one: one succeeds, one is refused.
                 self.ledger.unlink()
