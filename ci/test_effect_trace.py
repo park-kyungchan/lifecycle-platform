@@ -154,10 +154,10 @@ class EffectTraceTest(unittest.TestCase):
         data = json.loads(res.stdout)
         self.assertEqual(data["note"], "The records show where an id stands; they do not prove who acted: every session on this host is root.")
         by_id = {e["id"]: e for e in data["effects"]}
-        self.assertEqual((by_id[sms_id]["first"]["runtime"], by_id[sms_id]["first"]["session"], by_id[sms_id]["first"]["call"], by_id[sms_id]["end"], by_id[sms_id]["receiver_named_by_owner"]),
-                         ("agy", agy_cid, "sending", "sent", "yes"))
-        self.assertEqual((by_id[line_id]["first"]["runtime"], by_id[line_id]["first"]["session"], by_id[line_id]["first"]["call"], by_id[line_id]["end"], by_id[line_id]["receiver_named_by_owner"]),
-                         ("claude", cc_sid, "sending", "sent", "yes"))
+        self.assertEqual((by_id[sms_id]["first"]["runtime"], by_id[sms_id]["first"]["session"], by_id[sms_id]["first"]["after_the_act"], by_id[sms_id]["end"], by_id[sms_id]["receiver_named_by_owner"]),
+                         ("agy", agy_cid, False, "sent", "yes"))
+        self.assertEqual((by_id[line_id]["first"]["runtime"], by_id[line_id]["first"]["session"], by_id[line_id]["first"]["after_the_act"], by_id[line_id]["end"], by_id[line_id]["receiver_named_by_owner"]),
+                         ("claude", cc_sid, False, "sent", "yes"))
         self.assertEqual((by_id[edu_id]["first"], by_id[edu_id]["also_in"], by_id[edu_id]["channel"], by_id[edu_id]["end"], by_id[edu_id]["receiver_named_by_owner"]),
                          (None, [], "alimtalk", "sent", "not checked"))
         self.assertEqual(by_id[edu_id]["receivers"][0]["named_by_owner"], "not checked")
@@ -463,7 +463,7 @@ class EffectTraceTest(unittest.TestCase):
         mod._scan_claude = slow_cc
         rc, text, _ = self._run_mod(mod, "--max-seconds", "0.5")
         self.assertEqual(rc, 3)
-        self.assertIn("first in the records: agy agy-hit L2@2026-12-28T10:00:01Z by a sending call (not searched to the end)", text)
+        self.assertIn("first in the records: agy agy-hit L2@2026-12-28T10:00:01Z (not searched to the end)", text)
         self.assertIn("not searched to the end", text)
         self.assertNotIn("no record holds this id", text)
         self.assertEqual(self._run("--max-seconds", "0").returncode, 2)
@@ -526,7 +526,7 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("messages of a person in that session before that line: not checked (not searched to the end)", txt)
         self.assertIn("receiver written in one of them (number or address): not checked", txt)
-        self.assertIn(f"first in the records: claude {parent_sid} L2@2026-12-28T09:16:51Z by a sending call (not searched to the end)", txt)
+        self.assertIn(f"first in the records: claude {parent_sid} L2@2026-12-28T09:16:51Z (not searched to the end)", txt)
         self.assertNotIn("none before that line", txt)
         self.assertIn("stopped (time_limit): 1 session record(s) not read", txt)
         rc_j, out_j, _ = self._run_mod(mod, "--json")
@@ -569,152 +569,75 @@ class EffectTraceTest(unittest.TestCase):
         ])
         os.utime(p_r, (1798506010, 1798506010)); os.utime(p_c, (1798449430, 1798449430))
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["session"], by_id[lid]["first"]["call"], len(by_id[lid]["also_in"])), ("claude", "claude-caller", "sending", 1))
+        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["session"], by_id[lid]["first"]["after_the_act"], len(by_id[lid]["also_in"])), ("claude", "claude-caller", False, 1))
         self.assertEqual([x["line"] for x in by_id[lid]["owner_lines"]], [1])
-        self.assertEqual((by_id[lid_read]["first"]["session"], by_id[lid_read]["first"]["call"], by_id[lid_read]["owner_status"], by_id[lid_read]["also_in"], by_id[lid_read]["receiver_named_by_owner"]),
-                         ("only-reader", "other", "not_sending", [], "not checked"))
+        self.assertEqual((by_id[lid_read]["first"]["session"], by_id[lid_read]["first"]["after_the_act"], by_id[lid_read]["owner_status"], by_id[lid_read]["also_in"], by_id[lid_read]["receiver_named_by_owner"]),
+                         ("only-reader", True, "after_the_act", [], "not checked"))
         self.assertEqual(by_id[lid_read]["owner_lines"], [])
         self.assertEqual((by_id[lid_old]["first"], by_id[lid_old]["also_in"], by_id[lid_old]["receiver_named_by_owner"]), (None, [], "not checked"))
         txt = self._run().stdout
         self.assertIn("first in the records: no record holds this id", txt)
-        self.assertIn("first in the records: claude only-reader L2@2026-12-29T02:00:02Z by an other call", txt)
-        self.assertIn("messages of a person in that session before that line: not checked | receiver written in one of them (number or address): not checked", txt)
+        self.assertIn("first in the records: claude only-reader L2@2026-12-29T02:00:02Z (after the act)", txt)
+        self.assertIn("messages of a person in that session before that line: not checked (first place is after the act) | receiver written in one of them (number or address): not checked (first place is after the act)", txt)
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R6
-    def test_phone_requires_sending_call_and_ties_name_both_sessions(self):
-        s1, s2, s3, s4, s5, s6, s7, s8, s9 = (f"f100000{i}" for i in range(1, 10))
+    def test_earliest_place_wins_ties_after_act_boundary_and_socket_heredoc(self):
+        s_sock, s_tie, s_early, s_120, s_121, s_tie_late = (f"f100000{i}" for i in range(1, 7))
         write_jsonl(self.phone_journal, [
             {"t": "2026-12-28T09:20:00Z", "op": "result", "id": s, "kind": "sms", "sent": True}
-            for s in (s1, s2, s3, s4, s5, s6, s7, s8, s9)
+            for s in (s_sock, s_tie, s_early, s_120, s_121, s_tie_late)
         ])
         self.phone_proposals.write_text(json.dumps({s: {"id": s, "kind": "sms", "payload": {"to": INV_DIGITS, "text": INV_TEXT}}
-                                                    for s in (s1, s2, s3, s4, s5, s6, s7, s8, s9)}), encoding="utf-8")
-        write_jsonl(self.claude_dir / "proj" / "s-prop.jsonl", [
-            cc_human("2026-12-28T09:16:40Z", f"propose sms {INV_PHONE}"),
-            cc_use("2026-12-28T09:16:48Z", "a1", "Bash", {"command": "python3 -c 'ph_propose_sms()'"}),
-            cc_res("2026-12-28T09:16:51Z", "a1", s1),
+                                                    for s in (s_sock, s_tie, s_early, s_120, s_121, s_tie_late)}), encoding="utf-8")
+        # Real-world heredoc writing JSON to a socket: first place, messages, receiver yes.
+        heredoc = "python3 - <<'EOF'\nimport json, socket\ns = socket.socket(socket.AF_UNIX)\ns.connect('/tmp/fake-phone.sock')\ns.sendall((json.dumps({'fn': 'ph_propose_sms', 'to': '01000000123'}) + '\\n').encode())\nprint(s.recv(4096).decode())\nEOF"
+        write_jsonl(self.claude_dir / "proj" / "s-sock.jsonl", [
+            cc_human("2026-12-28T09:16:40Z", f"text {INV_PHONE}"),
+            cc_use("2026-12-28T09:16:48Z", "a1", "Bash", {"command": heredoc}),
+            cc_res("2026-12-28T09:16:51Z", "a1", json.dumps({"ok": True, "id": s_sock})),
         ])
         write_jsonl(self.claude_dir / "proj" / "s-list.jsonl", [
             cc_human("2026-12-28T09:17:50Z", "list pending"),
             cc_use("2026-12-28T09:18:00Z", "b1", "Bash", {"command": "phone-list"}),
-            cc_res("2026-12-28T09:18:01Z", "b1", f"{s1} {s2}"),
+            cc_res("2026-12-28T09:18:01Z", "b1", f"{s_sock} {s_tie}"),
         ])
         write_jsonl(self.claude_dir / "proj" / "s-t1.jsonl", [
-            cc_use("2026-12-28T09:16:49Z", "t1", "Bash", {"command": "ph_propose_sms"}), cc_res("2026-12-28T09:16:51Z", "t1", s2),
+            cc_res("2026-12-28T09:16:51Z", "t1", s_tie),
+            cc_res("2026-12-28T09:22:01Z", "tl1", s_tie_late),
         ])
         write_jsonl(self.claude_dir / "proj" / "s-t2.jsonl", [
-            cc_use("2026-12-28T09:16:50Z", "t2", "Bash", {"command": "ph_propose_sms"}), cc_res("2026-12-28T09:16:51Z", "t2", s2),
+            cc_res("2026-12-28T09:16:51Z", "t2", s_tie),
+            cc_res("2026-12-28T09:22:01Z", "tl2", s_tie_late),
         ])
-        # Earlier answer wins even when another call started earlier.
-        write_jsonl(self.claude_dir / "proj" / "s-slow-prop.jsonl", [
-            cc_use("2026-12-28T09:15:00Z", "sp1", "Bash", {"command": "ph_propose_sms"}), cc_res("2026-12-28T09:16:56Z", "sp1", s3),
+        # Earlier line time wins even when another call started earlier.
+        write_jsonl(self.claude_dir / "proj" / "s-slow.jsonl", [
+            cc_use("2026-12-28T09:15:00Z", "sp1", "Bash", {"command": "x"}), cc_res("2026-12-28T09:16:56Z", "sp1", s_early),
         ])
-        write_jsonl(self.claude_dir / "proj" / "s-first-out.jsonl", [
-            cc_use("2026-12-28T09:16:49Z", "fo1", "Bash", {"command": "ph_propose_sms"}), cc_res("2026-12-28T09:16:51Z", "fo1", s3),
+        write_jsonl(self.claude_dir / "proj" / "s-first.jsonl", [
+            cc_use("2026-12-28T09:16:49Z", "fo1", "Bash", {"command": "y"}), cc_res("2026-12-28T09:16:51Z", "fo1", s_early),
         ])
-        # Lone reader with description mentioning ph_propose_ is an other call.
-        write_jsonl(self.claude_dir / "proj" / "s-fast-list.jsonl", [
-            cc_human("2026-12-28T09:16:50Z", f"peek {INV_PHONE}"),
-            cc_use("2026-12-28T09:16:55Z", "fl1", "Bash", {"command": "ls", "description": "check ph_propose_sms"}),
-            cc_res("2026-12-28T09:16:56Z", "fl1", s4),
-        ])
-        # Direct MCP tool name containing ph_propose_ is sending.
-        write_jsonl(self.claude_dir / "proj" / "s-mcp-kakao.jsonl", [
-            cc_use("2026-12-28T09:16:50Z", "mk1", "mcp__phone__ph_propose_kakao", {"friend": "x"}),
-            cc_res("2026-12-28T09:16:51Z", "mk1", s5),
-        ])
-        # Non-exec / read tool / grep shell / agent-spawn prompt mentioning ph_propose_ are other calls.
-        write_jsonl(self.claude_dir / "proj" / "s-read-tool.jsonl", [
-            cc_use("2026-12-28T09:16:50Z", "rt1", "read_file", {"Path": "/x/ph_propose_sms.py"}),
-            cc_res("2026-12-28T09:16:51Z", "rt1", s6),
-            cc_use("2026-12-28T09:16:50Z", "ed1", "Edit", {"new_string": "ph_propose_sms"}),
-            cc_res("2026-12-28T09:16:51Z", "ed1", s7),
-            cc_use("2026-12-28T09:16:50Z", "gr1", "Bash", {"command": "grep -n ph_propose_sms server.py; cat approvals.json"}),
-            cc_res("2026-12-28T09:16:51Z", "gr1", s8),
-            cc_use("2026-12-28T09:16:50Z", "ag1", "invoke_subagent", {"Prompt": "call ph_propose_sms"}),
-            cc_res("2026-12-28T09:16:51Z", "ag1", s9),
+        # Exact 120s boundary: +120s is checked, +121s is after the act.
+        write_jsonl(self.claude_dir / "proj" / "s-edge.jsonl", [
+            cc_human("2026-12-28T09:19:00Z", f"send to {INV_PHONE}"),
+            cc_res("2026-12-28T09:22:00Z", "e120", s_120),
+            cc_res("2026-12-28T09:22:01Z", "e121", s_121),
         ])
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[s1]["first"]["session"], by_id[s1]["first"]["call"], [x["line"] for x in by_id[s1]["owner_lines"]], len(by_id[s1]["also_in"]), by_id[s1]["receiver_named_by_owner"]),
-                         ("s-prop", "sending", [1], 1, "yes"))
-        self.assertEqual((by_id[s2]["owner_status"], by_id[s2]["owner_lines"], by_id[s2]["receiver_named_by_owner"]), ("tied", [], "not checked"))
-        self.assertEqual((by_id[s2]["first"]["session"], [x["session"] for x in by_id[s2]["also_in"]]), ("s-t1", ["s-t2", "s-list"]))
-        self.assertEqual((by_id[s3]["first"]["session"], len(by_id[s3]["also_in"])), ("s-first-out", 1))
-        self.assertEqual((by_id[s4]["first"]["session"], by_id[s4]["first"]["call"], by_id[s4]["owner_status"], by_id[s4]["owner_lines"], by_id[s4]["receiver_named_by_owner"]),
-                         ("s-fast-list", "other", "not_sending", [], "not checked"))
-        self.assertEqual((by_id[s5]["first"]["session"], by_id[s5]["first"]["call"]), ("s-mcp-kakao", "sending"))
-        for sid_x in (s6, s7, s8, s9):
-            self.assertEqual((by_id[sid_x]["first"]["call"], by_id[sid_x]["owner_status"]), ("other", "not_sending"), sid_x)
+        self.assertEqual((by_id[s_sock]["first"]["session"], by_id[s_sock]["first"]["after_the_act"], [x["line"] for x in by_id[s_sock]["owner_lines"]], len(by_id[s_sock]["also_in"]), by_id[s_sock]["receiver_named_by_owner"]),
+                         ("s-sock", False, [1], 1, "yes"))
+        self.assertNotIn("call", by_id[s_sock]["first"])
+        self.assertEqual((by_id[s_tie]["owner_status"], by_id[s_tie]["owner_lines"], by_id[s_tie]["receiver_named_by_owner"]), ("tied", [], "not checked"))
+        self.assertEqual((by_id[s_tie]["first"]["session"], [x["session"] for x in by_id[s_tie]["also_in"]]), ("s-t1", ["s-t2", "s-list"]))
+        self.assertEqual((by_id[s_early]["first"]["session"], len(by_id[s_early]["also_in"])), ("s-first", 1))
+        self.assertEqual((by_id[s_120]["first"]["after_the_act"], by_id[s_120]["owner_status"], [x["line"] for x in by_id[s_120]["owner_lines"]], by_id[s_120]["receiver_named_by_owner"]),
+                         (False, "found", [1], "yes"))
+        self.assertEqual((by_id[s_121]["first"]["after_the_act"], by_id[s_121]["owner_status"], by_id[s_121]["owner_lines"], by_id[s_121]["receiver_named_by_owner"]),
+                         (True, "after_the_act", [], "not checked"))
+        self.assertEqual((by_id[s_tie_late]["first"]["after_the_act"], by_id[s_tie_late]["owner_status"]), (True, "after_the_act"))
         txt = self._run().stdout
-        self.assertIn("first in the records: claude s-t1 L2@2026-12-28T09:16:51Z by a sending call, claude s-t2 L2@2026-12-28T09:16:51Z by a sending call | also in: claude s-list L3@2026-12-28T09:18:01Z", txt)
-
-    # spec: specs/ap/effect-trace.md#R3
-    def test_line_and_edu_ops_sending_beats_reader_and_rejects_dry_run_or_plan(self):
-        ms = lambda s: int(dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
-        l1, l2, l3, l4, l5 = (f"10000000-0000-0000-0000-00000000000{i}" for i in range(1, 6))
-        e1, e2, e3, e4, e5, e6 = (f"20000000-0000-0000-0000-00000000000{i}" for i in range(1, 7))
-        self._make_line_db([
-            (l1, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:18:20Z"), "sent"),
-            (l2, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:19:20Z"), "sent"),
-            (l3, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:17:20Z"), "sent"),
-            (l4, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:16:20Z"), "sent"),
-            (l5, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:15:20Z"), "sent"),
-        ])
-        write_jsonl(self.edu_attempts, [
-            {"kind": "attempt", "attemptId": e, "tool": "academy_alimtalk", "state": "persisted", "at": f"2026-12-28T09:1{i}:00Z"}
-            for i, e in enumerate((e1, e2, e3, e4, e5, e6), 1)
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-line-send.jsonl", [
-            cc_use("2026-12-28T09:18:10Z", "ls1", "Bash", {"command": "line-ctl send"}), cc_res("2026-12-28T09:18:21Z", "ls1", l1),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-line-read.jsonl", [
-            cc_use("2026-12-28T09:18:15Z", "lr1", "Bash", {"command": "line-ctl chats"}), cc_res("2026-12-28T09:18:16Z", "lr1", l1),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-l1.jsonl", [
-            cc_use("2026-12-28T09:19:00Z", "x1", "Bash", {"command": "line-ctl send"}), cc_res("2026-12-28T09:19:01Z", "x1", l2),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-l2.jsonl", [
-            cc_use("2026-12-28T09:19:10Z", "x2", "Bash", {"command": "line-ctl send"}), cc_res("2026-12-28T09:19:11Z", "x2", l2),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-line-after.jsonl", [
-            cc_use("2026-12-28T09:17:22Z", "la1", "Bash", {"command": "line-ctl send"}), cc_res("2026-12-28T09:17:23Z", "la1", l3),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-edu-send.jsonl", [
-            cc_use("2026-12-28T09:10:00Z", "es1", "Bash", {"command": "edu-ops alimtalk send"}), cc_res("2026-12-28T09:10:05Z", "es1", e1),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-edu-read.jsonl", [
-            cc_use("2026-12-28T09:10:30Z", "er1", "Bash", {"command": "cat attempts.jsonl"}), cc_res("2026-12-28T09:10:31Z", "er1", e1),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-e1.jsonl", [
-            cc_use("2026-12-28T09:11:00Z", "m1", "mcp__edu__academy_alimtalk", {}), cc_res("2026-12-28T09:11:01Z", "m1", e2),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-e2.jsonl", [
-            cc_use("2026-12-28T09:11:30Z", "m2", "mcp__edu__academy_alimtalk", {}), cc_res("2026-12-28T09:11:31Z", "m2", e2),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-line-lone-read.jsonl", [
-            cc_human("2026-12-28T09:15:50Z", "check line"),
-            cc_use("2026-12-28T09:16:00Z", "llr1", "Bash", {"command": "line-ctl chats"}), cc_res("2026-12-28T09:16:01Z", "llr1", l4),
-            cc_use("2026-12-28T09:15:00Z", "llr2", "Bash", {"command": "line-ctl history send"}), cc_res("2026-12-28T09:15:01Z", "llr2", l5),
-        ])
-        write_jsonl(self.claude_dir / "proj" / "s-edu-lone-read.jsonl", [
-            cc_human("2026-12-28T09:12:20Z", "read attempts"),
-            cc_use("2026-12-28T09:12:30Z", "elr1", "Bash", {"command": "cat attempts.jsonl"}), cc_res("2026-12-28T09:12:31Z", "elr1", e3),
-            cc_use("2026-12-28T09:12:30Z", "elr2", "Bash", {"command": "edu-ops print plan"}), cc_res("2026-12-28T09:12:31Z", "elr2", e4),
-            cc_use("2026-12-28T09:12:30Z", "elr3", "Bash", {"command": "edu-ops print printers --jobs"}), cc_res("2026-12-28T09:12:31Z", "elr3", e5),
-            cc_use("2026-12-28T09:12:30Z", "elr4", "Bash", {"command": "edu-ops exam save --dry-run"}), cc_res("2026-12-28T09:12:31Z", "elr4", e6),
-        ])
-        by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[l1]["first"]["session"], by_id[l1]["first"]["call"], len(by_id[l1]["also_in"])), ("s-line-send", "sending", 1))
-        self.assertEqual((by_id[l2]["first"]["session"], by_id[l2]["also_in"][0]["session"], by_id[l2]["owner_lines"]), ("s-l1", "s-l2", []))
-        self.assertEqual((by_id[l3]["first"]["session"], by_id[l3]["first"]["call"], by_id[l3]["owner_status"]), ("s-line-after", "other", "not_sending"))
-        self.assertEqual((by_id[l4]["first"]["session"], by_id[l4]["first"]["call"], by_id[l4]["owner_status"], by_id[l4]["owner_lines"]), ("s-line-lone-read", "other", "not_sending", []))
-        self.assertEqual((by_id[l5]["first"]["call"], by_id[l5]["owner_status"]), ("other", "not_sending"))
-        self.assertEqual((by_id[e1]["first"]["session"], by_id[e1]["first"]["call"], len(by_id[e1]["also_in"])), ("s-edu-send", "sending", 1))
-        self.assertEqual((by_id[e2]["first"]["session"], by_id[e2]["also_in"][0]["session"], by_id[e2]["owner_lines"]), ("s-e1", "s-e2", []))
-        for ex in (e3, e4, e5, e6):
-            self.assertEqual((by_id[ex]["first"]["session"], by_id[ex]["first"]["call"], by_id[ex]["owner_status"], by_id[ex]["owner_lines"]),
-                             ("s-edu-lone-read", "other", "not_sending", []), ex)
+        self.assertIn("first in the records: claude s-t1 L1@2026-12-28T09:16:51Z, claude s-t2 L1@2026-12-28T09:16:51Z | also in: claude s-list L3@2026-12-28T09:18:01Z", txt)
+        self.assertIn("first in the records: claude s-t1 L2@2026-12-28T09:22:01Z, claude s-t2 L2@2026-12-28T09:22:01Z (after the act)", txt)
 
     # spec: specs/ap/effect-trace.md#R6
     def test_receiver_phone_boundaries_international_and_numeric_keys(self):
@@ -840,7 +763,7 @@ class EffectTraceTest(unittest.TestCase):
         os.utime(p_sender, (1798449411, 1798449411))  # 09:16:51Z, before effect 09:17:05Z and before --since 09:17:00Z
         os.utime(p_mon, (1798449450, 1798449450))
         eff = json.loads(self._run("--json", since="2026-12-28T09:17:00Z").stdout)["effects"][0]
-        self.assertEqual((eff["first"]["session"], eff["first"]["call"], len(eff["also_in"])), ("s-sender", "sending", 1))
+        self.assertEqual((eff["first"]["session"], eff["first"]["after_the_act"], len(eff["also_in"])), ("s-sender", False, 1))
 
     # spec: specs/ap/effect-trace.md#R5
     def test_sidechain_tool_calls_count_but_owner_lines_main_chain_only(self):
@@ -869,56 +792,31 @@ class EffectTraceTest(unittest.TestCase):
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R5
-    def test_agy_planner_step_pairing_and_system_generic_ignored(self):
-        lid, lid2, lid3, lid4, lid5 = (f"e006000{i}-1111-2222-3333-444444444444" for i in range(1, 6))
+    def test_agy_uses_record_timestamp_not_embedded_created_at_or_planner(self):
+        lid, lid2 = "e0060001-1111-2222-3333-444444444444", "e0060002-1111-2222-3333-444444444444"
         write_jsonl(self.phone_journal, [
-            {"t": f"2026-12-28T10:0{i}:08Z", "op": "result", "id": x, "kind": "sms", "ok": True, "sent": True}
-            for i, x in enumerate((lid, lid2, lid3, lid4, lid5))
+            {"t": "2026-12-28T10:00:08Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T10:04:08Z", "op": "result", "id": lid2, "kind": "sms", "ok": True, "sent": True},
         ])
         hist_rows = [
             {"conversationId": "agy-ts", "display": "first order", "timestamp": 1798452000000},
-            {"conversationId": "agy-ts", "display": "after call", "timestamp": 1798452010000},
+            {"conversationId": "agy-ts", "display": "second order", "timestamp": 1798452010000},
         ]
         self._make_agy("agy-ts", [
             {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "content": "first order"},
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:00:05Z", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"cmd": "ph_propose_sms"}}]},
-            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:10Z", "step_index": 2, "content": "after call"},
-            {"type": "GENERIC", "created_at": "2026-12-28T10:00:25Z", "step_index": 3, "content": f"id={lid}"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:00:05Z", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"cmd": "x"}}]},
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:10Z", "step_index": 2, "content": "second order"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:25Z", "step_index": 3, "content": f"Created At: 2026-12-28T09:00:00Z\nid={lid}"},
         ], hist_rows)
-        self._make_agy("agy-trunc-align", [
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:01:00Z", "step_index": 0, "tool_calls": [
-                {"name": "read_file", "args": {"path": "x"}},
-                {"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}},
-            ]},
-            {"type": "GENERIC", "created_at": "2026-12-28T10:01:01Z", "step_index": 1, "truncated_fields": ["content"], "content": "cut"},
-            {"type": "GENERIC", "created_at": "2026-12-28T10:01:02Z", "step_index": 2, "content": f"id={lid2}"},
-        ], hist_rows, full_rows=[])
-        # Unanswered sending call in step 1 must NOT shift onto step 2's cat output.
-        self._make_agy("agy-unanswered", [
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:02:00Z", "step_index": 0, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}}]},
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:02:01Z", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cat approvals.json"}}]},
-            {"type": "GENERIC", "created_at": "2026-12-28T10:02:02Z", "step_index": 2, "content": f"id={lid3}"},
-        ], hist_rows)
-        # Count mismatch (2 calls, 1 answer) records as other.
-        self._make_agy("agy-mismatch", [
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:03:00Z", "step_index": 0, "tool_calls": [
-                {"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}},
-                {"name": "run_command", "args": {"CommandLine": "ls"}},
-            ]},
-            {"type": "GENERIC", "created_at": "2026-12-28T10:03:01Z", "step_index": 1, "content": f"id={lid4}"},
-        ], hist_rows)
-        # SYSTEM/SYSTEM_SDK GENERIC lines do not consume call slots and count as other if they hold an id.
         self._make_agy("agy-system", [
-            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:04:00Z", "step_index": 0, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}}]},
-            {"type": "GENERIC", "source": "SYSTEM", "created_at": "2026-12-28T10:04:01Z", "step_index": 1, "content": f"id={lid5}"},
-            {"type": "GENERIC", "source": "MODEL", "created_at": "2026-12-28T10:04:02Z", "step_index": 2, "content": f"ok {lid5}"},
+            {"type": "GENERIC", "source": "SYSTEM", "created_at": "2026-12-28T10:04:01Z", "step_index": 0, "content": f"id={lid2}"},
+            {"type": "GENERIC", "source": "MODEL", "created_at": "2026-12-28T10:04:02Z", "step_index": 1, "content": f"ok {lid2}"},
         ], hist_rows)
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["call"], [x["line"] for x in by_id[lid]["owner_lines"]]), ("agy", "sending", [1]))
-        self.assertEqual((by_id[lid2]["first"]["runtime"], by_id[lid2]["first"]["session"], by_id[lid2]["first"]["call"]), ("agy", "agy-trunc-align", "sending"))
-        self.assertEqual((by_id[lid3]["first"]["session"], by_id[lid3]["first"]["call"], by_id[lid3]["owner_status"]), ("agy-unanswered", "other", "not_sending"))
-        self.assertEqual((by_id[lid4]["first"]["session"], by_id[lid4]["first"]["call"], by_id[lid4]["owner_status"]), ("agy-mismatch", "other", "not_sending"))
-        self.assertEqual((by_id[lid5]["first"]["session"], by_id[lid5]["first"]["line"], by_id[lid5]["first"]["call"]), ("agy-system", 3, "sending"))
+        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["line"], by_id[lid]["first"]["time"], by_id[lid]["first"]["after_the_act"], [x["line"] for x in by_id[lid]["owner_lines"]]),
+                         ("agy", 4, "2026-12-28T10:00:25Z", False, [1, 3]))
+        self.assertEqual((by_id[lid2]["first"]["session"], by_id[lid2]["first"]["line"], by_id[lid2]["first"]["time"]),
+                         ("agy-system", 1, "2026-12-28T10:04:01Z"))
 
     # spec: specs/ap/effect-trace.md#R1
     # spec: specs/ap/effect-trace.md#R2
