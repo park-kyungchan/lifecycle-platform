@@ -60,6 +60,7 @@ LEFT_OUT_ON_PURPOSE = {
     "scripts/pc-pull.sh": "production script under test by scripts/test-pc-pull.sh, not a check",
     "scripts/restore-drill.sh": "production script under test by ci/test_ops_drill_disk.py and ci/test_private_database.py, not a check",
     "specs/ap/archive.md": "spec doc cited in scripts/ap-auto-prune, not a check",
+    "specs/ap/shelf.md": "spec doc cited in scripts/ap-shelf, not a check; the program and its table are guarded, for they decide what may be deleted",
     "specs/ap/batch-runners.md": "spec doc cited in scripts/ap-batch-vertex comments, not a check",
     "specs/ap/ci.md": "spec doc cited in ci/check-spec-trace.py, ci/test_check_jobs.py, ci/test_check_tail_timeout.py, ci/test_ci_lists.py, and ci/test_scope_conflict.py, not in units.approval.guarded",
     "specs/ap/hygiene.md": "spec doc cited in ci/test_tmpfiles_rule.py, not a check",
