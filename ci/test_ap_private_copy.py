@@ -406,11 +406,144 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("edu-lessons: missing_source", res.stderr)
 
-        for bad_path in ("/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent/data"):
+        for bad_path in ("/", "//", "/etc", "/var/lib", "/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent/data"):
             self.write_cfg(copy_sets={"edu-lessons": {"trees": [bad_path], "databases": []}})
             res = self.run_copy(extra_args=("--set", "edu-lessons"))
             self.assertEqual(res.returncode, 2)
             self.assertIn("forbidden_path_configured", res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_credential_filter_in_git_dirs_symlinks_and_extensionless(self) -> None:
+        git_dir = self.edu / ".git"
+        git_dir.mkdir()
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git_dir / "config").write_text('[remote "origin"]\n\turl = https://u:tok@example.invalid/r.git\n', encoding="utf-8")
+        (git_dir / "credentials.json").write_text("{}", encoding="utf-8")
+        (git_dir / "id_rsa").write_text("priv", encoding="utf-8")
+        (git_dir / ".env").write_text("K=V\n", encoding="utf-8")
+        (self.edu / "credentials").write_text("extless", encoding="utf-8")
+        (self.edu / ".git-credentials").write_text("https://u:p@example.invalid\n", encoding="utf-8")
+        ssh_dir = self.edu / ".ssh"
+        ssh_dir.mkdir()
+        (ssh_dir / "authorized_keys").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        gnupg_dir = self.edu / ".gnupg"
+        gnupg_dir.mkdir()
+        (gnupg_dir / "trustdb.gpg").write_bytes(b"gpg")
+        os.symlink("/should/not/be/recorded", self.edu / "secret-link.key")
+        small_git = self.small / ".git"
+        small_git.mkdir()
+        (small_git / "config").write_text('[remote "origin"]\n\turl = https://github.com/org/repo.git\n', encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # edu-lessons keeps secret_fname + .git/HEAD; leaves out existing credentials.json + 9 new credential items.
+        self.assertIn("2 of 2 files equal; 10 credential-like files left out", res.stdout)
+        self.assertIn("4 of 4 files equal; 0 credential-like files left out", res.stdout)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        edu_enc = next(p for p in folder.iterdir() if p.name.startswith("edu-lessons-"))
+        names = self.decrypt_member_names(edu_enc)
+        self.assertTrue(any(n.endswith(".git/HEAD") for n in names))
+        for bad in (".git/config", ".git/credentials.json", ".git/id_rsa", ".git/.env", ".git-credentials", "credentials", ".ssh/authorized_keys", ".gnupg/trustdb.gpg", "secret-link.key"):
+            self.assertFalse(any(n.endswith(bad) for n in names), bad)
+        small_enc = next(p for p in folder.iterdir() if p.name.startswith("small-"))
+        self.assertTrue(any(n.endswith(".git/config") for n in self.decrypt_member_names(small_enc)))
+
+    # spec: specs/ap/archive.md#R66
+    def test_empty_sets_empty_dirs_and_zero_byte_db_refused_without_pruning(self) -> None:
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [], "databases": []}})
+        bad_cfg = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(bad_cfg.returncode, 2)
+        self.assertIn("config_invalid", bad_cfg.stderr)
+
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        folder.mkdir(parents=True)
+        for day in range(1, 15):
+            (folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+            (folder / f"small-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+
+        empty_dir = self.root / "empty-dir"
+        empty_dir.mkdir()
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [str(empty_dir)], "databases": []}})
+        res_empty = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("edu-lessons: empty_set", res_empty.stderr)
+        self.assertTrue((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
+
+        zero_db = self.root / "zero.sqlite"
+        zero_db.write_bytes(b"")
+        self.write_cfg(copy_sets={"small": {"trees": [str(self.small)], "databases": [str(zero_db)]}})
+        res_db = self.run_copy(extra_args=("--set", "small"))
+        self.assertNotEqual(res_db.returncode, 0)
+        self.assertIn("small: db_empty (0)", res_db.stderr)
+        self.assertTrue((folder / "small-20261101T000000Z.tar.zst.gpg").exists())
+        self.assertNotIn("deletefile", self.rclone_log.read_text() if self.rclone_log.exists() else "")
+
+    # spec: specs/ap/archive.md#R66
+    def test_pipeline_error_and_signal_cleanup_and_import_error(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy_err", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        # Missing ap-live-copy / RuntimeError during import yields CopyError.
+        with mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", side_effect=RuntimeError("ap_pupil_store_spec")):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod._load_live_copy()
+        self.assertEqual(str(cm.exception), "live_copy_import_failed")
+
+        # Pipeline launch failure (zstd OSError) kills gp and raises CopyError.
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        fake_env = {"PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "FAKE_PRIV_KEY": str(self.priv)}
+        real_popen = subprocess.Popen
+        real_run = subprocess.run
+
+        fake_gp = mock.Mock(stdout=mock.Mock())
+        fake_gp.poll.return_value = None
+        def popen_zstd_fail(cmd, *a, **kw):
+            if cmd[0] == "gpg" and "--decrypt" in cmd:
+                return fake_gp
+            if cmd[0] == "zstd" and "-dqc" in cmd:
+                raise OSError(errno.ENOENT, "no zstd")
+            return real_popen(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "Popen", side_effect=popen_zstd_fail):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("decrypt_or_unpack_failed", str(cm.exception))
+        fake_gp.kill.assert_called_once()
+        fake_gp.wait.assert_called_once()
+        shutil.rmtree(self.remote, ignore_errors=True)
+
+        # SIGTERM during pipeline tar kills and waits gp and zp.
+        fake_gp2 = mock.Mock(stdout=mock.Mock())
+        fake_gp2.poll.return_value = None
+        fake_zp2 = mock.Mock(stdout=mock.Mock())
+        fake_zp2.poll.return_value = None
+        def popen_ok(cmd, *a, **kw):
+            if cmd[0] == "gpg" and "--decrypt" in cmd: return fake_gp2
+            if cmd[0] == "zstd" and "-dqc" in cmd: return fake_zp2
+            return real_popen(cmd, *a, **kw)
+        def run_sig(cmd, *a, **kw):
+            if cmd[0] == "tar" and "-xf" in cmd:
+                raise mod.CopyError("edu-lessons: interrupted (15)")
+            return real_run(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "Popen", side_effect=popen_ok), mock.patch.object(subprocess, "run", side_effect=run_sig):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("interrupted (15)", str(cm.exception))
+        fake_gp2.kill.assert_called_once(); fake_gp2.wait.assert_called_once()
+        fake_zp2.kill.assert_called_once(); fake_zp2.wait.assert_called_once()
+        shutil.rmtree(self.remote, ignore_errors=True)
+
+        # rclone lsf raising OSError yields CopyError instead of uncaught traceback.
+        def run_lsf_fail(cmd, *a, **kw):
+            if cmd[:2] == ["rclone", "lsf"]:
+                raise OSError(errno.ENOENT, "no rclone")
+            return real_run(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "run", side_effect=run_lsf_fail):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("remote_list_failed", str(cm.exception))
 
     # spec: specs/ap/archive.md#R66
     def test_config_and_systemd_units(self) -> None:

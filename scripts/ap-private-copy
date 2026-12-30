@@ -27,7 +27,16 @@ CRED = re.compile(
     r"(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$"
     r"|\.(pem|key|p12|pfx|kdbx|jks|cred|credentials|secret|secrets|token|env)$|^\.env", re.I,
 )
-CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json"})
+CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json", "credentials"})
+CRED_DIRS = frozenset({".ssh", ".gnupg"})
+GIT_CONFIG_SECRET = re.compile(
+    rb"(?i:extraheader|://[^/\s:@]+:[^/\s@]+@)"
+    rb"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
+    rb"|(?<![A-Za-z0-9_-])(?:gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}"
+    rb"|sk-ant-[A-Za-z0-9_-]{10,}|sk_live_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{35,}|GOCSPX-[A-Za-z0-9_-]{20,}"
+    rb"|ya29\.[A-Za-z0-9._-]{20,}|1//[A-Za-z0-9._-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    rb"|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|tskey-[A-Za-z0-9-]{20,})"
+)
 
 
 class CopyError(Exception):
@@ -40,13 +49,17 @@ def _load_live_copy():
     if spec is None:
         raise CopyError("live_copy_import_failed")
     mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
+    try:
+        loader.exec_module(mod)
+    except (OSError, RuntimeError, ImportError):
+        raise CopyError("live_copy_import_failed")
     return mod
 
 
 def _overlaps_forbidden(path: str) -> bool:
     for cand in (os.path.normpath(path), os.path.realpath(path)):
-        if any(cand == f or cand.startswith(f + "/") or f.startswith(cand + "/") for f in FORBIDDEN):
+        prefix = cand.rstrip("/") + "/"
+        if any(cand == f or cand.startswith(f + "/") or f.startswith(prefix) for f in FORBIDDEN):
             return True
     return False
 
@@ -59,6 +72,14 @@ def _sha(path: str) -> str:
     return h.hexdigest()
 
 
+def _is_cred(p: str, name: str, parent: str, is_reg: bool) -> bool:
+    if CRED_DIRS.intersection(p.split(os.sep)) or name.lower() in CRED_NAMES or CRED.search(name):
+        return True
+    if is_reg and name == "config" and os.path.basename(parent) == ".git":
+        return bool(GIT_CONFIG_SECRET.search(Path(p).read_bytes()))
+    return False
+
+
 def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
     out, left, failed = {}, 0, False
     def on_err(_exc: OSError) -> None:
@@ -69,9 +90,10 @@ def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
             p = os.path.join(d, n)
             try:
                 m, rel = os.lstat(p).st_mode, os.path.relpath(p, base)
-                if stat.S_ISLNK(m): out[rel] = "link " + os.readlink(p)
-                elif not stat.S_ISREG(m): continue
-                elif "/.git/" not in p and (n.lower() in CRED_NAMES or CRED.search(n)): left += 1
+                is_lnk, is_reg = stat.S_ISLNK(m), stat.S_ISREG(m)
+                if not (is_lnk or is_reg): continue
+                elif _is_cred(p, n, d, is_reg): left += 1
+                elif is_lnk: out[rel] = "link " + os.readlink(p)
                 else: out[rel] = _sha(p)
             except OSError:
                 failed = True
@@ -99,7 +121,7 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
     for name, spec in raw_copy.items():
         if not (isinstance(name, str) and SET_NAME_RE.fullmatch(name) and isinstance(spec, dict) and set(spec) == {"trees", "databases"}):
             raise CopyError("config_invalid")
-        if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)):
+        if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)) or not (spec["trees"] or spec["databases"]):
             raise CopyError("config_invalid")
         copy_sets[name] = ([_validate_path(p) for p in spec["trees"]], [_validate_path(p) for p in spec["databases"]])
     left_out: dict[str, str] = {}
@@ -122,6 +144,7 @@ def _backup_dbs(name: str, dbs: list[str], tmp: str) -> dict[str, str]:
         base = os.path.basename(p)
         dst = os.path.join(tmp, "db", base)
         try:
+            if os.path.getsize(p) == 0: raise CopyError(f"{name}: db_empty ({idx})")
             src, out = sqlite3.connect(Path(p).as_uri() + "?mode=ro", uri=True), sqlite3.connect(dst)
             try:
                 src.backup(out)
@@ -129,6 +152,7 @@ def _backup_dbs(name: str, dbs: list[str], tmp: str) -> dict[str, str]:
             finally:
                 out.close(); src.close()
             if not row or row[0] != "ok": raise CopyError(f"{name}: db_integrity_failed ({idx})")
+            if os.path.getsize(dst) == 0: raise CopyError(f"{name}: db_empty ({idx})")
             key = "db/" + base
             if key in want: raise CopyError(f"{name}: duplicate_db_name ({idx})")
             want[key] = _sha(dst)
@@ -158,6 +182,7 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
     home = os.path.join(tmp, "g"); os.mkdir(home, 0o700)
     env = {**os.environ, "GNUPGHOME": home}
     prev_term, prev_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    active: list[subprocess.Popen] = []
     def _on_signal(signum: int, _frame: object) -> None: raise CopyError(f"{name}: interrupted ({signum})")
     signal.signal(signal.SIGTERM, _on_signal); signal.signal(signal.SIGINT, _on_signal)
     try:
@@ -184,6 +209,7 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
             raise CopyError(f"{name}: nothing sent: tar ended {rc}, the sources {state}")
 
         want.update(before)
+        if not want: raise CopyError(f"{name}: empty_set")
         out_name = f"{name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.tar.zst.gpg"
         zst_path, enc_path = tar_path + ".zst", os.path.join(tmp, out_name)
         if _run_quiet(["zstd", "-q", "-6", "-T1", "--rm", tar_path, "-o", zst_path]) != 0: raise CopyError(f"{name}: compress_failed")
@@ -203,21 +229,28 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
             raise CopyError(f"{name}: readback_mismatch")
         key = _fetch_key(opts.secret, opts.project)
         try: imp = subprocess.run(["gpg", "--batch", "--no-tty", "--quiet", "--import"], input=key, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except OSError: raise CopyError(f"{name}: key_import_failed")
         finally: key = b""
         if imp.returncode != 0: raise CopyError(f"{name}: key_import_failed")
 
         back_dir = os.path.join(tmp, "back"); os.mkdir(back_dir, 0o700)
-        gp = subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--decrypt", back_gpg], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        zp = subprocess.Popen(["zstd", "-dqc"], stdin=gp.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert gp.stdout is not None and zp.stdout is not None; gp.stdout.close()
-        trc = subprocess.run(["tar", "-C", back_dir, "-xf", "-"], stdin=zp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
-        zp.stdout.close()
+        try:
+            active.append(subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--decrypt", back_gpg], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            gp = active[-1]
+            active.append(subprocess.Popen(["zstd", "-dqc"], stdin=gp.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            zp = active[-1]
+            assert gp.stdout is not None and zp.stdout is not None; gp.stdout.close()
+            trc = subprocess.run(["tar", "-C", back_dir, "-xf", "-"], stdin=zp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+            zp.stdout.close()
+        except OSError:
+            raise CopyError(f"{name}: decrypt_or_unpack_failed")
         if gp.wait() != 0 or zp.wait() != 0 or trc != 0: raise CopyError(f"{name}: decrypt_or_unpack_failed")
         got, _, got_bad = _listing(back_dir, back_dir)
         if got_bad or got != want: raise CopyError(f"{name}: restored files differ: {len(want)} wanted, {len(got)} read")
 
         pat = re.compile(rf"^{re.escape(name)}-[0-9]{{8}}T[0-9]{{6}}Z\.tar\.zst\.gpg$")
-        ls = subprocess.run(["rclone", "lsf", "--files-only", opts.dest], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        try: ls = subprocess.run(["rclone", "lsf", "--files-only", opts.dest], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        except OSError: raise CopyError(f"{name}: remote_list_failed")
         if ls.returncode != 0: raise CopyError(f"{name}: remote_list_failed")
         matched = sorted(line for line in ls.stdout.decode("utf-8", "replace").splitlines() if "/" not in line and ".." not in line and pat.fullmatch(line))
         if out_name not in matched: raise CopyError(f"{name}: uploaded_object_missing_in_listing")
@@ -228,6 +261,15 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         return f"{name}: sent {out_name}, {enc_size} bytes, sha256 {enc_sha[:16]}; fetched, decrypted, {len(got)} of {len(want)} files equal; {left} credential-like files left out"
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for proc in active:
+            if proc.stdout is not None:
+                try: proc.stdout.close()
+                except OSError: pass
+            if proc.poll() is None:
+                try: proc.kill()
+                except OSError: pass
+                try: proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired): pass
         _run_quiet(["gpgconf", "--homedir", home, "--kill", "gpg-agent"])
         shutil.rmtree(tmp, ignore_errors=True)
         signal.signal(signal.SIGTERM, prev_term); signal.signal(signal.SIGINT, prev_int)
