@@ -5,23 +5,5 @@
     {"name": "runs", "units": "runs", "idle_days": 7},
     {"name": "work", "units": "work", "idle_days": 7},
     {"name": "dumps", "units": "dumps", "idle_days": 2}
-  ],
-  "pupil_stores": [
-    "/var/lib/academy",
-    "/var/lib/ontology-platform/academy",
-    "/var/lib/phone",
-    "/var/lib/studio",
-    "/var/lib/gang-a",
-    "/var/lib/line-gateway",
-    "/root/workspace/private",
-    "pupil-terms",
-    "edu-lesson-marble/",
-    "academy-context",
-    "academy-capture",
-    "academy_dailyrecord",
-    "dailyrecord_get",
-    "academy_operations",
-    "/imported/",
-    "edu-lessons/"
   ]
 }

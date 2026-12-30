@@ -5,13 +5,12 @@ This first part implements only `plan`; it never writes, moves, hashes, uploads,
 
 ## Table
 
-`scripts/ap-shelf.json` holds `rows`, each with `name`, `units` (`helium`, `claude`, `runs`, `work`, `dumps`), and `idle_days`, plus a non-empty list `pupil_stores` of plain byte strings identifying stores of pupils' data.
+`scripts/ap-shelf.json` holds `rows`, each with `name`, `units` (`helium`, `claude`, `runs`, `work`, `dumps`), and `idle_days`.
 Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path for isolated tests.
 
 ## Requirements
 
-- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` only (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2), and a non-empty `pupil_stores` list of plain non-empty strings without NUL;
-  if `pupil_stores` is missing or empty, `ap-shelf` exits 2 before emitting any answer.
+- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` only (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2).
 - R2: `plan` discovers whole units for each row kind: `helium` conversations under `/root/.agy-accounts` and `/root/.gemini/antigravity-cli`;
   `claude` sessions under `/root/.claude/projects` and `/root/.codex/sessions` (never under a directory named `homes`);
   `runs` entries under `evals/intake`, closed `units` (never `_base`), `reviews` (never `reviews/kept`), and superseded `corpus-releases` (never `current`/`previous`), skipping `evals/*/cases`, `host-cases.json`, and `gate-mol*`;
@@ -28,6 +27,3 @@ Setting `AP_SHELF_ROOT` prefixes every absolute root and host configuration path
 - R9: Gate rule 7 (`git`) rejects any unit containing a repository (normal, bare, or linked worktree), clean or not.
 - R10: Gate rule 8 (`keyfile`) rejects any unit containing a non-directory entry matching `scripts/ap-private-copy:27-32, 76-78` (`CRED`, `CRED_NAMES`, `CRED_DIRS`: `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.jks`, `*.cred`, `*.credentials`, `*.secret`, `*.secrets`, `*.token`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `rclone.conf`, `auth.json`, `token.json`, `tokens.json`, `credentials`, and `(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)`), `credentials*`, `service-account*.json`, `token*.json`, or anything below a directory named `.ssh` or `.gnupg`.
 - R11: `ap-shelf plan [--row NAME] [--json]` writes nothing to disk, hashes no file content, and emits either per-row summary plus top 10 go and stay units, or one JSON object per line with `row`, `paths`, `bytes`, `files`, `newest` (UTC), `go`, and `reason`.
-- R12: Gate rule 9 (`pupil`) runs last, on every row except `dumps` for units that pass every other rule: it reads every regular file in the unit in pieces of at most 4 MiB with an overlap at least as long as the longest string, searching for any `pupil_stores` string in plain bytes and JSON-escaped form (`/` as `\/`).
-  For a file named `*.db`, it also opens the file read-only and immutable (`?mode=ro&immutable=1`) and searches schema SQL plus every `TEXT` and `BLOB` value returned by SQLite (so strings split across pages are caught).
-  Any match or unreadable file rejects the unit with reason `pupil` and prints no matched text.
