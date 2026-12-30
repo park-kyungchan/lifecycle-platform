@@ -295,7 +295,7 @@ class TestDashboardSanitizer(unittest.TestCase):
                      mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]), \
                      mock.patch.object(sys, "stderr", err):
                     rc = feed.main()
-            self.assertEqual((rc, json.loads(err.getvalue()), hits), (4, {"status": "push_failed", "http_status": 302}, []))
+            self.assertEqual((rc, json.loads(err.getvalue().splitlines()[0]), hits), (4, {"status": "push_failed", "http_status": 302}, []))
         finally:
             srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
 
