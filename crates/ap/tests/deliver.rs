@@ -14032,7 +14032,7 @@ fn r93_delivered_checkout_ahead_of_judged_tip_never_goes_backwards() {
 }
 
 #[test]
-fn r93_store_away_before_forwarding_leaves_all_checkouts_untouched() {
+fn r93_store_away_forwards_delivered_and_stops_other_checkout() {
     // spec: specs/ap/deliver.md#R93
     const CASE: &str = "AP_TEST_R93_STORE_AWAY_CASE";
     if std::env::var(CASE).as_deref() == Ok("1") {
@@ -14072,7 +14072,7 @@ fn r93_store_away_before_forwarding_leaves_all_checkouts_untouched() {
         return;
     }
     let err = run_pass_case(
-        "r93_store_away_before_forwarding_leaves_all_checkouts_untouched",
+        "r93_store_away_forwards_delivered_and_stops_other_checkout",
         CASE,
         "1",
     );
